@@ -1,0 +1,162 @@
+package com.example.state
+
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+enum class SpeedZone {
+    NORMAL,
+    WARNING_ORANGE,
+    DANGER_RED
+}
+
+data class HudGaugeSnapshot(
+    val actualSpeedMph: Int,
+    val speedLimitMph: Int?,
+    val speedZone: SpeedZone,
+    val orangeMinMph: Int?,
+    val orangeMaxMph: Int?,
+    val maxGaugeSpeedMph: Int,
+    val speedGaugeProgress: Float,
+    val speedLimitGaugeProgress: Float?,
+    val radarIntensity: Float,
+    val radarBars: Int,
+    val radarMaxBars: Int,
+    val radarTitle: String,
+    val radarSubtitle: String,
+    val isRadarAlertActive: Boolean,
+    val isLaserAlert: Boolean,
+    val isR8Connected: Boolean,
+    val isR8Muted: Boolean
+)
+
+/**
+ * Pure threshold, gauge-normalization, and OSM speed-limit parsing logic
+ * shared by Phone Compose HUD overlays, Android Auto HUD overlays, and tests.
+ *
+ * Color-coding rule:
+ * - Normal: speedLimitMph unavailable OR actualSpeed <= speedLimitMph
+ * - Orange: actualSpeed in (speedLimitMph + 1)..ceil(speedLimitMph * 1.08)
+ * - Red: actualSpeed > ceil(speedLimitMph * 1.08)
+ */
+object SpeedLimitEvaluator {
+
+    private const val OVER_LIMIT_PERCENT = 1.08
+
+    fun orangeMinMph(speedLimitMph: Int): Int = speedLimitMph + 1
+
+    fun orangeMaxMph(speedLimitMph: Int): Int = ceil(speedLimitMph * OVER_LIMIT_PERCENT).toInt()
+
+    fun evaluateSpeedZone(speedMph: Double, speedLimitMph: Int?): SpeedZone {
+        val actualMph = speedMph.roundToInt().coerceAtLeast(0)
+        if (speedLimitMph == null || speedLimitMph <= 0) {
+            return SpeedZone.NORMAL
+        }
+        val minOrange = orangeMinMph(speedLimitMph)
+        val maxOrange = orangeMaxMph(speedLimitMph)
+        return when {
+            actualMph < minOrange -> SpeedZone.NORMAL
+            actualMph <= maxOrange -> SpeedZone.WARNING_ORANGE
+            else -> SpeedZone.DANGER_RED
+        }
+    }
+
+    fun computeGaugeSnapshot(
+        speedMph: Double,
+        speedLimitMph: Int?,
+        activeRadar: UnidenAlert?,
+        unidenState: UnidenConnectionState,
+        isMuted: Boolean
+    ): HudGaugeSnapshot {
+        val actualMph = speedMph.roundToInt().coerceAtLeast(0)
+        val validLimit = speedLimitMph?.takeIf { it > 0 }
+        val zone = evaluateSpeedZone(speedMph = speedMph, speedLimitMph = validLimit)
+
+        val maxScale = if (actualMph > 115 || (validLimit ?: 0) > 100) 160 else 120
+        val speedProgress = (actualMph.toFloat() / maxScale.toFloat()).coerceIn(0f, 1f)
+        val limitProgress = validLimit?.let { (it.toFloat() / maxScale.toFloat()).coerceIn(0f, 1f) }
+
+        val maxBars = (activeRadar?.maxBars ?: 8).coerceAtLeast(1)
+        val bars = activeRadar?.signalBars?.coerceIn(0, maxBars) ?: 0
+        val isLaser = activeRadar?.band == RadarBand.LASER
+        val radarIntensity = when {
+            activeRadar == null -> 0f
+            isLaser -> 1f
+            else -> (bars.toFloat() / maxBars.toFloat()).coerceIn(0f, 1f)
+        }
+
+        val connected = unidenState is UnidenConnectionState.Connected
+        val radarTitle = when {
+            activeRadar != null -> activeRadar.band.displayName.uppercase()
+            connected && isMuted -> "MUTED"
+            connected -> "ARMED"
+            unidenState is UnidenConnectionState.Connecting -> "LINK..."
+            unidenState is UnidenConnectionState.Scanning -> "SCAN..."
+            else -> "STBY"
+        }
+        val radarSubtitle = when {
+            activeRadar != null -> "${activeRadar.direction.shortLabel} $bars/$maxBars"
+            connected -> "R8 LIVE"
+            else -> "NO R8"
+        }
+
+        return HudGaugeSnapshot(
+            actualSpeedMph = actualMph,
+            speedLimitMph = validLimit,
+            speedZone = zone,
+            orangeMinMph = validLimit?.let { orangeMinMph(it) },
+            orangeMaxMph = validLimit?.let { orangeMaxMph(it) },
+            maxGaugeSpeedMph = maxScale,
+            speedGaugeProgress = speedProgress,
+            speedLimitGaugeProgress = limitProgress,
+            radarIntensity = radarIntensity,
+            radarBars = bars,
+            radarMaxBars = maxBars,
+            radarTitle = radarTitle,
+            radarSubtitle = radarSubtitle,
+            isRadarAlertActive = activeRadar != null,
+            isLaserAlert = isLaser,
+            isR8Connected = connected,
+            isR8Muted = isMuted
+        )
+    }
+
+    /**
+     * Parses OpenStreetMap `maxspeed` tag values such as "65 mph", "55mph",
+     * "100", or "80 km/h" into integer MPH. Returns null for non-numeric tokens
+     * such as "signals", "none", or "US:urban".
+     */
+    fun parseOsmMaxspeedToMph(rawTag: String?): Int? {
+        val raw = rawTag?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        if (raw == "none" || raw == "signals" || raw == "variable") return null
+
+        val match = Regex("""^(\d+(?:\.\d+)?)\s*(mph|km/h|kph|kmh)?$""").find(raw) ?: return null
+        val numeric = match.groupValues[1].toDoubleOrNull()?.takeIf { it > 0.0 } ?: return null
+        val unit = match.groupValues[2]
+        val mph = when (unit) {
+            "mph" -> numeric.roundToInt()
+            "km/h", "kph", "kmh", "" -> (numeric * 0.621371).roundToInt()
+            else -> return null
+        }
+        return mph.takeIf { it in 5..100 }
+    }
+
+    /**
+     * Infers posted speed limit when Google Navigation SDK's SpeedingListener reports
+     * percentageAboveLimit > 0 during active turn-by-turn guidance.
+     */
+    fun inferSpeedLimitFromNavSdkPercentage(
+        currentSpeedMph: Double,
+        percentageAboveLimit: Float
+    ): Int? {
+        if (currentSpeedMph < 8.0 || percentageAboveLimit <= 0f) return null
+        val estimated = currentSpeedMph / (1.0 + percentageAboveLimit.toDouble() / 100.0)
+        val rounded = estimated.roundToInt()
+        if (rounded !in 5..95) return null
+        val nearestFive = ((estimated / 5.0).roundToInt() * 5)
+        return if (kotlin.math.abs(estimated - nearestFive) <= 2.1 && nearestFive >= 15) {
+            nearestFive
+        } else {
+            rounded
+        }
+    }
+}

@@ -1,0 +1,249 @@
+package com.example.auto
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.car.app.CarContext
+import androidx.car.app.CarToast
+import androidx.car.app.Screen
+import androidx.car.app.model.Action
+import androidx.car.app.model.ActionStrip
+import androidx.car.app.model.CarColor
+import androidx.car.app.model.CarIcon
+import androidx.car.app.model.Pane
+import androidx.car.app.model.PaneTemplate
+import androidx.car.app.model.Row
+import androidx.car.app.model.Template
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
+import com.example.R
+import com.example.state.FilterMode
+import com.example.state.RadarAppState
+import com.example.state.RoadAlert
+import com.example.state.SpeedLimitEvaluator
+import com.example.state.SpeedZone
+import com.example.state.TelemetryStats
+import com.example.state.UnidenAlert
+import com.example.state.UnidenConnectionState
+import com.example.voice.VoiceListeningState
+
+/**
+ * Secondary Android Auto head-unit Screen displaying live Uniden R8 BLE telemetry,
+ * vehicle speed, spatial filter corridor mode, and ahead-on-my-road SABRE alerts.
+ */
+class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
+
+    private var connectionState: UnidenConnectionState = RadarAppState.unidenConnectionState.value
+    private var activeRadar: UnidenAlert? = RadarAppState.activeRadarAlert.value
+    private var telemetryStats: TelemetryStats = RadarAppState.telemetryStats.value
+    private var speedMph: Double = RadarAppState.currentSpeedMph.value
+    private var speedLimitMph: Int? = RadarAppState.speedLimitMph.value
+    private var filterMode: FilterMode = RadarAppState.filterMode.value
+    private var aheadAlerts: List<RoadAlert> = RadarAppState.filteredSabreAlerts.value
+    private var voiceState: VoiceListeningState = RadarAppState.voiceState.value
+
+    init {
+        RadarAppState.unidenConnectionStateLiveData.observe(this) { state ->
+            connectionState = state
+            invalidate()
+        }
+        RadarAppState.activeRadarAlertLiveData.observe(this) { alert ->
+            activeRadar = alert
+            invalidate()
+        }
+        RadarAppState.telemetryStatsLiveData.observe(this) { stats ->
+            telemetryStats = stats
+            invalidate()
+        }
+        RadarAppState.currentSpeedMphLiveData.observe(this) { speed ->
+            speedMph = speed
+            invalidate()
+        }
+        RadarAppState.speedLimitMphLiveData.observe(this) { limit ->
+            speedLimitMph = limit
+            invalidate()
+        }
+        RadarAppState.filterModeLiveData.observe(this) { mode ->
+            filterMode = mode
+            invalidate()
+        }
+        RadarAppState.filteredSabreAlertsLiveData.observe(this) { alerts ->
+            aheadAlerts = alerts
+            invalidate()
+        }
+        RadarAppState.voiceStateLiveData.observe(this) { state ->
+            voiceState = state
+            invalidate()
+        }
+    }
+
+    private fun triggerVoiceFromTelemetry() {
+        if (voiceState is VoiceListeningState.Listening) {
+            RadarAppState.stopVoiceRecognition()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            carContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            RadarAppState.startVoiceRecognition()
+        } else {
+            carContext.requestPermissions(listOf(Manifest.permission.RECORD_AUDIO)) { approved, _ ->
+                if (approved.contains(Manifest.permission.RECORD_AUDIO)) {
+                    RadarAppState.startVoiceRecognition()
+                } else {
+                    CarToast.makeText(
+                        carContext,
+                        "Microphone permission required for voice commands",
+                        CarToast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    override fun onGetTemplate(): Template {
+        val isConnected = connectionState is UnidenConnectionState.Connected
+        val isMuted = RadarAppState.r8Muted.value
+        val paneBuilder = Pane.Builder()
+
+        // Row 1: Uniden R8 BLE link & packet telemetry
+        val linkTitle = when (val s = connectionState) {
+            is UnidenConnectionState.Connected -> "Uniden R8: ${s.deviceName}"
+            is UnidenConnectionState.Connecting -> "Uniden R8: Connecting..."
+            is UnidenConnectionState.Scanning -> "Uniden R8: Scanning BLE..."
+            is UnidenConnectionState.PairingRequired -> "Uniden R8: Pairing Needed"
+            is UnidenConnectionState.Error -> "Uniden R8: Link Issue"
+            UnidenConnectionState.Disconnected -> "Uniden R8: Disconnected"
+        }
+        val linkSubtitle = if (isConnected) {
+            val rssiStr = telemetryStats.rssiDbm?.let { " • $it dBm" } ?: ""
+            "Packets: ${telemetryStats.packetsReceived} • Alerts: ${telemetryStats.alertsParsed}$rssiStr"
+        } else {
+            "Tap Scan R8 below or connect from phone Devices tab"
+        }
+        paneBuilder.addRow(
+            Row.Builder()
+                .setTitle(linkTitle)
+                .addText(linkSubtitle)
+                .build()
+        )
+
+        // Row 2: Live radar band / frequency / direction / bars
+        val radarTitle = activeRadar?.let { hit ->
+            "${hit.band.displayName} ${hit.formattedFrequency()} • ${hit.direction.displayName}"
+        } ?: if (isConnected) {
+            if (isMuted) "R8 Armed (Muted)" else "R8 Armed • Clear"
+        } else {
+            "Radar Telemetry Standby"
+        }
+        val radarText = activeRadar?.let { hit ->
+            "Signal ${hit.signalBars}/${hit.maxBars} • ${if (hit.isMuted) "Muted" else "Active Alert"}"
+        } ?: "Listening on B612 BLE notify channel"
+        paneBuilder.addRow(
+            Row.Builder()
+                .setTitle(radarTitle)
+                .addText(radarText)
+                .build()
+        )
+
+        // Row 3: Vehicle speed, posted limit, zone status & spatial filter mode
+        val destName = RadarAppState.activeDestination.value?.name ?: "Cruise Mode"
+        val zone = SpeedLimitEvaluator.evaluateSpeedZone(speedMph, speedLimitMph)
+        val limitSuffix = speedLimitMph?.let { lim ->
+            val zoneTag = when (zone) {
+                SpeedZone.NORMAL -> "OK"
+                SpeedZone.WARNING_ORANGE -> "ORANGE +1..8%"
+                SpeedZone.DANGER_RED -> "RED >8%"
+            }
+            " (Limit $lim • $zoneTag)"
+        } ?: ""
+        paneBuilder.addRow(
+            Row.Builder()
+                .setTitle("${kotlin.math.round(speedMph).toInt()} MPH$limitSuffix")
+                .addText("${filterMode.label} • Route: $destName")
+                .build()
+        )
+
+        // Row 4: Nearest ahead-on-my-road SABRE report
+        val nearest = aheadAlerts.firstOrNull()
+        val aheadTitle = nearest?.let {
+            "${it.label} • ${String.format(java.util.Locale.US, "%.1f mi ahead", it.distanceMiles)}"
+        } ?: "Road Ahead Clear (${aheadAlerts.size} reports)"
+        val aheadDetail = nearest?.let {
+            val road = if (it.roadName.isNotBlank()) " on ${it.roadName}" else ""
+            "${it.description}$road"
+        } ?: "Filtering cross-street & opposite-direction reports"
+        paneBuilder.addRow(
+            Row.Builder()
+                .setTitle(aheadTitle)
+                .addText(aheadDetail)
+                .build()
+        )
+
+        // Primary pane actions (max 2)
+        if (isConnected) {
+            paneBuilder.addAction(
+                Action.Builder()
+                    .setTitle(if (isMuted) "Unmute R8" else "Mute R8")
+                    .setBackgroundColor(CarColor.PRIMARY)
+                    .setOnClickListener {
+                        RadarAppState.sendR8Mute()
+                        invalidate()
+                    }
+                    .build()
+            )
+            paneBuilder.addAction(
+                Action.Builder()
+                    .setTitle("User Mark")
+                    .setOnClickListener {
+                        RadarAppState.sendR8UserMark()
+                    }
+                    .build()
+            )
+        } else {
+            paneBuilder.addAction(
+                Action.Builder()
+                    .setTitle("Scan R8")
+                    .setBackgroundColor(CarColor.PRIMARY)
+                    .setOnClickListener {
+                        RadarAppState.startBleScan()
+                        invalidate()
+                    }
+                    .build()
+            )
+            paneBuilder.addAction(
+                Action.Builder()
+                    .setTitle("Poll SABRE")
+                    .setOnClickListener {
+                        RadarAppState.triggerSabrePollNow()
+                    }
+                    .build()
+            )
+        }
+
+        val isListening = voiceState is VoiceListeningState.Listening
+        val micIcon = CarIcon.Builder(
+            IconCompat.createWithResource(
+                carContext,
+                if (isListening) R.drawable.ic_voice_mic_active else R.drawable.ic_voice_mic
+            )
+        ).build()
+
+        val actionStrip = ActionStrip.Builder()
+            .addAction(
+                Action.Builder()
+                    .setTitle(if (isListening) "Listening" else "Voice")
+                    .setIcon(micIcon)
+                    .setOnClickListener { triggerVoiceFromTelemetry() }
+                    .build()
+            )
+            .build()
+
+        return PaneTemplate.Builder(paneBuilder.build())
+            .setTitle("RadarHUD Telemetry")
+            .setHeaderAction(Action.BACK)
+            .setActionStrip(actionStrip)
+            .build()
+    }
+}
