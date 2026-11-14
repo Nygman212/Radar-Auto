@@ -32,12 +32,17 @@ object HeatmapClusterEngine {
 
     fun filterEncounters(
         encounters: List<AlertEncounter>,
-        mode: HeatmapFilterMode
+        mode: HeatmapFilterMode,
+        visibleBands: Set<RadarBand> = RadarBand.entries.toSet()
     ): List<AlertEncounter> {
-        if (mode == HeatmapFilterMode.ALL) return encounters
+        if (encounters.isEmpty() || visibleBands.isEmpty()) return emptyList()
+        val allBandsEnabled = visibleBands.size >= RadarBand.entries.size
+        if (mode == HeatmapFilterMode.ALL && allBandsEnabled) return encounters
+
         val out = ArrayList<AlertEncounter>(encounters.size)
         for (i in encounters.indices) {
             val e = encounters[i]
+            if (e.band !in visibleBands) continue
             val matches = when (mode) {
                 HeatmapFilterMode.ALL -> true
                 HeatmapFilterMode.THREATS_ONLY -> e.isThreat

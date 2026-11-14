@@ -76,6 +76,7 @@ import com.example.ai.configureAppCheck
 import com.example.phone.CockpitScreen
 import com.example.phone.CopilotScreen
 import com.example.phone.DevicesScreen
+import com.example.phone.InstantMuteHudFab
 import com.example.phone.NavigateScreen
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
@@ -180,6 +181,10 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: HudTab.COCKPIT.route
 
+    val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
+    val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route ||
+        currentRoute == HudTab.NAVIGATE.route
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -208,6 +213,14 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     WindowInsetsSides.Top + WindowInsetsSides.Horizontal
                 }
             ),
+            floatingActionButton = {
+                if (showInstantMuteFab) {
+                    InstantMuteHudFab(
+                        remainingSeconds = instantMuteRemainingSec,
+                        onClick = { viewModel.toggleInstantMute60s() }
+                    )
+                }
+            },
             bottomBar = {
                 if (!isExpanded) {
                     Column(modifier = Modifier.fillMaxWidth()) {

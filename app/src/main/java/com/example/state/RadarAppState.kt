@@ -12,6 +12,7 @@ import com.google.android.libraries.navigation.RouteSegment
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 
 /**
@@ -128,6 +129,12 @@ object RadarAppState {
     private val _heatmapFilterMode = MutableStateFlow(HeatmapFilterMode.ALL)
     val heatmapFilterMode: StateFlow<HeatmapFilterMode> = _heatmapFilterMode.asStateFlow()
 
+    private val _visibleHeatmapBands = MutableStateFlow(RadarBandFilterGroup.ALL_BANDS)
+    val visibleHeatmapBands: StateFlow<Set<RadarBand>> = _visibleHeatmapBands.asStateFlow()
+
+    private val _instantMuteUntilMs = MutableStateFlow<Long?>(null)
+    val instantMuteUntilMs: StateFlow<Long?> = _instantMuteUntilMs.asStateFlow()
+
     private val _activeAlertSuppressionReason = MutableStateFlow<String?>(null)
     val activeAlertSuppressionReason: StateFlow<String?> = _activeAlertSuppressionReason.asStateFlow()
 
@@ -226,6 +233,9 @@ object RadarAppState {
     var onReportTrapRequested: ((SabreAlertType) -> Unit)? = null
     var onAiTagEncountersRequested: (() -> Unit)? = null
     var onRefreshAircraftRequested: (() -> Unit)? = null
+    var onSilenceAudioRequested: (() -> Unit)? = null
+
+    const val INSTANT_MUTE_DURATION_MS = 60_000L
 
     fun setServiceRunning(running: Boolean) {
         _serviceRunning.value = running
@@ -268,6 +278,66 @@ object RadarAppState {
 
     fun updateHeatmapFilterMode(mode: HeatmapFilterMode) {
         _heatmapFilterMode.value = mode
+    }
+
+    fun setVisibleHeatmapBands(bands: Set<RadarBand>) {
+        _visibleHeatmapBands.value = bands
+    }
+
+    fun toggleHeatmapBand(band: RadarBand) {
+        _visibleHeatmapBands.update { current ->
+            if (band in current) current - band else current + band
+        }
+    }
+
+    fun toggleHeatmapBandGroup(group: RadarBandFilterGroup) {
+        _visibleHeatmapBands.update { current ->
+            val allPresent = group.bands.all { it in current }
+            if (allPresent) current - group.bands else current + group.bands
+        }
+    }
+
+    fun activateInstantMute(
+        durationMs: Long = INSTANT_MUTE_DURATION_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val safeDuration = durationMs.coerceAtLeast(1_000L)
+        val deadline = nowMs + safeDuration
+        _instantMuteUntilMs.value = deadline
+        onSilenceAudioRequested?.invoke()
+        val connState = _unidenConnectionState.value
+        if (connState is UnidenConnectionState.Connected && !connState.isMuted && !_r8Muted.value) {
+            onMuteR8Requested?.invoke()
+        }
+        appendLog("MUTE", "Instant Mute engaged for ${safeDuration / 1000L}s")
+        return deadline
+    }
+
+    fun cancelInstantMute() {
+        val prev = _instantMuteUntilMs.getAndUpdate { null }
+        if (prev != null) {
+            appendLog("MUTE", "Instant Mute ended — radar audio restored")
+        }
+    }
+
+    fun isInstantMuteActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val deadline = _instantMuteUntilMs.value ?: return false
+        return if (nowMs < deadline) {
+            true
+        } else {
+            _instantMuteUntilMs.compareAndSet(deadline, null)
+            false
+        }
+    }
+
+    fun remainingInstantMuteSeconds(nowMs: Long = System.currentTimeMillis()): Int {
+        val deadline = _instantMuteUntilMs.value ?: return 0
+        val remainingMs = deadline - nowMs
+        if (remainingMs <= 0L) {
+            _instantMuteUntilMs.compareAndSet(deadline, null)
+            return 0
+        }
+        return ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
     }
 
     fun updateAircraftTargets(targets: List<AircraftTarget>) {
@@ -644,6 +714,9 @@ object RadarAppState {
         _tripCompletedLiveData.postValue(false)
         _shouldExitApp.value = false
         _activeDestination.value = null
+        _instantMuteUntilMs.value = null
+        _visibleHeatmapBands.value = RadarBandFilterGroup.ALL_BANDS
+        _heatmapFilterMode.value = HeatmapFilterMode.ALL
     }
 
     fun triggerSabrePollNow() {

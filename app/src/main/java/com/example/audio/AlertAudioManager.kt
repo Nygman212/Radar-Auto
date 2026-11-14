@@ -124,6 +124,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun shouldAnnounceRadar(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (RadarAppState.isInstantMuteActive(nowMs)) return false
         val key = "${alert.band.name}_${alert.frequencyGhz?.let { String.format(Locale.US, "%.2f", it) } ?: "any"}"
         val last = announcedRadarKeys[key] ?: 0L
         return if (nowMs - last > RADAR_COOLDOWN_MS) {
@@ -145,7 +146,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun speakRadarAlert(alert: UnidenAlert) {
-        if (alert.isMuted) return
+        if (alert.isMuted || RadarAppState.isInstantMuteActive()) return
         speak(formatRadarSpeech(alert), queueFlush = true)
     }
 
@@ -155,6 +156,21 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
     fun speakTestAlert() {
         speak("Radar HUD audio ducking active. Ka band 34.7 ahead.", queueFlush = true)
+    }
+
+    /**
+     * Immediately stops active TTS playback and drains queued speech (used by 60s Instant Mute).
+     */
+    fun silenceRadarSpeech() {
+        synchronized(pendingQueue) {
+            pendingQueue.forEach { it.onComplete?.invoke() }
+            pendingQueue.clear()
+        }
+        activeUtteranceIds.clear()
+        utteranceCallbacks.values.forEach { it.invoke() }
+        utteranceCallbacks.clear()
+        runCatching { tts?.stop() }
+        abandonFocus()
     }
 
     fun speak(message: String, queueFlush: Boolean = false, onComplete: (() -> Unit)? = null) {

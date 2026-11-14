@@ -136,6 +136,7 @@ class RadarForegroundService : Service() {
     private var speedLimitJob: Job? = null
     private var aiTaggingJob: Job? = null
     private var encounterFlushJob: Job? = null
+    private var instantMuteTimerJob: Job? = null
     private var lastAutoThreatSummaryMs: Long = 0L
     private var isShuttingDown = false
     private var carConnection: CarConnection? = null
@@ -230,6 +231,7 @@ class RadarForegroundService : Service() {
                 conn.type.observeForever(carConnectionObserver)
             }
         }
+        startInstantMuteExpiryWatcher()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -364,6 +366,26 @@ class RadarForegroundService : Service() {
         }
         RadarAppState.onRefreshAircraftRequested = {
             serviceScope.launch { refreshAircraftOnce() }
+        }
+        RadarAppState.onSilenceAudioRequested = {
+            audioManager.silenceRadarSpeech()
+        }
+    }
+
+    private fun startInstantMuteExpiryWatcher() {
+        instantMuteTimerJob?.cancel()
+        instantMuteTimerJob = serviceScope.launch {
+            RadarAppState.instantMuteUntilMs.collect { deadlineMs ->
+                if (deadlineMs != null) {
+                    val waitMs = deadlineMs - System.currentTimeMillis()
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                    if (RadarAppState.instantMuteUntilMs.value == deadlineMs) {
+                        RadarAppState.cancelInstantMute()
+                    }
+                }
+            }
         }
     }
 
@@ -550,6 +572,7 @@ class RadarForegroundService : Service() {
         }
         val bogeyCount = RadarSignalIntelligence.countActiveBogeys(recentBogeyWindow.toList(), nowMs)
 
+        val instantMuteActive = RadarAppState.isInstantMuteActive(nowMs)
         val suppression = LockoutEngine.evaluateSuppression(
             alert = alert,
             location = loc,
@@ -558,10 +581,17 @@ class RadarForegroundService : Service() {
             settings = settings,
             lockouts = cachedLockoutRules
         )
+        val effectiveSuppressionReason = if (instantMuteActive) {
+            "Instant Mute (${RadarAppState.remainingInstantMuteSeconds(nowMs)}s)"
+        } else {
+            suppression.reason
+        }
+        val muteAudio = instantMuteActive || suppression.shouldMuteAudio
+
         RadarAppState.updateRfIntelligence(
             bogeys = bogeyCount,
             instantOn = isIoJump || alert.band == RadarBand.POP,
-            suppressionReason = suppression.reason
+            suppressionReason = effectiveSuppressionReason
         )
 
         if (suppression.matchedLockout != null && !alert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
@@ -578,14 +608,14 @@ class RadarForegroundService : Service() {
         val subtitle = buildString {
             append("Signal $barsText")
             if (gunHint != null) append(" • $gunHint")
-            if (suppression.reason != null) {
-                append(" • ${suppression.reason}")
+            if (effectiveSuppressionReason != null) {
+                append(" • $effectiveSuppressionReason")
             } else {
                 append(if (alert.isMuted) " • Muted" else " • Active Threat")
             }
         }
 
-        if (!suppression.shouldMuteAudio) {
+        if (!muteAudio) {
             RadarAppState.postThreatBanner(
                 ThreatBanner(
                     id = alert.id,
@@ -595,13 +625,13 @@ class RadarForegroundService : Service() {
                     isCritical = alert.signalBars >= 5 || alert.band.name == "LASER" || isIoJump
                 )
             )
-            if (audioManager.shouldAnnounceRadar(alert)) {
+            if (audioManager.shouldAnnounceRadar(alert, nowMs)) {
                 audioManager.speakRadarAlert(alert)
                 RadarAppState.appendLog("R8 HIT", "$title ($barsText)", isWarning = true)
             }
         }
 
-        if (!suppression.shouldMuteAudio &&
+        if (!muteAudio &&
             UnidenThreatSummaryService.shouldAutoTrigger(
                 alert = alert,
                 nowMs = nowMs,
@@ -867,6 +897,7 @@ class RadarForegroundService : Service() {
         aircraftPollingJob?.cancel()
         aiTaggingJob?.cancel()
         encounterFlushJob?.cancel()
+        instantMuteTimerJob?.cancel()
         runCatching { roadSnappedProvider?.removeLocationListener(roadSnappedListener) }
         runCatching { fusedLocationClient.removeLocationUpdates(fusedLocationCallback) }
         runCatching { carConnection?.type?.removeObserver(carConnectionObserver) }
@@ -894,6 +925,7 @@ class RadarForegroundService : Service() {
         RadarAppState.onReportTrapRequested = null
         RadarAppState.onAiTagEncountersRequested = null
         RadarAppState.onRefreshAircraftRequested = null
+        RadarAppState.onSilenceAudioRequested = null
         voiceCoordinator.destroy()
         bleManager.stopBleScan()
         bleManager.disconnect()

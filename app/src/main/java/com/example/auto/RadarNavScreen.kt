@@ -164,9 +164,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         screenScope.launch {
             combine(
                 encounterStore.encountersFlow,
-                RadarAppState.heatmapFilterMode
-            ) { list, mode ->
-                val filtered = HeatmapClusterEngine.filterEncounters(list, mode)
+                RadarAppState.heatmapFilterMode,
+                RadarAppState.visibleHeatmapBands
+            ) { list, mode, bands ->
+                val filtered = HeatmapClusterEngine.filterEncounters(list, mode, bands)
                 val clusters = HeatmapClusterEngine.buildClusters(filtered).take(15)
                 filtered to clusters
             }

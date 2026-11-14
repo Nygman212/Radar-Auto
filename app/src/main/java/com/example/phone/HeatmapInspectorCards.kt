@@ -47,6 +47,7 @@ import com.example.state.AircraftTarget
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapFilterMode
 import com.example.state.RadarBand
+import com.example.state.RadarBandFilterGroup
 import com.example.state.RadarHudSettings
 import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitCardElevated
@@ -79,7 +80,10 @@ fun MapLayersControlCard(
     onToggleAircraft: () -> Unit,
     onSelectHeatmapFilter: (HeatmapFilterMode) -> Unit,
     onAiTagEncounters: () -> Unit,
-    onSelectCluster: (HeatMapCluster) -> Unit
+    onSelectCluster: (HeatMapCluster) -> Unit,
+    visibleBands: Set<RadarBand> = RadarBandFilterGroup.ALL_BANDS,
+    onToggleBandGroup: (RadarBandFilterGroup) -> Unit = {},
+    onSetVisibleBands: (Set<RadarBand>) -> Unit = {}
 ) {
     val orbitCount = remember(aircraftTargets) {
         aircraftTargets.count { it.isLikelyLawEnforcementOrbit }
@@ -225,6 +229,12 @@ fun MapLayersControlCard(
                     horizontalSpacing = 8.dp,
                     verticalSpacing = 6.dp
                 ) {
+                    RadarBandFilterMenuButton(
+                        visibleBands = visibleBands,
+                        onToggleBandGroup = onToggleBandGroup,
+                        onSetVisibleBands = onSetVisibleBands,
+                        buttonTestTag = "layers_band_filter_button"
+                    )
                     HeatmapFilterMode.entries.forEach { mode ->
                         val selected = heatmapFilterMode == mode
                         FilterChip(

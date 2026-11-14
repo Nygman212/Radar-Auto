@@ -252,6 +252,27 @@ enum class HeatmapFilterMode(val label: String) {
     FALSE_BSM("BSM / Fixed")
 }
 
+enum class RadarBandFilterGroup(
+    val label: String,
+    val bands: Set<RadarBand>
+) {
+    KA_BAND("Ka-Band", setOf(RadarBand.KA)),
+    K_BAND("K-Band", setOf(RadarBand.K)),
+    LASER("Laser", setOf(RadarBand.LASER)),
+    MRCD_POP("MRCD / POP", setOf(RadarBand.MRCD, RadarBand.POP)),
+    X_OTHER("X / Other", setOf(RadarBand.X, RadarBand.UNKNOWN));
+
+    companion object {
+        val ALL_BANDS: Set<RadarBand> = RadarBand.entries.toSet()
+        val THREAT_BANDS: Set<RadarBand> = setOf(
+            RadarBand.KA,
+            RadarBand.LASER,
+            RadarBand.MRCD,
+            RadarBand.POP
+        )
+    }
+}
+
 data class AlertEncounter(
     val id: String,
     val lat: Double,

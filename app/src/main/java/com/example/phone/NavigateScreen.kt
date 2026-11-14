@@ -87,6 +87,7 @@ import com.example.state.HeatMapCluster
 import com.example.state.NavSdkStatus
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarBandFilterGroup
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
@@ -139,6 +140,9 @@ fun NavigateScreen(
     val filteredHeatmapEncounters by viewModel.filteredHeatmapEncounters.collectAsStateWithLifecycle()
     val heatmapClusters by viewModel.heatmapClusters.collectAsStateWithLifecycle()
     val heatmapFilterMode by viewModel.heatmapFilterMode.collectAsStateWithLifecycle()
+    val visibleHeatmapBands by viewModel.visibleHeatmapBands.collectAsStateWithLifecycle()
+    val chartTimeWindow by viewModel.chartTimeWindow.collectAsStateWithLifecycle()
+    val radarFrequencySeries by viewModel.radarFrequencySeries.collectAsStateWithLifecycle()
     val aircraftTargets by viewModel.aircraftTargets.collectAsStateWithLifecycle()
     val isTaggingEncounters by viewModel.isTaggingEncounters.collectAsStateWithLifecycle()
     val speedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
@@ -165,7 +169,7 @@ fun NavigateScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
@@ -273,6 +277,7 @@ fun NavigateScreen(
                     heatmapClusters = heatmapClusters,
                     selectedCluster = selectedCluster,
                     aircraftTargets = aircraftTargets,
+                    visibleBands = visibleHeatmapBands,
                     showHeatmap = settings.showHeatmapLayer,
                     showWeatherRadar = settings.showWeatherRadarLayer,
                     showAircraft = settings.showAircraftLayer,
@@ -285,7 +290,9 @@ fun NavigateScreen(
                     isMuted = r8Muted,
                     onClusterSelected = { cluster ->
                         selectedClusterId = cluster.id
-                    }
+                    },
+                    onToggleBandGroup = { group -> viewModel.toggleHeatmapBandGroup(group) },
+                    onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) }
                 )
             }
         }
@@ -319,7 +326,18 @@ fun NavigateScreen(
                 },
                 onSelectCluster = { cluster ->
                     selectedClusterId = if (selectedClusterId == cluster.id) null else cluster.id
-                }
+                },
+                visibleBands = visibleHeatmapBands,
+                onToggleBandGroup = { group -> viewModel.toggleHeatmapBandGroup(group) },
+                onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) }
+            )
+        }
+
+        item {
+            RadarFrequencyChartCard(
+                series = radarFrequencySeries,
+                selectedWindow = chartTimeWindow,
+                onSelectWindow = { window -> viewModel.setChartTimeWindow(window) }
             )
         }
 
@@ -652,6 +670,7 @@ private fun LiveNavigationMapCard(
     heatmapClusters: List<HeatMapCluster>,
     selectedCluster: HeatMapCluster?,
     aircraftTargets: List<AircraftTarget>,
+    visibleBands: Set<RadarBand>,
     showHeatmap: Boolean,
     showWeatherRadar: Boolean,
     showAircraft: Boolean,
@@ -662,7 +681,9 @@ private fun LiveNavigationMapCard(
     activeRadar: UnidenAlert?,
     unidenState: UnidenConnectionState,
     isMuted: Boolean,
-    onClusterSelected: (HeatMapCluster) -> Unit
+    onClusterSelected: (HeatMapCluster) -> Unit,
+    onToggleBandGroup: (RadarBandFilterGroup) -> Unit,
+    onSetVisibleBands: (Set<RadarBand>) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -976,8 +997,17 @@ private fun LiveNavigationMapCard(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                RadarBandFilterMenuButton(
+                    visibleBands = visibleBands,
+                    onToggleBandGroup = onToggleBandGroup,
+                    onSetVisibleBands = onSetVisibleBands,
+                    buttonTestTag = "map_band_filter_button",
+                    compactOverlay = true
+                )
+
                 if (isFocusedOnCluster && hasLocationPermission) {
                     Surface(
                         shape = CircleShape,

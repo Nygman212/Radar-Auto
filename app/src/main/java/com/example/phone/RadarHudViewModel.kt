@@ -13,7 +13,10 @@ import com.example.ai.DriveThreatBrief
 import com.example.ai.RadarAiRepository
 import com.example.audio.AlertAudioManager
 import com.example.heatmap.AlertEncounterStore
+import com.example.heatmap.ChartTimeWindow
 import com.example.heatmap.HeatmapClusterEngine
+import com.example.heatmap.RadarFrequencyChartEngine
+import com.example.heatmap.RadarFrequencySeries
 import com.example.lockout.LockoutEngine
 import com.example.lockout.LockoutStore
 import com.example.overlays.MapOverlaysRepository
@@ -27,6 +30,8 @@ import com.example.state.GeoLockoutRule
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapFilterMode
 import com.example.state.RadarAppState
+import com.example.state.RadarBand
+import com.example.state.RadarBandFilterGroup
 import com.example.state.RadarHudSettings
 import com.example.state.RecentDestinationsStore
 import com.example.state.RouteDestination
@@ -48,9 +53,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
@@ -149,6 +156,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val r8ThreatSummaryState = RadarAppState.r8ThreatSummaryState
     val routeSegments = RadarAppState.routeSegments
     val heatmapFilterMode = RadarAppState.heatmapFilterMode
+    val visibleHeatmapBands = RadarAppState.visibleHeatmapBands
+    val instantMuteUntilMs = RadarAppState.instantMuteUntilMs
     val activeBogeyCount = RadarAppState.activeBogeyCount
     val activeInstantOn = RadarAppState.activeInstantOn
     val activeAlertSuppressionReason = RadarAppState.activeAlertSuppressionReason
@@ -160,8 +169,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     val filteredHeatmapEncounters: StateFlow<List<AlertEncounter>> =
-        combine(alertEncounters, heatmapFilterMode) { list, mode ->
-            HeatmapClusterEngine.filterEncounters(list, mode)
+        combine(alertEncounters, heatmapFilterMode, visibleHeatmapBands) { list, mode, bands ->
+            HeatmapClusterEngine.filterEncounters(list, mode, bands)
         }
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
@@ -173,6 +182,53 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    private val _chartTimeWindow = MutableStateFlow(ChartTimeWindow.LAST_24H)
+    val chartTimeWindow: StateFlow<ChartTimeWindow> = _chartTimeWindow.asStateFlow()
+
+    val radarFrequencySeries: StateFlow<RadarFrequencySeries> =
+        combine(
+            alertEncounters,
+            recentR8Telemetry,
+            _chartTimeWindow,
+            visibleHeatmapBands
+        ) { encounters, telemetry, window, bands ->
+            RadarFrequencyChartEngine.buildSeries(
+                encounters = encounters,
+                recentTelemetry = telemetry,
+                window = window,
+                visibleBands = bands
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5_000L),
+                RadarFrequencyChartEngine.buildSeries(emptyList(), emptyList(), ChartTimeWindow.LAST_24H)
+            )
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val instantMuteRemainingSec: StateFlow<Int> =
+        instantMuteUntilMs.transformLatest { deadlineMs ->
+            if (deadlineMs == null) {
+                emit(0)
+            } else {
+                while (true) {
+                    val remaining = RadarAppState.remainingInstantMuteSeconds()
+                    emit(remaining)
+                    if (remaining <= 0) {
+                        RadarAppState.cancelInstantMute()
+                        break
+                    }
+                    val msUntilNextSec = ((deadlineMs - System.currentTimeMillis()) % 1_000L)
+                        .let { rem -> if (rem <= 20L) 250L else rem.coerceAtMost(500L) }
+                    delay(msUntilNextSec)
+                }
+            }
+        }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 0)
 
     val lockoutRules: StateFlow<List<GeoLockoutRule>> = lockoutStore.lockoutsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
@@ -553,6 +609,27 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun setHeatmapFilterMode(mode: HeatmapFilterMode) {
         RadarAppState.updateHeatmapFilterMode(mode)
+    }
+
+    fun toggleHeatmapBandGroup(group: RadarBandFilterGroup) {
+        RadarAppState.toggleHeatmapBandGroup(group)
+    }
+
+    fun setVisibleHeatmapBands(bands: Set<RadarBand>) {
+        RadarAppState.setVisibleHeatmapBands(bands)
+    }
+
+    fun setChartTimeWindow(window: ChartTimeWindow) {
+        _chartTimeWindow.value = window
+    }
+
+    fun toggleInstantMute60s() {
+        if (RadarAppState.isInstantMuteActive()) {
+            RadarAppState.cancelInstantMute()
+        } else {
+            audioManager.silenceRadarSpeech()
+            RadarAppState.activateInstantMute(RadarAppState.INSTANT_MUTE_DURATION_MS)
+        }
     }
 
     fun tagEncountersWithAi() {
