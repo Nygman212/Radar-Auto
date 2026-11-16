@@ -22,7 +22,6 @@ import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import com.example.voice.VoiceCommandParser
 import com.example.voice.VoiceIntent
-import com.google.android.gms.maps.model.TileProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -180,7 +179,7 @@ class HeatmapLockoutAndParityTest {
     @Test
     fun `RadarHeatmapTileProvider generates valid PNG tile bytes for populated tile coordinates`() {
         val provider = RadarHeatmapTileProvider()
-        assertEquals(TileProvider.NO_TILE, provider.getTile(0, 0, 10))
+        assertEquals(RadarHeatmapTileProvider.NO_TILE, provider.getTile(0, 0, 10))
 
         val lat = 34.0500
         val lng = -118.2500
@@ -203,10 +202,11 @@ class HeatmapLockoutAndParityTest {
         val tileY = (wy * n).toInt()
 
         val tile = provider.getTile(tileX, tileY, zoom)
+        assertNotNull(tile)
+        tile!!
         assertEquals(256, tile.width)
         assertEquals(256, tile.height)
-        assertNotNull(tile.data)
-        assertTrue(tile.data!!.size > 50)
+        assertTrue(tile.data.size > 50)
     }
 
     @Test
@@ -405,7 +405,7 @@ class HeatmapLockoutAndParityTest {
             )
         )
         // Coordinate (0, 0) at zoom 12 is far in the North Atlantic, zero overlap
-        assertEquals(TileProvider.NO_TILE, provider.getTile(0, 0, 12))
+        assertEquals(RadarHeatmapTileProvider.NO_TILE, provider.getTile(0, 0, 12))
     }
 
     @Test
@@ -448,7 +448,8 @@ class HeatmapLockoutAndParityTest {
         val n = 1 shl zoom
         val (wx, wy) = RadarHeatmapTileProvider.latLngToWorldFraction(lat, lng)
         val tile = provider.getTile((wx * n).toInt(), (wy * n).toInt(), zoom)
-        val bytes = tile.data!!
+        assertNotNull(tile)
+        val bytes = tile!!.data
         assertTrue(bytes.size > 8)
         // PNG magic header check
         assertEquals(0x89.toByte(), bytes[0])
@@ -484,13 +485,13 @@ class HeatmapLockoutAndParityTest {
         }
 
         val provider = RadarHeatmapTileProvider(encounters)
-        assertEquals(TileProvider.NO_TILE, provider.getTile(0, 0, 2))
-        assertEquals(TileProvider.NO_TILE, provider.getTile(0, 0, 21))
-        assertEquals(TileProvider.NO_TILE, provider.getTile(0, -1, 10))
+        assertEquals(RadarHeatmapTileProvider.NO_TILE, provider.getTile(0, 0, 2))
+        assertEquals(RadarHeatmapTileProvider.NO_TILE, provider.getTile(0, 0, 21))
+        assertEquals(RadarHeatmapTileProvider.NO_TILE, provider.getTile(0, -1, 10))
 
         // Antimeridian wrap check for x coordinate (-1 wraps to n-1)
         val wrappedCheck = provider.getTile(-1, 512, 10)
-        assertEquals(TileProvider.NO_TILE, wrappedCheck)
+        assertEquals(RadarHeatmapTileProvider.NO_TILE, wrappedCheck)
 
         // Multi-threaded concurrent stress across 8 threads
         val zoom = 12
@@ -508,8 +509,8 @@ class HeatmapLockoutAndParityTest {
                         val tx = baseX + (tIdx % 3) - 1
                         val ty = baseY + (step % 3) - 1
                         val tile = provider.getTile(tx, ty, zoom)
-                        if (tile !== TileProvider.NO_TILE) {
-                            val data = tile.data!!
+                        if (tile != null) {
+                            val data = tile.data
                             if (data[0] != 0x89.toByte() || data[1] != 0x50.toByte()) {
                                 throw AssertionError("Invalid PNG header from thread $tIdx")
                             }
@@ -517,7 +518,7 @@ class HeatmapLockoutAndParityTest {
                         }
                         // Verify dirty-buffer reset leaves remote tiles clean as NO_TILE
                         val remote = provider.getTile(0, 0, zoom)
-                        if (remote !== TileProvider.NO_TILE) {
+                        if (remote !== RadarHeatmapTileProvider.NO_TILE) {
                             throw AssertionError("Expected NO_TILE for remote tile on thread $tIdx")
                         }
                     }

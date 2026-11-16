@@ -144,7 +144,7 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
 
-        // Attempt Navigation SDK initialization on phone screen (shows Google ToS on first run)
+        // Initialize zero-key OpenMaps (OSM + OSRM) routing engine immediately
         NavigatorHolder.initializeWithActivity(this)
 
         setContent {

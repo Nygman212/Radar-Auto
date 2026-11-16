@@ -1,16 +1,21 @@
 package com.example.auto
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Presentation
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.location.Location
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -44,11 +49,14 @@ import androidx.lifecycle.LifecycleOwner
 import com.example.R
 import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.HeatmapClusterEngine
+import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.overlays.MapOverlaysRepository
 import com.example.service.NavigatorHolder
 import com.example.state.AlertEncounter
 import com.example.state.HeatMapCluster
+import com.example.state.LatLngPoint
+import com.example.state.NavStepPreview
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
@@ -58,20 +66,6 @@ import com.example.state.ThreatSummaryStatus
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.voice.VoiceListeningState
-import com.google.android.gms.maps.GoogleMap
-import com.google.android.gms.maps.model.BitmapDescriptorFactory
-import com.google.android.gms.maps.model.Circle
-import com.google.android.gms.maps.model.CircleOptions
-import com.google.android.gms.maps.model.LatLng
-import com.google.android.gms.maps.model.Marker
-import com.google.android.gms.maps.model.MarkerOptions
-import com.google.android.gms.maps.model.Polyline
-import com.google.android.gms.maps.model.PolylineOptions
-import com.google.android.gms.maps.model.TileOverlay
-import com.google.android.gms.maps.model.TileOverlayOptions
-import com.google.android.libraries.mapsplatform.turnbyturn.model.NavInfo
-import com.google.android.libraries.navigation.NavigationViewForAuto
-import com.google.android.libraries.navigation.RouteSegment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -80,13 +74,20 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polygon
+import org.osmdroid.views.overlay.Polyline
+import org.osmdroid.views.overlay.TilesOverlay
 import java.time.ZonedDateTime
 import java.util.Locale
 
 /**
- * Primary Android Auto Screen combining NavigationViewForAuto rendered onto a VirtualDisplay,
- * a live dark-glass Radar & Telemetry HUD overlay respecting SurfaceCallback stableArea,
- * SABRE road alert markers on GoogleMap, TurnByTurn RoutingInfo + TravelEstimate,
+ * Primary Android Auto Screen rendering an OpenMaps (osmdroid) canvas onto a VirtualDisplay,
+ * paired with a live dark-glass Radar & Telemetry HUD overlay respecting SurfaceCallback stableArea,
+ * SABRE road alert markers, Heatmap + NEXRAD layers, OSRM RoutingInfo + TravelEstimate,
  * and non-blocking AppManager heads-up Alerts.
  */
 class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallback {
@@ -96,15 +97,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     private var virtualDisplay: VirtualDisplay? = null
     private var presentation: Presentation? = null
-    private var navView: NavigationViewForAuto? = null
-    private var googleMap: GoogleMap? = null
+    private var osmMapView: MapView? = null
     private val sabreMarkers = mutableListOf<Marker>()
-    private val clusterCircles = mutableListOf<Circle>()
+    private val clusterPolygons = mutableListOf<Polygon>()
     private var corridorPolyline: Polyline? = null
+    private var vehicleMarker: Marker? = null
     private val heatmapTileProvider = RadarHeatmapTileProvider()
-    private var heatmapTileOverlay: TileOverlay? = null
-    private val weatherTileProvider = MapOverlaysRepository.createNexradTileProvider()
-    private var weatherTileOverlay: TileOverlay? = null
+    private val heatmapOverlay = HeatmapOsmdroidOverlay(heatmapTileProvider)
+    private var weatherTileOverlay: TilesOverlay? = null
 
     private var hudContainer: LinearLayout? = null
     private var hudGaugeView: HudSpeedRadarGaugeView? = null
@@ -114,20 +114,20 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var surfaceWidth = 0
     private var surfaceHeight = 0
 
-    private var navInfo: NavInfo? = null
+    private var navStepPreview: NavStepPreview? = RadarAppState.navStepPreview.value
     private var activeRadar: UnidenAlert? = RadarAppState.activeRadarAlert.value
     private var unidenState: UnidenConnectionState = RadarAppState.unidenConnectionState.value
     private var speedMph: Double = RadarAppState.currentSpeedMph.value
     private var speedLimitMph: Int? = RadarAppState.speedLimitMph.value
     private var aheadAlerts: List<RoadAlert> = RadarAppState.filteredSabreAlerts.value
     private var rawAlerts: List<RoadAlert> = RadarAppState.rawSabreAlerts.value
-    private var routeSegments: List<RouteSegment> = RadarAppState.routeSegments.value
+    private var routePoints: List<LatLngPoint> = RadarAppState.routePoints.value
     private var filteredEncounters: List<AlertEncounter> = emptyList()
     private var hotspotClusters: List<HeatMapCluster> = emptyList()
     private var lastRenderedEncounters: List<AlertEncounter>? = null
     private var lastRenderedClusters: List<HeatMapCluster>? = null
     private var lastRenderedHeatmapEnabled: Boolean? = null
-    private var lastRenderedRouteSegments: List<RouteSegment>? = null
+    private var lastRenderedRoutePoints: List<LatLngPoint>? = null
     private var lastRenderedAheadAlerts: List<RoadAlert>? = null
     private var lastRenderedRawAlerts: List<RoadAlert>? = null
     private var voiceState: VoiceListeningState = RadarAppState.voiceState.value
@@ -186,9 +186,16 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             }
         }
         screenScope.launch {
-            RadarAppState.routeSegments.collect { segments ->
-                routeSegments = segments
+            RadarAppState.routePoints.collect { points ->
+                routePoints = points
                 renderRouteCorridor()
+            }
+        }
+        screenScope.launch {
+            RadarAppState.currentLocation.collect { loc ->
+                if (loc != null) {
+                    updateVehiclePosition(loc)
+                }
             }
         }
         screenScope.launch {
@@ -197,8 +204,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             }
         }
 
-        RadarAppState.navInfoLiveData.observe(this) { info ->
-            navInfo = info
+        RadarAppState.navStepPreviewLiveData.observe(this) { preview ->
+            navStepPreview = preview
             invalidate()
         }
         RadarAppState.activeThreatEvent.observe(this) { threat ->
@@ -277,7 +284,6 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
     }
 
-    @SuppressLint("MissingPermission")
     override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
         val surface = surfaceContainer.surface ?: return
         if (surfaceContainer.width <= 0 || surfaceContainer.height <= 0) return
@@ -298,10 +304,22 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
         presentation = Presentation(carContext, virtualDisplay!!.display).apply {
             val root = FrameLayout(carContext)
-            val mapNavView = NavigationViewForAuto(carContext)
-            navView = mapNavView
+            val mapView = MapView(carContext).apply {
+                setMultiTouchControls(false)
+                zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+                isTilesScaledToDpi = true
+                minZoomLevel = 3.0
+                maxZoomLevel = 19.0
+                controller.setZoom(14.5)
+                val initialLoc = RadarAppState.currentLocation.value
+                controller.setCenter(
+                    if (initialLoc != null) GeoPoint(initialLoc.latitude, initialLoc.longitude)
+                    else GeoPoint(34.0522, -118.2437)
+                )
+            }
+            osmMapView = mapView
             root.addView(
-                mapNavView,
+                mapView,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -313,42 +331,27 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             root.addView(overlay, buildOverlayLayoutParams())
             setContentView(root)
 
-            mapNavView.onCreate(null)
-            mapNavView.onStart()
-            mapNavView.onResume()
-            mapNavView.getMapAsync { map ->
-                googleMap = map.apply {
-                    isTrafficEnabled = true
-                    runCatching {
-                        isMyLocationEnabled = true
-                        followMyLocation(GoogleMap.CameraPerspective.TILTED)
-                    }
-                }
-                lastAppliedDarkTheme = null
-                lastRenderedEncounters = null
-                lastRenderedClusters = null
-                lastRenderedHeatmapEnabled = null
-                lastRenderedRouteSegments = null
-                lastRenderedAheadAlerts = null
-                lastRenderedRawAlerts = null
-                applyAutomaticMapStyle()
-                renderRouteCorridor()
-                renderSabreMarkers()
-                renderMapOverlays()
-            }
+            mapView.onResume()
+            lastAppliedDarkTheme = null
+            lastRenderedEncounters = null
+            lastRenderedClusters = null
+            lastRenderedHeatmapEnabled = null
+            lastRenderedRoutePoints = null
+            lastRenderedAheadAlerts = null
+            lastRenderedRawAlerts = null
+            applyAutomaticMapStyle()
+            renderRouteCorridor()
+            renderSabreMarkers()
+            renderMapOverlays()
+            RadarAppState.currentLocation.value?.let { updateVehiclePosition(it) }
+
             show()
             updateHudOverlay()
         }
     }
 
     override fun onVisibleAreaChanged(visibleArea: Rect) {
-        // Keep map padding synchronized with Car App Library visible area if GoogleMap is ready
-        googleMap?.setPadding(
-            visibleArea.left,
-            visibleArea.top,
-            (surfaceWidth - visibleArea.right).coerceAtLeast(0),
-            (surfaceHeight - visibleArea.bottom).coerceAtLeast(0)
-        )
+        // Stable overlay padding handles HUD placement inside Car App visible area
     }
 
     override fun onStableAreaChanged(stableArea: Rect) {
@@ -359,6 +362,25 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     override fun onSurfaceDestroyed(surfaceContainer: SurfaceContainer) {
         releaseSurfaceResources()
+    }
+
+    private fun updateVehiclePosition(location: Location) {
+        val map = osmMapView ?: return
+        val geo = GeoPoint(location.latitude, location.longitude)
+        val marker = vehicleMarker ?: Marker(map).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            icon = createCircleDrawable(Color.rgb(0, 230, 118), Color.WHITE, 26)
+            vehicleMarker = this
+        }
+        marker.position = geo
+        if (location.hasBearing()) {
+            marker.rotation = -location.bearing
+        }
+        if (!map.overlays.contains(marker)) {
+            map.overlays.add(marker)
+        }
+        map.controller.animateTo(geo)
+        map.invalidate()
     }
 
     private fun buildOverlayLayoutParams(): FrameLayout.LayoutParams {
@@ -439,7 +461,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     private fun applyAutomaticMapStyle() {
-        val map = googleMap ?: return
+        val map = osmMapView ?: return
         val decision = MapThemeResolver.resolve(
             mode = RadarAppState.settings.value.mapStyleMode,
             carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value
@@ -448,13 +470,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         lastAppliedDarkTheme = decision.isDark
 
         runCatching {
-            map.setMapStyle(
-                if (decision.isDark) MapThemeResolver.darkMapStyleOptions() else null
-            )
+            map.setTileSource(MapThemeResolver.osmTileSource(decision.isDark))
+            map.invalidate()
         }
         RadarAppState.appendLog(
             "MAP THEME",
-            "Switched Auto map to ${if (decision.isDark) "Dark" else "Light"} (${decision.reason})"
+            "Switched Auto OpenMaps to ${if (decision.isDark) "Dark" else "Light"} (${decision.reason})"
         )
     }
 
@@ -524,35 +545,30 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     private fun releaseSurfaceResources() {
-        heatmapTileOverlay?.remove()
-        heatmapTileOverlay = null
-        weatherTileOverlay?.remove()
+        osmMapView?.overlays?.clear()
         weatherTileOverlay = null
-        corridorPolyline?.remove()
         corridorPolyline = null
-        clusterCircles.forEach { it.remove() }
-        clusterCircles.clear()
+        vehicleMarker = null
+        clusterPolygons.clear()
+        sabreMarkers.clear()
         lastRenderedEncounters = null
         lastRenderedClusters = null
         lastRenderedHeatmapEnabled = null
-        lastRenderedRouteSegments = null
+        lastRenderedRoutePoints = null
         lastRenderedAheadAlerts = null
         lastRenderedRawAlerts = null
-        navView?.apply {
+        osmMapView?.apply {
             runCatching {
                 onPause()
-                onStop()
-                onDestroy()
+                onDetach()
             }
         }
-        navView = null
-        googleMap = null
+        osmMapView = null
         hudContainer = null
         hudGaugeView = null
         hudSabreText = null
         hudVoiceText = null
         lastHudOverlayIsNight = null
-        sabreMarkers.clear()
         runCatching { presentation?.dismiss() }
         presentation = null
         runCatching { virtualDisplay?.release() }
@@ -560,47 +576,44 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     private fun renderRouteCorridor() {
-        val map = googleMap ?: return
-        if (lastRenderedRouteSegments === routeSegments || lastRenderedRouteSegments == routeSegments) return
-        lastRenderedRouteSegments = routeSegments
-        corridorPolyline?.remove()
+        val map = osmMapView ?: return
+        if (lastRenderedRoutePoints === routePoints || lastRenderedRoutePoints == routePoints) return
+        lastRenderedRoutePoints = routePoints
+        corridorPolyline?.let { map.overlays.remove(it) }
         corridorPolyline = null
-        val points = routeSegments.flatMap { it.latLngs }
-        if (points.size >= 2) {
-            corridorPolyline = map.addPolyline(
-                PolylineOptions()
-                    .addAll(points)
-                    .width(14f)
-                    .color(Color.argb(105, 0, 229, 255))
-                    .geodesic(true)
-                    .zIndex(2f)
-            )
+        if (routePoints.size >= 2) {
+            val poly = Polyline(map).apply {
+                setPoints(routePoints.map { GeoPoint(it.lat, it.lng) })
+                outlinePaint.color = Color.argb(180, 0, 229, 255)
+                outlinePaint.strokeWidth = 10f
+            }
+            corridorPolyline = poly
+            map.overlays.add(poly)
         }
+        map.invalidate()
     }
 
     private fun renderMapOverlays() {
-        val map = googleMap ?: return
+        val map = osmMapView ?: return
         val settings = RadarAppState.settings.value
 
         if (settings.showHeatmapLayer && filteredEncounters.isNotEmpty()) {
             val encountersChanged = lastRenderedEncounters !== filteredEncounters &&
                 lastRenderedEncounters != filteredEncounters
-            if (encountersChanged || heatmapTileOverlay == null) {
+            if (encountersChanged || !map.overlays.contains(heatmapOverlay)) {
                 lastRenderedEncounters = filteredEncounters
                 val datasetChanged = heatmapTileProvider.updateEncounters(filteredEncounters)
-                if (heatmapTileOverlay == null) {
-                    heatmapTileOverlay = map.addTileOverlay(
-                        TileOverlayOptions()
-                            .tileProvider(heatmapTileProvider)
-                            .zIndex(1.5f)
-                    )
-                } else if (datasetChanged) {
-                    heatmapTileOverlay?.clearTileCache()
+                heatmapOverlay.isEnabled = true
+                if (!map.overlays.contains(heatmapOverlay)) {
+                    map.overlays.add(heatmapOverlay)
+                }
+                if (datasetChanged) {
+                    heatmapOverlay.invalidateTiles(map)
                 }
             }
-        } else if (heatmapTileOverlay != null || lastRenderedEncounters != null) {
-            heatmapTileOverlay?.remove()
-            heatmapTileOverlay = null
+        } else if (map.overlays.contains(heatmapOverlay) || lastRenderedEncounters != null) {
+            heatmapOverlay.isEnabled = false
+            map.overlays.remove(heatmapOverlay)
             lastRenderedEncounters = null
         }
 
@@ -609,8 +622,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         if (clustersChanged) {
             lastRenderedHeatmapEnabled = settings.showHeatmapLayer
             lastRenderedClusters = hotspotClusters
-            clusterCircles.forEach { it.remove() }
-            clusterCircles.clear()
+            map.overlays.removeAll(clusterPolygons)
+            clusterPolygons.clear()
             if (settings.showHeatmapLayer) {
                 hotspotClusters.forEach { cluster ->
                     val ringArgb = when (cluster.dominantBand) {
@@ -623,72 +636,91 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                         RadarBand.MRCD, RadarBand.POP -> Color.argb(36, 255, 184, 0)
                         else -> Color.argb(32, 0, 229, 255)
                     }
-                    map.addCircle(
-                        CircleOptions()
-                            .center(LatLng(cluster.centerLat, cluster.centerLng))
-                            .radius(260.0)
-                            .strokeWidth(3f)
-                            .strokeColor(ringArgb)
-                            .fillColor(fillArgb)
-                            .zIndex(2.1f)
-                    )?.let { clusterCircles.add(it) }
+                    val circle = Polygon(map).apply {
+                        points = Polygon.pointsAsCircle(
+                            GeoPoint(cluster.centerLat, cluster.centerLng),
+                            260.0
+                        )
+                        outlinePaint.strokeWidth = 3f
+                        outlinePaint.color = ringArgb
+                        fillPaint.color = fillArgb
+                    }
+                    clusterPolygons.add(circle)
+                    map.overlays.add(circle)
                 }
             }
         }
 
         if (settings.showWeatherRadarLayer) {
-            if (weatherTileOverlay == null) {
-                weatherTileOverlay = map.addTileOverlay(
-                    TileOverlayOptions()
-                        .tileProvider(weatherTileProvider)
-                        .transparency(0.45f)
-                        .zIndex(1.0f)
-                )
+            val wx = weatherTileOverlay ?: MapOverlaysRepository.createNexradOsmdroidOverlay(carContext).also {
+                weatherTileOverlay = it
+            }
+            if (!map.overlays.contains(wx)) {
+                map.overlays.add(0, wx)
             }
         } else if (weatherTileOverlay != null) {
-            weatherTileOverlay?.remove()
-            weatherTileOverlay = null
+            weatherTileOverlay?.let { map.overlays.remove(it) }
         }
+        map.invalidate()
     }
 
     private fun renderSabreMarkers() {
-        val map = googleMap ?: return
+        val map = osmMapView ?: return
         val alertsChanged = (lastRenderedAheadAlerts !== aheadAlerts && lastRenderedAheadAlerts != aheadAlerts) ||
             (lastRenderedRawAlerts !== rawAlerts && lastRenderedRawAlerts != rawAlerts)
         if (!alertsChanged) return
         lastRenderedAheadAlerts = aheadAlerts
         lastRenderedRawAlerts = rawAlerts
-        sabreMarkers.forEach { it.remove() }
+        map.overlays.removeAll(sabreMarkers)
         sabreMarkers.clear()
         val aheadIds = aheadAlerts.map { it.id }.toSet()
         aheadAlerts.forEach { alert ->
-            val hue = when (alert.type) {
-                SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> BitmapDescriptorFactory.HUE_AZURE
-                SabreAlertType.ACCIDENT -> BitmapDescriptorFactory.HUE_RED
-                SabreAlertType.CAMERA -> BitmapDescriptorFactory.HUE_VIOLET
-                else -> BitmapDescriptorFactory.HUE_ORANGE
+            val tint = when (alert.type) {
+                SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> Color.rgb(0, 229, 255)
+                SabreAlertType.ACCIDENT -> Color.rgb(255, 59, 92)
+                SabreAlertType.CAMERA -> Color.rgb(168, 85, 247)
+                else -> Color.rgb(255, 184, 0)
             }
-            map.addMarker(
-                MarkerOptions()
-                    .position(LatLng(alert.lat, alert.lng))
-                    .title(alert.label)
-                    .snippet("${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi ahead")
-                    .icon(BitmapDescriptorFactory.defaultMarker(hue))
-                    .alpha(1.0f)
-                    .zIndex(3f)
-            )?.let { sabreMarkers.add(it) }
+            val m = Marker(map).apply {
+                position = GeoPoint(alert.lat, alert.lng)
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                title = alert.label
+                snippet = "${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi ahead"
+                icon = createCircleDrawable(tint, Color.BLACK, 24)
+            }
+            sabreMarkers.add(m)
+            map.overlays.add(m)
         }
         rawAlerts.filterNot { it.id in aheadIds }.forEach { alert ->
-            map.addMarker(
-                MarkerOptions()
-                    .position(LatLng(alert.lat, alert.lng))
-                    .title("${alert.label} (Off Corridor)")
-                    .snippet("${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi away")
-                    .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_BLUE))
-                    .alpha(0.36f)
-                    .zIndex(1f)
-            )?.let { sabreMarkers.add(it) }
+            val m = Marker(map).apply {
+                position = GeoPoint(alert.lat, alert.lng)
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                title = "${alert.label} (Off Corridor)"
+                snippet = "${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi away"
+                alpha = 0.42f
+                icon = createCircleDrawable(Color.rgb(0, 229, 255), Color.DKGRAY, 18)
+            }
+            sabreMarkers.add(m)
+            map.overlays.add(m)
         }
+        map.invalidate()
+    }
+
+    private fun createCircleDrawable(fillArgb: Int, strokeArgb: Int, sizePx: Int): Drawable {
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val r = sizePx * 0.42f
+        val c = sizePx * 0.5f
+        canvas.drawCircle(c, c, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = fillArgb
+            style = Paint.Style.FILL
+        })
+        canvas.drawCircle(c, c, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = strokeArgb
+            style = Paint.Style.STROKE
+            strokeWidth = sizePx * 0.14f
+        })
+        return BitmapDrawable(carContext.resources, bmp)
     }
 
     private fun showCarHeadsUpAlert(threat: ThreatBanner) {
@@ -801,13 +833,13 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         val builder = NavigationTemplate.Builder()
             .setActionStrip(actionStripBuilder.build())
 
-        val currentStep = navInfo?.currentStep
-        if (currentStep != null) {
-            val carStep = Step.Builder(currentStep.fullInstructionText ?: "Proceed")
-                .setRoad(currentStep.fullRoadName ?: "")
+        val step = navStepPreview
+        if (step != null && activeDest != null) {
+            val carStep = Step.Builder(step.instruction)
+                .setRoad(step.roadName)
                 .build()
             val distance = Distance.create(
-                maxOf(0, navInfo?.distanceToCurrentStepMeters ?: 0).toDouble(),
+                maxOf(0, step.distanceMeters).toDouble(),
                 Distance.UNIT_METERS
             )
             builder.setNavigationInfo(
@@ -816,17 +848,15 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     .build()
             )
 
-            val remainingMeters = navInfo?.distanceToFinalDestinationMeters
-            val remainingSec = navInfo?.timeToFinalDestinationSeconds
-            if (remainingMeters != null && remainingSec != null && remainingMeters > 0) {
-                val arrivalTime = ZonedDateTime.now().plusSeconds(remainingSec.toLong())
+            if (step.remainingMeters > 0 && step.remainingSeconds > 0) {
+                val arrivalTime = ZonedDateTime.now().plusSeconds(step.remainingSeconds.toLong())
                 val estDistance = Distance.create(
-                    remainingMeters / 1609.344,
+                    step.remainingMeters / 1609.344,
                     Distance.UNIT_MILES
                 )
                 builder.setDestinationTravelEstimate(
                     TravelEstimate.Builder(estDistance, arrivalTime)
-                        .setRemainingTimeSeconds(remainingSec.toLong())
+                        .setRemainingTimeSeconds(step.remainingSeconds.toLong())
                         .build()
                 )
             }

@@ -59,8 +59,6 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import com.google.android.libraries.navigation.NavigationApi
-import com.google.android.libraries.navigation.RoadSnappedLocationProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -130,7 +128,6 @@ class RadarForegroundService : Service() {
     private var lastHotspotAnnouncedAtMs: Long = 0L
     private var lastSpatialEvalAtMs: Long = 0L
 
-    private var roadSnappedProvider: RoadSnappedLocationProvider? = null
     private var sabrePollingJob: Job? = null
     private var aircraftPollingJob: Job? = null
     private var speedLimitJob: Job? = null
@@ -152,10 +149,6 @@ class RadarForegroundService : Service() {
                 }
             }
         }
-    }
-
-    private val roadSnappedListener = RoadSnappedLocationProvider.LocationListener { location ->
-        handleLocationUpdate(location)
     }
 
     private val fusedLocationCallback = object : LocationCallback() {
@@ -222,6 +215,9 @@ class RadarForegroundService : Service() {
         }
 
         bleManager.refreshPairedDevices()
+        NavigatorHolder.onSimulatedLocationListener = { simLoc ->
+            serviceScope.launch { handleLocationUpdate(simLoc, fromSimulation = true) }
+        }
         startLocationTracking()
         NavigatorHolder.initializeInBackground(application)
         startSabrePollingLoop()
@@ -411,14 +407,6 @@ class RadarForegroundService : Service() {
     private fun startLocationTracking() {
         if (!hasLocationPermission()) return
 
-        if (NavigatorHolder.hasValidMapsApiKey(this)) {
-            runCatching {
-                roadSnappedProvider = NavigationApi.getRoadSnappedLocationProvider(application)?.apply {
-                    addLocationListener(roadSnappedListener)
-                }
-            }
-        }
-
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_500L)
             .setMinUpdateIntervalMillis(1_000L)
             .build()
@@ -432,8 +420,11 @@ class RadarForegroundService : Service() {
         }
     }
 
-    private fun handleLocationUpdate(location: Location) {
-        RadarAppState.updateLocation(location)
+    private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
+        if (!fromSimulation) {
+            RadarAppState.updateLocation(location)
+            NavigatorHolder.onLocationUpdated(location)
+        }
         RadarAppState.updateActiveTrip(tripTracker.onLocationSample(location))
         refreshSpeedLimitIfNeeded(location)
 
@@ -898,7 +889,7 @@ class RadarForegroundService : Service() {
         aiTaggingJob?.cancel()
         encounterFlushJob?.cancel()
         instantMuteTimerJob?.cancel()
-        runCatching { roadSnappedProvider?.removeLocationListener(roadSnappedListener) }
+        NavigatorHolder.onSimulatedLocationListener = null
         runCatching { fusedLocationClient.removeLocationUpdates(fusedLocationCallback) }
         runCatching { carConnection?.type?.removeObserver(carConnectionObserver) }
         carConnection = null

@@ -4,15 +4,10 @@ import android.content.Context
 import android.util.Log
 import com.example.ai.RadarAiRepository
 import com.example.audio.AlertAudioManager
+import com.example.service.PlacesAutocompleteRepository
 import com.example.service.UnidenThreatSummaryService
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
-import com.google.android.gms.maps.model.LatLng
-import com.google.android.libraries.places.api.Places
-import com.google.android.libraries.places.api.model.Place
-import com.google.android.libraries.places.api.model.RectangularBounds
-import com.google.android.libraries.places.api.net.FetchPlaceRequest
-import com.google.android.libraries.places.api.net.FindAutocompletePredictionsRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
@@ -30,6 +25,7 @@ class VoiceCommandCoordinator(
     private val audioManager: AlertAudioManager
 ) {
     private val appContext = context.applicationContext
+    private val placesRepo = PlacesAutocompleteRepository(appContext)
 
     companion object {
         @Volatile
@@ -194,75 +190,38 @@ class VoiceCommandCoordinator(
     }
 
     private fun findAndNavigateNearest(transcript: String, query: String) {
-        if (!com.example.service.MapsConfig.ensurePlacesInitialized(appContext)) {
-            val msg = "Configure MAPS_API_KEY in AI Studio Secrets for voice navigation search."
-            voiceManager.reportError(msg)
-            audioManager.speak("Maps API key required for place search", queueFlush = true)
-            return
-        }
-
-        val client = Places.createClient(appContext)
-        val reqBuilder = FindAutocompletePredictionsRequest.builder()
-            .setQuery(query)
-
-        RadarAppState.currentLocation.value?.let { loc ->
-            val origin = LatLng(loc.latitude, loc.longitude)
-            reqBuilder.setOrigin(origin)
-            val latDelta = 0.15
-            val lngDelta = 0.15
-            reqBuilder.setLocationBias(
-                RectangularBounds.newInstance(
-                    LatLng((loc.latitude - latDelta).coerceAtLeast(-89.0), loc.longitude - lngDelta),
-                    LatLng((loc.latitude + latDelta).coerceAtMost(89.0), loc.longitude + lngDelta)
-                )
-            )
-        }
-
-        client.findAutocompletePredictions(reqBuilder.build())
-            .addOnSuccessListener { response ->
-                val predictions = response.autocompletePredictions
-                val nearest = predictions.minByOrNull { it.distanceMeters ?: Int.MAX_VALUE }
+        scope.launch {
+            placesRepo.findAutocompleteSuggestions(
+                query = query,
+                originLocation = RadarAppState.currentLocation.value
+            ).onSuccess { suggestions ->
+                val nearest = suggestions.minByOrNull { it.distanceMeters ?: Int.MAX_VALUE }
                 if (nearest == null) {
                     voiceManager.reportError("No matches found for \"$query\"")
                     audioManager.speak("No nearby $query found", queueFlush = true)
-                    return@addOnSuccessListener
+                    return@onSuccess
                 }
-
-                val fields = listOf(
-                    Place.Field.ID,
-                    Place.Field.DISPLAY_NAME,
-                    Place.Field.FORMATTED_ADDRESS,
-                    Place.Field.LOCATION
-                )
-                client.fetchPlace(FetchPlaceRequest.newInstance(nearest.placeId, fields))
-                    .addOnSuccessListener { placeResponse ->
-                        val place = placeResponse.place
-                        val loc = place.location ?: run {
-                            voiceManager.reportError("Location coordinates unavailable for ${nearest.getPrimaryText(null)}")
-                            return@addOnSuccessListener
-                        }
-                        val dest = RouteDestination(
-                            placeId = place.id ?: nearest.placeId,
-                            name = place.displayName ?: nearest.getPrimaryText(null).toString(),
-                            address = place.formattedAddress ?: nearest.getSecondaryText(null).toString(),
-                            lat = loc.latitude,
-                            lng = loc.longitude
-                        )
-                        RadarAppState.startNavigation(dest)
-                        val feedback = "Routing to ${dest.name}"
-                        voiceManager.reportFeedback(transcript, feedback)
-                        audioManager.speak(feedback, queueFlush = true)
-                    }
-                    .addOnFailureListener { err ->
-                        val msg = err.localizedMessage ?: "Could not load place details"
-                        voiceManager.reportError(msg)
-                        audioManager.speak("Unable to load destination details", queueFlush = true)
-                    }
-            }
-            .addOnFailureListener { err ->
+                placesRepo.resolvePlaceDestination(
+                    placeId = nearest.placeId,
+                    fallbackName = nearest.primaryText,
+                    fallbackAddress = nearest.secondaryText,
+                    lat = nearest.lat,
+                    lng = nearest.lng
+                ).onSuccess { dest ->
+                    RadarAppState.startNavigation(dest)
+                    val feedback = "Routing to ${dest.name}"
+                    voiceManager.reportFeedback(transcript, feedback)
+                    audioManager.speak(feedback, queueFlush = true)
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Could not load place details"
+                    voiceManager.reportError(msg)
+                    audioManager.speak("Unable to load destination details", queueFlush = true)
+                }
+            }.onFailure { err ->
                 voiceManager.reportError(err.localizedMessage ?: "Voice place lookup failed")
                 audioManager.speak("Place search failed", queueFlush = true)
             }
+        }
     }
 
     private fun speakAiDriveBriefStandalone(transcript: String) {

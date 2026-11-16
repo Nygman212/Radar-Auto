@@ -531,7 +531,7 @@ internal fun OnboardingActionCard(
                         )
                     ) {
                         Text(
-                            if (navStatus == NavSdkStatus.ERROR) "Retry Nav SDK"
+                            if (navStatus == NavSdkStatus.ERROR) "Retry OpenMaps"
                             else stringResource(R.string.accept_nav_terms)
                         )
                     }

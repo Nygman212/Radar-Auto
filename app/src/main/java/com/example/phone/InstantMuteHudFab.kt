@@ -11,8 +11,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.NotificationsOff
-import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -72,7 +72,7 @@ fun InstantMuteHudFab(
             horizontalArrangement = Arrangement.Center
         ) {
             Icon(
-                imageVector = if (isMuted) Icons.Default.NotificationsOff else Icons.Default.VolumeOff,
+                imageVector = if (isMuted) Icons.Default.NotificationsOff else Icons.AutoMirrored.Filled.VolumeOff,
                 contentDescription = null,
                 tint = contentColor,
                 modifier = Modifier.size(28.dp)

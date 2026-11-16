@@ -77,7 +77,9 @@ data class PlacePredictionItem(
     val placeId: String,
     val primaryText: String,
     val secondaryText: String,
-    val distanceText: String? = null
+    val distanceText: String? = null,
+    val lat: Double? = null,
+    val lng: Double? = null
 )
 
 sealed interface AiBriefUiState {
@@ -154,7 +156,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val voiceState: StateFlow<VoiceListeningState> = RadarAppState.voiceState
     val recentR8Telemetry = RadarAppState.recentR8Telemetry
     val r8ThreatSummaryState = RadarAppState.r8ThreatSummaryState
-    val routeSegments = RadarAppState.routeSegments
+    val routePoints = RadarAppState.routePoints
     val heatmapFilterMode = RadarAppState.heatmapFilterMode
     val visibleHeatmapBands = RadarAppState.visibleHeatmapBands
     val instantMuteUntilMs = RadarAppState.instantMuteUntilMs
@@ -399,7 +401,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     placeId = sug.placeId,
                     primaryText = sug.primaryText,
                     secondaryText = sug.secondaryText,
-                    distanceText = sug.formattedDistanceMiles()
+                    distanceText = sug.formattedDistanceMiles(),
+                    lat = sug.lat,
+                    lng = sug.lng
                 )
             }
             if (_predictions.value.isEmpty()) {
@@ -408,7 +412,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }.onFailure { err ->
             _isSearching.value = false
             _predictions.value = emptyList()
-            _searchMessage.value = err.localizedMessage ?: "Places lookup failed"
+            _searchMessage.value = err.localizedMessage ?: "OpenMaps search failed"
         }
     }
 
@@ -419,7 +423,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             placesRepository.resolvePlaceDestination(
                 placeId = item.placeId,
                 fallbackName = item.primaryText,
-                fallbackAddress = item.secondaryText
+                fallbackAddress = item.secondaryText,
+                lat = item.lat,
+                lng = item.lng
             ).onSuccess { dest ->
                 _isSearching.value = false
                 sendDestinationToNavService(dest)

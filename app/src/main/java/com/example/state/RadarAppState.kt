@@ -7,8 +7,6 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.example.service.RadarForegroundService
 import com.example.voice.VoiceListeningState
-import com.google.android.libraries.mapsplatform.turnbyturn.model.NavInfo
-import com.google.android.libraries.navigation.RouteSegment
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,10 +22,10 @@ object RadarAppState {
     private val _serviceRunning = MutableStateFlow(false)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
 
-    private val _navSdkStatus = MutableStateFlow(NavSdkStatus.UNINITIALIZED)
+    private val _navSdkStatus = MutableStateFlow(NavSdkStatus.READY)
     val navSdkStatus: StateFlow<NavSdkStatus> = _navSdkStatus.asStateFlow()
 
-    private val _navSdkMessage = MutableStateFlow("Accept Google Navigation Terms to enable routing")
+    private val _navSdkMessage = MutableStateFlow("OpenMaps (OSM + OSRM) Ready")
     val navSdkMessage: StateFlow<String> = _navSdkMessage.asStateFlow()
 
     private val _unidenConnectionState = MutableStateFlow<UnidenConnectionState>(UnidenConnectionState.Disconnected)
@@ -80,9 +78,6 @@ object RadarAppState {
 
     private val _navStepPreview = MutableStateFlow<NavStepPreview?>(null)
     val navStepPreview: StateFlow<NavStepPreview?> = _navStepPreview.asStateFlow()
-
-    private val _routeSegments = MutableStateFlow<List<RouteSegment>>(emptyList())
-    val routeSegments: StateFlow<List<RouteSegment>> = _routeSegments.asStateFlow()
 
     private val _routePoints = MutableStateFlow<List<LatLngPoint>>(emptyList())
     val routePoints: StateFlow<List<LatLngPoint>> = _routePoints.asStateFlow()
@@ -163,8 +158,8 @@ object RadarAppState {
     val isTaggingEncounters: StateFlow<Boolean> = _isTaggingEncounters.asStateFlow()
 
     // LiveData mirrors for Android Auto Car App Library Screens
-    private val _navInfoLiveData = MutableLiveData<NavInfo?>()
-    val navInfoLiveData: LiveData<NavInfo?> = _navInfoLiveData
+    private val _navStepPreviewLiveData = MutableLiveData<NavStepPreview?>()
+    val navStepPreviewLiveData: LiveData<NavStepPreview?> = _navStepPreviewLiveData
 
     private val _activeThreatEvent = MutableLiveData<ThreatBanner?>()
     val activeThreatEvent: LiveData<ThreatBanner?> = _activeThreatEvent
@@ -516,29 +511,13 @@ object RadarAppState {
         _activeDestination.value = destination
     }
 
-    fun updateRouteSegments(segments: List<RouteSegment>) {
-        _routeSegments.value = segments
-        _routePoints.value = if (segments.isEmpty()) {
-            emptyList()
-        } else {
-            segments.flatMap { seg -> seg.latLngs.map { LatLngPoint(it.latitude, it.longitude) } }
-        }
+    fun updateRoutePoints(points: List<LatLngPoint>) {
+        _routePoints.value = points
     }
 
-    fun updateNavInfo(info: NavInfo?) {
-        _navInfoLiveData.postValue(info)
-        if (info == null) {
-            _navStepPreview.value = null
-            return
-        }
-        val step = info.currentStep
-        _navStepPreview.value = NavStepPreview(
-            instruction = step?.fullInstructionText ?: "Proceed along route",
-            roadName = step?.fullRoadName ?: "",
-            distanceMeters = (info.distanceToCurrentStepMeters ?: 0).coerceAtLeast(0),
-            remainingMeters = (info.distanceToFinalDestinationMeters ?: 0).coerceAtLeast(0),
-            remainingSeconds = (info.timeToFinalDestinationSeconds ?: 0).coerceAtLeast(0)
-        )
+    fun updateNavStepPreview(preview: NavStepPreview?) {
+        _navStepPreview.value = preview
+        _navStepPreviewLiveData.postValue(preview)
     }
 
     fun postThreatBanner(banner: ThreatBanner) {
@@ -634,10 +613,9 @@ object RadarAppState {
     fun stopNavigation(markTripEnded: Boolean = true) {
         val hadRoute = _activeDestination.value != null
         _activeDestination.value = null
-        _routeSegments.value = emptyList()
         _routePoints.value = emptyList()
         _navStepPreview.value = null
-        _navInfoLiveData.postValue(null)
+        _navStepPreviewLiveData.postValue(null)
         onStopGuidanceRequested?.invoke()
         if (markTripEnded && hadRoute) {
             markTripCompleted("Navigation stopped")
@@ -663,10 +641,9 @@ object RadarAppState {
         _tripCompleted.value = true
         _tripCompletedLiveData.postValue(true)
         _activeDestination.value = null
-        _routeSegments.value = emptyList()
         _routePoints.value = emptyList()
         _navStepPreview.value = null
-        _navInfoLiveData.postValue(null)
+        _navStepPreviewLiveData.postValue(null)
         appendLog("TRIP", reason)
         onSaveAndResetTripRequested?.invoke()
         evaluateDisconnectAndExit()
@@ -676,10 +653,9 @@ object RadarAppState {
         _tripCompleted.value = true
         _tripCompletedLiveData.postValue(true)
         _activeDestination.value = null
-        _routeSegments.value = emptyList()
         _routePoints.value = emptyList()
         _navStepPreview.value = null
-        _navInfoLiveData.postValue(null)
+        _navStepPreviewLiveData.postValue(null)
         onStopGuidanceRequested?.invoke()
         onFinishCarAppRequested?.invoke()
         triggerDisconnectAndExit()

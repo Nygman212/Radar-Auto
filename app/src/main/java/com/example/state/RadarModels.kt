@@ -1,7 +1,6 @@
 package com.example.state
 
 import android.location.Location
-import com.google.android.gms.maps.model.LatLng
 
 enum class RadarBand(val displayName: String) {
     KA("Ka"),
@@ -117,6 +116,23 @@ data class NavStepPreview(
     val distanceMeters: Int,
     val remainingMeters: Int,
     val remainingSeconds: Int
+)
+
+data class OpenRouteStep(
+    val instruction: String,
+    val roadName: String,
+    val maneuverLat: Double,
+    val maneuverLng: Double,
+    val distanceMeters: Int,
+    val durationSeconds: Int
+)
+
+data class OpenRoutePlan(
+    val destination: RouteDestination,
+    val points: List<LatLngPoint>,
+    val steps: List<OpenRouteStep>,
+    val totalDistanceMeters: Int,
+    val totalDurationSeconds: Int
 )
 
 enum class FilterMode(val label: String) {
@@ -372,8 +388,6 @@ data class AircraftTarget(
 data class LatLngPoint(
     val lat: Double,
     val lng: Double
-) {
-    fun toGoogleLatLng(): LatLng = LatLng(lat, lng)
-}
+)
 
 fun Location.toLatLngPoint(): LatLngPoint = LatLngPoint(latitude, longitude)

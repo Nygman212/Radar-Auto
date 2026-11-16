@@ -1,22 +1,29 @@
 package com.example.overlays
 
+import android.content.Context
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.location.Location
+import com.example.service.MapsConfig
 import com.example.state.AircraftTarget
-import com.google.android.gms.maps.model.UrlTileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.net.URL
+import org.osmdroid.tileprovider.MapTileProviderBasic
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.util.MapTileIndex
+import org.osmdroid.views.overlay.TilesOverlay
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.cos
 import kotlin.math.roundToInt
 
 /**
- * Provides Highway Radar-style situational map overlays:
- * 1) Live NWS NEXRAD precipitation composite TileProvider via Iowa State Mesonet.
+ * Provides Highway Radar-style situational OpenMaps overlays without API keys:
+ * 1) Live NWS NEXRAD precipitation composite TilesOverlay via Iowa State Mesonet.
  * 2) OpenSky Network ADS-B aircraft feed around the vehicle with low-altitude orbit flagging.
  */
 object MapOverlaysRepository {
@@ -26,13 +33,33 @@ object MapOverlaysRepository {
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    fun createNexradTileProvider(): UrlTileProvider {
-        return object : UrlTileProvider(256, 256) {
-            override fun getTileUrl(x: Int, y: Int, zoom: Int): URL? {
-                if (zoom !in 3..14) return null
-                val url = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/$zoom/$x/$y.png"
-                return runCatching { URL(url) }.getOrNull()
+    fun createNexradTileSource(): OnlineTileSourceBase {
+        return object : OnlineTileSourceBase(
+            "NwsNexrad",
+            3,
+            14,
+            256,
+            ".png",
+            arrayOf(MapsConfig.NEXRAD_TILE_BASE_URL)
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val zoom = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "$baseUrl$zoom/$x/$y.png"
             }
+        }
+    }
+
+    fun createNexradOsmdroidOverlay(context: Context): TilesOverlay {
+        val provider = MapTileProviderBasic(context.applicationContext, createNexradTileSource())
+        return TilesOverlay(provider, context.applicationContext).apply {
+            loadingBackgroundColor = Color.TRANSPARENT
+            loadingLineColor = Color.TRANSPARENT
+            val matrix = ColorMatrix().apply {
+                setScale(1f, 1f, 1f, 0.58f)
+            }
+            setColorFilter(ColorMatrixColorFilter(matrix))
         }
     }
 
@@ -59,7 +86,7 @@ object MapOverlaysRepository {
         )
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "RadarHUD/1.0")
+            .header("User-Agent", MapsConfig.USER_AGENT)
             .build()
 
         runCatching {

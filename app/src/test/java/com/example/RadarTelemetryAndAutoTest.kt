@@ -27,11 +27,15 @@ import org.robolectric.annotation.Config
 class RadarTelemetryAndAutoTest {
 
     @Test
-    fun `MapsConfig rejects placeholder and blank keys`() {
-        assertFalse(MapsConfig.isValidKey(""))
-        assertFalse(MapsConfig.isValidKey("   "))
-        assertFalse(MapsConfig.isValidKey("YOUR_GOOGLE_MAPS_NAVIGATION_API_KEY"))
-        assertTrue(MapsConfig.isValidKey("AIzaSyExampleKey12345"))
+    fun `MapsConfig reports OpenMaps ready with valid HTTPS zero-key endpoints`() {
+        assertTrue(MapsConfig.isOpenMapsReady())
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.PHOTON_SEARCH_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.NOMINATIM_SEARCH_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.OSRM_ROUTE_BASE_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.NEXRAD_TILE_BASE_URL))
+        assertFalse(MapsConfig.hasValidEndpointUrl(""))
+        assertFalse(MapsConfig.hasValidEndpointUrl("http://insecure.example.com"))
+        assertFalse(MapsConfig.hasValidEndpointUrl("https://example.com/YOUR_API_KEY"))
     }
 
     @Test

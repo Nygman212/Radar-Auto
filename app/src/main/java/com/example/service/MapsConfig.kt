@@ -1,54 +1,26 @@
 package com.example.service
 
 import android.content.Context
-import android.content.pm.PackageManager
 import com.example.BuildConfig
 
 /**
- * Resolves the Google Maps / Navigation / Places API key from BuildConfig (Secrets plugin)
- * with fallback to AndroidManifest meta-data placeholder.
+ * Zero-API-key OpenMaps configuration defining public OpenStreetMap, CartoDB,
+ * Photon geocoding, Nominatim fallback, and OSRM turn-by-turn routing endpoints.
  */
 object MapsConfig {
 
-    private const val PLACEHOLDER_PREFIX = "YOUR_"
+    const val PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
+    const val NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+    const val OSRM_ROUTE_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
+    const val NEXRAD_TILE_BASE_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/"
 
-    fun resolveApiKey(context: Context? = null): String {
-        val buildConfigKey = BuildConfig.MAPS_API_KEY.trim()
-        if (isValidKey(buildConfigKey)) {
-            return buildConfigKey
-        }
-        if (context != null) {
-            val metaKey = runCatching {
-                val appInfo = context.packageManager.getApplicationInfo(
-                    context.packageName,
-                    PackageManager.GET_META_DATA
-                )
-                appInfo.metaData?.getString("com.google.android.geo.API_KEY")?.trim().orEmpty()
-            }.getOrDefault("")
-            if (isValidKey(metaKey)) {
-                return metaKey
-            }
-        }
-        return ""
-    }
+    val USER_AGENT: String = "RadarHUD/${BuildConfig.VERSION_NAME} (${BuildConfig.APPLICATION_ID})"
 
-    fun isValidKey(key: String?): Boolean {
-        if (key.isNullOrBlank()) return false
-        return !key.startsWith(PLACEHOLDER_PREFIX)
-    }
+    fun isOpenMapsReady(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = true
 
-    fun ensurePlacesInitialized(context: Context): Boolean {
-        if (com.google.android.libraries.places.api.Places.isInitialized()) {
-            return true
-        }
-        val key = resolveApiKey(context)
-        if (key.isBlank()) return false
-        return runCatching {
-            com.google.android.libraries.places.api.Places.initializeWithNewPlacesApiEnabled(
-                context.applicationContext,
-                key
-            )
-            com.google.android.libraries.places.api.Places.isInitialized()
-        }.getOrDefault(false)
+    fun hasValidEndpointUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        return trimmed.startsWith("https://") && !trimmed.contains("YOUR_")
     }
 }

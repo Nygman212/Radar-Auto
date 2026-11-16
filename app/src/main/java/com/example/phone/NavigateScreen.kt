@@ -1,10 +1,16 @@
 package com.example.phone
 
-import android.annotation.SuppressLint
-import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.location.Location
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,12 +40,11 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,10 +66,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,17 +81,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.ui.graphics.toArgb
 import com.example.R
-import java.util.Locale
 import com.example.auto.MapThemeResolver
+import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.overlays.MapOverlaysRepository
-import com.example.service.NavigatorHolder
 import com.example.state.AircraftTarget
 import com.example.state.AlertEncounter
 import com.example.state.HeatMapCluster
-import com.example.state.NavSdkStatus
+import com.example.state.LatLngPoint
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
@@ -92,10 +97,6 @@ import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
-import androidx.compose.foundation.background
-import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.text.font.FontWeight
 import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
@@ -106,20 +107,13 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextSecondary
-import com.google.android.gms.maps.CameraUpdateFactory
-import com.google.android.gms.maps.GoogleMap
-import com.google.android.gms.maps.model.BitmapDescriptorFactory
-import com.google.android.gms.maps.model.Circle
-import com.google.android.gms.maps.model.CircleOptions
-import com.google.android.gms.maps.model.LatLng
-import com.google.android.gms.maps.model.Marker
-import com.google.android.gms.maps.model.MarkerOptions
-import com.google.android.gms.maps.model.Polyline
-import com.google.android.gms.maps.model.PolylineOptions
-import com.google.android.gms.maps.model.TileOverlay
-import com.google.android.gms.maps.model.TileOverlayOptions
-import com.google.android.libraries.navigation.NavigationView
-import com.google.android.libraries.navigation.RouteSegment
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polygon
+import org.osmdroid.views.overlay.Polyline
+import java.util.Locale
 
 @Composable
 fun NavigateScreen(
@@ -132,10 +126,10 @@ fun NavigateScreen(
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
     val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
     val navStep by viewModel.navStepPreview.collectAsStateWithLifecycle()
-    val navStatus by viewModel.navSdkStatus.collectAsStateWithLifecycle()
     val filteredAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
     val rawAlerts by viewModel.rawSabreAlerts.collectAsStateWithLifecycle()
-    val routeSegments by viewModel.routeSegments.collectAsStateWithLifecycle()
+    val routePoints by viewModel.routePoints.collectAsStateWithLifecycle()
+    val currentLocation by viewModel.currentLocation.collectAsStateWithLifecycle()
     val allEncounters by viewModel.alertEncounters.collectAsStateWithLifecycle()
     val filteredHeatmapEncounters by viewModel.filteredHeatmapEncounters.collectAsStateWithLifecycle()
     val heatmapClusters by viewModel.heatmapClusters.collectAsStateWithLifecycle()
@@ -155,9 +149,6 @@ fun NavigateScreen(
     val tripCompleted by viewModel.tripCompleted.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
-    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val hasMapsKey = remember(context) { NavigatorHolder.hasValidMapsApiKey(context) }
     val useDarkMap = MapThemeResolver.resolve(
         mode = settings.mapStyleMode,
         carHeadlightsDarkMode = carDarkMode
@@ -180,11 +171,11 @@ fun NavigateScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Companion Routing",
+                        text = "OpenMaps Routing",
                         style = MaterialTheme.typography.headlineMedium
                     )
                     Text(
-                        text = "Search Places Autocomplete to push Turn-by-Turn guidance directly to Android Auto.",
+                        text = "Zero-API-key OpenStreetMap & OSRM turn-by-turn guidance synced with Android Auto.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -199,102 +190,41 @@ fun NavigateScreen(
                     )
                 ) {
                     Text(
-                        text = if (carSessionActive) "AUTO LINKED" else "PHONE MODE",
+                        text = if (carSessionActive) "AUTO LINKED" else "OPENMAPS",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (carSessionActive) SignalEmerald else TextSecondary,
+                        color = if (carSessionActive) SignalEmerald else ElectricCyan,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
             }
         }
 
-        if (navStatus != NavSdkStatus.READY && navStatus != NavSdkStatus.NAVIGATING) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CockpitCard),
-                    border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(Icons.Default.Map, contentDescription = null, tint = RadarAmber)
-                            Text(
-                                text = if (navStatus == NavSdkStatus.API_KEY_REQUIRED) {
-                                    "Google Maps & Navigation API Setup"
-                                } else {
-                                    "Navigation SDK Terms Required"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                color = RadarAmber
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (navStatus == NavSdkStatus.API_KEY_REQUIRED) {
-                                    "Add MAPS_API_KEY in the Secrets panel in AI Studio (enable Maps SDK for Android, Navigation SDK for Android, and Places API (New)) to unlock live map rendering and search."
-                                } else {
-                                    "Google Navigation SDK Terms must be accepted before routing."
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (navStatus != NavSdkStatus.API_KEY_REQUIRED) {
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Button(
-                                    onClick = {
-                                        (context as? Activity)?.let { viewModel.initializeNavSdkWithTerms(it) }
-                                    },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) {
-                                    Text("Accept")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (hasMapsKey && (navStatus == NavSdkStatus.READY || navStatus == NavSdkStatus.NAVIGATING)) {
-            item {
-                LiveNavigationMapCard(
-                    alertsAhead = filteredAlerts,
-                    rawAlerts = rawAlerts,
-                    routeSegments = routeSegments,
-                    heatmapEncounters = filteredHeatmapEncounters,
-                    heatmapClusters = heatmapClusters,
-                    selectedCluster = selectedCluster,
-                    aircraftTargets = aircraftTargets,
-                    visibleBands = visibleHeatmapBands,
-                    showHeatmap = settings.showHeatmapLayer,
-                    showWeatherRadar = settings.showWeatherRadarLayer,
-                    showAircraft = settings.showAircraftLayer,
-                    hasLocationPermission = permissions.fineLocationGranted,
-                    useDarkMap = useDarkMap,
-                    speedMph = speedMph,
-                    speedLimitMph = speedLimitMph,
-                    activeRadar = activeAlert,
-                    unidenState = unidenState,
-                    isMuted = r8Muted,
-                    onClusterSelected = { cluster ->
-                        selectedClusterId = cluster.id
-                    },
-                    onToggleBandGroup = { group -> viewModel.toggleHeatmapBandGroup(group) },
-                    onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) }
-                )
-            }
+        item {
+            LiveOpenMapCard(
+                currentLocation = currentLocation,
+                alertsAhead = filteredAlerts,
+                rawAlerts = rawAlerts,
+                routePoints = routePoints,
+                heatmapEncounters = filteredHeatmapEncounters,
+                heatmapClusters = heatmapClusters,
+                selectedCluster = selectedCluster,
+                aircraftTargets = aircraftTargets,
+                visibleBands = visibleHeatmapBands,
+                showHeatmap = settings.showHeatmapLayer,
+                showWeatherRadar = settings.showWeatherRadarLayer,
+                showAircraft = settings.showAircraftLayer,
+                useDarkMap = useDarkMap,
+                speedMph = speedMph,
+                speedLimitMph = speedLimitMph,
+                activeRadar = activeAlert,
+                unidenState = unidenState,
+                isMuted = r8Muted,
+                onClusterSelected = { cluster ->
+                    selectedClusterId = cluster.id
+                },
+                onToggleBandGroup = { group -> viewModel.toggleHeatmapBandGroup(group) },
+                onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) }
+            )
         }
 
         item {
@@ -360,7 +290,7 @@ fun NavigateScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("destination_search_input"),
-                label = { Text("Destination") },
+                label = { Text("Destination (OpenStreetMap)") },
                 placeholder = { Text(stringResource(R.string.search_destination_hint)) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
@@ -531,12 +461,12 @@ fun NavigateScreen(
                             }
                         }
                         Text(
-                            text = "Ready for Turn-by-Turn Corridor Filtering",
+                            text = "Ready for OpenMaps Corridor Filtering",
                             style = MaterialTheme.typography.titleMedium,
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = "Enter an address, highway exit, or POI above. Selected routes sync automatically to your Android Auto head unit.",
+                            text = "Enter an address, highway exit, or POI above. Selected routes calculate via OSRM and sync to Android Auto.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary,
                             textAlign = TextAlign.Center
@@ -563,7 +493,7 @@ fun NavigateScreen(
                         ) {
                             Icon(Icons.Default.Navigation, contentDescription = null, tint = ElectricCyan)
                             Text(
-                                text = "ACTIVE ANDROID AUTO ROUTE",
+                                text = "ACTIVE OSRM ROUTE",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ElectricCyan
                             )
@@ -660,12 +590,12 @@ fun NavigateScreen(
     }
 }
 
-@SuppressLint("MissingPermission")
 @Composable
-private fun LiveNavigationMapCard(
+private fun LiveOpenMapCard(
+    currentLocation: Location?,
     alertsAhead: List<RoadAlert>,
     rawAlerts: List<RoadAlert>,
-    routeSegments: List<RouteSegment>,
+    routePoints: List<LatLngPoint>,
     heatmapEncounters: List<AlertEncounter>,
     heatmapClusters: List<HeatMapCluster>,
     selectedCluster: HeatMapCluster?,
@@ -674,7 +604,6 @@ private fun LiveNavigationMapCard(
     showHeatmap: Boolean,
     showWeatherRadar: Boolean,
     showAircraft: Boolean,
-    hasLocationPermission: Boolean,
     useDarkMap: Boolean,
     speedMph: Double,
     speedLimitMph: Int?,
@@ -687,12 +616,17 @@ private fun LiveNavigationMapCard(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val navView = remember {
-        NavigationView(context).apply {
-            onCreate(null)
+    val mapView = remember {
+        MapView(context).apply {
+            setMultiTouchControls(true)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+            isTilesScaledToDpi = true
+            minZoomLevel = 3.0
+            maxZoomLevel = 19.0
+            controller.setZoom(13.5)
+            controller.setCenter(GeoPoint(34.0522, -118.2437))
         }
     }
-    var mapInstance by remember { mutableStateOf<GoogleMap?>(null) }
     var isMapExpanded by rememberSaveable { mutableStateOf(false) }
     var isFocusedOnCluster by rememberSaveable { mutableStateOf(false) }
     val mapHeight by animateDpAsState(
@@ -700,65 +634,77 @@ private fun LiveNavigationMapCard(
         animationSpec = tween(250),
         label = "mapCardHeight"
     )
-    val markers = remember { mutableListOf<Marker>() }
-    val aircraftMarkers = remember { mutableListOf<Marker>() }
-    val clusterCircles = remember { mutableListOf<Circle>() }
-    var corridorPolyline by remember { mutableStateOf<Polyline?>(null) }
+
     val heatmapProvider = remember { RadarHeatmapTileProvider() }
-    var heatmapOverlay by remember { mutableStateOf<TileOverlay?>(null) }
-    val weatherProvider = remember { MapOverlaysRepository.createNexradTileProvider() }
-    var weatherOverlay by remember { mutableStateOf<TileOverlay?>(null) }
-    var latestClusters by remember { mutableStateOf(heatmapClusters) }
-    latestClusters = heatmapClusters
+    val heatmapOverlay = remember { HeatmapOsmdroidOverlay(heatmapProvider) }
+    val weatherOverlay = remember { MapOverlaysRepository.createNexradOsmdroidOverlay(context) }
+    val sabreMarkers = remember { mutableListOf<Marker>() }
+    val aircraftMarkers = remember { mutableListOf<Marker>() }
+    val clusterPolygons = remember { mutableListOf<Polygon>() }
+    var corridorPolyline by remember { mutableStateOf<Polyline?>(null) }
+    var carMarker by remember { mutableStateOf<Marker?>(null) }
+    var initialCentered by remember { mutableStateOf(false) }
 
     val renderCache = remember {
         object {
-            var routeSegments: List<RouteSegment>? = null
+            var useDarkMap: Boolean? = null
+            var routePoints: List<LatLngPoint>? = null
             var alertsAhead: List<RoadAlert>? = null
             var rawAlerts: List<RoadAlert>? = null
             var heatmapEncounters: List<AlertEncounter>? = null
             var clusters: List<HeatMapCluster>? = null
             var showHeatmap: Boolean? = null
+            var showWeatherRadar: Boolean? = null
             var selectedClusterId: String? = null
             var aircraftTargets: List<AircraftTarget>? = null
             var showAircraft: Boolean? = null
         }
     }
-    val bottomMapPaddingPx = with(LocalDensity.current) { 96.dp.roundToPx() }
 
-    LaunchedEffect(mapInstance, useDarkMap) {
-        val map = mapInstance ?: return@LaunchedEffect
-        runCatching {
-            map.setMapStyle(if (useDarkMap) MapThemeResolver.darkMapStyleOptions() else null)
-        }
-    }
-
-    LaunchedEffect(mapInstance, selectedCluster?.id) {
-        val map = mapInstance ?: return@LaunchedEffect
+    LaunchedEffect(mapView, selectedCluster?.id) {
         val target = selectedCluster
         if (target != null) {
             isFocusedOnCluster = true
-            runCatching {
-                map.animateCamera(
-                    CameraUpdateFactory.newLatLngZoom(
-                        LatLng(target.centerLat, target.centerLng),
-                        13.8f
-                    )
-                )
-            }
+            mapView.controller.animateTo(GeoPoint(target.centerLat, target.centerLng), 14.2, 400L)
         } else {
             isFocusedOnCluster = false
         }
     }
 
-    DisposableEffect(lifecycleOwner, navView) {
+    LaunchedEffect(mapView, currentLocation, isFocusedOnCluster) {
+        val loc = currentLocation ?: return@LaunchedEffect
+        val geo = GeoPoint(loc.latitude, loc.longitude)
+        val marker = carMarker ?: Marker(mapView).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            title = "Vehicle"
+            icon = createCircleBadgeDrawable(context, SignalEmerald.toArgb(), android.graphics.Color.WHITE, 26)
+            carMarker = this
+        }
+        marker.position = geo
+        if (loc.hasBearing()) {
+            marker.rotation = -loc.bearing
+        }
+        if (!mapView.overlays.contains(marker)) {
+            mapView.overlays.add(marker)
+        }
+        if (!isFocusedOnCluster) {
+            if (!initialCentered) {
+                initialCentered = true
+                mapView.controller.setZoom(14.0)
+                mapView.controller.setCenter(geo)
+            } else {
+                mapView.controller.animateTo(geo)
+            }
+        }
+        mapView.invalidate()
+    }
+
+    DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> runCatching { navView.onStart() }
-                Lifecycle.Event.ON_RESUME -> runCatching { navView.onResume() }
-                Lifecycle.Event.ON_PAUSE -> runCatching { navView.onPause() }
-                Lifecycle.Event.ON_STOP -> runCatching { navView.onStop() }
-                Lifecycle.Event.ON_DESTROY -> runCatching { navView.onDestroy() }
+                Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                Lifecycle.Event.ON_DESTROY -> runCatching { mapView.onDetach() }
                 else -> Unit
             }
         }
@@ -766,12 +712,8 @@ private fun LiveNavigationMapCard(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             runCatching {
-                heatmapOverlay?.remove()
-                weatherOverlay?.remove()
-                corridorPolyline?.remove()
-                navView.onPause()
-                navView.onStop()
-                navView.onDestroy()
+                mapView.onPause()
+                mapView.onDetach()
             }
         }
     }
@@ -789,111 +731,55 @@ private fun LiveNavigationMapCard(
         ) {
             AndroidView(
                 factory = {
-                    navView.apply {
-                        getMapAsync { map ->
-                            mapInstance = map.apply {
-                                isTrafficEnabled = true
-                                setPadding(0, 0, 0, bottomMapPaddingPx)
-                                runCatching {
-                                    setMapStyle(if (useDarkMap) MapThemeResolver.darkMapStyleOptions() else null)
-                                }
-                                setOnCircleClickListener { circle ->
-                                    val cid = circle.tag as? String ?: return@setOnCircleClickListener
-                                    latestClusters.firstOrNull { it.id == cid }?.let(onClusterSelected)
-                                }
-                                if (hasLocationPermission) {
-                                    runCatching {
-                                        isMyLocationEnabled = true
-                                        followMyLocation(GoogleMap.CameraPerspective.TILTED)
-                                    }
-                                }
-                            }
-                        }
+                    mapView.apply {
+                        setTileSource(MapThemeResolver.osmTileSource(useDarkMap))
+                        renderCache.useDarkMap = useDarkMap
                     }
                 },
-                update = {
-                    val map = mapInstance ?: return@AndroidView
+                update = { view ->
+                    var needsInvalidate = false
 
-                    // 1. Pre-filtered Route Corridor Ribbon (O(1) reference check before equality)
-                    if (renderCache.routeSegments !== routeSegments && renderCache.routeSegments != routeSegments) {
-                        renderCache.routeSegments = routeSegments
-                        corridorPolyline?.remove()
-                        corridorPolyline = null
-                        val routePoints = routeSegments.flatMap { it.latLngs }
-                        if (routePoints.size >= 2) {
-                            corridorPolyline = map.addPolyline(
-                                PolylineOptions()
-                                    .addAll(routePoints)
-                                    .width(14f)
-                                    .color(ElectricCyan.copy(alpha = 0.38f).toArgb())
-                                    .geodesic(true)
-                                    .zIndex(2f)
-                            )
-                        }
+                    if (renderCache.useDarkMap != useDarkMap) {
+                        renderCache.useDarkMap = useDarkMap
+                        view.setTileSource(MapThemeResolver.osmTileSource(useDarkMap))
+                        needsInvalidate = true
                     }
 
-                    // 2. SABRE Markers (only when ahead or raw alert lists change)
-                    val alertsChanged = (renderCache.alertsAhead !== alertsAhead && renderCache.alertsAhead != alertsAhead) ||
-                        (renderCache.rawAlerts !== rawAlerts && renderCache.rawAlerts != rawAlerts)
-                    if (alertsChanged) {
-                        renderCache.alertsAhead = alertsAhead
-                        renderCache.rawAlerts = rawAlerts
-                        markers.forEach { it.remove() }
-                        markers.clear()
-                        val aheadIds = alertsAhead.map { it.id }.toSet()
-                        alertsAhead.forEach { alert ->
-                            val hue = when (alert.type) {
-                                SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> BitmapDescriptorFactory.HUE_AZURE
-                                SabreAlertType.ACCIDENT -> BitmapDescriptorFactory.HUE_RED
-                                SabreAlertType.CAMERA -> BitmapDescriptorFactory.HUE_VIOLET
-                                else -> BitmapDescriptorFactory.HUE_ORANGE
-                            }
-                            map.addMarker(
-                                MarkerOptions()
-                                    .position(LatLng(alert.lat, alert.lng))
-                                    .title(alert.label)
-                                    .snippet("${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi ahead • +${alert.confidenceThumbs}")
-                                    .icon(BitmapDescriptorFactory.defaultMarker(hue))
-                                    .alpha(1.0f)
-                                    .zIndex(3f)
-                            )?.let { markers.add(it) }
+                    // 1. NWS NEXRAD Precipitation Layer
+                    if (renderCache.showWeatherRadar != showWeatherRadar) {
+                        renderCache.showWeatherRadar = showWeatherRadar
+                        if (showWeatherRadar && !view.overlays.contains(weatherOverlay)) {
+                            view.overlays.add(0, weatherOverlay)
+                        } else if (!showWeatherRadar) {
+                            view.overlays.remove(weatherOverlay)
                         }
-                        rawAlerts.filterNot { it.id in aheadIds }.forEach { alert ->
-                            map.addMarker(
-                                MarkerOptions()
-                                    .position(LatLng(alert.lat, alert.lng))
-                                    .title("${alert.label} (Off Corridor)")
-                                    .snippet("${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi away • filtered")
-                                    .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_BLUE))
-                                    .alpha(0.36f)
-                                    .zIndex(1f)
-                            )?.let { markers.add(it) }
-                        }
+                        needsInvalidate = true
                     }
 
-                    // 3. Radar Alert Heat Map TileOverlay & Clickable Hotspot Circles
+                    // 2. Heatmap Tile Overlay
                     if (showHeatmap && heatmapEncounters.isNotEmpty()) {
                         val listChanged = renderCache.heatmapEncounters !== heatmapEncounters &&
                             renderCache.heatmapEncounters != heatmapEncounters
-                        if (listChanged || heatmapOverlay == null) {
+                        if (listChanged || !view.overlays.contains(heatmapOverlay)) {
                             val datasetUpdated = heatmapProvider.updateEncounters(heatmapEncounters)
                             renderCache.heatmapEncounters = heatmapEncounters
-                            if (heatmapOverlay == null) {
-                                heatmapOverlay = map.addTileOverlay(
-                                    TileOverlayOptions()
-                                        .tileProvider(heatmapProvider)
-                                        .zIndex(1.5f)
-                                )
-                            } else if (datasetUpdated) {
-                                heatmapOverlay?.clearTileCache()
+                            heatmapOverlay.isEnabled = true
+                            if (!view.overlays.contains(heatmapOverlay)) {
+                                view.overlays.add(heatmapOverlay)
                             }
+                            if (datasetUpdated) {
+                                heatmapOverlay.invalidateTiles(view)
+                            }
+                            needsInvalidate = true
                         }
-                    } else if (heatmapOverlay != null) {
-                        heatmapOverlay?.remove()
-                        heatmapOverlay = null
+                    } else if (view.overlays.contains(heatmapOverlay)) {
+                        heatmapOverlay.isEnabled = false
+                        view.overlays.remove(heatmapOverlay)
                         renderCache.heatmapEncounters = null
+                        needsInvalidate = true
                     }
 
+                    // 3. Hotspot Rings
                     val selectedId = selectedCluster?.id
                     val clustersChanged = renderCache.showHeatmap != showHeatmap ||
                         renderCache.selectedClusterId != selectedId ||
@@ -902,8 +788,8 @@ private fun LiveNavigationMapCard(
                         renderCache.showHeatmap = showHeatmap
                         renderCache.clusters = heatmapClusters
                         renderCache.selectedClusterId = selectedId
-                        clusterCircles.forEach { it.remove() }
-                        clusterCircles.clear()
+                        view.overlays.removeAll(clusterPolygons)
+                        clusterPolygons.clear()
                         if (showHeatmap) {
                             heatmapClusters.take(20).forEach { cluster ->
                                 val isSelected = cluster.id == selectedId
@@ -912,72 +798,122 @@ private fun LiveNavigationMapCard(
                                     RadarBand.MRCD, RadarBand.POP -> RadarAmber
                                     else -> ElectricCyan
                                 }
-                                map.addCircle(
-                                    CircleOptions()
-                                        .center(LatLng(cluster.centerLat, cluster.centerLng))
-                                        .radius(if (isSelected) 310.0 else 260.0)
-                                        .strokeWidth(if (isSelected) 5.5f else 3f)
-                                        .strokeColor(ringColor.copy(alpha = if (isSelected) 0.96f else 0.72f).toArgb())
-                                        .fillColor(ringColor.copy(alpha = if (isSelected) 0.24f else 0.14f).toArgb())
-                                        .clickable(true)
-                                        .zIndex(if (isSelected) 2.6f else 2.2f)
-                                )?.also { circle ->
-                                    circle.tag = cluster.id
-                                    clusterCircles.add(circle)
+                                val circle = Polygon(view).apply {
+                                    points = Polygon.pointsAsCircle(
+                                        GeoPoint(cluster.centerLat, cluster.centerLng),
+                                        if (isSelected) 310.0 else 260.0
+                                    )
+                                    outlinePaint.color = ringColor.copy(alpha = if (isSelected) 0.96f else 0.72f).toArgb()
+                                    outlinePaint.strokeWidth = if (isSelected) 5.5f else 3f
+                                    fillPaint.color = ringColor.copy(alpha = if (isSelected) 0.24f else 0.14f).toArgb()
+                                    setOnClickListener { _, _, _ ->
+                                        onClusterSelected(cluster)
+                                        true
+                                    }
                                 }
+                                clusterPolygons.add(circle)
+                                view.overlays.add(circle)
                             }
                         }
+                        needsInvalidate = true
                     }
 
-                    // 4. NWS NEXRAD Precipitation Weather Radar Overlay
-                    if (showWeatherRadar) {
-                        if (weatherOverlay == null) {
-                            weatherOverlay = map.addTileOverlay(
-                                TileOverlayOptions()
-                                    .tileProvider(weatherProvider)
-                                    .transparency(0.45f)
-                                    .zIndex(1.0f)
-                            )
+                    // 4. Route Corridor Polyline
+                    if (renderCache.routePoints !== routePoints && renderCache.routePoints != routePoints) {
+                        renderCache.routePoints = routePoints
+                        corridorPolyline?.let { view.overlays.remove(it) }
+                        corridorPolyline = null
+                        if (routePoints.size >= 2) {
+                            val poly = Polyline(view).apply {
+                                setPoints(routePoints.map { GeoPoint(it.lat, it.lng) })
+                                outlinePaint.color = ElectricCyan.copy(alpha = 0.78f).toArgb()
+                                outlinePaint.strokeWidth = 10f
+                                outlinePaint.strokeCap = Paint.Cap.ROUND
+                            }
+                            corridorPolyline = poly
+                            view.overlays.add(poly)
                         }
-                    } else if (weatherOverlay != null) {
-                        weatherOverlay?.remove()
-                        weatherOverlay = null
+                        needsInvalidate = true
                     }
 
-                    // 5. OpenSky ADS-B Aircraft Markers (only when visibility or targets change)
+                    // 5. SABRE Markers
+                    val alertsChanged = (renderCache.alertsAhead !== alertsAhead && renderCache.alertsAhead != alertsAhead) ||
+                        (renderCache.rawAlerts !== rawAlerts && renderCache.rawAlerts != rawAlerts)
+                    if (alertsChanged) {
+                        renderCache.alertsAhead = alertsAhead
+                        renderCache.rawAlerts = rawAlerts
+                        view.overlays.removeAll(sabreMarkers)
+                        sabreMarkers.clear()
+                        val aheadIds = alertsAhead.map { it.id }.toSet()
+                        alertsAhead.forEach { alert ->
+                            val markerColor = when (alert.type) {
+                                SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> ElectricCyan.toArgb()
+                                SabreAlertType.ACCIDENT -> LaserCrimson.toArgb()
+                                SabreAlertType.CAMERA -> android.graphics.Color.rgb(168, 85, 247)
+                                else -> RadarAmber.toArgb()
+                            }
+                            val m = Marker(view).apply {
+                                position = GeoPoint(alert.lat, alert.lng)
+                                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                title = alert.label
+                                snippet = "${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi ahead • +${alert.confidenceThumbs}"
+                                icon = createCircleBadgeDrawable(context, markerColor, android.graphics.Color.BLACK, 24)
+                            }
+                            sabreMarkers.add(m)
+                            view.overlays.add(m)
+                        }
+                        rawAlerts.filterNot { it.id in aheadIds }.forEach { alert ->
+                            val m = Marker(view).apply {
+                                position = GeoPoint(alert.lat, alert.lng)
+                                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                title = "${alert.label} (Off Corridor)"
+                                snippet = "${String.format(Locale.US, "%.1f", alert.distanceMiles)} mi away • filtered"
+                                alpha = 0.42f
+                                icon = createCircleBadgeDrawable(context, ElectricCyan.toArgb(), android.graphics.Color.DKGRAY, 18)
+                            }
+                            sabreMarkers.add(m)
+                            view.overlays.add(m)
+                        }
+                        needsInvalidate = true
+                    }
+
+                    // 6. ADS-B Aircraft Markers
                     val aircraftChanged = renderCache.showAircraft != showAircraft ||
                         (renderCache.aircraftTargets !== aircraftTargets && renderCache.aircraftTargets != aircraftTargets)
                     if (aircraftChanged) {
                         renderCache.showAircraft = showAircraft
                         renderCache.aircraftTargets = aircraftTargets
-                        aircraftMarkers.forEach { it.remove() }
+                        view.overlays.removeAll(aircraftMarkers)
                         aircraftMarkers.clear()
                         if (showAircraft) {
                             aircraftTargets.forEach { target ->
-                                val hue = if (target.isLikelyLawEnforcementOrbit) {
-                                    BitmapDescriptorFactory.HUE_YELLOW
+                                val tint = if (target.isLikelyLawEnforcementOrbit) {
+                                    RadarAmber.toArgb()
                                 } else {
-                                    BitmapDescriptorFactory.HUE_CYAN
+                                    ElectricCyan.toArgb()
                                 }
-                                val title = if (target.isLikelyLawEnforcementOrbit) {
-                                    "✈ ${target.callsign} (ORBIT)"
-                                } else {
-                                    "✈ ${target.callsign}"
+                                val m = Marker(view).apply {
+                                    position = GeoPoint(target.lat, target.lng)
+                                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                    title = if (target.isLikelyLawEnforcementOrbit) {
+                                        "✈ ${target.callsign} (ORBIT)"
+                                    } else {
+                                        "✈ ${target.callsign}"
+                                    }
+                                    snippet = "${target.altitudeFeet} ft • ${target.speedKnots} kts" +
+                                        if (target.isLikelyLawEnforcementOrbit) " • Low-Alt Orbit" else ""
+                                    rotation = -target.headingDeg.toFloat()
+                                    icon = createCircleBadgeDrawable(context, tint, android.graphics.Color.WHITE, 20)
                                 }
-                                val snippet = "${target.altitudeFeet} ft • ${target.speedKnots} kts" +
-                                    if (target.isLikelyLawEnforcementOrbit) " • Low-Alt Orbit" else ""
-                                map.addMarker(
-                                    MarkerOptions()
-                                        .position(LatLng(target.lat, target.lng))
-                                        .title(title)
-                                        .snippet(snippet)
-                                        .rotation(target.headingDeg.toFloat())
-                                        .flat(true)
-                                        .icon(BitmapDescriptorFactory.defaultMarker(hue))
-                                        .zIndex(4f)
-                                )?.let { aircraftMarkers.add(it) }
+                                aircraftMarkers.add(m)
+                                view.overlays.add(m)
                             }
                         }
+                        needsInvalidate = true
+                    }
+
+                    if (needsInvalidate) {
+                        view.invalidate()
                     }
                 },
                 modifier = Modifier.fillMaxSize()
@@ -1008,7 +944,7 @@ private fun LiveNavigationMapCard(
                     compactOverlay = true
                 )
 
-                if (isFocusedOnCluster && hasLocationPermission) {
+                if (isFocusedOnCluster && currentLocation != null) {
                     Surface(
                         shape = CircleShape,
                         color = CockpitObsidian.copy(alpha = 0.85f),
@@ -1018,8 +954,8 @@ private fun LiveNavigationMapCard(
                         IconButton(
                             onClick = {
                                 isFocusedOnCluster = false
-                                runCatching {
-                                    mapInstance?.followMyLocation(GoogleMap.CameraPerspective.TILTED)
+                                currentLocation?.let { loc ->
+                                    mapView.controller.animateTo(GeoPoint(loc.latitude, loc.longitude), 14.0, 400L)
                                 }
                             },
                             modifier = Modifier.testTag("map_recenter_button")
@@ -1065,6 +1001,30 @@ private fun LiveNavigationMapCard(
             )
         }
     }
+}
+
+private fun createCircleBadgeDrawable(
+    context: Context,
+    fillArgb: Int,
+    strokeArgb: Int,
+    sizePx: Int
+): Drawable {
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val radius = sizePx * 0.42f
+    val center = sizePx * 0.5f
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = fillArgb
+        style = Paint.Style.FILL
+    }
+    val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = strokeArgb
+        style = Paint.Style.STROKE
+        strokeWidth = sizePx * 0.14f
+    }
+    canvas.drawCircle(center, center, radius, fillPaint)
+    canvas.drawCircle(center, center, radius, strokePaint)
+    return BitmapDrawable(context.resources, bmp)
 }
 
 @Composable

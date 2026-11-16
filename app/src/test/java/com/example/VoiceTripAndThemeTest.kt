@@ -78,7 +78,8 @@ class VoiceTripAndThemeTest {
             hourOfDay = 12
         )
         assertTrue(forcedDarkAtNoon.isDark)
-        assertNotNull(MapThemeResolver.darkMapStyleOptions())
+        assertEquals("CartoDarkMatter", MapThemeResolver.darkTileSource().name())
+        assertEquals("CartoVoyager", MapThemeResolver.lightTileSource().name())
     }
 
     @Test

@@ -4,7 +4,6 @@ import android.location.Location
 import com.example.state.FilterMode
 import com.example.state.LatLngPoint
 import com.example.state.RoadAlert
-import com.google.android.libraries.navigation.RouteSegment
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -35,7 +34,7 @@ object AheadFilter {
 
     fun filterAhead(
         carLocation: Location?,
-        routeSegments: List<RouteSegment>?,
+        routePoints: List<LatLngPoint>,
         rawAlerts: List<RoadAlert>,
         corridorWidthMeters: Double = 45.0,
         lookaheadMiles: Double = 5.0
@@ -43,10 +42,6 @@ object AheadFilter {
         if (carLocation == null) {
             return FilterResult(emptyList(), FilterMode.NO_FIX)
         }
-
-        val routePoints = routeSegments
-            ?.flatMap { segment -> segment.latLngs.map { LatLngPoint(it.latitude, it.longitude) } }
-            .orEmpty()
 
         val speedMps = if (carLocation.hasSpeed()) carLocation.speed.toDouble() else 0.0
         val bearingDeg = if (carLocation.hasBearing()) carLocation.bearing.toDouble() else null

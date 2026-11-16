@@ -1,5 +1,4 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
-import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -17,20 +16,10 @@ android {
     applicationId = "com.aistudio.radarhud.v8k2m"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 3
+    versionName = "3.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    val envProps = Properties().apply {
-      val envFile = rootProject.file(".env")
-      if (envFile.exists()) {
-        envFile.inputStream().use { load(it) }
-      }
-    }
-    manifestPlaceholders["MAPS_API_KEY"] =
-      envProps.getProperty("MAPS_API_KEY")?.takeIf { it.isNotBlank() }
-        ?: System.getenv("MAPS_API_KEY")?.takeIf { it.isNotBlank() }
-        ?: "YOUR_GOOGLE_MAPS_NAVIGATION_API_KEY"
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -139,10 +128,10 @@ dependencies {
   implementation(libs.okhttp)
   implementation(libs.play.services.location)
   // implementation(libs.retrofit)
-  implementation(libs.google.navigation)
-  implementation(libs.google.places) {
-    exclude(group = "com.google.android.gms", module = "play-services-maps")
-  }
+  // Google Navigation & Places replaced with zero-API-key OpenMaps stack (osmdroid + Photon/Nominatim + OSRM)
+  // implementation(libs.google.navigation)
+  // implementation(libs.google.places)
+  implementation(libs.osmdroid.android)
   implementation(libs.androidx.car.app)
   implementation(libs.androidx.car.app.projected)
   testImplementation(libs.androidx.compose.ui.test.junit4)

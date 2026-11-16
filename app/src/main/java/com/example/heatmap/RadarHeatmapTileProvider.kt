@@ -1,40 +1,56 @@
 package com.example.heatmap
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.util.LruCache
 import com.example.state.AlertEncounter
-import com.google.android.gms.maps.model.Tile
-import com.google.android.gms.maps.model.TileProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Overlay
 import java.io.ByteArrayOutputStream
 import java.util.Arrays
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sinh
+
+data class HeatmapTileData(
+    val width: Int,
+    val height: Int,
+    val data: ByteArray
+)
 
 /**
- * High-performance Google Maps SDK [TileProvider] rendering weighted Gaussian
- * radar-alert density heat maps onto 256x256 PNG tiles for `GoogleMap.addTileOverlay`.
+ * High-performance OpenMaps/osmdroid Gaussian density heatmap renderer generating
+ * 256x256 PNG tiles in memory without any external API keys or disk storage permissions.
  *
  * Optimizations:
  * 1. Encounters are pre-projected to Web Mercator world fractions and sorted by `wx`
- *    once per dataset update, allowing `O(log N + K)` binary-search spatial slicing
- *    instead of scanning every historical hit on every tile request.
- * 2. Symmetric 2D Gaussian kernels are precomputed per discrete tile zoom radius
- *    (18, 24, 30 px), eliminating inner-loop `exp()` calls during rasterization.
- * 3. A 512-entry ARGB thermal gradient LUT eliminates `Float.pow` & color branching
- *    across tile pixels, and dirty-bounding-box tracking limits colorization & clearing
- *    strictly to touched pixels.
- * 4. [ThreadLocal] scratch buffers reuse `FloatArray`, `IntArray`, and
- *    [ByteArrayOutputStream] safely across Google Maps tile worker threads.
+ *    once per dataset update, allowing `O(log N + K)` binary-search spatial slicing.
+ * 2. Symmetric 2D Gaussian kernels are precomputed per discrete tile zoom radius (18, 24, 30 px).
+ * 3. Direct 1024-entry raw-density-to-ARGB LUT eliminates inner-loop `exp()`/`pow()`.
+ * 4. [ThreadLocal] scratch buffers reuse `FloatArray`, `IntArray`, and [ByteArrayOutputStream].
  */
 class RadarHeatmapTileProvider(
     initialEncounters: List<AlertEncounter> = emptyList()
-) : TileProvider {
+) {
 
     private data class ProjectedHeatPoint(
         val wx: Double,
@@ -66,6 +82,7 @@ class RadarHeatmapTileProvider(
     private var lastInputCount: Int = initialEncounters.size
 
     companion object {
+        val NO_TILE: HeatmapTileData? = null
         private const val TILE_SIZE = 256
         private const val TILE_PIXEL_COUNT = TILE_SIZE * TILE_SIZE
         private const val COLOR_LUT_SIZE = 512
@@ -76,10 +93,6 @@ class RadarHeatmapTileProvider(
 
         private val DISCRETE_RADII = intArrayOf(18, 24, 30)
 
-        /**
-         * Precomputed 2D Gaussian weight kernels keyed by radius (18, 24, 30 px).
-         * Row-major array of side length `(2 * radius + 1)`.
-         */
         private val KERNELS_BY_RADIUS: Map<Int, FloatArray> = DISCRETE_RADII.associateWith { radius ->
             val diameter = radius * 2 + 1
             val kernel = FloatArray(diameter * diameter)
@@ -99,18 +112,11 @@ class RadarHeatmapTileProvider(
             kernel
         }
 
-        /**
-         * Precomputed 512-entry ARGB thermal palette LUT (Cyan -> Amber -> Crimson).
-         */
         private val COLOR_LUT: IntArray = IntArray(COLOR_LUT_SIZE) { idx ->
             val t = idx.toFloat() / (COLOR_LUT_SIZE - 1).toFloat()
             computeGradientColor(t)
         }
 
-        /**
-         * Direct 1024-entry raw-density-to-ARGB LUT combining `normalizeDensity` and
-         * `COLOR_LUT` so the hot tile pixel loop avoids all `exp()` and `pow()` calls.
-         */
         private val RAW_DENSITY_COLOR_LUT: IntArray = IntArray(RAW_LUT_SIZE) { idx ->
             val raw = (idx.toFloat() / (RAW_LUT_SIZE - 1).toFloat()) * MAX_TRACKED_RAW_DENSITY
             if (raw <= 0.04f) {
@@ -131,15 +137,9 @@ class RadarHeatmapTileProvider(
             return x to y
         }
 
-        /**
-         * Maps raw accumulated Gaussian density into normalized `[0f, 1f]` intensity
-         * with smooth saturation so repeated multi-hit trap spots escalate clearly
-         * into crimson while isolated low-weight alerts remain translucent cyan/amber.
-         */
         fun normalizeDensity(rawDensity: Float): Float {
             if (rawDensity <= 0f) return 0f
             val linear = rawDensity / REFERENCE_PEAK_DENSITY
-            // Smooth rational-like rolloff keeps 1 hit around 0.25..0.45 and stacked hits 0.75..1.0
             return (1f - exp((-rawDensity * 0.95f).toDouble()).toFloat())
                 .coerceAtLeast(linear.coerceAtMost(0.65f))
                 .coerceIn(0f, 1f)
@@ -215,9 +215,6 @@ class RadarHeatmapTileProvider(
             return projected.toTypedArray()
         }
 
-        /**
-         * Binary search for the first point index whose `wx >= targetX`.
-         */
         private fun lowerBoundX(points: Array<ProjectedHeatPoint>, targetX: Double): Int {
             var lo = 0
             var hi = points.size
@@ -233,10 +230,6 @@ class RadarHeatmapTileProvider(
         }
     }
 
-    /**
-     * Updates the projected encounter point cloud. Returns `true` if the dataset
-     * actually changed (indicating tile caches should be invalidated).
-     */
     fun updateEncounters(updated: List<AlertEncounter>): Boolean {
         val newSig = computeSignature(updated)
         if (newSig == lastDatasetSignature && updated.size == lastInputCount) {
@@ -248,14 +241,36 @@ class RadarHeatmapTileProvider(
         return true
     }
 
-    override fun getTile(x: Int, y: Int, zoom: Int): Tile {
+    /**
+     * Direct ARGB-8888 bitmap path for [HeatmapOsmdroidOverlay], bypassing PNG compression/decompression
+     * during real-time OpenMaps pan and zoom gestures.
+     */
+    fun getTileBitmap(x: Int, y: Int, zoom: Int): Bitmap? {
+        return rasterizeTileBitmap(x, y, zoom)
+    }
+
+    fun getTile(x: Int, y: Int, zoom: Int): HeatmapTileData? {
+        val bitmap = rasterizeTileBitmap(x, y, zoom) ?: return NO_TILE
+        val activeBuffers = scratchLocal.get()!!
+        val pngBytes = try {
+            val stream = activeBuffers.stream
+            stream.reset()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 90, stream)
+            stream.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+        return HeatmapTileData(TILE_SIZE, TILE_SIZE, pngBytes)
+    }
+
+    private fun rasterizeTileBitmap(x: Int, y: Int, zoom: Int): Bitmap? {
         val snapshot = projectedPoints
         if (snapshot.isEmpty() || zoom < 3 || zoom > 20) {
-            return TileProvider.NO_TILE
+            return null
         }
 
         val nInt = 1 shl zoom
-        if (y < 0 || y >= nInt) return TileProvider.NO_TILE
+        if (y < 0 || y >= nInt) return null
         val wrappedX = ((x % nInt) + nInt) % nInt
         val n = nInt.toDouble()
 
@@ -274,7 +289,7 @@ class RadarHeatmapTileProvider(
 
         val startIdx = lowerBoundX(snapshot, tileMinX)
         if (startIdx >= snapshot.size || snapshot[startIdx].wx > tileMaxX) {
-            return TileProvider.NO_TILE
+            return null
         }
 
         var buffers: TileScratchBuffers? = null
@@ -319,9 +334,9 @@ class RadarHeatmapTileProvider(
             }
         }
 
-        val activeBuffers = buffers ?: return TileProvider.NO_TILE
+        val activeBuffers = buffers ?: return null
         if (dirtyMaxX < dirtyMinX || dirtyMaxY < dirtyMinY) {
-            return TileProvider.NO_TILE
+            return null
         }
 
         val grid = activeBuffers.grid
@@ -341,18 +356,118 @@ class RadarHeatmapTileProvider(
             }
 
             val bitmap = Bitmap.createBitmap(TILE_SIZE, TILE_SIZE, Bitmap.Config.ARGB_8888)
-            val pngBytes = try {
-                bitmap.setPixels(pixels, 0, TILE_SIZE, 0, 0, TILE_SIZE, TILE_SIZE)
-                val stream = activeBuffers.stream
-                stream.reset()
-                bitmap.compress(Bitmap.CompressFormat.PNG, 90, stream)
-                stream.toByteArray()
-            } finally {
-                bitmap.recycle()
-            }
-            return Tile(TILE_SIZE, TILE_SIZE, pngBytes)
+            bitmap.setPixels(pixels, 0, TILE_SIZE, 0, 0, TILE_SIZE, TILE_SIZE)
+            return bitmap
         } finally {
             activeBuffers.resetDirtyRegion(dirtyMinX, dirtyMaxX, dirtyMinY, dirtyMaxY)
         }
+    }
+}
+
+/**
+ * Custom hardware-friendly [Overlay] rendering in-memory heatmap PNG tiles directly onto an
+ * osmdroid [MapView] canvas with LRU bitmap caching and background rasterization.
+ */
+class HeatmapOsmdroidOverlay(
+    private val tileProvider: RadarHeatmapTileProvider
+) : Overlay() {
+
+    private val renderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val generation = AtomicInteger(0)
+    private val bitmapCache = LruCache<String, Bitmap>(64)
+    private val emptyKeys = Collections.synchronizedSet(HashSet<String>())
+    private val inFlightKeys = Collections.synchronizedSet(HashSet<String>())
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val nwPoint = android.graphics.Point()
+    private val sePoint = android.graphics.Point()
+    private val destRect = Rect()
+
+    fun invalidateTiles(mapView: MapView?) {
+        generation.incrementAndGet()
+        bitmapCache.evictAll()
+        emptyKeys.clear()
+        inFlightKeys.clear()
+        mapView?.postInvalidate()
+    }
+
+    override fun onDetach(mapView: MapView?) {
+        bitmapCache.evictAll()
+        emptyKeys.clear()
+        inFlightKeys.clear()
+        renderScope.cancel()
+        super.onDetach(mapView)
+    }
+
+    override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
+        if (shadow || !isEnabled) return
+        val zoom = mapView.zoomLevelDouble.roundToInt().coerceIn(3, 19)
+        val n = 1 shl zoom
+        val bbox = mapView.boundingBox ?: return
+        val minTx = floor(((bbox.lonWest + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+        val maxTx = floor(((bbox.lonEast + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+        val minTy = latToTileY(bbox.latNorth, zoom, n)
+        val maxTy = latToTileY(bbox.latSouth, zoom, n)
+
+        // Guard against extreme low-zoom tile explosion
+        if ((maxTx - minTx + 1) * (maxTy - minTy + 1) > 48) return
+
+        val gen = generation.get()
+        val projection = mapView.projection
+
+        for (ty in minTy..maxTy) {
+            val latN = tileYToLat(ty, n)
+            val latS = tileYToLat(ty + 1, n)
+            for (tx in minTx..maxTx) {
+                val key = "$gen:$zoom:$tx:$ty"
+                val cached = bitmapCache.get(key)
+                if (cached != null) {
+                    val lonW = tileXToLon(tx, n)
+                    val lonE = tileXToLon(tx + 1, n)
+                    projection.toPixels(GeoPoint(latN, lonW), nwPoint)
+                    projection.toPixels(GeoPoint(latS, lonE), sePoint)
+                    destRect.set(
+                        min(nwPoint.x, sePoint.x),
+                        min(nwPoint.y, sePoint.y),
+                        max(nwPoint.x, sePoint.x),
+                        max(nwPoint.y, sePoint.y)
+                    )
+                    if (!destRect.isEmpty) {
+                        canvas.drawBitmap(cached, null, destRect, bitmapPaint)
+                    }
+                } else if (!emptyKeys.contains(key) && inFlightKeys.add(key)) {
+                    renderScope.launch {
+                        try {
+                            val bmp = tileProvider.getTileBitmap(tx, ty, zoom)
+                            if (gen != generation.get()) {
+                                bmp?.recycle()
+                                return@launch
+                            }
+                            if (bmp == null) {
+                                emptyKeys.add(key)
+                            } else {
+                                bitmapCache.put(key, bmp)
+                                mapView.postInvalidate()
+                            }
+                        } finally {
+                            inFlightKeys.remove(key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun latToTileY(latDeg: Double, zoom: Int, n: Int): Int {
+        val safeLat = latDeg.coerceIn(-85.0511, 85.0511)
+        val latRad = Math.toRadians(safeLat)
+        val raw = floor((1.0 - ln(kotlin.math.tan(latRad) + 1.0 / kotlin.math.cos(latRad)) / PI) / 2.0 * n).toInt()
+        return raw.coerceIn(0, n - 1)
+    }
+
+    private fun tileXToLon(x: Int, n: Int): Double = (x.toDouble() / n.toDouble()) * 360.0 - 180.0
+
+    private fun tileYToLat(y: Int, n: Int): Double {
+        val rad = atan(sinh(PI * (1.0 - 2.0 * y.toDouble() / n.toDouble())))
+        return Math.toDegrees(rad)
     }
 }

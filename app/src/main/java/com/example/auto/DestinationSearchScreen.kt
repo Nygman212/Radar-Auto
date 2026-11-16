@@ -23,8 +23,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Android Auto SearchTemplate screen backed by Google Places SDK (New) Autocomplete
- * with session tokens, location biasing, debounced search, and Recent Destinations fallback.
+ * Android Auto SearchTemplate screen backed by zero-API-key OpenStreetMap (Photon + Nominatim)
+ * geocoding, location biasing, debounced search, and Recent Destinations fallback.
  */
 class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
 
@@ -173,7 +173,9 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             placesRepo.resolvePlaceDestination(
                 placeId = suggestion.placeId,
                 fallbackName = suggestion.primaryText,
-                fallbackAddress = suggestion.secondaryText
+                fallbackAddress = suggestion.secondaryText,
+                lat = suggestion.lat,
+                lng = suggestion.lng
             ).onSuccess { dest ->
                 isLoading = false
                 sendDestinationAndClose(dest)

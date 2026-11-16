@@ -1,12 +1,14 @@
 package com.example.auto
 
 import com.example.state.MapStyleMode
-import com.google.android.gms.maps.model.MapStyleOptions
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.tileprovider.tilesource.XYTileSource
 import java.time.LocalTime
 
 /**
- * Resolves whether the Android Auto navigation map should render in dark (night) or light (day) style
- * based on user preference, vehicle headlight / CarContext dark mode signal, and time of day.
+ * Resolves whether the map should render in dark (night) or light (day) style
+ * based on user preference, vehicle headlight / CarContext dark mode signal, and time of day,
+ * and builds zero-API-key OpenStreetMap / CartoDB tile sources for osmdroid.
  */
 object MapThemeResolver {
 
@@ -40,64 +42,43 @@ object MapThemeResolver {
         return normalized >= 19 || normalized < 6
     }
 
-    /**
-     * High-contrast obsidian cockpit JSON map style for GoogleMap on Android Auto at night.
-     */
-    fun darkMapStyleOptions(): MapStyleOptions = MapStyleOptions(DARK_MAP_STYLE_JSON)
+    fun osmTileSource(isDark: Boolean): OnlineTileSourceBase {
+        return if (isDark) darkTileSource() else lightTileSource()
+    }
 
-    private const val DARK_MAP_STYLE_JSON = """
-    [
-      {
-        "elementType": "geometry",
-        "stylers": [{ "color": "#0b111e" }]
-      },
-      {
-        "elementType": "labels.icon",
-        "stylers": [{ "visibility": "off" }]
-      },
-      {
-        "elementType": "labels.text.fill",
-        "stylers": [{ "color": "#8ea2c4" }]
-      },
-      {
-        "elementType": "labels.text.stroke",
-        "stylers": [{ "color": "#0b111e" }]
-      },
-      {
-        "featureType": "administrative",
-        "elementType": "geometry",
-        "stylers": [{ "color": "#1e293b" }]
-      },
-      {
-        "featureType": "poi",
-        "elementType": "geometry",
-        "stylers": [{ "color": "#111a2c" }]
-      },
-      {
-        "featureType": "road",
-        "elementType": "geometry.fill",
-        "stylers": [{ "color": "#1e293b" }]
-      },
-      {
-        "featureType": "road",
-        "elementType": "geometry.stroke",
-        "stylers": [{ "color": "#0f172a" }]
-      },
-      {
-        "featureType": "road.highway",
-        "elementType": "geometry.fill",
-        "stylers": [{ "color": "#263854" }]
-      },
-      {
-        "featureType": "road.highway",
-        "elementType": "geometry.stroke",
-        "stylers": [{ "color": "#00b8d4" }, { "weight": 0.6 }]
-      },
-      {
-        "featureType": "water",
-        "elementType": "geometry",
-        "stylers": [{ "color": "#060b14" }]
-      }
-    ]
-    """
+    /**
+     * Obsidian dark cockpit tiles via CartoDB DarkMatter (no API key required).
+     */
+    fun darkTileSource(): OnlineTileSourceBase = XYTileSource(
+        "CartoDarkMatter",
+        2,
+        19,
+        256,
+        ".png",
+        arrayOf(
+            "https://a.basemaps.cartocdn.com/dark_all/",
+            "https://b.basemaps.cartocdn.com/dark_all/",
+            "https://c.basemaps.cartocdn.com/dark_all/",
+            "https://d.basemaps.cartocdn.com/dark_all/"
+        ),
+        "© OpenStreetMap contributors © CARTO"
+    )
+
+    /**
+     * Crisp daylight road map tiles via CartoDB Voyager (no API key required).
+     */
+    fun lightTileSource(): OnlineTileSourceBase = XYTileSource(
+        "CartoVoyager",
+        2,
+        19,
+        256,
+        ".png",
+        arrayOf(
+            "https://a.basemaps.cartocdn.com/rastertiles/voyager/",
+            "https://b.basemaps.cartocdn.com/rastertiles/voyager/",
+            "https://c.basemaps.cartocdn.com/rastertiles/voyager/",
+            "https://d.basemaps.cartocdn.com/rastertiles/voyager/"
+        ),
+        "© OpenStreetMap contributors © CARTO"
+    )
 }
