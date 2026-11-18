@@ -90,8 +90,28 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
         val nominatimResult = queryNominatim(trimmed, originPt)
         if (nominatimResult.isSuccess) {
             val hits = nominatimResult.getOrDefault(emptyList())
-            cacheSuggestions(hits)
-            return@withContext Result.success(hits)
+            if (hits.isNotEmpty()) {
+                cacheSuggestions(hits)
+                return@withContext Result.success(hits)
+            }
+        }
+
+        val apiKey = MapsConfig.openMapsApiKey()
+        if (apiKey != null) {
+            val geoapifyHits = queryGeoapify(trimmed, originPt, apiKey).getOrDefault(emptyList())
+            if (geoapifyHits.isNotEmpty()) {
+                cacheSuggestions(geoapifyHits)
+                return@withContext Result.success(geoapifyHits)
+            }
+            val mapTilerHits = queryMapTilerGeocode(trimmed, originPt, apiKey).getOrDefault(emptyList())
+            if (mapTilerHits.isNotEmpty()) {
+                cacheSuggestions(mapTilerHits)
+                return@withContext Result.success(mapTilerHits)
+            }
+        }
+
+        if (nominatimResult.isSuccess) {
+            return@withContext Result.success(emptyList())
         }
 
         val failure = nominatimResult.exceptionOrNull()
@@ -216,6 +236,64 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
             }
             val body = resp.body?.string().orEmpty()
             parseNominatimResponse(body, originPoint)
+        }
+    }
+
+    private fun queryGeoapify(
+        query: String,
+        originPoint: LatLngPoint?,
+        apiKey: String
+    ): Result<List<DestinationSuggestion>> = runCatching {
+        val urlBuilder = Uri.parse(MapsConfig.GEOAPIFY_AUTOCOMPLETE_URL).buildUpon()
+            .appendQueryParameter("text", query)
+            .appendQueryParameter("limit", "8")
+            .appendQueryParameter("apiKey", apiKey)
+        if (originPoint != null) {
+            urlBuilder.appendQueryParameter(
+                "bias",
+                String.format(Locale.US, "proximity:%.5f,%.5f", originPoint.lng, originPoint.lat)
+            )
+        }
+        val req = Request.Builder()
+            .url(urlBuilder.build().toString())
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Geoapify geocode HTTP ${resp.code}")
+            }
+            parsePhotonResponse(resp.body?.string().orEmpty(), originPoint)
+        }
+    }
+
+    private fun queryMapTilerGeocode(
+        query: String,
+        originPoint: LatLngPoint?,
+        apiKey: String
+    ): Result<List<DestinationSuggestion>> = runCatching {
+        val encoded = Uri.encode(query)
+        val urlBuilder = Uri.parse("${MapsConfig.MAPTILER_GEOCODE_BASE_URL}/$encoded.json").buildUpon()
+            .appendQueryParameter("limit", "8")
+            .appendQueryParameter("key", apiKey)
+        if (originPoint != null) {
+            urlBuilder.appendQueryParameter(
+                "proximity",
+                String.format(Locale.US, "%.5f,%.5f", originPoint.lng, originPoint.lat)
+            )
+        }
+        val req = Request.Builder()
+            .url(urlBuilder.build().toString())
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("MapTiler geocode HTTP ${resp.code}")
+            }
+            parsePhotonResponse(resp.body?.string().orEmpty(), originPoint)
         }
     }
 

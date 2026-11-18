@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
@@ -25,6 +27,7 @@ import com.example.audio.AlertAudioManager
 import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.AlertEncounterTracker
 import com.example.heatmap.HeatmapClusterEngine
+import com.example.heatmap.SabreAlertHistoryStore
 import com.example.lockout.LockoutEngine
 import com.example.lockout.LockoutStore
 import com.example.overlays.MapOverlaysRepository
@@ -111,6 +114,7 @@ class RadarForegroundService : Service() {
     private lateinit var tripSummaryStore: TripSummaryStore
     private lateinit var recentDestinationsStore: RecentDestinationsStore
     private lateinit var encounterStore: AlertEncounterStore
+    private lateinit var sabreHistoryStore: SabreAlertHistoryStore
     private lateinit var lockoutStore: LockoutStore
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var voiceCoordinator: VoiceCommandCoordinator
@@ -135,6 +139,12 @@ class RadarForegroundService : Service() {
     private var encounterFlushJob: Job? = null
     private var instantMuteTimerJob: Job? = null
     private var lastAutoThreatSummaryMs: Long = 0L
+    private var lastLoggedSpeedLimitMph: Int? = null
+    private var lastSabreHistorySig: Int = 0
+    private var lastSabreHistoryRecordMs: Long = 0L
+    private var locationManager: LocationManager? = null
+    private var lastSpeedSampleLocation: Location? = null
+    private var locationTrackingStarted = false
     private var isShuttingDown = false
     private var carConnection: CarConnection? = null
     private val carConnectionObserver = Observer<Int> { connType ->
@@ -157,6 +167,15 @@ class RadarForegroundService : Service() {
         }
     }
 
+    private val systemLocationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            handleLocationUpdate(location)
+        }
+
+        override fun onProviderEnabled(provider: String) = Unit
+        override fun onProviderDisabled(provider: String) = Unit
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -164,11 +183,13 @@ class RadarForegroundService : Service() {
         tripSummaryStore = TripSummaryStore(this)
         recentDestinationsStore = RecentDestinationsStore(this)
         encounterStore = AlertEncounterStore(this)
+        sabreHistoryStore = SabreAlertHistoryStore(this)
         lockoutStore = LockoutStore(this)
         sabreClient = SabreClient(this)
         audioManager = AlertAudioManager(this)
         voiceCoordinator = VoiceCommandCoordinator(this, serviceScope, audioManager)
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
         serviceScope.launch {
             lockoutStore.lockoutsFlow.collect { rules ->
@@ -205,12 +226,20 @@ class RadarForegroundService : Service() {
         RadarAppState.appendLog("SERVICE", "RadarForegroundService started")
 
         // Check installed SABRE plugin availability on startup
-        val detectedPkg = sabreClient.detectInstalledPlugin()
+        val detectedPkg = sabreClient.detectInstalledPlugin(forceRefresh = true)
         if (detectedPkg != null) {
             RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, detectedPkg)
-            RadarAppState.appendLog("SABRE", "Detected plugin: $detectedPkg")
+            RadarAppState.appendLog("SABRE", "Detected plugin: $detectedPkg (initializing handshake)")
+            serviceScope.launch {
+                val ack = sabreClient.performHandshake(detectedPkg)
+                RadarAppState.updateSabreDiagnostic(
+                    if (ack) "Plugin IPC ready ($detectedPkg)"
+                    else "$detectedPkg detected — tap Launch WZSabre if background IPC sleeps"
+                )
+            }
         } else {
             RadarAppState.updateSabreStatus(SabreStatus.STANDALONE_ACTIVE, null)
+            RadarAppState.updateSabreDiagnostic("Standalone Direct Feed Ready")
             RadarAppState.appendLog("SABRE", "No external SABRE plugin installed; Standalone direct feed ready")
         }
 
@@ -242,11 +271,14 @@ class RadarForegroundService : Service() {
         }
 
         promoteToForeground()
+        startLocationTracking()
 
-        // Auto-connect to preferred/paired Uniden R8 if Bluetooth permissions are granted
+        // Auto-connect to preferred/paired/nearby Uniden R8 if Bluetooth permissions are granted
         val connState = RadarAppState.unidenConnectionState.value
-        if (connState is UnidenConnectionState.Disconnected && bleManager.hasBluetoothPermissions()) {
-            bleManager.autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address)
+        if ((connState is UnidenConnectionState.Disconnected || connState is UnidenConnectionState.PairingRequired) &&
+            bleManager.hasBluetoothPermissions()
+        ) {
+            bleManager.autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address, scanIfUnpaired = true)
         }
 
         return START_STICKY
@@ -281,6 +313,15 @@ class RadarForegroundService : Service() {
         }
         RadarAppState.onUserMarkR8Requested = {
             bleManager.sendUserMarkCommand()
+        }
+        RadarAppState.onMuteR8WithResult = {
+            bleManager.sendMuteCommand()
+        }
+        RadarAppState.onUserMarkR8WithResult = {
+            bleManager.sendUserMarkCommand()
+        }
+        RadarAppState.onAutoConnectR8Requested = {
+            bleManager.autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address, scanIfUnpaired = true)
         }
         RadarAppState.onStartBleScanRequested = {
             bleManager.startBleScan()
@@ -352,6 +393,9 @@ class RadarForegroundService : Service() {
                 val roadName = RadarAppState.navStepPreview.value?.roadName.orEmpty()
                 val reported = sabreClient.reportNewAlert(alertType, loc, roadName)
                 RadarAppState.addDriverReportedAlert(reported)
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { sabreHistoryStore.recordAlerts(listOf(reported)) }
+                }
                 RadarAppState.appendLog("REPORT", "Logged ${reported.label} at current position")
             } else {
                 RadarAppState.appendLog("REPORT", "GPS fix required to report hazard", isWarning = true)
@@ -405,50 +449,111 @@ class RadarForegroundService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun startLocationTracking() {
-        if (!hasLocationPermission()) return
+        if (!hasLocationPermission() || locationTrackingStarted) return
 
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_500L)
             .setMinUpdateIntervalMillis(1_000L)
             .build()
 
         runCatching {
+            locationTrackingStarted = true
+            fusedLocationClient.lastLocation.addOnSuccessListener { lastLoc ->
+                if (lastLoc != null) {
+                    handleLocationUpdate(lastLoc)
+                }
+            }
             fusedLocationClient.requestLocationUpdates(
                 request,
                 fusedLocationCallback,
                 Looper.getMainLooper()
             )
+            locationManager?.let { lm ->
+                if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER,
+                        1_000L,
+                        1f,
+                        systemLocationListener,
+                        Looper.getMainLooper()
+                    )
+                } else if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER,
+                        2_000L,
+                        5f,
+                        systemLocationListener,
+                        Looper.getMainLooper()
+                    )
+                }
+            }
+        }.onFailure {
+            locationTrackingStarted = false
         }
     }
 
     private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
+        val enrichedLocation = enrichLocationSpeed(location)
         if (!fromSimulation) {
-            RadarAppState.updateLocation(location)
-            NavigatorHolder.onLocationUpdated(location)
+            RadarAppState.updateLocation(enrichedLocation)
+            NavigatorHolder.onLocationUpdated(enrichedLocation)
         }
-        RadarAppState.updateActiveTrip(tripTracker.onLocationSample(location))
-        refreshSpeedLimitIfNeeded(location)
+        RadarAppState.updateActiveTrip(tripTracker.onLocationSample(enrichedLocation))
+        refreshSpeedLimitIfNeeded(enrichedLocation)
 
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastSpatialEvalAtMs >= 1_200L) {
             lastSpatialEvalAtMs = nowMs
             val raw = RadarAppState.rawSabreAlerts.value
             if (raw.isNotEmpty()) {
-                applyAheadFilterAndCheckAlerts(location, raw)
+                applyAheadFilterAndCheckAlerts(enrichedLocation, raw)
             }
-            evaluatePredictiveHotspots(location)
+            evaluatePredictiveHotspots(enrichedLocation)
             encounterTracker.flushIfIdle(nowMs)?.let { completed ->
                 handleCompletedEncounter(completed)
             }
         }
     }
 
+    internal fun enrichLocationSpeed(incoming: Location): Location {
+        val copy = Location(incoming)
+        val prev = lastSpeedSampleLocation
+        lastSpeedSampleLocation = Location(incoming)
+        if (!copy.hasSpeed() && prev != null) {
+            val dtSec = (incoming.time - prev.time) / 1000.0
+            val accuracyOk = !incoming.hasAccuracy() || incoming.accuracy <= 45f
+            if (dtSec in 0.5..10.0 && accuracyOk) {
+                val distMeters = prev.distanceTo(incoming)
+                val derivedMps = (distMeters / dtSec).toFloat()
+                if (derivedMps in 0f..90f) {
+                    copy.speed = if (derivedMps < 0.45f) 0f else derivedMps
+                }
+            }
+        }
+        return copy
+    }
+
     private fun refreshSpeedLimitIfNeeded(location: Location) {
         if (!speedLimitProvider.shouldQuery(location)) return
         if (speedLimitJob?.isActive == true) return
         speedLimitJob = serviceScope.launch {
-            speedLimitProvider.maybeFetchSpeedLimitMph(location)
-                .onSuccess { limitMph ->
-                    RadarAppState.updateSpeedLimitMph(limitMph)
+            speedLimitProvider.maybeFetchRoadLimit(location)
+                .onSuccess { resolved ->
+                    RadarAppState.updateSpeedLimitMph(resolved.limitMph)
+                    if (resolved.limitMph != null && resolved.limitMph != lastLoggedSpeedLimitMph) {
+                        lastLoggedSpeedLimitMph = resolved.limitMph
+                        val roadSuffix = resolved.roadName?.let { " on $it" }.orEmpty()
+                        RadarAppState.appendLog(
+                            "LIMIT",
+                            "Posted/Road limit ${resolved.limitMph} mph$roadSuffix (${resolved.source})"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    RadarAppState.appendLog(
+                        "LIMIT",
+                        "Speed limit lookup error: ${err.localizedMessage ?: "network timeout"}",
+                        isWarning = true
+                    )
                 }
         }
     }
@@ -465,7 +570,21 @@ class RadarForegroundService : Service() {
     }
 
     private suspend fun pollSabreOnce() {
-        val loc = RadarAppState.currentLocation.value ?: return
+        val detected = sabreClient.detectInstalledPlugin(forceRefresh = true)
+        val loc = RadarAppState.currentLocation.value
+        if (loc == null) {
+            if (detected != null) {
+                val ack = sabreClient.performHandshake(detected)
+                RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, detected)
+                RadarAppState.updateSabreDiagnostic(
+                    if (ack) "$detected IPC connected • Waiting for GPS fix"
+                    else "$detected detected — tap Launch WZSabre & grant GPS for corridor alerts"
+                )
+            } else {
+                RadarAppState.updateSabreDiagnostic("Waiting for GPS fix for SABRE corridor alerts")
+            }
+            return
+        }
         val settings = RadarAppState.settings.value
         val (status, rawAlerts) = sabreClient.fetchAlerts(
             location = loc,
@@ -473,7 +592,24 @@ class RadarForegroundService : Service() {
             allowStandaloneFallback = settings.useStandaloneSabreFallback
         )
         RadarAppState.updateSabreStatus(status, sabreClient.detectInstalledPlugin())
+        recordSabreHistoryThrottled(rawAlerts)
         applyAheadFilterAndCheckAlerts(loc, rawAlerts)
+    }
+
+    private fun recordSabreHistoryThrottled(rawAlerts: List<RoadAlert>) {
+        if (rawAlerts.isEmpty()) return
+        val sig = rawAlerts.fold(rawAlerts.size) { acc, a ->
+            31 * acc + a.id.hashCode() + a.type.ordinal
+        }
+        val nowMs = System.currentTimeMillis()
+        if (sig == lastSabreHistorySig && (nowMs - lastSabreHistoryRecordMs) < 300_000L) {
+            return
+        }
+        lastSabreHistorySig = sig
+        lastSabreHistoryRecordMs = nowMs
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching { sabreHistoryStore.recordAlerts(rawAlerts, nowMs) }
+        }
     }
 
     private fun applyAheadFilterAndCheckAlerts(location: Location, rawAlerts: List<RoadAlert>) {
@@ -890,11 +1026,17 @@ class RadarForegroundService : Service() {
         encounterFlushJob?.cancel()
         instantMuteTimerJob?.cancel()
         NavigatorHolder.onSimulatedLocationListener = null
+        locationTrackingStarted = false
+        lastSpeedSampleLocation = null
         runCatching { fusedLocationClient.removeLocationUpdates(fusedLocationCallback) }
+        runCatching { locationManager?.removeUpdates(systemLocationListener) }
         runCatching { carConnection?.type?.removeObserver(carConnectionObserver) }
         carConnection = null
         RadarAppState.onMuteR8Requested = null
         RadarAppState.onUserMarkR8Requested = null
+        RadarAppState.onMuteR8WithResult = null
+        RadarAppState.onUserMarkR8WithResult = null
+        RadarAppState.onAutoConnectR8Requested = null
         RadarAppState.onStartBleScanRequested = null
         RadarAppState.onStopBleScanRequested = null
         RadarAppState.onConnectR8DeviceRequested = null

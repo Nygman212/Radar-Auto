@@ -6,6 +6,7 @@
     <string name="nav_copilot">Co-Pilot</string>
     <string name="nav_devices">Devices</string>
     <string name="nav_settings">Settings</string>
+    <string name="nav_diagnostics">Diagnostics</string>
     <string name="status_nav_sdk">OpenMaps</string>
     <string name="status_uniden_r8">Uniden R8</string>
     <string name="status_sabre">SABRE</string>

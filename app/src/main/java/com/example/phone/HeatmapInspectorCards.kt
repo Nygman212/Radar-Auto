@@ -12,30 +12,41 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -46,11 +57,16 @@ import com.example.lockout.LockoutEngine
 import com.example.state.AircraftTarget
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapFilterMode
+import com.example.state.MapViewTheme
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
 import com.example.state.RadarHudSettings
+import com.example.state.SabreAlertType
+import com.example.state.SabreHeatZone
 import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitCardElevated
+import com.example.ui.theme.CockpitDivider
+import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ElectricCyanDim
@@ -64,6 +80,76 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.uniden.RadarSignalIntelligence
 import java.util.Locale
+
+@Composable
+fun MapViewThemePickerButton(
+    selectedTheme: MapViewTheme,
+    onSelectTheme: (MapViewTheme) -> Unit,
+    modifier: Modifier = Modifier,
+    buttonTestTag: String = "map_theme_picker_button"
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            shape = CircleShape,
+            color = CockpitObsidian.copy(alpha = 0.85f),
+            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+            modifier = Modifier.size(48.dp)
+        ) {
+            IconButton(
+                onClick = { expanded = true },
+                modifier = Modifier.testTag(buttonTestTag)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Map,
+                    contentDescription = "Switch map view theme (${selectedTheme.label})",
+                    tint = ElectricCyan
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = CockpitCardElevated
+        ) {
+            MapViewTheme.entries.forEach { theme ->
+                val isSelected = theme == selectedTheme
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                text = theme.label,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) ElectricCyan else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = theme.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Selected",
+                                tint = ElectricCyan
+                            )
+                        }
+                    } else null,
+                    onClick = {
+                        onSelectTheme(theme)
+                        expanded = false
+                    },
+                    modifier = Modifier.testTag("map_theme_menu_${theme.name.lowercase()}")
+                )
+            }
+        }
+    }
+}
 
 @Composable
 fun MapLayersControlCard(
@@ -83,12 +169,22 @@ fun MapLayersControlCard(
     onSelectCluster: (HeatMapCluster) -> Unit,
     visibleBands: Set<RadarBand> = RadarBandFilterGroup.ALL_BANDS,
     onToggleBandGroup: (RadarBandFilterGroup) -> Unit = {},
-    onSetVisibleBands: (Set<RadarBand>) -> Unit = {}
+    onSetVisibleBands: (Set<RadarBand>) -> Unit = {},
+    onSelectViewTheme: (MapViewTheme) -> Unit = {},
+    sabreHistoryCount: Int = 0,
+    sabreZones: List<SabreHeatZone> = emptyList(),
+    sabreEnforcementOnly: Boolean = false,
+    selectedSabreZoneId: String? = null,
+    onToggleSabreHeatmap: () -> Unit = {},
+    onToggleSabreEnforcementOnly: () -> Unit = {},
+    onClearSabreHistory: () -> Unit = {},
+    onSelectSabreZone: (SabreHeatZone) -> Unit = {}
 ) {
     val orbitCount = remember(aircraftTargets) {
         aircraftTargets.count { it.isLikelyLawEnforcementOrbit }
     }
     val topClusters = remember(clusters) { clusters.take(4) }
+    val topSabreZones = remember(sabreZones) { sabreZones.take(4) }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = CockpitCard),
@@ -113,7 +209,7 @@ fun MapLayersControlCard(
                 ) {
                     Icon(Icons.Default.Layers, contentDescription = null, tint = ElectricCyan)
                     Text(
-                        text = "Tactical Map Overlays",
+                        text = "Map View & Tactical Overlays",
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
@@ -123,6 +219,32 @@ fun MapLayersControlCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Map Theme: ${settings.mapViewTheme.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ElectricCyan
+                )
+                FlowWrapRow(
+                    horizontalSpacing = 8.dp,
+                    verticalSpacing = 6.dp
+                ) {
+                    MapViewTheme.entries.forEach { theme ->
+                        val selected = settings.mapViewTheme == theme
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectViewTheme(theme) },
+                            label = { Text(theme.shortLabel) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ElectricCyanDim,
+                                selectedLabelColor = ElectricCyan
+                            ),
+                            modifier = Modifier.testTag("map_theme_chip_${theme.name.lowercase()}")
+                        )
+                    }
+                }
             }
 
             FlowWrapRow(
@@ -146,6 +268,25 @@ fun MapLayersControlCard(
                         selectedLeadingIconColor = LaserCrimson
                     ),
                     modifier = Modifier.testTag("toggle_heatmap_layer")
+                )
+
+                FilterChip(
+                    selected = settings.showSabreHeatmapLayer,
+                    onClick = onToggleSabreHeatmap,
+                    label = { Text("SABRE Heatmap") },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Shield,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = RadarAmberDim,
+                        selectedLabelColor = RadarAmber,
+                        selectedLeadingIconColor = RadarAmber
+                    ),
+                    modifier = Modifier.testTag("toggle_sabre_heatmap_layer")
                 )
 
                 FilterChip(
@@ -312,6 +453,94 @@ fun MapLayersControlCard(
                             }
                         }
                     }
+                }
+            }
+
+            if (settings.showSabreHeatmapLayer) {
+                HorizontalDivider(thickness = 1.dp, color = CockpitDivider)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Historical SABRE Trap Zones ($sabreHistoryCount spots • ${sabreZones.size} zones)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RadarAmber
+                    )
+                    if (sabreHistoryCount > 0) {
+                        TextButton(
+                            onClick = onClearSabreHistory,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("clear_sabre_history_button")
+                        ) {
+                            Text("Clear", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                FlowWrapRow(
+                    horizontalSpacing = 8.dp,
+                    verticalSpacing = 6.dp
+                ) {
+                    FilterChip(
+                        selected = sabreEnforcementOnly,
+                        onClick = onToggleSabreEnforcementOnly,
+                        label = { Text("Traps & Police Only") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = RadarAmberDim,
+                            selectedLabelColor = RadarAmber
+                        ),
+                        modifier = Modifier.testTag("toggle_sabre_traps_only")
+                    )
+
+                    topSabreZones.forEach { zone ->
+                        val isSelected = zone.id == selectedSabreZoneId
+                        val tint = when (zone.dominantType) {
+                            SabreAlertType.SPEED_TRAP, SabreAlertType.POLICE -> LaserCrimson
+                            SabreAlertType.CAMERA -> RadarAmber
+                            else -> ElectricCyan
+                        }
+                        Surface(
+                            onClick = { onSelectSabreZone(zone) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) tint.copy(alpha = 0.22f) else CockpitCardElevated,
+                            border = BorderStroke(1.dp, if (isSelected) tint else CockpitOutline),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("sabre_zone_chip_${zone.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${zone.dominantType.label} x${zone.totalReports}",
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tint
+                                )
+                                Text(
+                                    text = zone.roadName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (sabreZones.isEmpty()) {
+                    Text(
+                        text = "No historical SABRE alerts recorded yet. Police, trap, and hazard feeds auto-accumulate here as you drive.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
                 }
             }
         }

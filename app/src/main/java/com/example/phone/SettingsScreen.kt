@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,6 +37,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.state.MapStyleMode
+import com.example.state.MapViewTheme
 import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitDivider
 import com.example.ui.theme.CockpitOutline
@@ -74,6 +77,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     viewModel: RadarHudViewModel,
+    onOpenDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -378,11 +382,34 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Default.BrightnessAuto, contentDescription = null, tint = ElectricCyan)
-                        Text("Map Day / Night Theme", style = MaterialTheme.typography.titleMedium)
+                        Text("Map View & Day / Night Theme", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        text = "Auto mode switches light/dark map styles using vehicle headlights (CarContext) and time of day.",
+                        text = "Pick your preferred map style (Stealth Dark, Daylight Crisp, Street, Satellite, Topo Terrain, Highway) and Auto headlight timing.",
                         style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                    Text(
+                        text = "Map Style Theme",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ElectricCyan
+                    )
+                    FlowWrapRow(
+                        horizontalSpacing = 8.dp,
+                        verticalSpacing = 6.dp
+                    ) {
+                        MapViewTheme.entries.forEach { theme ->
+                            FilterChip(
+                                selected = settings.mapViewTheme == theme,
+                                onClick = { viewModel.saveSettings(settings.copy(mapViewTheme = theme)) },
+                                label = { Text(theme.shortLabel) },
+                                modifier = Modifier.testTag("settings_map_view_chip_${theme.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Auto Day / Night Schedule",
+                        style = MaterialTheme.typography.labelMedium,
                         color = TextSecondary
                     )
                     FlowWrapRow(
@@ -493,14 +520,30 @@ fun SettingsScreen(
 
         item {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.Terminal, contentDescription = null, tint = ElectricCyan)
-                Text(
-                    text = "Telemetry Event Log",
-                    style = MaterialTheme.typography.titleLarge
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, tint = ElectricCyan)
+                    Text(
+                        text = "Telemetry Event Log",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenDiagnostics,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_open_diagnostics_button")
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Diagnostics")
+                }
             }
         }
 

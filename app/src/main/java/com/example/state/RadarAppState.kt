@@ -55,6 +55,9 @@ object RadarAppState {
     private val _sabrePluginPackage = MutableStateFlow<String?>(null)
     val sabrePluginPackage: StateFlow<String?> = _sabrePluginPackage.asStateFlow()
 
+    private val _sabreDiagnostic = MutableStateFlow<String?>(null)
+    val sabreDiagnostic: StateFlow<String?> = _sabreDiagnostic.asStateFlow()
+
     private val _rawSabreAlerts = MutableStateFlow<List<RoadAlert>>(emptyList())
     val rawSabreAlerts: StateFlow<List<RoadAlert>> = _rawSabreAlerts.asStateFlow()
 
@@ -157,6 +160,17 @@ object RadarAppState {
     private val _isTaggingEncounters = MutableStateFlow(false)
     val isTaggingEncounters: StateFlow<Boolean> = _isTaggingEncounters.asStateFlow()
 
+    data class R8CommandFeedback(
+        val id: Long = System.nanoTime(),
+        val command: String,
+        val deliveredToHardware: Boolean,
+        val message: String,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
+    private val _lastR8CommandFeedback = MutableStateFlow<R8CommandFeedback?>(null)
+    val lastR8CommandFeedback: StateFlow<R8CommandFeedback?> = _lastR8CommandFeedback.asStateFlow()
+
     // LiveData mirrors for Android Auto Car App Library Screens
     private val _navStepPreviewLiveData = MutableLiveData<NavStepPreview?>()
     val navStepPreviewLiveData: LiveData<NavStepPreview?> = _navStepPreviewLiveData
@@ -172,6 +186,9 @@ object RadarAppState {
 
     private val _mapStyleModeLiveData = MutableLiveData(MapStyleMode.AUTO)
     val mapStyleModeLiveData: LiveData<MapStyleMode> = _mapStyleModeLiveData
+
+    private val _mapViewThemeLiveData = MutableLiveData(MapViewTheme.AUTO_ADAPTIVE)
+    val mapViewThemeLiveData: LiveData<MapViewTheme> = _mapViewThemeLiveData
 
     private val _unidenConnectionStateLiveData = MutableLiveData<UnidenConnectionState>(UnidenConnectionState.Disconnected)
     val unidenConnectionStateLiveData: LiveData<UnidenConnectionState> = _unidenConnectionStateLiveData
@@ -206,6 +223,9 @@ object RadarAppState {
     // Action hooks bound by RadarForegroundService
     var onMuteR8Requested: (() -> Unit)? = null
     var onUserMarkR8Requested: (() -> Unit)? = null
+    var onMuteR8WithResult: (() -> Boolean)? = null
+    var onUserMarkR8WithResult: (() -> Boolean)? = null
+    var onAutoConnectR8Requested: (() -> Unit)? = null
     var onStartBleScanRequested: (() -> Unit)? = null
     var onStopBleScanRequested: (() -> Unit)? = null
     var onConnectR8DeviceRequested: ((BluetoothDevice) -> Unit)? = null
@@ -467,6 +487,10 @@ object RadarAppState {
         _sabrePluginPackage.value = pluginPackage
     }
 
+    fun updateSabreDiagnostic(message: String?) {
+        _sabreDiagnostic.value = message
+    }
+
     fun updateSabreAlerts(raw: List<RoadAlert>, filtered: List<RoadAlert>, mode: FilterMode) {
         val dismissed = _dismissedSabreIds.value
         val deltas = _confirmedSabreDelta.value
@@ -527,6 +551,7 @@ object RadarAppState {
     fun updateSettings(newSettings: RadarHudSettings) {
         _settings.value = newSettings
         _mapStyleModeLiveData.postValue(newSettings.mapStyleMode)
+        _mapViewThemeLiveData.postValue(newSettings.mapViewTheme)
     }
 
     fun updateCarDarkMode(isDark: Boolean) {
@@ -572,13 +597,94 @@ object RadarAppState {
         }
     }
 
-    fun sendR8Mute() {
-        _r8Muted.value = !_r8Muted.value
-        onMuteR8Requested?.invoke()
+    fun sendR8Mute(): R8CommandFeedback {
+        val nextMuted = !_r8Muted.value
+        _r8Muted.value = nextMuted
+        if (nextMuted) {
+            onSilenceAudioRequested?.invoke()
+        }
+        val conn = _unidenConnectionState.value
+        if (conn is UnidenConnectionState.Connected) {
+            _unidenConnectionState.value = conn.copy(isMuted = nextMuted)
+            _unidenConnectionStateLiveData.postValue(_unidenConnectionState.value)
+        }
+
+        val hwResultHook = onMuteR8WithResult
+        val legacyHook = onMuteR8Requested
+        val hwSent = when {
+            hwResultHook != null -> hwResultHook.invoke()
+            legacyHook != null -> {
+                legacyHook.invoke()
+                conn is UnidenConnectionState.Connected
+            }
+            else -> false
+        }
+        val feedback = if (hwSent) {
+            R8CommandFeedback(
+                command = "MUTE",
+                deliveredToHardware = true,
+                message = if (nextMuted) "Mute sent to Uniden R8" else "Unmute sent to Uniden R8"
+            )
+        } else {
+            if (conn !is UnidenConnectionState.Connected) {
+                onAutoConnectR8Requested?.invoke()
+            }
+            val msg = if (conn is UnidenConnectionState.Connected) {
+                "R8 GATT write failed — reconnect R8 in Devices"
+            } else {
+                "Audio ${if (nextMuted) "muted" else "unmuted"} locally • Linking R8 BLE..."
+            }
+            appendLog("R8 CMD", msg, isWarning = true)
+            R8CommandFeedback(
+                command = "MUTE",
+                deliveredToHardware = false,
+                message = msg
+            )
+        }
+        _lastR8CommandFeedback.value = feedback
+        return feedback
     }
 
-    fun sendR8UserMark() {
-        onUserMarkR8Requested?.invoke()
+    fun sendR8UserMark(): R8CommandFeedback {
+        val conn = _unidenConnectionState.value
+        val hwResultHook = onUserMarkR8WithResult
+        val legacyHook = onUserMarkR8Requested
+        val hwSent = when {
+            hwResultHook != null -> hwResultHook.invoke()
+            legacyHook != null -> {
+                legacyHook.invoke()
+                conn is UnidenConnectionState.Connected
+            }
+            else -> false
+        }
+        val feedback = if (hwSent) {
+            R8CommandFeedback(
+                command = "MARK",
+                deliveredToHardware = true,
+                message = "User Mark dropped on Uniden R8"
+            )
+        } else {
+            if (conn !is UnidenConnectionState.Connected) {
+                onAutoConnectR8Requested?.invoke()
+            }
+            val msg = if (conn is UnidenConnectionState.Connected) {
+                "R8 User Mark GATT write rejected"
+            } else {
+                "R8 BLE not linked — open Devices to pair/connect"
+            }
+            appendLog("R8 CMD", msg, isWarning = true)
+            R8CommandFeedback(
+                command = "MARK",
+                deliveredToHardware = false,
+                message = msg
+            )
+        }
+        _lastR8CommandFeedback.value = feedback
+        return feedback
+    }
+
+    fun clearR8CommandFeedback() {
+        _lastR8CommandFeedback.value = null
     }
 
     fun startBleScan() {

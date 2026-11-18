@@ -20,8 +20,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -95,7 +98,9 @@ object NavigatorHolder {
         RadarAppState.appendLog("OPENMAPS", "Computing OSRM route -> ${destination.name}")
 
         routeFetchJob = scope.launch {
-            val osrmPlan = fetchOsrmRoute(origin, destination) ?: fallbackPlan
+            val osrmPlan = fetchOsrmRoute(origin, destination)
+                ?: fetchOpenRouteServiceFallback(origin, destination)
+                ?: fallbackPlan
             if (RadarAppState.activeDestination.value?.placeId == destination.placeId) {
                 applyPlan(osrmPlan)
                 RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Guiding to ${destination.name}")
@@ -271,7 +276,101 @@ object NavigatorHolder {
                 parseOsrmRouteJson(body, destination, origin)
             }
         }.onFailure { err ->
-            Log.w("NavigatorHolder", "OSRM fetch failed; keeping corridor fallback", err)
+            Log.w("NavigatorHolder", "OSRM fetch failed; trying fallback", err)
+        }.getOrNull()
+    }
+
+    private fun fetchOpenRouteServiceFallback(
+        origin: LatLngPoint,
+        destination: RouteDestination
+    ): OpenRoutePlan? {
+        val key = MapsConfig.openMapsApiKey() ?: return null
+        val payload = JSONObject().apply {
+            put(
+                "coordinates",
+                JSONArray().apply {
+                    put(JSONArray().apply { put(origin.lng); put(origin.lat) })
+                    put(JSONArray().apply { put(destination.lng); put(destination.lat) })
+                }
+            )
+        }.toString()
+        val req = Request.Builder()
+            .url(MapsConfig.ORS_ROUTE_URL)
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Authorization", key)
+            .header("Accept", "application/geo+json, application/json")
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w("NavigatorHolder", "ORS route HTTP ${resp.code}")
+                    return null
+                }
+                val body = resp.body?.string().orEmpty()
+                parseOpenRouteServiceGeoJson(body, destination, origin)
+            }
+        }.getOrNull()
+    }
+
+    internal fun parseOpenRouteServiceGeoJson(
+        rawJson: String,
+        destination: RouteDestination,
+        origin: LatLngPoint
+    ): OpenRoutePlan? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val feature = root.optJSONArray("features")?.optJSONObject(0) ?: return null
+            val coords = feature.optJSONObject("geometry")?.optJSONArray("coordinates") ?: return null
+            val points = buildList {
+                for (i in 0 until coords.length()) {
+                    val pair = coords.optJSONArray(i) ?: continue
+                    if (pair.length() < 2) continue
+                    val lng = pair.optDouble(0, Double.NaN)
+                    val lat = pair.optDouble(1, Double.NaN)
+                    if (lat.isFinite() && lng.isFinite()) add(LatLngPoint(lat, lng))
+                }
+            }.ifEmpty { listOf(origin, LatLngPoint(destination.lat, destination.lng)) }
+
+            val props = feature.optJSONObject("properties")
+            val summary = props?.optJSONObject("summary")
+            val totalDistance = summary?.optDouble("distance", 0.0)?.roundToInt()?.coerceAtLeast(0)
+                ?: AheadFilter.haversineMeters(origin, LatLngPoint(destination.lat, destination.lng)).roundToInt()
+            val totalDuration = summary?.optDouble("duration", 0.0)?.roundToInt()?.coerceAtLeast(1)
+                ?: (totalDistance / DEFAULT_SIM_SPEED_MPS).roundToInt().coerceAtLeast(1)
+
+            val segSteps = props?.optJSONArray("segments")?.optJSONObject(0)?.optJSONArray("steps")
+            val steps = buildList {
+                if (segSteps != null) {
+                    for (i in 0 until segSteps.length()) {
+                        val s = segSteps.optJSONObject(i) ?: continue
+                        val wpIdx = s.optJSONArray("way_points")?.optInt(0, 0) ?: 0
+                        val pt = points.getOrElse(wpIdx.coerceIn(0, points.lastIndex)) {
+                            LatLngPoint(destination.lat, destination.lng)
+                        }
+                        add(
+                            OpenRouteStep(
+                                instruction = s.optString("instruction", "").ifBlank { "Proceed along route" },
+                                roadName = s.optString("name", "").takeUnless { it == "-" }.orEmpty(),
+                                maneuverLat = pt.lat,
+                                maneuverLng = pt.lng,
+                                distanceMeters = s.optDouble("distance", 0.0).roundToInt().coerceAtLeast(0),
+                                durationSeconds = s.optDouble("duration", 0.0).roundToInt().coerceAtLeast(0)
+                            )
+                        )
+                    }
+                }
+            }
+
+            OpenRoutePlan(
+                destination = destination,
+                points = points,
+                steps = steps,
+                totalDistanceMeters = totalDistance,
+                totalDurationSeconds = totalDuration
+            )
         }.getOrNull()
     }
 

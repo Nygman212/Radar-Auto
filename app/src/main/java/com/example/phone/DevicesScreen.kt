@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.CheckCircle
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -77,6 +80,7 @@ import com.example.ui.theme.TextSecondary
 @Composable
 fun DevicesScreen(
     viewModel: RadarHudViewModel,
+    onOpenDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
@@ -87,6 +91,11 @@ fun DevicesScreen(
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
     val sabrePluginPkg by viewModel.sabrePluginPackage.collectAsStateWithLifecycle()
+    val sabreDiagnostic by viewModel.sabreDiagnostic.collectAsStateWithLifecycle()
+    val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
+    val bleHexPackets by viewModel.bleHexPackets.collectAsStateWithLifecycle()
+    val bleHexPaused by viewModel.bleHexPaused.collectAsStateWithLifecycle()
+    val bleTotalPacketsCaptured by viewModel.bleTotalPacketsCaptured.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var permissionsExpanded by rememberSaveable { mutableStateOf(!permissions.allCoreGranted) }
@@ -94,6 +103,9 @@ fun DevicesScreen(
         if (permissions.allCoreGranted) {
             permissionsExpanded = false
         }
+    }
+    LaunchedEffect(Unit) {
+        viewModel.refreshSabrePluginState()
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -277,22 +289,67 @@ fun DevicesScreen(
                             color = if (isConnected) SignalEmerald else TextSecondary,
                             modifier = Modifier.weight(1f)
                         )
-                        if (isConnected) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            OutlinedButton(
-                                onClick = { viewModel.sendUserMarkR8() },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("r8_user_mark_button")
-                            ) {
-                                Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Mark")
-                            }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.toggleMuteR8() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("r8_devices_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (r8Muted) {
+                                    Icons.AutoMirrored.Filled.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Filled.VolumeUp
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (r8Muted) "Unmute R8" else "Mute R8")
                         }
+                        OutlinedButton(
+                            onClick = { viewModel.sendUserMarkR8() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("r8_user_mark_button")
+                        ) {
+                            Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("User Mark")
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenDiagnostics,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("open_diagnostics_button")
+                    ) {
+                        Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open Full Diagnostics Screen")
                     }
                 }
             }
+        }
+
+        // Uniden R8 Raw BLE Hex Packet Console
+        item {
+            BleRawPacketConsoleCard(
+                entries = bleHexPackets,
+                totalCaptured = bleTotalPacketsCaptured,
+                isPaused = bleHexPaused,
+                onTogglePause = { viewModel.toggleBleHexPause() },
+                onClear = { viewModel.clearBleHexPackets() },
+                onExportText = { viewModel.exportBleHexReport() }
+            )
         }
 
         if (scannedBleDevices.isNotEmpty()) {
@@ -395,41 +452,62 @@ fun DevicesScreen(
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CockpitCard),
-                border = BorderStroke(1.dp, CockpitOutline),
+                border = BorderStroke(
+                    1.dp,
+                    if (sabrePluginPkg != null) ElectricCyan.copy(alpha = 0.45f) else CockpitOutline
+                ),
                 shape = RoundedCornerShape(18.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(Icons.Default.Hub, contentDescription = null, tint = RadarAmber)
-                            Text("SABRE Alert Bridge", style = MaterialTheme.typography.titleMedium)
-                        }
-                        FilledTonalButton(
-                            onClick = { viewModel.pollSabreNow() },
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text("Test Poll")
-                        }
+                        Icon(Icons.Default.Hub, contentDescription = null, tint = RadarAmber)
+                        Text("SABRE Alert Bridge", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
                         text = when {
-                            sabrePluginPkg != null -> "Plugin IPC Detected: $sabrePluginPkg (FETCH_REQUEST)"
-                            sabreStatus == SabreStatus.STANDALONE_ACTIVE -> "Standalone Direct Feed Active (No external SABRE APK required)"
+                            sabrePluginPkg != null -> "Plugin Detected: $sabrePluginPkg (Explicit MainBroadcastReceiver + SABRE v1.2)"
+                            sabreStatus == SabreStatus.STANDALONE_ACTIVE -> "Standalone Direct Feed Active (No external WZSabre APK detected)"
                             else -> "SABRE Feed Idle"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
+                    if (!sabreDiagnostic.isNullOrBlank()) {
+                        Text(
+                            text = sabreDiagnostic.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ElectricCyan
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { viewModel.launchSabrePlugin(context) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("launch_sabre_button")
+                        ) {
+                            Text("Launch WZSabre")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.pollSabreNow() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("poll_sabre_button")
+                        ) {
+                            Text("Test Poll")
+                        }
+                    }
                 }
             }
         }

@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,11 +30,13 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +47,9 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -51,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -61,7 +68,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -76,6 +82,7 @@ import com.example.ai.configureAppCheck
 import com.example.phone.CockpitScreen
 import com.example.phone.CopilotScreen
 import com.example.phone.DevicesScreen
+import com.example.phone.DiagnosticsScreen
 import com.example.phone.InstantMuteHudFab
 import com.example.phone.NavigateScreen
 import com.example.phone.RadarHudViewModel
@@ -134,7 +141,9 @@ private enum class HudTab(
     )
 }
 
-class MainActivity : FragmentActivity() {
+const val ROUTE_DIAGNOSTICS = "diagnostics"
+
+class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -182,8 +191,19 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val currentRoute = backStackEntry?.destination?.route ?: HudTab.COCKPIT.route
 
     val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
+    val commandFeedback by viewModel.lastR8CommandFeedback.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
     val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route ||
         currentRoute == HudTab.NAVIGATE.route
+
+    LaunchedEffect(commandFeedback?.id) {
+        val fb = commandFeedback ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(
+            message = fb.message,
+            duration = SnackbarDuration.Short
+        )
+        viewModel.clearR8CommandFeedback()
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -206,6 +226,7 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
 
         Scaffold(
             containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             contentWindowInsets = WindowInsets.safeDrawing.only(
                 if (isExpanded) {
                     WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal
@@ -310,12 +331,42 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 modifier = Modifier.testTag(tab.testTag)
                             )
                         }
+                        val diagnosticsSelected = currentRoute == ROUTE_DIAGNOSTICS
+                        NavigationRailItem(
+                            selected = diagnosticsSelected,
+                            onClick = {
+                                navController.navigate(ROUTE_DIAGNOSTICS) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            icon = {
+                                Icon(
+                                    imageVector = if (diagnosticsSelected) Icons.Filled.Terminal else Icons.Outlined.Terminal,
+                                    contentDescription = stringResource(R.string.nav_diagnostics)
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_diagnostics)) },
+                            colors = NavigationRailItemDefaults.colors(
+                                selectedIconColor = ElectricCyan,
+                                selectedTextColor = ElectricCyan,
+                                indicatorColor = ElectricCyanDim,
+                                unselectedIconColor = TextSecondary,
+                                unselectedTextColor = TextSecondary
+                            ),
+                            modifier = Modifier.testTag("rail_diagnostics")
+                        )
                     }
                     VerticalDivider(
                         modifier = Modifier.fillMaxHeight(),
                         thickness = 1.dp,
                         color = CockpitDivider
                     )
+                }
+
+                val openDiagnostics = {
+                    navController.navigate(ROUTE_DIAGNOSTICS) {
+                        launchSingleTop = true
+                    }
                 }
 
                 NavHost(
@@ -328,7 +379,8 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                             viewModel = viewModel,
                             isExpandedWidth = isExpanded,
                             onOpenDevicesTab = { navigateToTab(navController, HudTab.DEVICES.route) },
-                            onOpenNavigateTab = { navigateToTab(navController, HudTab.NAVIGATE.route) }
+                            onOpenNavigateTab = { navigateToTab(navController, HudTab.NAVIGATE.route) },
+                            onOpenDiagnostics = openDiagnostics
                         )
                     }
                     composable(HudTab.NAVIGATE.route) {
@@ -338,10 +390,22 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                         CopilotScreen(viewModel = viewModel)
                     }
                     composable(HudTab.DEVICES.route) {
-                        DevicesScreen(viewModel = viewModel)
+                        DevicesScreen(
+                            viewModel = viewModel,
+                            onOpenDiagnostics = openDiagnostics
+                        )
                     }
                     composable(HudTab.SETTINGS.route) {
-                        SettingsScreen(viewModel = viewModel)
+                        SettingsScreen(
+                            viewModel = viewModel,
+                            onOpenDiagnostics = openDiagnostics
+                        )
+                    }
+                    composable(ROUTE_DIAGNOSTICS) {
+                        DiagnosticsScreen(
+                            viewModel = viewModel,
+                            onNavigateBack = { navController.popBackStack() }
+                        )
                     }
                 }
             }

@@ -7,6 +7,9 @@ import com.example.state.HeatMapCluster
 import com.example.state.HeatmapFilterMode
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
+import com.example.state.SabreAlertType
+import com.example.state.SabreHeatZone
+import com.example.state.SabreHistoricalAlert
 import java.util.Calendar
 import kotlin.math.abs
 import kotlin.math.cos
@@ -197,6 +200,105 @@ object HeatmapClusterEngine {
 
         clusters.sortByDescending { it.threatScore }
         return clusters
+    }
+
+    fun filterSabreHistory(
+        history: List<SabreHistoricalAlert>,
+        enforcementOnly: Boolean = false
+    ): List<SabreHistoricalAlert> {
+        if (history.isEmpty() || !enforcementOnly) return history
+        return history.filter { it.isEnforcementTrap }
+    }
+
+    fun buildSabreZones(
+        history: List<SabreHistoricalAlert>,
+        radiusMeters: Double = 350.0
+    ): List<SabreHeatZone> {
+        if (history.isEmpty()) return emptyList()
+        val sorted = history.sortedByDescending { it.threatWeight }
+        val consumed = BooleanArray(sorted.size)
+        val zones = ArrayList<SabreHeatZone>(sorted.size / 2 + 1)
+        val maxLatDeltaDeg = (radiusMeters / METERS_PER_DEGREE_LAT) * 1.15
+        val typeCounts = IntArray(SabreAlertType.entries.size)
+
+        for (seedIdx in sorted.indices) {
+            if (consumed[seedIdx]) continue
+            consumed[seedIdx] = true
+
+            val seed = sorted[seedIdx]
+            val seedPt = LatLngPoint(seed.lat, seed.lng)
+            val cosLat = cos(Math.toRadians(seed.lat.coerceIn(-85.0, 85.0))).coerceAtLeast(0.1)
+            val maxLngDeltaDeg = maxLatDeltaDeg / cosLat
+
+            val members = ArrayList<SabreHistoricalAlert>(4)
+            members.add(seed)
+
+            for (candIdx in (seedIdx + 1) until sorted.size) {
+                if (consumed[candIdx]) continue
+                val candidate = sorted[candIdx]
+                val rawDLng = abs(candidate.lng - seed.lng)
+                val wrappedDLng = min(rawDLng, 360.0 - rawDLng)
+                if (abs(candidate.lat - seed.lat) > maxLatDeltaDeg ||
+                    wrappedDLng > maxLngDeltaDeg
+                ) {
+                    continue
+                }
+                if (AheadFilter.haversineMeters(seedPt, LatLngPoint(candidate.lat, candidate.lng)) <= radiusMeters) {
+                    consumed[candIdx] = true
+                    members.add(candidate)
+                }
+            }
+
+            typeCounts.fill(0)
+            var sumLat = 0.0
+            var sumLng = 0.0
+            var totalReports = 0
+            var trapScore = 0.0
+            var roadName = ""
+            var latestMs = 0L
+
+            for (mIdx in members.indices) {
+                val m = members[mIdx]
+                sumLat += m.lat
+                sumLng += m.lng
+                totalReports += m.hitCount.coerceAtLeast(1)
+                trapScore += m.threatWeight
+                typeCounts[m.type.ordinal] += m.hitCount.coerceAtLeast(1)
+                if (roadName.isEmpty() && m.roadName.isNotBlank()) {
+                    roadName = m.roadName
+                }
+                if (m.lastSeenMs > latestMs) {
+                    latestMs = m.lastSeenMs
+                }
+            }
+
+            var dominantType = seed.type
+            var bestTypeWeight = -1
+            for (t in SabreAlertType.entries) {
+                val w = typeCounts[t.ordinal]
+                if (w > bestTypeWeight) {
+                    bestTypeWeight = w
+                    dominantType = t
+                }
+            }
+
+            val inv = 1.0 / members.size.toDouble()
+            zones.add(
+                SabreHeatZone(
+                    id = "szone_${seed.id}",
+                    centerLat = sumLat * inv,
+                    centerLng = sumLng * inv,
+                    roadName = roadName.ifBlank { "SABRE Corridor" },
+                    totalReports = totalReports,
+                    trapScore = trapScore,
+                    dominantType = dominantType,
+                    lastSeenMs = latestMs
+                )
+            )
+        }
+
+        zones.sortByDescending { it.trapScore }
+        return zones
     }
 
     /**

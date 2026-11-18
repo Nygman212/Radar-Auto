@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Warning
@@ -329,9 +330,13 @@ internal fun CockpitQuickActionDock(
             DockActionTile(
                 label = if (isMuted) "Unmute" else "Mute",
                 icon = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                tint = if (isMuted) RadarAmber else ElectricCyan,
+                tint = when {
+                    isMuted -> RadarAmber
+                    isR8Connected -> ElectricCyan
+                    else -> RadarAmber.copy(alpha = 0.85f)
+                },
                 highlighted = isMuted,
-                enabled = isR8Connected,
+                enabled = true,
                 onClick = onToggleMute,
                 modifier = Modifier
                     .weight(1f)
@@ -340,9 +345,9 @@ internal fun CockpitQuickActionDock(
             DockActionTile(
                 label = "Mark",
                 icon = Icons.Default.BookmarkAdd,
-                tint = SignalEmerald,
+                tint = if (isR8Connected) SignalEmerald else SignalEmerald.copy(alpha = 0.8f),
                 highlighted = false,
-                enabled = isR8Connected,
+                enabled = true,
                 onClick = onUserMark,
                 modifier = Modifier
                     .weight(1f)
@@ -560,7 +565,8 @@ internal fun UnidenTelemetryCard(
     isInstantOn: Boolean = false,
     suppressionReason: String? = null,
     onLockoutActive: () -> Unit = {},
-    onOpenDevices: () -> Unit
+    onOpenDevices: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {}
 ) {
     val isConnected = connectionState is UnidenConnectionState.Connected
     val targetAccent = when {
@@ -629,17 +635,33 @@ internal fun UnidenTelemetryCard(
                     }
                 }
 
-                if (!isConnected) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = onOpenDevices,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(
+                        onClick = onOpenDiagnostics,
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("setup_r8_button")
+                            .size(48.dp)
+                            .testTag("cockpit_open_diagnostics_button")
                     ) {
-                        Icon(Icons.Default.BluetoothConnected, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Pair / Link")
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = "Open BLE Hex Diagnostics",
+                            tint = ElectricCyan
+                        )
+                    }
+                    if (!isConnected) {
+                        OutlinedButton(
+                            onClick = onOpenDevices,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("setup_r8_button")
+                        ) {
+                            Icon(Icons.Default.BluetoothConnected, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Pair / Link")
+                        }
                     }
                 }
             }

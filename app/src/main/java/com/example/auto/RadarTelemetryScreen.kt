@@ -16,6 +16,7 @@ import androidx.car.app.model.Template
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.example.R
+import com.example.service.RadarForegroundService
 import com.example.state.FilterMode
 import com.example.state.RadarAppState
 import com.example.state.RoadAlert
@@ -188,7 +189,11 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                     .setTitle(if (isMuted) "Unmute R8" else "Mute R8")
                     .setBackgroundColor(CarColor.PRIMARY)
                     .setOnClickListener {
-                        RadarAppState.sendR8Mute()
+                        if (!RadarAppState.serviceRunning.value) {
+                            RadarForegroundService.start(carContext.applicationContext)
+                        }
+                        val fb = RadarAppState.sendR8Mute()
+                        CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
                         invalidate()
                     }
                     .build()
@@ -197,7 +202,11 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                 Action.Builder()
                     .setTitle("User Mark")
                     .setOnClickListener {
-                        RadarAppState.sendR8UserMark()
+                        if (!RadarAppState.serviceRunning.value) {
+                            RadarForegroundService.start(carContext.applicationContext)
+                        }
+                        val fb = RadarAppState.sendR8UserMark()
+                        CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
                     }
                     .build()
             )
@@ -207,7 +216,11 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                     .setTitle("Scan R8")
                     .setBackgroundColor(CarColor.PRIMARY)
                     .setOnClickListener {
+                        if (!RadarAppState.serviceRunning.value) {
+                            RadarForegroundService.start(carContext.applicationContext)
+                        }
                         RadarAppState.startBleScan()
+                        CarToast.makeText(carContext, "Scanning for Uniden R8 BLE...", CarToast.LENGTH_SHORT).show()
                         invalidate()
                     }
                     .build()
@@ -216,7 +229,11 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                 Action.Builder()
                     .setTitle("Poll SABRE")
                     .setOnClickListener {
+                        if (!RadarAppState.serviceRunning.value) {
+                            RadarForegroundService.start(carContext.applicationContext)
+                        }
                         RadarAppState.triggerSabrePollNow()
+                        CarToast.makeText(carContext, "Refreshing SABRE road alerts", CarToast.LENGTH_SHORT).show()
                     }
                     .build()
             )
@@ -229,6 +246,12 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                 if (isListening) R.drawable.ic_voice_mic_active else R.drawable.ic_voice_mic
             )
         ).build()
+        val muteIcon = CarIcon.Builder(
+            IconCompat.createWithResource(
+                carContext,
+                if (isMuted) R.drawable.ic_volume_off else R.drawable.ic_volume_up
+            )
+        ).build()
 
         val actionStrip = ActionStrip.Builder()
             .addAction(
@@ -236,6 +259,19 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                     .setTitle(if (isListening) "Listening" else "Voice")
                     .setIcon(micIcon)
                     .setOnClickListener { triggerVoiceFromTelemetry() }
+                    .build()
+            )
+            .addAction(
+                Action.Builder()
+                    .setIcon(muteIcon)
+                    .setOnClickListener {
+                        if (!RadarAppState.serviceRunning.value) {
+                            RadarForegroundService.start(carContext.applicationContext)
+                        }
+                        val fb = RadarAppState.sendR8Mute()
+                        CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
+                        invalidate()
+                    }
                     .build()
             )
             .build()

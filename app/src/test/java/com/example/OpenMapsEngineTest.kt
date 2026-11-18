@@ -200,5 +200,167 @@ class OpenMapsEngineTest {
         val url = source.getTileURLString(index)
         assertTrue(url.startsWith("https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/"))
         assertTrue(url.endsWith("7/22/50.png"))
+        assertTrue(NavSdkStatus.entries.none { it.name.contains("API_KEY", ignoreCase = true) })
+    }
+
+    @Test
+    fun `MapsConfig and MapThemeResolver integrate OPEN_MAPS_KEY across supported tile providers`() {
+        assertNull(com.example.service.MapsConfig.sanitizeApiKey(null))
+        assertNull(com.example.service.MapsConfig.sanitizeApiKey("YOUR_OPEN_MAPS_KEY"))
+        assertEquals("test_secret_123", com.example.service.MapsConfig.sanitizeApiKey(" \"test_secret_123\" "))
+
+        val index = MapTileIndex.getTileIndex(4, 5, 6)
+        val mapTilerUrl = MapThemeResolver.tileSourceForProvider(
+            com.example.auto.OpenMapsTileProvider.MAPTILER,
+            isDark = true,
+            apiKey = "abc123"
+        ).getTileURLString(index)
+        assertTrue(mapTilerUrl.contains("api.maptiler.com/maps/streets-v2-dark/256/4/5/6.png?key=abc123"))
+
+        val stadiaUrl = MapThemeResolver.tileSourceForProvider(
+            com.example.auto.OpenMapsTileProvider.STADIA,
+            isDark = false,
+            apiKey = "abc123"
+        ).getTileURLString(index)
+        assertTrue(stadiaUrl.contains("tiles.stadiamaps.com/tiles/osm_bright/4/5/6.png?api_key=abc123"))
+
+        val geoapifyUrl = MapThemeResolver.tileSourceForProvider(
+            com.example.auto.OpenMapsTileProvider.GEOAPIFY,
+            isDark = true,
+            apiKey = "abc123"
+        ).getTileURLString(index)
+        assertTrue(geoapifyUrl.contains("maps.geoapify.com/v1/tile/dark-matter-purple-roads/4/5/6.png?apiKey=abc123"))
+
+        val thunderUrl = MapThemeResolver.tileSourceForProvider(
+            com.example.auto.OpenMapsTileProvider.THUNDERFOREST,
+            isDark = true,
+            apiKey = "abc123"
+        ).getTileURLString(index)
+        assertTrue(thunderUrl.contains("tile.thunderforest.com/transport-dark/4/5/6.png?apikey=abc123"))
+
+        val cartoKeyedUrl = MapThemeResolver.tileSourceForProvider(
+            com.example.auto.OpenMapsTileProvider.CARTO_KEYED,
+            isDark = true,
+            apiKey = "abc123"
+        ).getTileURLString(index)
+        assertTrue(cartoKeyedUrl.contains("basemaps.cartocdn.com/dark_all/4/5/6.png?key=abc123"))
+
+        assertTrue(MapThemeResolver.shouldInvertColorsInDarkMode(com.example.auto.OpenMapsTileProvider.OSM_MAPNIK, isDark = true))
+        assertFalse(MapThemeResolver.shouldInvertColorsInDarkMode(com.example.auto.OpenMapsTileProvider.CARTO_PUBLIC, isDark = true))
+    }
+
+    @Test
+    fun `NavigatorHolder parses OpenRouteService GeoJSON route fallback accurately`() {
+        val destination = RouteDestination(
+            placeId = "ors_dest",
+            name = "Griffith Observatory",
+            address = "2800 E Observatory Rd",
+            lat = 34.1184,
+            lng = -118.3004
+        )
+        val origin = LatLngPoint(34.1000, -118.3000)
+        val orsJson = """
+            {
+              "features": [
+                {
+                  "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-118.3000, 34.1000], [-118.3002, 34.1100], [-118.3004, 34.1184]]
+                  },
+                  "properties": {
+                    "summary": { "distance": 2100.0, "duration": 240.0 },
+                    "segments": [
+                      {
+                        "steps": [
+                          { "distance": 1100.0, "duration": 120.0, "instruction": "Head north on Vermont Ave", "name": "N Vermont Ave", "way_points": [0, 1] },
+                          { "distance": 1000.0, "duration": 120.0, "instruction": "Arrive at Griffith Observatory", "name": "-", "way_points": [1, 2] }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val plan = NavigatorHolder.parseOpenRouteServiceGeoJson(orsJson, destination, origin)
+        assertNotNull(plan)
+        plan!!
+        assertEquals(3, plan.points.size)
+        assertEquals(2, plan.steps.size)
+        assertEquals("Head north on Vermont Ave", plan.steps[0].instruction)
+        assertEquals(2100, plan.totalDistanceMeters)
+        assertEquals(240, plan.totalDurationSeconds)
+    }
+
+    @Test
+    fun `MapThemeResolver switches cleanly across all MapViewTheme styles`() {
+        val index = MapTileIndex.getTileIndex(5, 10, 12)
+
+        assertTrue(
+            MapThemeResolver.resolve(
+                mode = MapStyleMode.LIGHT,
+                carHeadlightsDarkMode = false,
+                viewTheme = com.example.state.MapViewTheme.STEALTH_DARK
+            ).isDark
+        )
+        assertFalse(
+            MapThemeResolver.resolve(
+                mode = MapStyleMode.DARK,
+                carHeadlightsDarkMode = true,
+                viewTheme = com.example.state.MapViewTheme.DAYLIGHT_CRISP
+            ).isDark
+        )
+
+        val streetSource = MapThemeResolver.osmTileSource(
+            isDark = true,
+            viewTheme = com.example.state.MapViewTheme.STANDARD_STREET
+        )
+        assertEquals("OsmStandardMapnik", streetSource.name())
+        assertTrue(
+            MapThemeResolver.shouldInvertColorsInDarkMode(
+                com.example.auto.OpenMapsTileProvider.CARTO_PUBLIC,
+                isDark = true,
+                viewTheme = com.example.state.MapViewTheme.STANDARD_STREET
+            )
+        )
+
+        val topoSource = MapThemeResolver.osmTileSource(
+            isDark = false,
+            viewTheme = com.example.state.MapViewTheme.TOPO_TERRAIN
+        )
+        assertEquals("OpenTopoMap", topoSource.name())
+        assertTrue(topoSource.getTileURLString(index).contains("opentopomap.org"))
+
+        val highwaySource = MapThemeResolver.osmTileSource(
+            isDark = false,
+            viewTheme = com.example.state.MapViewTheme.HIGHWAY_TRANSIT
+        )
+        assertEquals("MemoMapsTransit", highwaySource.name())
+        assertTrue(highwaySource.getTileURLString(index).contains("memomaps.de"))
+        assertFalse(
+            MapThemeResolver.shouldInvertColorsInDarkMode(
+                com.example.auto.OpenMapsTileProvider.CARTO_PUBLIC,
+                isDark = true,
+                viewTheme = com.example.state.MapViewTheme.TOPO_TERRAIN
+            )
+        )
+
+        MapThemeResolver.setActiveTileProviderForTest(com.example.auto.OpenMapsTileProvider.CARTO_PUBLIC)
+        val satStack = MapThemeResolver.resolveTileStack(
+            isDark = true,
+            viewTheme = com.example.state.MapViewTheme.SATELLITE
+        )
+        assertEquals("EsriWorldImagery", satStack.baseTileSource.name())
+        assertTrue(satStack.baseTileSource.getTileURLString(index).contains("World_Imagery/MapServer/tile/5/12/10"))
+        assertNotNull(satStack.overlayTileSource)
+        assertEquals("CartoLabelsOverlay", satStack.overlayTileSource?.name())
+        assertFalse(satStack.invertBaseColors)
+
+        val satMapTiler = MapThemeResolver.satelliteImageryTileSource(
+            provider = com.example.auto.OpenMapsTileProvider.MAPTILER,
+            apiKey = "secret_key"
+        )
+        assertEquals("MapTilerSatellite", satMapTiler.name())
+        assertTrue(satMapTiler.getTileURLString(index).contains("maps/satellite/256/5/10/12.jpg?key=secret_key"))
     }
 }

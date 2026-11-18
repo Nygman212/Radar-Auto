@@ -19,15 +19,18 @@ class RadarHudApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        // Configure osmdroid using app-private cacheDir (requires zero external storage permissions)
+        // Load osmdroid config FIRST, then enforce unique User-Agent and app-private cacheDir
         runCatching {
             val osmConfig = Configuration.getInstance()
+            osmConfig.load(this, getSharedPreferences("osmdroid_prefs", MODE_PRIVATE))
             osmConfig.userAgentValue = "$packageName/${BuildConfig.VERSION_NAME}"
             val osmBase = File(cacheDir, "osmdroid").apply { mkdirs() }
             val tileCache = File(osmBase, "tiles").apply { mkdirs() }
             osmConfig.osmdroidBasePath = osmBase
             osmConfig.osmdroidTileCache = tileCache
             osmConfig.expirationOverrideDuration = 7L * 24L * 60L * 60L * 1000L
+            osmConfig.tileDownloadThreads = 4.toShort()
+            osmConfig.tileFileSystemThreads = 4.toShort()
         }
 
         // Load persisted preferences and recent destinations into shared state early
@@ -41,6 +44,11 @@ class RadarHudApplication : Application() {
             runCatching {
                 val recents = recentsStore.recentDestinationsFlow.first()
                 RadarAppState.updateRecentDestinations(recents)
+            }
+        }
+        appScope.launch {
+            runCatching {
+                com.example.auto.MapThemeResolver.probeAndSelectBestTileProviderAsync()
             }
         }
 

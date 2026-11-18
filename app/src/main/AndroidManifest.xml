@@ -40,6 +40,25 @@
             <action android:name="app.sabre.HANDSHAKE" />
         </intent>
         <intent>
+            <action android:name="app.sabre.REQUEST_ALERTS" />
+        </intent>
+        <intent>
+            <action android:name="app.sabre.FETCH_REQUEST" />
+        </intent>
+        <intent>
+            <action android:name="app.sabre.VOTE" />
+        </intent>
+        <intent>
+            <action android:name="app.sabre.REPORT" />
+        </intent>
+        <intent>
+            <action android:name="sabre.app.ALTERNATIVE_STARTUP" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
@@ -91,6 +110,22 @@
         <service
             android:name=".service.UnidenThreatSummaryService"
             android:exported="false" />
+
+        <receiver
+            android:name=".sabre.SabreBroadcastReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="${applicationId}.SABRE_FETCH_RESPONSE" />
+                <action android:name="${applicationId}.SABRE_HANDSHAKE_RESPONSE" />
+                <action android:name="app.sabre.FETCH_RESPONSE" />
+                <action android:name="app.sabre.HANDSHAKE_RESPONSE" />
+                <action android:name="app.sabre.ALERT_RESPONSE" />
+                <action android:name="app.sabre.ALERTS" />
+                <action android:name="app.sabre.ALERTS_UPDATED" />
+                <action android:name="app.sabre.wzsabre.RESPONSE" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

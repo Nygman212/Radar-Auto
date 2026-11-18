@@ -83,18 +83,24 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.MapThemeResolver
+import com.example.auto.OpenMapsTileProvider
+import com.example.heatmap.HeatmapColorScheme
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.overlays.MapOverlaysRepository
+import com.example.service.MapsConfig
 import com.example.state.AircraftTarget
 import com.example.state.AlertEncounter
 import com.example.state.HeatMapCluster
 import com.example.state.LatLngPoint
+import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
+import com.example.state.SabreHeatZone
+import com.example.state.SabreHistoricalAlert
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.ui.theme.CockpitCard
@@ -113,6 +119,7 @@ import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
+import org.osmdroid.views.overlay.TilesOverlay
 import java.util.Locale
 
 @Composable
@@ -149,13 +156,23 @@ fun NavigateScreen(
     val tripCompleted by viewModel.tripCompleted.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
+    val activeTileProvider by MapThemeResolver.activeTileProvider.collectAsStateWithLifecycle()
+    val allSabreHistory by viewModel.sabreHistoricalAlerts.collectAsStateWithLifecycle()
+    val filteredSabreHistory by viewModel.filteredSabreHistory.collectAsStateWithLifecycle()
+    val sabreHeatZones by viewModel.sabreHeatZones.collectAsStateWithLifecycle()
+    val sabreEnforcementOnly by viewModel.sabreEnforcementOnly.collectAsStateWithLifecycle()
     val useDarkMap = MapThemeResolver.resolve(
         mode = settings.mapStyleMode,
-        carHeadlightsDarkMode = carDarkMode
+        carHeadlightsDarkMode = carDarkMode,
+        viewTheme = settings.mapViewTheme
     ).isDark
     var selectedClusterId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedSabreZoneId by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedCluster = remember(heatmapClusters, selectedClusterId) {
         heatmapClusters.firstOrNull { it.id == selectedClusterId }
+    }
+    val selectedSabreZone = remember(sabreHeatZones, selectedSabreZoneId) {
+        sabreHeatZones.firstOrNull { it.id == selectedSabreZoneId }
     }
 
     LazyColumn(
@@ -174,8 +191,13 @@ fun NavigateScreen(
                         text = "OpenMaps Routing",
                         style = MaterialTheme.typography.headlineMedium
                     )
+                    val mapEngineTag = if (MapsConfig.hasConfiguredOpenMapsKey()) {
+                        "${activeTileProvider.label} (OPEN_MAPS_KEY active)"
+                    } else {
+                        "${activeTileProvider.label} (Public OSM)"
+                    }
                     Text(
-                        text = "Zero-API-key OpenStreetMap & OSRM turn-by-turn guidance synced with Android Auto.",
+                        text = "${settings.mapViewTheme.shortLabel} • $mapEngineTag • OSRM turn-by-turn synced with Android Auto.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -208,12 +230,17 @@ fun NavigateScreen(
                 heatmapEncounters = filteredHeatmapEncounters,
                 heatmapClusters = heatmapClusters,
                 selectedCluster = selectedCluster,
+                sabreHistory = filteredSabreHistory,
+                sabreZones = sabreHeatZones,
+                selectedSabreZone = selectedSabreZone,
                 aircraftTargets = aircraftTargets,
                 visibleBands = visibleHeatmapBands,
                 showHeatmap = settings.showHeatmapLayer,
+                showSabreHeatmap = settings.showSabreHeatmapLayer,
                 showWeatherRadar = settings.showWeatherRadarLayer,
                 showAircraft = settings.showAircraftLayer,
                 useDarkMap = useDarkMap,
+                viewTheme = settings.mapViewTheme,
                 speedMph = speedMph,
                 speedLimitMph = speedLimitMph,
                 activeRadar = activeAlert,
@@ -221,9 +248,18 @@ fun NavigateScreen(
                 isMuted = r8Muted,
                 onClusterSelected = { cluster ->
                     selectedClusterId = cluster.id
+                    selectedSabreZoneId = null
+                },
+                onSabreZoneSelected = { zone ->
+                    selectedSabreZoneId = zone.id
+                    selectedClusterId = null
                 },
                 onToggleBandGroup = { group -> viewModel.toggleHeatmapBandGroup(group) },
-                onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) }
+                onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) },
+                onSelectViewTheme = { theme ->
+                    viewModel.saveSettings(settings.copy(mapViewTheme = theme))
+                },
+                onRadarGaugeClick = { viewModel.toggleMuteR8() }
             )
         }
 
@@ -255,11 +291,33 @@ fun NavigateScreen(
                     viewModel.tagEncountersWithAi()
                 },
                 onSelectCluster = { cluster ->
+                    selectedSabreZoneId = null
                     selectedClusterId = if (selectedClusterId == cluster.id) null else cluster.id
                 },
                 visibleBands = visibleHeatmapBands,
                 onToggleBandGroup = { group -> viewModel.toggleHeatmapBandGroup(group) },
-                onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) }
+                onSetVisibleBands = { bands -> viewModel.setVisibleHeatmapBands(bands) },
+                onSelectViewTheme = { theme ->
+                    viewModel.saveSettings(settings.copy(mapViewTheme = theme))
+                },
+                sabreHistoryCount = allSabreHistory.size,
+                sabreZones = sabreHeatZones,
+                sabreEnforcementOnly = sabreEnforcementOnly,
+                selectedSabreZoneId = selectedSabreZoneId,
+                onToggleSabreHeatmap = {
+                    viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = !settings.showSabreHeatmapLayer))
+                },
+                onToggleSabreEnforcementOnly = {
+                    viewModel.toggleSabreEnforcementOnly()
+                },
+                onClearSabreHistory = {
+                    selectedSabreZoneId = null
+                    viewModel.clearSabreHistory()
+                },
+                onSelectSabreZone = { zone ->
+                    selectedClusterId = null
+                    selectedSabreZoneId = if (selectedSabreZoneId == zone.id) null else zone.id
+                }
             )
         }
 
@@ -599,33 +657,59 @@ private fun LiveOpenMapCard(
     heatmapEncounters: List<AlertEncounter>,
     heatmapClusters: List<HeatMapCluster>,
     selectedCluster: HeatMapCluster?,
+    sabreHistory: List<SabreHistoricalAlert>,
+    sabreZones: List<SabreHeatZone>,
+    selectedSabreZone: SabreHeatZone?,
     aircraftTargets: List<AircraftTarget>,
     visibleBands: Set<RadarBand>,
     showHeatmap: Boolean,
+    showSabreHeatmap: Boolean,
     showWeatherRadar: Boolean,
     showAircraft: Boolean,
     useDarkMap: Boolean,
+    viewTheme: MapViewTheme,
     speedMph: Double,
     speedLimitMph: Int?,
     activeRadar: UnidenAlert?,
     unidenState: UnidenConnectionState,
     isMuted: Boolean,
     onClusterSelected: (HeatMapCluster) -> Unit,
+    onSabreZoneSelected: (SabreHeatZone) -> Unit,
     onToggleBandGroup: (RadarBandFilterGroup) -> Unit,
-    onSetVisibleBands: (Set<RadarBand>) -> Unit
+    onSetVisibleBands: (Set<RadarBand>) -> Unit,
+    onSelectViewTheme: (MapViewTheme) -> Unit,
+    onRadarGaugeClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val activeTileProvider by MapThemeResolver.activeTileProvider.collectAsStateWithLifecycle()
     val mapView = remember {
         MapView(context).apply {
+            setUseDataConnection(true)
+            isHorizontalMapRepetitionEnabled = true
+            isVerticalMapRepetitionEnabled = false
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             isTilesScaledToDpi = true
             minZoomLevel = 3.0
             maxZoomLevel = 19.0
-            controller.setZoom(13.5)
-            controller.setCenter(GeoPoint(34.0522, -118.2437))
+            controller.setZoom(14.0)
+            val initGeo = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+                ?: GeoPoint(34.0522, -118.2437)
+            controller.setCenter(initGeo)
+            setTileSource(MapThemeResolver.osmTileSource(useDarkMap, viewTheme))
+            overlayManager.tilesOverlay.setColorFilter(
+                if (MapThemeResolver.shouldInvertColorsInDarkMode(activeTileProvider, useDarkMap, viewTheme)) {
+                    TilesOverlay.INVERT_COLORS
+                } else {
+                    null
+                }
+            )
+            onResume()
         }
+    }
+    LaunchedEffect(Unit) {
+        MapThemeResolver.probeAndSelectBestTileProviderAsync()
     }
     var isMapExpanded by rememberSaveable { mutableStateOf(false) }
     var isFocusedOnCluster by rememberSaveable { mutableStateOf(false) }
@@ -637,10 +721,16 @@ private fun LiveOpenMapCard(
 
     val heatmapProvider = remember { RadarHeatmapTileProvider() }
     val heatmapOverlay = remember { HeatmapOsmdroidOverlay(heatmapProvider) }
+    val sabreHeatmapProvider = remember {
+        RadarHeatmapTileProvider(colorScheme = HeatmapColorScheme.SABRE_TRAP)
+    }
+    val sabreHeatmapOverlay = remember { HeatmapOsmdroidOverlay(sabreHeatmapProvider) }
     val weatherOverlay = remember { MapOverlaysRepository.createNexradOsmdroidOverlay(context) }
+    var labelsTileOverlay by remember { mutableStateOf<TilesOverlay?>(null) }
     val sabreMarkers = remember { mutableListOf<Marker>() }
     val aircraftMarkers = remember { mutableListOf<Marker>() }
     val clusterPolygons = remember { mutableListOf<Polygon>() }
+    val sabreZonePolygons = remember { mutableListOf<Polygon>() }
     var corridorPolyline by remember { mutableStateOf<Polyline?>(null) }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
     var initialCentered by remember { mutableStateOf(false) }
@@ -648,12 +738,18 @@ private fun LiveOpenMapCard(
     val renderCache = remember {
         object {
             var useDarkMap: Boolean? = null
+            var viewTheme: MapViewTheme? = null
+            var tileProvider: OpenMapsTileProvider? = null
             var routePoints: List<LatLngPoint>? = null
             var alertsAhead: List<RoadAlert>? = null
             var rawAlerts: List<RoadAlert>? = null
             var heatmapEncounters: List<AlertEncounter>? = null
             var clusters: List<HeatMapCluster>? = null
             var showHeatmap: Boolean? = null
+            var sabreHistory: List<SabreHistoricalAlert>? = null
+            var sabreZones: List<SabreHeatZone>? = null
+            var showSabreHeatmap: Boolean? = null
+            var selectedSabreZoneId: String? = null
             var showWeatherRadar: Boolean? = null
             var selectedClusterId: String? = null
             var aircraftTargets: List<AircraftTarget>? = null
@@ -661,13 +757,27 @@ private fun LiveOpenMapCard(
         }
     }
 
-    LaunchedEffect(mapView, selectedCluster?.id) {
-        val target = selectedCluster
-        if (target != null) {
-            isFocusedOnCluster = true
-            mapView.controller.animateTo(GeoPoint(target.centerLat, target.centerLng), 14.2, 400L)
-        } else {
-            isFocusedOnCluster = false
+    LaunchedEffect(mapView, selectedCluster?.id, selectedSabreZone?.id) {
+        when {
+            selectedCluster != null -> {
+                isFocusedOnCluster = true
+                mapView.controller.animateTo(
+                    GeoPoint(selectedCluster.centerLat, selectedCluster.centerLng),
+                    14.2,
+                    400L
+                )
+            }
+            selectedSabreZone != null -> {
+                isFocusedOnCluster = true
+                mapView.controller.animateTo(
+                    GeoPoint(selectedSabreZone.centerLat, selectedSabreZone.centerLng),
+                    14.2,
+                    400L
+                )
+            }
+            else -> {
+                isFocusedOnCluster = false
+            }
         }
     }
 
@@ -731,17 +841,38 @@ private fun LiveOpenMapCard(
         ) {
             AndroidView(
                 factory = {
+                    val stack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
                     mapView.apply {
-                        setTileSource(MapThemeResolver.osmTileSource(useDarkMap))
+                        setTileSource(stack.baseTileSource)
+                        overlayManager.tilesOverlay.setColorFilter(
+                            if (stack.invertBaseColors) TilesOverlay.INVERT_COLORS else null
+                        )
+                        syncLabelTileOverlay(this, context, stack.overlayTileSource, labelsTileOverlay) { updated ->
+                            labelsTileOverlay = updated
+                        }
                         renderCache.useDarkMap = useDarkMap
+                        renderCache.viewTheme = viewTheme
+                        renderCache.tileProvider = activeTileProvider
                     }
                 },
                 update = { view ->
                     var needsInvalidate = false
 
-                    if (renderCache.useDarkMap != useDarkMap) {
+                    if (renderCache.useDarkMap != useDarkMap ||
+                        renderCache.viewTheme != viewTheme ||
+                        renderCache.tileProvider != activeTileProvider
+                    ) {
                         renderCache.useDarkMap = useDarkMap
-                        view.setTileSource(MapThemeResolver.osmTileSource(useDarkMap))
+                        renderCache.viewTheme = viewTheme
+                        renderCache.tileProvider = activeTileProvider
+                        val stack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+                        view.setTileSource(stack.baseTileSource)
+                        view.overlayManager.tilesOverlay.setColorFilter(
+                            if (stack.invertBaseColors) TilesOverlay.INVERT_COLORS else null
+                        )
+                        syncLabelTileOverlay(view, context, stack.overlayTileSource, labelsTileOverlay) { updated ->
+                            labelsTileOverlay = updated
+                        }
                         needsInvalidate = true
                     }
 
@@ -779,7 +910,30 @@ private fun LiveOpenMapCard(
                         needsInvalidate = true
                     }
 
-                    // 3. Hotspot Rings
+                    // 2b. Historical SABRE Alert Heatmap Tile Overlay
+                    if (showSabreHeatmap && sabreHistory.isNotEmpty()) {
+                        val sabreChanged = renderCache.sabreHistory !== sabreHistory &&
+                            renderCache.sabreHistory != sabreHistory
+                        if (sabreChanged || !view.overlays.contains(sabreHeatmapOverlay)) {
+                            val datasetUpdated = sabreHeatmapProvider.updateSabreAlerts(sabreHistory)
+                            renderCache.sabreHistory = sabreHistory
+                            sabreHeatmapOverlay.isEnabled = true
+                            if (!view.overlays.contains(sabreHeatmapOverlay)) {
+                                view.overlays.add(sabreHeatmapOverlay)
+                            }
+                            if (datasetUpdated) {
+                                sabreHeatmapOverlay.invalidateTiles(view)
+                            }
+                            needsInvalidate = true
+                        }
+                    } else if (view.overlays.contains(sabreHeatmapOverlay)) {
+                        sabreHeatmapOverlay.isEnabled = false
+                        view.overlays.remove(sabreHeatmapOverlay)
+                        renderCache.sabreHistory = null
+                        needsInvalidate = true
+                    }
+
+                    // 3. Hotspot Rings (R8 + Historical SABRE Zones)
                     val selectedId = selectedCluster?.id
                     val clustersChanged = renderCache.showHeatmap != showHeatmap ||
                         renderCache.selectedClusterId != selectedId ||
@@ -812,6 +966,44 @@ private fun LiveOpenMapCard(
                                     }
                                 }
                                 clusterPolygons.add(circle)
+                                view.overlays.add(circle)
+                            }
+                        }
+                        needsInvalidate = true
+                    }
+
+                    val selectedSabreId = selectedSabreZone?.id
+                    val sabreZonesChanged = renderCache.showSabreHeatmap != showSabreHeatmap ||
+                        renderCache.selectedSabreZoneId != selectedSabreId ||
+                        (renderCache.sabreZones !== sabreZones && renderCache.sabreZones != sabreZones)
+                    if (sabreZonesChanged) {
+                        renderCache.showSabreHeatmap = showSabreHeatmap
+                        renderCache.sabreZones = sabreZones
+                        renderCache.selectedSabreZoneId = selectedSabreId
+                        view.overlays.removeAll(sabreZonePolygons)
+                        sabreZonePolygons.clear()
+                        if (showSabreHeatmap) {
+                            sabreZones.take(20).forEach { zone ->
+                                val isSelected = zone.id == selectedSabreId
+                                val ringColor = when (zone.dominantType) {
+                                    SabreAlertType.SPEED_TRAP, SabreAlertType.POLICE -> LaserCrimson
+                                    SabreAlertType.CAMERA -> RadarAmber
+                                    else -> ElectricCyan
+                                }
+                                val circle = Polygon(view).apply {
+                                    points = Polygon.pointsAsCircle(
+                                        GeoPoint(zone.centerLat, zone.centerLng),
+                                        if (isSelected) 340.0 else 290.0
+                                    )
+                                    outlinePaint.color = ringColor.copy(alpha = if (isSelected) 0.95f else 0.65f).toArgb()
+                                    outlinePaint.strokeWidth = if (isSelected) 5.5f else 3f
+                                    fillPaint.color = ringColor.copy(alpha = if (isSelected) 0.22f else 0.11f).toArgb()
+                                    setOnClickListener { _, _, _ ->
+                                        onSabreZoneSelected(zone)
+                                        true
+                                    }
+                                }
+                                sabreZonePolygons.add(circle)
                                 view.overlays.add(circle)
                             }
                         }
@@ -919,10 +1111,14 @@ private fun LiveOpenMapCard(
                 modifier = Modifier.fillMaxSize()
             )
 
-            if (showHeatmap && heatmapEncounters.isNotEmpty()) {
+            val hasR8Points = showHeatmap && heatmapEncounters.isNotEmpty()
+            val hasSabrePoints = showSabreHeatmap && sabreHistory.isNotEmpty()
+            if (hasR8Points || hasSabrePoints) {
                 HeatmapDensityLegendPill(
-                    clusterCount = heatmapClusters.size,
-                    encounterCount = heatmapEncounters.size,
+                    clusterCount = if (hasR8Points) heatmapClusters.size else 0,
+                    encounterCount = if (hasR8Points) heatmapEncounters.size else 0,
+                    sabreZoneCount = if (hasSabrePoints) sabreZones.size else 0,
+                    sabreReportCount = if (hasSabrePoints) sabreHistory.size else 0,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(10.dp)
@@ -936,6 +1132,12 @@ private fun LiveOpenMapCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                MapViewThemePickerButton(
+                    selectedTheme = viewTheme,
+                    onSelectTheme = onSelectViewTheme,
+                    buttonTestTag = "map_theme_picker_button"
+                )
+
                 RadarBandFilterMenuButton(
                     visibleBands = visibleBands,
                     onToggleBandGroup = onToggleBandGroup,
@@ -995,6 +1197,7 @@ private fun LiveOpenMapCard(
                 unidenState = unidenState,
                 isMuted = isMuted,
                 compact = true,
+                onRadarGaugeClick = onRadarGaugeClick,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(10.dp)
@@ -1027,11 +1230,36 @@ private fun createCircleBadgeDrawable(
     return BitmapDrawable(context.resources, bmp)
 }
 
+private fun syncLabelTileOverlay(
+    mapView: MapView,
+    context: Context,
+    labelSource: org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase?,
+    existingOverlay: TilesOverlay?,
+    onUpdated: (TilesOverlay?) -> Unit
+) {
+    existingOverlay?.let { mapView.overlays.remove(it) }
+    if (labelSource == null) {
+        onUpdated(null)
+        return
+    }
+    val provider = org.osmdroid.tileprovider.MapTileProviderBasic(context.applicationContext, labelSource).apply {
+        setUseDataConnection(true)
+    }
+    val overlay = TilesOverlay(provider, context).apply {
+        loadingBackgroundColor = android.graphics.Color.TRANSPARENT
+        loadingLineColor = android.graphics.Color.TRANSPARENT
+    }
+    mapView.overlays.add(0, overlay)
+    onUpdated(overlay)
+}
+
 @Composable
 fun HeatmapDensityLegendPill(
     clusterCount: Int,
     encounterCount: Int,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sabreZoneCount: Int = 0,
+    sabreReportCount: Int = 0
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1052,12 +1280,20 @@ fun HeatmapDensityLegendPill(
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
+                val summaryText = when {
+                    encounterCount > 0 && sabreReportCount > 0 ->
+                        "$clusterCount zones • $encounterCount hits + $sabreReportCount SABRE"
+                    sabreReportCount > 0 ->
+                        "$sabreZoneCount SABRE zones • $sabreReportCount spots"
+                    else ->
+                        "$clusterCount zones • $encounterCount hits"
+                }
                 Text(
-                    text = "$clusterCount zones • $encounterCount hits",
+                    text = summaryText,
                     fontFamily = MonoFontFamily,
                     fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.labelSmall,
-                    color = ElectricCyan
+                    color = if (sabreReportCount > 0 && encounterCount == 0) RadarAmber else ElectricCyan
                 )
             }
             Row(

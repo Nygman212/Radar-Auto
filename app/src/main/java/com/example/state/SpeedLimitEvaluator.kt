@@ -122,22 +122,79 @@ object SpeedLimitEvaluator {
 
     /**
      * Parses OpenStreetMap `maxspeed` tag values such as "65 mph", "55mph",
-     * "100", or "80 km/h" into integer MPH. Returns null for non-numeric tokens
-     * such as "signals", "none", or "US:urban".
+     * "100", "80 km/h", or compound tags like "55 mph; 45 mph" into integer MPH.
+     * Returns null for non-numeric tokens such as "signals", "none", or zone strings
+     * like "US:urban" (use [parseImplicitZoneMph] / [inferDefaultMphFromHighwayClass]).
      */
     fun parseOsmMaxspeedToMph(rawTag: String?): Int? {
         val raw = rawTag?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
         if (raw == "none" || raw == "signals" || raw == "variable") return null
 
-        val match = Regex("""^(\d+(?:\.\d+)?)\s*(mph|km/h|kph|kmh)?$""").find(raw) ?: return null
-        val numeric = match.groupValues[1].toDoubleOrNull()?.takeIf { it > 0.0 } ?: return null
-        val unit = match.groupValues[2]
-        val mph = when (unit) {
-            "mph" -> numeric.roundToInt()
-            "km/h", "kph", "kmh", "" -> (numeric * 0.621371).roundToInt()
-            else -> return null
+        val parts = raw.split(';', '|', ',')
+        for (part in parts) {
+            val token = part.trim()
+            if (token.isEmpty()) continue
+            val match = Regex("""^(\d+(?:\.\d+)?)\s*(mph|km/h|kph|kmh)?$""").find(token) ?: continue
+            val numeric = match.groupValues[1].toDoubleOrNull()?.takeIf { it > 0.0 } ?: continue
+            val unit = match.groupValues[2]
+            val mph = when (unit) {
+                "mph" -> numeric.roundToInt()
+                "km/h", "kph", "kmh", "" -> (numeric * 0.621371).roundToInt()
+                else -> continue
+            }
+            if (mph in 5..100) return mph
         }
-        return mph.takeIf { it in 5..100 }
+        return null
+    }
+
+    /**
+     * Resolves country/state implicit OSM maxspeed tokens (e.g., "US:urban", "US:rural",
+     * "US:motorway", "DE:urban", "GB:motorway") to MPH when explicit numeric tags are absent.
+     */
+    fun parseImplicitZoneMph(rawTag: String?): Int? {
+        val token = rawTag?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            token.endsWith(":motorway") -> when {
+                token.startsWith("gb:") || token.startsWith("uk:") -> 70
+                token.startsWith("ca:") -> 62
+                else -> 65
+            }
+            token.endsWith(":nsl_dual") -> 70
+            token.endsWith(":nsl_single") -> 60
+            token.endsWith(":rural") || token.endsWith(":trunk") -> when {
+                token.startsWith("ca:") -> 50
+                else -> 55
+            }
+            token.endsWith(":urban") || token.endsWith(":residential") -> when {
+                token.startsWith("us:") || token.startsWith("gb:") || token.startsWith("uk:") -> 25
+                else -> 31 // 50 km/h urban standard outside US/UK
+            }
+            token.endsWith(":living_street") -> 15
+            else -> null
+        }
+    }
+
+    /**
+     * Infers standard posted US speed limit MPH from an OSM `highway=*` classification
+     * when the road way omits `maxspeed` in OpenStreetMap. Returns null for non-vehicular ways.
+     */
+    fun inferDefaultMphFromHighwayClass(highwayTag: String?): Int? {
+        return when (highwayTag?.trim()?.lowercase()) {
+            "motorway" -> 65
+            "motorway_link" -> 45
+            "trunk" -> 55
+            "trunk_link" -> 40
+            "primary" -> 45
+            "primary_link" -> 35
+            "secondary" -> 35
+            "secondary_link" -> 30
+            "tertiary" -> 30
+            "tertiary_link" -> 25
+            "unclassified" -> 30
+            "residential", "service" -> 25
+            "living_street" -> 15
+            else -> null
+        }
     }
 
     /**

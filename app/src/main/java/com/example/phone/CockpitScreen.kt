@@ -31,6 +31,7 @@ fun CockpitScreen(
     isExpandedWidth: Boolean,
     onOpenDevicesTab: () -> Unit,
     onOpenNavigateTab: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
@@ -112,6 +113,7 @@ fun CockpitScreen(
                         activeRadar = activeAlert,
                         unidenState = unidenState,
                         isMuted = r8Muted,
+                        onRadarGaugeClick = { viewModel.toggleMuteR8() },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -159,7 +161,8 @@ fun CockpitScreen(
                         isInstantOn = isInstantOn,
                         suppressionReason = suppressionReason,
                         onLockoutActive = { viewModel.lockoutActiveAlert() },
-                        onOpenDevices = onOpenDevicesTab
+                        onOpenDevices = onOpenDevicesTab,
+                        onOpenDiagnostics = onOpenDiagnostics
                     )
                 }
             }
@@ -236,6 +239,7 @@ fun CockpitScreen(
                     activeRadar = activeAlert,
                     unidenState = unidenState,
                     isMuted = r8Muted,
+                    onRadarGaugeClick = { viewModel.toggleMuteR8() },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -283,7 +287,8 @@ fun CockpitScreen(
                     isInstantOn = isInstantOn,
                     suppressionReason = suppressionReason,
                     onLockoutActive = { viewModel.lockoutActiveAlert() },
-                    onOpenDevices = onOpenDevicesTab
+                    onOpenDevices = onOpenDevicesTab,
+                    onOpenDiagnostics = onOpenDiagnostics
                 )
             }
             item {

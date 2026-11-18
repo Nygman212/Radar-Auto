@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.util.LruCache
 import com.example.state.AlertEncounter
+import com.example.state.SabreHistoricalAlert
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,19 +38,25 @@ data class HeatmapTileData(
     val data: ByteArray
 )
 
+enum class HeatmapColorScheme {
+    RADAR_RF,
+    SABRE_TRAP
+}
+
 /**
  * High-performance OpenMaps/osmdroid Gaussian density heatmap renderer generating
- * 256x256 PNG tiles in memory without any external API keys or disk storage permissions.
+ * 256x256 PNG/ARGB tiles in memory without any external API keys or disk storage permissions.
  *
  * Optimizations:
- * 1. Encounters are pre-projected to Web Mercator world fractions and sorted by `wx`
- *    once per dataset update, allowing `O(log N + K)` binary-search spatial slicing.
+ * 1. Encounters / historical SABRE alerts are pre-projected to Web Mercator world fractions
+ *    and sorted by `wx` once per dataset update, allowing `O(log N + K)` binary-search spatial slicing.
  * 2. Symmetric 2D Gaussian kernels are precomputed per discrete tile zoom radius (18, 24, 30 px).
  * 3. Direct 1024-entry raw-density-to-ARGB LUT eliminates inner-loop `exp()`/`pow()`.
  * 4. [ThreadLocal] scratch buffers reuse `FloatArray`, `IntArray`, and [ByteArrayOutputStream].
  */
 class RadarHeatmapTileProvider(
-    initialEncounters: List<AlertEncounter> = emptyList()
+    initialEncounters: List<AlertEncounter> = emptyList(),
+    private val colorScheme: HeatmapColorScheme = HeatmapColorScheme.RADAR_RF
 ) {
 
     private data class ProjectedHeatPoint(
@@ -126,6 +133,15 @@ class RadarHeatmapTileProvider(
             }
         }
 
+        private val SABRE_RAW_DENSITY_COLOR_LUT: IntArray = IntArray(RAW_LUT_SIZE) { idx ->
+            val raw = (idx.toFloat() / (RAW_LUT_SIZE - 1).toFloat()) * MAX_TRACKED_RAW_DENSITY
+            if (raw <= 0.04f) {
+                Color.TRANSPARENT
+            } else {
+                computeSabreTrapColor(normalizeDensity(raw))
+            }
+        }
+
         private val scratchLocal = ThreadLocal.withInitial { TileScratchBuffers() }
 
         fun latLngToWorldFraction(lat: Double, lng: Double): Pair<Double, Double> {
@@ -179,6 +195,72 @@ class RadarHeatmapTileProvider(
                     )
                 }
             }
+        }
+
+        private fun computeSabreTrapColor(t: Float): Int {
+            if (t < 0.04f) return Color.TRANSPARENT
+            val alpha = (t.pow(0.65f) * 218f).toInt().coerceIn(0, 228)
+            return when {
+                t < 0.35f -> {
+                    val local = t / 0.35f
+                    Color.argb(
+                        alpha,
+                        (115 + 65 * local).toInt().coerceIn(0, 255),
+                        (80 * (1f - local)).toInt().coerceIn(0, 255),
+                        255
+                    )
+                }
+                t < 0.70f -> {
+                    val local = (t - 0.35f) / 0.35f
+                    Color.argb(
+                        alpha,
+                        255,
+                        (90 + 115 * local).toInt().coerceIn(0, 255),
+                        (210 * (1f - local)).toInt().coerceIn(0, 255)
+                    )
+                }
+                else -> {
+                    val local = (t - 0.70f) / 0.30f
+                    Color.argb(
+                        alpha,
+                        255,
+                        (195 * (1f - local)).toInt().coerceIn(0, 255),
+                        (140 * local).toInt().coerceIn(0, 255)
+                    )
+                }
+            }
+        }
+
+        private fun computeSabreSignature(alerts: List<SabreHistoricalAlert>): Int {
+            var hash = alerts.size
+            for (i in alerts.indices) {
+                val a = alerts[i]
+                hash = 31 * hash + a.id.hashCode()
+                hash = 31 * hash + a.lat.toBits().hashCode()
+                hash = 31 * hash + a.lng.toBits().hashCode()
+                hash = 31 * hash + a.hitCount
+                hash = 31 * hash + a.type.ordinal
+                hash = 31 * hash + a.lastSeenMs.hashCode()
+            }
+            return hash
+        }
+
+        private fun projectSabreAndSort(alerts: List<SabreHistoricalAlert>): Array<ProjectedHeatPoint> {
+            if (alerts.isEmpty()) return emptyArray()
+            val projected = ArrayList<ProjectedHeatPoint>(alerts.size)
+            for (i in alerts.indices) {
+                val alert = alerts[i]
+                if (!alert.lat.isFinite() || !alert.lng.isFinite() ||
+                    alert.lat !in -90.0..90.0 || alert.lng !in -180.0..180.0
+                ) {
+                    continue
+                }
+                val (wx, wy) = latLngToWorldFraction(alert.lat, alert.lng)
+                val weight = (alert.threatWeight.toFloat() / 3.5f).coerceIn(0.30f, 1.85f)
+                projected.add(ProjectedHeatPoint(wx = wx, wy = wy, weight = weight))
+            }
+            projected.sortBy { it.wx }
+            return projected.toTypedArray()
         }
 
         private fun computeSignature(encounters: List<AlertEncounter>): Int {
@@ -236,6 +318,17 @@ class RadarHeatmapTileProvider(
             return false
         }
         projectedPoints = projectAndSort(updated)
+        lastDatasetSignature = newSig
+        lastInputCount = updated.size
+        return true
+    }
+
+    fun updateSabreAlerts(updated: List<SabreHistoricalAlert>): Boolean {
+        val newSig = computeSabreSignature(updated)
+        if (newSig == lastDatasetSignature && updated.size == lastInputCount) {
+            return false
+        }
+        projectedPoints = projectSabreAndSort(updated)
         lastDatasetSignature = newSig
         lastInputCount = updated.size
         return true
@@ -342,6 +435,11 @@ class RadarHeatmapTileProvider(
         val grid = activeBuffers.grid
         val pixels = activeBuffers.pixels
         val rawLutMax = RAW_LUT_SIZE - 1
+        val lut = if (colorScheme == HeatmapColorScheme.SABRE_TRAP) {
+            SABRE_RAW_DENSITY_COLOR_LUT
+        } else {
+            RAW_DENSITY_COLOR_LUT
+        }
 
         try {
             for (py in dirtyMinY..dirtyMaxY) {
@@ -350,7 +448,7 @@ class RadarHeatmapTileProvider(
                     val raw = grid[rowOffset + px]
                     if (raw > 0.04f) {
                         val lutIdx = (raw * RAW_TO_LUT_SCALE).toInt().coerceIn(0, rawLutMax)
-                        pixels[rowOffset + px] = RAW_DENSITY_COLOR_LUT[lutIdx]
+                        pixels[rowOffset + px] = lut[lutIdx]
                     }
                 }
             }

@@ -88,7 +88,6 @@ data class ThreatBanner(
 
 enum class NavSdkStatus(val label: String) {
     UNINITIALIZED("Uninitialized"),
-    API_KEY_REQUIRED("API Key Needed"),
     TERMS_REQUIRED("Terms Required"),
     READY("Ready"),
     NAVIGATING("Navigating"),
@@ -147,6 +146,20 @@ enum class MapStyleMode(val label: String) {
     DARK("Night Dark")
 }
 
+enum class MapViewTheme(
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    AUTO_ADAPTIVE("Auto (Day/Night)", "Auto", "Switches dark/daylight via headlights & time"),
+    STEALTH_DARK("Night / Stealth Dark", "Night", "High-contrast obsidian radar cockpit style"),
+    DAYLIGHT_CRISP("Daylight Crisp", "Daylight", "Bright Voyager road canvas for daytime glare"),
+    STANDARD_STREET("Standard Street", "Street", "Detailed OpenStreetMap road & POI layer"),
+    SATELLITE("Satellite Hybrid", "Satellite", "Aerial satellite imagery with crisp road label overlay"),
+    TOPO_TERRAIN("Topographic Terrain", "Topo", "Topographic elevation contours & passes"),
+    HIGHWAY_TRANSIT("Highway & Arteries", "Highway", "Emphasized trunk routes, ramps & corridors")
+}
+
 data class RadarHudSettings(
     val alertThresholdMiles: Float = 1.5f,
     val corridorWidthMeters: Float = 45.0f,
@@ -157,11 +170,13 @@ data class RadarHudSettings(
     val audioDuckingEnabled: Boolean = true,
     val preferredR8Address: String = "",
     val mapStyleMode: MapStyleMode = MapStyleMode.AUTO,
+    val mapViewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE,
     val autoAiR8ThreatSummary: Boolean = true,
     val autoLockoutsEnabled: Boolean = true,
     val lowSpeedQuietMph: Int = 25,
     val quietBelowSpeedLimit: Boolean = false,
     val showHeatmapLayer: Boolean = true,
+    val showSabreHeatmapLayer: Boolean = true,
     val showWeatherRadarLayer: Boolean = false,
     val showAircraftLayer: Boolean = false
 )
@@ -351,6 +366,52 @@ data class HeatMapCluster(
     val peakHoursSummary: String,
     val latestAiExplanation: String?,
     val encounters: List<AlertEncounter>
+)
+
+data class SabreHistoricalAlert(
+    val id: String,
+    val lat: Double,
+    val lng: Double,
+    val type: SabreAlertType,
+    val roadName: String = "",
+    val description: String = "",
+    val hitCount: Int = 1,
+    val totalConfidenceThumbs: Int = 1,
+    val firstSeenMs: Long = System.currentTimeMillis(),
+    val lastSeenMs: Long = System.currentTimeMillis()
+) {
+    val isEnforcementTrap: Boolean
+        get() = type == SabreAlertType.POLICE ||
+            type == SabreAlertType.SPEED_TRAP ||
+            type == SabreAlertType.CAMERA
+
+    val threatWeight: Double
+        get() {
+            val base = when (type) {
+                SabreAlertType.SPEED_TRAP -> 3.6
+                SabreAlertType.POLICE -> 3.3
+                SabreAlertType.CAMERA -> 2.8
+                SabreAlertType.ACCIDENT -> 2.1
+                SabreAlertType.CONSTRUCTION -> 1.5
+                SabreAlertType.WEATHER -> 1.6
+                SabreAlertType.HAZARD -> 1.4
+                SabreAlertType.OTHER -> 1.0
+            }
+            val repeatBoost = ((hitCount - 1).coerceIn(0, 6)) * 0.55
+            val thumbBoost = (totalConfidenceThumbs.coerceIn(0, 8)) * 0.1
+            return base + repeatBoost + thumbBoost
+        }
+}
+
+data class SabreHeatZone(
+    val id: String,
+    val centerLat: Double,
+    val centerLng: Double,
+    val roadName: String,
+    val totalReports: Int,
+    val trapScore: Double,
+    val dominantType: SabreAlertType,
+    val lastSeenMs: Long
 )
 
 data class GeoLockoutRule(

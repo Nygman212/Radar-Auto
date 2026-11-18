@@ -1,13 +1,36 @@
 package com.example
 
+import android.bluetooth.BluetoothGattCharacteristic
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
+import com.example.state.UnidenConnectionState
 import com.example.uniden.UnidenPacketParser
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.UUID
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class UnidenPacketParserTest {
+
+    @After
+    fun tearDown() {
+        RadarAppState.resetSessionLifecycleForTest()
+        RadarAppState.onMuteR8WithResult = null
+        RadarAppState.onUserMarkR8WithResult = null
+        RadarAppState.onMuteR8Requested = null
+        RadarAppState.onUserMarkR8Requested = null
+        RadarAppState.onAutoConnectR8Requested = null
+        RadarAppState.clearR8CommandFeedback()
+    }
 
     @Test
     fun `decodes framed Ka 34_712 GHz front alert packet`() {
@@ -28,11 +51,136 @@ class UnidenPacketParserTest {
     }
 
     @Test
-    fun `builds B611 mute command frame with valid checksum`() {
-        val frame = UnidenPacketParser.buildMuteCommand()
-        assertEquals(6, frame.size)
-        assertEquals(0xAA.toByte(), frame[0])
-        assertEquals(0x55.toByte(), frame[1])
-        assertEquals(0x10.toByte(), frame[2])
+    fun `builds B611 mute and user mark command frames with valid checksum`() {
+        val mute = UnidenPacketParser.buildMuteCommand()
+        assertEquals(6, mute.size)
+        assertEquals(0xAA.toByte(), mute[0])
+        assertEquals(0x55.toByte(), mute[1])
+        assertEquals(0x10.toByte(), mute[2])
+
+        val mark = UnidenPacketParser.buildUserMarkCommand()
+        assertEquals(6, mark.size)
+        assertEquals(0x11.toByte(), mark[2])
+    }
+
+    @Test
+    fun `selectGattPair resolves Uniden B6xx, Nordic UART NUS, and vendor fallback ignoring system GAP services`() {
+        val gapUuid = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
+        val gapChar = UUID.fromString("00002a00-0000-1000-8000-00805f9b34fb")
+
+        // Case 1: B611/B612 takes top priority even when NUS also exists
+        val b6xxPair = UnidenPacketParser.selectGattPair(
+            listOf(
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = UnidenPacketParser.NUS_SERVICE_UUID,
+                    characteristicUuid = UnidenPacketParser.NUS_RX_COMMAND_UUID,
+                    properties = BluetoothGattCharacteristic.PROPERTY_WRITE
+                ),
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = UnidenPacketParser.UNIDEN_SERVICE_UUID,
+                    characteristicUuid = UnidenPacketParser.COMMAND_CHAR_UUID,
+                    properties = BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+                ),
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = UnidenPacketParser.UNIDEN_SERVICE_UUID,
+                    characteristicUuid = UnidenPacketParser.NOTIFY_CHAR_UUID,
+                    properties = BluetoothGattCharacteristic.PROPERTY_NOTIFY
+                )
+            )
+        )
+        assertEquals("Uniden B6xx", b6xxPair.profileLabel)
+        assertEquals(UnidenPacketParser.COMMAND_CHAR_UUID, b6xxPair.command?.characteristicUuid)
+        assertEquals(UnidenPacketParser.NOTIFY_CHAR_UUID, b6xxPair.notify?.characteristicUuid)
+
+        // Case 2: Nordic UART (R8w / R4 Nordic bridge)
+        val nusPair = UnidenPacketParser.selectGattPair(
+            listOf(
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = gapUuid,
+                    characteristicUuid = gapChar,
+                    properties = BluetoothGattCharacteristic.PROPERTY_WRITE
+                ),
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = UnidenPacketParser.NUS_SERVICE_UUID,
+                    characteristicUuid = UnidenPacketParser.NUS_RX_COMMAND_UUID,
+                    properties = BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+                ),
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = UnidenPacketParser.NUS_SERVICE_UUID,
+                    characteristicUuid = UnidenPacketParser.NUS_TX_NOTIFY_UUID,
+                    properties = BluetoothGattCharacteristic.PROPERTY_NOTIFY
+                )
+            )
+        )
+        assertEquals("Nordic UART (NUS)", nusPair.profileLabel)
+        assertEquals(UnidenPacketParser.NUS_RX_COMMAND_UUID, nusPair.command?.characteristicUuid)
+        assertEquals(UnidenPacketParser.NUS_TX_NOTIFY_UUID, nusPair.notify?.characteristicUuid)
+
+        // Case 3: Custom vendor GATT (ignores standard 0x1800 service)
+        val customSvc = UUID.fromString("12345678-0000-1000-8000-00805f9b34fb")
+        val customWrite = UUID.fromString("12345679-0000-1000-8000-00805f9b34fb")
+        val customNotify = UUID.fromString("1234567a-0000-1000-8000-00805f9b34fb")
+        val vendorPair = UnidenPacketParser.selectGattPair(
+            listOf(
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = gapUuid,
+                    characteristicUuid = gapChar,
+                    properties = BluetoothGattCharacteristic.PROPERTY_WRITE
+                ),
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = customSvc,
+                    characteristicUuid = customWrite,
+                    properties = BluetoothGattCharacteristic.PROPERTY_WRITE
+                ),
+                UnidenPacketParser.GattCharacteristicDescriptor(
+                    serviceUuid = customSvc,
+                    characteristicUuid = customNotify,
+                    properties = BluetoothGattCharacteristic.PROPERTY_INDICATE
+                )
+            )
+        )
+        assertEquals("Custom Vendor GATT", vendorPair.profileLabel)
+        assertEquals(customWrite, vendorPair.command?.characteristicUuid)
+        assertEquals(customNotify, vendorPair.notify?.characteristicUuid)
+    }
+
+    @Test
+    fun `preferredWriteType respects characteristic write properties`() {
+        assertEquals(
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            UnidenPacketParser.preferredWriteType(BluetoothGattCharacteristic.PROPERTY_WRITE)
+        )
+        assertEquals(
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE,
+            UnidenPacketParser.preferredWriteType(BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)
+        )
+    }
+
+    @Test
+    fun `sendR8Mute and sendR8UserMark report hardware delivery truth and trigger auto-connect when unlinked`() {
+        var autoConnectCalls = 0
+        RadarAppState.onAutoConnectR8Requested = { autoConnectCalls++ }
+        RadarAppState.onMuteR8WithResult = { false }
+        RadarAppState.onUserMarkR8WithResult = { false }
+
+        val disconnectedMute = RadarAppState.sendR8Mute()
+        assertFalse(disconnectedMute.deliveredToHardware)
+        assertTrue(autoConnectCalls >= 1)
+        assertNotNull(RadarAppState.lastR8CommandFeedback.value)
+
+        val disconnectedMark = RadarAppState.sendR8UserMark()
+        assertFalse(disconnectedMark.deliveredToHardware)
+
+        RadarAppState.updateUnidenConnectionState(
+            UnidenConnectionState.Connected("Uniden R8", "AA:BB:CC:DD:EE:FF")
+        )
+        RadarAppState.onMuteR8WithResult = { true }
+        RadarAppState.onUserMarkR8WithResult = { true }
+
+        val connectedMute = RadarAppState.sendR8Mute()
+        assertTrue(connectedMute.deliveredToHardware)
+
+        val connectedMark = RadarAppState.sendR8UserMark()
+        assertTrue(connectedMark.deliveredToHardware)
     }
 }

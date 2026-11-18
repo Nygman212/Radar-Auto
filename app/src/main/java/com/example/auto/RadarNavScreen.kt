@@ -49,18 +49,24 @@ import androidx.lifecycle.LifecycleOwner
 import com.example.R
 import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.HeatmapClusterEngine
+import com.example.heatmap.HeatmapColorScheme
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.RadarHeatmapTileProvider
+import com.example.heatmap.SabreAlertHistoryStore
 import com.example.overlays.MapOverlaysRepository
 import com.example.service.NavigatorHolder
+import com.example.service.RadarForegroundService
 import com.example.state.AlertEncounter
 import com.example.state.HeatMapCluster
 import com.example.state.LatLngPoint
+import com.example.state.MapViewTheme
 import com.example.state.NavStepPreview
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
+import com.example.state.SabreHeatZone
+import com.example.state.SabreHistoricalAlert
 import com.example.state.ThreatBanner
 import com.example.state.ThreatSummaryStatus
 import com.example.state.UnidenAlert
@@ -94,17 +100,22 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     private val screenScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val encounterStore = AlertEncounterStore(carContext.applicationContext)
+    private val sabreHistoryStore = SabreAlertHistoryStore(carContext.applicationContext)
 
     private var virtualDisplay: VirtualDisplay? = null
     private var presentation: Presentation? = null
     private var osmMapView: MapView? = null
     private val sabreMarkers = mutableListOf<Marker>()
     private val clusterPolygons = mutableListOf<Polygon>()
+    private val sabreZonePolygons = mutableListOf<Polygon>()
     private var corridorPolyline: Polyline? = null
     private var vehicleMarker: Marker? = null
     private val heatmapTileProvider = RadarHeatmapTileProvider()
     private val heatmapOverlay = HeatmapOsmdroidOverlay(heatmapTileProvider)
+    private val sabreHeatmapTileProvider = RadarHeatmapTileProvider(colorScheme = HeatmapColorScheme.SABRE_TRAP)
+    private val sabreHeatmapOverlay = HeatmapOsmdroidOverlay(sabreHeatmapTileProvider)
     private var weatherTileOverlay: TilesOverlay? = null
+    private var labelTileOverlay: TilesOverlay? = null
 
     private var hudContainer: LinearLayout? = null
     private var hudGaugeView: HudSpeedRadarGaugeView? = null
@@ -124,9 +135,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var routePoints: List<LatLngPoint> = RadarAppState.routePoints.value
     private var filteredEncounters: List<AlertEncounter> = emptyList()
     private var hotspotClusters: List<HeatMapCluster> = emptyList()
+    private var sabreHistoricalAlerts: List<SabreHistoricalAlert> = emptyList()
+    private var sabreHeatZones: List<SabreHeatZone> = emptyList()
     private var lastRenderedEncounters: List<AlertEncounter>? = null
     private var lastRenderedClusters: List<HeatMapCluster>? = null
     private var lastRenderedHeatmapEnabled: Boolean? = null
+    private var lastRenderedSabreHistory: List<SabreHistoricalAlert>? = null
+    private var lastRenderedSabreZones: List<SabreHeatZone>? = null
+    private var lastRenderedSabreHeatmapEnabled: Boolean? = null
     private var lastRenderedRoutePoints: List<LatLngPoint>? = null
     private var lastRenderedAheadAlerts: List<RoadAlert>? = null
     private var lastRenderedRawAlerts: List<RoadAlert>? = null
@@ -134,6 +150,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var lastVoiceToastState: VoiceListeningState? = null
     private var lastThreatSummaryToastAtMs: Long = 0L
     private var lastAppliedDarkTheme: Boolean? = null
+    private var lastAppliedViewTheme: MapViewTheme? = null
+    private var lastAppliedTileProvider: OpenMapsTileProvider? = null
     private var lastHudOverlayIsNight: Boolean? = null
     private var lastAlertId = 100
 
@@ -180,6 +198,16 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 }
         }
         screenScope.launch {
+            sabreHistoryStore.historyFlow
+                .distinctUntilChanged()
+                .flowOn(Dispatchers.Default)
+                .collect { history ->
+                    sabreHistoricalAlerts = history
+                    sabreHeatZones = HeatmapClusterEngine.buildSabreZones(history).take(15)
+                    renderMapOverlays()
+                }
+        }
+        screenScope.launch {
             RadarAppState.rawSabreAlerts.collect { raw ->
                 rawAlerts = raw
                 renderSabreMarkers()
@@ -201,6 +229,11 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         screenScope.launch {
             RadarAppState.settings.collect {
                 renderMapOverlays()
+            }
+        }
+        screenScope.launch {
+            MapThemeResolver.activeTileProvider.collect {
+                applyAutomaticMapStyle()
             }
         }
 
@@ -240,6 +273,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             updateHudOverlay()
         }
         RadarAppState.mapStyleModeLiveData.observe(this) {
+            applyAutomaticMapStyle()
+            updateHudOverlay()
+        }
+        RadarAppState.mapViewThemeLiveData.observe(this) {
             applyAutomaticMapStyle()
             updateHudOverlay()
         }
@@ -305,6 +342,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         presentation = Presentation(carContext, virtualDisplay!!.display).apply {
             val root = FrameLayout(carContext)
             val mapView = MapView(carContext).apply {
+                setUseDataConnection(true)
+                isHorizontalMapRepetitionEnabled = true
+                isVerticalMapRepetitionEnabled = false
                 setMultiTouchControls(false)
                 zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
                 isTilesScaledToDpi = true
@@ -333,9 +373,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
             mapView.onResume()
             lastAppliedDarkTheme = null
+            lastAppliedViewTheme = null
+            lastAppliedTileProvider = null
             lastRenderedEncounters = null
             lastRenderedClusters = null
             lastRenderedHeatmapEnabled = null
+            lastRenderedSabreHistory = null
+            lastRenderedSabreZones = null
+            lastRenderedSabreHeatmapEnabled = null
             lastRenderedRoutePoints = null
             lastRenderedAheadAlerts = null
             lastRenderedRawAlerts = null
@@ -406,9 +451,11 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         val hPad = (14 * density).toInt()
         val vPad = (10 * density).toInt()
 
+        val viewTheme = RadarAppState.settings.value.mapViewTheme
         val isNight = MapThemeResolver.resolve(
             mode = RadarAppState.settings.value.mapStyleMode,
-            carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value
+            carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value,
+            viewTheme = viewTheme
         ).isDark
 
         val bg = GradientDrawable().apply {
@@ -462,20 +509,46 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     private fun applyAutomaticMapStyle() {
         val map = osmMapView ?: return
+        val viewTheme = RadarAppState.settings.value.mapViewTheme
         val decision = MapThemeResolver.resolve(
             mode = RadarAppState.settings.value.mapStyleMode,
-            carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value
+            carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value,
+            viewTheme = viewTheme
         )
-        if (lastAppliedDarkTheme == decision.isDark) return
+        val activeProvider = MapThemeResolver.activeTileProvider.value
+        if (lastAppliedDarkTheme == decision.isDark &&
+            lastAppliedViewTheme == viewTheme &&
+            lastAppliedTileProvider == activeProvider
+        ) return
         lastAppliedDarkTheme = decision.isDark
+        lastAppliedViewTheme = viewTheme
+        lastAppliedTileProvider = activeProvider
 
         runCatching {
-            map.setTileSource(MapThemeResolver.osmTileSource(decision.isDark))
+            val stack = MapThemeResolver.resolveTileStack(decision.isDark, viewTheme)
+            map.setTileSource(stack.baseTileSource)
+            map.overlayManager.tilesOverlay.setColorFilter(
+                if (stack.invertBaseColors) TilesOverlay.INVERT_COLORS else null
+            )
+            labelTileOverlay?.let { map.overlays.remove(it) }
+            labelTileOverlay = null
+            stack.overlayTileSource?.let { labelSrc ->
+                val provider = org.osmdroid.tileprovider.MapTileProviderBasic(
+                    carContext.applicationContext,
+                    labelSrc
+                ).apply { setUseDataConnection(true) }
+                val overlay = TilesOverlay(provider, carContext).apply {
+                    loadingBackgroundColor = Color.TRANSPARENT
+                    loadingLineColor = Color.TRANSPARENT
+                }
+                labelTileOverlay = overlay
+                map.overlays.add(0, overlay)
+            }
             map.invalidate()
         }
         RadarAppState.appendLog(
             "MAP THEME",
-            "Switched Auto OpenMaps to ${if (decision.isDark) "Dark" else "Light"} (${decision.reason})"
+            "Auto ${viewTheme.shortLabel} (${activeProvider.label}) -> ${if (decision.isDark) "Dark" else "Light"} (${decision.reason})"
         )
     }
 
@@ -485,7 +558,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
         val isNight = MapThemeResolver.resolve(
             mode = RadarAppState.settings.value.mapStyleMode,
-            carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value
+            carHeadlightsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value,
+            viewTheme = RadarAppState.settings.value.mapViewTheme
         ).isDark
 
         if (lastHudOverlayIsNight != isNight) {
@@ -547,13 +621,18 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private fun releaseSurfaceResources() {
         osmMapView?.overlays?.clear()
         weatherTileOverlay = null
+        labelTileOverlay = null
         corridorPolyline = null
         vehicleMarker = null
         clusterPolygons.clear()
+        sabreZonePolygons.clear()
         sabreMarkers.clear()
         lastRenderedEncounters = null
         lastRenderedClusters = null
         lastRenderedHeatmapEnabled = null
+        lastRenderedSabreHistory = null
+        lastRenderedSabreZones = null
+        lastRenderedSabreHeatmapEnabled = null
         lastRenderedRoutePoints = null
         lastRenderedAheadAlerts = null
         lastRenderedRawAlerts = null
@@ -651,6 +730,60 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             }
         }
 
+        if (settings.showSabreHeatmapLayer && sabreHistoricalAlerts.isNotEmpty()) {
+            val sabreChanged = lastRenderedSabreHistory !== sabreHistoricalAlerts &&
+                lastRenderedSabreHistory != sabreHistoricalAlerts
+            if (sabreChanged || !map.overlays.contains(sabreHeatmapOverlay)) {
+                lastRenderedSabreHistory = sabreHistoricalAlerts
+                val datasetChanged = sabreHeatmapTileProvider.updateSabreAlerts(sabreHistoricalAlerts)
+                sabreHeatmapOverlay.isEnabled = true
+                if (!map.overlays.contains(sabreHeatmapOverlay)) {
+                    map.overlays.add(sabreHeatmapOverlay)
+                }
+                if (datasetChanged) {
+                    sabreHeatmapOverlay.invalidateTiles(map)
+                }
+            }
+        } else if (map.overlays.contains(sabreHeatmapOverlay) || lastRenderedSabreHistory != null) {
+            sabreHeatmapOverlay.isEnabled = false
+            map.overlays.remove(sabreHeatmapOverlay)
+            lastRenderedSabreHistory = null
+        }
+
+        val sabreZonesChanged = lastRenderedSabreHeatmapEnabled != settings.showSabreHeatmapLayer ||
+            (lastRenderedSabreZones !== sabreHeatZones && lastRenderedSabreZones != sabreHeatZones)
+        if (sabreZonesChanged) {
+            lastRenderedSabreHeatmapEnabled = settings.showSabreHeatmapLayer
+            lastRenderedSabreZones = sabreHeatZones
+            map.overlays.removeAll(sabreZonePolygons)
+            sabreZonePolygons.clear()
+            if (settings.showSabreHeatmapLayer) {
+                sabreHeatZones.forEach { zone ->
+                    val ringArgb = when (zone.dominantType) {
+                        SabreAlertType.SPEED_TRAP, SabreAlertType.POLICE -> Color.argb(195, 255, 59, 92)
+                        SabreAlertType.CAMERA -> Color.argb(195, 255, 184, 0)
+                        else -> Color.argb(175, 0, 229, 255)
+                    }
+                    val fillArgb = when (zone.dominantType) {
+                        SabreAlertType.SPEED_TRAP, SabreAlertType.POLICE -> Color.argb(34, 255, 59, 92)
+                        SabreAlertType.CAMERA -> Color.argb(34, 255, 184, 0)
+                        else -> Color.argb(28, 0, 229, 255)
+                    }
+                    val circle = Polygon(map).apply {
+                        points = Polygon.pointsAsCircle(
+                            GeoPoint(zone.centerLat, zone.centerLng),
+                            290.0
+                        )
+                        outlinePaint.strokeWidth = 3f
+                        outlinePaint.color = ringArgb
+                        fillPaint.color = fillArgb
+                    }
+                    sabreZonePolygons.add(circle)
+                    map.overlays.add(circle)
+                }
+            }
+        }
+
         if (settings.showWeatherRadarLayer) {
             val wx = weatherTileOverlay ?: MapOverlaysRepository.createNexradOsmdroidOverlay(carContext).also {
                 weatherTileOverlay = it
@@ -733,7 +866,11 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     .setTitle(if (threat.isRadar) "Mute R8" else "Ack")
                     .setOnClickListener {
                         if (threat.isRadar) {
-                            RadarAppState.sendR8Mute()
+                            if (!RadarAppState.serviceRunning.value) {
+                                RadarForegroundService.start(carContext.applicationContext)
+                            }
+                            val fb = RadarAppState.sendR8Mute()
+                            CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
                         }
                     }
                     .build()
@@ -794,7 +931,11 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 Action.Builder()
                     .setIcon(carIcon(if (muted) R.drawable.ic_volume_off else R.drawable.ic_volume_up))
                     .setOnClickListener {
-                        RadarAppState.sendR8Mute()
+                        if (!RadarAppState.serviceRunning.value) {
+                            RadarForegroundService.start(carContext.applicationContext)
+                        }
+                        val fb = RadarAppState.sendR8Mute()
+                        CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
                         invalidate()
                     }
                     .build()

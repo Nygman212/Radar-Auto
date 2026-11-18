@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -83,7 +84,8 @@ fun HudSpeedRadarGaugeOverlay(
     unidenState: UnidenConnectionState,
     isMuted: Boolean,
     modifier: Modifier = Modifier,
-    compact: Boolean = false
+    compact: Boolean = false,
+    onRadarGaugeClick: (() -> Unit)? = null
 ) {
     val snapshot = remember(speedMph, speedLimitMph, activeRadar, unidenState, isMuted) {
         SpeedLimitEvaluator.computeGaugeSnapshot(
@@ -209,7 +211,8 @@ fun HudSpeedRadarGaugeOverlay(
                         snapshot = snapshot,
                         activeRadar = activeRadar,
                         size = gaugeSize,
-                        compact = compact
+                        compact = compact,
+                        onClick = onRadarGaugeClick
                     )
                 }
             }
@@ -544,7 +547,8 @@ private fun RadarIntensityArcGauge(
     snapshot: HudGaugeSnapshot,
     activeRadar: UnidenAlert?,
     size: Dp,
-    compact: Boolean
+    compact: Boolean,
+    onClick: (() -> Unit)? = null
 ) {
     val animatedIntensity by animateFloatAsState(
         targetValue = snapshot.radarIntensity,
@@ -563,9 +567,18 @@ private fun RadarIntensityArcGauge(
         label = "radarAccentColor"
     )
 
+    val clickLabel = if (snapshot.isR8Muted) "Unmute radar detector" else "Mute radar detector"
     Box(
         modifier = Modifier
             .size(size)
+            .clip(RoundedCornerShape(16.dp))
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(onClickLabel = clickLabel, onClick = onClick)
+                } else {
+                    Modifier
+                }
+            )
             .testTag("hud_radar_intensity_gauge"),
         contentAlignment = Alignment.Center
     ) {

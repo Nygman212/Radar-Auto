@@ -1,0 +1,389 @@
+package com.example.phone
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.ui.theme.CockpitCard
+import com.example.ui.theme.CockpitCardElevated
+import com.example.ui.theme.CockpitDivider
+import com.example.ui.theme.CockpitObsidian
+import com.example.ui.theme.CockpitOutline
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.LaserCrimson
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.SignalEmerald
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.uniden.BleHexPacketEntry
+import com.example.uniden.BlePacketDirection
+import com.example.uniden.BlePacketLogger
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class BleHexFilter(val label: String) {
+    ALL("All"),
+    RX("RX Only"),
+    TX("TX Cmds"),
+    UNPARSED("Unmapped / Missed")
+}
+
+@Composable
+fun BleRawPacketConsoleCard(
+    entries: List<BleHexPacketEntry>,
+    totalCaptured: Long,
+    isPaused: Boolean,
+    onTogglePause: () -> Unit,
+    onClear: () -> Unit,
+    onExportText: () -> String,
+    modifier: Modifier = Modifier
+) {
+    var selectedFilter by rememberSaveable { mutableStateOf(BleHexFilter.ALL) }
+    var copiedNotice by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
+
+    val filteredEntries = remember(entries, selectedFilter) {
+        when (selectedFilter) {
+            BleHexFilter.ALL -> entries
+            BleHexFilter.RX -> entries.filter {
+                it.direction == BlePacketDirection.RX_NOTIFY || it.direction == BlePacketDirection.RX_READ
+            }
+            BleHexFilter.TX -> entries.filter { it.direction == BlePacketDirection.TX_WRITE }
+            BleHexFilter.UNPARSED -> entries.filter { !it.isParserMatch }
+        }
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("ble_hex_console_card"),
+        colors = CardDefaults.cardColors(containerColor = CockpitCard),
+        border = BorderStroke(
+            1.dp,
+            if (entries.any { !it.isParserMatch }) RadarAmber.copy(alpha = 0.55f) else CockpitOutline
+        ),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Terminal,
+                        contentDescription = null,
+                        tint = ElectricCyan
+                    )
+                    Column {
+                        Text(
+                            text = "Uniden R8 Raw BLE Hex Log",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Captured: $totalCaptured • Showing: ${filteredEntries.size}" +
+                                if (isPaused) " • PAUSED" else "",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isPaused) RadarAmber else TextSecondary
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onTogglePause,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("ble_hex_pause_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            contentDescription = if (isPaused) "Resume BLE packet capture" else "Pause BLE packet capture",
+                            tint = if (isPaused) SignalEmerald else ElectricCyan
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(onExportText()))
+                            copiedNotice = true
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("ble_hex_copy_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy raw BLE hex log",
+                            tint = if (copiedNotice) SignalEmerald else TextSecondary
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            copiedNotice = false
+                            onClear()
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("ble_hex_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Clear BLE packet log",
+                            tint = TextSecondary
+                        )
+                    }
+                }
+            }
+
+            if (copiedNotice) {
+                Text(
+                    text = "Copied ${entries.size} BLE frame(s) to clipboard.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SignalEmerald
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BleHexFilter.entries.forEach { filter ->
+                    val count = when (filter) {
+                        BleHexFilter.ALL -> entries.size
+                        BleHexFilter.RX -> entries.count {
+                            it.direction == BlePacketDirection.RX_NOTIFY || it.direction == BlePacketDirection.RX_READ
+                        }
+                        BleHexFilter.TX -> entries.count { it.direction == BlePacketDirection.TX_WRITE }
+                        BleHexFilter.UNPARSED -> entries.count { !it.isParserMatch }
+                    }
+                    FilterChip(
+                        selected = selectedFilter == filter,
+                        onClick = { selectedFilter = filter },
+                        label = {
+                            Text(
+                                text = "${filter.label} ($count)",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("ble_hex_filter_${filter.name.lowercase(Locale.US)}")
+                    )
+                }
+            }
+
+            Surface(
+                color = CockpitObsidian,
+                border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+            ) {
+                if (filteredEntries.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Terminal,
+                                contentDescription = null,
+                                tint = TextMuted
+                            )
+                            Text(
+                                text = if (entries.isEmpty()) {
+                                    "Waiting for raw R8 BLE packets.\nConnect detector or tap Mute / User Mark to inspect byte frames."
+                                } else {
+                                    "No packets match ${selectedFilter.label}."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("ble_hex_packet_list")
+                    ) {
+                        items(filteredEntries, key = { it.id }) { entry ->
+                            BlePacketRow(
+                                entry = entry,
+                                timeText = timeFormatter.format(Date(entry.timestampMs))
+                            )
+                            HorizontalDivider(color = CockpitDivider.copy(alpha = 0.6f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BlePacketRow(
+    entry: BleHexPacketEntry,
+    timeText: String
+) {
+    val badgeColor = when {
+        !entry.isParserMatch -> LaserCrimson
+        entry.direction == BlePacketDirection.TX_WRITE -> RadarAmber
+        entry.direction == BlePacketDirection.RX_NOTIFY -> SignalEmerald
+        entry.direction == BlePacketDirection.RX_READ -> ElectricCyan
+        else -> TextSecondary
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                if (!entry.isParserMatch) LaserCrimson.copy(alpha = 0.08f) else CockpitObsidian
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = timeText,
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                color = TextMuted
+            )
+            Surface(
+                color = badgeColor.copy(alpha = 0.18f),
+                shape = RoundedCornerShape(4.dp)
+            ) {
+                Text(
+                    text = entry.direction.badge,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = badgeColor,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+            Text(
+                text = entry.characteristicUuid,
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                color = ElectricCyan,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (entry.byteCount > 0) {
+                Text(
+                    text = "${entry.byteCount}B",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = TextSecondary
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = entry.hexBytes,
+                fontFamily = MonoFontFamily,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary
+            )
+            if (entry.asciiPreview.isNotBlank()) {
+                Surface(
+                    color = CockpitCardElevated,
+                    shape = RoundedCornerShape(4.dp)
+                ) {
+                    Text(
+                        text = entry.asciiPreview,
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = entry.parseSummary,
+            fontFamily = MonoFontFamily,
+            fontSize = 11.sp,
+            color = if (!entry.isParserMatch) RadarAmber else TextSecondary
+        )
+    }
+}
