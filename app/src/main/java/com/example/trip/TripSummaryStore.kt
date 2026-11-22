@@ -40,6 +40,7 @@ class TripSummaryStore(private val context: Context) {
                     put("maxSpeedMph", trip.maxSpeedMph)
                     put("radarAlertsCount", trip.radarAlertsCount)
                     put("hazardAlertsCount", trip.hazardAlertsCount)
+                    put("speedTrapsCount", trip.speedTrapsCount)
                     if (!trip.destinationName.isNullOrBlank()) {
                         put("destinationName", trip.destinationName)
                     }
@@ -67,6 +68,7 @@ class TripSummaryStore(private val context: Context) {
                                 maxSpeedMph = obj.optDouble("maxSpeedMph", 0.0),
                                 radarAlertsCount = obj.optInt("radarAlertsCount", 0),
                                 hazardAlertsCount = obj.optInt("hazardAlertsCount", 0),
+                                speedTrapsCount = obj.optInt("speedTrapsCount", 0),
                                 destinationName = obj.optString("destinationName", "").takeIf { it.isNotBlank() }
                             )
                         )

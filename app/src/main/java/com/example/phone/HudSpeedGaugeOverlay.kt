@@ -67,6 +67,7 @@ import com.example.ui.theme.HudSpeedRedText
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -109,19 +110,20 @@ fun HudSpeedRadarGaugeOverlay(
         label = "hudBorderColor"
     )
 
-    val containerBrush = remember(compact) {
+    val themeColors = RadarTheme.colors
+    val containerBrush = remember(compact, themeColors) {
         if (compact) {
             Brush.verticalGradient(
                 listOf(
-                    CockpitObsidian.copy(alpha = 0.92f),
-                    CockpitCard.copy(alpha = 0.92f)
+                    themeColors.canvas.copy(alpha = 0.94f),
+                    themeColors.card.copy(alpha = 0.94f)
                 )
             )
         } else {
             Brush.verticalGradient(
                 listOf(
-                    CockpitCardElevated.copy(alpha = 0.72f),
-                    CockpitCard
+                    themeColors.cardElevated,
+                    themeColors.card
                 )
             )
         }
@@ -222,26 +224,26 @@ fun HudSpeedRadarGaugeOverlay(
 
 @Composable
 private fun SpeedZoneStatusChip(snapshot: HudGaugeSnapshot) {
-    val (label, tint) = when (snapshot.speedZone) {
+    val colors = RadarTheme.colors
+    val (label, bg, fg) = when (snapshot.speedZone) {
         SpeedZone.NORMAL -> {
-            if (snapshot.speedLimitMph != null) "WITHIN LIMIT" to SignalEmerald
-            else "LIMIT N/A" to TextMuted
+            if (snapshot.speedLimitMph != null) Triple("WITHIN LIMIT", colors.successBg, colors.onSuccess)
+            else Triple("LIMIT N/A", colors.cardElevated, colors.textSecondary)
         }
         SpeedZone.WARNING_ORANGE -> {
             val maxO = snapshot.orangeMaxMph ?: snapshot.actualSpeedMph
-            "+1 TO $maxO MPH (+8%)" to HudSpeedOrange
+            Triple("+1 TO $maxO MPH (+8%)", colors.warningBg, colors.onWarning)
         }
-        SpeedZone.DANGER_RED -> ">8% OVER LIMIT" to LaserCrimson
+        SpeedZone.DANGER_RED -> Triple(">8% OVER LIMIT", colors.dangerBg, colors.onDanger)
     }
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = tint.copy(alpha = 0.16f),
-        border = BorderStroke(1.dp, tint.copy(alpha = 0.6f))
+        color = bg
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = tint,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = fg,
             modifier = Modifier
                 .padding(horizontal = 8.dp, vertical = 3.dp)
                 .testTag("hud_speed_zone_badge")

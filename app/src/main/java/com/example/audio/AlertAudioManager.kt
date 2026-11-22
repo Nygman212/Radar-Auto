@@ -12,7 +12,9 @@ import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RoadAlert
+import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
+import com.example.uniden.RadarSignalIntelligence
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,45 +28,113 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
     companion object {
         private const val TAG = "AlertAudioManager"
-        private const val RADAR_COOLDOWN_MS = 12_000L
+        internal const val RADAR_CLEAR_REARM_MS = 6_000L
         private const val SABRE_COOLDOWN_MS = 180_000L
+        internal const val KA_LETTER_PAUSE_MS = 120L
 
-        fun formatRadarSpeech(alert: UnidenAlert): String {
+        private val KA_TOKEN_REGEX = Regex("""\bK[\s\-]?A\b""", RegexOption.IGNORE_CASE)
+
+        sealed interface TtsSpeechChunk {
+            data class Speak(val text: String) : TtsSpeechChunk
+            data class Pause(val durationMs: Long) : TtsSpeechChunk
+        }
+
+        /**
+         * Splits any outgoing speech string containing "Ka", "KA", "K-A", or "K A" so that
+         * Android TTS speaks "K", inserts an explicit 120 ms silence break via playSilentUtterance,
+         * and then speaks "A", preventing voices from pronouncing "KA" as "car".
+         */
+        fun buildSpeechChunksForKaPronunciation(message: String): List<TtsSpeechChunk> {
+            val trimmed = message.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val matches = KA_TOKEN_REGEX.findAll(trimmed).toList()
+            if (matches.isEmpty()) return listOf(TtsSpeechChunk.Speak(trimmed))
+
+            val chunks = ArrayList<TtsSpeechChunk>(matches.size * 3 + 1)
+            var cursor = 0
+            for (match in matches) {
+                val before = trimmed.substring(cursor, match.range.first).trimEnd()
+                val kSegment = if (before.isNotEmpty()) "$before K" else "K"
+                chunks.add(TtsSpeechChunk.Speak(kSegment))
+                chunks.add(TtsSpeechChunk.Pause(KA_LETTER_PAUSE_MS))
+                cursor = match.range.last + 1
+                // Prepend "A" to the start of the remaining phrase
+                val nextStart = matches.firstOrNull { it.range.first >= cursor }?.range?.first ?: trimmed.length
+                val tail = trimmed.substring(cursor, nextStart).trim()
+                val aSegment = when {
+                    tail.isEmpty() -> "A"
+                    tail[0] in ",.;:!?" -> "A$tail"
+                    else -> "A $tail"
+                }
+                chunks.add(TtsSpeechChunk.Speak(aSegment))
+                cursor = nextStart
+            }
+            return chunks
+        }
+
+        fun formatRadarSpeech(alert: UnidenAlert, concise: Boolean = false): String {
             val dirPhrase = when (alert.direction) {
-                RadarDirection.FRONT -> " ahead"
-                RadarDirection.REAR -> " behind"
-                RadarDirection.SIDE -> " to the side"
+                RadarDirection.FRONT -> "ahead"
+                RadarDirection.REAR -> "behind"
+                RadarDirection.SIDE -> "to the side"
                 RadarDirection.UNKNOWN -> ""
             }
             if (alert.band == RadarBand.LASER) {
-                return "Laser alert$dirPhrase"
+                return if (dirPhrase.isNotEmpty()) {
+                    if (concise) "Laser, $dirPhrase" else "Laser alert, $dirPhrase"
+                } else {
+                    if (concise) "Laser" else "Laser alert"
+                }
             }
             val bandSpeech = when (alert.band) {
-                RadarBand.KA -> "Ka band"
-                RadarBand.K -> "K band"
-                RadarBand.X -> "X band"
+                RadarBand.KA -> if (concise) "K A" else "K A band"
+                RadarBand.K -> if (concise) "K" else "K band"
+                RadarBand.X -> if (concise) "X" else "X band"
                 RadarBand.MRCD -> "M R C D"
-                RadarBand.POP -> "POP radar"
-                RadarBand.UNKNOWN -> "Radar alert"
-                RadarBand.LASER -> "Laser alert"
+                RadarBand.POP -> if (concise) "Instant on" else "POP radar"
+                RadarBand.UNKNOWN -> if (concise) "Radar" else "Radar alert"
+                RadarBand.LASER -> "Laser"
             }
             val freqPart = alert.frequencyGhz?.takeIf { it > 0.0 }?.let {
-                " ${String.format(Locale.US, "%.1f", it)}"
-            } ?: ""
-            return "$bandSpeech$freqPart$dirPhrase"
+                String.format(Locale.US, "%.1f", it)
+            }
+            if (concise) {
+                return buildList {
+                    add(bandSpeech)
+                    if (!freqPart.isNullOrBlank()) add(freqPart)
+                    if (dirPhrase.isNotEmpty()) add(dirPhrase)
+                }.joinToString(", ")
+            }
+            val gunFamily = RadarSignalIntelligence.spokenGunFamilyName(alert.band, alert.frequencyGhz)
+            return buildList {
+                add(bandSpeech)
+                if (!gunFamily.isNullOrBlank()) add(gunFamily)
+                if (!freqPart.isNullOrBlank()) add(freqPart)
+                if (dirPhrase.isNotEmpty()) add(dirPhrase)
+            }.joinToString(", ")
         }
 
-        fun formatSabreSpeech(alert: RoadAlert): String {
+        fun formatSabreSpeech(alert: RoadAlert, concise: Boolean = false): String {
             val distStr = String.format(Locale.US, "%.1f", alert.distanceMiles.coerceAtLeast(0.1))
             val unit = if (distStr == "1.0") "mile" else "miles"
+            if (concise) {
+                val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " on $it" } ?: ""
+                return "${alert.label}, $distStr $unit$roadSuffix"
+            }
             val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " on $it" } ?: ""
             return "${alert.label} reported $distStr $unit ahead$roadSuffix"
+        }
+
+        fun geigerIntervalMs(signalBars: Int): Long {
+            val bars = signalBars.coerceIn(1, 8)
+            return (1_150L - (bars - 1) * 125L).coerceIn(240L, 1_150L)
         }
     }
 
     private data class PendingSpeech(
         val message: String,
         val queueFlush: Boolean,
+        val isAlertSpeech: Boolean = false,
         val onComplete: (() -> Unit)? = null
     )
 
@@ -78,6 +148,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     private val activeUtteranceIds = ConcurrentHashMap.newKeySet<String>()
     private val utteranceCallbacks = ConcurrentHashMap<String, () -> Unit>()
     private val pendingQueue = ArrayDeque<PendingSpeech>()
+    @Volatile private var lastGeigerTickAtMs: Long = 0L
 
     val navAudioAttributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
@@ -115,27 +186,58 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 override fun onError(utteranceId: String?, errorCode: Int) {
                     finishUtterance(utteranceId)
                 }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    finishUtterance(utteranceId)
+                }
             })
             ttsReady = true
             flushPendingQueue()
         } else {
             Log.w(TAG, "TTS init failed: status=$status")
+            synchronized(pendingQueue) {
+                val dropped = pendingQueue.toList()
+                pendingQueue.clear()
+                dropped.forEach { it.onComplete?.invoke() }
+            }
+            if (activeUtteranceIds.isEmpty()) {
+                abandonFocus()
+            }
         }
     }
 
+    private fun pruneExpiredEntries(map: ConcurrentHashMap<String, Long>, nowMs: Long, ttlMs: Long) {
+        if (map.size <= 64) return
+        val cutoff = nowMs - ttlMs
+        map.entries.removeIf { it.value < cutoff }
+    }
+
+    /**
+     * Announces each distinct radar encounter ONCE when first acquired.
+     * While the signal continues arriving (packets <= 6s apart), the last-seen timestamp
+     * is refreshed and voice stays silent so the HUD provides visual updates only.
+     * Re-arms automatically once the signal has disappeared for >= RADAR_CLEAR_REARM_MS.
+     */
     fun shouldAnnounceRadar(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (RadarAppState.isInstantMuteActive(nowMs)) return false
-        val key = "${alert.band.name}_${alert.frequencyGhz?.let { String.format(Locale.US, "%.2f", it) } ?: "any"}"
-        val last = announcedRadarKeys[key] ?: 0L
-        return if (nowMs - last > RADAR_COOLDOWN_MS) {
-            announcedRadarKeys[key] = nowMs
-            true
-        } else {
-            false
-        }
+        RadarAppState.enforceMuteExpirations(nowMs)
+        if (RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.isAlertMuted(alert.id, nowMs)
+        ) return false
+        pruneExpiredEntries(announcedRadarKeys, nowMs, RADAR_CLEAR_REARM_MS * 4L)
+        val key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz)
+        val lastSeen = announcedRadarKeys[key]
+        announcedRadarKeys[key] = nowMs
+        return lastSeen == null || (nowMs - lastSeen) >= RADAR_CLEAR_REARM_MS
     }
 
     fun shouldAnnounceSabre(alert: RoadAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
+        RadarAppState.enforceMuteExpirations(nowMs)
+        if (RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.isAlertMuted(alert.id, nowMs)
+        ) return false
+        pruneExpiredEntries(announcedSabreIds, nowMs, SABRE_COOLDOWN_MS * 2L)
         val last = announcedSabreIds[alert.id] ?: 0L
         return if (nowMs - last > SABRE_COOLDOWN_MS) {
             announcedSabreIds[alert.id] = nowMs
@@ -145,17 +247,136 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speakRadarAlert(alert: UnidenAlert) {
-        if (alert.isMuted || RadarAppState.isInstantMuteActive()) return
-        speak(formatRadarSpeech(alert), queueFlush = true)
+    fun speakRadarAlert(alert: UnidenAlert, isInstantOn: Boolean = false) {
+        val nowMs = System.currentTimeMillis()
+        RadarAppState.enforceMuteExpirations(nowMs)
+        if (alert.isMuted ||
+            RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.isAlertMuted(alert.id, nowMs)
+        ) return
+        val settings = RadarAppState.settings.value
+        val useTone = settings.alertTonesEnabled
+        val conciseSpeech = formatRadarSpeech(alert, concise = useTone)
+        if (!useTone) {
+            speak(conciseSpeech, queueFlush = true, isAlertSpeech = true)
+            return
+        }
+        val pattern = AlertToneSynthesizer.patternForRadar(alert.band, isInstantOn)
+        requestTransientDucking(settings.audioDuckingEnabled)
+        AlertToneSynthesizer.playPatternAsync(
+            pattern = pattern,
+            audioAttributes = navAudioAttributes,
+            signalBars = alert.signalBars
+        ) {
+            val latestSettings = RadarAppState.settings.value
+            if (latestSettings.ttsEnabled && !RadarAppState.r8Muted.value && !RadarAppState.isInstantMuteActive()) {
+                speak(conciseSpeech, queueFlush = true, isAlertSpeech = true)
+            } else if (activeUtteranceIds.isEmpty()) {
+                abandonFocus()
+            }
+        }
+    }
+
+    /**
+     * Emits a throttled bar-scaled Geiger ramp tick while an unmuted radar alert continues.
+     * Never interrupts active TTS speech or an in-flight primary alert tone.
+     */
+    fun maybePlayGeigerTick(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()) {
+        RadarAppState.enforceMuteExpirations(nowMs)
+        if (alert.isMuted ||
+            RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.isAlertMuted(alert.id, nowMs)
+        ) return
+        val settings = RadarAppState.settings.value
+        if (!settings.alertTonesEnabled || !settings.geigerTicksEnabled) return
+        if (activeUtteranceIds.isNotEmpty() || AlertToneSynthesizer.isPrimaryTonePlaying()) return
+        val minGapMs = geigerIntervalMs(alert.signalBars)
+        if ((nowMs - lastGeigerTickAtMs) < minGapMs) return
+        lastGeigerTickAtMs = nowMs
+        AlertToneSynthesizer.playPatternAsync(
+            pattern = AlertTonePattern.GEIGER_TICK,
+            audioAttributes = navAudioAttributes,
+            signalBars = alert.signalBars
+        )
     }
 
     fun speakSabreAlert(alert: RoadAlert) {
-        speak(formatSabreSpeech(alert), queueFlush = false)
+        val nowMs = System.currentTimeMillis()
+        RadarAppState.enforceMuteExpirations(nowMs)
+        if (RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.isAlertMuted(alert.id, nowMs)
+        ) return
+        val settings = RadarAppState.settings.value
+        val useTone = settings.alertTonesEnabled
+        val msg = formatSabreSpeech(alert, concise = useTone)
+        val isPoliceOrTrap = alert.type == SabreAlertType.POLICE ||
+            alert.type == SabreAlertType.SPEED_TRAP ||
+            alert.type == SabreAlertType.CAMERA
+        if (!useTone || !isPoliceOrTrap) {
+            speak(msg, queueFlush = false, isAlertSpeech = true)
+            return
+        }
+        requestTransientDucking(settings.audioDuckingEnabled)
+        AlertToneSynthesizer.playPatternAsync(
+            pattern = AlertTonePattern.POLICE_AHEAD_CHIME,
+            audioAttributes = navAudioAttributes,
+            signalBars = 5
+        ) {
+            val latestSettings = RadarAppState.settings.value
+            if (latestSettings.ttsEnabled && !RadarAppState.r8Muted.value && !RadarAppState.isInstantMuteActive()) {
+                speak(msg, queueFlush = false, isAlertSpeech = true)
+            } else if (activeUtteranceIds.isEmpty()) {
+                abandonFocus()
+            }
+        }
+    }
+
+    fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
+        val sampleAlert = UnidenAlert(
+            id = "preview_${band.name}",
+            band = band,
+            frequencyGhz = when (band) {
+                RadarBand.KA -> 34.7
+                RadarBand.K -> 24.15
+                RadarBand.X -> 10.52
+                else -> null
+            },
+            signalBars = if (isInstantOn) 7 else 5,
+            direction = com.example.state.RadarDirection.FRONT,
+            isMuted = false
+        )
+        val settings = RadarAppState.settings.value
+        val pattern = AlertToneSynthesizer.patternForRadar(band, isInstantOn)
+        requestTransientDucking(settings.audioDuckingEnabled)
+        AlertToneSynthesizer.playPatternAsync(
+            pattern = pattern,
+            audioAttributes = navAudioAttributes,
+            signalBars = sampleAlert.signalBars
+        ) {
+            val latestSettings = RadarAppState.settings.value
+            if (latestSettings.ttsEnabled) {
+                val label = if (isInstantOn) "Instant on, ${formatRadarSpeech(sampleAlert, concise = true)}"
+                else formatRadarSpeech(sampleAlert, concise = true)
+                speak(label, queueFlush = true, isAlertSpeech = false)
+            } else if (activeUtteranceIds.isEmpty()) {
+                abandonFocus()
+            }
+        }
     }
 
     fun speakTestAlert() {
-        speak("Radar HUD audio ducking active. Ka band 34.7 ahead.", queueFlush = true)
+        speak("Radar HUD audio ducking active. K A band, Stalker D S R, 34.7, ahead.", queueFlush = true)
+    }
+
+    private fun requestTransientDucking(duckAudio: Boolean) {
+        if (!duckAudio) return
+        val result = audioManager.requestAudioFocus(focusRequest)
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            hasAudioFocus.set(true)
+        }
     }
 
     /**
@@ -166,6 +387,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             pendingQueue.forEach { it.onComplete?.invoke() }
             pendingQueue.clear()
         }
+        AlertToneSynthesizer.stopActiveTone()
         activeUtteranceIds.clear()
         utteranceCallbacks.values.forEach { it.invoke() }
         utteranceCallbacks.clear()
@@ -173,19 +395,40 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         abandonFocus()
     }
 
-    fun speak(message: String, queueFlush: Boolean = false, onComplete: (() -> Unit)? = null) {
+    fun speak(
+        message: String,
+        queueFlush: Boolean = false,
+        onComplete: (() -> Unit)? = null
+    ) {
+        speak(message = message, queueFlush = queueFlush, isAlertSpeech = false, onComplete = onComplete)
+    }
+
+    private fun speak(
+        message: String,
+        queueFlush: Boolean,
+        isAlertSpeech: Boolean,
+        onComplete: (() -> Unit)? = null
+    ) {
         val clean = message.trim()
         if (clean.isEmpty()) {
             onComplete?.invoke()
+            if (activeUtteranceIds.isEmpty()) abandonFocus()
             return
         }
         val settings = RadarAppState.settings.value
         if (!settings.ttsEnabled) {
             onComplete?.invoke()
+            if (activeUtteranceIds.isEmpty()) abandonFocus()
+            return
+        }
+        if (isAlertSpeech && (RadarAppState.r8Muted.value || RadarAppState.isInstantMuteActive())) {
+            onComplete?.invoke()
+            if (activeUtteranceIds.isEmpty()) abandonFocus()
             return
         }
 
         if (!ttsReady) {
+            var droppedDueToOverflow = false
             synchronized(pendingQueue) {
                 if (queueFlush) {
                     val dropped = pendingQueue.toList()
@@ -193,10 +436,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     dropped.forEach { it.onComplete?.invoke() }
                 }
                 if (pendingQueue.size < 4) {
-                    pendingQueue.addLast(PendingSpeech(clean, queueFlush, onComplete))
+                    pendingQueue.addLast(PendingSpeech(clean, queueFlush, isAlertSpeech, onComplete))
                 } else {
-                    onComplete?.invoke()
+                    droppedDueToOverflow = true
                 }
+            }
+            if (droppedDueToOverflow) {
+                onComplete?.invoke()
+                if (activeUtteranceIds.isEmpty()) abandonFocus()
             }
             return
         }
@@ -211,12 +458,19 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             pendingQueue.clear()
             copy
         }
+        var dispatchedAny = false
         items.forEach { item ->
-            if (settings.ttsEnabled) {
+            val mutedNow = item.isAlertSpeech &&
+                (RadarAppState.r8Muted.value || RadarAppState.isInstantMuteActive())
+            if (settings.ttsEnabled && !mutedNow) {
+                dispatchedAny = true
                 dispatchUtterance(item.message, item.queueFlush, settings.audioDuckingEnabled, item.onComplete)
             } else {
                 item.onComplete?.invoke()
             }
+        }
+        if (!dispatchedAny && activeUtteranceIds.isEmpty()) {
+            abandonFocus()
         }
     }
 
@@ -234,20 +488,33 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 Log.w(TAG, "Audio focus not granted for TTS alert (result=$result)")
             }
         }
-        val utteranceId = "radar_hud_${System.nanoTime()}"
+        val chunks = buildSpeechChunksForKaPronunciation(message)
+        if (chunks.isEmpty()) {
+            onComplete?.invoke()
+            if (activeUtteranceIds.isEmpty()) abandonFocus()
+            return
+        }
         if (queueFlush) {
             activeUtteranceIds.clear()
             utteranceCallbacks.values.forEach { it.invoke() }
             utteranceCallbacks.clear()
         }
-        activeUtteranceIds.add(utteranceId)
-        if (onComplete != null) {
-            utteranceCallbacks[utteranceId] = onComplete
-        }
-        val mode = if (queueFlush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-        val speakResult = tts?.speak(message, mode, Bundle.EMPTY, utteranceId)
-        if (speakResult != TextToSpeech.SUCCESS) {
-            finishUtterance(utteranceId)
+        val baseId = "radar_hud_${System.nanoTime()}"
+        val lastIdx = chunks.lastIndex
+        chunks.forEachIndexed { idx, chunk ->
+            val utteranceId = "${baseId}_$idx"
+            val mode = if (idx == 0 && queueFlush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            activeUtteranceIds.add(utteranceId)
+            if (idx == lastIdx && onComplete != null) {
+                utteranceCallbacks[utteranceId] = onComplete
+            }
+            val result = when (chunk) {
+                is TtsSpeechChunk.Speak -> tts?.speak(chunk.text, mode, Bundle.EMPTY, utteranceId)
+                is TtsSpeechChunk.Pause -> tts?.playSilentUtterance(chunk.durationMs, mode, utteranceId)
+            }
+            if (result != TextToSpeech.SUCCESS) {
+                finishUtterance(utteranceId)
+            }
         }
     }
 
@@ -267,11 +534,26 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
+    internal val activeUtteranceCountForTest: Int get() = activeUtteranceIds.size
+    internal val hasAudioFocusForTest: Boolean get() = hasAudioFocus.get()
+    internal val sabreCacheSizeForTest: Int get() = announcedSabreIds.size
+    internal val radarCacheSizeForTest: Int get() = announcedRadarKeys.size
+
+    internal fun simulateUtteranceStartedForTest(utteranceId: String) {
+        hasAudioFocus.set(true)
+        activeUtteranceIds.add(utteranceId)
+    }
+
+    internal fun simulateUtteranceStoppedForTest(utteranceId: String) {
+        finishUtterance(utteranceId)
+    }
+
     fun shutdown() {
         synchronized(pendingQueue) {
             pendingQueue.forEach { it.onComplete?.invoke() }
             pendingQueue.clear()
         }
+        AlertToneSynthesizer.stopActiveTone()
         activeUtteranceIds.clear()
         utteranceCallbacks.values.forEach { it.invoke() }
         utteranceCallbacks.clear()

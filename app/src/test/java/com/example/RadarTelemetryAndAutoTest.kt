@@ -27,11 +27,14 @@ import org.robolectric.annotation.Config
 class RadarTelemetryAndAutoTest {
 
     @Test
-    fun `MapsConfig reports OpenMaps ready with valid HTTPS zero-key endpoints`() {
-        assertTrue(MapsConfig.isOpenMapsReady())
-        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.PHOTON_SEARCH_URL))
-        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.NOMINATIM_SEARCH_URL))
-        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.OSRM_ROUTE_BASE_URL))
+    fun `MapsConfig exposes valid HTTPS TomTom API endpoints and sanitizes placeholder keys`() {
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_MAP_TILE_BASE_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_ORBIS_TRAFFIC_FLOW_TILE_BASE_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_ORBIS_TRAFFIC_INCIDENTS_TILE_BASE_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_SEARCH_BASE_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_ROUTING_BASE_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_MATRIX_ROUTING_URL))
+        assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.TOMTOM_TRAFFIC_INCIDENTS_V5_URL))
         assertTrue(MapsConfig.hasValidEndpointUrl(MapsConfig.NEXRAD_TILE_BASE_URL))
         assertFalse(MapsConfig.hasValidEndpointUrl(""))
         assertFalse(MapsConfig.hasValidEndpointUrl("http://insecure.example.com"))

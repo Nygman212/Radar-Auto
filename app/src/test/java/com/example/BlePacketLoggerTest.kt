@@ -29,8 +29,8 @@ class BlePacketLoggerTest {
     fun `formatHex and formatAsciiPreview render uppercase hex and printable ASCII`() {
         val raw = byteArrayOf(0xAA.toByte(), 0x55, 0x10, 0x4B, 0x61, 0x00)
         assertEquals("AA 55 10 4B 61 00", BlePacketLogger.formatHex(raw))
-        assertEquals("..Ka.".length + 1, BlePacketLogger.formatAsciiPreview(raw).length)
-        assertEquals("...Ka.", BlePacketLogger.formatAsciiPreview(raw))
+        assertEquals(".U.Ka.".length, BlePacketLogger.formatAsciiPreview(raw).length)
+        assertEquals(".U.Ka.", BlePacketLogger.formatAsciiPreview(raw))
         assertEquals("<empty>", BlePacketLogger.formatHex(ByteArray(0)))
         assertEquals("B612", BlePacketLogger.shortUuid(UnidenPacketParser.NOTIFY_CHAR_UUID))
     }

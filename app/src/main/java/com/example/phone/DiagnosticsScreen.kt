@@ -60,10 +60,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.state.AircraftTarget
+import com.example.state.EnforcementRiskState
+import com.example.state.PollingModeState
 import com.example.state.TelemetryStats
+import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
 import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitCardElevated
@@ -77,6 +82,7 @@ import com.example.ui.theme.LaserCrimsonDim
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarAmberDim
+import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.SignalEmeraldDim
 import com.example.ui.theme.TextMuted
@@ -109,6 +115,10 @@ fun DiagnosticsScreen(
     val telemetryStats by viewModel.telemetryStats.collectAsStateWithLifecycle()
     val isScanningBle by viewModel.isScanningBle.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
+    val pollingMode by viewModel.pollingModeState.collectAsStateWithLifecycle()
+    val unidenAutomation by viewModel.unidenAutomation.collectAsStateWithLifecycle()
+    val enforcementRisk by viewModel.enforcementRisk.collectAsStateWithLifecycle()
+    val aircraftTargets by viewModel.aircraftTargets.collectAsStateWithLifecycle()
 
     DiagnosticsContent(
         entries = entries,
@@ -127,7 +137,11 @@ fun DiagnosticsScreen(
         onToggleScanBle = {
             if (isScanningBle) viewModel.stopBleScan() else viewModel.startBleScan()
         },
-        modifier = modifier
+        modifier = modifier,
+        pollingMode = pollingMode,
+        unidenAutomation = unidenAutomation,
+        enforcementRisk = enforcementRisk,
+        aircraftTargets = aircraftTargets
     )
 }
 
@@ -147,7 +161,11 @@ fun DiagnosticsContent(
     onSendMuteTx: () -> Unit,
     onSendMarkTx: () -> Unit,
     onToggleScanBle: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pollingMode: PollingModeState = PollingModeState(),
+    unidenAutomation: UnidenAutomationState = UnidenAutomationState(),
+    enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
+    aircraftTargets: List<AircraftTarget> = emptyList()
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -286,7 +304,7 @@ fun DiagnosticsContent(
         // BLE GATT Link & TX Command Probe Card
         item(key = "diag_status_card") {
             Card(
-                colors = CardDefaults.cardColors(containerColor = CockpitCard),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 border = BorderStroke(
                     1.dp,
                     when {
@@ -345,20 +363,12 @@ fun DiagnosticsContent(
                         }
 
                         if (unmappedCount > 0) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = LaserCrimsonDim,
-                                border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.65f))
-                            ) {
-                                Text(
-                                    text = "$unmappedCount MISSED",
-                                    fontFamily = MonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = LaserCrimson,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
+                            val colors = RadarTheme.colors
+                            SolidStatusBadge(
+                                text = "$unmappedCount MISSED",
+                                containerColor = colors.dangerBg,
+                                contentColor = colors.onDanger
+                            )
                         }
                     }
 
@@ -368,6 +378,8 @@ fun DiagnosticsContent(
                     ) {
                         OutlinedButton(
                             onClick = onSendMuteTx,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -382,11 +394,19 @@ fun DiagnosticsContent(
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (r8Muted) "Unmute TX" else "Mute TX")
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (r8Muted) "Unmute" else "Mute",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                         OutlinedButton(
                             onClick = onSendMarkTx,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -397,11 +417,19 @@ fun DiagnosticsContent(
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Mark TX")
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Mark",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                         FilledTonalButton(
                             onClick = onToggleScanBle,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -412,8 +440,13 @@ fun DiagnosticsContent(
                                     modifier = Modifier.size(14.dp),
                                     strokeWidth = 2.dp
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Stop")
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Stop",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             } else {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.BluetoothSearching,
@@ -421,10 +454,61 @@ fun DiagnosticsContent(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Scan BLE")
+                                Text(
+                                    text = "Scan",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Intelligence & Quota Health Card
+        item(key = "diag_intelligence_quota") {
+            val leCount = aircraftTargets.count { it.isLikelyLawEnforcementOrbit }
+            val orbitCount = aircraftTargets.count { it.orbitDetected }
+            val feedName = aircraftTargets.firstOrNull()?.feedSource ?: "Standby"
+            Surface(
+                color = CockpitCardElevated,
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_intelligence_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "INTELLIGENCE, POLLING & QUOTA HEALTH",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricCyan
+                    )
+                    Text(
+                        text = "Polling: ${pollingMode.tier.label} (SABRE ${pollingMode.sabreIntervalSec}s • Air ${pollingMode.aircraftIntervalSec}s • Saved ${pollingMode.estimatedCallsSaved} calls)",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "R8 Mode: ${unidenAutomation.activeMode.displayName} (${if (unidenAutomation.autoModeEnabled) "Auto" else "Manual"}) • BSM Filtered: ${unidenAutomation.bsmFilteredCount}" +
+                            (unidenAutomation.lastBsmReason?.let { " [$it]" } ?: ""),
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Risk Score: ${enforcementRisk.score}/100 (${enforcementRisk.tier.label}) • Aircraft: ${aircraftTargets.size} ($leCount LE / $orbitCount Orbit via $feedName)",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
                 }
             }
         }
@@ -442,19 +526,20 @@ fun DiagnosticsContent(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = "R8 PROTOCOL FRAME LAYOUT",
+                        text = "R8 / R8w DUAL PROTOCOL SUPPORT",
                         style = MaterialTheme.typography.labelSmall,
                         color = ElectricCyan
                     )
                     Text(
-                        text = "AA 55 <Type> <Band: 01=Ka 02=K 03=X 04=Laser> <Sig> <Dir> <Flags> [FreqHi FreqLo]",
+                        text = "R8w CSV (6EB675AB): <Active>,<Mute>,<Band:KA/K/X/LA>,<Dir>,<Sig>,[Freq] • POI: 15005991",
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
                         color = TextPrimary
                     )
                     Text(
-                        text = "RX Notify: ...B612 • TX Cmd: ...B611 • Amber/Red rows indicate unmapped UUIDs or frames missed by active parser.",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "Legacy Bin (B612/B611): AA 55 <Type> <Band: 01=X 02=K 03=Ka 04=Laser> <Sig> <Dir> <Flags>",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
                         color = TextSecondary
                     )
                 }
@@ -589,19 +674,27 @@ private fun DiagnosticsHexPacketRow(
     entry: BleHexPacketEntry,
     timeText: String
 ) {
-    val badgeColor = when {
-        !entry.isParserMatch -> LaserCrimson
-        entry.direction == BlePacketDirection.TX_WRITE -> RadarAmber
-        entry.direction == BlePacketDirection.RX_NOTIFY -> SignalEmerald
-        entry.direction == BlePacketDirection.RX_READ -> ElectricCyan
-        else -> TextSecondary
+    val colors = RadarTheme.colors
+    val dirBg = when {
+        !entry.isParserMatch -> colors.dangerBg
+        entry.direction == BlePacketDirection.TX_WRITE -> colors.warningBg
+        entry.direction == BlePacketDirection.RX_NOTIFY -> colors.successBg
+        entry.direction == BlePacketDirection.RX_READ -> colors.infoBg
+        else -> colors.cardElevated
+    }
+    val dirFg = when {
+        !entry.isParserMatch -> colors.onDanger
+        entry.direction == BlePacketDirection.TX_WRITE -> colors.onWarning
+        entry.direction == BlePacketDirection.RX_NOTIFY -> colors.onSuccess
+        entry.direction == BlePacketDirection.RX_READ -> colors.onInfo
+        else -> colors.textPrimary
     }
 
     Surface(
-        color = if (!entry.isParserMatch) LaserCrimson.copy(alpha = 0.09f) else CockpitObsidian,
+        color = colors.card,
         border = BorderStroke(
-            1.dp,
-            if (!entry.isParserMatch) LaserCrimson.copy(alpha = 0.55f) else CockpitDivider
+            width = if (!entry.isParserMatch) 1.5.dp else 1.dp,
+            color = if (!entry.isParserMatch) colors.dangerBg else colors.outline
         ),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
@@ -621,10 +714,10 @@ private fun DiagnosticsHexPacketRow(
                     text = timeText,
                     fontFamily = MonoFontFamily,
                     fontSize = 11.sp,
-                    color = TextMuted
+                    color = colors.textMuted
                 )
                 Surface(
-                    color = badgeColor.copy(alpha = 0.18f),
+                    color = dirBg,
                     shape = RoundedCornerShape(5.dp)
                 ) {
                     Text(
@@ -632,7 +725,7 @@ private fun DiagnosticsHexPacketRow(
                         fontFamily = MonoFontFamily,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        color = badgeColor,
+                        color = dirFg,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
@@ -640,7 +733,7 @@ private fun DiagnosticsHexPacketRow(
                     text = entry.characteristicUuid,
                     fontFamily = MonoFontFamily,
                     fontSize = 12.sp,
-                    color = ElectricCyan,
+                    color = colors.accent,
                     fontWeight = FontWeight.SemiBold
                 )
                 if (entry.byteCount > 0) {
@@ -648,7 +741,7 @@ private fun DiagnosticsHexPacketRow(
                         text = "${entry.byteCount}B",
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        color = TextSecondary
+                        color = colors.textSecondary
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
@@ -656,7 +749,7 @@ private fun DiagnosticsHexPacketRow(
                     entry.direction == BlePacketDirection.RX_READ
                 ) {
                     Surface(
-                        color = if (entry.isParserMatch) SignalEmeraldDim else LaserCrimsonDim,
+                        color = if (entry.isParserMatch) colors.successBg else colors.dangerBg,
                         shape = RoundedCornerShape(5.dp)
                     ) {
                         Text(
@@ -664,40 +757,37 @@ private fun DiagnosticsHexPacketRow(
                             fontFamily = MonoFontFamily,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (entry.isParserMatch) SignalEmerald else LaserCrimson,
+                            color = if (entry.isParserMatch) colors.onSuccess else colors.onDanger,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = entry.hexBytes,
-                    fontFamily = MonoFontFamily,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary
-                )
-                if (entry.asciiPreview.isNotBlank()) {
-                    Surface(
-                        color = CockpitCardElevated,
-                        shape = RoundedCornerShape(4.dp)
-                    ) {
-                        Text(
-                            text = entry.asciiPreview,
-                            fontFamily = MonoFontFamily,
-                            fontSize = 11.sp,
-                            color = TextSecondary,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
+            Text(
+                text = entry.hexBytes,
+                fontFamily = MonoFontFamily,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (entry.asciiPreview.isNotBlank()) {
+                Surface(
+                    color = CockpitCardElevated,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "ASCII: ${entry.asciiPreview}",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = ElectricCyan,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
                 }
             }
 

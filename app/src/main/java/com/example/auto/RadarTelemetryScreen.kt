@@ -140,7 +140,7 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
         }
         val radarText = activeRadar?.let { hit ->
             "Signal ${hit.signalBars}/${hit.maxBars} • ${if (hit.isMuted) "Muted" else "Active Alert"}"
-        } ?: "Listening on B612 BLE notify channel"
+        } ?: "Listening on R8w 6EB675AB / B612 BLE"
         paneBuilder.addRow(
             Row.Builder()
                 .setTitle(radarTitle)
@@ -166,15 +166,21 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                 .build()
         )
 
-        // Row 4: Nearest ahead-on-my-road SABRE report
+        // Row 4: Nearest ahead-on-my-road SABRE report + WZSabre IPC status
         val nearest = aheadAlerts.firstOrNull()
+        val ipc = RadarAppState.sabreIpcDiagnostics.value
+        val sabreLinkTag = when {
+            ipc.handshakeConfirmed -> "WZSabre OK (${ipc.lastAlertCount})"
+            ipc.pluginPackage != null -> "WZSabre: ${ipc.lastSummary}"
+            else -> RadarAppState.sabreStatus.value.label
+        }
         val aheadTitle = nearest?.let {
             "${it.label} • ${String.format(java.util.Locale.US, "%.1f mi ahead", it.distanceMiles)}"
         } ?: "Road Ahead Clear (${aheadAlerts.size} reports)"
         val aheadDetail = nearest?.let {
             val road = if (it.roadName.isNotBlank()) " on ${it.roadName}" else ""
-            "${it.description}$road"
-        } ?: "Filtering cross-street & opposite-direction reports"
+            "${it.description}$road • $sabreLinkTag"
+        } ?: "$sabreLinkTag • Filtering cross-street & rear reports"
         paneBuilder.addRow(
             Row.Builder()
                 .setTitle(aheadTitle)
@@ -253,6 +259,7 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
             )
         ).build()
 
+        // PaneTemplate ActionStrip: strictly max 2 actions, max 1 labeled
         val actionStrip = ActionStrip.Builder()
             .addAction(
                 Action.Builder()
@@ -266,7 +273,7 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                     .setIcon(muteIcon)
                     .setOnClickListener {
                         if (!RadarAppState.serviceRunning.value) {
-                            RadarForegroundService.start(carContext.applicationContext)
+                            runCatching { RadarForegroundService.start(carContext.applicationContext) }
                         }
                         val fb = RadarAppState.sendR8Mute()
                         CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()

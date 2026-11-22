@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.ButtonDefaults
@@ -53,11 +54,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.Place
+import androidx.compose.ui.graphics.Color
 import com.example.lockout.LockoutEngine
+import com.example.service.MapsConfig
 import com.example.state.AircraftTarget
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapFilterMode
 import com.example.state.MapViewTheme
+import com.example.state.PoiCategory
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
 import com.example.state.RadarHudSettings
@@ -75,6 +80,7 @@ import com.example.ui.theme.LaserCrimsonDim
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarAmberDim
+import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
@@ -114,8 +120,9 @@ fun MapViewThemePickerButton(
             onDismissRequest = { expanded = false },
             containerColor = CockpitCardElevated
         ) {
-            MapViewTheme.entries.forEach { theme ->
-                val isSelected = theme == selectedTheme
+            val normalizedSelected = selectedTheme.normalizedForTomTom()
+            MapViewTheme.PRIMARY_THEMES.forEach { theme ->
+                val isSelected = theme == normalizedSelected
                 DropdownMenuItem(
                     text = {
                         Column {
@@ -178,7 +185,12 @@ fun MapLayersControlCard(
     onToggleSabreHeatmap: () -> Unit = {},
     onToggleSabreEnforcementOnly: () -> Unit = {},
     onClearSabreHistory: () -> Unit = {},
-    onSelectSabreZone: (SabreHeatZone) -> Unit = {}
+    onSelectSabreZone: (SabreHeatZone) -> Unit = {},
+    onToggleTraffic: () -> Unit = {},
+    routePoisCount: Int = 0,
+    onTogglePoiCategory: (PoiCategory) -> Unit = {},
+    onToggleAvoidTolls: () -> Unit = {},
+    onToggleAvoidHighways: () -> Unit = {}
 ) {
     val orbitCount = remember(aircraftTargets) {
         aircraftTargets.count { it.isLikelyLawEnforcementOrbit }
@@ -187,7 +199,7 @@ fun MapLayersControlCard(
     val topSabreZones = remember(sabreZones) { sabreZones.take(4) }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = CockpitCard),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, CockpitOutline),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
@@ -222,8 +234,9 @@ fun MapLayersControlCard(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val normalizedTheme = settings.mapViewTheme.normalizedForTomTom()
                 Text(
-                    text = "Map Theme: ${settings.mapViewTheme.label}",
+                    text = "TomTom Map Style: ${normalizedTheme.label}",
                     style = MaterialTheme.typography.labelSmall,
                     color = ElectricCyan
                 )
@@ -231,8 +244,8 @@ fun MapLayersControlCard(
                     horizontalSpacing = 8.dp,
                     verticalSpacing = 6.dp
                 ) {
-                    MapViewTheme.entries.forEach { theme ->
-                        val selected = settings.mapViewTheme == theme
+                    MapViewTheme.PRIMARY_THEMES.forEach { theme ->
+                        val selected = normalizedTheme == theme
                         FilterChip(
                             selected = selected,
                             onClick = { onSelectViewTheme(theme) },
@@ -242,6 +255,68 @@ fun MapLayersControlCard(
                                 selectedLabelColor = ElectricCyan
                             ),
                             modifier = Modifier.testTag("map_theme_chip_${theme.name.lowercase()}")
+                        )
+                    }
+                    FilterChip(
+                        selected = settings.avoidTolls,
+                        onClick = onToggleAvoidTolls,
+                        label = { Text("Avoid Tolls") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = RadarAmberDim,
+                            selectedLabelColor = RadarAmber
+                        ),
+                        modifier = Modifier.testTag("toggle_avoid_tolls_chip")
+                    )
+                    FilterChip(
+                        selected = settings.avoidHighways,
+                        onClick = onToggleAvoidHighways,
+                        label = { Text("Avoid Highways") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = RadarAmberDim,
+                            selectedLabelColor = RadarAmber
+                        ),
+                        modifier = Modifier.testTag("toggle_avoid_highways_chip")
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val enabledCount = settings.enabledPoiCategories.size
+                val poiHeader = when {
+                    enabledCount > 0 && routePoisCount > 0 -> "Route POIs ($routePoisCount along route • tap map pin to add stop)"
+                    enabledCount > 0 && !MapsConfig.hasConfiguredTomTomKey() -> "Route POIs ($enabledCount active • add TOMTOM_API_KEY in Secrets)"
+                    enabledCount > 0 -> "Route POIs ($enabledCount categories active)"
+                    else -> "Route POIs (select stops to highlight while driving)"
+                }
+                Text(
+                    text = poiHeader,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SignalEmerald
+                )
+                FlowWrapRow(
+                    horizontalSpacing = 8.dp,
+                    verticalSpacing = 6.dp
+                ) {
+                    PoiCategory.entries.forEach { category ->
+                        val selected = category in settings.enabledPoiCategories
+                        val accent = Color(category.markerColorArgb)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onTogglePoiCategory(category) },
+                            label = { Text(category.shortLabel) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Place,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = accent.copy(alpha = 0.22f),
+                                selectedLabelColor = accent,
+                                selectedLeadingIconColor = accent
+                            ),
+                            modifier = Modifier.testTag("poi_category_chip_${category.name.lowercase()}")
                         )
                     }
                 }
@@ -263,9 +338,9 @@ fun MapLayersControlCard(
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = LaserCrimsonDim,
-                        selectedLabelColor = LaserCrimson,
-                        selectedLeadingIconColor = LaserCrimson
+                        selectedContainerColor = RadarTheme.colors.dangerBg,
+                        selectedLabelColor = RadarTheme.colors.onDanger,
+                        selectedLeadingIconColor = RadarTheme.colors.onDanger
                     ),
                     modifier = Modifier.testTag("toggle_heatmap_layer")
                 )
@@ -287,6 +362,26 @@ fun MapLayersControlCard(
                         selectedLeadingIconColor = RadarAmber
                     ),
                     modifier = Modifier.testTag("toggle_sabre_heatmap_layer")
+                )
+
+                val hasTomTomKey = MapsConfig.hasConfiguredTomTomKey()
+                FilterChip(
+                    selected = settings.showTrafficLayer && hasTomTomKey,
+                    onClick = onToggleTraffic,
+                    label = { Text(if (hasTomTomKey) "Orbis Traffic" else "Traffic (Add Key)") },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Traffic,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = SignalEmerald.copy(alpha = 0.20f),
+                        selectedLabelColor = SignalEmerald,
+                        selectedLeadingIconColor = SignalEmerald
+                    ),
+                    modifier = Modifier.testTag("toggle_traffic_layer")
                 )
 
                 FilterChip(
@@ -569,7 +664,7 @@ fun ClusterInspectorCard(
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = CockpitCard),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.2.dp, accent.copy(alpha = 0.7f)),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
@@ -698,10 +793,10 @@ fun ClusterInspectorCard(
                         Text("Lock Out Spot")
                     }
                 } else {
+                    val tc = RadarTheme.colors
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = LaserCrimsonDim.copy(alpha = 0.45f),
-                        border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.45f)),
+                        color = tc.dangerBg,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -712,8 +807,8 @@ fun ClusterInspectorCard(
                         ) {
                             Text(
                                 text = "Ka/Laser Always On",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextMuted
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = tc.onDanger
                             )
                         }
                     }

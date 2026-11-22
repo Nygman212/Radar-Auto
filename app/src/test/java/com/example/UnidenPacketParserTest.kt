@@ -1,15 +1,25 @@
 package com.example
 
+import android.content.Context
 import android.bluetooth.BluetoothGattCharacteristic
+import androidx.test.core.app.ApplicationProvider
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
+import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
+import com.example.uniden.BlePacketDirection
+import com.example.uniden.BlePacketLogger
 import com.example.uniden.UnidenPacketParser
+import com.example.uniden.UnidenR8BleManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -182,5 +192,61 @@ class UnidenPacketParserTest {
 
         val connectedMark = RadarAppState.sendR8UserMark()
         assertTrue(connectedMark.deliveredToHardware)
+    }
+
+    @Test
+    fun `bleManager streams real-time R8 alert and heartbeat telemetry including promoted vendor characteristics`() {
+        BlePacketLogger.clear()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val receivedAlerts = mutableListOf<UnidenAlert?>()
+        val muteStates = mutableListOf<Boolean>()
+        val manager = UnidenR8BleManager(
+            context = context,
+            scope = scope,
+            onAlertReceived = { receivedAlerts.add(it) },
+            onMuteStateUpdated = { muteStates.add(it) }
+        )
+
+        // Framed Ka 34.712 GHz alert on secondary custom vendor notify UUID (auto-promoted on 0xAA 0x55 header)
+        val customVendorUuid = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
+        val vendorChar = BluetoothGattCharacteristic(
+            customVendorUuid,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            0
+        )
+        val kaFrame = byteArrayOf(
+            0xAA.toByte(), 0x55.toByte(),
+            0x01, 0x03, 0x07, 0x03, 0x01, // Ka, 7 bars, Rear, Muted=true
+            0x87.toByte(), 0x98.toByte()    // 34.712 GHz
+        )
+        manager.handleNotificationBytes(null, vendorChar, kaFrame)
+
+        assertEquals(1, receivedAlerts.size)
+        val alert = receivedAlerts.last()
+        assertNotNull(alert)
+        assertEquals(RadarBand.KA, alert!!.band)
+        assertEquals(7, alert.signalBars)
+        assertEquals(RadarDirection.REAR, alert.direction)
+        assertTrue(alert.isMuted)
+        assertTrue(muteStates.last())
+        assertTrue(RadarAppState.telemetryStats.value.packetsReceived >= 1L)
+        assertTrue(
+            BlePacketLogger.entries.value.any {
+                it.direction == BlePacketDirection.RX_NOTIFY && it.isParserMatch
+            }
+        )
+
+        // Heartbeat clears active alert while updating mute status
+        val b612Char = BluetoothGattCharacteristic(
+            UnidenPacketParser.NOTIFY_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            0
+        )
+        val heartbeat = byteArrayOf(0xAA.toByte(), 0x55.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00)
+        manager.handleNotificationBytes(null, b612Char, heartbeat)
+        assertNull(receivedAlerts.last())
+        assertFalse(muteStates.last())
+        BlePacketLogger.clear()
     }
 }

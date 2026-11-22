@@ -5,65 +5,65 @@ import android.app.Activity
 import android.app.Application
 import android.content.pm.PackageManager
 import android.os.Build
-import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.DriveThreatBrief
-import com.example.ai.RadarAiRepository
 import com.example.audio.AlertAudioManager
-import com.example.heatmap.AlertEncounterStore
+import com.example.db.AlertDatabaseRepository
+import com.example.db.AutoMuteZoneEntity
+import com.example.db.RejectedSuggestionEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
+import com.example.heatmap.AutoMuteSuggestion
 import com.example.heatmap.ChartTimeWindow
-import com.example.heatmap.HeatmapClusterEngine
-import com.example.heatmap.RadarFrequencyChartEngine
+import com.example.heatmap.HeatmapAlertGroup
+import com.example.heatmap.HeatmapClusterSignature
+import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.MergeBackupPlan
 import com.example.heatmap.RadarFrequencySeries
-import com.example.heatmap.SabreAlertHistoryStore
-import com.example.lockout.LockoutEngine
-import com.example.lockout.LockoutStore
 import com.example.overlays.MapOverlaysRepository
 import com.example.service.NavigatorHolder
 import com.example.service.PlacesAutocompleteRepository
 import com.example.service.RadarForegroundService
-import com.example.service.UnidenThreatSummaryService
 import com.example.state.AlertEncounter
 import com.example.state.CrowdVoteType
+import com.example.state.FavoriteDestination
+import com.example.state.FavoriteDestinationsStore
+import com.example.state.FavoriteSlotType
 import com.example.state.GeoLockoutRule
 import com.example.state.HeatMapCluster
+import com.example.state.HeatmapBandQuickFilter
 import com.example.state.HeatmapFilterMode
+import com.example.state.HeatmapTimeWindow
+import com.example.state.PoiCategory
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
 import com.example.state.RadarHudSettings
 import com.example.state.RecentDestinationsStore
 import com.example.state.RouteDestination
+import com.example.state.RoutePoi
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
 import com.example.state.SettingsStore
 import com.example.state.TripSummary
+import com.example.state.UnidenSensitivityMode
 import com.example.trip.TripSummaryStore
 import com.example.uniden.BlePacketLogger
 import com.example.uniden.UnidenR8BleManager
 import com.example.voice.VoiceCommandCoordinator
 import com.example.voice.VoiceListeningState
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 
 data class PermissionStatusSnapshot(
     val fineLocationGranted: Boolean,
@@ -111,25 +111,31 @@ data class CopilotExchange(
     val isError: Boolean = false
 )
 
-private const val AI_TAG = "RadarHudAiVM"
-
+/**
+ * Facade ViewModel bridging phone UI tabs with [RadarAppState], [RadarForegroundService],
+ * and cohesive domain delegates ([HeatmapViewModelDelegate], [NavigationSearchDelegate], [AiCopilotDelegate]).
+ */
 class RadarHudViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
     private val tripSummaryStore = TripSummaryStore(application)
     private val recentDestinationsStore = RecentDestinationsStore(application)
-    private val encounterStore = AlertEncounterStore(application)
-    private val sabreHistoryStore = SabreAlertHistoryStore(application)
-    private val lockoutStore = LockoutStore(application)
+    private val favoriteDestinationsStore = FavoriteDestinationsStore(application)
+    private val alertDbRepository = AlertDatabaseRepository.getInstance(application)
     private val placesRepository = PlacesAutocompleteRepository(application)
-    private val audioManager by lazy { AlertAudioManager(application) }
-    private val fallbackVoiceCoordinator: VoiceCommandCoordinator by lazy {
+    private val sabreClientLazy = lazy { com.example.sabre.SabreClient(application) }
+    private val sabreClient: com.example.sabre.SabreClient get() = sabreClientLazy.value
+    private val audioManagerLazy = lazy { AlertAudioManager(application) }
+    private val audioManager: AlertAudioManager get() = audioManagerLazy.value
+    private val fallbackVoiceCoordinatorLazy = lazy {
         VoiceCommandCoordinator(application, viewModelScope, audioManager)
     }
+    private val fallbackVoiceCoordinator: VoiceCommandCoordinator get() = fallbackVoiceCoordinatorLazy.value
 
-    private var searchDebounceJob: Job? = null
+    internal fun isAudioManagerInitializedForTest(): Boolean = audioManagerLazy.isInitialized()
 
     val serviceRunning = RadarAppState.serviceRunning
+    val userStoppedService = RadarAppState.userStoppedService
     val navSdkStatus = RadarAppState.navSdkStatus
     val navSdkMessage = RadarAppState.navSdkMessage
     val unidenConnectionState = RadarAppState.unidenConnectionState
@@ -142,6 +148,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val sabreStatus = RadarAppState.sabreStatus
     val sabrePluginPackage = RadarAppState.sabrePluginPackage
     val sabreDiagnostic = RadarAppState.sabreDiagnostic
+    val sabreIpcDiagnostics = RadarAppState.sabreIpcDiagnostics
     val filteredSabreAlerts = RadarAppState.filteredSabreAlerts
     val rawSabreAlerts = RadarAppState.rawSabreAlerts
     val filterMode = RadarAppState.filterMode
@@ -159,13 +166,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val tripHistory: StateFlow<List<TripSummary>> = tripSummaryStore.tripHistoryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
-    val recentDestinations: StateFlow<List<RouteDestination>> = recentDestinationsStore.recentDestinationsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
-
     val voiceState: StateFlow<VoiceListeningState> = RadarAppState.voiceState
     val recentR8Telemetry = RadarAppState.recentR8Telemetry
     val r8ThreatSummaryState = RadarAppState.r8ThreatSummaryState
     val routePoints = RadarAppState.routePoints
+    val routePois = RadarAppState.routePois
+    val activePitStop = RadarAppState.activePitStop
+    val trafficSavingsNotice = RadarAppState.trafficSavingsNotice
+    val currentRoadName = RadarAppState.currentRoadName
+    val trafficIncidents = RadarAppState.trafficIncidents
+    val favoriteEtas = RadarAppState.favoriteEtas
     val heatmapFilterMode = RadarAppState.heatmapFilterMode
     val visibleHeatmapBands = RadarAppState.visibleHeatmapBands
     val instantMuteUntilMs = RadarAppState.instantMuteUntilMs
@@ -176,73 +186,82 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val upcomingHotspotWarning = RadarAppState.upcomingHotspotWarning
     val isTaggingEncounters = RadarAppState.isTaggingEncounters
     val lastR8CommandFeedback = RadarAppState.lastR8CommandFeedback
+    val enforcementRisk = RadarAppState.enforcementRisk
+    val threatRouteSegments = RadarAppState.threatRouteSegments
+    val unidenAutomation = RadarAppState.unidenAutomation
+    val averageSpeedZone = RadarAppState.averageSpeedZone
+    val pollingModeState = RadarAppState.pollingModeState
+    val drivingEnvironmentMode = RadarAppState.drivingEnvironmentMode
+    val mutedAlertDeadlines = RadarAppState.mutedAlertDeadlines
+    val wearNodeStatus = RadarAppState.wearNodeStatus
+    val latestWearSnapshot = RadarAppState.latestWearSnapshot
     val bleHexPackets = BlePacketLogger.entries
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
 
-    val alertEncounters: StateFlow<List<AlertEncounter>> = encounterStore.encountersFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+    private val heatmapDelegate = HeatmapViewModelDelegate(
+        scope = viewModelScope,
+        alertDbRepository = alertDbRepository,
+        settings = settings,
+        saveSettings = ::saveSettings
+    )
 
-    val filteredHeatmapEncounters: StateFlow<List<AlertEncounter>> =
-        combine(alertEncounters, heatmapFilterMode, visibleHeatmapBands) { list, mode, bands ->
-            HeatmapClusterEngine.filterEncounters(list, mode, bands)
-        }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+    private val navSearchDelegate = NavigationSearchDelegate(
+        application = application,
+        scope = viewModelScope,
+        settingsStore = settingsStore,
+        recentDestinationsStore = recentDestinationsStore,
+        favoriteDestinationsStore = favoriteDestinationsStore,
+        placesRepository = placesRepository
+    )
 
-    val heatmapClusters: StateFlow<List<HeatMapCluster>> =
-        filteredHeatmapEncounters
-            .map { filtered -> HeatmapClusterEngine.buildClusters(filtered) }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+    private val aiDelegate = AiCopilotDelegate(
+        application = application,
+        scope = viewModelScope,
+        alertDbRepository = alertDbRepository,
+        alertEncountersProvider = { heatmapDelegate.alertEncounters.value }
+    )
 
-    val sabreHistoricalAlerts: StateFlow<List<SabreHistoricalAlert>> = sabreHistoryStore.historyFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+    // Delegated Heatmap & Lockout StateFlows
+    val autoMuteZones: StateFlow<List<AutoMuteZoneEntity>> get() = heatmapDelegate.autoMuteZones
+    val rejectedSuggestions: StateFlow<List<RejectedSuggestionEntity>> get() = heatmapDelegate.rejectedSuggestions
+    val alertEncounters: StateFlow<List<AlertEncounter>> get() = heatmapDelegate.alertEncounters
+    val activeRadarEncounters: StateFlow<List<AlertEncounter>> get() = heatmapDelegate.activeRadarEncounters
+    val filteredHeatmapEncounters: StateFlow<List<AlertEncounter>> get() = heatmapDelegate.filteredHeatmapEncounters
+    val heatmapClusters: StateFlow<List<HeatMapCluster>> get() = heatmapDelegate.heatmapClusters
+    val sabreHistoricalAlerts: StateFlow<List<SabreHistoricalAlert>> get() = heatmapDelegate.sabreHistoricalAlerts
+    val activeSabreHistory: StateFlow<List<SabreHistoricalAlert>> get() = heatmapDelegate.activeSabreHistory
+    val sabreEnforcementOnly: StateFlow<Boolean> get() = heatmapDelegate.sabreEnforcementOnly
+    val filteredSabreHistory: StateFlow<List<SabreHistoricalAlert>> get() = heatmapDelegate.filteredSabreHistory
+    val sabreHeatZones: StateFlow<List<SabreHeatZone>> get() = heatmapDelegate.sabreHeatZones
+    val heatmapTimeWindow: StateFlow<HeatmapTimeWindow> get() = heatmapDelegate.heatmapTimeWindow
+    val heatmapBandQuickFilter: StateFlow<HeatmapBandQuickFilter> get() = heatmapDelegate.heatmapBandQuickFilter
+    val showMutedHeatmapAlerts: StateFlow<Boolean> get() = heatmapDelegate.showMutedHeatmapAlerts
+    val showHeatmapCountCircles: StateFlow<Boolean> get() = heatmapDelegate.showHeatmapCountCircles
+    val showMuteZonesOverlay: StateFlow<Boolean> get() = heatmapDelegate.showMuteZonesOverlay
+    val filteredDisplayRadarEncounters: StateFlow<List<AlertEncounter>> get() = heatmapDelegate.filteredDisplayRadarEncounters
+    val filteredDisplaySabreHistory: StateFlow<List<SabreHistoricalAlert>> get() = heatmapDelegate.filteredDisplaySabreHistory
+    val spatialHeatmapClusters: StateFlow<List<HeatmapSpatialCluster>> get() = heatmapDelegate.spatialHeatmapClusters
+    val heatmapAlertGroups: StateFlow<List<HeatmapAlertGroup>> get() = heatmapDelegate.heatmapAlertGroups
+    val autoMuteSuggestions: StateFlow<List<AutoMuteSuggestion>> get() = heatmapDelegate.autoMuteSuggestions
+    val total30DayAlertsCount: StateFlow<Int> get() = heatmapDelegate.total30DayAlertsCount
+    val totalRetainedAlertsCount: StateFlow<Int> get() = heatmapDelegate.total30DayAlertsCount
+    val chartTimeWindow: StateFlow<ChartTimeWindow> get() = heatmapDelegate.chartTimeWindow
+    val radarFrequencySeries: StateFlow<RadarFrequencySeries> get() = heatmapDelegate.radarFrequencySeries
+    val lockoutRules: StateFlow<List<GeoLockoutRule>> get() = heatmapDelegate.lockoutRules
 
-    private val _sabreEnforcementOnly = MutableStateFlow(false)
-    val sabreEnforcementOnly: StateFlow<Boolean> = _sabreEnforcementOnly.asStateFlow()
+    // Delegated Navigation & Search StateFlows
+    val recentDestinations: StateFlow<List<RouteDestination>> get() = navSearchDelegate.recentDestinations
+    val favoriteDestinations: StateFlow<List<FavoriteDestination>> get() = navSearchDelegate.favoriteDestinations
+    val searchQuery: StateFlow<String> get() = navSearchDelegate.searchQuery
+    val predictions: StateFlow<List<PlacePredictionItem>> get() = navSearchDelegate.predictions
+    val searchMessage: StateFlow<String?> get() = navSearchDelegate.searchMessage
+    val isSearching: StateFlow<Boolean> get() = navSearchDelegate.isSearching
 
-    val filteredSabreHistory: StateFlow<List<SabreHistoricalAlert>> =
-        combine(sabreHistoricalAlerts, _sabreEnforcementOnly) { list, enforcementOnly ->
-            HeatmapClusterEngine.filterSabreHistory(list, enforcementOnly)
-        }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
-
-    val sabreHeatZones: StateFlow<List<SabreHeatZone>> =
-        filteredSabreHistory
-            .map { filtered -> HeatmapClusterEngine.buildSabreZones(filtered) }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
-
-    private val _chartTimeWindow = MutableStateFlow(ChartTimeWindow.LAST_24H)
-    val chartTimeWindow: StateFlow<ChartTimeWindow> = _chartTimeWindow.asStateFlow()
-
-    val radarFrequencySeries: StateFlow<RadarFrequencySeries> =
-        combine(
-            alertEncounters,
-            recentR8Telemetry,
-            _chartTimeWindow,
-            visibleHeatmapBands
-        ) { encounters, telemetry, window, bands ->
-            RadarFrequencyChartEngine.buildSeries(
-                encounters = encounters,
-                recentTelemetry = telemetry,
-                window = window,
-                visibleBands = bands
-            )
-        }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000L),
-                RadarFrequencyChartEngine.buildSeries(emptyList(), emptyList(), ChartTimeWindow.LAST_24H)
-            )
+    // Delegated AI & Co-Pilot StateFlows
+    val aiBriefState: StateFlow<AiBriefUiState> get() = aiDelegate.aiBriefState
+    val copilotState: StateFlow<CopilotUiState> get() = aiDelegate.copilotState
+    val copilotHistory: StateFlow<List<CopilotExchange>> get() = aiDelegate.copilotHistory
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val instantMuteRemainingSec: StateFlow<Int> =
@@ -266,32 +285,38 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             .distinctUntilChanged()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 0)
 
-    val lockoutRules: StateFlow<List<GeoLockoutRule>> = lockoutStore.lockoutsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+    /**
+     * Reactive per-alert remaining mute seconds map so leaf alert cards never read wall-clock
+     * timers inline during composition.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val alertMuteRemainingSecMap: StateFlow<Map<String, Int>> =
+        mutedAlertDeadlines.transformLatest { deadlines ->
+            if (deadlines.isEmpty()) {
+                emit(emptyMap())
+            } else {
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    val remaining = buildMap {
+                        deadlines.forEach { (id, untilMs) ->
+                            val sec = ((untilMs - now + 999L) / 1_000L).toInt().coerceAtLeast(0)
+                            if (sec > 0) put(id, sec)
+                        }
+                    }
+                    emit(remaining)
+                    if (remaining.isEmpty()) {
+                        RadarAppState.enforceMuteExpirations(now)
+                        break
+                    }
+                    delay(500L)
+                }
+            }
+        }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyMap())
 
     private val _permissions = MutableStateFlow(readPermissionsSnapshot())
     val permissions: StateFlow<PermissionStatusSnapshot> = _permissions.asStateFlow()
-
-    private val _searchQuery = MutableStateFlow("")
-    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
-
-    private val _predictions = MutableStateFlow<List<PlacePredictionItem>>(emptyList())
-    val predictions: StateFlow<List<PlacePredictionItem>> = _predictions.asStateFlow()
-
-    private val _searchMessage = MutableStateFlow<String?>(null)
-    val searchMessage: StateFlow<String?> = _searchMessage.asStateFlow()
-
-    private val _isSearching = MutableStateFlow(false)
-    val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
-
-    private val _aiBriefState = MutableStateFlow<AiBriefUiState>(AiBriefUiState.Idle)
-    val aiBriefState: StateFlow<AiBriefUiState> = _aiBriefState.asStateFlow()
-
-    private val _copilotState = MutableStateFlow<CopilotUiState>(CopilotUiState.Idle)
-    val copilotState: StateFlow<CopilotUiState> = _copilotState.asStateFlow()
-
-    private val _copilotHistory = MutableStateFlow<List<CopilotExchange>>(emptyList())
-    val copilotHistory: StateFlow<List<CopilotExchange>> = _copilotHistory.asStateFlow()
 
     init {
         VoiceCommandCoordinator.onAiBriefUiRequested = { generateAiDriveBrief() }
@@ -301,13 +326,21 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 RadarAppState.updateSettings(saved)
             }
         }
+        viewModelScope.launch {
+            favoriteDestinationsStore.favoriteDestinationsFlow.collect { saved ->
+                RadarAppState.updateFavoriteDestinations(saved)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { alertDbRepository.ensureInitializedAndMigrated() }
+        }
     }
 
     fun refreshPermissions() {
         val snap = readPermissionsSnapshot()
         _permissions.value = snap
         refreshPairedDevices()
-        if (!serviceRunning.value && snap.canStartForegroundService) {
+        if (!serviceRunning.value && !RadarAppState.userStoppedService.value && snap.canStartForegroundService) {
             startHudService()
         }
     }
@@ -337,10 +370,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startHudService() {
+        RadarAppState.markServiceUserStopped(false)
         RadarForegroundService.start(getApplication())
     }
 
     fun stopHudService() {
+        RadarAppState.markServiceUserStopped(true)
         RadarForegroundService.stop(getApplication())
     }
 
@@ -356,6 +391,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun muteAlertOnTap(alertId: String, isRadar: Boolean = false) {
+        RadarAppState.muteAlertOnTap(alertId = alertId, isRadar = isRadar)
+    }
+
     fun sendUserMarkR8() {
         if (!serviceRunning.value && _permissions.value.canStartForegroundService) {
             startHudService()
@@ -368,25 +407,31 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun clearR8CommandFeedback() {
-        RadarAppState.clearR8CommandFeedback()
-    }
-
-    fun toggleBleHexPause() {
-        BlePacketLogger.togglePaused()
-    }
-
-    fun clearBleHexPackets() {
-        BlePacketLogger.clear()
-    }
-
+    fun clearR8CommandFeedback() = RadarAppState.clearR8CommandFeedback()
+    fun toggleBleHexPause() = BlePacketLogger.togglePaused()
+    fun clearBleHexPackets() = BlePacketLogger.clear()
     fun exportBleHexReport(): String = BlePacketLogger.exportTextReport()
 
     fun startBleScan() {
+        val snap = readPermissionsSnapshot()
+        _permissions.value = snap
+        if (!UnidenR8BleManager.hasBluetoothPermissions(getApplication())) {
+            RadarAppState.updateUnidenConnectionState(
+                com.example.state.UnidenConnectionState.PairingRequired(
+                    "Grant Bluetooth Scan & Connect permissions first."
+                )
+            )
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Bluetooth Scan & Connect permissions required before BLE scan",
+                isWarning = true
+            )
+            return
+        }
         if (!serviceRunning.value) {
             startHudService()
             viewModelScope.launch {
-                kotlinx.coroutines.delay(250L)
+                delay(250L)
                 RadarAppState.startBleScan()
             }
         } else {
@@ -394,15 +439,29 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun stopBleScan() {
-        RadarAppState.stopBleScan()
-    }
+    fun stopBleScan() = RadarAppState.stopBleScan()
 
     fun connectR8ByAddress(address: String) {
+        if (address.isBlank()) return
+        val snap = readPermissionsSnapshot()
+        _permissions.value = snap
+        if (!UnidenR8BleManager.hasBluetoothPermissions(getApplication())) {
+            RadarAppState.updateUnidenConnectionState(
+                com.example.state.UnidenConnectionState.PairingRequired(
+                    "Grant Bluetooth permissions to connect to Uniden R8."
+                )
+            )
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Bluetooth permissions required to connect to $address",
+                isWarning = true
+            )
+            return
+        }
         if (!serviceRunning.value) {
             startHudService()
             viewModelScope.launch {
-                kotlinx.coroutines.delay(250L)
+                delay(250L)
                 RadarAppState.onConnectR8AddressRequested?.invoke(address)
             }
         } else {
@@ -438,16 +497,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         } else {
             refreshSabrePluginState()
             viewModelScope.launch {
-                val client = com.example.sabre.SabreClient(getApplication())
-                val pkg = client.detectInstalledPlugin(forceRefresh = true)
+                val pkg = sabreClient.detectInstalledPlugin(forceRefresh = true)
                 if (pkg != null) {
-                    val ack = client.performHandshake(pkg)
+                    val ack = sabreClient.performHandshake(pkg)
                     RadarAppState.updateSabreDiagnostic(
-                        if (ack) {
-                            "Handshake OK ($pkg) — grant Location for live alert polling"
-                        } else {
-                            "$pkg detected — tap Launch WZSabre and grant Location"
-                        }
+                        if (ack) "Handshake OK ($pkg) — grant Location for live alert polling"
+                        else "$pkg detected — tap Launch WZSabre and grant Location"
                     )
                 }
             }
@@ -455,23 +510,107 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshSabrePluginState() {
-        val client = com.example.sabre.SabreClient(getApplication())
-        val pkg = client.detectInstalledPlugin(forceRefresh = true)
+        val pkg = sabreClient.detectInstalledPlugin(forceRefresh = true)
         if (pkg != null) {
+            val exportedReceivers = sabreClient.discoverExportedReceivers(pkg)
+            val receiver = exportedReceivers.firstOrNull()
+                ?: sabreClient.resolvePluginReceiverComponent(pkg)
+            val cachedProfile = com.example.sabre.SabreClient.getCachedDiscoveryProfile(pkg)
             RadarAppState.updateSabreStatus(com.example.state.SabreStatus.PLUGIN_ACTIVE, pkg)
+            RadarAppState.updateSabreIpcDiagnostics {
+                it.copy(
+                    pluginPackage = pkg,
+                    pluginName = cachedProfile?.pluginName ?: it.pluginName,
+                    pluginVersion = cachedProfile?.pluginVersion ?: it.pluginVersion,
+                    resolvedReceiver = receiver.flattenToShortString(),
+                    discoveredReceivers = if (exportedReceivers.isNotEmpty()) {
+                        exportedReceivers.map { c -> c.flattenToShortString() }
+                    } else {
+                        it.discoveredReceivers
+                    },
+                    advertisedRequestAction = cachedProfile?.requestAction ?: it.advertisedRequestAction,
+                    supportedSourcesSummary = cachedProfile?.formattedSourcesSummary() ?: it.supportedSourcesSummary,
+                    lastSummary = if (it.handshakeConfirmed) {
+                        it.lastSummary
+                    } else {
+                        "Detected $pkg (${receiver.shortClassName}) — tap Test WZSabre or Launch WZSabre"
+                    }
+                )
+            }
             if (RadarAppState.sabreDiagnostic.value.isNullOrBlank()) {
                 RadarAppState.updateSabreDiagnostic("$pkg detected — tap Launch WZSabre if background IPC sleeps")
             }
         } else {
             RadarAppState.updateSabreStatus(com.example.state.SabreStatus.STANDALONE_ACTIVE, null)
+            RadarAppState.updateSabreIpcDiagnostics {
+                it.copy(
+                    pluginPackage = null,
+                    pluginName = null,
+                    pluginVersion = null,
+                    resolvedReceiver = null,
+                    discoveredReceivers = emptyList(),
+                    advertisedRequestAction = null,
+                    supportedSourcesSummary = null,
+                    handshakeConfirmed = false,
+                    fallbackActive = false,
+                    lastSummary = "No app.sabre.* plugin installed — using Standalone Direct Feed"
+                )
+            }
             RadarAppState.updateSabreDiagnostic("Standalone Direct Feed Ready")
         }
     }
 
+    fun testSabreConnection() {
+        if (sabreIpcDiagnostics.value.isTesting) return
+        refreshSabrePluginState()
+        viewModelScope.launch {
+            RadarAppState.updateSabreIpcDiagnostics { it.copy(isTesting = true) }
+            try {
+                sabreClient.resetIpcCooldown()
+                val pkg = sabreClient.detectInstalledPlugin(forceRefresh = true)
+                if (pkg != null) {
+                    val ack = sabreClient.performHandshake(pkg)
+                    val loc = currentLocation.value ?: android.location.Location("sabre_test").apply {
+                        latitude = 34.0522
+                        longitude = -118.2437
+                    }
+                    val (status, alerts) = sabreClient.fetchAlerts(
+                        location = loc,
+                        lookaheadMiles = settings.value.lookaheadMiles.toDouble(),
+                        allowStandaloneFallback = settings.value.useStandaloneSabreFallback,
+                        forcePluginProbe = true
+                    )
+                    RadarAppState.updateSabreStatus(status, pkg)
+                    if (alerts.isNotEmpty() && !RadarAppState.serviceRunning.value) {
+                        val mode = if (currentLocation.value != null) {
+                            com.example.state.FilterMode.CRUISE_CONE
+                        } else {
+                            com.example.state.FilterMode.NO_FIX
+                        }
+                        RadarAppState.updateSabreAlerts(alerts, alerts, mode)
+                    }
+                    if (status == com.example.state.SabreStatus.PLUGIN_ACTIVE && (alerts.isNotEmpty() || ack)) {
+                        RadarAppState.updateSabreDiagnostic(
+                            "WZSabre IPC OK ($pkg • handshake=${if (ack) "ACK" else "direct"} • ${alerts.size} alert(s))"
+                        )
+                    }
+                } else {
+                    pollSabreNow()
+                }
+            } finally {
+                RadarAppState.updateSabreIpcDiagnostics { it.copy(isTesting = false) }
+            }
+        }
+    }
+
+    fun clearSabreIpcLog() = RadarAppState.clearSabreIpcTrace()
+
+    fun formatSabreDiagnosticsReport(): String =
+        sabreIpcDiagnostics.value.formatDiagnosticsReport(getApplication<Application>().packageName)
+
     fun launchSabrePlugin(activityContext: android.content.Context) {
         ensureServiceStartedIfPermitted()
-        val client = com.example.sabre.SabreClient(getApplication())
-        client.launchSabrePlugin(activityContext)
+        sabreClient.launchSabrePlugin(activityContext)
             .onSuccess { pkg ->
                 RadarAppState.updateSabreStatus(com.example.state.SabreStatus.PLUGIN_ACTIVE, pkg)
                 RadarAppState.updateSabreDiagnostic("Launched $pkg — awaiting SABRE IPC sync")
@@ -486,109 +625,58 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             }
     }
 
-    fun testAudioDucking() {
-        audioManager.speakTestAlert()
+    fun testAudioDucking() = audioManager.speakTestAlert()
+
+    fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
+        val hook = RadarAppState.onPreviewBandToneRequested
+        if (hook != null) hook.invoke(band, isInstantOn) else audioManager.previewBandTone(band, isInstantOn)
     }
+
+    fun setManualR8SensitivityMode(mode: UnidenSensitivityMode) {
+        if (!serviceRunning.value && _permissions.value.canStartForegroundService) {
+            RadarAppState.requestSetR8SensitivityMode(mode)
+            startHudService()
+            viewModelScope.launch {
+                delay(250L)
+                if (RadarAppState.onSetR8SensitivityModeRequested != null) {
+                    RadarAppState.requestSetR8SensitivityMode(mode)
+                }
+            }
+        } else {
+            RadarAppState.requestSetR8SensitivityMode(mode)
+        }
+    }
+
+    fun toggleAverageSpeedZoneSimulator() = RadarAppState.requestToggleAverageSpeedSimulator()
 
     fun saveSettings(updated: RadarHudSettings) {
         if (updated == settings.value) return
-        viewModelScope.launch {
-            settingsStore.saveSettings(updated)
-        }
+        RadarAppState.updateSettings(updated)
+        viewModelScope.launch { settingsStore.saveSettings(updated) }
     }
 
-    fun updateSearchQuery(query: String) {
-        _searchQuery.value = query
-        searchDebounceJob?.cancel()
-        val trimmed = query.trim()
-        if (trimmed.length < 2) {
-            _predictions.value = emptyList()
-            _searchMessage.value = null
-            _isSearching.value = false
-            return
-        }
-        searchDebounceJob = viewModelScope.launch {
-            delay(280L)
-            searchPlaces(trimmed)
-        }
-    }
-
-    fun submitSearchNow() {
-        searchDebounceJob?.cancel()
-        val trimmed = _searchQuery.value.trim()
-        if (trimmed.length >= 2) {
-            searchDebounceJob = viewModelScope.launch {
-                searchPlaces(trimmed)
-            }
-        }
-    }
-
-    private suspend fun searchPlaces(query: String) {
-        _isSearching.value = true
-        _searchMessage.value = null
-
-        placesRepository.findAutocompleteSuggestions(
-            query = query,
-            originLocation = currentLocation.value
-        ).onSuccess { suggestions ->
-            _isSearching.value = false
-            _predictions.value = suggestions.map { sug ->
-                PlacePredictionItem(
-                    placeId = sug.placeId,
-                    primaryText = sug.primaryText,
-                    secondaryText = sug.secondaryText,
-                    distanceText = sug.formattedDistanceMiles(),
-                    lat = sug.lat,
-                    lng = sug.lng
-                )
-            }
-            if (_predictions.value.isEmpty()) {
-                _searchMessage.value = "No destinations matched \"$query\""
-            }
-        }.onFailure { err ->
-            _isSearching.value = false
-            _predictions.value = emptyList()
-            _searchMessage.value = err.localizedMessage ?: "OpenMaps search failed"
-        }
-    }
-
-    fun selectPlaceAndNavigate(item: PlacePredictionItem) {
-        _isSearching.value = true
-        _searchMessage.value = null
-        viewModelScope.launch {
-            placesRepository.resolvePlaceDestination(
-                placeId = item.placeId,
-                fallbackName = item.primaryText,
-                fallbackAddress = item.secondaryText,
-                lat = item.lat,
-                lng = item.lng
-            ).onSuccess { dest ->
-                _isSearching.value = false
-                sendDestinationToNavService(dest)
-            }.onFailure { err ->
-                _isSearching.value = false
-                _searchMessage.value = err.localizedMessage ?: "Could not resolve place coordinates"
-            }
-        }
-    }
-
-    fun selectRecentDestination(destination: RouteDestination) {
-        sendDestinationToNavService(destination)
-    }
-
-    private fun sendDestinationToNavService(destination: RouteDestination) {
-        viewModelScope.launch {
-            recentDestinationsStore.saveDestination(destination)
-        }
-        RadarAppState.sendDestinationToNavigation(getApplication(), destination)
-        _predictions.value = emptyList()
-        _searchQuery.value = destination.name
-        _searchMessage.value = null
-    }
-
-    fun stopNavigation() {
-        RadarAppState.stopNavigation()
-    }
+    // Delegated Navigation & Search API
+    fun updateSearchQuery(query: String) = navSearchDelegate.updateSearchQuery(query)
+    fun submitSearchNow() = navSearchDelegate.submitSearchNow()
+    fun selectPlaceAndNavigate(item: PlacePredictionItem) = navSearchDelegate.selectPlaceAndNavigate(item)
+    fun selectRecentDestination(destination: RouteDestination) = navSearchDelegate.selectRecentDestination(destination)
+    fun selectFavoriteDestination(favorite: FavoriteDestination) = navSearchDelegate.selectFavoriteDestination(favorite)
+    fun saveFavoriteDestination(slotType: FavoriteSlotType, label: String, destination: RouteDestination) =
+        navSearchDelegate.saveFavoriteDestination(slotType, label, destination)
+    fun savePredictionAsFavorite(item: PlacePredictionItem, slotType: FavoriteSlotType, customLabel: String = "") =
+        navSearchDelegate.savePredictionAsFavorite(item, slotType, customLabel)
+    fun saveCurrentLocationAsFavorite(slotType: FavoriteSlotType, customLabel: String = ""): Boolean =
+        navSearchDelegate.saveCurrentLocationAsFavorite(slotType, customLabel)
+    fun removeFavoriteDestination(id: String) = navSearchDelegate.removeFavoriteDestination(id)
+    fun stopNavigation() = RadarAppState.stopNavigation()
+    fun togglePoiCategory(category: PoiCategory) = navSearchDelegate.togglePoiCategory(category)
+    fun addPoiPitStop(poi: RoutePoi) = NavigatorHolder.setPitStopWaypoint(poi)
+    fun clearPitStop() = NavigatorHolder.clearPitStopWaypoint()
+    fun dismissTrafficSavingsNotice() = RadarAppState.updateTrafficSavingsNotice(null)
+    fun toggleAvoidTolls() = navSearchDelegate.toggleAvoidTolls()
+    fun toggleAvoidHighways() = navSearchDelegate.toggleAvoidHighways()
+    fun refreshFavoriteEtas(force: Boolean = false) = navSearchDelegate.refreshFavoriteEtas(force)
+    fun enrichSelectedEvPoiAvailability(poi: RoutePoi) = navSearchDelegate.enrichSelectedEvPoiAvailability(poi)
 
     fun endTripAndExit() {
         saveCurrentTrip()
@@ -599,123 +687,28 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.onAutoDriveRequested?.invoke()
     }
 
-    fun generateAiDriveBrief() {
-        viewModelScope.launch {
-            _aiBriefState.value = AiBriefUiState.Loading
-            try {
-                val brief = withTimeout(60_000L) {
-                    RadarAiRepository.generateDriveBrief(
-                        speedMph = currentSpeedMph.value,
-                        destination = activeDestination.value,
-                        filterMode = filterMode.value,
-                        unidenState = unidenConnectionState.value,
-                        activeRadar = activeRadarAlert.value,
-                        alertsAhead = filteredSabreAlerts.value
-                    )
-                }
-                _aiBriefState.value = AiBriefUiState.Success(brief)
-            } catch (e: TimeoutCancellationException) {
-                Log.e(AI_TAG, "AI drive brief timed out", e)
-                _aiBriefState.value = AiBriefUiState.Error(
-                    "Drive briefing timed out after 60 seconds. Please try again."
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(AI_TAG, "Firebase AI drive brief failed", e)
-                _aiBriefState.value = AiBriefUiState.Error(
-                    e.localizedMessage ?: "Unable to generate drive briefing."
-                )
-            }
-        }
-    }
-
+    // Delegated AI & Co-Pilot API
+    fun generateAiDriveBrief() = aiDelegate.generateAiDriveBrief()
     fun speakAiBrief(speakableSummary: String) {
-        if (speakableSummary.isNotBlank()) {
-            audioManager.speak(speakableSummary, queueFlush = true)
-        }
+        if (speakableSummary.isNotBlank()) audioManager.speak(speakableSummary, queueFlush = true)
     }
-
-    fun requestR8ThreatSummary(speakResult: Boolean = true) {
-        UnidenThreatSummaryService.requestSummary(
-            context = getApplication(),
-            speakResult = speakResult,
-            autoTriggered = false
-        )
-    }
-
-    fun askCopilot(question: String) {
-        val trimmed = question.trim()
-        if (trimmed.isBlank()) return
-
-        viewModelScope.launch {
-            _copilotState.value = CopilotUiState.Loading
-            val accumulated = StringBuilder()
-            try {
-                withTimeout(60_000L) {
-                    RadarAiRepository.streamCopilotAnswer(
-                        userQuestion = trimmed,
-                        speedMph = currentSpeedMph.value,
-                        destination = activeDestination.value,
-                        filterMode = filterMode.value,
-                        unidenState = unidenConnectionState.value,
-                        activeRadar = activeRadarAlert.value,
-                        alertsAhead = filteredSabreAlerts.value
-                    ).collect { chunk ->
-                        accumulated.append(chunk)
-                        _copilotState.value = CopilotUiState.Streaming(accumulated.toString())
-                    }
-                }
-                val finalAnswer = accumulated.toString().trim()
-                if (finalAnswer.isNotEmpty()) {
-                    _copilotState.value = CopilotUiState.Success(finalAnswer)
-                    _copilotHistory.value = listOf(
-                        CopilotExchange(question = trimmed, answer = finalAnswer)
-                    ) + _copilotHistory.value.take(11)
-                } else {
-                    _copilotState.value = CopilotUiState.Error("Gemini returned an empty response.")
-                }
-            } catch (e: TimeoutCancellationException) {
-                Log.e(AI_TAG, "Co-Pilot streaming timed out", e)
-                _copilotState.value = CopilotUiState.Error(
-                    "Co-Pilot timed out after 60 seconds. Please try again."
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(AI_TAG, "Co-Pilot streaming failed", e)
-                _copilotState.value = CopilotUiState.Error(
-                    e.localizedMessage ?: "Co-Pilot request failed."
-                )
-            }
-        }
-    }
+    fun requestR8ThreatSummary(speakResult: Boolean = true) = aiDelegate.requestR8ThreatSummary(speakResult)
+    fun askCopilot(question: String) = aiDelegate.askCopilot(question)
+    fun tagEncountersWithAi() = aiDelegate.tagEncountersWithAi()
 
     fun startVoiceRecognition() {
         val hook = RadarAppState.onStartVoiceRecognitionRequested
-        if (hook != null) {
-            hook.invoke()
-        } else {
-            fallbackVoiceCoordinator.startListening()
-        }
+        if (hook != null) hook.invoke() else fallbackVoiceCoordinator.startListening()
     }
 
     fun stopVoiceRecognition() {
         val hook = RadarAppState.onStopVoiceRecognitionRequested
-        if (hook != null) {
-            hook.invoke()
-        } else {
-            fallbackVoiceCoordinator.stopListening()
-        }
+        if (hook != null) hook.invoke() else fallbackVoiceCoordinator.stopListening()
     }
 
     fun handleVoiceTranscript(transcript: String) {
         val hook = RadarAppState.onProcessVoiceTranscriptRequested
-        if (hook != null) {
-            hook.invoke(transcript)
-        } else {
-            fallbackVoiceCoordinator.handleTranscript(transcript)
-        }
+        if (hook != null) hook.invoke(transcript) else fallbackVoiceCoordinator.handleTranscript(transcript)
     }
 
     fun saveCurrentTrip() {
@@ -744,26 +737,59 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun clearTripHistory() {
-        viewModelScope.launch {
-            tripSummaryStore.clearHistory()
-        }
+        viewModelScope.launch { tripSummaryStore.clearHistory() }
     }
 
-    fun setHeatmapFilterMode(mode: HeatmapFilterMode) {
-        RadarAppState.updateHeatmapFilterMode(mode)
-    }
-
-    fun toggleHeatmapBandGroup(group: RadarBandFilterGroup) {
-        RadarAppState.toggleHeatmapBandGroup(group)
-    }
-
-    fun setVisibleHeatmapBands(bands: Set<RadarBand>) {
-        RadarAppState.setVisibleHeatmapBands(bands)
-    }
-
-    fun setChartTimeWindow(window: ChartTimeWindow) {
-        _chartTimeWindow.value = window
-    }
+    // Delegated Heatmap & Auto-Mute API
+    fun setHeatmapFilterMode(mode: HeatmapFilterMode) = heatmapDelegate.setHeatmapFilterMode(mode)
+    fun toggleHeatmapBandGroup(group: RadarBandFilterGroup) = heatmapDelegate.toggleHeatmapBandGroup(group)
+    fun setVisibleHeatmapBands(bands: Set<RadarBand>) = heatmapDelegate.setVisibleHeatmapBands(bands)
+    fun setChartTimeWindow(window: ChartTimeWindow) = heatmapDelegate.setChartTimeWindow(window)
+    fun setHeatmapTimeWindow(window: HeatmapTimeWindow) = heatmapDelegate.setHeatmapTimeWindow(window)
+    fun setHeatmapBandQuickFilter(filter: HeatmapBandQuickFilter) = heatmapDelegate.setHeatmapBandQuickFilter(filter)
+    fun setShowMutedHeatmapAlerts(show: Boolean) = heatmapDelegate.setShowMutedHeatmapAlerts(show)
+    fun setShowHeatmapCountCircles(show: Boolean) = heatmapDelegate.setShowHeatmapCountCircles(show)
+    fun setShowMuteZonesOverlay(show: Boolean) = heatmapDelegate.setShowMuteZonesOverlay(show)
+    fun setHeatmapWeakSignalThreshold(thresholdTen: Int) = heatmapDelegate.setHeatmapWeakSignalThreshold(thresholdTen)
+    fun lockoutCluster(cluster: HeatMapCluster) = heatmapDelegate.lockoutCluster(cluster)
+    fun createAutoMuteZoneFromGroup(group: HeatmapAlertGroup, radiusMeters: Double = group.suggestedRadiusMeters): AutoMuteZoneEntity? =
+        heatmapDelegate.createAutoMuteZoneFromGroup(group, radiusMeters)
+    fun acceptAutoMuteSuggestion(suggestion: AutoMuteSuggestion): AutoMuteZoneEntity =
+        heatmapDelegate.acceptAutoMuteSuggestion(suggestion)
+    fun rejectAutoMuteSuggestion(suggestion: AutoMuteSuggestion) = heatmapDelegate.rejectAutoMuteSuggestion(suggestion)
+    fun toggleAutoMuteZone(zoneId: String) = heatmapDelegate.toggleAutoMuteZone(zoneId)
+    fun deleteAutoMuteZone(zoneId: String) = heatmapDelegate.deleteAutoMuteZone(zoneId)
+    fun resetRejectedSuggestions() = heatmapDelegate.resetRejectedSuggestions()
+    fun muteClusterSignature(
+        cluster: HeatmapSpatialCluster,
+        signature: HeatmapClusterSignature,
+        radiusMeters: Double = 180.0,
+        matchHeading: Boolean = (signature.band == RadarBand.MRCD && signature.avgBearingDeg != null),
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+    ): AutoMuteZoneEntity? = heatmapDelegate.muteClusterSignature(
+        cluster, signature, radiusMeters, matchHeading, headingToleranceDeg
+    )
+    fun unmuteClusterSignature(signature: HeatmapClusterSignature) = heatmapDelegate.unmuteClusterSignature(signature)
+    fun updateAutoMuteZoneHeadingMatch(
+        zoneId: String,
+        matchHeading: Boolean,
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+    ) = heatmapDelegate.updateAutoMuteZoneHeadingMatch(zoneId, matchHeading, headingToleranceDeg)
+    fun updateAutoMuteZoneRadius(zoneId: String, radiusMeters: Double) =
+        heatmapDelegate.updateAutoMuteZoneRadius(zoneId, radiusMeters)
+    fun deleteEncounterById(alertId: String) = heatmapDelegate.deleteEncounterById(alertId)
+    fun deleteClusterEncounters(alertIds: List<String>) = heatmapDelegate.deleteClusterEncounters(alertIds)
+    suspend fun exportHeatmapBackupJson(): String = heatmapDelegate.exportHeatmapBackupJson()
+    suspend fun importHeatmapBackupJson(rawJson: String): Result<MergeBackupPlan> =
+        heatmapDelegate.importHeatmapBackupJson(rawJson)
+    fun pruneExpired30DayHistory() = heatmapDelegate.pruneExpired30DayHistory()
+    fun clearAllAlertHistory() = heatmapDelegate.clearAllAlertHistory()
+    fun toggleLockoutRule(ruleId: String) = heatmapDelegate.toggleAutoMuteZone(ruleId)
+    fun deleteLockoutRule(ruleId: String) = heatmapDelegate.deleteAutoMuteZone(ruleId)
+    fun clearAllLockoutRules() = heatmapDelegate.clearAllLockoutRules()
+    fun clearEncounters() = heatmapDelegate.clearEncounters()
+    fun toggleSabreEnforcementOnly() = heatmapDelegate.toggleSabreEnforcementOnly()
+    fun clearSabreHistory() = heatmapDelegate.clearSabreHistory()
 
     fun toggleInstantMute60s() {
         if (RadarAppState.isInstantMuteActive()) {
@@ -774,83 +800,6 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             }
             audioManager.silenceRadarSpeech()
             RadarAppState.activateInstantMute(RadarAppState.INSTANT_MUTE_DURATION_MS)
-        }
-    }
-
-    fun tagEncountersWithAi() {
-        if (serviceRunning.value && RadarAppState.onAiTagEncountersRequested != null) {
-            RadarAppState.requestAiTagEncounters()
-            return
-        }
-        val all = alertEncounters.value
-        val targets = all.filter { !it.aiTagged }.ifEmpty { all.take(8) }
-        if (targets.isEmpty()) return
-        viewModelScope.launch {
-            RadarAppState.setTaggingEncounters(true)
-            try {
-                val results = withTimeout(45_000L) {
-                    RadarAiRepository.classifyAlertEncounters(targets, all)
-                }
-                val map = results.associateBy { it.encounterId }
-                val updated = targets.mapNotNull { enc ->
-                    val r = map[enc.id] ?: return@mapNotNull null
-                    enc.copy(
-                        tags = r.tags,
-                        aiConfidence = r.confidence,
-                        aiExplanation = r.explanation,
-                        aiTagged = true
-                    )
-                }
-                if (updated.isNotEmpty()) {
-                    encounterStore.updateEncounters(updated)
-                    RadarAppState.appendLog("AI TAG", "Tagged ${updated.size} encounter(s) with Gemini")
-                }
-            } catch (e: Exception) {
-                RadarAppState.appendLog("AI TAG", e.localizedMessage ?: "AI class tagging failed", isWarning = true)
-            } finally {
-                RadarAppState.setTaggingEncounters(false)
-            }
-        }
-    }
-
-    fun lockoutCluster(cluster: HeatMapCluster) {
-        if (!LockoutEngine.isEligibleForAutoLockout(cluster.dominantBand)) {
-            RadarAppState.appendLog("LOCKOUT", "Ka/Laser hotspots cannot be locked out for safety", isWarning = true)
-            return
-        }
-        val clusterPt = com.example.state.LatLngPoint(cluster.centerLat, cluster.centerLng)
-        val duplicate = lockoutRules.value.any { existing ->
-            existing.band == cluster.dominantBand &&
-                com.example.sabre.AheadFilter.haversineMeters(
-                    clusterPt,
-                    com.example.state.LatLngPoint(existing.lat, existing.lng)
-                ) <= existing.radiusMeters &&
-                (existing.frequencyGhz == null || cluster.dominantFrequencyGhz == null ||
-                    com.example.uniden.RadarSignalIntelligence.frequenciesMatch(
-                        existing.frequencyGhz,
-                        cluster.dominantFrequencyGhz,
-                        existing.frequencyToleranceGhz
-                    ))
-        }
-        if (duplicate) {
-            RadarAppState.appendLog("LOCKOUT", "Hotspot at ${cluster.roadName.ifBlank { "spot" }} is already locked out")
-            return
-        }
-        viewModelScope.launch {
-            lockoutStore.saveRule(
-                GeoLockoutRule(
-                    id = java.util.UUID.randomUUID().toString(),
-                    lat = cluster.centerLat,
-                    lng = cluster.centerLng,
-                    band = cluster.dominantBand,
-                    frequencyGhz = cluster.dominantFrequencyGhz,
-                    roadName = cluster.roadName,
-                    isAutoLearned = false,
-                    passCount = cluster.encounterCount,
-                    enabled = true
-                )
-            )
-            RadarAppState.appendLog("LOCKOUT", "Locked out ${cluster.dominantBand.displayName} at ${cluster.roadName}")
         }
     }
 
@@ -866,49 +815,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun toggleLockoutRule(ruleId: String) {
-        viewModelScope.launch {
-            lockoutStore.toggleRuleEnabled(ruleId)
-        }
-    }
-
-    fun deleteLockoutRule(ruleId: String) {
-        viewModelScope.launch {
-            lockoutStore.deleteRule(ruleId)
-        }
-    }
-
-    fun clearAllLockoutRules() {
-        viewModelScope.launch {
-            lockoutStore.clearAll()
-            RadarAppState.appendLog("LOCKOUT", "Cleared all GPS lockout rules")
-        }
-    }
-
-    fun clearEncounters() {
-        viewModelScope.launch {
-            encounterStore.clearAll()
-        }
-    }
-
-    fun toggleSabreEnforcementOnly() {
-        _sabreEnforcementOnly.value = !_sabreEnforcementOnly.value
-    }
-
-    fun clearSabreHistory() {
-        viewModelScope.launch {
-            sabreHistoryStore.clearAll()
-            RadarAppState.appendLog("SABRE HEAT", "Cleared historical SABRE alert zones")
-        }
-    }
-
-    fun submitCrowdVote(alertId: String, vote: CrowdVoteType) {
-        RadarAppState.submitCrowdVote(alertId, vote)
-    }
-
-    fun reportPoliceTrap() {
-        RadarAppState.reportCrowdTrap(SabreAlertType.POLICE)
-    }
+    fun submitCrowdVote(alertId: String, vote: CrowdVoteType) = RadarAppState.submitCrowdVote(alertId, vote)
+    fun reportPoliceTrap() = RadarAppState.reportCrowdTrap(SabreAlertType.POLICE)
 
     fun refreshAircraftOverlay() {
         if (serviceRunning.value && RadarAppState.onRefreshAircraftRequested != null) {
@@ -920,6 +828,90 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             val targets = MapOverlaysRepository.fetchNearbyAircraft(loc)
             RadarAppState.updateAircraftTargets(targets)
         }
+    }
+
+    fun refreshWatchConnection() {
+        RadarAppState.onRefreshWearNodesRequested?.invoke()
+    }
+
+    fun sendWatchTestKaAlert() {
+        val hook = RadarAppState.onPushWearTestAlertRequested
+        if (hook != null) {
+            hook.invoke()
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val alertId = "wear_preview_ka_${nowMs / 1000L}"
+        val prev = RadarAppState.latestWearSnapshot.value
+        val speed = maxOf(prev.speedMph, RadarAppState.currentSpeedMph.value.toInt().takeIf { it > 0 } ?: 68)
+        val snapshot = com.example.wear.WearHudSnapshot(
+            speedMph = speed,
+            speedLimitMph = prev.speedLimitMph ?: RadarAppState.speedLimitMph.value ?: 65,
+            isNavigating = prev.isNavigating,
+            maneuverDirection = prev.maneuverDirection,
+            turnDistanceMeters = prev.turnDistanceMeters,
+            turnRoadName = prev.turnRoadName,
+            alertActive = true,
+            alertId = alertId,
+            alertIsRadar = true,
+            alertSeverity = com.example.wear.WearAlertSeverity.CRITICAL_KA_LASER,
+            alertTitle = "KA FRONT",
+            alertSubtitle = "34.700 GHz",
+            alertBand = RadarBand.KA.name,
+            signalBars = 7,
+            maxBars = 8,
+            directionShort = "FWD",
+            isMuted = false,
+            muteRemainingSec = 0,
+            serviceRunning = true,
+            timestampMs = nowMs
+        )
+        RadarAppState.updateLatestWearSnapshot(snapshot)
+    }
+
+    fun sendWatchTestTurnPreview() {
+        val nowMs = System.currentTimeMillis()
+        val prev = RadarAppState.latestWearSnapshot.value
+        val nextDirection = when (prev.maneuverDirection) {
+            com.example.state.ManeuverDirection.RIGHT.name -> com.example.state.ManeuverDirection.LEFT.name
+            com.example.state.ManeuverDirection.LEFT.name -> com.example.state.ManeuverDirection.RAMP_RIGHT.name
+            else -> com.example.state.ManeuverDirection.RIGHT.name
+        }
+        val nextRoad = when (nextDirection) {
+            com.example.state.ManeuverDirection.LEFT.name -> "I-10 West"
+            com.example.state.ManeuverDirection.RAMP_RIGHT.name -> "Exit 42B • Sunset Blvd"
+            else -> "US-101 North"
+        }
+        RadarAppState.updateLatestWearSnapshot(
+            prev.copy(
+                speedMph = prev.speedMph.takeIf { it > 0 } ?: 64,
+                speedLimitMph = prev.speedLimitMph ?: 65,
+                isNavigating = true,
+                maneuverDirection = nextDirection,
+                turnDistanceMeters = 420,
+                turnRoadName = nextRoad,
+                serviceRunning = true,
+                timestampMs = nowMs
+            )
+        )
+    }
+
+    fun muteActiveWatchAlert() {
+        val nowMs = System.currentTimeMillis()
+        val current = RadarAppState.latestWearSnapshot.value
+        val alertId = current.alertId
+        if (!alertId.isNullOrBlank()) {
+            RadarAppState.muteAlertOnTap(alertId, current.alertIsRadar, RadarAppState.MAX_MUTE_DURATION_MS, nowMs)
+        } else {
+            RadarAppState.activateInstantMute(RadarAppState.MAX_MUTE_DURATION_MS, nowMs)
+        }
+        RadarAppState.updateLatestWearSnapshot(
+            current.copy(
+                isMuted = true,
+                muteRemainingSec = 30,
+                timestampMs = nowMs
+            )
+        )
     }
 
     private fun readPermissionsSnapshot(): PermissionStatusSnapshot {
@@ -953,8 +945,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         VoiceCommandCoordinator.onAiBriefUiRequested = null
         VoiceCommandCoordinator.onCopilotUiRequested = null
-        fallbackVoiceCoordinator.destroy()
-        audioManager.shutdown()
+        if (fallbackVoiceCoordinatorLazy.isInitialized()) {
+            fallbackVoiceCoordinatorLazy.value.destroy()
+        }
+        if (audioManagerLazy.isInitialized()) {
+            audioManagerLazy.value.shutdown()
+        }
         super.onCleared()
     }
 }

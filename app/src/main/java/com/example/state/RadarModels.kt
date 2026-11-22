@@ -83,7 +83,14 @@ data class ThreatBanner(
     val subtitle: String,
     val isRadar: Boolean,
     val isCritical: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val isSilent: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val radarBand: RadarBand? = null,
+    val radarFrequencyGhz: Double? = null,
+    val radarSignalBars: Int = 0,
+    val radarMaxBars: Int = 8,
+    val radarDirection: RadarDirection? = null,
+    val radarGunFamily: String? = null
 )
 
 enum class NavSdkStatus(val label: String) {
@@ -109,13 +116,258 @@ data class RouteDestination(
     val lng: Double
 )
 
+enum class FavoriteSlotType(val displayLabel: String) {
+    HOME("Home"),
+    WORK("Work"),
+    CUSTOM("Favorite")
+}
+
+data class FavoriteDestination(
+    val id: String,
+    val slotType: FavoriteSlotType,
+    val label: String,
+    val destination: RouteDestination,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+enum class PoiCategory(
+    val label: String,
+    val shortLabel: String,
+    val tomTomCategorySet: String,
+    val badgeGlyph: String,
+    val markerColorArgb: Int
+) {
+    EV_CHARGING(
+        label = "EV Charging",
+        shortLabel = "EV Charge",
+        tomTomCategorySet = "7309",
+        badgeGlyph = "EV",
+        markerColorArgb = 0xFF00E676.toInt()
+    ),
+    GAS_STATION(
+        label = "Gas Stations",
+        shortLabel = "Gas",
+        tomTomCategorySet = "7311",
+        badgeGlyph = "G",
+        markerColorArgb = 0xFF00E5FF.toInt()
+    ),
+    RESTAURANT(
+        label = "Restaurants",
+        shortLabel = "Food",
+        tomTomCategorySet = "7315",
+        badgeGlyph = "R",
+        markerColorArgb = 0xFFFFB300.toInt()
+    ),
+    BANK(
+        label = "Banks & ATMs",
+        shortLabel = "Banks",
+        tomTomCategorySet = "7321,7397",
+        badgeGlyph = "$",
+        markerColorArgb = 0xFF7C4DFF.toInt()
+    ),
+    COFFEE(
+        label = "Coffee & Cafes",
+        shortLabel = "Coffee",
+        tomTomCategorySet = "9376",
+        badgeGlyph = "C",
+        markerColorArgb = 0xFFFF7043.toInt()
+    ),
+    REST_PARKING(
+        label = "Rest & Parking",
+        shortLabel = "Rest/Park",
+        tomTomCategorySet = "7395,7313",
+        badgeGlyph = "P",
+        markerColorArgb = 0xFF40C4FF.toInt()
+    );
+
+    fun matchesTomTomCategoryId(id: Int): Boolean {
+        val codes = tomTomCategorySet.split(',').mapNotNull { it.trim().toIntOrNull() }
+        return codes.any { code -> id == code || id / 1000 == code }
+    }
+}
+
+data class EvChargingAvailability(
+    val availableConnectors: Int,
+    val totalConnectors: Int,
+    val maxPowerKw: Double? = null,
+    val connectorSummary: String = ""
+) {
+    val availableStalls: Int get() = availableConnectors
+
+    fun formattedBadge(): String {
+        val powerPart = maxPowerKw?.takeIf { it > 0.0 }?.let { " • ${kotlin.math.round(it).toInt()} kW" }.orEmpty()
+        return "$availableConnectors/$totalConnectors open$powerPart"
+    }
+
+    fun compactLabel(): String = formattedBadge()
+    fun formattedSummary(): String = formattedBadge()
+}
+
+data class FavoriteEtaSummary(
+    val favoriteId: String,
+    val travelTimeSeconds: Int,
+    val trafficDelaySeconds: Int = 0,
+    val distanceMeters: Int = 0,
+    val updatedAtMs: Long = System.currentTimeMillis()
+) {
+    val delayMinutes: Int get() = (trafficDelaySeconds / 60).coerceAtLeast(0)
+
+    fun formattedDuration(): String {
+        val mins = ((travelTimeSeconds + 30) / 60).coerceAtLeast(1)
+        return if (mins >= 60) "${mins / 60}h ${mins % 60}m" else "$mins min"
+    }
+
+    fun formattedDelayTag(): String? = if (delayMinutes >= 3) "+${delayMinutes}m traffic" else null
+
+    fun formattedCompactEta(): String {
+        val duration = formattedDuration()
+        return if (delayMinutes >= 3) "$duration (+${delayMinutes}m)" else duration
+    }
+
+    fun formattedEtaLabel(): String {
+        val duration = formattedDuration()
+        return if (delayMinutes >= 3) "$duration (+${delayMinutes}m traffic)" else duration
+    }
+}
+
+enum class TrafficIncidentCategory(val label: String, val badgeGlyph: String, val colorArgb: Int) {
+    ACCIDENT("Crash", "!", 0xFFFF1744.toInt()),
+    ROAD_CLOSED("Closed", "X", 0xFFD50000.toInt()),
+    ROADWORKS("Roadwork", "W", 0xFFFFB300.toInt()),
+    JAM("Traffic Jam", "J", 0xFFFF6D00.toInt()),
+    HAZARD("Hazard", "H", 0xFFFFC400.toInt()),
+    WEATHER("Weather", "S", 0xFF40C4FF.toInt()),
+    OTHER("Traffic Alert", "T", 0xFFFFAB40.toInt());
+
+    val shortLabel: String get() = label
+}
+
+data class TrafficIncident(
+    val id: String,
+    val category: TrafficIncidentCategory,
+    val description: String,
+    val roadNumber: String = "",
+    val delaySeconds: Int = 0,
+    val magnitude: Int = 0,
+    val lat: Double,
+    val lng: Double,
+    val distanceAheadMeters: Int = 0
+) {
+    val isCritical: Boolean
+        get() = category == TrafficIncidentCategory.ACCIDENT ||
+            category == TrafficIncidentCategory.ROAD_CLOSED ||
+            magnitude >= 3
+
+    fun formattedAheadLabel(): String {
+        val distPart = if (distanceAheadMeters > 0) {
+            val miles = distanceAheadMeters / 1609.344
+            if (miles < 10.0) String.format(java.util.Locale.US, "%.1f mi", miles)
+            else String.format(java.util.Locale.US, "%d mi", kotlin.math.round(miles).toInt())
+        } else {
+            "Ahead"
+        }
+        val delayPart = if (delaySeconds >= 60) {
+            " • +${(delaySeconds + 30) / 60}m"
+        } else {
+            ""
+        }
+        val roadPart = roadNumber.takeIf { it.isNotBlank() }?.let { " on $it" }.orEmpty()
+        return "${category.label}$roadPart ($distPart$delayPart)"
+    }
+
+    fun formattedSummary(): String = formattedAheadLabel()
+    fun shortBanner(): String = formattedAheadLabel()
+}
+
+data class RoutePoi(
+    val id: String,
+    val name: String,
+    val category: PoiCategory,
+    val address: String,
+    val lat: Double,
+    val lng: Double,
+    val distanceFromCarMeters: Int = 0,
+    val detourSeconds: Int? = null,
+    val chargingAvailabilityId: String? = null,
+    val evAvailability: EvChargingAvailability? = null
+) {
+    fun toRouteDestination(): RouteDestination = RouteDestination(
+        placeId = "poi_$id",
+        name = name,
+        address = address,
+        lat = lat,
+        lng = lng
+    )
+
+    fun formattedDetourLabel(): String {
+        val base = run {
+            val sec = detourSeconds
+            if (sec != null && sec >= 60) {
+                "+${(sec + 30) / 60} min detour"
+            } else if (distanceFromCarMeters > 0) {
+                val miles = distanceFromCarMeters / 1609.344
+                if (miles < 10.0) String.format(java.util.Locale.US, "%.1f mi ahead", miles)
+                else String.format(java.util.Locale.US, "%d mi ahead", kotlin.math.round(miles).toInt())
+            } else {
+                "On route"
+            }
+        }
+        val evBadge = evAvailability?.formattedBadge()
+        return if (evBadge != null) "$evBadge • $base" else base
+    }
+}
+
+enum class ManeuverDirection(val shortLabel: String) {
+    LEFT("Turn Left"),
+    RIGHT("Turn Right"),
+    SLIGHT_LEFT("Bear Left"),
+    SLIGHT_RIGHT("Bear Right"),
+    SHARP_LEFT("Sharp Left"),
+    SHARP_RIGHT("Sharp Right"),
+    MERGE_LEFT("Merge Left"),
+    MERGE_RIGHT("Merge Right"),
+    MERGE("Merge"),
+    RAMP_LEFT("Exit Left"),
+    RAMP_RIGHT("Exit Right"),
+    FORK_LEFT("Keep Left"),
+    FORK_RIGHT("Keep Right"),
+    U_TURN("U-Turn"),
+    ROUNDABOUT("Roundabout"),
+    ARRIVE("Arrive"),
+    DEPART("Depart"),
+    STRAIGHT("Continue");
+
+    val isActionableTurn: Boolean
+        get() = this != STRAIGHT && this != DEPART
+}
+
 data class NavStepPreview(
     val instruction: String,
     val roadName: String,
     val distanceMeters: Int,
     val remainingMeters: Int,
-    val remainingSeconds: Int
-)
+    val remainingSeconds: Int,
+    val maneuverDirection: ManeuverDirection = ManeuverDirection.STRAIGHT,
+    val isRecalculating: Boolean = false,
+    val trafficDelaySeconds: Int = 0,
+    val historicDurationSeconds: Int = 0,
+    val noTrafficDurationSeconds: Int = 0,
+    val routingProvider: String = "TomTom Traffic",
+    val stepInitialDistanceMeters: Int = 0
+) {
+    /**
+     * Compares live traffic ETA against TomTom historic typical travel time for this time of day.
+     */
+    fun formattedLiveVsHistoricLabel(): String? {
+        if (historicDurationSeconds <= 0 || remainingSeconds <= 0) return null
+        val deltaMin = kotlin.math.round((remainingSeconds - historicDurationSeconds) / 60.0).toInt()
+        return when {
+            deltaMin >= 2 -> "+${deltaMin}m vs typical"
+            deltaMin <= -2 -> "${-deltaMin}m faster than usual"
+            else -> "Typical traffic"
+        }
+    }
+}
 
 data class OpenRouteStep(
     val instruction: String,
@@ -123,7 +375,8 @@ data class OpenRouteStep(
     val maneuverLat: Double,
     val maneuverLng: Double,
     val distanceMeters: Int,
-    val durationSeconds: Int
+    val durationSeconds: Int,
+    val maneuverDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
 )
 
 data class OpenRoutePlan(
@@ -131,13 +384,34 @@ data class OpenRoutePlan(
     val points: List<LatLngPoint>,
     val steps: List<OpenRouteStep>,
     val totalDistanceMeters: Int,
-    val totalDurationSeconds: Int
+    val totalDurationSeconds: Int,
+    val routeSummary: String = "",
+    val trafficDelaySeconds: Int = 0,
+    val historicDurationSeconds: Int = 0,
+    val noTrafficDurationSeconds: Int = 0,
+    val routingProvider: String = "TomTom Traffic"
 )
 
 enum class FilterMode(val label: String) {
     ROUTE_CORRIDOR("Route Corridor"),
     CRUISE_CONE("Cruise Cone ±30°"),
     NO_FIX("Awaiting GPS")
+}
+
+enum class AppThemeMode(
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    SYSTEM("System (Auto)", "System", "Follows phone or vehicle headlights"),
+    DAY("Day (Light)", "Day", "High-visibility light cockpit for sunny driving"),
+    NIGHT("Night (Dark)", "Night", "Low-glare dark obsidian cockpit for night driving");
+
+    fun next(): AppThemeMode = when (this) {
+        SYSTEM -> DAY
+        DAY -> NIGHT
+        NIGHT -> SYSTEM
+    }
 }
 
 enum class MapStyleMode(val label: String) {
@@ -151,16 +425,24 @@ enum class MapViewTheme(
     val shortLabel: String,
     val description: String
 ) {
-    AUTO_ADAPTIVE("Auto (Day/Night)", "Auto", "Switches dark/daylight via headlights & time"),
-    STEALTH_DARK("Night / Stealth Dark", "Night", "High-contrast obsidian radar cockpit style"),
-    DAYLIGHT_CRISP("Daylight Crisp", "Daylight", "Bright Voyager road canvas for daytime glare"),
-    STANDARD_STREET("Standard Street", "Street", "Detailed OpenStreetMap road & POI layer"),
-    SATELLITE("Satellite Hybrid", "Satellite", "Aerial satellite imagery with crisp road label overlay"),
-    TOPO_TERRAIN("Topographic Terrain", "Topo", "Topographic elevation contours & passes"),
-    HIGHWAY_TRANSIT("Highway & Arteries", "Highway", "Emphasized trunk routes, ramps & corridors")
+    AUTO_ADAPTIVE("Auto (Day/Night)", "Auto", "Switches TomTom Day & Night via headlights & time"),
+    STEALTH_DARK("TomTom Night", "Night", "High-contrast dark TomTom navigation style"),
+    DAYLIGHT_CRISP("TomTom Day", "Day", "Crisp daytime TomTom road map for bright glare"),
+    SATELLITE("Satellite Hybrid", "Satellite", "TomTom satellite imagery with hybrid roads & labels");
+
+    fun normalizedForTomTom(): MapViewTheme = this
+
+    companion object {
+        val PRIMARY_THEMES: List<MapViewTheme> = entries.toList()
+
+        fun fromStorageName(raw: String?): MapViewTheme {
+            return entries.firstOrNull { it.name == raw } ?: AUTO_ADAPTIVE
+        }
+    }
 }
 
 data class RadarHudSettings(
+    val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val alertThresholdMiles: Float = 1.5f,
     val corridorWidthMeters: Float = 45.0f,
     val lookaheadMiles: Float = 5.0f,
@@ -171,6 +453,7 @@ data class RadarHudSettings(
     val preferredR8Address: String = "",
     val mapStyleMode: MapStyleMode = MapStyleMode.AUTO,
     val mapViewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE,
+    val mapHeadingUp: Boolean = true,
     val autoAiR8ThreatSummary: Boolean = true,
     val autoLockoutsEnabled: Boolean = true,
     val lowSpeedQuietMph: Int = 25,
@@ -178,8 +461,161 @@ data class RadarHudSettings(
     val showHeatmapLayer: Boolean = true,
     val showSabreHeatmapLayer: Boolean = true,
     val showWeatherRadarLayer: Boolean = false,
-    val showAircraftLayer: Boolean = false
+    val showAircraftLayer: Boolean = false,
+    val showTrafficLayer: Boolean = true,
+    val showDrivingSessionPanel: Boolean = true,
+    val silentLowLevelAlerts: Boolean = false,
+    val silentXBandAlerts: Boolean = false,
+    val silentKBandAlerts: Boolean = false,
+    val enabledPoiCategories: Set<PoiCategory> = emptySet(),
+    val avoidTolls: Boolean = false,
+    val avoidHighways: Boolean = false,
+    val alertTonesEnabled: Boolean = true,
+    val geigerTicksEnabled: Boolean = true,
+    val bsmFilterEnabled: Boolean = true,
+    val autoR8ModeEnabled: Boolean = false,
+    val cityMaxMph: Int = 35,
+    val highwayMinMph: Int = 55,
+    val adaptivePollingEnabled: Boolean = true,
+    val riskScoreEnabled: Boolean = true,
+    val averageSpeedZonesEnabled: Boolean = true,
+    val speedAutoZoomEnabled: Boolean = true,
+    val speedThresholdSuppressionEnabled: Boolean = true,
+    val speedThresholdMarginPercent: Int = 3,
+    val heatmapWeakSignalThresholdTen: Int = 2,
+    val wearCompanionEnabled: Boolean = true,
+    val wearBridgedAlertsEnabled: Boolean = true
 )
+
+enum class RiskTier(val label: String, val badgeColorArgb: Int) {
+    LOW("LOW RISK", 0xFF00E676.toInt()),
+    MODERATE("MODERATE", 0xFFFFC400.toInt()),
+    HIGH("HIGH RISK", 0xFFFF6D00.toInt()),
+    CRITICAL("CRITICAL", 0xFFFF1744.toInt())
+}
+
+data class EnforcementRiskState(
+    val score: Int = 0,
+    val tier: RiskTier = RiskTier.LOW,
+    val factors: List<String> = emptyList(),
+    val heatmapPoints: Int = 0,
+    val sabrePoints: Int = 0,
+    val radarPoints: Int = 0,
+    val aircraftPoints: Int = 0,
+    val updatedAtMs: Long = 0L
+)
+
+data class ThreatRouteSegment(
+    val points: List<LatLngPoint>,
+    val riskTier: RiskTier,
+    val reason: String? = null
+)
+
+enum class UnidenSensitivityMode(
+    val displayName: String,
+    val shortCode: String,
+    val asciiCommand: String,
+    val binaryCode: Byte
+) {
+    CITY("City", "CITY", "CITY\r\n", 0x01),
+    AUTO("Auto", "AUTO", "AUTO\r\n", 0x02),
+    HIGHWAY("Highway", "HWY", "HWY\r\n", 0x03)
+}
+
+data class UnidenAutomationState(
+    val activeMode: UnidenSensitivityMode = UnidenSensitivityMode.AUTO,
+    val autoModeEnabled: Boolean = false,
+    val lastModeSwitchMs: Long = 0L,
+    val bsmFilteredCount: Int = 0,
+    val lastBsmReason: String? = null
+)
+
+data class AverageSpeedZoneState(
+    val zoneId: String = "",
+    val roadName: String = "",
+    val speedLimitMph: Int = 55,
+    val totalDistanceMiles: Double = 0.0,
+    val distanceRemainingMiles: Double = 0.0,
+    val currentAverageMph: Double = 0.0,
+    val recommendedExitSpeedMph: Double? = null,
+    val isOverLimit: Boolean = false,
+    val active: Boolean = false,
+    val isSimulated: Boolean = false
+)
+
+enum class PollingTier(val label: String) {
+    PARKED("Parked"),
+    CITY("City"),
+    HIGHWAY("Highway")
+}
+
+data class PollingModeState(
+    val tier: PollingTier = PollingTier.CITY,
+    val sabreIntervalSec: Int = 20,
+    val aircraftIntervalSec: Int = 45,
+    val speedLimitIntervalSec: Int = 12,
+    val trafficIntervalSec: Int = 90,
+    val estimatedCallsSaved: Int = 0
+)
+
+/**
+ * Evaluates whether an incoming radar hit or SABRE road alert should be presented
+ * visually in silent mode (no voice announcement or audio beep).
+ *
+ * High-priority enforcement threats (Laser, Instant-On jumps, Ka/MRCD/POP >= 3 bars,
+ * Police, Speed Traps, Crashes, and Traffic Cameras) are NEVER silenced by low-level rules.
+ */
+object LowLevelAlertPolicy {
+    const val LOW_SIGNAL_MAX_BARS: Int = 2
+
+    private val NON_POLICE_LOW_LEVEL_SABRE_TYPES = setOf(
+        SabreAlertType.HAZARD,
+        SabreAlertType.CONSTRUCTION,
+        SabreAlertType.WEATHER,
+        SabreAlertType.OTHER
+    )
+
+    fun silentReasonForRadar(
+        alert: UnidenAlert,
+        settings: RadarHudSettings,
+        isInstantOn: Boolean = false
+    ): String? {
+        if (alert.band == RadarBand.LASER || isInstantOn) return null
+        if (settings.silentXBandAlerts && alert.band == RadarBand.X) {
+            return "Silent X-Band"
+        }
+        if (settings.silentKBandAlerts && alert.band == RadarBand.K) {
+            return "Silent K-Band"
+        }
+        if (settings.silentLowLevelAlerts && alert.signalBars <= LOW_SIGNAL_MAX_BARS) {
+            return "Silent Low Signal"
+        }
+        return null
+    }
+
+    fun isSilentRadarAlert(
+        alert: UnidenAlert,
+        settings: RadarHudSettings,
+        isInstantOn: Boolean = false
+    ): Boolean = silentReasonForRadar(alert, settings, isInstantOn) != null
+
+    fun silentReasonForSabre(
+        alert: RoadAlert,
+        settings: RadarHudSettings
+    ): String? {
+        if (!settings.silentLowLevelAlerts) return null
+        return if (alert.type in NON_POLICE_LOW_LEVEL_SABRE_TYPES) {
+            "Silent Hazard"
+        } else {
+            null
+        }
+    }
+
+    fun isSilentSabreAlert(
+        alert: RoadAlert,
+        settings: RadarHudSettings
+    ): Boolean = silentReasonForSabre(alert, settings) != null
+}
 
 data class PairedBtDevice(
     val name: String,
@@ -211,10 +647,22 @@ data class ActiveTripTelemetry(
     val maxSpeedMph: Double = 0.0,
     val radarAlertsCount: Int = 0,
     val hazardAlertsCount: Int = 0,
-    val destinationName: String? = null
+    val speedTrapsCount: Int = 0,
+    val destinationName: String? = null,
+    val radarBandCounts: Map<RadarBand, Int> = emptyMap()
 ) {
     val distanceMiles: Double get() = distanceMeters / 1609.344
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
+    val alertedSpeedTrapsEncountered: Int get() = speedTrapsCount + radarAlertsCount
+    val kaBandCount: Int get() = radarBandCounts[RadarBand.KA] ?: 0
+    val kBandCount: Int get() = radarBandCounts[RadarBand.K] ?: 0
+    val laserBandCount: Int get() = radarBandCounts[RadarBand.LASER] ?: 0
+    val xBandCount: Int get() = radarBandCounts[RadarBand.X] ?: 0
+    val mrcdPopCount: Int get() = (radarBandCounts[RadarBand.MRCD] ?: 0) + (radarBandCounts[RadarBand.POP] ?: 0)
+
+    fun elapsedMs(nowMs: Long = System.currentTimeMillis()): Long {
+        return if (isActive && startedAtMs > 0L) (nowMs - startedAtMs).coerceAtLeast(0L) else 0L
+    }
 }
 
 data class TripSummary(
@@ -226,9 +674,11 @@ data class TripSummary(
     val maxSpeedMph: Double,
     val radarAlertsCount: Int,
     val hazardAlertsCount: Int,
+    val speedTrapsCount: Int = 0,
     val destinationName: String? = null
 ) {
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
+    val alertedSpeedTrapsEncountered: Int get() = speedTrapsCount + radarAlertsCount
     val durationMinutes: Int get() = ((endedAtMs - startedAtMs).coerceAtLeast(0L) / 60_000L).toInt()
 }
 
@@ -283,6 +733,35 @@ enum class HeatmapFilterMode(val label: String) {
     FALSE_BSM("BSM / Fixed")
 }
 
+enum class HeatmapTimeWindow(
+    val label: String,
+    val shortLabel: String,
+    val windowMs: Long?
+) {
+    DAYS_7("Last 7 Days", "7d", 7L * 24L * 60L * 60L * 1_000L),
+    DAYS_30("Last 30 Days", "30d", 30L * 24L * 60L * 60L * 1_000L),
+    DAYS_90("Last 90 Days", "90d", 90L * 24L * 60L * 60L * 1_000L),
+    ALL("All Time", "All", null);
+
+    fun cutoffMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val span = windowMs ?: return 0L
+        return (nowMs - span).coerceAtLeast(0L)
+    }
+}
+
+enum class HeatmapBandQuickFilter(
+    val label: String,
+    val bands: Set<RadarBand>
+) {
+    ALL("All", RadarBand.entries.toSet()),
+    KA("Ka", setOf(RadarBand.KA)),
+    K("K", setOf(RadarBand.K)),
+    MRCD("MRCD", setOf(RadarBand.MRCD, RadarBand.POP)),
+    LASER("Laser", setOf(RadarBand.LASER));
+
+    fun matches(band: RadarBand): Boolean = band in bands
+}
+
 enum class RadarBandFilterGroup(
     val label: String,
     val bands: Set<RadarBand>
@@ -328,8 +807,25 @@ data class AlertEncounter(
     val tags: List<AlertClassTag> = emptyList(),
     val aiConfidence: Double? = null,
     val aiExplanation: String? = null,
-    val aiTagged: Boolean = false
+    val aiTagged: Boolean = false,
+    val travelDistanceMeters: Double = 0.0,
+    val isMovingFollowSource: Boolean = false,
+    val maxBars: Int = 8,
+    val peakStrengthTen: Int = computePeakStrengthTen(peakBars, maxBars),
+    val excludedWeakSignal: Boolean = false,
+    val isBsmFlagged: Boolean = false,
+    val telemetryTickCount: Int = 1,
+    val tripSessionId: String = ""
 ) {
+    companion object {
+        fun computePeakStrengthTen(peakBars: Int, maxBars: Int = 8): Int {
+            val safeMax = maxBars.coerceAtLeast(1)
+            val safePeak = peakBars.coerceIn(0, safeMax)
+            if (safePeak == 0) return 1
+            return kotlin.math.round(safePeak * 10.0 / safeMax.toDouble()).toInt().coerceIn(1, 10)
+        }
+    }
+
     val isThreat: Boolean
         get() = if (tags.isNotEmpty()) {
             tags.any { it.isThreat }
@@ -348,7 +844,7 @@ data class AlertEncounter(
             }
             val bonus = (if (isInstantOn) 1.0 else 0.0) +
                 (if (sabreCorroborated) 1.2 else 0.0) +
-                (if (peakBars >= 6) 0.5 else 0.0)
+                (if (peakStrengthTen >= 7 || peakBars >= 6) 0.5 else 0.0)
             return base + bonus
         }
 }
@@ -423,6 +919,8 @@ data class GeoLockoutRule(
     val frequencyGhz: Double? = null,
     val frequencyToleranceGhz: Double = 0.008,
     val bearingDeg: Double? = null,
+    val headingToleranceDeg: Double = 45.0,
+    val matchHeading: Boolean = false,
     val roadName: String = "",
     val isAutoLearned: Boolean = false,
     val passCount: Int = 1,
@@ -443,7 +941,14 @@ data class AircraftTarget(
     val altitudeFeet: Int,
     val speedKnots: Int,
     val headingDeg: Double,
-    val isLikelyLawEnforcementOrbit: Boolean = false
+    val isLikelyLawEnforcementOrbit: Boolean = false,
+    val registration: String = "",
+    val aircraftType: String = "",
+    val dbFlags: Int = 0,
+    val feedSource: String = "OpenSky",
+    val cumulativeTurnDeg: Double = 0.0,
+    val orbitDetected: Boolean = false,
+    val lawEnforcementMatchReason: String? = null
 )
 
 data class LatLngPoint(
@@ -452,3 +957,56 @@ data class LatLngPoint(
 )
 
 fun Location.toLatLngPoint(): LatLngPoint = LatLngPoint(latitude, longitude)
+
+/**
+ * Per-band real-time radar telemetry snapshot used by the Android Auto Radar Band Dashboard
+ * to render live visual bar indicators and clear frequency labels for X, K, and Ka bands.
+ */
+data class BandIntensitySnapshot(
+    val band: RadarBand,
+    val signalBars: Int = 0,
+    val maxBars: Int = 8,
+    val peakBars: Int = 0,
+    val frequencyGhz: Double? = null,
+    val direction: RadarDirection = RadarDirection.UNKNOWN,
+    val isMuted: Boolean = false,
+    val isActive: Boolean = false,
+    val updatedAtMs: Long = 0L
+) {
+    fun nominalRangeLabel(): String = when (band) {
+        RadarBand.KA -> "33.4–36.0 GHz"
+        RadarBand.K -> "24.05–24.25 GHz"
+        RadarBand.X -> "10.50–10.55 GHz"
+        RadarBand.LASER -> "904 nm LIDAR"
+        else -> band.displayName
+    }
+
+    fun formattedFrequencyLabel(): String {
+        val freq = frequencyGhz
+        return if (isActive && freq != null && freq > 0.0) {
+            String.format(java.util.Locale.US, "%.3f GHz", freq)
+        } else {
+            nominalRangeLabel()
+        }
+    }
+
+    fun visualBarString(): String {
+        val filled = if (isActive) signalBars.coerceIn(0, maxBars) else 0
+        val empty = (maxBars - filled).coerceAtLeast(0)
+        return "█".repeat(filled) + "░".repeat(empty)
+    }
+}
+
+data class RadarBandDashboardState(
+    val xBand: BandIntensitySnapshot = BandIntensitySnapshot(band = RadarBand.X),
+    val kBand: BandIntensitySnapshot = BandIntensitySnapshot(band = RadarBand.K),
+    val kaBand: BandIntensitySnapshot = BandIntensitySnapshot(band = RadarBand.KA),
+    val laserActive: Boolean = false,
+    val laserDirection: RadarDirection = RadarDirection.UNKNOWN,
+    val bogeyCount: Int = 0,
+    val updatedAtMs: Long = 0L
+) {
+    val hasAnyActiveBand: Boolean
+        get() = xBand.isActive || kBand.isActive || kaBand.isActive || laserActive
+}
+

@@ -2,14 +2,18 @@ package com.example
 
 import android.content.Context
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.HeatmapClusterEngine
@@ -70,7 +74,7 @@ class HeatmapHudComposeAndPerfTest {
 
         composeRule.setContent {
             RadarHudTheme {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     HeatmapDensityLegendPill(clusterCount = 3, encounterCount = 12)
                     MapLayersControlCard(
                         settings = RadarHudSettings(showHeatmapLayer = true),
@@ -97,9 +101,9 @@ class HeatmapHudComposeAndPerfTest {
         composeRule.onNodeWithText("TRAP DENSITY").assertIsDisplayed()
         composeRule.onNodeWithText("3 zones • 12 hits").assertIsDisplayed()
 
-        composeRule.onNodeWithTag("heatmap_filter_ka_leo").performClick()
-        composeRule.onNodeWithTag("hotspot_chip_${sampleCluster.id}").performClick()
-        composeRule.onNodeWithTag("toggle_heatmap_layer").performClick()
+        composeRule.onNodeWithTag("heatmap_filter_ka_leo").performScrollTo().performClick()
+        composeRule.onNodeWithTag("hotspot_chip_${sampleCluster.id}").performScrollTo().performClick()
+        composeRule.onNodeWithTag("toggle_heatmap_layer").performScrollTo().performClick()
         composeRule.waitForIdle()
 
         assertEquals(HeatmapFilterMode.KA_LEO, selectedFilter)

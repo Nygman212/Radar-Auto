@@ -48,6 +48,7 @@ import com.example.ui.theme.ElectricCyanDim
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.TextSecondary
 
 /**
@@ -75,9 +76,9 @@ fun RadarBandFilterMenuButton(
             onClick = { expanded = true },
             shape = RoundedCornerShape(14.dp),
             color = when {
-                isFiltered -> ElectricCyanDim
-                compactOverlay -> CockpitObsidian.copy(alpha = 0.86f)
-                else -> CockpitCardElevated
+                isFiltered -> RadarTheme.colors.accentContainer
+                compactOverlay -> MaterialTheme.colorScheme.surface.copy(alpha = 0.90f)
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh
             },
             border = BorderStroke(
                 1.dp,
@@ -112,7 +113,7 @@ fun RadarBandFilterMenuButton(
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            containerColor = CockpitCardElevated,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.testTag("${buttonTestTag}_menu")
         ) {
             Column(
@@ -194,15 +195,20 @@ fun RadarBandFilterMenuButton(
                     Text("Show All", color = ElectricCyan)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                TextButton(
-                    onClick = {
-                        onSetVisibleBands(RadarBandFilterGroup.THREAT_BANDS)
-                    },
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = RadarTheme.colors.dangerBg,
                     modifier = Modifier
-                        .heightIn(min = 48.dp)
+                        .heightIn(min = 44.dp)
                         .testTag("band_filter_preset_threats")
                 ) {
-                    Text("Ka / Laser Only", color = LaserCrimson)
+                    TextButton(
+                        onClick = {
+                            onSetVisibleBands(RadarBandFilterGroup.THREAT_BANDS)
+                        }
+                    ) {
+                        Text("Ka / Laser Only", color = RadarTheme.colors.onDanger)
+                    }
                 }
             }
         }

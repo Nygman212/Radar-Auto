@@ -1,0 +1,593 @@
+package com.example.service
+
+import com.example.state.RadarBand
+import com.example.state.RadarDirection
+import com.example.state.RadarHudSettings
+import com.example.state.UnidenAlert
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Formats live vehicle travel direction ("Now traveling N on I-5") and computes
+ * normalized progress toward the upcoming turn maneuver.
+ */
+object DirectionProgressFormatter {
+
+    private val CARDINALS = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+    fun cardinalDirectionFromBearing(bearingDeg: Double?): String? {
+        val raw = bearingDeg ?: return null
+        if (!raw.isFinite()) return null
+        val normalized = ((raw % 360.0) + 360.0) % 360.0
+        val idx = (((normalized + 22.5) / 45.0).toInt()) % CARDINALS.size
+        return CARDINALS[idx]
+    }
+
+    fun formatNowTraveling(bearingDeg: Double?, roadName: String?): String {
+        val cardinal = cardinalDirectionFromBearing(bearingDeg)
+        val cleanedRoad = roadName?.trim()?.takeIf { it.isNotBlank() }
+        return when {
+            cardinal != null && cleanedRoad != null -> "Now traveling $cardinal on $cleanedRoad"
+            cleanedRoad != null -> "Now traveling on $cleanedRoad"
+            cardinal != null -> "Now traveling $cardinal"
+            else -> "Now traveling"
+        }
+    }
+
+    fun computeStepProgress(remainingMeters: Int, initialStepMeters: Int): Float {
+        if (remainingMeters <= 0) return 1f
+        val baseline = maxOf(initialStepMeters, remainingMeters, 150)
+        val fraction = 1f - (remainingMeters.toFloat() / baseline.toFloat())
+        return fraction.coerceIn(0.05f, 1f)
+    }
+}
+
+/**
+ * Computes speed-based auto-zoom targets with EMA speed smoothing, turn anticipation,
+ * jitter suppression, and immediate pause on manual zoom/pan until recenter.
+ */
+class SpeedAutoZoomController {
+
+    companion object {
+        const val MIN_ZOOM: Double = 12.4
+        const val MAX_ZOOM: Double = 17.6
+        const val TURN_ANTICIPATION_METERS: Int = 563 // ~0.35 mi
+        const val MIN_ZOOM_DELTA: Double = 0.12
+        const val MIN_UPDATE_INTERVAL_MS: Long = 900L
+
+        /**
+         * Piecewise-linear speed-to-zoom curve:
+         *  0–12 mph  -> 17.2 (tight neighborhood/parking detail)
+         *  30 mph    -> 16.0 (urban street)
+         *  50 mph    -> 14.8 (arterial)
+         *  70 mph    -> 13.6 (highway)
+         *  90+ mph   -> 12.6 (fast interstate horizon)
+         */
+        fun targetZoomForSpeed(
+            speedMph: Double,
+            distanceToNextTurnMeters: Int? = null
+        ): Double {
+            val clampedSpeed = speedMph.coerceIn(0.0, 120.0)
+            val baseZoom = when {
+                clampedSpeed <= 12.0 -> 17.2
+                clampedSpeed <= 30.0 -> lerp(17.2, 16.0, (clampedSpeed - 12.0) / 18.0)
+                clampedSpeed <= 50.0 -> lerp(16.0, 14.8, (clampedSpeed - 30.0) / 20.0)
+                clampedSpeed <= 70.0 -> lerp(14.8, 13.6, (clampedSpeed - 50.0) / 20.0)
+                clampedSpeed <= 90.0 -> lerp(13.6, 12.6, (clampedSpeed - 70.0) / 20.0)
+                else -> 12.6
+            }
+            val turnBoost = if (distanceToNextTurnMeters != null && distanceToNextTurnMeters in 1..TURN_ANTICIPATION_METERS) {
+                val closeness = 1.0 - (distanceToNextTurnMeters.toDouble() / TURN_ANTICIPATION_METERS.toDouble())
+                (0.95 * closeness).coerceIn(0.0, 0.95)
+            } else {
+                0.0
+            }
+            return (baseZoom + turnBoost).coerceIn(MIN_ZOOM, MAX_ZOOM)
+        }
+
+        private fun lerp(start: Double, end: Double, t: Double): Double {
+            val f = t.coerceIn(0.0, 1.0)
+            return start + (end - start) * f
+        }
+    }
+
+    private var smoothedSpeedMph: Double? = null
+    private var lastAppliedZoom: Double? = null
+    private var lastAppliedAtMs: Long = 0L
+
+    var isPausedByUser: Boolean = false
+        private set
+
+    fun pauseForManualZoom() {
+        isPausedByUser = true
+    }
+
+    fun resumeAutoZoom() {
+        isPausedByUser = false
+        lastAppliedAtMs = 0L
+    }
+
+    fun reset() {
+        smoothedSpeedMph = null
+        lastAppliedZoom = null
+        lastAppliedAtMs = 0L
+        isPausedByUser = false
+    }
+
+    /**
+     * Returns the next zoom level to apply, or null if paused, disabled, or within jitter threshold.
+     */
+    fun computeNextZoom(
+        rawSpeedMph: Double,
+        enabled: Boolean,
+        distanceToNextTurnMeters: Int? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        force: Boolean = false
+    ): Double? {
+        if (!enabled) return null
+        if (isPausedByUser && !force) return null
+
+        val speed = rawSpeedMph.coerceIn(0.0, 140.0)
+        val prevSmoothed = smoothedSpeedMph
+        val nextSmoothed = if (prevSmoothed == null || force) {
+            speed
+        } else {
+            prevSmoothed * 0.72 + speed * 0.28
+        }
+        smoothedSpeedMph = nextSmoothed
+
+        val target = targetZoomForSpeed(nextSmoothed, distanceToNextTurnMeters)
+        val prevZoom = lastAppliedZoom
+        if (!force && prevZoom != null) {
+            if (abs(target - prevZoom) < MIN_ZOOM_DELTA) return null
+            if ((nowMs - lastAppliedAtMs) < MIN_UPDATE_INTERVAL_MS) return null
+        }
+
+        lastAppliedZoom = target
+        lastAppliedAtMs = nowMs
+        return target
+    }
+}
+
+/**
+ * Stabilizes remaining ETA seconds so instantaneous GPS speed spikes or red-light stops
+ * never cause erratic ETA swings, and enforces the rule that "0 min" is NEVER shown
+ * until the vehicle is within 500 feet (152.4 meters) of the destination.
+ */
+class EtaStabilizer {
+
+    companion object {
+        const val FIVE_HUNDRED_FEET_METERS: Double = 152.4
+        const val MIN_SECONDS_OUTSIDE_500_FT: Int = 60
+
+        fun clampRemainingSeconds(remainingSeconds: Int, remainingMeters: Double): Int {
+            val nonNegative = remainingSeconds.coerceAtLeast(0)
+            return if (remainingMeters > FIVE_HUNDRED_FEET_METERS) {
+                nonNegative.coerceAtLeast(MIN_SECONDS_OUTSIDE_500_FT)
+            } else {
+                nonNegative
+            }
+        }
+
+        fun formatRemainingMinutes(remainingSeconds: Int, remainingMeters: Int): String {
+            val clampedSec = clampRemainingSeconds(remainingSeconds, remainingMeters.toDouble())
+            if (remainingMeters <= FIVE_HUNDRED_FEET_METERS) {
+                return if (clampedSec < 30) "0 min" else "1 min"
+            }
+            val mins = ((clampedSec + 30) / 60).coerceAtLeast(1)
+            return if (mins >= 60) {
+                "${mins / 60}h ${mins % 60}m"
+            } else {
+                "$mins min"
+            }
+        }
+    }
+
+    private var smoothedSpeedMps: Double? = null
+    private var lastEstimatedSeconds: Int? = null
+
+    fun reset() {
+        smoothedSpeedMps = null
+        lastEstimatedSeconds = null
+    }
+
+    /**
+     * Blends TomTom's routed remaining duration (scaled by remaining route distance ratio)
+     * with an EMA-smoothed vehicle speed estimate, preventing erratic jumps and guaranteeing
+     * >= 60 seconds whenever remainingMeters > 152.4 m (500 ft).
+     */
+    fun estimateRemainingSeconds(
+        remainingMeters: Double,
+        totalRouteDistanceMeters: Int,
+        totalRouteDurationSeconds: Int,
+        instantaneousSpeedMps: Double?
+    ): Int {
+        val safeRemaining = remainingMeters.coerceAtLeast(0.0)
+        if (safeRemaining <= 25.0) {
+            lastEstimatedSeconds = 0
+            return 0
+        }
+
+        // Baseline from TomTom's routed duration scaled proportionally by remaining distance
+        val routeAverageSpeedMps = if (totalRouteDistanceMeters > 0 && totalRouteDurationSeconds > 0) {
+            (totalRouteDistanceMeters.toDouble() / totalRouteDurationSeconds.toDouble()).coerceIn(4.0, 38.0)
+        } else {
+            13.4 // ~30 mph fallback
+        }
+        val routedRemainingSec = safeRemaining / routeAverageSpeedMps
+
+        // Update EMA speed only when vehicle is actually moving (> 2.2 m/s ~ 5 mph)
+        val rawSpeed = instantaneousSpeedMps?.takeIf { it.isFinite() && it >= 2.2 }
+        if (rawSpeed != null) {
+            val clampedRaw = rawSpeed.coerceIn(2.2, 45.0)
+            val prev = smoothedSpeedMps
+            smoothedSpeedMps = if (prev == null) clampedRaw else (prev * 0.80 + clampedRaw * 0.20)
+        }
+
+        val blendedSec = if (smoothedSpeedMps != null && safeRemaining > 0.0) {
+            val liveSpeedSec = safeRemaining / smoothedSpeedMps!!
+            // Anchor 70% to TomTom's traffic-aware route duration, 30% to smoothed vehicle pace
+            routedRemainingSec * 0.70 + liveSpeedSec * 0.30
+        } else {
+            routedRemainingSec
+        }
+
+        val prevSec = lastEstimatedSeconds
+        val smoothedSec = if (prevSec != null && prevSec > 0) {
+            // Rate-limit changes per GPS tick to eliminate flickering
+            val target = blendedSec.roundToInt()
+            val maxStep = maxOf(20, (prevSec * 0.15).roundToInt())
+            target.coerceIn(prevSec - maxStep, prevSec + maxStep)
+        } else {
+            blendedSec.roundToInt()
+        }
+
+        val clamped = clampRemainingSeconds(smoothedSec, safeRemaining)
+        lastEstimatedSeconds = clamped
+        return clamped
+    }
+}
+
+enum class DrivingEnvironmentMode(val displayName: String, val shortCode: String) {
+    HIGHWAY("Highway Mode", "HWY"),
+    CITY("City Mode", "CITY")
+}
+
+data class DrivingEnvironmentProfile(
+    val mode: DrivingEnvironmentMode,
+    val recommendedLookaheadMiles: Double,
+    val recommendedAlertThresholdMiles: Double,
+    val recommendedCorridorWidthMeters: Double,
+    val recommendedSabrePollSec: Int,
+    val reason: String
+)
+
+/**
+ * Classifies driving environment as HIGHWAY or CITY based primarily on location/road metadata
+ * (TomTom Reverse Geocode roadUse tags, highway route shields/street names, posted speed limit),
+ * falling back to vehicle speed when road metadata is unavailable, with dwell hysteresis so
+ * momentary highway traffic slowdowns do not prematurely switch into City Mode.
+ */
+class LocationDrivingModeClassifier(
+    initialMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY
+) {
+    companion object {
+        const val HIGHWAY_TO_CITY_DWELL_MS: Long = 10_000L
+        const val CITY_TO_HIGHWAY_DWELL_MS: Long = 3_000L
+
+        private val HIGHWAY_ROAD_USE_TAGS = setOf(
+            "limitedaccess",
+            "motorway",
+            "highway",
+            "freeway",
+            "expressway",
+            "ramp"
+        )
+
+        private val CITY_ROAD_USE_TAGS = setOf(
+            "localstreet",
+            "neighborhood",
+            "minorlocal",
+            "residential",
+            "terminal"
+        )
+
+        private val HIGHWAY_NAME_REGEX = Regex(
+            pattern = """(^|\b)(I-\d+|US-\d+|SR-\d+|RT\s*\d+|ROUTE\s+\d+|INTERSTATE|FREEWAY|FWY|HIGHWAY|HWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|MOTORWAY|TOLLWAY)(\b|$)""",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        fun inferInstantCandidate(
+            roadName: String?,
+            roadUseTags: List<String>,
+            speedLimitMph: Int?,
+            speedMph: Double
+        ): Pair<DrivingEnvironmentMode, String>? {
+            val normalizedTags = roadUseTags.map { it.trim().lowercase() }
+            if (normalizedTags.any { tag -> HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                return DrivingEnvironmentMode.HIGHWAY to "Limited-access road"
+            }
+            if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                return DrivingEnvironmentMode.CITY to "Local city street"
+            }
+
+            val cleanedName = roadName?.trim().orEmpty()
+            if (cleanedName.isNotEmpty() && HIGHWAY_NAME_REGEX.containsMatchIn(cleanedName)) {
+                return DrivingEnvironmentMode.HIGHWAY to "Highway route ($cleanedName)"
+            }
+
+            if (speedLimitMph != null && speedLimitMph > 0) {
+                return when {
+                    speedLimitMph >= 55 -> DrivingEnvironmentMode.HIGHWAY to "Posted $speedLimitMph mph highway"
+                    speedLimitMph <= 45 -> DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
+                    else -> null
+                }
+            }
+
+            return when {
+                speedMph >= 55.0 -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
+                speedMph in 1.0..35.0 -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+                else -> null
+            }
+        }
+
+        fun profileFor(mode: DrivingEnvironmentMode, reason: String): DrivingEnvironmentProfile {
+            return when (mode) {
+                DrivingEnvironmentMode.HIGHWAY -> DrivingEnvironmentProfile(
+                    mode = DrivingEnvironmentMode.HIGHWAY,
+                    recommendedLookaheadMiles = 6.0,
+                    recommendedAlertThresholdMiles = 1.5,
+                    recommendedCorridorWidthMeters = 45.0,
+                    recommendedSabrePollSec = 15,
+                    reason = reason
+                )
+                DrivingEnvironmentMode.CITY -> DrivingEnvironmentProfile(
+                    mode = DrivingEnvironmentMode.CITY,
+                    recommendedLookaheadMiles = 2.5,
+                    recommendedAlertThresholdMiles = 0.8,
+                    recommendedCorridorWidthMeters = 32.0,
+                    recommendedSabrePollSec = 25,
+                    reason = reason
+                )
+            }
+        }
+    }
+
+    var currentMode: DrivingEnvironmentMode = initialMode
+        private set
+
+    var lastReason: String = if (initialMode == DrivingEnvironmentMode.HIGHWAY) "Highway road" else "City road"
+        private set
+
+    private var pendingMode: DrivingEnvironmentMode? = null
+    private var pendingSinceMs: Long = 0L
+
+    fun evaluate(
+        roadName: String?,
+        roadUseTags: List<String>,
+        speedLimitMph: Int?,
+        speedMph: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): DrivingEnvironmentProfile {
+        val candidatePair = inferInstantCandidate(roadName, roadUseTags, speedLimitMph, speedMph)
+        if (candidatePair == null) {
+            pendingMode = null
+            return profileFor(currentMode, lastReason)
+        }
+
+        val (candidate, reason) = candidatePair
+        if (candidate == currentMode) {
+            pendingMode = null
+            lastReason = reason
+            return profileFor(currentMode, lastReason)
+        }
+
+        // Strong explicit road-tag or highway shield switches faster than speed-only signals
+        val hasExplicitRoadMetadata = roadUseTags.isNotEmpty() ||
+            (!roadName.isNullOrBlank() && HIGHWAY_NAME_REGEX.containsMatchIn(roadName))
+        val requiredDwellMs = when {
+            candidate == DrivingEnvironmentMode.HIGHWAY -> if (hasExplicitRoadMetadata) 0L else CITY_TO_HIGHWAY_DWELL_MS
+            else -> if (hasExplicitRoadMetadata && speedMph < 45.0) 2_500L else HIGHWAY_TO_CITY_DWELL_MS
+        }
+
+        if (pendingMode != candidate) {
+            pendingMode = candidate
+            pendingSinceMs = nowMs
+            if (requiredDwellMs > 0L) {
+                return profileFor(currentMode, lastReason)
+            }
+        }
+
+        if ((nowMs - pendingSinceMs) >= requiredDwellMs) {
+            currentMode = candidate
+            lastReason = reason
+            pendingMode = null
+        }
+
+        return profileFor(currentMode, lastReason)
+    }
+
+    fun reset(mode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY) {
+        currentMode = mode
+        lastReason = if (mode == DrivingEnvironmentMode.HIGHWAY) "Highway road" else "City road"
+        pendingMode = null
+        pendingSinceMs = 0L
+    }
+}
+
+/**
+ * Central voice alert gating policy:
+ * - Speed threshold suppression (at or below speedLimit + margin%, defaulting to 30 mph if unavailable)
+ * - Direction/behind-vehicle filtering for road alerts & hotspots
+ * - Rear radar policy: preserves Rear Ka, Laser, MRCD, and POP voice alerts while suppressing rear K/X chatter
+ */
+object VoiceAlertPolicy {
+
+    const val DEFAULT_UNKNOWN_SPEED_LIMIT_MPH: Int = 30
+    const val DEFAULT_MARGIN_PERCENT: Int = 3
+    const val MIN_MARGIN_PERCENT: Int = -15
+    const val MAX_MARGIN_PERCENT: Int = 25
+    const val MAX_MUTE_DURATION_MS: Long = 30_000L
+
+    fun effectiveVoiceThresholdMph(speedLimitMph: Int?, marginPercent: Int): Double {
+        val baseLimit = speedLimitMph?.takeIf { it > 0 } ?: DEFAULT_UNKNOWN_SPEED_LIMIT_MPH
+        val clampedMargin = marginPercent.coerceIn(MIN_MARGIN_PERCENT, MAX_MARGIN_PERCENT)
+        return baseLimit.toDouble() * (1.0 + clampedMargin / 100.0)
+    }
+
+    fun shouldSuppressVoiceForSpeed(
+        currentSpeedMph: Double,
+        speedLimitMph: Int?,
+        settings: RadarHudSettings
+    ): Boolean {
+        if (!settings.speedThresholdSuppressionEnabled) return false
+        val threshold = effectiveVoiceThresholdMph(speedLimitMph, settings.speedThresholdMarginPercent)
+        return currentSpeedMph <= threshold
+    }
+
+    fun formatSpeedSuppressionReason(speedLimitMph: Int?, marginPercent: Int): String {
+        val threshold = effectiveVoiceThresholdMph(speedLimitMph, marginPercent)
+        val sign = if (marginPercent >= 0) "+$marginPercent%" else "$marginPercent%"
+        val limitTag = speedLimitMph?.takeIf { it > 0 }?.let { "$it mph" } ?: "${DEFAULT_UNKNOWN_SPEED_LIMIT_MPH} mph default"
+        return "Quiet <= ${threshold.roundToInt()} mph ($limitTag $sign)"
+    }
+
+    /**
+     * Keeps Rear Uniden R8 Ka, Laser, MRCD, and POP voice alerts active per user preference,
+     * while silencing Rear K and X band chatter.
+     */
+    fun shouldSuppressRearRadarVoice(alert: UnidenAlert): Boolean {
+        if (alert.direction != RadarDirection.REAR) return false
+        return when (alert.band) {
+            RadarBand.KA, RadarBand.LASER, RadarBand.MRCD, RadarBand.POP -> false
+            RadarBand.K, RadarBand.X, RadarBand.UNKNOWN -> true
+        }
+    }
+
+    /**
+     * Checks whether a target coordinate lies strictly ahead of the vehicle's current heading
+     * (within ±maxHalfAngleDeg and at least minForwardMeters away).
+     */
+    fun isPointAheadOfVehicle(
+        carLat: Double,
+        carLng: Double,
+        bearingDeg: Double,
+        targetLat: Double,
+        targetLng: Double,
+        maxHalfAngleDeg: Double = 75.0,
+        minForwardMeters: Double = 20.0
+    ): Boolean {
+        val distMeters = haversineMeters(carLat, carLng, targetLat, targetLng)
+        if (distMeters < minForwardMeters) return false
+        val bearingToTarget = initialBearingDegrees(carLat, carLng, targetLat, targetLng)
+        val delta = angularDeltaDegrees(bearingDeg, bearingToTarget)
+        return delta <= maxHalfAngleDeg
+    }
+
+    fun angularDeltaDegrees(a: Double, b: Double): Double {
+        var diff = ((b - a) % 360.0 + 360.0) % 360.0
+        if (diff > 180.0) diff = 360.0 - diff
+        return diff
+    }
+
+    fun initialBearingDegrees(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val rLat1 = Math.toRadians(lat1)
+        val rLat2 = Math.toRadians(lat2)
+        val dLng = Math.toRadians(lng2 - lng1)
+        val y = sin(dLng) * cos(rLat2)
+        val x = cos(rLat1) * sin(rLat2) - sin(rLat1) * cos(rLat2) * cos(dLng)
+        return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+    }
+
+    fun haversineMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val r = 6371000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLng = Math.toRadians(lng2 - lng1)
+        val a = sin(dLat / 2.0) * sin(dLat / 2.0) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLng / 2.0) * sin(dLng / 2.0)
+        val c = 2.0 * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+        return r * c
+    }
+}
+
+/**
+ * Tracks closest approach to road/hotspot alerts and latches them as "passed" once the vehicle
+ * moves past them so they never re-trigger voice announcements behind the vehicle.
+ */
+class PassedAlertTracker {
+
+    private data class AlertApproachState(
+        var minDistanceMeters: Double,
+        var passedAtMs: Long? = null,
+        var lastSeenMs: Long
+    )
+
+    private val tracked = LinkedHashMap<String, AlertApproachState>()
+
+    companion object {
+        const val PASS_CLOSE_THRESHOLD_METERS: Double = 70.0
+        const val PASS_RECEDE_DELTA_METERS: Double = 25.0
+        const val RETENTION_MS: Long = 300_000L // 5 minutes
+    }
+
+    @Synchronized
+    fun updateAndCheckPassed(
+        alertId: String,
+        distanceMeters: Double,
+        isAhead: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        prune(nowMs)
+        val existing = tracked[alertId]
+        if (existing == null) {
+            val state = AlertApproachState(
+                minDistanceMeters = distanceMeters,
+                passedAtMs = if (!isAhead) nowMs else null,
+                lastSeenMs = nowMs
+            )
+            tracked[alertId] = state
+            return state.passedAtMs != null
+        }
+
+        existing.lastSeenMs = nowMs
+        if (existing.passedAtMs != null) return true
+
+        if (distanceMeters < existing.minDistanceMeters) {
+            existing.minDistanceMeters = distanceMeters
+        }
+
+        val recededAfterClosePass = existing.minDistanceMeters <= PASS_CLOSE_THRESHOLD_METERS &&
+            (distanceMeters - existing.minDistanceMeters) >= PASS_RECEDE_DELTA_METERS
+
+        if (!isAhead || recededAfterClosePass) {
+            existing.passedAtMs = nowMs
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun isMarkedPassed(alertId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        prune(nowMs)
+        return tracked[alertId]?.passedAtMs != null
+    }
+
+    @Synchronized
+    fun clear() {
+        tracked.clear()
+    }
+
+    private fun prune(nowMs: Long) {
+        val iterator = tracked.entries.iterator()
+        while (iterator.hasNext()) {
+            if ((nowMs - iterator.next().value.lastSeenMs) > RETENTION_MS) {
+                iterator.remove()
+            }
+        }
+    }
+}

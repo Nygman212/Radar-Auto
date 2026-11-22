@@ -93,6 +93,44 @@ object AheadFilter {
         return FilterResult(emptyList(), FilterMode.CRUISE_CONE)
     }
 
+    /**
+     * Projects [point] onto [route] and returns Pair(cumulativeDistanceAlongRouteMeters, lateralMeters),
+     * or null if route has fewer than 2 points.
+     */
+    fun projectOntoRoute(
+        point: LatLngPoint,
+        route: List<LatLngPoint>
+    ): Pair<Double, Double>? {
+        if (route.size < 2) return null
+        var bestLateral = Double.MAX_VALUE
+        var bestProgress = 0.0
+        var cumMeters = 0.0
+        for (i in 0 until route.size - 1) {
+            val segLen = haversineMeters(route[i], route[i + 1])
+            val (perpDist, t) = pointToSegmentMeters(point, route[i], route[i + 1])
+            if (perpDist < bestLateral) {
+                bestLateral = perpDist
+                bestProgress = cumMeters + t * segLen
+            }
+            cumMeters += segLen
+        }
+        return bestProgress to bestLateral
+    }
+
+    /**
+     * Returns signed distance ahead along [route] from [carPt] to [targetPt], or null if route < 2 pts.
+     * Negative values mean [targetPt] is behind [carPt] along the route.
+     */
+    fun signedRouteAheadMeters(
+        carPt: LatLngPoint,
+        targetPt: LatLngPoint,
+        route: List<LatLngPoint>
+    ): Pair<Double, Double>? {
+        val (carProgress, _) = projectOntoRoute(carPt, route) ?: return null
+        val (targetProgress, targetLateral) = projectOntoRoute(targetPt, route) ?: return null
+        return (targetProgress - carProgress) to targetLateral
+    }
+
     private fun filterAlongRoute(
         carPt: LatLngPoint,
         route: List<LatLngPoint>,
@@ -100,36 +138,44 @@ object AheadFilter {
         maxCorridorMeters: Double,
         maxLookaheadMeters: Double
     ): List<RoadAlert> {
-        val startIdx = route.indices.minByOrNull { i ->
-            haversineMeters(carPt, route[i])
-        } ?: return emptyList()
+        if (route.size < 2) return emptyList()
 
-        val forwardPoints = route.subList(startIdx, route.size)
-        if (forwardPoints.size < 2) return emptyList()
+        val cumDist = DoubleArray(route.size)
+        for (i in 1 until route.size) {
+            cumDist[i] = cumDist[i - 1] + haversineMeters(route[i - 1], route[i])
+        }
 
-        val cumDist = DoubleArray(forwardPoints.size)
-        for (i in 1 until forwardPoints.size) {
-            cumDist[i] = cumDist[i - 1] + haversineMeters(forwardPoints[i - 1], forwardPoints[i])
+        // Exact vehicle progress along the route polyline (eliminates same-segment behind-car leakage)
+        var bestCarLateral = Double.MAX_VALUE
+        var carProgressMeters = 0.0
+        for (i in 0 until route.size - 1) {
+            val (perp, t) = pointToSegmentMeters(carPt, route[i], route[i + 1])
+            if (perp < bestCarLateral) {
+                bestCarLateral = perp
+                val segLen = cumDist[i + 1] - cumDist[i]
+                carProgressMeters = cumDist[i] + t * segLen
+            }
         }
 
         return alerts.mapNotNull { alert ->
             val pt = LatLngPoint(alert.lat, alert.lng)
             var bestLateral = Double.MAX_VALUE
-            var bestAheadDist = -1.0
+            var bestAlertProgress = -1.0
 
-            for (i in 0 until forwardPoints.size - 1) {
-                if (cumDist[i] > maxLookaheadMeters) break
-                val (perpDist, t) = pointToSegmentMeters(pt, forwardPoints[i], forwardPoints[i + 1])
+            for (i in 0 until route.size - 1) {
+                val (perpDist, t) = pointToSegmentMeters(pt, route[i], route[i + 1])
                 if (perpDist < bestLateral) {
                     bestLateral = perpDist
                     val segLen = cumDist[i + 1] - cumDist[i]
-                    bestAheadDist = cumDist[i] + t * segLen
+                    bestAlertProgress = cumDist[i] + t * segLen
                 }
             }
 
-            if (bestLateral <= maxCorridorMeters && bestAheadDist in 0.0..maxLookaheadMeters) {
+            val signedAhead = bestAlertProgress - carProgressMeters
+            // Strictly ahead along route (>= 20m forward) so behind/passed alerts are excluded
+            if (bestLateral <= maxCorridorMeters && signedAhead in 20.0..maxLookaheadMeters) {
                 alert.copy(
-                    distanceMiles = bestAheadDist / METERS_PER_MILE,
+                    distanceMiles = signedAhead / METERS_PER_MILE,
                     lateralMeters = bestLateral
                 )
             } else {
@@ -147,7 +193,7 @@ object AheadFilter {
         return alerts.mapNotNull { alert ->
             val alertPt = LatLngPoint(alert.lat, alert.lng)
             val dist = haversineMeters(carPt, alertPt)
-            if (dist > maxLookaheadMeters) return@mapNotNull null
+            if (dist < 20.0 || dist > maxLookaheadMeters) return@mapNotNull null
 
             val bearingToAlert = bearingDegrees(carPt, alertPt)
             val angleDiff = abs(((bearingToAlert - bearingDeg + 540.0) % 360.0) - 180.0)

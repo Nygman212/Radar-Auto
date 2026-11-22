@@ -1,0 +1,900 @@
+package com.example.phone
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ReportProblem
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.state.ActiveTripTelemetry
+import com.example.state.CrowdVoteType
+import com.example.state.FilterMode
+import com.example.state.HeatMapCluster
+import com.example.state.RoadAlert
+import com.example.state.SabreAlertType
+import com.example.state.ThreatSummaryStatus
+import com.example.state.TripSummary
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RadarTheme
+import java.util.Locale
+
+@Composable
+internal fun RouteAndTripCombinedCard(
+    destinationName: String?,
+    instruction: String?,
+    roadName: String?,
+    distanceMeters: Int?,
+    trip: ActiveTripTelemetry,
+    latestSavedTrip: TripSummary?,
+    onOpenRoute: () -> Unit,
+    onStopGuidance: () -> Unit,
+    onSaveTrip: () -> Unit
+) {
+    val tc = RadarTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = tc.accentContainer,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (destinationName != null) Icons.Default.Navigation else Icons.Default.DirectionsCar,
+                                contentDescription = null,
+                                tint = tc.onAccentContainer
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = destinationName ?: "Cruise Mode Active",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val subtitle = when {
+                            instruction != null && distanceMeters != null ->
+                                "${formatMetersShort(distanceMeters)} • $instruction"
+                            destinationName != null -> "Calculating TurnByTurn route..."
+                            else -> "Monitoring ahead cone without active destination"
+                        }
+                        Text(
+                            text = if (!roadName.isNullOrBlank()) "$subtitle ($roadName)" else subtitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tc.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                if (destinationName != null) {
+                    OutlinedButton(
+                        onClick = onStopGuidance,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("stop_guidance_button")
+                    ) {
+                        Text("Stop")
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onOpenRoute,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("open_route_button")
+                    ) {
+                        Text("Route")
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = tc.divider)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TripStatColumn(
+                    label = "DISTANCE",
+                    value = String.format(Locale.US, "%.1f mi", trip.distanceMiles)
+                )
+                TripStatColumn(
+                    label = "AVG SPD",
+                    value = "${trip.averageSpeedMph.toInt()} mph"
+                )
+                TripStatColumn(
+                    label = "ALERTS",
+                    value = "${trip.totalAlerts} (${trip.radarAlertsCount} R8)"
+                )
+                if (trip.isActive) {
+                    OutlinedButton(
+                        onClick = onSaveTrip,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("save_trip_button")
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Save")
+                    }
+                }
+            }
+
+            if (latestSavedTrip != null) {
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "Last saved: %.1f mi • Avg %d mph • %d alerts",
+                        latestSavedTrip.distanceMiles,
+                        latestSavedTrip.averageSpeedMph.toInt(),
+                        latestSavedTrip.totalAlerts
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tc.textMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TripStatColumn(label: String, value: String) {
+    val tc = RadarTheme.colors
+    Column {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tc.textMuted
+        )
+        Text(
+            text = value,
+            fontFamily = MonoFontFamily,
+            fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.titleMedium,
+            color = tc.accent
+        )
+    }
+}
+
+@Composable
+internal fun AiIntelligenceHubCard(
+    recentAlertsCount: Int,
+    threatStatus: ThreatSummaryStatus,
+    briefState: AiBriefUiState,
+    onSummarizeR8: () -> Unit,
+    onGenerateBrief: () -> Unit,
+    onSpeak: (String) -> Unit
+) {
+    val tc = RadarTheme.colors
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            1.dp,
+            if (selectedTab == 0) tc.warningAccent.copy(alpha = 0.4f) else tc.accent.copy(alpha = 0.4f)
+        ),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (selectedTab == 0) tc.warningAccent else tc.accent
+                    )
+                    Text(
+                        text = "AI Threat Intelligence",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+
+                // Segmented switcher between R8 Threat Triage and Full Drive Brief
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(tc.cardElevated)
+                        .border(1.dp, tc.outline, RoundedCornerShape(10.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SegmentTabPill(
+                        text = "R8 Triage",
+                        selected = selectedTab == 0,
+                        accent = tc.warningAccent,
+                        onClick = { selectedTab = 0 }
+                    )
+                    SegmentTabPill(
+                        text = "Drive Brief",
+                        selected = selectedTab == 1,
+                        accent = tc.accent,
+                        onClick = { selectedTab = 1 }
+                    )
+                }
+            }
+
+            if (selectedTab == 0) {
+                R8ThreatSection(
+                    recentAlertsCount = recentAlertsCount,
+                    status = threatStatus,
+                    onSummarizeAndSpeak = onSummarizeR8,
+                    onSpeakAgain = onSpeak
+                )
+            } else {
+                DriveBriefSection(
+                    state = briefState,
+                    onGenerateBrief = onGenerateBrief,
+                    onSpeakBrief = onSpeak
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SegmentTabPill(
+    text: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    val tc = RadarTheme.colors
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) accent.copy(alpha = 0.18f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) accent else tc.textSecondary
+        )
+    }
+}
+
+@Composable
+private fun R8ThreatSection(
+    recentAlertsCount: Int,
+    status: ThreatSummaryStatus,
+    onSummarizeAndSpeak: () -> Unit,
+    onSpeakAgain: (String) -> Unit
+) {
+    val tc = RadarTheme.colors
+    val isAnalyzing = status is ThreatSummaryStatus.Analyzing
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (recentAlertsCount == 0) "No recent R8 hits buffered"
+                else "$recentAlertsCount recent R8 telemetry event(s)",
+                style = MaterialTheme.typography.labelSmall,
+                color = tc.textSecondary
+            )
+            FilledTonalButton(
+                onClick = onSummarizeAndSpeak,
+                enabled = !isAnalyzing,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("r8_threat_summary_button"),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = tc.warningBg,
+                    contentColor = tc.onWarning
+                )
+            ) {
+                Text(if (isAnalyzing) "Analyzing..." else "Summarize TTS")
+            }
+        }
+
+        when (status) {
+            ThreatSummaryStatus.Idle -> {
+                Text(
+                    text = "Evaluates recent Uniden R8 band, frequency, direction, and signal strength telemetry and reads the threat level via TTS.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tc.textSecondary
+                )
+            }
+            is ThreatSummaryStatus.Analyzing -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = tc.warningAccent)
+                    Text(
+                        text = "Analyzing ${status.alertsCount} recent R8 telemetry event(s)...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tc.textSecondary
+                    )
+                }
+            }
+            is ThreatSummaryStatus.Error -> {
+                HighContrastWarningBanner(
+                    title = "Threat Summary Unavailable",
+                    message = status.message,
+                    isDanger = true,
+                    icon = Icons.Default.ErrorOutline
+                )
+            }
+            is ThreatSummaryStatus.Ready -> {
+                val summary = status.summary
+                val (badgeBg, badgeFg) = when (summary.threatLevel.uppercase()) {
+                    "CRITICAL", "HIGH" -> tc.dangerBg to tc.onDanger
+                    "ELEVATED" -> tc.warningBg to tc.onWarning
+                    else -> tc.successBg to tc.onSuccess
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SolidStatusBadge(
+                        text = summary.threatLevel.uppercase(),
+                        containerColor = badgeBg,
+                        contentColor = badgeFg
+                    )
+                    Text(
+                        text = summary.headline,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = summary.spokenSummary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tc.textSecondary
+                )
+                if (summary.recommendation.isNotBlank()) {
+                    Text(
+                        text = summary.recommendation,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tc.accent
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onSpeakAgain(summary.spokenSummary) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("speak_r8_threat_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = null,
+                        tint = tc.successAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Read Aloud")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DriveBriefSection(
+    state: AiBriefUiState,
+    onGenerateBrief: () -> Unit,
+    onSpeakBrief: (String) -> Unit
+) {
+    val tc = RadarTheme.colors
+    val isLoading = state is AiBriefUiState.Loading
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Live corridor & detector synthesis",
+                style = MaterialTheme.typography.labelSmall,
+                color = tc.textSecondary
+            )
+            FilledTonalButton(
+                onClick = onGenerateBrief,
+                enabled = !isLoading,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("generate_ai_brief_button"),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = tc.accentContainer,
+                    contentColor = tc.onAccentContainer
+                )
+            ) {
+                Text(if (state is AiBriefUiState.Success) "Refresh" else "Brief Me")
+            }
+        }
+
+        when (state) {
+            AiBriefUiState.Idle -> {
+                Text(
+                    text = "Synthesizes active Uniden R8 hits, ahead-on-my-road alerts, and active route status into a concise driver briefing.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tc.textSecondary
+                )
+            }
+            AiBriefUiState.Loading -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = tc.accent)
+                    Text(
+                        text = "Synthesizing live telemetry...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tc.textSecondary
+                    )
+                }
+            }
+            is AiBriefUiState.Error -> {
+                HighContrastWarningBanner(
+                    title = "Drive Brief Error",
+                    message = state.message,
+                    isDanger = true,
+                    icon = Icons.Default.ErrorOutline
+                )
+            }
+            is AiBriefUiState.Success -> {
+                val brief = state.brief
+                val (riskBg, riskFg) = when (brief.riskLevel.uppercase()) {
+                    "HIGH" -> tc.dangerBg to tc.onDanger
+                    "ELEVATED" -> tc.warningBg to tc.onWarning
+                    else -> tc.successBg to tc.onSuccess
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SolidStatusBadge(
+                        text = brief.riskLevel.uppercase(),
+                        containerColor = riskBg,
+                        contentColor = riskFg
+                    )
+                    Text(
+                        text = brief.headline,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (brief.briefing.isNotBlank()) {
+                    Text(
+                        text = brief.briefing,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tc.textSecondary
+                    )
+                }
+                if (brief.recommendedAction.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(tc.cardElevated)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = brief.recommendedAction,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                if (brief.speakableSummary.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { onSpeakBrief(brief.speakableSummary) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("speak_ai_brief_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = tc.successAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Speak")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AheadHeaderRow(
+    filterMode: FilterMode,
+    count: Int,
+    onPollNow: () -> Unit
+) {
+    val tc = RadarTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "${stringResource(R.string.ahead_alerts_title)} ($count)",
+                style = MaterialTheme.typography.titleLarge
+            )
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = tc.accentContainer
+            ) {
+                Text(
+                    text = filterMode.label.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tc.onAccentContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+        IconButton(
+            onClick = onPollNow,
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("poll_sabre_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = stringResource(R.string.poll_sabre_now),
+                tint = tc.accent
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ClearRoadEmptyState(filterMode: FilterMode) {
+    val tc = RadarTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = tc.successAccent.copy(alpha = 0.16f),
+                modifier = Modifier.size(52.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = tc.successAccent,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.no_alerts_ahead),
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = if (filterMode == FilterMode.NO_FIX) {
+                    "Start HUD service with Location permission to activate corridor & cone filtering."
+                } else {
+                    "Cross-street and opposite-direction reports are suppressed automatically."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = tc.textSecondary,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PredictiveHotspotBanner(
+    cluster: HeatMapCluster,
+    distanceMiles: Double,
+    mutedRemainingSec: Int = 0,
+    onTapToMute: (() -> Unit)? = null,
+    onOpenHeatMap: () -> Unit
+) {
+    val tc = RadarTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = tc.warningAccent.copy(alpha = 0.14f)),
+        border = BorderStroke(1.dp, if (mutedRemainingSec > 0) tc.dangerAccent else tc.warningAccent.copy(alpha = 0.65f)),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = { (onTapToMute ?: onOpenHeatMap).invoke() })
+            .testTag("predictive_hotspot_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "HISTORICAL HOTSPOT • ${String.format(Locale.US, "%.1f mi AHEAD", distanceMiles)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tc.warningAccent
+                    )
+                    if (mutedRemainingSec > 0) {
+                        SolidStatusBadge(
+                            text = "MUTED ${mutedRemainingSec}s",
+                            containerColor = tc.dangerBg,
+                            contentColor = tc.onDanger
+                        )
+                    }
+                }
+                val freq = cluster.dominantFrequencyGhz?.let { String.format(Locale.US, " %.2fG", it) }.orEmpty()
+                Text(
+                    text = "${cluster.dominantBand.displayName}$freq on ${cluster.roadName} (${cluster.encounterCount} hits)",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (cluster.dominantTags.isNotEmpty()) {
+                    Text(
+                        text = cluster.dominantTags.joinToString(" • ") { it.label },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tc.textSecondary
+                    )
+                }
+            }
+            Icon(
+                imageVector = if (mutedRemainingSec > 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.Default.Radar,
+                contentDescription = if (mutedRemainingSec > 0) "Hotspot muted" else "Tap to mute hotspot",
+                tint = if (mutedRemainingSec > 0) tc.dangerAccent else tc.warningAccent
+            )
+        }
+    }
+}
+
+@Composable
+internal fun RoadAlertItemCard(
+    alert: RoadAlert,
+    mutedRemainingSec: Int = 0,
+    onTapToMute: () -> Unit = {},
+    onVote: (CrowdVoteType) -> Unit = {}
+) {
+    val tc = RadarTheme.colors
+    val badgeColor = when {
+        mutedRemainingSec > 0 -> tc.textMuted
+        alert.type == SabreAlertType.POLICE || alert.type == SabreAlertType.SPEED_TRAP -> tc.accent
+        alert.type == SabreAlertType.ACCIDENT -> tc.dangerAccent
+        else -> tc.warningAccent
+    }
+    val icon = when (alert.type) {
+        SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> Icons.Default.Shield
+        SabreAlertType.ACCIDENT -> Icons.Default.ReportProblem
+        else -> Icons.Default.Warning
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, if (mutedRemainingSec > 0) tc.dangerAccent.copy(alpha = 0.65f) else badgeColor.copy(alpha = 0.35f)),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("road_alert_card_${alert.id}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onTapToMute)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = badgeColor.copy(alpha = 0.16f),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(icon, contentDescription = alert.label, tint = badgeColor)
+                        }
+                    }
+                    Column {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = alert.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = badgeColor
+                            )
+                            SolidStatusBadge(
+                                text = if (mutedRemainingSec > 0) "MUTED ${mutedRemainingSec}s" else "TAP MUTE",
+                                containerColor = if (mutedRemainingSec > 0) tc.dangerBg else tc.accentContainer,
+                                contentColor = if (mutedRemainingSec > 0) tc.onDanger else tc.onAccentContainer
+                            )
+                        }
+                        val detail = buildString {
+                            append(alert.description)
+                            if (alert.roadName.isNotBlank()) append(" • ${alert.roadName}")
+                        }
+                        Text(
+                            text = detail,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tc.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${alert.source} • ${alert.lateralMeters.toInt()}m offset • +${alert.confidenceThumbs}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tc.textMuted
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = String.format(Locale.US, "%.1f mi", alert.distanceMiles),
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "AHEAD",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tc.textMuted
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onVote(CrowdVoteType.CONFIRM) },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = tc.successAccent),
+                    border = BorderStroke(1.dp, tc.successAccent.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_alert_${alert.id}")
+                ) {
+                    Icon(Icons.Default.ThumbUp, contentDescription = null, tint = tc.successAccent, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Still There", style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = { onVote(CrowdVoteType.NOT_THERE) },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = tc.textSecondary),
+                    border = BorderStroke(1.dp, tc.outline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("dismiss_alert_${alert.id}")
+                ) {
+                    Icon(Icons.Default.ThumbDown, contentDescription = null, tint = tc.textSecondary, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Not There", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}

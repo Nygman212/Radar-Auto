@@ -270,7 +270,7 @@ class RadarHeatmapTileProvider(
                 hash = 31 * hash + e.id.hashCode()
                 hash = 31 * hash + e.lat.toBits().hashCode()
                 hash = 31 * hash + e.lng.toBits().hashCode()
-                hash = 31 * hash + e.peakBars
+                hash = 31 * hash + e.peakStrengthTen
                 hash = 31 * hash + e.band.ordinal
                 hash = 31 * hash + if (e.isInstantOn) 1 else 0
                 hash = 31 * hash + if (e.sabreCorroborated) 1 else 0
@@ -279,19 +279,40 @@ class RadarHeatmapTileProvider(
             return hash
         }
 
+        /**
+         * Computes a normalized unique-session weight pinned at the encounter's peak-signal GPS.
+         * Explicitly independent of [AlertEncounter.durationMs] and [AlertEncounter.telemetryTickCount]
+         * so dwelling at a traffic light never inflates heatmap intensity over a fast drive-by.
+         */
+        internal fun sessionWeightFor(enc: AlertEncounter): Float {
+            if (enc.isBsmFlagged || enc.isMovingFollowSource) return 0f
+            val bandBase = when (enc.band) {
+                com.example.state.RadarBand.LASER -> 1.25f
+                com.example.state.RadarBand.KA -> 1.15f
+                com.example.state.RadarBand.MRCD, com.example.state.RadarBand.POP -> 1.00f
+                com.example.state.RadarBand.K -> 0.80f
+                com.example.state.RadarBand.X, com.example.state.RadarBand.UNKNOWN -> 0.65f
+            }
+            val peakBonus = ((enc.peakStrengthTen.coerceIn(1, 10) - 3).coerceAtLeast(0)) * 0.03f
+            val threatBonus = (if (enc.isInstantOn) 0.10f else 0f) + (if (enc.sabreCorroborated) 0.10f else 0f)
+            return (bandBase + peakBonus + threatBonus).coerceIn(0.55f, 1.45f)
+        }
+
         private fun projectAndSort(encounters: List<AlertEncounter>): Array<ProjectedHeatPoint> {
             if (encounters.isEmpty()) return emptyArray()
+            val seenIds = HashSet<String>(encounters.size)
             val projected = ArrayList<ProjectedHeatPoint>(encounters.size)
             for (i in encounters.indices) {
                 val enc = encounters[i]
+                if (!seenIds.add(enc.id)) continue
+                if (enc.isBsmFlagged || enc.isMovingFollowSource) continue
                 if (!enc.lat.isFinite() || !enc.lng.isFinite() ||
                     enc.lat !in -90.0..90.0 || enc.lng !in -180.0..180.0
                 ) {
                     continue
                 }
                 val (wx, wy) = latLngToWorldFraction(enc.lat, enc.lng)
-                val weight = (enc.threatWeight.toFloat() / 3.5f).coerceIn(0.28f, 1.65f)
-                projected.add(ProjectedHeatPoint(wx = wx, wy = wy, weight = weight))
+                projected.add(ProjectedHeatPoint(wx = wx, wy = wy, weight = sessionWeightFor(enc)))
             }
             projected.sortBy { it.wx }
             return projected.toTypedArray()

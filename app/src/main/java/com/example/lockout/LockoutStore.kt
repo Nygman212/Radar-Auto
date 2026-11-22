@@ -3,7 +3,6 @@ package com.example.lockout
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.state.GeoLockoutRule
@@ -83,36 +82,11 @@ class LockoutStore(private val context: Context) {
         }
     }
 
+    /**
+     * Lightweight read-only stream retained solely for one-time migration from legacy DataStore
+     * lockouts into the permanent Room `auto_mute_zones` table.
+     */
     val lockoutsFlow: Flow<List<GeoLockoutRule>> = context.lockoutDataStore.data.map { prefs ->
         deserializeRules(prefs[Keys.LOCKOUTS_JSON])
-    }
-
-    suspend fun saveRule(rule: GeoLockoutRule) {
-        context.lockoutDataStore.edit { prefs ->
-            val current = deserializeRules(prefs[Keys.LOCKOUTS_JSON])
-            val updated = (listOf(rule) + current.filterNot { it.id == rule.id }).take(MAX_RULES)
-            prefs[Keys.LOCKOUTS_JSON] = serializeRules(updated)
-        }
-    }
-
-    suspend fun toggleRuleEnabled(ruleId: String) {
-        context.lockoutDataStore.edit { prefs ->
-            val current = deserializeRules(prefs[Keys.LOCKOUTS_JSON])
-            val updated = current.map { if (it.id == ruleId) it.copy(enabled = !it.enabled) else it }
-            prefs[Keys.LOCKOUTS_JSON] = serializeRules(updated)
-        }
-    }
-
-    suspend fun deleteRule(ruleId: String) {
-        context.lockoutDataStore.edit { prefs ->
-            val current = deserializeRules(prefs[Keys.LOCKOUTS_JSON])
-            prefs[Keys.LOCKOUTS_JSON] = serializeRules(current.filterNot { it.id == ruleId })
-        }
-    }
-
-    suspend fun clearAll() {
-        context.lockoutDataStore.edit { prefs ->
-            prefs.remove(Keys.LOCKOUTS_JSON)
-        }
     }
 }

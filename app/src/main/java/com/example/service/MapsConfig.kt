@@ -1,28 +1,28 @@
 package com.example.service
 
-import android.content.Context
 import com.example.BuildConfig
 
 /**
- * OpenMaps configuration integrating `BuildConfig.OPEN_MAPS_KEY` (from AI Studio Secrets)
- * with zero-key public OpenStreetMap, CartoDB, Photon geocoding, Nominatim fallback,
- * and OSRM / OpenRouteService turn-by-turn routing endpoints.
+ * Pure TomTom API configuration integrating `BuildConfig.TOMTOM_API_KEY` (from AI Studio Secrets)
+ * across TomTom Map Display, Orbis Traffic Flow & Incidents, Extended Routing, Matrix Routing v2,
+ * Search v2, EV Charging Availability, Traffic Incident Details v5, and Reverse Geocoding.
  */
 object MapsConfig {
 
-    const val PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
-    const val NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
-    const val OSRM_ROUTE_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
-    const val ORS_ROUTE_URL = "https://api.openrouteservice.org/v2/directions/driving-car/geojson"
-    const val GEOAPIFY_AUTOCOMPLETE_URL = "https://api.geoapify.com/v1/geocode/autocomplete"
-    const val MAPTILER_GEOCODE_BASE_URL = "https://api.maptiler.com/geocoding"
+    const val TOMTOM_MAP_TILE_BASE_URL = "https://api.tomtom.com/map/1/tile"
+    const val TOMTOM_ORBIS_TRAFFIC_FLOW_TILE_BASE_URL = "https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile"
+    const val TOMTOM_ORBIS_TRAFFIC_INCIDENTS_TILE_BASE_URL = "https://api.tomtom.com/maps/orbis/traffic/tile/incidents"
+    const val TOMTOM_ROUTING_BASE_URL = "https://api.tomtom.com/routing/1/calculateRoute"
+    const val TOMTOM_MATRIX_ROUTING_URL = "https://api.tomtom.com/routing/matrix/2"
+    const val TOMTOM_TRAFFIC_INCIDENTS_V5_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+    const val TOMTOM_SEARCH_BASE_URL = "https://api.tomtom.com/search/2"
     const val NEXRAD_TILE_BASE_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/"
 
     val USER_AGENT: String = "RadarHUD/${BuildConfig.VERSION_NAME} (${BuildConfig.APPLICATION_ID})"
 
-    fun openMapsApiKey(): String? = sanitizeApiKey(runCatching { BuildConfig.OPEN_MAPS_KEY }.getOrNull())
+    fun tomTomApiKey(): String? = sanitizeApiKey(runCatching { BuildConfig.TOMTOM_API_KEY }.getOrNull())
 
-    fun hasConfiguredOpenMapsKey(): Boolean = openMapsApiKey() != null
+    fun hasConfiguredTomTomKey(): Boolean = tomTomApiKey() != null
 
     internal fun sanitizeApiKey(rawKey: String?): String? {
         val trimmed = rawKey?.trim()?.trim('"', '\'').orEmpty()
@@ -35,8 +35,6 @@ object MapsConfig {
         }
         return trimmed
     }
-
-    fun isOpenMapsReady(@Suppress("UNUSED_PARAMETER") context: Context? = null): Boolean = true
 
     fun hasValidEndpointUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false

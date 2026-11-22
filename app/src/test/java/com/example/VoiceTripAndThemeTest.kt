@@ -78,8 +78,11 @@ class VoiceTripAndThemeTest {
             hourOfDay = 12
         )
         assertTrue(forcedDarkAtNoon.isDark)
-        assertEquals("CartoDarkMatter", MapThemeResolver.darkTileSource().name())
-        assertEquals("CartoVoyager", MapThemeResolver.lightTileSource().name())
+        val darkStack = MapThemeResolver.resolveTileStack(isDark = true, tomTomApiKeyOverride = "demo_key")
+        val lightStack = MapThemeResolver.resolveTileStack(isDark = false, tomTomApiKeyOverride = "demo_key")
+        assertEquals("TomTomBasicNight", darkStack.baseTileSource.name())
+        assertEquals("TomTomBasicMain", lightStack.baseTileSource.name())
+        assertTrue(MapThemeResolver.resolveTileStack(isDark = true, tomTomApiKeyOverride = null).requiresTomTomKey)
     }
 
     @Test

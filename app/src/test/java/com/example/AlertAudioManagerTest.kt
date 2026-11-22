@@ -32,7 +32,10 @@ class AlertAudioManagerTest {
             direction = RadarDirection.FRONT,
             isMuted = false
         )
-        assertEquals("Ka band 34.7 ahead", AlertAudioManager.formatRadarSpeech(kaAlert))
+        assertEquals(
+            "K A band, Stalker D S R, 34.7, ahead",
+            AlertAudioManager.formatRadarSpeech(kaAlert)
+        )
 
         val laserAlert = UnidenAlert(
             id = "laser_rear",
@@ -42,7 +45,7 @@ class AlertAudioManagerTest {
             direction = RadarDirection.REAR,
             isMuted = false
         )
-        assertEquals("Laser alert behind", AlertAudioManager.formatRadarSpeech(laserAlert))
+        assertEquals("Laser alert, behind", AlertAudioManager.formatRadarSpeech(laserAlert))
     }
 
     @Test

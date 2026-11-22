@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 rootProject.name = "RadarHUD"
 
 include(":app")
+include(":wear")

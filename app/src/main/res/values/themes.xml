@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar">
+    <style name="Theme.RadarHud" parent="android:Theme.DeviceDefault.NoActionBar">
         <item name="android:windowBackground">#080C14</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+
+    <!-- Backwards-compatible alias for any external theme reference -->
+    <style name="Theme.MyApplication" parent="Theme.RadarHud" />
 </resources>

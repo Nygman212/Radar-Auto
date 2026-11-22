@@ -2,10 +2,12 @@ package com.example
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.heatmap.HeatmapClusterEngine
@@ -246,29 +248,48 @@ class SabreHeatmapAndDiagnosticsTest {
 
         composeRule.onNodeWithText("Diagnostics").assertIsDisplayed()
         composeRule.onNodeWithText("1 MISSED").assertIsDisplayed()
-        composeRule.onNodeWithText("AA 55 01 01 06 00 00 87 8E").assertIsDisplayed()
+
+        // Scroll list to verify both matched RX and unmapped missed packet rows render in the hex stream
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_packet_row_102"))
         composeRule.onNodeWithText("DE AD BE EF").assertIsDisplayed()
         composeRule.onNodeWithText("MISSED").assertIsDisplayed()
 
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_packet_row_101"))
+        composeRule.onNodeWithText("AA 55 01 01 06 00 00 87 8E").assertIsDisplayed()
+
         // Filter to Unmapped / Missed only
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_filter_unmapped"))
         composeRule.onNodeWithTag("diagnostics_filter_unmapped").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_packet_row_102"))
         composeRule.onNodeWithText("DE AD BE EF").assertIsDisplayed()
         composeRule.onNodeWithText("AA 55 01 01 06 00 00 87 8E").assertDoesNotExist()
 
         // Back to All and search by hex
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_filter_all"))
         composeRule.onNodeWithTag("diagnostics_filter_all").performClick()
         composeRule.onNodeWithTag("diagnostics_search_input").performTextInput("87 8E")
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_packet_row_101"))
         composeRule.onNodeWithText("AA 55 01 01 06 00 00 87 8E").assertIsDisplayed()
         composeRule.onNodeWithText("DE AD BE EF").assertDoesNotExist()
 
-        // Action callbacks
-        composeRule.onNodeWithTag("diagnostics_pause_button").performClick()
-        composeRule.onNodeWithTag("diagnostics_clear_button").performClick()
+        // Action callbacks (scroll back to top header & TX probe card)
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_tx_mute_button"))
         composeRule.onNodeWithTag("diagnostics_tx_mute_button").performClick()
         composeRule.onNodeWithTag("diagnostics_tx_mark_button").performClick()
         composeRule.onNodeWithTag("diagnostics_scan_ble_button").performClick()
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_back_button"))
+        composeRule.onNodeWithTag("diagnostics_pause_button").performClick()
+        composeRule.onNodeWithTag("diagnostics_clear_button").performClick()
         composeRule.onNodeWithTag("diagnostics_back_button").performClick()
         composeRule.waitForIdle()
 

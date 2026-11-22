@@ -33,6 +33,29 @@ object RadarSignalIntelligence {
         }
     }
 
+    /**
+     * Returns a natural Text-to-Speech phrase identifying the likely police radar system
+     * from its band and frequency (spoken once on initial encounter acquisition).
+     */
+    fun spokenGunFamilyName(band: RadarBand, frequencyGhz: Double?): String? {
+        return when (band) {
+            RadarBand.KA -> {
+                val freq = frequencyGhz?.takeIf { it > 0.0 } ?: return null
+                when (freq) {
+                    in 33.700..33.900 -> "M P H Bee 3"
+                    in 34.200..34.480 -> "Stalker or MultaRadar"
+                    in 34.600..34.820 -> "Stalker D S R"
+                    in 35.400..35.620 -> "Kustom or Decatur"
+                    else -> null
+                }
+            }
+            RadarBand.MRCD -> "photo radar"
+            RadarBand.POP -> "instant on"
+            RadarBand.LASER -> "lidar"
+            else -> null
+        }
+    }
+
     fun isInstantOnJump(previousBars: Int, newBars: Int, elapsedMs: Long): Boolean {
         if (elapsedMs > 2_500L) return false
         return (previousBars <= 1 && newBars >= 5) || (newBars - previousBars >= 4)

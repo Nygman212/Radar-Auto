@@ -311,7 +311,8 @@ object HeatmapClusterEngine {
         clusters: List<HeatMapCluster>,
         corridorWidthMeters: Double = 120.0,
         lookaheadMiles: Double = 3.0,
-        minThreatScore: Double = 4.0
+        minThreatScore: Double = 4.0,
+        bearingDeg: Double? = null
     ): List<Pair<HeatMapCluster, Double>> {
         if (clusters.isEmpty()) return emptyList()
 
@@ -320,6 +321,7 @@ object HeatmapClusterEngine {
         val cosCarLat = cos(Math.toRadians(carLocation.lat.coerceIn(-85.0, 85.0))).coerceAtLeast(0.1)
         val maxLngDeltaDeg = maxLatDeltaDeg / cosCarLat
         val hasRoute = routePoints.size >= 2
+        val carRouteProgress = if (hasRoute) AheadFilter.projectOntoRoute(carLocation, routePoints)?.first else null
 
         val matches = ArrayList<Pair<HeatMapCluster, Double>>()
         for (i in clusters.indices) {
@@ -340,21 +342,21 @@ object HeatmapClusterEngine {
 
             val pt = LatLngPoint(cluster.centerLat, cluster.centerLng)
             val directMeters = AheadFilter.haversineMeters(carLocation, pt)
-            if (directMeters > maxMeters) continue
+            if (directMeters < 20.0 || directMeters > maxMeters) continue
 
-            if (hasRoute) {
-                var onCorridor = false
-                for (segIdx in 0 until routePoints.size - 1) {
-                    val (perp, _) = AheadFilter.pointToSegmentMeters(pt, routePoints[segIdx], routePoints[segIdx + 1])
-                    if (perp <= corridorWidthMeters) {
-                        onCorridor = true
-                        break
-                    }
-                }
-                if (onCorridor) {
-                    matches.add(cluster to (directMeters / METERS_PER_MILE))
+            if (hasRoute && carRouteProgress != null) {
+                val projected = AheadFilter.projectOntoRoute(pt, routePoints) ?: continue
+                val signedAhead = projected.first - carRouteProgress
+                val perp = projected.second
+                if (perp <= corridorWidthMeters && signedAhead in 20.0..maxMeters) {
+                    matches.add(cluster to (signedAhead / METERS_PER_MILE))
                 }
             } else {
+                if (bearingDeg != null) {
+                    val toCluster = AheadFilter.bearingDegrees(carLocation, pt)
+                    val delta = abs(((toCluster - bearingDeg + 540.0) % 360.0) - 180.0)
+                    if (delta > 65.0) continue
+                }
                 matches.add(cluster to (directMeters / METERS_PER_MILE))
             }
         }

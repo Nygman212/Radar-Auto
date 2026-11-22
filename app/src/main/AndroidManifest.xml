@@ -40,10 +40,22 @@
             <action android:name="app.sabre.HANDSHAKE" />
         </intent>
         <intent>
+            <action android:name="app.sabre.wzsabre.HANDSHAKE" />
+        </intent>
+        <intent>
             <action android:name="app.sabre.REQUEST_ALERTS" />
         </intent>
         <intent>
             <action android:name="app.sabre.FETCH_REQUEST" />
+        </intent>
+        <intent>
+            <action android:name="app.sabre.GET_DATA" />
+        </intent>
+        <intent>
+            <action android:name="app.sabre.FETCH" />
+        </intent>
+        <intent>
+            <action android:name="app.sabre.wzsabre.FETCH" />
         </intent>
         <intent>
             <action android:name="app.sabre.VOTE" />
@@ -55,12 +67,9 @@
             <action android:name="sabre.app.ALTERNATIVE_STARTUP" />
         </intent>
         <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <provider android:authorities="androidx.car.app.connection" />
     </queries>
 
     <application
@@ -72,7 +81,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.MyApplication">
+        android:theme="@style/Theme.RadarHud">
 
         <meta-data
             android:name="com.google.android.gms.car.application"
@@ -86,7 +95,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="@string/app_name"
-            android:theme="@style/Theme.MyApplication">
+            android:theme="@style/Theme.RadarHud">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -111,6 +120,18 @@
             android:name=".service.UnidenThreatSummaryService"
             android:exported="false" />
 
+        <service
+            android:name=".wear.PhoneWearListenerService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/radarhud/"
+                    android:scheme="wear" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".sabre.SabreBroadcastReceiver"
             android:enabled="true"
@@ -118,12 +139,19 @@
             <intent-filter>
                 <action android:name="${applicationId}.SABRE_FETCH_RESPONSE" />
                 <action android:name="${applicationId}.SABRE_HANDSHAKE_RESPONSE" />
+                <action android:name="${applicationId}.SABRE_RESPONSE" />
                 <action android:name="app.sabre.FETCH_RESPONSE" />
                 <action android:name="app.sabre.HANDSHAKE_RESPONSE" />
                 <action android:name="app.sabre.ALERT_RESPONSE" />
+                <action android:name="app.sabre.ALERTS_RESPONSE" />
+                <action android:name="app.sabre.RESPONSE" />
+                <action android:name="app.sabre.DATA" />
                 <action android:name="app.sabre.ALERTS" />
                 <action android:name="app.sabre.ALERTS_UPDATED" />
                 <action android:name="app.sabre.wzsabre.RESPONSE" />
+                <action android:name="app.sabre.wzsabre.ALERTS" />
+                <action android:name="app.sabre.wzsabre.HANDSHAKE_RESPONSE" />
+                <action android:name="app.sabre.wzsabre.FETCH_RESPONSE" />
             </intent-filter>
         </receiver>
     </application>

@@ -13,6 +13,12 @@ import androidx.lifecycle.LifecycleOwner
 import com.example.service.RadarForegroundService
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
+import java.util.Locale
+
+internal sealed interface ParsedGeoNavigationTarget {
+    data class Coordinates(val destination: RouteDestination) : ParsedGeoNavigationTarget
+    data class SearchQuery(val query: String) : ParsedGeoNavigationTarget
+}
 
 /**
  * Android Auto entry point for RadarHUD navigation templates, VirtualDisplay map projection,
@@ -53,14 +59,15 @@ class RadarCarAppService : CarAppService() {
         override fun onCreateScreen(intent: Intent): Screen {
             RadarAppState.onCarConnected()
             RadarAppState.updateCarDarkMode(carContext.isDarkMode)
-            RadarForegroundService.start(carContext)
+            runCatching { RadarForegroundService.start(carContext.applicationContext) }
             handleNavigationIntent(intent)
             return RadarNavScreen(carContext)
         }
 
         override fun onNewIntent(intent: Intent) {
             super.onNewIntent(intent)
-            RadarForegroundService.start(carContext)
+            RadarAppState.onCarConnected()
+            runCatching { RadarForegroundService.start(carContext.applicationContext) }
             handleNavigationIntent(intent)
         }
 
@@ -75,27 +82,70 @@ class RadarCarAppService : CarAppService() {
         }
 
         private fun handleNavigationIntent(intent: Intent?) {
-            val uri: Uri = intent?.data ?: return
-            if (uri.scheme == "geo") {
-                val coords = uri.schemeSpecificPart.substringBefore("?").split(",")
-                val lat = coords.getOrNull(0)?.toDoubleOrNull()
-                val lng = coords.getOrNull(1)?.toDoubleOrNull()
-                val query = uri.getQueryParameter("q")?.trim().orEmpty()
-                if (lat != null && lng != null && (lat != 0.0 || lng != 0.0)) {
-                    val label = query.ifBlank { "Auto Destination" }
-                    RadarAppState.startNavigation(
-                        RouteDestination(
-                            placeId = "custom_${lat}_${lng}",
-                            name = label,
-                            address = String.format(java.util.Locale.US, "%.4f, %.4f", lat, lng),
-                            lat = lat,
-                            lng = lng
-                        )
-                    )
-                } else if (query.isNotBlank()) {
-                    RadarAppState.submitVoiceTranscript("Find nearest $query")
+            when (val target = parseGeoNavigationTarget(intent?.data)) {
+                is ParsedGeoNavigationTarget.Coordinates -> {
+                    RadarAppState.startNavigation(target.destination)
                 }
+                is ParsedGeoNavigationTarget.SearchQuery -> {
+                    RadarAppState.submitVoiceTranscript("Find nearest ${target.query}")
+                }
+                null -> Unit
             }
+        }
+    }
+
+    companion object {
+        private const val MAX_GEO_QUERY_LENGTH = 120
+
+        internal fun isValidGeoCoordinate(lat: Double?, lng: Double?): Boolean {
+            if (lat == null || lng == null) return false
+            if (!lat.isFinite() || !lng.isFinite()) return false
+            if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return false
+            return lat != 0.0 || lng != 0.0
+        }
+
+        internal fun parseGeoNavigationTarget(uri: Uri?): ParsedGeoNavigationTarget? {
+            if (uri == null || uri.scheme != "geo") return null
+            val ssp = uri.schemeSpecificPart.orEmpty()
+            val coordsPart = ssp.substringBefore("?")
+            val coords = coordsPart.split(",")
+            val lat = coords.getOrNull(0)?.trim()?.toDoubleOrNull()
+            val lng = coords.getOrNull(1)?.trim()?.toDoubleOrNull()
+            val query = runCatching {
+                if (uri.isHierarchical) {
+                    uri.getQueryParameter("q")
+                } else {
+                    val rawQuery = ssp.substringAfter("?", missingDelimiterValue = "")
+                    rawQuery.split("&")
+                        .firstOrNull { it.startsWith("q=") }
+                        ?.substringAfter("q=")
+                        ?.let { Uri.decode(it) }
+                }
+            }.getOrNull()
+                ?.trim()
+                ?.replace(Regex("\\s+"), " ")
+                ?.take(MAX_GEO_QUERY_LENGTH)
+                .orEmpty()
+
+            if (isValidGeoCoordinate(lat, lng)) {
+                val safeLat = lat!!
+                val safeLng = lng!!
+                val label = query.ifBlank { "Auto Destination" }
+                return ParsedGeoNavigationTarget.Coordinates(
+                    RouteDestination(
+                        placeId = "custom_${safeLat}_${safeLng}",
+                        name = label,
+                        address = String.format(Locale.US, "%.4f, %.4f", safeLat, safeLng),
+                        lat = safeLat,
+                        lng = safeLng
+                    )
+                )
+            }
+
+            if (query.isNotBlank() && (lat == null && lng == null || (lat == 0.0 && lng == 0.0))) {
+                return ParsedGeoNavigationTarget.SearchQuery(query)
+            }
+            return null
         }
     }
 }

@@ -1,67 +1,49 @@
 package com.example.service
 
 import android.Manifest
-import android.annotation.SuppressLint
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
-import android.os.Looper
-import androidx.core.app.NotificationCompat
+import androidx.car.app.connection.CarConnection
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.example.MainActivity
-import com.example.R
+import androidx.lifecycle.Observer
 import com.example.ai.RadarAiRepository
 import com.example.audio.AlertAudioManager
-import com.example.heatmap.AlertEncounterStore
-import com.example.heatmap.AlertEncounterTracker
+import com.example.db.AlertDatabaseRepository
+import com.example.db.AutoMuteOrigin
+import com.example.db.AutoMuteZoneEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
+import com.example.heatmap.EnforcementRiskEngine
 import com.example.heatmap.HeatmapClusterEngine
-import com.example.heatmap.SabreAlertHistoryStore
 import com.example.lockout.LockoutEngine
-import com.example.lockout.LockoutStore
-import com.example.overlays.MapOverlaysRepository
 import com.example.sabre.AheadFilter
 import com.example.sabre.SabreClient
 import com.example.state.AlertEncounter
-import com.example.state.CrowdVoteType
-import com.example.state.FilterMode
+import com.example.state.EnforcementRiskState
 import com.example.state.GeoLockoutRule
 import com.example.state.HeatMapCluster
 import com.example.state.LatLngPoint
+import com.example.state.LowLevelAlertPolicy
+import com.example.state.PollingModeState
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RecentDestinationsStore
 import com.example.state.RoadAlert
-import com.example.state.SabreAlertType
 import com.example.state.SabreStatus
 import com.example.state.SettingsStore
 import com.example.state.ThreatBanner
-import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
-import androidx.car.app.connection.CarConnection
-import androidx.lifecycle.Observer
-import com.example.state.RecentDestinationsStore
+import com.example.trip.AverageSpeedZoneTracker
 import com.example.trip.TripSessionTracker
 import com.example.trip.TripSummaryStore
-import com.example.uniden.RadarSignalIntelligence
 import com.example.uniden.UnidenR8BleManager
 import com.example.voice.VoiceCommandCoordinator
-import com.google.android.gms.location.FusedLocationProviderClient
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,7 +54,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -89,19 +70,89 @@ class RadarForegroundService : Service() {
         const val ACTION_START = "com.example.service.ACTION_START"
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val ACTION_MUTE_R8 = "com.example.service.ACTION_MUTE_R8"
+        const val ACTION_MUTE_WEAR_ALERT = "com.example.service.ACTION_MUTE_WEAR_ALERT"
+        const val EXTRA_WEAR_ALERT_ID = "extra_wear_alert_id"
+        const val EXTRA_WEAR_ALERT_IS_RADAR = "extra_wear_alert_is_radar"
 
-        fun start(context: Context) {
+        fun hasAnyForegroundPermission(context: Context): Boolean {
+            val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+            val hasBt = UnidenR8BleManager.hasBluetoothPermissions(context)
+            return hasLoc || hasBt
+        }
+
+        fun isCarConnectionProviderAvailable(context: Context): Boolean {
+            return runCatching {
+                context.packageManager.resolveContentProvider("androidx.car.app.connection", 0) != null
+            }.getOrDefault(false)
+        }
+
+        fun start(context: Context): Boolean {
+            RadarAppState.markServiceUserStopped(false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                !hasAnyForegroundPermission(context)
+            ) {
+                RadarAppState.appendLog(
+                    "SERVICE",
+                    "Waiting for Location or Bluetooth permission before starting Foreground Service",
+                    isWarning = true
+                )
+                return false
+            }
             val intent = Intent(context, RadarForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(context, intent)
+            return runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            }.onFailure { err ->
+                RadarAppState.appendLog(
+                    "SERVICE",
+                    "Deferred foreground service start: ${err.javaClass.simpleName}",
+                    isWarning = true
+                )
+            }.getOrDefault(false)
         }
 
         fun stop(context: Context) {
+            RadarAppState.markServiceUserStopped(true)
             val intent = Intent(context, RadarForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.stopService(intent) }
+        }
+
+        internal fun computeThreatSegmentsSignature(
+            routePoints: List<LatLngPoint>,
+            aheadAlerts: List<RoadAlert>,
+            incidents: List<com.example.state.TrafficIncident>,
+            clusters: List<HeatMapCluster>
+        ): Int {
+            var sig = if (routePoints.isEmpty()) 0 else {
+                val first = routePoints.first()
+                val last = routePoints.last()
+                31 * (31 * routePoints.size + (first.lat * 1000).toInt()) + (last.lat * 1000).toInt() + (last.lng * 1000).toInt()
+            }
+            aheadAlerts.forEach { a ->
+                sig = 31 * sig + a.id.hashCode()
+                sig = 31 * sig + a.type.ordinal
+                sig = 31 * sig + (a.lat * 1000).toInt()
+                sig = 31 * sig + (a.lng * 1000).toInt()
+            }
+            incidents.forEach { i ->
+                sig = 31 * sig + i.id.hashCode()
+                sig = 31 * sig + i.category.ordinal
+                sig = 31 * sig + (i.lat * 1000).toInt()
+                sig = 31 * sig + (i.lng * 1000).toInt()
+            }
+            clusters.forEach { c ->
+                sig = 31 * sig + c.id.hashCode()
+                sig = 31 * sig + c.encounterCount
+                sig = 31 * sig + c.dominantBand.ordinal
+            }
+            return sig
         }
     }
 
@@ -113,38 +164,41 @@ class RadarForegroundService : Service() {
     private lateinit var settingsStore: SettingsStore
     private lateinit var tripSummaryStore: TripSummaryStore
     private lateinit var recentDestinationsStore: RecentDestinationsStore
-    private lateinit var encounterStore: AlertEncounterStore
-    private lateinit var sabreHistoryStore: SabreAlertHistoryStore
-    private lateinit var lockoutStore: LockoutStore
-    private lateinit var fusedLocationClient: FusedLocationProviderClient
+    private lateinit var alertDbRepository: AlertDatabaseRepository
     private lateinit var voiceCoordinator: VoiceCommandCoordinator
-    private val tripTracker = TripSessionTracker()
-    private val encounterTracker = AlertEncounterTracker()
-    private val speedLimitProvider = SpeedLimitProvider()
+    private lateinit var unidenCoordinator: UnidenTelemetryCoordinator
+    private lateinit var notificationHelper: ServiceNotificationHelper
+    private lateinit var locationController: LocationTrackingController
+    private lateinit var pollingCoordinator: BackgroundPollingCoordinator
+    private lateinit var wearBridge: com.example.wear.WearTelemetryBridge
 
-    private val lockoutCandidates = mutableListOf<LockoutEngine.LockoutCandidate>()
+    private val speedEnricher = LocationSpeedEnricher()
+    private val tripTracker = TripSessionTracker()
+    private val speedLimitProvider = SpeedLimitProvider()
+    private val pollingPolicy = AdaptivePollingPolicy()
+    private val locationDrivingModeClassifier = LocationDrivingModeClassifier()
+    private val passedAlertTracker = PassedAlertTracker()
+    private val avgSpeedTracker: AverageSpeedZoneTracker get() = RadarAppState.averageSpeedZoneTracker
+
+    @Volatile private var currentPollingState = PollingModeState()
+    @Volatile private var currentDrivingProfile: DrivingEnvironmentProfile =
+        LocationDrivingModeClassifier.profileFor(DrivingEnvironmentMode.CITY, "City road")
+    private var lastSettingsSnapshot: com.example.state.RadarHudSettings = RadarAppState.settings.value
+
+    @Volatile private var cachedAutoMuteZones: List<AutoMuteZoneEntity> = emptyList()
     @Volatile private var cachedLockoutRules: List<GeoLockoutRule> = emptyList()
     @Volatile private var cachedEncounters: List<AlertEncounter> = emptyList()
     @Volatile private var cachedClusters: List<HeatMapCluster> = emptyList()
-    private val recentBogeyWindow = ArrayDeque<UnidenAlert>()
-    private var lastAutoLockoutMuteAtMs: Long = 0L
     private var lastHotspotAnnouncedId: String? = null
     private var lastHotspotAnnouncedAtMs: Long = 0L
     private var lastSpatialEvalAtMs: Long = 0L
-
-    private var sabrePollingJob: Job? = null
-    private var aircraftPollingJob: Job? = null
-    private var speedLimitJob: Job? = null
-    private var aiTaggingJob: Job? = null
-    private var encounterFlushJob: Job? = null
-    private var instantMuteTimerJob: Job? = null
-    private var lastAutoThreatSummaryMs: Long = 0L
-    private var lastLoggedSpeedLimitMph: Int? = null
+    private var lastThreatSegmentsSig: Int = 0
+    private var lastAvgSpeedWarningZoneId: String? = null
     private var lastSabreHistorySig: Int = 0
     private var lastSabreHistoryRecordMs: Long = 0L
-    private var locationManager: LocationManager? = null
-    private var lastSpeedSampleLocation: Location? = null
-    private var locationTrackingStarted = false
+
+    private var aiTaggingJob: Job? = null
+    private var instantMuteTimerJob: Job? = null
     private var isShuttingDown = false
     private var carConnection: CarConnection? = null
     private val carConnectionObserver = Observer<Int> { connType ->
@@ -161,48 +215,66 @@ class RadarForegroundService : Service() {
         }
     }
 
-    private val fusedLocationCallback = object : LocationCallback() {
-        override fun onLocationResult(result: LocationResult) {
-            result.lastLocation?.let { handleLocationUpdate(it) }
-        }
-    }
-
-    private val systemLocationListener = object : LocationListener {
-        override fun onLocationChanged(location: Location) {
-            handleLocationUpdate(location)
-        }
-
-        override fun onProviderEnabled(provider: String) = Unit
-        override fun onProviderDisabled(provider: String) = Unit
-    }
-
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        notificationHelper = ServiceNotificationHelper(this)
+        notificationHelper.createNotificationChannel()
         settingsStore = SettingsStore(this)
         tripSummaryStore = TripSummaryStore(this)
         recentDestinationsStore = RecentDestinationsStore(this)
-        encounterStore = AlertEncounterStore(this)
-        sabreHistoryStore = SabreAlertHistoryStore(this)
-        lockoutStore = LockoutStore(this)
+        alertDbRepository = AlertDatabaseRepository.getInstance(this)
         sabreClient = SabreClient(this)
         audioManager = AlertAudioManager(this)
         voiceCoordinator = VoiceCommandCoordinator(this, serviceScope, audioManager)
-        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
-        locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        locationController = LocationTrackingController(
+            context = this,
+            scope = serviceScope,
+            onLocationSample = { loc -> handleLocationUpdate(loc) },
+            speedEnricher = speedEnricher
+        )
+        pollingCoordinator = BackgroundPollingCoordinator(
+            scope = serviceScope,
+            pollingPolicy = pollingPolicy,
+            speedLimitProvider = speedLimitProvider,
+            currentPollingStateProvider = { currentPollingState },
+            onPollSabreOnce = { forceRefresh -> pollSabreOnce(forcePluginRefresh = forceRefresh) },
+            onRefreshEnforcementRisk = { refreshEnforcementRiskState() },
+            onRefreshThreatSegments = { refreshThreatSegmentsIfNeeded() }
+        )
+        wearBridge = com.example.wear.WearTelemetryBridge(
+            context = this,
+            scope = serviceScope,
+            notificationHelper = notificationHelper
+        )
 
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching { alertDbRepository.ensureInitializedAndMigrated() }
+        }
         serviceScope.launch {
-            lockoutStore.lockoutsFlow.collect { rules ->
-                cachedLockoutRules = rules
+            alertDbRepository.autoMuteZonesFlow.collect { zones ->
+                cachedAutoMuteZones = zones
+                cachedLockoutRules = zones.mapNotNull { it.toGeoLockoutRule() }
             }
         }
         serviceScope.launch {
-            encounterStore.encountersFlow
-                .map { encounters -> encounters to HeatmapClusterEngine.buildClusters(encounters) }
+            alertDbRepository.allRadarEncountersFlow
+                .map { encounters ->
+                    val weakThreshold = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+                    val clean = encounters.filter {
+                        !it.isBsmFlagged && !it.isMovingFollowSource && it.peakStrengthTen > weakThreshold
+                    }
+                    val unmuted = AutoMuteIntelligenceEngine.filterUnmutedRadarEncounters(
+                        clean,
+                        cachedAutoMuteZones
+                    )
+                    clean to HeatmapClusterEngine.buildClusters(unmuted)
+                }
                 .flowOn(Dispatchers.Default)
                 .collect { (encounters, clusters) ->
                     cachedEncounters = encounters
                     cachedClusters = clusters
+                    refreshEnforcementRiskState()
+                    refreshThreatSegmentsIfNeeded()
                 }
         }
 
@@ -212,13 +284,25 @@ class RadarForegroundService : Service() {
         bleManager = UnidenR8BleManager(
             context = this,
             scope = serviceScope,
-            onAlertReceived = { alert -> handleUnidenAlert(alert) },
-            onMuteStateUpdated = { muted ->
-                val current = RadarAppState.unidenConnectionState.value
-                if (current is UnidenConnectionState.Connected && current.isMuted != muted) {
-                    RadarAppState.updateUnidenConnectionState(current.copy(isMuted = muted))
+            onAlertReceived = { alert ->
+                unidenCoordinator.handleAlert(
+                    alert = alert,
+                    cachedAutoMuteZones = cachedAutoMuteZones,
+                    cachedLockoutRules = cachedLockoutRules
+                ) { completed ->
+                    handleCompletedEncounter(completed)
                 }
+            },
+            onMuteStateUpdated = { muted ->
+                RadarAppState.syncHardwareMuteState(muted)
             }
+        )
+        unidenCoordinator = UnidenTelemetryCoordinator(
+            context = this,
+            scope = serviceScope,
+            bleManager = bleManager,
+            audioManager = audioManager,
+            tripTracker = tripTracker
         )
 
         bindStateActionHooks()
@@ -247,31 +331,104 @@ class RadarForegroundService : Service() {
         NavigatorHolder.onSimulatedLocationListener = { simLoc ->
             serviceScope.launch { handleLocationUpdate(simLoc, fromSimulation = true) }
         }
-        startLocationTracking()
+        locationController.start()
         NavigatorHolder.initializeInBackground(application)
-        startSabrePollingLoop()
-        startAircraftPollingLoop()
-        runCatching {
-            carConnection = CarConnection(this).also { conn ->
-                conn.type.observeForever(carConnectionObserver)
+        pollingCoordinator.startAllLoops()
+        if (isCarConnectionProviderAvailable(this)) {
+            runCatching {
+                carConnection = CarConnection(this).also { conn ->
+                    conn.type.observeForever(carConnectionObserver)
+                }
             }
         }
         startInstantMuteExpiryWatcher()
+        observeSharedStateFlows()
+        wearBridge.start()
+    }
+
+    private fun observeSharedStateFlows() {
+        serviceScope.launch {
+            RadarAppState.navStepPreview.collect { step ->
+                notificationHelper.updateNavigationNotification(step)
+            }
+        }
+        serviceScope.launch {
+            RadarAppState.settings.collect { settings ->
+                val prev = lastSettingsSnapshot
+                lastSettingsSnapshot = settings
+                pollingCoordinator.onSettingsChanged(settings.enabledPoiCategories)
+                if (settings.riskScoreEnabled != prev.riskScoreEnabled) {
+                    refreshEnforcementRiskState()
+                    refreshThreatSegmentsIfNeeded()
+                }
+                if (settings.averageSpeedZonesEnabled != prev.averageSpeedZonesEnabled && !settings.averageSpeedZonesEnabled) {
+                    avgSpeedTracker.clearZone()
+                    lastAvgSpeedWarningZoneId = null
+                    RadarAppState.updateAverageSpeedZone(com.example.state.AverageSpeedZoneState(active = false))
+                }
+                if (settings.autoR8ModeEnabled != prev.autoR8ModeEnabled) {
+                    unidenCoordinator.syncAutomationState()
+                }
+                if (settings.adaptivePollingEnabled != prev.adaptivePollingEnabled ||
+                    settings.sabrePollingIntervalSec != prev.sabrePollingIntervalSec
+                ) {
+                    val refreshed = pollingPolicy.onSpeedSample(
+                        speedMph = RadarAppState.currentSpeedMph.value,
+                        settings = settings
+                    )
+                    currentPollingState = refreshed
+                    RadarAppState.updatePollingModeState(refreshed)
+                    pollingCoordinator.wakeLoops()
+                }
+                if ((settings.showAircraftLayer && !prev.showAircraftLayer) ||
+                    (settings.showTrafficLayer && !prev.showTrafficLayer)
+                ) {
+                    pollingCoordinator.wakeLoops()
+                }
+            }
+        }
+        serviceScope.launch {
+            RadarAppState.routePoints.collect { points ->
+                pollingCoordinator.onRoutePointsChanged(points)
+                refreshThreatSegmentsIfNeeded()
+                refreshEnforcementRiskState()
+            }
+        }
+        serviceScope.launch {
+            RadarAppState.favoriteDestinations.collect { favs ->
+                val sig = favs.fold(favs.size) { acc, f -> 31 * acc + f.id.hashCode() }
+                pollingCoordinator.onFavoritesChanged(sig)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                RadarAppState.markServiceUserStopped(true)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_MUTE_R8 -> {
                 RadarAppState.sendR8Mute()
             }
+            ACTION_MUTE_WEAR_ALERT -> {
+                val alertId = intent.getStringExtra(EXTRA_WEAR_ALERT_ID)
+                val isRadar = intent.getBooleanExtra(EXTRA_WEAR_ALERT_IS_RADAR, false)
+                if (!alertId.isNullOrBlank()) {
+                    RadarAppState.muteAlertOnTap(alertId, isRadar, RadarAppState.MAX_MUTE_DURATION_MS)
+                } else {
+                    RadarAppState.activateInstantMute(RadarAppState.MAX_MUTE_DURATION_MS)
+                }
+                notificationHelper.cancelWearBridgedAlert()
+            }
         }
 
-        promoteToForeground()
-        startLocationTracking()
+        if (!promoteToForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        locationController.start()
 
         // Auto-connect to preferred/paired/nearby Uniden R8 if Bluetooth permissions are granted
         val connState = RadarAppState.unidenConnectionState.value
@@ -281,13 +438,13 @@ class RadarForegroundService : Service() {
             bleManager.autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address, scanIfUnpaired = true)
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(): Boolean {
         var fgsType = 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (hasLocationPermission()) {
+            if (locationController.hasLocationPermission()) {
                 fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             }
         }
@@ -296,97 +453,74 @@ class RadarForegroundService : Service() {
                 fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             }
             if (fgsType == 0) {
-                fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                RadarAppState.appendLog(
+                    "SERVICE",
+                    "Cannot promote Foreground Service without Location or Bluetooth permission on Android 14+",
+                    isWarning = true
+                )
+                return false
             }
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification("Monitoring route, R8 telemetry & SABRE"),
-            fgsType
-        )
+        return runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notificationHelper.buildNotification("Monitoring route, R8 telemetry & SABRE"),
+                fgsType
+            )
+            true
+        }.onFailure { err ->
+            RadarAppState.appendLog(
+                "SERVICE",
+                "Foreground promotion blocked: ${err.javaClass.simpleName}",
+                isWarning = true
+            )
+        }.getOrDefault(false)
     }
 
     private fun bindStateActionHooks() {
-        RadarAppState.onMuteR8Requested = {
-            bleManager.sendMuteCommand()
-        }
-        RadarAppState.onUserMarkR8Requested = {
-            bleManager.sendUserMarkCommand()
-        }
-        RadarAppState.onMuteR8WithResult = {
-            bleManager.sendMuteCommand()
-        }
-        RadarAppState.onUserMarkR8WithResult = {
-            bleManager.sendUserMarkCommand()
-        }
+        RadarAppState.onMuteR8Requested = { bleManager.sendMuteCommand() }
+        RadarAppState.onUserMarkR8Requested = { bleManager.sendUserMarkCommand() }
+        RadarAppState.onMuteR8WithResult = { bleManager.sendMuteCommand() }
+        RadarAppState.onUserMarkR8WithResult = { bleManager.sendUserMarkCommand() }
         RadarAppState.onAutoConnectR8Requested = {
             bleManager.autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address, scanIfUnpaired = true)
         }
-        RadarAppState.onStartBleScanRequested = {
-            bleManager.startBleScan()
-        }
-        RadarAppState.onStopBleScanRequested = {
-            bleManager.stopBleScan()
-        }
+        RadarAppState.onStartBleScanRequested = { bleManager.startBleScan() }
+        RadarAppState.onStopBleScanRequested = { bleManager.stopBleScan() }
+        RadarAppState.onRefreshWearNodesRequested = { wearBridge.refreshConnectedWatchNodes() }
+        RadarAppState.onPushWearTestAlertRequested = { wearBridge.triggerTestKaAlert() }
         RadarAppState.onConnectR8DeviceRequested = { device ->
-            serviceScope.launch {
-                settingsStore.savePreferredR8Address(device.address)
-            }
+            serviceScope.launch { settingsStore.savePreferredR8Address(device.address) }
             bleManager.connectPairedR8(device)
         }
         RadarAppState.onConnectR8AddressRequested = { address ->
-            serviceScope.launch {
-                settingsStore.savePreferredR8Address(address)
-            }
+            serviceScope.launch { settingsStore.savePreferredR8Address(address) }
             bleManager.connectByAddress(address)
         }
-        RadarAppState.onDisconnectR8Requested = {
-            bleManager.disconnect()
-        }
+        RadarAppState.onDisconnectR8Requested = { bleManager.disconnect() }
         RadarAppState.onNavigateToDestinationRequested = { dest ->
             tripTracker.updateDestination(dest.name)
             RadarAppState.updateActiveTrip(tripTracker.snapshot())
             NavigatorHolder.startRoute(dest)
         }
-        RadarAppState.onStopGuidanceRequested = {
-            NavigatorHolder.stopGuidance()
-        }
+        RadarAppState.onStopGuidanceRequested = { NavigatorHolder.stopGuidance() }
+        RadarAppState.onDetourRouteRequested = { NavigatorHolder.requestDetourRoute() }
         RadarAppState.onPollSabreNowRequested = {
-            serviceScope.launch { pollSabreOnce() }
+            serviceScope.launch { pollSabreOnce(forcePluginRefresh = true) }
         }
-        RadarAppState.onAutoDriveRequested = {
-            NavigatorHolder.enableAutoDriveSimulation()
-        }
-        RadarAppState.onSaveAndResetTripRequested = {
-            saveCurrentTripAndRestart(forceSave = true)
-        }
-        RadarAppState.onStartVoiceRecognitionRequested = {
-            voiceCoordinator.startListening()
-        }
-        RadarAppState.onStopVoiceRecognitionRequested = {
-            voiceCoordinator.stopListening()
-        }
-        RadarAppState.onProcessVoiceTranscriptRequested = { transcript ->
-            voiceCoordinator.handleTranscript(transcript)
-        }
-        RadarAppState.onSpeakTtsRequested = { message, flush ->
-            audioManager.speak(message, queueFlush = flush)
-        }
+        RadarAppState.onAutoDriveRequested = { NavigatorHolder.enableAutoDriveSimulation() }
+        RadarAppState.onSaveAndResetTripRequested = { saveCurrentTripAndRestart(forceSave = true) }
+        RadarAppState.onStartVoiceRecognitionRequested = { voiceCoordinator.startListening() }
+        RadarAppState.onStopVoiceRecognitionRequested = { voiceCoordinator.stopListening() }
+        RadarAppState.onProcessVoiceTranscriptRequested = { transcript -> voiceCoordinator.handleTranscript(transcript) }
+        RadarAppState.onSpeakTtsRequested = { message, flush -> audioManager.speak(message, queueFlush = flush) }
         RadarAppState.onDestinationSelectedSaveRequested = { dest ->
-            serviceScope.launch(Dispatchers.IO) {
-                runCatching { recentDestinationsStore.saveDestination(dest) }
-            }
+            serviceScope.launch(Dispatchers.IO) { runCatching { recentDestinationsStore.saveDestination(dest) } }
         }
-        RadarAppState.onDisconnectAndExitRequested = {
-            disconnectAndExitService()
-        }
-        RadarAppState.onLockoutActiveAlertRequested = {
-            lockoutCurrentAlertManually()
-        }
-        RadarAppState.onCrowdVoteRequested = { alertId, vote ->
-            sabreClient.submitAlertFeedback(alertId, vote)
-        }
+        RadarAppState.onDisconnectAndExitRequested = { disconnectAndExitService() }
+        RadarAppState.onLockoutActiveAlertRequested = { lockoutCurrentAlertManually() }
+        RadarAppState.onCrowdVoteRequested = { alertId, vote -> sabreClient.submitAlertFeedback(alertId, vote) }
         RadarAppState.onReportTrapRequested = { alertType ->
             val loc = RadarAppState.currentLocation.value
             if (loc != null) {
@@ -394,21 +528,41 @@ class RadarForegroundService : Service() {
                 val reported = sabreClient.reportNewAlert(alertType, loc, roadName)
                 RadarAppState.addDriverReportedAlert(reported)
                 serviceScope.launch(Dispatchers.IO) {
-                    runCatching { sabreHistoryStore.recordAlerts(listOf(reported)) }
+                    runCatching { alertDbRepository.recordSabreAlerts(listOf(reported)) }
                 }
                 RadarAppState.appendLog("REPORT", "Logged ${reported.label} at current position")
             } else {
                 RadarAppState.appendLog("REPORT", "GPS fix required to report hazard", isWarning = true)
             }
         }
-        RadarAppState.onAiTagEncountersRequested = {
-            triggerAiEncounterTagging(forceAll = true)
-        }
+        RadarAppState.onAiTagEncountersRequested = { triggerAiEncounterTagging(forceAll = true) }
         RadarAppState.onRefreshAircraftRequested = {
-            serviceScope.launch { refreshAircraftOnce() }
+            serviceScope.launch { pollingCoordinator.refreshAircraftOnce() }
         }
-        RadarAppState.onSilenceAudioRequested = {
-            audioManager.silenceRadarSpeech()
+        RadarAppState.onSilenceAudioRequested = { audioManager.silenceRadarSpeech() }
+        RadarAppState.onRefreshFavoriteEtasRequested = { force ->
+            pollingCoordinator.refreshFavoriteEtasIfNeeded(force = force)
+        }
+        RadarAppState.onSetR8SensitivityModeRequested = { mode ->
+            unidenCoordinator.setManualSensitivityMode(mode)
+        }
+        RadarAppState.onToggleAverageSpeedSimulatorRequested = {
+            val zoneState = avgSpeedTracker.toggleSimulator(
+                location = RadarAppState.currentLocation.value,
+                postedLimitMph = RadarAppState.speedLimitMph.value
+            )
+            RadarAppState.updateAverageSpeedZone(zoneState)
+            RadarAppState.appendLog(
+                "AVG ZONE",
+                if (zoneState.active) {
+                    "Simulated Average Speed Zone started (Limit ${zoneState.speedLimitMph} mph, Avg ${zoneState.currentAverageMph.toInt()} mph)"
+                } else {
+                    "Stopped simulated Average Speed Zone"
+                }
+            )
+        }
+        RadarAppState.onPreviewBandToneRequested = { band, isInstantOn ->
+            audioManager.previewBandTone(band, isInstantOn)
         }
     }
 
@@ -432,63 +586,13 @@ class RadarForegroundService : Service() {
     private fun disconnectAndExitService() {
         if (isShuttingDown) return
         isShuttingDown = true
+        RadarAppState.markServiceUserStopped(true)
         RadarAppState.appendLog("SERVICE", "Trip complete & Android Auto disconnected — disconnecting and exiting")
         runCatching { voiceCoordinator.stopListening() }
         runCatching { NavigatorHolder.stopGuidance() }
         runCatching { bleManager.stopBleScan() }
         runCatching { bleManager.disconnect() }
         stopSelf()
-    }
-
-    private fun hasLocationPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startLocationTracking() {
-        if (!hasLocationPermission() || locationTrackingStarted) return
-
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_500L)
-            .setMinUpdateIntervalMillis(1_000L)
-            .build()
-
-        runCatching {
-            locationTrackingStarted = true
-            fusedLocationClient.lastLocation.addOnSuccessListener { lastLoc ->
-                if (lastLoc != null) {
-                    handleLocationUpdate(lastLoc)
-                }
-            }
-            fusedLocationClient.requestLocationUpdates(
-                request,
-                fusedLocationCallback,
-                Looper.getMainLooper()
-            )
-            locationManager?.let { lm ->
-                if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
-                    lm.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        1_000L,
-                        1f,
-                        systemLocationListener,
-                        Looper.getMainLooper()
-                    )
-                } else if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
-                    lm.requestLocationUpdates(
-                        LocationManager.NETWORK_PROVIDER,
-                        2_000L,
-                        5f,
-                        systemLocationListener,
-                        Looper.getMainLooper()
-                    )
-                }
-            }
-        }.onFailure {
-            locationTrackingStarted = false
-        }
     }
 
     private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
@@ -498,9 +602,70 @@ class RadarForegroundService : Service() {
             NavigatorHolder.onLocationUpdated(enrichedLocation)
         }
         RadarAppState.updateActiveTrip(tripTracker.onLocationSample(enrichedLocation))
-        refreshSpeedLimitIfNeeded(enrichedLocation)
 
         val nowMs = System.currentTimeMillis()
+        RadarAppState.enforceMuteExpirations(nowMs)
+        val settings = RadarAppState.settings.value
+        val speedMph = if (enrichedLocation.hasSpeed()) {
+            enrichedLocation.speed * 2.23693629
+        } else {
+            RadarAppState.currentSpeedMph.value
+        }
+
+        locationController.updateMotionState(
+            speedMph = speedMph,
+            isNavigating = RadarAppState.activeDestination.value != null,
+            nowMs = nowMs
+        )
+
+        // Location-based Highway vs City mode classification
+        val prevEnvMode = currentDrivingProfile.mode
+        val roadNameForMode = RadarAppState.currentRoadName.value
+            ?: RadarAppState.navStepPreview.value?.roadName
+        val envProfile = locationDrivingModeClassifier.evaluate(
+            roadName = roadNameForMode,
+            roadUseTags = RadarAppState.currentRoadUseTags.value,
+            speedLimitMph = RadarAppState.speedLimitMph.value,
+            speedMph = speedMph,
+            nowMs = nowMs
+        )
+        currentDrivingProfile = envProfile
+        RadarAppState.updateDrivingEnvironmentMode(envProfile.mode)
+        if (envProfile.mode != prevEnvMode) {
+            RadarAppState.appendLog(
+                "DRIVE MODE",
+                "Switched to ${envProfile.mode.displayName} (${envProfile.reason})"
+            )
+            pollingCoordinator.wakeLoops()
+        }
+
+        val prevPolling = currentPollingState
+        val effectivePollingSpeed = if (envProfile.mode == DrivingEnvironmentMode.HIGHWAY) {
+            maxOf(speedMph, 56.0)
+        } else {
+            speedMph
+        }
+        val nextPolling = pollingPolicy.onSpeedSample(effectivePollingSpeed, settings, nowMs)
+        currentPollingState = nextPolling
+        RadarAppState.updatePollingModeState(nextPolling)
+        if (nextPolling.tier != prevPolling.tier &&
+            (nextPolling.sabreIntervalSec < prevPolling.sabreIntervalSec ||
+                nextPolling.trafficIntervalSec != prevPolling.trafficIntervalSec)
+        ) {
+            pollingCoordinator.wakeLoops()
+        }
+
+        val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+        unidenCoordinator.evaluateSpeedMode(
+            location = enrichedLocation,
+            isConnected = r8Connected,
+            settings = settings,
+            nowMs = nowMs,
+            drivingMode = envProfile.mode
+        )
+
+        pollingCoordinator.refreshSpeedLimitIfNeeded(enrichedLocation, nextPolling.speedLimitIntervalSec)
+
         if (nowMs - lastSpatialEvalAtMs >= 1_200L) {
             lastSpatialEvalAtMs = nowMs
             val raw = RadarAppState.rawSabreAlerts.value
@@ -508,69 +673,52 @@ class RadarForegroundService : Service() {
                 applyAheadFilterAndCheckAlerts(enrichedLocation, raw)
             }
             evaluatePredictiveHotspots(enrichedLocation)
-            encounterTracker.flushIfIdle(nowMs)?.let { completed ->
-                handleCompletedEncounter(completed)
-            }
-        }
-    }
-
-    internal fun enrichLocationSpeed(incoming: Location): Location {
-        val copy = Location(incoming)
-        val prev = lastSpeedSampleLocation
-        lastSpeedSampleLocation = Location(incoming)
-        if (!copy.hasSpeed() && prev != null) {
-            val dtSec = (incoming.time - prev.time) / 1000.0
-            val accuracyOk = !incoming.hasAccuracy() || incoming.accuracy <= 45f
-            if (dtSec in 0.5..10.0 && accuracyOk) {
-                val distMeters = prev.distanceTo(incoming)
-                val derivedMps = (distMeters / dtSec).toFloat()
-                if (derivedMps in 0f..90f) {
-                    copy.speed = if (derivedMps < 0.45f) 0f else derivedMps
-                }
-            }
-        }
-        return copy
-    }
-
-    private fun refreshSpeedLimitIfNeeded(location: Location) {
-        if (!speedLimitProvider.shouldQuery(location)) return
-        if (speedLimitJob?.isActive == true) return
-        speedLimitJob = serviceScope.launch {
-            speedLimitProvider.maybeFetchRoadLimit(location)
-                .onSuccess { resolved ->
-                    RadarAppState.updateSpeedLimitMph(resolved.limitMph)
-                    if (resolved.limitMph != null && resolved.limitMph != lastLoggedSpeedLimitMph) {
-                        lastLoggedSpeedLimitMph = resolved.limitMph
-                        val roadSuffix = resolved.roadName?.let { " on $it" }.orEmpty()
-                        RadarAppState.appendLog(
-                            "LIMIT",
-                            "Posted/Road limit ${resolved.limitMph} mph$roadSuffix (${resolved.source})"
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    RadarAppState.appendLog(
-                        "LIMIT",
-                        "Speed limit lookup error: ${err.localizedMessage ?: "network timeout"}",
-                        isWarning = true
+            val zoneState = avgSpeedTracker.onLocationAndAlerts(
+                location = enrichedLocation,
+                speedMph = speedMph,
+                postedLimitMph = RadarAppState.speedLimitMph.value,
+                alertsAhead = RadarAppState.filteredSabreAlerts.value,
+                enabled = settings.averageSpeedZonesEnabled,
+                nowMs = nowMs
+            )
+            RadarAppState.updateAverageSpeedZone(zoneState)
+            if (zoneState.active && zoneState.isOverLimit && zoneState.zoneId != lastAvgSpeedWarningZoneId) {
+                lastAvgSpeedWarningZoneId = zoneState.zoneId
+                val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
+                    currentSpeedMph = speedMph,
+                    speedLimitMph = RadarAppState.speedLimitMph.value,
+                    settings = settings
+                )
+                if (!speedQuiet && !RadarAppState.isManualMuteActive(nowMs) && !RadarAppState.isInstantMuteActive(nowMs)) {
+                    val recMph = (zoneState.recommendedExitSpeedMph ?: zoneState.speedLimitMph.toDouble()).toInt()
+                    audioManager.speak(
+                        "Average speed zone, cruise at $recMph miles per hour.",
+                        queueFlush = false
                     )
                 }
-        }
-    }
-
-    private fun startSabrePollingLoop() {
-        sabrePollingJob?.cancel()
-        sabrePollingJob = serviceScope.launch {
-            while (isActive) {
-                pollSabreOnce()
-                val intervalSec = RadarAppState.settings.value.sabrePollingIntervalSec.coerceIn(10, 120)
-                delay(intervalSec * 1_000L)
+            } else if (!zoneState.active) {
+                lastAvgSpeedWarningZoneId = null
             }
+
+            refreshEnforcementRiskState()
+            refreshThreatSegmentsIfNeeded()
+
+            unidenCoordinator.flushIfIdle(nowMs) { completed ->
+                handleCompletedEncounter(completed)
+            }
+            pollingCoordinator.refreshRoutePoisIfNeeded(force = false)
+            pollingCoordinator.refreshFavoriteEtasIfNeeded(force = false)
         }
     }
 
-    private suspend fun pollSabreOnce() {
-        val detected = sabreClient.detectInstalledPlugin(forceRefresh = true)
+    internal fun enrichLocationSpeed(incoming: Location): Location =
+        speedEnricher.enrich(incoming)
+
+    private suspend fun pollSabreOnce(forcePluginRefresh: Boolean = false) {
+        if (forcePluginRefresh) {
+            sabreClient.resetIpcCooldown()
+        }
+        val detected = sabreClient.detectInstalledPlugin(forceRefresh = forcePluginRefresh)
         val loc = RadarAppState.currentLocation.value
         if (loc == null) {
             if (detected != null) {
@@ -589,7 +737,8 @@ class RadarForegroundService : Service() {
         val (status, rawAlerts) = sabreClient.fetchAlerts(
             location = loc,
             lookaheadMiles = settings.lookaheadMiles.toDouble(),
-            allowStandaloneFallback = settings.useStandaloneSabreFallback
+            allowStandaloneFallback = settings.useStandaloneSabreFallback,
+            forcePluginProbe = forcePluginRefresh
         )
         RadarAppState.updateSabreStatus(status, sabreClient.detectInstalledPlugin())
         recordSabreHistoryThrottled(rawAlerts)
@@ -598,7 +747,9 @@ class RadarForegroundService : Service() {
 
     private fun recordSabreHistoryThrottled(rawAlerts: List<RoadAlert>) {
         if (rawAlerts.isEmpty()) return
-        val sig = rawAlerts.fold(rawAlerts.size) { acc, a ->
+        val unmutedAlerts = AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(rawAlerts, cachedAutoMuteZones)
+        if (unmutedAlerts.isEmpty()) return
+        val sig = unmutedAlerts.fold(unmutedAlerts.size) { acc, a ->
             31 * acc + a.id.hashCode() + a.type.ordinal
         }
         val nowMs = System.currentTimeMillis()
@@ -608,200 +759,180 @@ class RadarForegroundService : Service() {
         lastSabreHistorySig = sig
         lastSabreHistoryRecordMs = nowMs
         serviceScope.launch(Dispatchers.IO) {
-            runCatching { sabreHistoryStore.recordAlerts(rawAlerts, nowMs) }
+            runCatching { alertDbRepository.recordSabreAlerts(unmutedAlerts, nowMs) }
         }
     }
 
     private fun applyAheadFilterAndCheckAlerts(location: Location, rawAlerts: List<RoadAlert>) {
+        val nowMs = System.currentTimeMillis()
+        RadarAppState.enforceMuteExpirations(nowMs)
         val settings = RadarAppState.settings.value
         val routePts = RadarAppState.routePoints.value
         val speedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
+        val speedMph = speedMps * 2.23693629
         val bearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
+        val envProfile = currentDrivingProfile
+
+        val effectiveLookaheadMiles = if (settings.adaptivePollingEnabled) {
+            minOf(settings.lookaheadMiles.toDouble(), envProfile.recommendedLookaheadMiles)
+                .coerceAtLeast(if (envProfile.mode == DrivingEnvironmentMode.HIGHWAY) settings.lookaheadMiles.toDouble() else 2.0)
+        } else {
+            settings.lookaheadMiles.toDouble()
+        }
+        val effectiveCorridorMeters = if (settings.adaptivePollingEnabled && envProfile.mode == DrivingEnvironmentMode.CITY) {
+            minOf(settings.corridorWidthMeters.toDouble(), envProfile.recommendedCorridorWidthMeters)
+        } else {
+            settings.corridorWidthMeters.toDouble()
+        }
+        val effectiveAlertThresholdMiles = if (settings.adaptivePollingEnabled && envProfile.mode == DrivingEnvironmentMode.CITY) {
+            minOf(settings.alertThresholdMiles.toDouble(), envProfile.recommendedAlertThresholdMiles)
+        } else {
+            settings.alertThresholdMiles.toDouble()
+        }
+
+        val activeRawAlerts = AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(rawAlerts, cachedAutoMuteZones)
 
         val result = AheadFilter.filterAheadPoints(
             carPoint = LatLngPoint(location.latitude, location.longitude),
             bearingDeg = bearingDeg,
             speedMps = speedMps,
             routePoints = routePts,
-            rawAlerts = rawAlerts,
-            corridorWidthMeters = settings.corridorWidthMeters.toDouble(),
-            lookaheadMiles = settings.lookaheadMiles.toDouble()
+            rawAlerts = activeRawAlerts,
+            corridorWidthMeters = effectiveCorridorMeters,
+            lookaheadMiles = effectiveLookaheadMiles
         )
-        RadarAppState.updateSabreAlerts(rawAlerts, result.alerts, result.mode)
+        val aheadIds = result.alerts.map { it.id }.toHashSet()
+        activeRawAlerts.forEach { rawAlert ->
+            val distMeters = AheadFilter.haversineMeters(
+                LatLngPoint(location.latitude, location.longitude),
+                LatLngPoint(rawAlert.lat, rawAlert.lng)
+            )
+            val isAhead = rawAlert.id in aheadIds &&
+                (bearingDeg == null || routePts.size >= 2 || VoiceAlertPolicy.isPointAheadOfVehicle(
+                    carLat = location.latitude,
+                    carLng = location.longitude,
+                    bearingDeg = bearingDeg,
+                    targetLat = rawAlert.lat,
+                    targetLng = rawAlert.lng
+                ))
+            passedAlertTracker.updateAndCheckPassed(rawAlert.id, distMeters, isAhead, nowMs)
+        }
 
-        // Check proximity threshold for Android Auto heads-up banner & TTS
-        val imminent = result.alerts.firstOrNull {
-            it.distanceMiles <= settings.alertThresholdMiles
+        val unpassedAhead = result.alerts.filterNot { passedAlertTracker.isMarkedPassed(it.id, nowMs) }
+        RadarAppState.updateSabreAlerts(activeRawAlerts, unpassedAhead, result.mode)
+
+        val imminentAlerts = unpassedAhead.filter { it.distanceMiles <= effectiveAlertThresholdMiles }
+        val imminent = imminentAlerts.firstOrNull()
+        if (imminentAlerts.isNotEmpty()) {
+            var latestSnap = tripTracker.snapshot()
+            imminentAlerts.forEach { alert ->
+                latestSnap = tripTracker.onSabreAlert(alert.id, alert.type)
+            }
+            RadarAppState.updateActiveTrip(latestSnap)
         }
         if (imminent != null) {
-            RadarAppState.updateActiveTrip(tripTracker.onSabreAlert(imminent.id))
-            if (audioManager.shouldAnnounceSabre(imminent)) {
+            val lowLevelSilentReason = LowLevelAlertPolicy.silentReasonForSabre(imminent, settings)
+            val speedLimitMph = RadarAppState.speedLimitMph.value
+            val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(speedMph, speedLimitMph, settings)
+            val tapMuted = RadarAppState.isAlertMuted(imminent.id, nowMs)
+            val suppressVoiceReason = when {
+                tapMuted -> "Muted (${RadarAppState.remainingAlertMuteSeconds(imminent.id, nowMs)}s)"
+                lowLevelSilentReason != null -> lowLevelSilentReason
+                speedQuiet -> VoiceAlertPolicy.formatSpeedSuppressionReason(speedLimitMph, settings.speedThresholdMarginPercent)
+                else -> null
+            }
+            val isSilentAlert = suppressVoiceReason != null
+            if (audioManager.shouldAnnounceSabre(imminent, nowMs)) {
                 val distText = String.format(Locale.US, "%.1f mi ahead", imminent.distanceMiles)
                 val roadText = if (imminent.roadName.isNotBlank()) " on ${imminent.roadName}" else ""
+                val silentSuffix = if (suppressVoiceReason != null) " • $suppressVoiceReason" else ""
                 RadarAppState.postThreatBanner(
                     ThreatBanner(
                         id = imminent.id,
                         title = "${imminent.label} • $distText",
-                        subtitle = "${imminent.description}$roadText",
+                        subtitle = "${imminent.description}$roadText$silentSuffix",
                         isRadar = false,
-                        isCritical = imminent.distanceMiles <= 0.6
+                        isCritical = !isSilentAlert && imminent.distanceMiles <= 0.6,
+                        isSilent = isSilentAlert
                     )
                 )
-                audioManager.speakSabreAlert(imminent)
-                RadarAppState.appendLog("ALERT", "${imminent.label} $distText$roadText", isWarning = true)
+                if (!isSilentAlert) {
+                    audioManager.speakSabreAlert(imminent)
+                }
+                RadarAppState.appendLog(
+                    if (isSilentAlert) "SILENT ALERT" else "ALERT",
+                    "${imminent.label} $distText$roadText$silentSuffix",
+                    isWarning = !isSilentAlert
+                )
             }
         }
     }
 
-    private fun handleUnidenAlert(alert: UnidenAlert?) {
-        val loc = RadarAppState.currentLocation.value
-        val speedMph = RadarAppState.currentSpeedMph.value
-        val speedLimit = RadarAppState.speedLimitMph.value
-        val roadName = RadarAppState.navStepPreview.value?.roadName.orEmpty()
+    private fun refreshEnforcementRiskState() {
         val settings = RadarAppState.settings.value
-
-        encounterTracker.onAlertPacket(
-            alert = alert,
-            location = loc,
-            speedMph = speedMph,
-            speedLimitMph = speedLimit,
-            roadName = roadName,
-            sabreAlerts = RadarAppState.rawSabreAlerts.value
-        )?.let { completed ->
-            handleCompletedEncounter(completed)
+        if (!settings.riskScoreEnabled) {
+            RadarAppState.updateEnforcementRisk(EnforcementRiskState())
+            return
         }
-
-        if (alert == null) {
-            if (encounterFlushJob?.isActive != true) {
-                encounterFlushJob = serviceScope.launch {
-                    delay(2_500L)
-                    encounterTracker.flushIfIdle()?.let { completed ->
-                        handleCompletedEncounter(completed)
-                    }
-                }
-            }
-        } else {
-            encounterFlushJob?.cancel()
-            encounterFlushJob = null
-        }
-
-        RadarAppState.updateActiveRadarAlert(alert)
-        if (alert == null) return
-
-        val nowMs = System.currentTimeMillis()
-        val prevAlert = recentBogeyWindow.lastOrNull()
-        val isIoJump = prevAlert != null &&
-            prevAlert.band == alert.band &&
-            RadarSignalIntelligence.isInstantOnJump(prevAlert.signalBars, alert.signalBars, nowMs - prevAlert.timestampMs)
-        recentBogeyWindow.addLast(alert)
-        while (recentBogeyWindow.size > 24 || (recentBogeyWindow.isNotEmpty() && nowMs - recentBogeyWindow.first().timestampMs > 8_000L)) {
-            recentBogeyWindow.removeFirst()
-        }
-        val bogeyCount = RadarSignalIntelligence.countActiveBogeys(recentBogeyWindow.toList(), nowMs)
-
-        val instantMuteActive = RadarAppState.isInstantMuteActive(nowMs)
-        val suppression = LockoutEngine.evaluateSuppression(
-            alert = alert,
-            location = loc,
-            speedMph = speedMph,
-            speedLimitMph = speedLimit,
-            settings = settings,
-            lockouts = cachedLockoutRules
+        val loc = RadarAppState.currentLocation.value
+        val carPt = loc?.let { LatLngPoint(it.latitude, it.longitude) }
+        val risk = EnforcementRiskEngine.computeRiskState(
+            carPoint = carPt,
+            clusters = cachedClusters,
+            aheadAlerts = RadarAppState.filteredSabreAlerts.value,
+            activeRadar = RadarAppState.activeRadarAlert.value,
+            recentR8Telemetry = RadarAppState.recentR8Telemetry.value,
+            aircraftTargets = RadarAppState.aircraftTargets.value
         )
-        val effectiveSuppressionReason = if (instantMuteActive) {
-            "Instant Mute (${RadarAppState.remainingInstantMuteSeconds(nowMs)}s)"
-        } else {
-            suppression.reason
-        }
-        val muteAudio = instantMuteActive || suppression.shouldMuteAudio
+        RadarAppState.updateEnforcementRisk(risk)
+    }
 
-        RadarAppState.updateRfIntelligence(
-            bogeys = bogeyCount,
-            instantOn = isIoJump || alert.band == RadarBand.POP,
-            suppressionReason = effectiveSuppressionReason
+    private fun refreshThreatSegmentsIfNeeded() {
+        val routePts = RadarAppState.routePoints.value
+        if (routePts.size < 2 || !RadarAppState.settings.value.riskScoreEnabled) {
+            if (RadarAppState.threatRouteSegments.value.isNotEmpty()) {
+                RadarAppState.updateThreatRouteSegments(emptyList())
+            }
+            lastThreatSegmentsSig = 0
+            return
+        }
+        val ahead = RadarAppState.filteredSabreAlerts.value
+        val incidents = RadarAppState.trafficIncidents.value
+        val clusters = cachedClusters
+        val sig = computeThreatSegmentsSignature(routePts, ahead, incidents, clusters)
+        if (sig == lastThreatSegmentsSig && RadarAppState.threatRouteSegments.value.isNotEmpty()) {
+            return
+        }
+        lastThreatSegmentsSig = sig
+        val segments = EnforcementRiskEngine.segmentRouteByRisk(
+            routePoints = routePts,
+            clusters = clusters,
+            alertsAhead = ahead,
+            trafficIncidents = incidents
         )
-
-        if (suppression.matchedLockout != null && !alert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
-            lastAutoLockoutMuteAtMs = nowMs
-            bleManager.sendMuteCommand()
-            RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${suppression.reason}")
-        }
-
-        RadarAppState.updateActiveTrip(tripTracker.onRadarAlert(alert.id))
-
-        val barsText = "${alert.signalBars}/${alert.maxBars}"
-        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(alert.band, alert.frequencyGhz)
-        val title = "${alert.band.displayName} ${alert.formattedFrequency()} • ${alert.direction.displayName}"
-        val subtitle = buildString {
-            append("Signal $barsText")
-            if (gunHint != null) append(" • $gunHint")
-            if (effectiveSuppressionReason != null) {
-                append(" • $effectiveSuppressionReason")
-            } else {
-                append(if (alert.isMuted) " • Muted" else " • Active Threat")
-            }
-        }
-
-        if (!muteAudio) {
-            RadarAppState.postThreatBanner(
-                ThreatBanner(
-                    id = alert.id,
-                    title = title,
-                    subtitle = subtitle,
-                    isRadar = true,
-                    isCritical = alert.signalBars >= 5 || alert.band.name == "LASER" || isIoJump
-                )
-            )
-            if (audioManager.shouldAnnounceRadar(alert, nowMs)) {
-                audioManager.speakRadarAlert(alert)
-                RadarAppState.appendLog("R8 HIT", "$title ($barsText)", isWarning = true)
-            }
-        }
-
-        if (!muteAudio &&
-            UnidenThreatSummaryService.shouldAutoTrigger(
-                alert = alert,
-                nowMs = nowMs,
-                lastAutoTriggerMs = lastAutoThreatSummaryMs,
-                settings = settings
-            )
-        ) {
-            lastAutoThreatSummaryMs = nowMs
-            UnidenThreatSummaryService.requestSummary(
-                context = this,
-                speakResult = true,
-                autoTriggered = true
-            )
-        }
+        RadarAppState.updateThreatRouteSegments(segments)
     }
 
     private fun handleCompletedEncounter(encounter: AlertEncounter) {
-        serviceScope.launch(Dispatchers.IO) {
-            encounterStore.saveEncounter(encounter)
-            val updatedAll = (listOf(encounter) + cachedEncounters).distinctBy { it.id }
-
-            // Auto-learn stationary K/X false lockouts after 3 consistent passes
-            val learnedRule = LockoutEngine.recordCandidatePass(
-                candidates = lockoutCandidates,
-                lat = encounter.lat,
-                lng = encounter.lng,
-                band = encounter.band,
-                frequencyGhz = encounter.frequencyGhz,
-                bearingDeg = encounter.bearingDeg,
-                roadName = encounter.roadName,
-                sabreCorroborated = encounter.sabreCorroborated,
-                existingRules = cachedLockoutRules
+        if (encounter.isBsmFlagged || encounter.isMovingFollowSource) {
+            val miles = encounter.travelDistanceMeters / 1609.344
+            val tag = if (encounter.isBsmFlagged) "BSM FILTER" else "PACE FILTER"
+            RadarAppState.appendLog(
+                tag,
+                "Dropped moving/BSM ${encounter.band.displayName} session (${String.format(Locale.US, "%.2f", miles)} mi)"
             )
-            if (learnedRule != null) {
-                lockoutStore.saveRule(learnedRule)
-                RadarAppState.appendLog(
-                    "LOCKOUT",
-                    "Auto-learned stationary ${learnedRule.band.displayName} lockout (${learnedRule.passCount} passes)"
-                )
+            return
+        }
+        val matchedZone = AutoMuteIntelligenceEngine.findMatchingRadarEncounterMuteZone(encounter, cachedAutoMuteZones)
+        if (matchedZone != null) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { alertDbRepository.touchAutoMuteZoneMatched(matchedZone.id) }
             }
-
-            // Trigger Gemini AI class tagging for newly stored untagged encounters
-            if (updatedAll.any { !it.aiTagged }) {
+            return
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            alertDbRepository.recordRadarEncounter(encounter)
+            if (!encounter.aiTagged && !encounter.excludedWeakSignal) {
                 triggerAiEncounterTagging(forceAll = false)
             }
         }
@@ -816,7 +947,7 @@ class RadarForegroundService : Service() {
 
     private suspend fun classifyUntaggedEncountersWithAi(forceAll: Boolean) {
         val current = cachedEncounters.ifEmpty {
-            runCatching { encounterStore.encountersFlow.first() }.getOrDefault(emptyList())
+            runCatching { alertDbRepository.rollingRadarEncountersFlow.first() }.getOrDefault(emptyList())
         }
         val targets = if (forceAll) {
             current.filter { !it.aiTagged }.ifEmpty { current.take(8) }
@@ -839,7 +970,7 @@ class RadarForegroundService : Service() {
                 )
             }
             if (updated.isNotEmpty()) {
-                encounterStore.updateEncounters(updated)
+                alertDbRepository.updateRadarEncounters(updated)
                 RadarAppState.appendLog("AI TAG", "Tagged ${updated.size} radar encounter(s) on heat map")
             }
         } catch (err: Exception) {
@@ -856,7 +987,7 @@ class RadarForegroundService : Service() {
             RadarAppState.appendLog("LOCKOUT", "Active alert + GPS fix required for manual lockout", isWarning = true)
             return
         }
-        if (!LockoutEngine.isEligibleForAutoLockout(alert.band)) {
+        if (!LockoutEngine.isEligibleForGeofenceMute(alert.band)) {
             RadarAppState.appendLog("LOCKOUT", "Ka/Laser alerts cannot be locked out for safety", isWarning = true)
             return
         }
@@ -866,21 +997,26 @@ class RadarForegroundService : Service() {
             RadarAppState.appendLog("LOCKOUT", "${alert.band.displayName} ${alert.formattedFrequency()} is already locked out here")
             return
         }
+        val bearing = loc.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val isMrcd = alert.band == RadarBand.MRCD
         val rule = GeoLockoutRule(
             id = java.util.UUID.randomUUID().toString(),
             lat = loc.latitude,
             lng = loc.longitude,
             band = alert.band,
             frequencyGhz = alert.frequencyGhz,
-            bearingDeg = loc.takeIf { it.hasBearing() }?.bearing?.toDouble(),
+            frequencyToleranceGhz = if (isMrcd) AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ else 0.008,
+            bearingDeg = bearing,
+            headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+            matchHeading = isMrcd && bearing != null,
             roadName = RadarAppState.navStepPreview.value?.roadName.orEmpty(),
             isAutoLearned = false,
             passCount = 1,
             enabled = true
         )
         serviceScope.launch(Dispatchers.IO) {
-            lockoutStore.saveRule(rule)
-            RadarAppState.appendLog("LOCKOUT", "Saved manual GPS lockout for ${alert.band.displayName} ${alert.formattedFrequency()}")
+            alertDbRepository.saveGeoLockoutRule(rule, AutoMuteOrigin.LIVE_LOCKOUT)
+            RadarAppState.appendLog("LOCKOUT", "Saved manual geofence mute for ${alert.band.displayName} ${alert.formattedFrequency()}")
         }
         if (!alert.isMuted) {
             bleManager.sendMuteCommand()
@@ -894,14 +1030,23 @@ class RadarForegroundService : Service() {
             return
         }
         val routePoints = RadarAppState.routePoints.value
+        val bearingDeg = location.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val nowMs = System.currentTimeMillis()
         val upcoming = HeatmapClusterEngine.findUpcomingThreatClusters(
             carLocation = LatLngPoint(location.latitude, location.longitude),
             routePoints = routePoints,
-            clusters = clusters
-        ).firstOrNull()
+            clusters = clusters,
+            bearingDeg = bearingDeg
+        ).firstOrNull { (cluster, distMi) ->
+            !passedAlertTracker.updateAndCheckPassed(
+                alertId = "hotspot_${cluster.id}",
+                distanceMeters = distMi * 1609.344,
+                isAhead = true,
+                nowMs = nowMs
+            )
+        }
 
         RadarAppState.updateUpcomingHotspotWarning(upcoming)
-        val nowMs = System.currentTimeMillis()
         if (upcoming != null &&
             upcoming.second <= 1.2 &&
             (upcoming.first.id != lastHotspotAnnouncedId || (nowMs - lastHotspotAnnouncedAtMs) > 300_000L)
@@ -909,105 +1054,58 @@ class RadarForegroundService : Service() {
             lastHotspotAnnouncedId = upcoming.first.id
             lastHotspotAnnouncedAtMs = nowMs
             val c = upcoming.first
-            val freqHint = c.dominantFrequencyGhz?.let { String.format(java.util.Locale.US, " %.1f", it) }.orEmpty()
+            val freqHint = c.dominantFrequencyGhz?.let { String.format(Locale.US, " %.1f", it) }.orEmpty()
             val msg = "Approaching ${c.dominantBand.displayName}$freqHint hotspot on ${c.roadName}, ${c.encounterCount} prior alerts logged."
-            audioManager.speak(msg, queueFlush = false)
-            RadarAppState.appendLog("HEATMAP", msg, isWarning = true)
-        }
-    }
-
-    private fun startAircraftPollingLoop() {
-        aircraftPollingJob?.cancel()
-        aircraftPollingJob = serviceScope.launch {
-            while (isActive) {
-                if (RadarAppState.settings.value.showAircraftLayer) {
-                    refreshAircraftOnce()
-                } else if (RadarAppState.aircraftTargets.value.isNotEmpty()) {
-                    RadarAppState.updateAircraftTargets(emptyList())
-                }
-                delay(35_000L)
-            }
-        }
-    }
-
-    private suspend fun refreshAircraftOnce() {
-        val loc = RadarAppState.currentLocation.value ?: return
-        val targets = MapOverlaysRepository.fetchNearbyAircraft(loc)
-        RadarAppState.updateAircraftTargets(targets)
-        val orbiting = targets.firstOrNull { it.isLikelyLawEnforcementOrbit }
-        if (orbiting != null) {
-            RadarAppState.appendLog(
-                "ADS-B",
-                "Low-altitude aircraft ${orbiting.callsign} (${orbiting.altitudeFeet} ft, ${orbiting.speedKnots} kt)",
-                isWarning = true
+            val settings = RadarAppState.settings.value
+            val speedMph = if (location.hasSpeed()) location.speed * 2.23693629 else RadarAppState.currentSpeedMph.value
+            val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
+                currentSpeedMph = speedMph,
+                speedLimitMph = RadarAppState.speedLimitMph.value,
+                settings = settings
             )
+            if (!speedQuiet &&
+                !RadarAppState.isManualMuteActive(nowMs) &&
+                !RadarAppState.isInstantMuteActive(nowMs) &&
+                !RadarAppState.isAlertMuted("hotspot_${c.id}", nowMs)
+            ) {
+                audioManager.speak(msg, queueFlush = false)
+            }
+            RadarAppState.appendLog("HEATMAP", msg, isWarning = true)
         }
     }
 
     private fun saveCurrentTripAndRestart(forceSave: Boolean) {
         val summary = tripTracker.finishSession(forceSave = forceSave)
         tripTracker.startSession(destination = RadarAppState.activeDestination.value?.name)
+        unidenCoordinator.startNewTripSession()
         RadarAppState.updateActiveTrip(tripTracker.snapshot())
         if (summary != null) {
+            val activeOverlay = RadarAppState.completedTripSummary.value
+            if (activeOverlay != null) {
+                RadarAppState.publishCompletedTripSummary(
+                    summary.copy(
+                        destinationName = summary.destinationName ?: activeOverlay.destinationName
+                    )
+                )
+            }
             serviceScope.launch(Dispatchers.IO) {
                 tripSummaryStore.saveTrip(summary)
                 RadarAppState.appendLog(
                     "TRIP",
-                    "Saved trip: ${String.format(Locale.US, "%.1f mi", summary.distanceMiles)}, avg ${summary.averageSpeedMph.toInt()} mph, ${summary.totalAlerts} alerts"
+                    "Saved trip: ${String.format(Locale.US, "%.1f mi", summary.distanceMiles)}, avg ${summary.averageSpeedMph.toInt()} mph, ${summary.alertedSpeedTrapsEncountered} speed traps"
                 )
             }
         }
     }
 
-    private fun createNotificationChannel() {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "RadarHUD Telemetry",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Keeps Uniden R8 BLE, SABRE alerts, and Android Auto navigation active"
-        }
-        manager.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(contentText: String): Notification {
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val muteIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, RadarForegroundService::class.java).apply { action = ACTION_MUTE_R8 },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, RadarForegroundService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("RadarHUD Active")
-            .setContentText(contentText)
-            .setOngoing(true)
-            .setContentIntent(openAppIntent)
-            .addAction(0, "Mute R8", muteIntent)
-            .addAction(0, "Stop", stopIntent)
-            .build()
-    }
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        encounterTracker.forceFlush()?.let { pending ->
-            CoroutineScope(NonCancellable + Dispatchers.IO).launch {
-                runCatching { encounterStore.saveEncounter(pending) }
+        unidenCoordinator.forceFlush()?.let { pending ->
+            if (AutoMuteIntelligenceEngine.findMatchingRadarEncounterMuteZone(pending, cachedAutoMuteZones) == null) {
+                CoroutineScope(NonCancellable + Dispatchers.IO).launch {
+                    runCatching { alertDbRepository.recordRadarEncounter(pending) }
+                }
             }
         }
         val summary = tripTracker.finishSession(forceSave = false)
@@ -1018,20 +1116,30 @@ class RadarForegroundService : Service() {
         }
         RadarAppState.updateActiveTrip(com.example.state.ActiveTripTelemetry())
         RadarAppState.updateSpeedLimitMph(null)
+        RadarAppState.updateCurrentRoadName(null)
         RadarAppState.setServiceRunning(false)
-        speedLimitJob?.cancel()
-        sabrePollingJob?.cancel()
-        aircraftPollingJob?.cancel()
+        if (::wearBridge.isInitialized) {
+            wearBridge.stop()
+        }
+        pollingCoordinator.cancelAll()
         aiTaggingJob?.cancel()
-        encounterFlushJob?.cancel()
+        unidenCoordinator.cancelJobs()
         instantMuteTimerJob?.cancel()
         NavigatorHolder.onSimulatedLocationListener = null
-        locationTrackingStarted = false
-        lastSpeedSampleLocation = null
-        runCatching { fusedLocationClient.removeLocationUpdates(fusedLocationCallback) }
-        runCatching { locationManager?.removeUpdates(systemLocationListener) }
+        locationController.stop()
         runCatching { carConnection?.type?.removeObserver(carConnectionObserver) }
         carConnection = null
+        clearStateActionHooks()
+        voiceCoordinator.destroy()
+        bleManager.stopBleScan()
+        bleManager.disconnect()
+        audioManager.shutdown()
+        NavigatorHolder.cleanup()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun clearStateActionHooks() {
         RadarAppState.onMuteR8Requested = null
         RadarAppState.onUserMarkR8Requested = null
         RadarAppState.onMuteR8WithResult = null
@@ -1044,6 +1152,7 @@ class RadarForegroundService : Service() {
         RadarAppState.onDisconnectR8Requested = null
         RadarAppState.onNavigateToDestinationRequested = null
         RadarAppState.onStopGuidanceRequested = null
+        RadarAppState.onDetourRouteRequested = null
         RadarAppState.onPollSabreNowRequested = null
         RadarAppState.onAutoDriveRequested = null
         RadarAppState.onSaveAndResetTripRequested = null
@@ -1059,12 +1168,11 @@ class RadarForegroundService : Service() {
         RadarAppState.onAiTagEncountersRequested = null
         RadarAppState.onRefreshAircraftRequested = null
         RadarAppState.onSilenceAudioRequested = null
-        voiceCoordinator.destroy()
-        bleManager.stopBleScan()
-        bleManager.disconnect()
-        audioManager.shutdown()
-        NavigatorHolder.cleanup()
-        serviceScope.cancel()
-        super.onDestroy()
+        RadarAppState.onRefreshFavoriteEtasRequested = null
+        RadarAppState.onSetR8SensitivityModeRequested = null
+        RadarAppState.onToggleAverageSpeedSimulatorRequested = null
+        RadarAppState.onPreviewBandToneRequested = null
+        RadarAppState.onRefreshWearNodesRequested = null
+        RadarAppState.onPushWearTestAlertRequested = null
     }
 }

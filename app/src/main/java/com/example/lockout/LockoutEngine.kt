@@ -44,6 +44,10 @@ object LockoutEngine {
         return band == RadarBand.K || band == RadarBand.X
     }
 
+    fun isEligibleForGeofenceMute(band: RadarBand): Boolean {
+        return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD
+    }
+
     fun evaluateSuppression(
         alert: UnidenAlert,
         location: Location?,
@@ -52,8 +56,8 @@ object LockoutEngine {
         settings: RadarHudSettings,
         lockouts: List<GeoLockoutRule>
     ): AudioSuppressionDecision {
-        // Never suppress Ka, Laser, MRCD, or POP via auto-lockouts or low-speed quiet ride
-        if (!isEligibleForAutoLockout(alert.band)) {
+        // Ka, Laser, and POP are NEVER suppressed by lockouts or low-speed quiet ride
+        if (!isEligibleForGeofenceMute(alert.band)) {
             return AudioSuppressionDecision(shouldMuteAudio = false)
         }
 
@@ -63,11 +67,17 @@ object LockoutEngine {
             null
         }
         if (matched != null) {
+            val dirSuffix = if (matched.matchHeading && matched.bearingDeg != null) " • Directional" else ""
             return AudioSuppressionDecision(
                 shouldMuteAudio = true,
                 matchedLockout = matched,
-                reason = "GPS+Freq Lockout (${matched.roadName.ifBlank { alert.band.displayName }})"
+                reason = "GPS Lockout (${matched.roadName.ifBlank { alert.band.displayName }}$dirSuffix)"
             )
+        }
+
+        // Low-speed quiet ride applies ONLY to K/X (never globally mutes MRCD)
+        if (!isEligibleForAutoLockout(alert.band)) {
+            return AudioSuppressionDecision(shouldMuteAudio = false)
         }
 
         if (settings.lowSpeedQuietMph > 0 && speedMph < settings.lowSpeedQuietMph) {
@@ -92,7 +102,7 @@ object LockoutEngine {
         location: Location,
         lockouts: List<GeoLockoutRule>
     ): GeoLockoutRule? {
-        if (!isEligibleForAutoLockout(alert.band)) return null
+        if (!isEligibleForGeofenceMute(alert.band)) return null
         val carPt = LatLngPoint(location.latitude, location.longitude)
         val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
 
@@ -105,9 +115,10 @@ object LockoutEngine {
             ) {
                 return@firstOrNull false
             }
-            if (rule.bearingDeg != null && bearing != null) {
+            if (rule.matchHeading && rule.bearingDeg != null) {
+                if (bearing == null) return@firstOrNull false
                 val angleDiff = abs(((bearing - rule.bearingDeg + 540.0) % 360.0) - 180.0)
-                if (angleDiff > 55.0) return@firstOrNull false
+                if (angleDiff > rule.headingToleranceDeg.coerceIn(15.0, 120.0)) return@firstOrNull false
             }
             true
         }

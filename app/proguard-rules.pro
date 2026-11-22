@@ -1,21 +1,57 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# RadarHUD R8 / ProGuard Release Hardening Rules
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve readable stack traces (with stripped original filenames)
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep Android manifest components (Services, Receivers, Activities, Application)
+-keep class com.example.RadarHudApplication { *; }
+-keep class com.example.MainActivity { *; }
+-keep class com.example.service.RadarForegroundService { *; }
+-keep class com.example.service.UnidenThreatSummaryService { *; }
+-keep class com.example.sabre.SabreBroadcastReceiver { *; }
+-keep class com.example.auto.RadarCarAppService { *; }
+-keep class com.example.auto.** extends androidx.car.app.Screen { *; }
+-keep class com.example.auto.** extends androidx.car.app.Session { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Android Auto Car App Library reflection & IPC models
+-keep class androidx.car.app.** { *; }
+-dontwarn androidx.car.app.**
+
+# Room Database entities, DAOs, and generated implementations
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao interface * { *; }
+-keep class com.example.db.** { *; }
+-dontwarn androidx.room.paging.**
+
+# osmdroid map tiles & reflection-loaded tile providers
+-keep class org.osmdroid.** { *; }
+-dontwarn org.osmdroid.**
+
+# OkHttp & Kotlin Coroutines optional runtime platform checks
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn kotlinx.coroutines.**
+
+# Firebase AI Logic, App Check, and Play Services Location
+-keep class com.google.firebase.** { *; }
+-dontwarn com.google.firebase.**
+-dontwarn com.google.android.gms.**
+
+# Keep DataStore protobuf / preference classes
+-keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite {
+    <fields>;
+}
+
+# Wear OS Wearable Data Layer & Listener Service
+-keep class com.example.wear.PhoneWearListenerService { *; }
+-keep class com.google.android.gms.wearable.** { *; }
+-dontwarn com.google.android.gms.wearable.**
+
+# Keep Kotlin Metadata for reflection/JSON/Compose runtime stability
+-keep class kotlin.Metadata { *; }

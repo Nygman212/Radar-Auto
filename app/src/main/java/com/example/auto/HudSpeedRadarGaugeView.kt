@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
 import com.example.state.HudGaugeSnapshot
+import com.example.state.RadarDirection
 import com.example.state.SpeedLimitEvaluator
 import com.example.state.SpeedZone
 import com.example.state.UnidenAlert
@@ -22,7 +23,7 @@ import java.util.Locale
  * Custom Android View rendered inside Android Auto's VirtualDisplay HUD overlay.
  * Visualizes live vehicle speed alongside Uniden R8 radar alert intensity using dual arc gauges,
  * with a white actual Speed box (Normal=Dark, 1mph..+8% rounded up=Orange, >8%=Red)
- * positioned directly beside a black Speed Limit box.
+ * positioned directly beside a black Speed Limit box, plus directional arrow & bogey count.
  */
 class HudSpeedRadarGaugeView @JvmOverloads constructor(
     context: Context,
@@ -38,6 +39,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         isMuted = false
     )
     private var activeRadar: UnidenAlert? = null
+    private var bogeyCount: Int = 0
     private var isNightTheme: Boolean = true
 
     private val density = context.resources.displayMetrics.density
@@ -78,7 +80,8 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         activeRadar: UnidenAlert?,
         unidenState: UnidenConnectionState,
         isMuted: Boolean,
-        isNight: Boolean
+        isNight: Boolean,
+        bogeyCount: Int = 0
     ) {
         val nextSnapshot = SpeedLimitEvaluator.computeGaugeSnapshot(
             speedMph = speedMph,
@@ -87,10 +90,15 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
             unidenState = unidenState,
             isMuted = isMuted
         )
-        if (nextSnapshot == snapshot && activeRadar == this.activeRadar && isNight == this.isNightTheme) {
+        if (nextSnapshot == snapshot &&
+            activeRadar == this.activeRadar &&
+            isNight == this.isNightTheme &&
+            bogeyCount == this.bogeyCount
+        ) {
             return
         }
         this.activeRadar = activeRadar
+        this.bogeyCount = bogeyCount
         this.isNightTheme = isNight
         this.snapshot = nextSnapshot
         invalidate()
@@ -376,15 +384,57 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         fillPaint.color = accent
         canvas.drawCircle(cx, cy, 3.8f * density, fillPaint)
 
-        monoBoldPaint.textSize = 9.5f * density
-        monoBoldPaint.color = accent
-        canvas.drawText(snapshot.radarTitle, cx, top + diameter - 12f * density, monoBoldPaint)
+        activeRadar?.let { hit ->
+            val arrowGlyph = when (hit.direction) {
+                RadarDirection.FRONT -> "▲"
+                RadarDirection.SIDE -> "◀▶"
+                RadarDirection.REAR -> "▼"
+                RadarDirection.UNKNOWN -> "•"
+            }
+            monoBoldPaint.textSize = 9.5f * density
+            monoBoldPaint.color = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
+            canvas.drawText(arrowGlyph, cx, cy - 8f * density, monoBoldPaint)
+
+            if (bogeyCount > 1) {
+                val badgeW = 19f * density
+                val badgeH = 11f * density
+                val badgeLeft = left + diameter - badgeW
+                val badgeTop = top + 1f * density
+                boxRect.set(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
+                fillPaint.color = Color.rgb(198, 40, 40)
+                canvas.drawRoundRect(boxRect, 4f * density, 4f * density, fillPaint)
+                monoBoldPaint.textSize = 7.5f * density
+                monoBoldPaint.color = Color.WHITE
+                canvas.drawText("${bogeyCount}x", badgeLeft + badgeW / 2f, badgeTop + 8.5f * density, monoBoldPaint)
+            }
+        }
+
+        if (snapshot.isRadarAlertActive) {
+            val pillW = 36f * density
+            val pillH = 12f * density
+            val pillLeft = cx - pillW / 2f
+            val pillTop = top + diameter - 21f * density
+            boxRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            fillPaint.color = if (snapshot.isLaserAlert || snapshot.radarBars >= 6) {
+                Color.rgb(198, 40, 40)
+            } else {
+                Color.rgb(194, 94, 0)
+            }
+            canvas.drawRoundRect(boxRect, 4f * density, 4f * density, fillPaint)
+            monoBoldPaint.textSize = 9f * density
+            monoBoldPaint.color = Color.WHITE
+            canvas.drawText(snapshot.radarTitle, cx, pillTop + 9f * density, monoBoldPaint)
+        } else {
+            monoBoldPaint.textSize = 9.5f * density
+            monoBoldPaint.color = accent
+            canvas.drawText(snapshot.radarTitle, cx, top + diameter - 12f * density, monoBoldPaint)
+        }
 
         labelPaint.textSize = 7.5f * density
-        labelPaint.color = if (isNightTheme) Color.rgb(159, 176, 201) else Color.rgb(71, 85, 105)
+        labelPaint.color = if (isNightTheme) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59)
         val sub = activeRadar?.frequencyGhz?.takeIf { it > 0.0 }?.let {
             String.format(Locale.US, "%.2fG", it)
         } ?: snapshot.radarSubtitle
-        canvas.drawText(sub, cx, top + diameter - 3f * density, labelPaint)
+        canvas.drawText(sub, cx, top + diameter - 2.5f * density, labelPaint)
     }
 }

@@ -6,23 +6,19 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -31,12 +27,14 @@ import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.Whatshot
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -53,11 +51,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -83,20 +84,22 @@ import com.example.phone.CockpitScreen
 import com.example.phone.CopilotScreen
 import com.example.phone.DevicesScreen
 import com.example.phone.DiagnosticsScreen
+import com.example.phone.HeatmapScreen
 import com.example.phone.InstantMuteHudFab
 import com.example.phone.NavigateScreen
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
 import com.example.service.NavigatorHolder
 import com.example.state.RadarAppState
-import com.example.ui.theme.CockpitDivider
-import com.example.ui.theme.CockpitObsidian
-import com.example.ui.theme.CockpitSlate
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.ElectricCyanDim
 import com.example.ui.theme.RadarHudTheme
-import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.RadarTheme
+import com.example.ui.theme.resolveDarkTheme
 
+/**
+ * Streamlined 5-tab primary navigation for glare-free, uncluttered phone driving ergonomics.
+ * Secondary tools (AI Co-Pilot & BLE Diagnostics) open cleanly as sub-routes and unwind automatically
+ * whenever any primary tab is selected.
+ */
 private enum class HudTab(
     val route: String,
     val labelRes: Int,
@@ -118,12 +121,12 @@ private enum class HudTab(
         unselectedIcon = Icons.Outlined.Navigation,
         testTag = "tab_navigate"
     ),
-    COPILOT(
-        route = "copilot",
-        labelRes = R.string.nav_copilot,
-        selectedIcon = Icons.Filled.AutoAwesome,
-        unselectedIcon = Icons.Outlined.AutoAwesome,
-        testTag = "tab_copilot"
+    HEATMAP(
+        route = "heatmap",
+        labelRes = R.string.nav_heatmap,
+        selectedIcon = Icons.Filled.Whatshot,
+        unselectedIcon = Icons.Outlined.Whatshot,
+        testTag = "tab_heatmap"
     ),
     DEVICES(
         route = "devices",
@@ -142,23 +145,50 @@ private enum class HudTab(
 }
 
 const val ROUTE_DIAGNOSTICS = "diagnostics"
+const val ROUTE_COPILOT = "copilot"
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            // Clear any stale exit flag left over from a prior car disconnect before app restart
+            RadarAppState.acknowledgeExitHandled()
+        }
         configureAppCheck(this, intent)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-        )
+        enableEdgeToEdge()
 
-        // Initialize zero-key OpenMaps (OSM + OSRM) routing engine immediately
-        NavigatorHolder.initializeWithActivity(this)
+        // Initialize TomTom Maps, Traffic & Extended Routing engine immediately
+        runCatching { NavigatorHolder.initializeWithActivity(this) }
 
         setContent {
-            RadarHudTheme {
-                val viewModel: RadarHudViewModel = viewModel()
+            val viewModel: RadarHudViewModel = viewModel()
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val isDark = resolveDarkTheme(settings.appThemeMode)
+
+            DisposableEffect(isDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    },
+                    navigationBarStyle = if (isDark) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    }
+                )
+                onDispose {}
+            }
+
+            RadarHudTheme(appThemeMode = settings.appThemeMode) {
                 val shouldExit by RadarAppState.shouldExitApp.collectAsStateWithLifecycle()
                 val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -186,6 +216,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
+    val colors = RadarTheme.colors
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: HudTab.COCKPIT.route
@@ -193,6 +224,7 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
     val commandFeedback by viewModel.lastR8CommandFeedback.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarScope = rememberCoroutineScope()
     val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route ||
         currentRoute == HudTab.NAVIGATE.route
 
@@ -208,15 +240,15 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(CockpitObsidian)
+            .background(colors.canvas)
             .drawBehind {
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            ElectricCyan.copy(alpha = 0.08f),
+                            colors.accent.copy(alpha = if (colors.isDark) 0.07f else 0.05f),
                             Color.Transparent
                         ),
-                        center = Offset(size.width * 0.5f, size.height * 0.06f),
+                        center = Offset(size.width * 0.5f, size.height * 0.05f),
                         radius = size.maxDimension * 0.65f
                     )
                 )
@@ -245,9 +277,9 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             bottomBar = {
                 if (!isExpanded) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        HorizontalDivider(thickness = 1.dp, color = CockpitDivider)
+                        HorizontalDivider(thickness = 1.dp, color = colors.divider)
                         NavigationBar(
-                            containerColor = CockpitSlate,
+                            containerColor = colors.chromeSurface,
                             tonalElevation = 0.dp
                         ) {
                             HudTab.entries.forEach { tab ->
@@ -264,15 +296,17 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                     label = {
                                         Text(
                                             text = stringResource(tab.labelRes),
-                                            maxLines = 1
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            style = MaterialTheme.typography.labelSmall
                                         )
                                     },
                                     colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = ElectricCyan,
-                                        selectedTextColor = ElectricCyan,
-                                        indicatorColor = ElectricCyanDim,
-                                        unselectedIconColor = TextSecondary,
-                                        unselectedTextColor = TextSecondary
+                                        selectedIconColor = colors.onAccentContainer,
+                                        selectedTextColor = colors.onAccentContainer,
+                                        indicatorColor = colors.accentContainer,
+                                        unselectedIconColor = colors.textSecondary,
+                                        unselectedTextColor = colors.textSecondary
                                     ),
                                     modifier = Modifier.testTag(tab.testTag)
                                 )
@@ -289,11 +323,11 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             ) {
                 if (isExpanded) {
                     NavigationRail(
-                        containerColor = CockpitSlate,
+                        containerColor = colors.chromeSurface,
                         header = {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = ElectricCyanDim,
+                                color = colors.accentContainer,
                                 modifier = Modifier
                                     .padding(top = 8.dp, bottom = 12.dp)
                                     .size(44.dp)
@@ -302,7 +336,7 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                     Icon(
                                         imageVector = Icons.Filled.Radar,
                                         contentDescription = "RadarHUD",
-                                        tint = ElectricCyan,
+                                        tint = colors.onAccentContainer,
                                         modifier = Modifier.size(24.dp)
                                     )
                                 }
@@ -320,17 +354,53 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                         contentDescription = stringResource(tab.labelRes)
                                     )
                                 },
-                                label = { Text(stringResource(tab.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
                                 colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = ElectricCyan,
-                                    selectedTextColor = ElectricCyan,
-                                    indicatorColor = ElectricCyanDim,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
+                                    selectedIconColor = colors.onAccentContainer,
+                                    selectedTextColor = colors.onAccentContainer,
+                                    indicatorColor = colors.accentContainer,
+                                    unselectedIconColor = colors.textSecondary,
+                                    unselectedTextColor = colors.textSecondary
                                 ),
                                 modifier = Modifier.testTag(tab.testTag)
                             )
                         }
+                        val copilotSelected = currentRoute == ROUTE_COPILOT
+                        NavigationRailItem(
+                            selected = copilotSelected,
+                            onClick = {
+                                navController.navigate(ROUTE_COPILOT) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            icon = {
+                                Icon(
+                                    imageVector = if (copilotSelected) Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome,
+                                    contentDescription = stringResource(R.string.nav_copilot)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.nav_copilot),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            colors = NavigationRailItemDefaults.colors(
+                                selectedIconColor = colors.onAccentContainer,
+                                selectedTextColor = colors.onAccentContainer,
+                                indicatorColor = colors.accentContainer,
+                                unselectedIconColor = colors.textSecondary,
+                                unselectedTextColor = colors.textSecondary
+                            ),
+                            modifier = Modifier.testTag("rail_copilot")
+                        )
                         val diagnosticsSelected = currentRoute == ROUTE_DIAGNOSTICS
                         NavigationRailItem(
                             selected = diagnosticsSelected,
@@ -345,13 +415,19 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                     contentDescription = stringResource(R.string.nav_diagnostics)
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_diagnostics)) },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.nav_diagnostics),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
                             colors = NavigationRailItemDefaults.colors(
-                                selectedIconColor = ElectricCyan,
-                                selectedTextColor = ElectricCyan,
-                                indicatorColor = ElectricCyanDim,
-                                unselectedIconColor = TextSecondary,
-                                unselectedTextColor = TextSecondary
+                                selectedIconColor = colors.onAccentContainer,
+                                selectedTextColor = colors.onAccentContainer,
+                                indicatorColor = colors.accentContainer,
+                                unselectedIconColor = colors.textSecondary,
+                                unselectedTextColor = colors.textSecondary
                             ),
                             modifier = Modifier.testTag("rail_diagnostics")
                         )
@@ -359,12 +435,17 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     VerticalDivider(
                         modifier = Modifier.fillMaxHeight(),
                         thickness = 1.dp,
-                        color = CockpitDivider
+                        color = colors.divider
                     )
                 }
 
                 val openDiagnostics = {
                     navController.navigate(ROUTE_DIAGNOSTICS) {
+                        launchSingleTop = true
+                    }
+                }
+                val openCopilot = {
+                    navController.navigate(ROUTE_COPILOT) {
                         launchSingleTop = true
                     }
                 }
@@ -380,31 +461,68 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                             isExpandedWidth = isExpanded,
                             onOpenDevicesTab = { navigateToTab(navController, HudTab.DEVICES.route) },
                             onOpenNavigateTab = { navigateToTab(navController, HudTab.NAVIGATE.route) },
-                            onOpenDiagnostics = openDiagnostics
+                            onOpenDiagnostics = openDiagnostics,
+                            onOpenCopilot = openCopilot
                         )
                     }
                     composable(HudTab.NAVIGATE.route) {
-                        NavigateScreen(viewModel = viewModel)
+                        NavigateScreen(
+                            viewModel = viewModel,
+                            isExpandedWidth = isExpanded
+                        )
                     }
-                    composable(HudTab.COPILOT.route) {
-                        CopilotScreen(viewModel = viewModel)
+                    composable(HudTab.HEATMAP.route) {
+                        HeatmapScreen(
+                            viewModel = viewModel,
+                            isExpandedWidth = isExpanded,
+                            onShowFeedback = { message, actionLabel, onAction ->
+                                snackbarScope.launch {
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                    val result = snackbarHostState.showSnackbar(
+                                        message = message,
+                                        actionLabel = actionLabel,
+                                        duration = SnackbarDuration.Short
+                                    )
+                                    if (result == SnackbarResult.ActionPerformed) {
+                                        onAction?.invoke()
+                                    }
+                                }
+                            }
+                        )
                     }
                     composable(HudTab.DEVICES.route) {
                         DevicesScreen(
                             viewModel = viewModel,
+                            isExpandedWidth = isExpanded,
                             onOpenDiagnostics = openDiagnostics
                         )
                     }
                     composable(HudTab.SETTINGS.route) {
                         SettingsScreen(
                             viewModel = viewModel,
-                            onOpenDiagnostics = openDiagnostics
+                            isExpandedWidth = isExpanded,
+                            onOpenDiagnostics = openDiagnostics,
+                            onOpenCopilot = openCopilot
+                        )
+                    }
+                    composable(ROUTE_COPILOT) {
+                        CopilotScreen(
+                            viewModel = viewModel,
+                            onNavigateBack = {
+                                if (!navController.popBackStack()) {
+                                    navigateToTab(navController, HudTab.COCKPIT.route)
+                                }
+                            }
                         )
                     }
                     composable(ROUTE_DIAGNOSTICS) {
                         DiagnosticsScreen(
                             viewModel = viewModel,
-                            onNavigateBack = { navController.popBackStack() }
+                            onNavigateBack = {
+                                if (!navController.popBackStack()) {
+                                    navigateToTab(navController, HudTab.SETTINGS.route)
+                                }
+                            }
                         )
                     }
                 }
@@ -413,10 +531,26 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     }
 }
 
-private fun navigateToTab(navController: NavHostController, route: String) {
-    navController.navigate(route) {
-        popUpTo(HudTab.COCKPIT.route) { saveState = true }
-        launchSingleTop = true
-        restoreState = true
+internal fun navigateToTab(navController: NavHostController, route: String) {
+    runCatching {
+        val current = navController.currentDestination?.route
+        // Always unwind nested sub-routes (Diagnostics, Co-Pilot) so selecting Settings or any tab
+        // lands directly on that tab's root screen.
+        if (current == ROUTE_DIAGNOSTICS) {
+            navController.popBackStack(ROUTE_DIAGNOSTICS, inclusive = true)
+        } else if (current == ROUTE_COPILOT) {
+            navController.popBackStack(ROUTE_COPILOT, inclusive = true)
+        }
+        if (navController.currentDestination?.route == route) {
+            return
+        }
+        navController.navigate(route) {
+            popUpTo(HudTab.COCKPIT.route) {
+                inclusive = false
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
     }
 }

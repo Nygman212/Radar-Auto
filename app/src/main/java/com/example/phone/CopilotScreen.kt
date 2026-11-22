@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -51,24 +51,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.state.UnidenConnectionState
-import com.example.ui.theme.CockpitCard
-import com.example.ui.theme.CockpitCardElevated
-import com.example.ui.theme.CockpitDivider
-import com.example.ui.theme.CockpitOutline
-import com.example.ui.theme.CockpitSlate
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.ElectricCyanDim
-import com.example.ui.theme.LaserCrimson
-import com.example.ui.theme.LaserCrimsonDim
-import com.example.ui.theme.SignalEmerald
-import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.RadarTheme
 import kotlin.math.roundToInt
 
 @Composable
 fun CopilotScreen(
     viewModel: RadarHudViewModel,
+    onNavigateBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val colors = RadarTheme.colors
     val copilotState by viewModel.copilotState.collectAsStateWithLifecycle()
     val history by viewModel.copilotHistory.collectAsStateWithLifecycle()
     val speedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
@@ -92,38 +84,61 @@ fun CopilotScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Header + Live Telemetry Grounding Strip
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(CockpitSlate.copy(alpha = 0.72f))
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .background(colors.chromeSurface)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                IconButton(
+                    onClick = onNavigateBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("copilot_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = colors.textPrimary
+                    )
+                }
                 Surface(
                     shape = CircleShape,
-                    color = ElectricCyanDim,
-                    modifier = Modifier.size(38.dp)
+                    color = colors.accentContainer,
+                    modifier = Modifier.size(36.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(20.dp))
+                        Icon(
+                            Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = colors.onAccentContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
                 Column {
-                    Text("RadarHUD Co-Pilot", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "Grounded in live Uniden R8, SABRE, and route state",
+                        "RadarHUD Co-Pilot",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = "Grounded in live Uniden R8, SABRE & route state",
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
+                        color = colors.textSecondary
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.padding(start = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 ContextGroundingChip("${speedMph.roundToInt()} MPH")
                 ContextGroundingChip(
                     if (unidenState is UnidenConnectionState.Connected) "R8 LINKED" else "R8 STBY"
@@ -131,9 +146,8 @@ fun CopilotScreen(
                 ContextGroundingChip("${filteredAlerts.size} AHEAD")
             }
         }
-        HorizontalDivider(thickness = 1.dp, color = CockpitDivider)
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        // Conversation Stream
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -144,8 +158,8 @@ fun CopilotScreen(
             if (history.isEmpty() && copilotState is CopilotUiState.Idle) {
                 item {
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = CockpitCard),
-                        border = BorderStroke(1.dp, CockpitOutline),
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
                         shape = RoundedCornerShape(18.dp)
                     ) {
                         Column(
@@ -157,18 +171,26 @@ fun CopilotScreen(
                         ) {
                             Surface(
                                 shape = CircleShape,
-                                color = ElectricCyanDim,
+                                color = colors.accentContainer,
                                 modifier = Modifier.size(48.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ElectricCyan)
+                                    Icon(
+                                        Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = colors.onAccentContainer
+                                    )
                                 }
                             }
-                            Text("Ready for Telemetry Q&A", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "Tap a quick prompt below or ask about Ka band frequencies, ahead-on-my-road corridor tuning, or live hazards.",
+                                "Ready for Telemetry Q&A",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = "Tap a quick prompt below or ask about Ka band frequencies, corridor tuning, or live hazards.",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = TextSecondary,
+                                color = colors.textSecondary,
                                 textAlign = TextAlign.Center
                             )
                         }
@@ -193,8 +215,8 @@ fun CopilotScreen(
                 CopilotUiState.Loading -> {
                     item {
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = CockpitCard),
-                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f)),
+                            colors = CardDefaults.cardColors(containerColor = colors.card),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Row(
@@ -205,9 +227,13 @@ fun CopilotScreen(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
-                                    color = ElectricCyan
+                                    color = colors.accent
                                 )
-                                Text("Analyzing telemetry with Gemini...", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Analyzing live telemetry...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.textPrimary
+                                )
                             }
                         }
                     }
@@ -215,36 +241,28 @@ fun CopilotScreen(
                 is CopilotUiState.Streaming -> {
                     item {
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = CockpitCardElevated),
-                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+                            colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Column(
                                 modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("STREAMING", style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
-                                Text(state.text, style = MaterialTheme.typography.bodyLarge)
+                                Text("STREAMING", style = MaterialTheme.typography.labelSmall, color = colors.accent)
+                                Text(state.text, style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary)
                             }
                         }
                     }
                 }
                 is CopilotUiState.Error -> {
                     item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = LaserCrimsonDim.copy(alpha = 0.5f)),
-                            border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.7f)),
-                            shape = RoundedCornerShape(18.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = LaserCrimson)
-                                Text(state.message, style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
+                        HighContrastWarningBanner(
+                            title = "Co-Pilot Error",
+                            message = state.message,
+                            isDanger = true,
+                            icon = Icons.Default.ErrorOutline
+                        )
                     }
                 }
                 CopilotUiState.Idle, is CopilotUiState.Success -> Unit
@@ -255,30 +273,28 @@ fun CopilotScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // User query pill aligned right
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End
                     ) {
                         Surface(
                             shape = RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp),
-                            color = ElectricCyanDim,
-                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.4f)),
+                            color = colors.accentContainer,
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.4f)),
                             modifier = Modifier.widthIn(max = 300.dp)
                         ) {
                             Text(
                                 text = exchange.question,
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = ElectricCyan,
+                                color = colors.onAccentContainer,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                             )
                         }
                     }
 
-                    // Assistant response card
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = CockpitCard),
-                        border = BorderStroke(1.dp, CockpitOutline),
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.outline),
                         shape = RoundedCornerShape(4.dp, 18.dp, 18.dp, 18.dp)
                     ) {
                         Column(
@@ -293,7 +309,7 @@ fun CopilotScreen(
                                 Text(
                                     text = "CO-PILOT BRIEF",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = SignalEmerald
+                                    color = colors.successAccent
                                 )
                                 IconButton(
                                     onClick = { viewModel.speakAiBrief(exchange.answer.take(220)) },
@@ -302,13 +318,14 @@ fun CopilotScreen(
                                     Icon(
                                         Icons.AutoMirrored.Filled.VolumeUp,
                                         contentDescription = "Speak answer",
-                                        tint = SignalEmerald
+                                        tint = colors.successAccent
                                     )
                                 }
                             }
                             Text(
                                 text = exchange.answer,
-                                style = MaterialTheme.typography.bodyLarge
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary
                             )
                         }
                     }
@@ -317,9 +334,8 @@ fun CopilotScreen(
             item { Spacer(modifier = Modifier.height(4.dp)) }
         }
 
-        // Bottom Docked Prompt Composer
-        HorizontalDivider(thickness = 1.dp, color = CockpitDivider)
-        Surface(color = CockpitSlate) {
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        Surface(color = colors.chromeSurface) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -356,15 +372,16 @@ fun CopilotScreen(
 
 @Composable
 private fun ContextGroundingChip(text: String) {
+    val colors = RadarTheme.colors
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = CockpitCard,
-        border = BorderStroke(1.dp, CockpitOutline)
+        color = colors.card,
+        border = BorderStroke(1.dp, colors.outline)
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            color = ElectricCyan,
+            color = colors.accent,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
     }

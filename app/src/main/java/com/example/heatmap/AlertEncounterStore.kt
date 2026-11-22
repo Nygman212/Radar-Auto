@@ -165,17 +165,7 @@ class AlertEncounterStore(private val context: Context) {
         }
     }
 
-    suspend fun updateEncounters(updatedItems: List<AlertEncounter>) {
-        if (updatedItems.isEmpty()) return
-        val map = updatedItems.associateBy { it.id }
-        context.encounterDataStore.edit { prefs ->
-            val current = deserializeEncounters(prefs[Keys.ENCOUNTERS_JSON])
-            val merged = current.map { map[it.id] ?: it }
-            prefs[Keys.ENCOUNTERS_JSON] = serializeEncounters(merged)
-        }
-    }
-
-    suspend fun clearAll() {
+    internal suspend fun clearAll() {
         context.encounterDataStore.edit { prefs ->
             prefs.remove(Keys.ENCOUNTERS_JSON)
         }

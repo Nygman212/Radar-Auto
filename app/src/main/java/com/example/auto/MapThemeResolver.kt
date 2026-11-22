@@ -1,39 +1,24 @@
 package com.example.auto
 
-import android.util.Log
+import android.graphics.Color
+import android.graphics.ColorFilter
 import com.example.service.MapsConfig
+import com.example.state.AppThemeMode
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
-import com.example.state.RadarAppState
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import java.time.LocalTime
-import java.util.concurrent.TimeUnit
-
-enum class OpenMapsTileProvider(val label: String) {
-    CARTO_PUBLIC("CARTO Public"),
-    MAPTILER("MapTiler"),
-    STADIA("Stadia Maps"),
-    GEOAPIFY("Geoapify"),
-    THUNDERFOREST("Thunderforest"),
-    CARTO_KEYED("CARTO Keyed"),
-    OSM_MAPNIK("OpenStreetMap Standard")
-}
 
 /**
- * Resolves dark/light map style and builds OpenMaps (osmdroid) tile sources across multiple
- * selectable visual themes (`MapViewTheme`). Integrates `OPEN_MAPS_KEY` (via Secrets / BuildConfig)
- * with zero-key public CARTO, OpenStreetMap, OpenTopoMap, and CyclOSM/Transit tile servers.
+ * Pure TomTom Map Display tile resolver powering all four driving map styles:
+ * - Auto (TomTom Day / Night via vehicle headlights & local time)
+ * - TomTom Night (`basic/night`)
+ * - TomTom Day (`basic/main`)
+ * - Satellite Hybrid (TomTom `sat/main` imagery + TomTom `hybrid/main|night` road & label overlay)
+ *
+ * When `TOMTOM_API_KEY` is unconfigured, returns a zero-network obsidian cockpit canvas tile source
+ * so the live GPS arrow, radar telemetry, and setup prompt remain responsive without any OpenMaps calls.
  */
 object MapThemeResolver {
 
@@ -45,41 +30,43 @@ object MapThemeResolver {
     data class TileStackSpec(
         val baseTileSource: OnlineTileSourceBase,
         val overlayTileSource: OnlineTileSourceBase? = null,
-        val invertBaseColors: Boolean = false
+        val invertBaseColors: Boolean = false,
+        val requiresTomTomKey: Boolean = false
     )
 
-    private val _activeTileProvider = MutableStateFlow(OpenMapsTileProvider.CARTO_PUBLIC)
-    val activeTileProvider: StateFlow<OpenMapsTileProvider> = _activeTileProvider.asStateFlow()
-
-    @Volatile
-    private var lastProbedKey: String? = null
-
-    private val probeClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .build()
+    fun resolveEffectiveDarkMode(
+        appThemeMode: AppThemeMode,
+        hostIsDark: Boolean
+    ): Boolean = when (appThemeMode) {
+        AppThemeMode.DAY -> false
+        AppThemeMode.NIGHT -> true
+        AppThemeMode.SYSTEM -> hostIsDark
     }
 
     fun resolve(
         mode: MapStyleMode,
         carHeadlightsDarkMode: Boolean,
         viewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE,
-        hourOfDay: Int = LocalTime.now().hour
+        hourOfDay: Int = LocalTime.now().hour,
+        appThemeMode: AppThemeMode = AppThemeMode.SYSTEM
     ): MapThemeDecision {
         return when (viewTheme) {
-            MapViewTheme.STEALTH_DARK -> MapThemeDecision(isDark = true, reason = "Stealth Dark theme")
-            MapViewTheme.DAYLIGHT_CRISP -> MapThemeDecision(isDark = false, reason = "Daylight Crisp theme")
-            else -> when (mode) {
-                MapStyleMode.DARK -> MapThemeDecision(isDark = true, reason = "Forced Dark")
-                MapStyleMode.LIGHT -> MapThemeDecision(isDark = false, reason = "Forced Light")
-                MapStyleMode.AUTO -> {
-                    if (carHeadlightsDarkMode) {
-                        MapThemeDecision(isDark = true, reason = "Headlights / Car Dark Mode")
-                    } else if (isNightHour(hourOfDay)) {
-                        MapThemeDecision(isDark = true, reason = "Night Hours")
-                    } else {
-                        MapThemeDecision(isDark = false, reason = "Daytime")
+            MapViewTheme.STEALTH_DARK -> MapThemeDecision(isDark = true, reason = "TomTom Night")
+            MapViewTheme.DAYLIGHT_CRISP -> MapThemeDecision(isDark = false, reason = "TomTom Day")
+            else -> when (appThemeMode) {
+                AppThemeMode.NIGHT -> MapThemeDecision(isDark = true, reason = "App Night Theme")
+                AppThemeMode.DAY -> MapThemeDecision(isDark = false, reason = "App Day Theme")
+                AppThemeMode.SYSTEM -> when (mode) {
+                    MapStyleMode.DARK -> MapThemeDecision(isDark = true, reason = "Forced Night")
+                    MapStyleMode.LIGHT -> MapThemeDecision(isDark = false, reason = "Forced Day")
+                    MapStyleMode.AUTO -> {
+                        if (carHeadlightsDarkMode) {
+                            MapThemeDecision(isDark = true, reason = "Headlights / Car Dark Mode")
+                        } else if (isNightHour(hourOfDay)) {
+                            MapThemeDecision(isDark = true, reason = "Night Hours")
+                        } else {
+                            MapThemeDecision(isDark = false, reason = "Daytime")
+                        }
                     }
                 }
             }
@@ -93,394 +80,112 @@ object MapThemeResolver {
 
     fun resolveTileStack(
         isDark: Boolean,
-        viewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE
+        viewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE,
+        tomTomApiKeyOverride: String? = MapsConfig.tomTomApiKey()
     ): TileStackSpec {
-        val provider = _activeTileProvider.value
-        val base = osmTileSource(isDark = isDark, viewTheme = viewTheme)
-        val overlay = when (viewTheme) {
-            MapViewTheme.SATELLITE -> satelliteLabelsOverlayTileSource()
-            else -> null
-        }
-        val invert = shouldInvertColorsInDarkMode(provider, isDark, viewTheme)
-        return TileStackSpec(
-            baseTileSource = base,
-            overlayTileSource = overlay,
-            invertBaseColors = invert
-        )
-    }
+        val tomTomKey = MapsConfig.sanitizeApiKey(tomTomApiKeyOverride)
+            ?: return TileStackSpec(
+                baseTileSource = darkCockpitGridTileSource(),
+                overlayTileSource = null,
+                invertBaseColors = false,
+                requiresTomTomKey = true
+            )
 
-    fun osmTileSource(
-        isDark: Boolean,
-        viewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE
-    ): OnlineTileSourceBase {
-        val key = MapsConfig.openMapsApiKey()
-        val provider = _activeTileProvider.value
         return when (viewTheme) {
-            MapViewTheme.AUTO_ADAPTIVE -> tileSourceForProvider(provider, isDark = isDark, apiKey = key)
-            MapViewTheme.STEALTH_DARK -> tileSourceForProvider(provider, isDark = true, apiKey = key)
-            MapViewTheme.DAYLIGHT_CRISP -> tileSourceForProvider(provider, isDark = false, apiKey = key)
-            MapViewTheme.STANDARD_STREET -> osmStandardTileSource()
-            MapViewTheme.SATELLITE -> satelliteImageryTileSource(provider = provider, apiKey = key)
-            MapViewTheme.TOPO_TERRAIN -> topoTileSource(provider = provider, apiKey = key)
-            MapViewTheme.HIGHWAY_TRANSIT -> highwayTransitTileSource(provider = provider, isDark = isDark, apiKey = key)
-        }
-    }
-
-    fun shouldInvertColorsInDarkMode(
-        provider: OpenMapsTileProvider,
-        isDark: Boolean,
-        viewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE
-    ): Boolean {
-        return when (viewTheme) {
-            MapViewTheme.STANDARD_STREET -> isDark
-            MapViewTheme.SATELLITE,
-            MapViewTheme.TOPO_TERRAIN,
-            MapViewTheme.HIGHWAY_TRANSIT,
-            MapViewTheme.DAYLIGHT_CRISP,
-            MapViewTheme.STEALTH_DARK -> false
-            MapViewTheme.AUTO_ADAPTIVE -> isDark && provider == OpenMapsTileProvider.OSM_MAPNIK
-        }
-    }
-
-    internal fun setActiveTileProviderForTest(provider: OpenMapsTileProvider) {
-        _activeTileProvider.value = provider
-    }
-
-    fun tileSourceForProvider(
-        provider: OpenMapsTileProvider,
-        isDark: Boolean,
-        apiKey: String? = MapsConfig.openMapsApiKey()
-    ): OnlineTileSourceBase {
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
-        if (cleanKey == null) {
-            return when (provider) {
-                OpenMapsTileProvider.OSM_MAPNIK -> osmStandardTileSource()
-                else -> if (isDark) darkTileSource() else lightTileSource()
-            }
-        }
-
-        return when (provider) {
-            OpenMapsTileProvider.MAPTILER -> XYTileSource(
-                if (isDark) "MapTilerDark" else "MapTilerStreets",
-                1,
-                19,
-                256,
-                ".png?key=$cleanKey",
-                arrayOf(
-                    if (isDark) "https://api.maptiler.com/maps/streets-v2-dark/256/"
-                    else "https://api.maptiler.com/maps/streets-v2/256/"
-                ),
-                "© MapTiler © OpenStreetMap contributors"
+            MapViewTheme.AUTO_ADAPTIVE -> TileStackSpec(
+                baseTileSource = tomTomBasicTileSource(isDark = isDark, apiKey = tomTomKey),
+                overlayTileSource = null,
+                invertBaseColors = false,
+                requiresTomTomKey = false
             )
-
-            OpenMapsTileProvider.STADIA -> XYTileSource(
-                if (isDark) "StadiaSmoothDark" else "StadiaOsmBright",
-                1,
-                19,
-                256,
-                ".png?api_key=$cleanKey",
-                arrayOf(
-                    if (isDark) "https://tiles.stadiamaps.com/tiles/alidade_smooth_dark/"
-                    else "https://tiles.stadiamaps.com/tiles/osm_bright/"
-                ),
-                "© Stadia Maps © OpenStreetMap contributors"
+            MapViewTheme.STEALTH_DARK -> TileStackSpec(
+                baseTileSource = tomTomBasicTileSource(isDark = true, apiKey = tomTomKey),
+                overlayTileSource = null,
+                invertBaseColors = false,
+                requiresTomTomKey = false
             )
-
-            OpenMapsTileProvider.GEOAPIFY -> XYTileSource(
-                if (isDark) "GeoapifyDarkMatter" else "GeoapifyOsmBright",
-                1,
-                19,
-                256,
-                ".png?apiKey=$cleanKey",
-                arrayOf(
-                    if (isDark) "https://maps.geoapify.com/v1/tile/dark-matter-purple-roads/"
-                    else "https://maps.geoapify.com/v1/tile/osm-bright/"
-                ),
-                "© Geoapify © OpenStreetMap contributors"
+            MapViewTheme.DAYLIGHT_CRISP -> TileStackSpec(
+                baseTileSource = tomTomBasicTileSource(isDark = false, apiKey = tomTomKey),
+                overlayTileSource = null,
+                invertBaseColors = false,
+                requiresTomTomKey = false
             )
-
-            OpenMapsTileProvider.THUNDERFOREST -> XYTileSource(
-                if (isDark) "ThunderforestDark" else "ThunderforestAtlas",
-                1,
-                19,
-                256,
-                ".png?apikey=$cleanKey",
-                arrayOf(
-                    if (isDark) "https://tile.thunderforest.com/transport-dark/"
-                    else "https://tile.thunderforest.com/atlas/"
-                ),
-                "© Thunderforest © OpenStreetMap contributors"
+            MapViewTheme.SATELLITE -> TileStackSpec(
+                baseTileSource = tomTomSatelliteTileSource(apiKey = tomTomKey),
+                overlayTileSource = tomTomHybridOverlayTileSource(isDark = isDark, apiKey = tomTomKey),
+                invertBaseColors = false,
+                requiresTomTomKey = false
             )
-
-            OpenMapsTileProvider.CARTO_KEYED -> XYTileSource(
-                if (isDark) "CartoDarkMatterKeyed" else "CartoVoyagerKeyed",
-                2,
-                19,
-                256,
-                ".png?key=$cleanKey",
-                if (isDark) CARTO_DARK_BASE_URLS else CARTO_LIGHT_BASE_URLS,
-                "© OpenStreetMap contributors © CARTO"
-            )
-
-            OpenMapsTileProvider.OSM_MAPNIK -> osmStandardTileSource()
-            OpenMapsTileProvider.CARTO_PUBLIC -> if (isDark) darkTileSource() else lightTileSource()
         }
     }
 
     /**
-     * Probes tile backends concurrently to automatically select whichever OpenMaps provider
-     * accepts the configured `OPEN_MAPS_KEY` (falling back to healthy public CARTO or OSM tiles).
+     * TomTom tiles natively render Day, Night, and Satellite styles with zero color-matrix hacks.
      */
-    suspend fun probeAndSelectBestTileProviderAsync(
-        apiKey: String? = MapsConfig.openMapsApiKey(),
-        force: Boolean = false
-    ): OpenMapsTileProvider = withContext(Dispatchers.IO) {
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
-        if (!force && lastProbedKey == cleanKey && _activeTileProvider.value != OpenMapsTileProvider.CARTO_PUBLIC) {
-            return@withContext _activeTileProvider.value
-        }
+    fun colorFilterForTileStack(
+        @Suppress("UNUSED_PARAMETER") stack: TileStackSpec,
+        @Suppress("UNUSED_PARAMETER") isDark: Boolean
+    ): ColorFilter? = null
 
-        val keyedCandidates = if (cleanKey != null) {
-            listOf(
-                OpenMapsTileProvider.MAPTILER,
-                OpenMapsTileProvider.STADIA,
-                OpenMapsTileProvider.GEOAPIFY,
-                OpenMapsTileProvider.THUNDERFOREST,
-                OpenMapsTileProvider.CARTO_KEYED
-            )
-        } else {
-            emptyList()
-        }
-
-        val orderedCandidates = keyedCandidates + listOf(
-            OpenMapsTileProvider.CARTO_PUBLIC,
-            OpenMapsTileProvider.OSM_MAPNIK
-        )
-
-        val results: List<Pair<OpenMapsTileProvider, Boolean>> = coroutineScope {
-            orderedCandidates.map { provider ->
-                async {
-                    val source = tileSourceForProvider(provider, isDark = true, apiKey = cleanKey)
-                    val sampleUrl = probeSampleUrl(source)
-                    provider to checkTileUrlHealthy(sampleUrl)
-                }
-            }.awaitAll()
-        }
-
-        val selected = results.firstOrNull { it.second }?.first ?: OpenMapsTileProvider.CARTO_PUBLIC
-        lastProbedKey = cleanKey
-        if (_activeTileProvider.value != selected) {
-            _activeTileProvider.value = selected
-        }
-        val keyStatus = if (cleanKey != null) "OPEN_MAPS_KEY detected" else "zero-key mode"
-        RadarAppState.appendLog("OPENMAPS", "Tile backend active: ${selected.label} ($keyStatus)")
-        selected
+    fun loadingBackgroundArgb(isDark: Boolean): Int {
+        return if (isDark) Color.rgb(8, 12, 20) else Color.rgb(226, 232, 240)
     }
 
-    internal fun probeSampleUrl(source: OnlineTileSourceBase): String {
-        return source.getTileURLString(org.osmdroid.util.MapTileIndex.getTileIndex(2, 1, 1))
+    fun loadingGridLineArgb(isDark: Boolean): Int {
+        return if (isDark) Color.rgb(20, 32, 52) else Color.rgb(203, 213, 225)
     }
 
-    private fun checkTileUrlHealthy(url: String): Boolean {
-        return runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", MapsConfig.USER_AGENT)
-                .header("Accept", "image/png,image/*,*/*")
-                .get()
-                .build()
-            probeClient.newCall(req).execute().use { resp ->
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                val ok = resp.isSuccessful && (contentType.isBlank() || contentType.startsWith("image/"))
-                if (!ok) {
-                    Log.d("MapThemeResolver", "Tile probe $url -> HTTP ${resp.code} ($contentType)")
-                }
-                ok
-            }
-        }.getOrDefault(false)
-    }
-
-    /**
-     * Obsidian dark cockpit tiles via CartoDB DarkMatter (public fallback).
-     */
-    fun darkTileSource(): OnlineTileSourceBase = XYTileSource(
-        "CartoDarkMatter",
-        2,
-        19,
-        256,
-        ".png",
-        CARTO_DARK_BASE_URLS,
-        "© OpenStreetMap contributors © CARTO"
-    )
-
-    /**
-     * Crisp daylight road map tiles via CartoDB Voyager (public fallback).
-     */
-    fun lightTileSource(): OnlineTileSourceBase = XYTileSource(
-        "CartoVoyager",
-        2,
-        19,
-        256,
-        ".png",
-        CARTO_LIGHT_BASE_URLS,
-        "© OpenStreetMap contributors © CARTO"
-    )
-
-    fun osmStandardTileSource(): OnlineTileSourceBase = XYTileSource(
-        "OsmStandardMapnik",
-        1,
-        19,
-        256,
-        ".png",
-        arrayOf("https://tile.openstreetmap.org/"),
-        "© OpenStreetMap contributors"
-    )
-
-    fun topoTileSource(
-        provider: OpenMapsTileProvider = _activeTileProvider.value,
-        apiKey: String? = MapsConfig.openMapsApiKey()
-    ): OnlineTileSourceBase {
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
-        if (cleanKey != null) {
-            when (provider) {
-                OpenMapsTileProvider.MAPTILER -> return XYTileSource(
-                    "MapTilerOutdoor",
-                    1,
-                    19,
-                    256,
-                    ".png?key=$cleanKey",
-                    arrayOf("https://api.maptiler.com/maps/outdoor-v2/256/"),
-                    "© MapTiler © OpenStreetMap contributors"
-                )
-                OpenMapsTileProvider.STADIA -> return XYTileSource(
-                    "StadiaOutdoors",
-                    1,
-                    19,
-                    256,
-                    ".png?api_key=$cleanKey",
-                    arrayOf("https://tiles.stadiamaps.com/tiles/outdoors/"),
-                    "© Stadia Maps © OpenStreetMap contributors"
-                )
-                OpenMapsTileProvider.THUNDERFOREST -> return XYTileSource(
-                    "ThunderforestOutdoors",
-                    1,
-                    19,
-                    256,
-                    ".png?apikey=$cleanKey",
-                    arrayOf("https://tile.thunderforest.com/outdoors/"),
-                    "© Thunderforest © OpenStreetMap contributors"
-                )
-                else -> Unit
-            }
-        }
+    fun tomTomBasicTileSource(isDark: Boolean, apiKey: String): OnlineTileSourceBase {
+        val style = if (isDark) "night" else "main"
         return XYTileSource(
-            "OpenTopoMap",
+            if (isDark) "TomTomBasicNight" else "TomTomBasicMain",
             1,
-            17,
+            20,
             256,
-            ".png",
-            arrayOf(
-                "https://a.tile.opentopomap.org/",
-                "https://b.tile.opentopomap.org/",
-                "https://c.tile.opentopomap.org/"
-            ),
-            "© OpenTopoMap © OpenStreetMap contributors"
+            ".png?key=$apiKey",
+            arrayOf("${MapsConfig.TOMTOM_MAP_TILE_BASE_URL}/basic/$style/"),
+            "© TomTom"
         )
     }
 
-    fun highwayTransitTileSource(
-        provider: OpenMapsTileProvider = _activeTileProvider.value,
-        isDark: Boolean = false,
-        apiKey: String? = MapsConfig.openMapsApiKey()
-    ): OnlineTileSourceBase {
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
-        if (cleanKey != null && provider == OpenMapsTileProvider.THUNDERFOREST) {
-            return XYTileSource(
-                if (isDark) "ThunderforestTransportDark" else "ThunderforestTransport",
-                1,
-                19,
-                256,
-                ".png?apikey=$cleanKey",
-                arrayOf(
-                    if (isDark) "https://tile.thunderforest.com/transport-dark/"
-                    else "https://tile.thunderforest.com/transport/"
-                ),
-                "© Thunderforest © OpenStreetMap contributors"
-            )
-        }
+    fun tomTomSatelliteTileSource(apiKey: String): OnlineTileSourceBase {
         return XYTileSource(
-            "MemoMapsTransit",
-            1,
-            18,
-            256,
-            ".png",
-            arrayOf("https://tileserver.memomaps.de/tilegen/"),
-            "© MEMOMaps © OpenStreetMap contributors"
-        )
-    }
-
-    fun satelliteImageryTileSource(
-        provider: OpenMapsTileProvider = _activeTileProvider.value,
-        apiKey: String? = MapsConfig.openMapsApiKey()
-    ): OnlineTileSourceBase {
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
-        if (cleanKey != null && provider == OpenMapsTileProvider.MAPTILER) {
-            return XYTileSource(
-                "MapTilerSatellite",
-                1,
-                19,
-                256,
-                ".jpg?key=$cleanKey",
-                arrayOf("https://api.maptiler.com/maps/satellite/256/"),
-                "© MapTiler © OpenStreetMap contributors"
-            )
-        }
-        return object : OnlineTileSourceBase(
-            "EsriWorldImagery",
+            "TomTomSatelliteMain",
             1,
             19,
             256,
-            ".jpg",
-            arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/"),
-            "© Esri, Maxar, Earthstar Geographics"
-        ) {
-            override fun getTileURLString(pMapTileIndex: Long): String {
-                val z = org.osmdroid.util.MapTileIndex.getZoom(pMapTileIndex)
-                val x = org.osmdroid.util.MapTileIndex.getX(pMapTileIndex)
-                val y = org.osmdroid.util.MapTileIndex.getY(pMapTileIndex)
-                return "$baseUrl$z/$y/$x"
-            }
-        }
+            ".jpg?key=$apiKey",
+            arrayOf("${MapsConfig.TOMTOM_MAP_TILE_BASE_URL}/sat/main/"),
+            "© TomTom"
+        )
     }
 
-    fun satelliteLabelsOverlayTileSource(): OnlineTileSourceBase = XYTileSource(
-        "CartoLabelsOverlay",
-        2,
-        19,
-        256,
-        ".png",
-        CARTO_DARK_LABELS_BASE_URLS,
-        "© OpenStreetMap contributors © CARTO"
-    )
+    fun tomTomHybridOverlayTileSource(isDark: Boolean, apiKey: String): OnlineTileSourceBase {
+        val style = if (isDark) "night" else "main"
+        return XYTileSource(
+            if (isDark) "TomTomHybridNight" else "TomTomHybridMain",
+            1,
+            20,
+            256,
+            ".png?key=$apiKey",
+            arrayOf("${MapsConfig.TOMTOM_MAP_TILE_BASE_URL}/hybrid/$style/"),
+            "© TomTom"
+        )
+    }
 
-    private val CARTO_DARK_BASE_URLS = arrayOf(
-        "https://a.basemaps.cartocdn.com/dark_all/",
-        "https://b.basemaps.cartocdn.com/dark_all/",
-        "https://c.basemaps.cartocdn.com/dark_all/",
-        "https://d.basemaps.cartocdn.com/dark_all/"
-    )
-
-    private val CARTO_DARK_LABELS_BASE_URLS = arrayOf(
-        "https://a.basemaps.cartocdn.com/dark_only_labels/",
-        "https://b.basemaps.cartocdn.com/dark_only_labels/",
-        "https://c.basemaps.cartocdn.com/dark_only_labels/",
-        "https://d.basemaps.cartocdn.com/dark_only_labels/"
-    )
-
-    private val CARTO_LIGHT_BASE_URLS = arrayOf(
-        "https://a.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://b.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://c.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://d.basemaps.cartocdn.com/rastertiles/voyager/"
-    )
+    /**
+     * Zero-network dark cockpit grid tile source shown when `TOMTOM_API_KEY` is unconfigured.
+     */
+    fun darkCockpitGridTileSource(): OnlineTileSourceBase {
+        return object : OnlineTileSourceBase(
+            "TomTomKeyRequiredGrid",
+            1,
+            20,
+            256,
+            ".png",
+            emptyArray()
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String = ""
+        }
+    }
 }

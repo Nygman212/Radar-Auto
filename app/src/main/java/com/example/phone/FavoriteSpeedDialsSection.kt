@@ -1,0 +1,649 @@
+package com.example.phone
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddLocationAlt
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Work
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.state.FavoriteDestination
+import com.example.state.FavoriteEtaSummary
+import com.example.state.FavoriteSlotType
+import com.example.state.RadarBand
+import com.example.state.RadarDirection
+import com.example.state.RouteDestination
+import com.example.state.UnidenAlert
+import com.example.ui.theme.CockpitCardElevated
+import com.example.ui.theme.CockpitObsidian
+import com.example.ui.theme.CockpitOutline
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ElectricCyanDim
+import com.example.ui.theme.LaserCrimson
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.SignalEmerald
+import com.example.ui.theme.TextSecondary
+import com.example.uniden.RadarSignalIntelligence
+
+internal sealed interface FavoriteCandidate {
+    val displayName: String
+    val displayAddress: String
+
+    data class FromPrediction(val item: PlacePredictionItem) : FavoriteCandidate {
+        override val displayName: String = item.primaryText
+        override val displayAddress: String = item.secondaryText
+    }
+
+    data class FromDestination(val destination: RouteDestination) : FavoriteCandidate {
+        override val displayName: String = destination.name
+        override val displayAddress: String = destination.address
+    }
+
+    data object FromCurrentGps : FavoriteCandidate {
+        override val displayName: String = "Current GPS Location"
+        override val displayAddress: String = "Uses your live GPS coordinates"
+    }
+}
+
+@Composable
+internal fun FavoriteSpeedDialsSection(
+    favorites: List<FavoriteDestination>,
+    hasCurrentLocation: Boolean,
+    onSelectFavorite: (FavoriteDestination) -> Unit,
+    onRemoveFavorite: (String) -> Unit,
+    onRequestAssignSlot: (FavoriteSlotType) -> Unit,
+    favoriteEtas: Map<String, FavoriteEtaSummary> = emptyMap(),
+    modifier: Modifier = Modifier
+) {
+    val homeFav = remember(favorites) { favorites.firstOrNull { it.slotType == FavoriteSlotType.HOME } }
+    val workFav = remember(favorites) { favorites.firstOrNull { it.slotType == FavoriteSlotType.WORK } }
+    val customFavs = remember(favorites) { favorites.filter { it.slotType == FavoriteSlotType.CUSTOM } }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("speed_dials_section"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = stringResource(R.string.speed_dials_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = TextSecondary
+            )
+            if (hasCurrentLocation) {
+                TextButton(
+                    onClick = { onRequestAssignSlot(FavoriteSlotType.CUSTOM) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("save_current_gps_favorite_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AddLocationAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = ElectricCyan
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Save Current Spot", color = ElectricCyan)
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SpeedDialSlotCard(
+                slotLabel = stringResource(R.string.favorite_home),
+                icon = Icons.Default.Home,
+                accent = SignalEmerald,
+                favorite = homeFav,
+                etaSummary = homeFav?.let { favoriteEtas[it.id] },
+                onClick = {
+                    if (homeFav != null) {
+                        onSelectFavorite(homeFav)
+                    } else {
+                        onRequestAssignSlot(FavoriteSlotType.HOME)
+                    }
+                },
+                onEditOrClear = {
+                    if (homeFav != null) {
+                        onRemoveFavorite(homeFav.id)
+                    } else {
+                        onRequestAssignSlot(FavoriteSlotType.HOME)
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("speed_dial_home")
+            )
+
+            SpeedDialSlotCard(
+                slotLabel = stringResource(R.string.favorite_work),
+                icon = Icons.Default.Work,
+                accent = ElectricCyan,
+                favorite = workFav,
+                etaSummary = workFav?.let { favoriteEtas[it.id] },
+                onClick = {
+                    if (workFav != null) {
+                        onSelectFavorite(workFav)
+                    } else {
+                        onRequestAssignSlot(FavoriteSlotType.WORK)
+                    }
+                },
+                onEditOrClear = {
+                    if (workFav != null) {
+                        onRemoveFavorite(workFav.id)
+                    } else {
+                        onRequestAssignSlot(FavoriteSlotType.WORK)
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("speed_dial_work")
+            )
+        }
+
+        if (customFavs.isNotEmpty()) {
+            FlowWrapRow(
+                horizontalSpacing = 8.dp,
+                verticalSpacing = 8.dp
+            ) {
+                customFavs.forEach { fav ->
+                    val eta = favoriteEtas[fav.id]
+                    val etaTint = when {
+                        eta == null -> RadarAmber
+                        eta.delayMinutes >= 5 -> LaserCrimson
+                        eta.delayMinutes >= 1 -> RadarAmber
+                        else -> SignalEmerald
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clickable { onSelectFavorite(fav) }
+                            .testTag("speed_dial_custom_${fav.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = RadarAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = fav.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (eta != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = etaTint.copy(alpha = 0.18f),
+                                    border = BorderStroke(1.dp, etaTint.copy(alpha = 0.5f)),
+                                    modifier = Modifier.testTag("speed_dial_eta_${fav.id}")
+                                ) {
+                                    Text(
+                                        text = eta.formattedEtaLabel(),
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = etaTint,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { onRemoveFavorite(fav.id) },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .testTag("remove_favorite_${fav.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove ${fav.label}",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedDialSlotCard(
+    slotLabel: String,
+    icon: ImageVector,
+    accent: Color,
+    favorite: FavoriteDestination?,
+    etaSummary: FavoriteEtaSummary? = null,
+    onClick: () -> Unit,
+    onEditOrClear: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (favorite != null) accent.copy(alpha = 0.65f) else CockpitOutline
+        ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .heightIn(min = 64.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = accent.copy(alpha = if (favorite != null) 0.18f else 0.08f),
+                modifier = Modifier.size(36.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = slotLabel,
+                        tint = if (favorite != null) accent else TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = slotLabel,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (etaSummary != null) {
+                        val etaColor = when {
+                            etaSummary.delayMinutes >= 5 -> LaserCrimson
+                            etaSummary.delayMinutes >= 1 -> RadarAmber
+                            else -> SignalEmerald
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = etaColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, etaColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.testTag("speed_dial_eta_${slotLabel.lowercase()}")
+                        ) {
+                            Text(
+                                text = etaSummary.formattedEtaLabel(),
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = etaColor,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = favorite?.destination?.name ?: stringResource(R.string.favorite_tap_to_set),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (favorite != null) accent else TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (favorite != null) {
+                IconButton(
+                    onClick = onEditOrClear,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("clear_${slotLabel.lowercase()}_favorite")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Clear $slotLabel",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AssignFavoriteDialog(
+    candidate: FavoriteCandidate,
+    initialSlot: FavoriteSlotType,
+    onDismiss: () -> Unit,
+    onConfirm: (FavoriteSlotType, String) -> Unit
+) {
+    var selectedSlot by remember(candidate, initialSlot) { mutableStateOf(initialSlot) }
+    var customLabel by remember(candidate) {
+        mutableStateOf(
+            if (candidate is FavoriteCandidate.FromCurrentGps) "" else candidate.displayName
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(R.string.save_as_favorite),
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = candidate.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ElectricCyan,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (candidate.displayAddress.isNotBlank()) {
+                    Text(
+                        text = candidate.displayAddress,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedSlot == FavoriteSlotType.HOME,
+                        onClick = { selectedSlot = FavoriteSlotType.HOME },
+                        label = { Text("Home") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SignalEmerald.copy(alpha = 0.2f),
+                            selectedLabelColor = SignalEmerald
+                        ),
+                        modifier = Modifier.testTag("dialog_slot_home")
+                    )
+                    FilterChip(
+                        selected = selectedSlot == FavoriteSlotType.WORK,
+                        onClick = { selectedSlot = FavoriteSlotType.WORK },
+                        label = { Text("Work") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Work, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricCyanDim,
+                            selectedLabelColor = ElectricCyan
+                        ),
+                        modifier = Modifier.testTag("dialog_slot_work")
+                    )
+                    FilterChip(
+                        selected = selectedSlot == FavoriteSlotType.CUSTOM,
+                        onClick = { selectedSlot = FavoriteSlotType.CUSTOM },
+                        label = { Text("Custom") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = RadarAmber.copy(alpha = 0.2f),
+                            selectedLabelColor = RadarAmber
+                        ),
+                        modifier = Modifier.testTag("dialog_slot_custom")
+                    )
+                }
+                if (selectedSlot == FavoriteSlotType.CUSTOM) {
+                    OutlinedTextField(
+                        value = customLabel,
+                        onValueChange = { customLabel = it },
+                        label = { Text("Favorite Name") },
+                        placeholder = { Text("Gym, Mom's House, Track...") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dialog_custom_favorite_label")
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            OutlinedButton(
+                onClick = {
+                    val label = when (selectedSlot) {
+                        FavoriteSlotType.HOME -> "Home"
+                        FavoriteSlotType.WORK -> "Work"
+                        FavoriteSlotType.CUSTOM -> customLabel.trim().ifBlank { candidate.displayName }
+                    }
+                    onConfirm(selectedSlot, label)
+                },
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("dialog_confirm_save_favorite")
+            ) {
+                Text("Save Speed Dial")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+/**
+ * Oversized high-contrast radar alert banner overlaid at the top of the phone map view
+ * whenever the Uniden R8 reports an active hit. Updates visually in real time even after
+ * the one-time voice announcement completes.
+ */
+@Composable
+internal fun EnlargedMapRadarAlertBanner(
+    alert: UnidenAlert,
+    isMuted: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = when (alert.band) {
+        RadarBand.LASER, RadarBand.KA -> LaserCrimson
+        RadarBand.MRCD, RadarBand.POP, RadarBand.K -> RadarAmber
+        else -> ElectricCyan
+    }
+    val gunFamily = remember(alert.band, alert.frequencyGhz) {
+        RadarSignalIntelligence.identifyGunFamilyHint(alert.band, alert.frequencyGhz)
+    }
+    val directionIcon = when (alert.direction) {
+        RadarDirection.FRONT -> Icons.Default.ArrowUpward
+        RadarDirection.REAR -> Icons.Default.ArrowDownward
+        RadarDirection.SIDE -> Icons.Default.SwapHoriz
+        RadarDirection.UNKNOWN -> Icons.Default.GpsFixed
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CockpitObsidian.copy(alpha = 0.94f),
+        border = BorderStroke(2.5.dp, accent),
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .testTag("map_active_radar_banner")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${alert.band.displayName.uppercase()} ${alert.formattedFrequency()}",
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 22.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val subtitle = buildString {
+                        if (gunFamily != null) append(gunFamily)
+                        if (isMuted) {
+                            if (isNotEmpty()) append(" • ")
+                            append("MUTED")
+                        }
+                    }
+                    if (subtitle.isNotEmpty()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = ElectricCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accent.copy(alpha = 0.22f),
+                    border = BorderStroke(1.5.dp, accent)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = directionIcon,
+                            contentDescription = alert.direction.displayName,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = alert.direction.shortLabel,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(14.dp)
+            ) {
+                val maxBars = alert.maxBars.coerceAtLeast(1)
+                val gap = 5.dp.toPx()
+                val totalGap = gap * (maxBars - 1)
+                val barWidth = (size.width - totalGap) / maxBars
+                for (i in 0 until maxBars) {
+                    val active = i < alert.signalBars
+                    val barColor = when {
+                        !active -> CockpitCardElevated
+                        i >= maxBars - 2 -> LaserCrimson
+                        i >= maxBars / 2 -> RadarAmber
+                        else -> accent
+                    }
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(x = i * (barWidth + gap), y = 0f),
+                        size = Size(width = barWidth, height = size.height),
+                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                    )
+                }
+            }
+        }
+    }
+}

@@ -2,12 +2,15 @@ package com.example.trip
 
 import android.location.Location
 import com.example.state.ActiveTripTelemetry
+import com.example.state.RadarBand
+import com.example.state.SabreAlertType
 import com.example.state.TripSummary
+import java.util.Locale
 import java.util.UUID
 
 /**
- * Accumulates distance traveled, average/max speed, and deduplicated radar & hazard alerts
- * for the current driving session.
+ * Accumulates distance traveled, average/max speed, and deduplicated radar, speed trap,
+ * and hazard alerts for the current driving session.
  */
 class TripSessionTracker {
 
@@ -16,6 +19,12 @@ class TripSessionTracker {
         private const val MIN_STEP_DISTANCE_METERS = 2.0f
         private const val MAX_REASONABLE_STEP_METERS = 800.0f
         private const val MPS_TO_MPH = 2.23693629
+
+        fun isSpeedTrapAlertType(type: SabreAlertType): Boolean {
+            return type == SabreAlertType.SPEED_TRAP ||
+                type == SabreAlertType.POLICE ||
+                type == SabreAlertType.CAMERA
+        }
     }
 
     private var active = false
@@ -28,8 +37,10 @@ class TripSessionTracker {
     private var destinationName: String? = null
 
     private var radarAlertCount = 0
+    private val bandAlertCounts = mutableMapOf<RadarBand, Int>()
     private val lastRadarTimes = mutableMapOf<String, Long>()
     private val encounteredSabreIds = mutableSetOf<String>()
+    private val encounteredSpeedTrapIds = mutableSetOf<String>()
 
     fun startSession(nowMs: Long = System.currentTimeMillis(), destination: String? = null) {
         active = true
@@ -40,8 +51,10 @@ class TripSessionTracker {
         speedSampleSum = 0.0
         speedSampleCount = 0
         radarAlertCount = 0
+        bandAlertCounts.clear()
         lastRadarTimes.clear()
         encounteredSabreIds.clear()
+        encounteredSpeedTrapIds.clear()
         destinationName = destination
     }
 
@@ -78,22 +91,59 @@ class TripSessionTracker {
     }
 
     fun onRadarAlert(alertKey: String, nowMs: Long = System.currentTimeMillis()): ActiveTripTelemetry {
+        return onRadarAlert(
+            alertKey = alertKey,
+            band = inferBandFromKey(alertKey),
+            nowMs = nowMs
+        )
+    }
+
+    fun onRadarAlert(
+        alertKey: String,
+        band: RadarBand,
+        nowMs: Long = System.currentTimeMillis()
+    ): ActiveTripTelemetry {
         if (!active) {
             startSession(nowMs, destinationName)
         }
         val lastSeen = lastRadarTimes[alertKey]
         if (lastSeen == null || nowMs - lastSeen >= RADAR_COUNT_COOLDOWN_MS) {
             radarAlertCount++
+            bandAlertCounts[band] = (bandAlertCounts[band] ?: 0) + 1
         }
         lastRadarTimes[alertKey] = nowMs
         return snapshot(nowMs)
     }
 
-    fun onSabreAlert(alertId: String, nowMs: Long = System.currentTimeMillis()): ActiveTripTelemetry {
+    private fun inferBandFromKey(alertKey: String): RadarBand {
+        val upper = alertKey.uppercase(Locale.US)
+        return when {
+            upper.contains("LASER") || upper.contains("LIDAR") -> RadarBand.LASER
+            upper.contains("MRCD") || upper.contains("MRCT") -> RadarBand.MRCD
+            upper.contains("POP") -> RadarBand.POP
+            upper.contains("_KA_") || upper.startsWith("KA_") || upper == "KA" -> RadarBand.KA
+            upper.contains("_K_") || upper.startsWith("K_") || upper == "K" -> RadarBand.K
+            upper.contains("_X_") || upper.startsWith("X_") || upper == "X" -> RadarBand.X
+            else -> RadarBand.UNKNOWN
+        }
+    }
+
+    fun onSabreAlert(alertId: String, nowMs: Long): ActiveTripTelemetry {
+        return onSabreAlert(alertId = alertId, type = SabreAlertType.OTHER, nowMs = nowMs)
+    }
+
+    fun onSabreAlert(
+        alertId: String,
+        type: SabreAlertType = SabreAlertType.OTHER,
+        nowMs: Long = System.currentTimeMillis()
+    ): ActiveTripTelemetry {
         if (!active) {
             startSession(nowMs, destinationName)
         }
         encounteredSabreIds.add(alertId)
+        if (isSpeedTrapAlertType(type)) {
+            encounteredSpeedTrapIds.add(alertId)
+        }
         return snapshot(nowMs)
     }
 
@@ -107,7 +157,9 @@ class TripSessionTracker {
             maxSpeedMph = maxSpeedMph,
             radarAlertsCount = radarAlertCount,
             hazardAlertsCount = encounteredSabreIds.size,
-            destinationName = destinationName
+            speedTrapsCount = encounteredSpeedTrapIds.size,
+            destinationName = destinationName,
+            radarBandCounts = bandAlertCounts.toMap()
         )
     }
 
@@ -135,6 +187,7 @@ class TripSessionTracker {
             maxSpeedMph = snap.maxSpeedMph,
             radarAlertsCount = snap.radarAlertsCount,
             hazardAlertsCount = snap.hazardAlertsCount,
+            speedTrapsCount = snap.speedTrapsCount,
             destinationName = snap.destinationName
         )
     }

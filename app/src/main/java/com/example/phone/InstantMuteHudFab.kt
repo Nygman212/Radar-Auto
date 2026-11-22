@@ -35,7 +35,7 @@ import com.example.ui.theme.RadarAmber
 
 /**
  * Large, high-contrast HUD Floating Action Button for driving safety.
- * Single tap immediately silences active/incoming radar audio for 60 seconds
+ * Single tap immediately silences active/incoming radar audio for 30 seconds (max mute cap)
  * with an unmistakable countdown readout; tapping while muted restores audio early.
  */
 @Composable
@@ -51,7 +51,7 @@ fun InstantMuteHudFab(
     val a11yLabel = if (isMuted) {
         "Instant Mute active, $remainingSeconds seconds remaining. Tap to unmute radar audio."
     } else {
-        "Instant Mute radar audio alerts for 60 seconds."
+        "Instant Mute radar audio alerts for 30 seconds."
     }
 
     Surface(
@@ -87,7 +87,7 @@ fun InstantMuteHudFab(
                     color = contentColor
                 )
                 Text(
-                    text = if (isMuted) "TAP TO UNMUTE EARLY" else "SILENCE RADAR 60s",
+                    text = if (isMuted) "TAP TO UNMUTE EARLY" else "SILENCE RADAR 30s",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = contentColor.copy(alpha = 0.88f)

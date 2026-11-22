@@ -203,7 +203,7 @@ class ChartBandFilterAndInstantMuteTest {
     }
 
     @Test
-    fun `Instant Mute enforces 60s countdown deadline and suppresses radar TTS without burning cooldown`() {
+    fun `Instant Mute enforces 30s max countdown deadline and suppresses radar TTS without burning cooldown`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val audioManager = AlertAudioManager(context)
         val alert = UnidenAlert(
@@ -222,14 +222,14 @@ class ChartBandFilterAndInstantMuteTest {
 
         RadarAppState.activateInstantMute(durationMs = RadarAppState.INSTANT_MUTE_DURATION_MS, nowMs = t0)
         assertTrue(RadarAppState.isInstantMuteActive(t0))
-        assertEquals(60, RadarAppState.remainingInstantMuteSeconds(t0))
-        assertEquals(1, RadarAppState.remainingInstantMuteSeconds(t0 + 59_500L))
+        assertEquals(30, RadarAppState.remainingInstantMuteSeconds(t0))
+        assertEquals(1, RadarAppState.remainingInstantMuteSeconds(t0 + 29_500L))
         assertFalse(audioManager.shouldAnnounceRadar(alert, nowMs = t0 + 10_000L))
 
-        // At exact 60s expiration boundary, Instant Mute auto-expires and radar alert announces immediately
-        assertFalse(RadarAppState.isInstantMuteActive(t0 + 60_000L))
-        assertEquals(0, RadarAppState.remainingInstantMuteSeconds(t0 + 60_000L))
-        assertTrue(audioManager.shouldAnnounceRadar(alert, nowMs = t0 + 60_000L))
+        // At exact 30s expiration boundary, Instant Mute auto-expires and radar alert announces immediately
+        assertFalse(RadarAppState.isInstantMuteActive(t0 + 30_000L))
+        assertEquals(0, RadarAppState.remainingInstantMuteSeconds(t0 + 30_000L))
+        assertTrue(audioManager.shouldAnnounceRadar(alert, nowMs = t0 + 30_000L))
 
         // Early cancellation restores audio immediately
         RadarAppState.activateInstantMute(nowMs = t0 + 100_000L)
@@ -306,7 +306,7 @@ class ChartBandFilterAndInstantMuteTest {
                     InstantMuteHudFab(
                         remainingSeconds = muteRemaining,
                         onClick = {
-                            muteRemaining = if (muteRemaining > 0) 0 else 60
+                            muteRemaining = if (muteRemaining > 0) 0 else 30
                         }
                     )
                 }
@@ -336,13 +336,13 @@ class ChartBandFilterAndInstantMuteTest {
         composeRule.waitForIdle()
         assertEquals(RadarBandFilterGroup.ALL_BANDS, visibleBands)
 
-        // 3. Verify High-Contrast Instant Mute FAB starts 60s countdown on 1 tap and unmutes on 2nd tap
+        // 3. Verify High-Contrast Instant Mute FAB starts 30s countdown on 1 tap and unmutes on 2nd tap
         composeRule.onNodeWithTag("instant_mute_fab").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("INSTANT MUTE").assertIsDisplayed()
         composeRule.onNodeWithTag("instant_mute_fab").performClick()
         composeRule.waitForIdle()
-        assertEquals(60, muteRemaining)
-        composeRule.onNodeWithText("MUTED • 60s").assertIsDisplayed()
+        assertEquals(30, muteRemaining)
+        composeRule.onNodeWithText("MUTED • 30s").assertIsDisplayed()
         composeRule.onNodeWithTag("instant_mute_fab").performClick()
         composeRule.waitForIdle()
         assertEquals(0, muteRemaining)

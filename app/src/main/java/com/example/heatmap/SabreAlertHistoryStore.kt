@@ -53,13 +53,27 @@ class SabreAlertHistoryStore(private val context: Context) {
             incoming: List<RoadAlert>,
             nowMs: Long = System.currentTimeMillis()
         ): Pair<List<SabreHistoricalAlert>, Boolean> {
-            if (incoming.isEmpty()) return existing to false
+            val (merged, changedRows) = mergeIncomingAlertsDelta(existing, incoming, nowMs)
+            return merged to changedRows.isNotEmpty()
+        }
+
+        /**
+         * Merges incoming SABRE alerts with existing history using a fast bounding-box pre-check
+         * and returns both the full merged list and the minimal delta of inserted/updated rows
+         * so Room SQLite only upserts modified records.
+         */
+        internal fun mergeIncomingAlertsDelta(
+            existing: List<SabreHistoricalAlert>,
+            incoming: List<RoadAlert>,
+            nowMs: Long = System.currentTimeMillis()
+        ): Pair<List<SabreHistoricalAlert>, List<SabreHistoricalAlert>> {
+            if (incoming.isEmpty()) return existing to emptyList()
             val working = existing.toMutableList()
-            var changed = false
+            val changedById = LinkedHashMap<String, SabreHistoricalAlert>()
 
             for (alert in incoming) {
                 if (!isValidCoordinate(alert.lat, alert.lng)) continue
-                val alertPt = LatLngPoint(alert.lat, alert.lng)
+                var alertPt: LatLngPoint? = null
                 val alertTsMs = if (alert.timestampSec > 0L) alert.timestampSec * 1_000L else nowMs
                 val observedAtMs = maxOf(nowMs, alertTsMs)
 
@@ -67,10 +81,18 @@ class SabreAlertHistoryStore(private val context: Context) {
                 for (i in working.indices) {
                     val prev = working[i]
                     if (prev.type != alert.type) continue
-                    val dist = AheadFilter.haversineMeters(
-                        LatLngPoint(prev.lat, prev.lng),
-                        alertPt
-                    )
+                    if (!AutoMuteIntelligenceEngine.isWithinBoundingBox(
+                            alert.lat,
+                            alert.lng,
+                            prev.lat,
+                            prev.lng,
+                            DEDUP_RADIUS_METERS
+                        )
+                    ) {
+                        continue
+                    }
+                    val pt = alertPt ?: LatLngPoint(alert.lat, alert.lng).also { alertPt = it }
+                    val dist = AheadFilter.haversineMeters(LatLngPoint(prev.lat, prev.lng), pt)
                     if (dist <= DEDUP_RADIUS_METERS) {
                         matchedIdx = i
                         break
@@ -98,37 +120,35 @@ class SabreAlertHistoryStore(private val context: Context) {
                     )
                     if (updated != prev) {
                         working[matchedIdx] = updated
-                        changed = true
+                        changedById[updated.id] = updated
                     }
                 } else {
                     val entryId = alert.id.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-                    working.add(
-                        0,
-                        SabreHistoricalAlert(
-                            id = "sh_$entryId",
-                            lat = alert.lat,
-                            lng = alert.lng,
-                            type = alert.type,
-                            roadName = alert.roadName,
-                            description = alert.description,
-                            hitCount = 1,
-                            totalConfidenceThumbs = alert.confidenceThumbs.coerceAtLeast(1),
-                            firstSeenMs = observedAtMs,
-                            lastSeenMs = observedAtMs
-                        )
+                    val created = SabreHistoricalAlert(
+                        id = "sh_$entryId",
+                        lat = alert.lat,
+                        lng = alert.lng,
+                        type = alert.type,
+                        roadName = alert.roadName,
+                        description = alert.description,
+                        hitCount = 1,
+                        totalConfidenceThumbs = alert.confidenceThumbs.coerceAtLeast(1),
+                        firstSeenMs = observedAtMs,
+                        lastSeenMs = observedAtMs
                     )
-                    changed = true
+                    working.add(0, created)
+                    changedById[created.id] = created
                 }
             }
 
-            if (!changed) return existing to false
+            if (changedById.isEmpty()) return existing to emptyList()
             val trimmed = working
                 .sortedWith(
                     compareByDescending<SabreHistoricalAlert> { it.lastSeenMs }
                         .thenByDescending { it.hitCount }
                 )
                 .take(MAX_HISTORY)
-            return trimmed to true
+            return trimmed to changedById.values.toList()
         }
 
         internal fun serializeHistory(list: List<SabreHistoricalAlert>): String {
@@ -209,7 +229,7 @@ class SabreAlertHistoryStore(private val context: Context) {
         return updatedAny
     }
 
-    suspend fun clearAll() {
+    internal suspend fun clearAll() {
         context.sabreHistoryDataStore.edit { prefs ->
             prefs.remove(Keys.HISTORY_JSON)
         }

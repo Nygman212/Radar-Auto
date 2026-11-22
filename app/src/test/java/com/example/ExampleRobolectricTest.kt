@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.Context
+import android.os.Looper
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.test.core.app.ApplicationProvider
@@ -11,6 +12,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -28,7 +30,7 @@ class ExampleRobolectricTest {
     fun `MainActivity RequestMultiplePermissions launcher handles 32-bit ActivityResultRegistry request codes without FragmentActivity 16-bit crash`() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
-        assertFalse(activity is ActivityCompat.RequestPermissionsRequestCodeValidator)
+        assertFalse(ActivityCompat.RequestPermissionsRequestCodeValidator::class.java.isInstance(activity))
 
         val launcher = activity.activityResultRegistry.register(
             "test_permissions_launcher",
@@ -45,5 +47,6 @@ class ExampleRobolectricTest {
             )
         }
         controller.pause().stop().destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
 }

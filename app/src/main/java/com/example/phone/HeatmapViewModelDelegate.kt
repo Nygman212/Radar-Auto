@@ -1,0 +1,528 @@
+package com.example.phone
+
+import com.example.db.AlertDatabaseRepository
+import com.example.db.AutoMuteOrigin
+import com.example.db.AutoMuteZoneEntity
+import com.example.db.RejectedSuggestionEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
+import com.example.heatmap.AutoMuteSuggestion
+import com.example.heatmap.ChartTimeWindow
+import com.example.heatmap.HeatmapAlertGroup
+import com.example.heatmap.HeatmapBackupCodec
+import com.example.heatmap.HeatmapClusterEngine
+import com.example.heatmap.HeatmapClusterSignature
+import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.MergeBackupPlan
+import com.example.heatmap.RadarFrequencyChartEngine
+import com.example.heatmap.RadarFrequencySeries
+import com.example.lockout.LockoutEngine
+import com.example.state.AlertEncounter
+import com.example.state.GeoLockoutRule
+import com.example.state.HeatMapCluster
+import com.example.state.HeatmapBandQuickFilter
+import com.example.state.HeatmapFilterMode
+import com.example.state.HeatmapTimeWindow
+import com.example.state.RadarAppState
+import com.example.state.RadarBand
+import com.example.state.RadarBandFilterGroup
+import com.example.state.RadarHudSettings
+import com.example.state.SabreHeatZone
+import com.example.state.SabreHistoricalAlert
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+private data class DelegateHeatmapFilterConfig(
+    val bandFilter: HeatmapBandQuickFilter,
+    val timeWindow: HeatmapTimeWindow,
+    val weakSignalThresholdTen: Int,
+    val showMuted: Boolean
+)
+
+/**
+ * Cohesive delegate owning all Heatmap filter pipelines, spatial cluster projection,
+ * auto-mute zone CRUD, suggestion handling, and JSON backup export/import for [RadarHudViewModel].
+ */
+internal class HeatmapViewModelDelegate(
+    private val scope: CoroutineScope,
+    private val alertDbRepository: AlertDatabaseRepository,
+    private val settings: StateFlow<RadarHudSettings>,
+    private val saveSettings: (RadarHudSettings) -> Unit
+) {
+    val autoMuteZones: StateFlow<List<AutoMuteZoneEntity>> = alertDbRepository.autoMuteZonesFlow
+        .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val rejectedSuggestions: StateFlow<List<RejectedSuggestionEntity>> = alertDbRepository.rejectedSuggestionsFlow
+        .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val alertEncounters: StateFlow<List<AlertEncounter>> = alertDbRepository.rollingRadarEncountersFlow
+        .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val activeRadarEncounters: StateFlow<List<AlertEncounter>> =
+        combine(alertEncounters, autoMuteZones) { encounters, zones ->
+            AutoMuteIntelligenceEngine.filterUnmutedRadarEncounters(encounters, zones)
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val filteredHeatmapEncounters: StateFlow<List<AlertEncounter>> =
+        combine(
+            activeRadarEncounters,
+            RadarAppState.heatmapFilterMode,
+            RadarAppState.visibleHeatmapBands
+        ) { list, mode, bands ->
+            HeatmapClusterEngine.filterEncounters(list, mode, bands)
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val heatmapClusters: StateFlow<List<HeatMapCluster>> =
+        filteredHeatmapEncounters
+            .map { filtered -> HeatmapClusterEngine.buildClusters(filtered) }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val sabreHistoricalAlerts: StateFlow<List<SabreHistoricalAlert>> = alertDbRepository.rollingSabreHistoryFlow
+        .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val activeSabreHistory: StateFlow<List<SabreHistoricalAlert>> =
+        combine(sabreHistoricalAlerts, autoMuteZones) { history, zones ->
+            AutoMuteIntelligenceEngine.filterUnmutedSabreHistory(history, zones)
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    private val _sabreEnforcementOnly = MutableStateFlow(false)
+    val sabreEnforcementOnly: StateFlow<Boolean> = _sabreEnforcementOnly.asStateFlow()
+
+    val filteredSabreHistory: StateFlow<List<SabreHistoricalAlert>> =
+        combine(activeSabreHistory, _sabreEnforcementOnly) { list, enforcementOnly ->
+            HeatmapClusterEngine.filterSabreHistory(list, enforcementOnly)
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val sabreHeatZones: StateFlow<List<SabreHeatZone>> =
+        filteredSabreHistory
+            .map { filtered -> HeatmapClusterEngine.buildSabreZones(filtered) }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    private val _heatmapTimeWindow = MutableStateFlow(HeatmapTimeWindow.DAYS_30)
+    val heatmapTimeWindow: StateFlow<HeatmapTimeWindow> = _heatmapTimeWindow.asStateFlow()
+
+    private val _heatmapBandQuickFilter = MutableStateFlow(HeatmapBandQuickFilter.ALL)
+    val heatmapBandQuickFilter: StateFlow<HeatmapBandQuickFilter> = _heatmapBandQuickFilter.asStateFlow()
+
+    private val _showMutedHeatmapAlerts = MutableStateFlow(false)
+    val showMutedHeatmapAlerts: StateFlow<Boolean> = _showMutedHeatmapAlerts.asStateFlow()
+
+    private val _showHeatmapCountCircles = MutableStateFlow(true)
+    val showHeatmapCountCircles: StateFlow<Boolean> = _showHeatmapCountCircles.asStateFlow()
+
+    private val _showMuteZonesOverlay = MutableStateFlow(true)
+    val showMuteZonesOverlay: StateFlow<Boolean> = _showMuteZonesOverlay.asStateFlow()
+
+    private val heatmapFilterConfig = combine(
+        _heatmapBandQuickFilter,
+        _heatmapTimeWindow,
+        settings.map { it.heatmapWeakSignalThresholdTen }.distinctUntilChanged(),
+        _showMutedHeatmapAlerts
+    ) { bandFilter, timeWindow, weakThreshold, showMuted ->
+        DelegateHeatmapFilterConfig(
+            bandFilter = bandFilter,
+            timeWindow = timeWindow,
+            weakSignalThresholdTen = weakThreshold,
+            showMuted = showMuted
+        )
+    }.distinctUntilChanged()
+
+    val filteredDisplayRadarEncounters: StateFlow<List<AlertEncounter>> =
+        combine(
+            alertEncounters,
+            autoMuteZones,
+            heatmapFilterConfig
+        ) { encounters, zones, cfg ->
+            AutoMuteIntelligenceEngine.filterHeatmapDisplayEncounters(
+                encounters = encounters,
+                zones = zones,
+                visibleBands = cfg.bandFilter.bands,
+                timeWindow = cfg.timeWindow,
+                weakSignalThresholdTen = cfg.weakSignalThresholdTen,
+                showMuted = cfg.showMuted
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val filteredDisplaySabreHistory: StateFlow<List<SabreHistoricalAlert>> =
+        combine(
+            sabreHistoricalAlerts,
+            autoMuteZones,
+            _heatmapTimeWindow,
+            _showMutedHeatmapAlerts
+        ) { history, zones, timeWindow, showMuted ->
+            val cutoffMs = timeWindow.cutoffMs()
+            val timeFiltered = if (cutoffMs > 0L) {
+                history.filter { it.lastSeenMs >= cutoffMs }
+            } else {
+                history
+            }
+            if (showMuted) timeFiltered
+            else AutoMuteIntelligenceEngine.filterUnmutedSabreHistory(timeFiltered, zones)
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val spatialHeatmapClusters: StateFlow<List<HeatmapSpatialCluster>> =
+        combine(filteredDisplayRadarEncounters, autoMuteZones) { encounters, zones ->
+            AutoMuteIntelligenceEngine.buildSpatialClusters(
+                encounters = encounters,
+                zones = zones
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val heatmapAlertGroups: StateFlow<List<HeatmapAlertGroup>> =
+        combine(
+            filteredDisplayRadarEncounters,
+            filteredDisplaySabreHistory,
+            _heatmapBandQuickFilter
+        ) { displayRadar, displaySabre, bandFilter ->
+            AutoMuteIntelligenceEngine.buildUnifiedHeatmapGroups(
+                radarEncounters = displayRadar,
+                sabreAlerts = displaySabre,
+                zones = emptyList(),
+                includeRadar = true,
+                includeSabre = true,
+                visibleBands = bandFilter.bands,
+                alreadyZoneFiltered = true
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val autoMuteSuggestions: StateFlow<List<AutoMuteSuggestion>> =
+        combine(
+            alertEncounters,
+            autoMuteZones,
+            rejectedSuggestions,
+            settings.map { it.heatmapWeakSignalThresholdTen }.distinctUntilChanged()
+        ) { allRadar, zones, rejected, weakThreshold ->
+            AutoMuteIntelligenceEngine.generateStaticLowValueSuggestions(
+                radarEncounters = allRadar,
+                activeZones = zones,
+                rejectedSuggestions = rejected,
+                weakSignalThresholdTen = weakThreshold
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    val total30DayAlertsCount: StateFlow<Int> =
+        combine(alertEncounters, sabreHistoricalAlerts) { r, s -> r.size + s.size }
+            .distinctUntilChanged()
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), 0)
+
+    private val _chartTimeWindow = MutableStateFlow(ChartTimeWindow.LAST_24H)
+    val chartTimeWindow: StateFlow<ChartTimeWindow> = _chartTimeWindow.asStateFlow()
+
+    val radarFrequencySeries: StateFlow<RadarFrequencySeries> =
+        combine(
+            alertEncounters,
+            RadarAppState.recentR8Telemetry,
+            _chartTimeWindow,
+            RadarAppState.visibleHeatmapBands
+        ) { encounters, telemetry, window, bands ->
+            RadarFrequencyChartEngine.buildSeries(
+                encounters = encounters,
+                recentTelemetry = telemetry,
+                window = window,
+                visibleBands = bands
+            )
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(
+                scope,
+                SharingStarted.WhileSubscribed(5_000L),
+                RadarFrequencyChartEngine.buildSeries(emptyList(), emptyList(), ChartTimeWindow.LAST_24H)
+            )
+
+    val lockoutRules: StateFlow<List<GeoLockoutRule>> = alertDbRepository.geoLockoutRulesFlow
+        .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    fun setHeatmapFilterMode(mode: HeatmapFilterMode) = RadarAppState.updateHeatmapFilterMode(mode)
+    fun toggleHeatmapBandGroup(group: RadarBandFilterGroup) = RadarAppState.toggleHeatmapBandGroup(group)
+    fun setVisibleHeatmapBands(bands: Set<RadarBand>) = RadarAppState.setVisibleHeatmapBands(bands)
+    fun setChartTimeWindow(window: ChartTimeWindow) { _chartTimeWindow.value = window }
+    fun setHeatmapTimeWindow(window: HeatmapTimeWindow) { _heatmapTimeWindow.value = window }
+    fun setHeatmapBandQuickFilter(filter: HeatmapBandQuickFilter) {
+        _heatmapBandQuickFilter.value = filter
+        RadarAppState.setVisibleHeatmapBands(filter.bands)
+    }
+    fun setShowMutedHeatmapAlerts(show: Boolean) { _showMutedHeatmapAlerts.value = show }
+    fun setShowHeatmapCountCircles(show: Boolean) { _showHeatmapCountCircles.value = show }
+    fun setShowMuteZonesOverlay(show: Boolean) { _showMuteZonesOverlay.value = show }
+    fun setHeatmapWeakSignalThreshold(thresholdTen: Int) {
+        saveSettings(settings.value.copy(heatmapWeakSignalThresholdTen = thresholdTen.coerceIn(1, 4)))
+    }
+    fun toggleSabreEnforcementOnly() { _sabreEnforcementOnly.value = !_sabreEnforcementOnly.value }
+
+    fun lockoutCluster(cluster: HeatMapCluster) {
+        if (!LockoutEngine.isEligibleForAutoLockout(cluster.dominantBand)) {
+            RadarAppState.appendLog("LOCKOUT", "Ka/Laser hotspots cannot be locked out for safety", isWarning = true)
+            return
+        }
+        val clusterPt = com.example.state.LatLngPoint(cluster.centerLat, cluster.centerLng)
+        val duplicate = lockoutRules.value.any { existing ->
+            existing.band == cluster.dominantBand &&
+                com.example.sabre.AheadFilter.haversineMeters(
+                    clusterPt,
+                    com.example.state.LatLngPoint(existing.lat, existing.lng)
+                ) <= existing.radiusMeters &&
+                (existing.frequencyGhz == null || cluster.dominantFrequencyGhz == null ||
+                    com.example.uniden.RadarSignalIntelligence.frequenciesMatch(
+                        existing.frequencyGhz,
+                        cluster.dominantFrequencyGhz,
+                        existing.frequencyToleranceGhz
+                    ))
+        }
+        if (duplicate) {
+            RadarAppState.appendLog("LOCKOUT", "Hotspot at ${cluster.roadName.ifBlank { "spot" }} is already locked out")
+            return
+        }
+        scope.launch {
+            alertDbRepository.saveGeoLockoutRule(
+                GeoLockoutRule(
+                    id = java.util.UUID.randomUUID().toString(),
+                    lat = cluster.centerLat,
+                    lng = cluster.centerLng,
+                    band = cluster.dominantBand,
+                    frequencyGhz = cluster.dominantFrequencyGhz,
+                    roadName = cluster.roadName,
+                    isAutoLearned = false,
+                    passCount = cluster.encounterCount,
+                    enabled = true
+                ),
+                origin = AutoMuteOrigin.MANUAL_HEATMAP
+            )
+            RadarAppState.appendLog("LOCKOUT", "Locked out ${cluster.dominantBand.displayName} at ${cluster.roadName}")
+        }
+    }
+
+    fun createAutoMuteZoneFromGroup(
+        group: HeatmapAlertGroup,
+        radiusMeters: Double = group.suggestedRadiusMeters
+    ): AutoMuteZoneEntity? {
+        val zone = AutoMuteIntelligenceEngine.createZoneFromGroup(group, radiusMeters)
+        if (zone == null) {
+            RadarAppState.appendLog("AUTO-MUTE", "Ka and Laser alerts are protected and cannot be auto-muted", isWarning = true)
+            return null
+        }
+        scope.launch {
+            alertDbRepository.saveAutoMuteZone(zone)
+            RadarAppState.appendLog(
+                "AUTO-MUTE",
+                "Saved auto-mute zone for ${group.primaryLabel} at ${group.roadName} (${radiusMeters.toInt()}m)"
+            )
+        }
+        return zone
+    }
+
+    fun acceptAutoMuteSuggestion(suggestion: AutoMuteSuggestion): AutoMuteZoneEntity {
+        val zone = AutoMuteIntelligenceEngine.createZoneFromSuggestion(suggestion)
+        scope.launch {
+            alertDbRepository.saveAutoMuteZone(zone)
+            RadarAppState.appendLog(
+                "AUTO-MUTE",
+                "Accepted auto-mute suggestion for ${suggestion.band.displayName} at ${suggestion.roadName}"
+            )
+        }
+        return zone
+    }
+
+    fun rejectAutoMuteSuggestion(suggestion: AutoMuteSuggestion) {
+        val rejected = AutoMuteIntelligenceEngine.createRejectedFromSuggestion(suggestion)
+        scope.launch {
+            alertDbRepository.rejectSuggestion(rejected)
+            RadarAppState.appendLog("AUTO-MUTE", "Rejected auto-mute suggestion at ${suggestion.roadName}")
+        }
+    }
+
+    fun toggleAutoMuteZone(zoneId: String) {
+        scope.launch { alertDbRepository.toggleAutoMuteZone(zoneId) }
+    }
+
+    fun deleteAutoMuteZone(zoneId: String) {
+        scope.launch {
+            alertDbRepository.deleteAutoMuteZone(zoneId)
+            RadarAppState.appendLog("AUTO-MUTE", "Removed saved auto-mute zone")
+        }
+    }
+
+    fun resetRejectedSuggestions() {
+        scope.launch {
+            alertDbRepository.clearRejectedSuggestions()
+            RadarAppState.appendLog("AUTO-MUTE", "Restored previously rejected suggestions")
+        }
+    }
+
+    fun muteClusterSignature(
+        cluster: HeatmapSpatialCluster,
+        signature: HeatmapClusterSignature,
+        radiusMeters: Double = 180.0,
+        matchHeading: Boolean = (signature.band == RadarBand.MRCD && signature.avgBearingDeg != null),
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+    ): AutoMuteZoneEntity? {
+        val zone = AutoMuteIntelligenceEngine.createZoneFromSignature(
+            cluster = cluster,
+            signature = signature,
+            radiusMeters = radiusMeters,
+            matchHeading = matchHeading,
+            headingToleranceDeg = headingToleranceDeg
+        )
+        if (zone == null) {
+            RadarAppState.appendLog(
+                "AUTO-MUTE",
+                "Ka, Laser, and POP alerts are protected and cannot be muted",
+                isWarning = true
+            )
+            return null
+        }
+        scope.launch {
+            alertDbRepository.saveAutoMuteZone(zone)
+            val headingNote = if (zone.matchHeading && zone.bearingDeg != null) {
+                " (${AutoMuteIntelligenceEngine.formatCardinalHeading(zone.bearingDeg)} ±${zone.headingToleranceDeg.toInt()}°)"
+            } else {
+                " (Any dir)"
+            }
+            RadarAppState.appendLog(
+                "AUTO-MUTE",
+                "Muted ${signature.displayLabel} at ${cluster.roadName} (${zone.radiusMeters.toInt()}m)$headingNote"
+            )
+        }
+        return zone
+    }
+
+    fun unmuteClusterSignature(signature: HeatmapClusterSignature) {
+        val zone = signature.matchedZone ?: return
+        scope.launch {
+            alertDbRepository.deleteAutoMuteZone(zone.id)
+            RadarAppState.appendLog("AUTO-MUTE", "Unmuted ${signature.displayLabel}")
+        }
+    }
+
+    fun updateAutoMuteZoneHeadingMatch(
+        zoneId: String,
+        matchHeading: Boolean,
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+    ) {
+        scope.launch {
+            alertDbRepository.updateAutoMuteZoneHeadingMatch(zoneId, matchHeading, headingToleranceDeg)
+            RadarAppState.appendLog(
+                "AUTO-MUTE",
+                if (matchHeading) "Updated mute zone to directional (±${headingToleranceDeg.toInt()}°)"
+                else "Updated mute zone to any direction"
+            )
+        }
+    }
+
+    fun updateAutoMuteZoneRadius(zoneId: String, radiusMeters: Double) {
+        scope.launch { alertDbRepository.updateAutoMuteZoneRadius(zoneId, radiusMeters) }
+    }
+
+    fun deleteEncounterById(alertId: String) {
+        if (alertId.isBlank()) return
+        scope.launch {
+            alertDbRepository.deleteAlertById(alertId)
+            RadarAppState.appendLog("DATABASE", "Deleted alert event from heatmap history")
+        }
+    }
+
+    fun deleteClusterEncounters(alertIds: List<String>) {
+        if (alertIds.isEmpty()) return
+        scope.launch {
+            val count = alertDbRepository.deleteAlertsByIds(alertIds)
+            RadarAppState.appendLog("DATABASE", "Deleted $count event(s) from heatmap history")
+        }
+    }
+
+    suspend fun exportHeatmapBackupJson(): String {
+        val alerts = alertDbRepository.getAllAlertsSnapshot()
+        val zones = alertDbRepository.getAllZonesSnapshot()
+        val rejected = alertDbRepository.getAllRejectedSnapshot()
+        return HeatmapBackupCodec.encodeBackup(alerts = alerts, zones = zones, rejected = rejected)
+    }
+
+    suspend fun importHeatmapBackupJson(rawJson: String): Result<MergeBackupPlan> {
+        return HeatmapBackupCodec.decodeBackup(rawJson).mapCatching { payload ->
+            val existingAlerts = alertDbRepository.getAllAlertsSnapshot()
+            val existingZones = alertDbRepository.getAllZonesSnapshot()
+            val existingRejected = alertDbRepository.getAllRejectedSnapshot()
+            val plan = HeatmapBackupCodec.planMergeAndDeduplicate(
+                existingAlerts = existingAlerts,
+                existingZones = existingZones,
+                existingRejected = existingRejected,
+                payload = payload
+            )
+            alertDbRepository.upsertImportedRecords(
+                alerts = plan.newAlerts,
+                zones = plan.newZones,
+                rejected = plan.newRejected
+            )
+            RadarAppState.appendLog("BACKUP", plan.summaryMessage())
+            plan
+        }
+    }
+
+    fun pruneExpired30DayHistory() {
+        scope.launch { alertDbRepository.pruneExpiredAlerts(force = true) }
+    }
+
+    fun clearAllAlertHistory() {
+        scope.launch {
+            alertDbRepository.clearAllAlerts()
+            RadarAppState.appendLog("DATABASE", "Cleared alert history database")
+        }
+    }
+
+    fun clearAllLockoutRules() {
+        scope.launch {
+            alertDbRepository.clearAllAutoMuteZones()
+            RadarAppState.appendLog("LOCKOUT", "Cleared all remembered auto-mute zones")
+        }
+    }
+
+    fun clearEncounters() {
+        scope.launch { alertDbRepository.clearRadarAlerts() }
+    }
+
+    fun clearSabreHistory() {
+        scope.launch {
+            alertDbRepository.clearSabreAlerts()
+            RadarAppState.appendLog("SABRE HEAT", "Cleared historical SABRE alert zones")
+        }
+    }
+}

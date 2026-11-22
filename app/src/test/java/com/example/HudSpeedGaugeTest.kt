@@ -119,35 +119,43 @@ class HudSpeedGaugeTest {
         assertEquals(25, SpeedLimitEvaluator.inferDefaultMphFromHighwayClass("residential"))
         assertNull(SpeedLimitEvaluator.inferDefaultMphFromHighwayClass("footway"))
 
-        val json = """
+        val mphJson = """
             {
-              "version": 0.6,
-              "elements": [
-                { "type": "way", "id": 100, "tags": { "highway": "footway", "maxspeed": "10 mph" } },
-                { "type": "way", "id": 101, "tags": { "highway": "motorway", "ref": "I 405", "maxspeed": "70 mph" } }
+              "addresses": [
+                {
+                  "address": {
+                    "streetName": "San Diego Fwy",
+                    "routeNumbers": ["I-405"],
+                    "speedLimit": "70MPH"
+                  }
+                }
               ]
             }
         """.trimIndent()
         val provider = SpeedLimitProvider()
-        val resolved = provider.resolveOverpassRoadLimit(json)
+        val resolved = provider.parseTomTomReverseGeocodeJson(mphJson)
         assertEquals(70, resolved.limitMph)
-        assertEquals("I 405", resolved.roadName)
-        assertEquals("OSM_MAXSPEED", resolved.source)
+        assertEquals("I-405 • San Diego Fwy", resolved.roadName)
+        assertEquals("TOMTOM_SPEED_LIMIT", resolved.source)
 
-        // Fallback when road lacks explicit maxspeed tag in OSM
-        val noMaxspeedJson = """
+        val kphJson = """
             {
-              "elements": [
-                { "type": "way", "id": 201, "tags": { "highway": "primary", "name": "Ventura Blvd" } }
+              "addresses": [
+                {
+                  "address": {
+                    "streetName": "Ventura Blvd",
+                    "speedLimit": "80KPH"
+                  }
+                }
               ]
             }
         """.trimIndent()
-        val fallbackResolved = provider.resolveOverpassRoadLimit(noMaxspeedJson)
-        assertEquals(45, fallbackResolved.limitMph)
-        assertEquals("Ventura Blvd", fallbackResolved.roadName)
-        assertTrue(fallbackResolved.source.startsWith("OSM_CLASS_"))
+        val kphResolved = provider.parseTomTomReverseGeocodeJson(kphJson)
+        assertEquals(50, kphResolved.limitMph)
+        assertEquals("Ventura Blvd", kphResolved.roadName)
 
-        assertNull(provider.parseOverpassMaxspeedResponse("""{"elements":[]}"""))
+        val emptyResolved = provider.parseTomTomReverseGeocodeJson("""{"addresses":[]}""")
+        assertNull(emptyResolved.limitMph)
     }
 
     @Test

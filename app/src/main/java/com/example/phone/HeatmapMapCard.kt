@@ -1,0 +1,620 @@
+package com.example.phone
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.location.Location
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Whatshot
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.auto.MapThemeResolver
+import com.example.db.AutoMuteZoneEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
+import com.example.heatmap.HeatmapAlertGroup
+import com.example.heatmap.HeatmapColorScheme
+import com.example.heatmap.HeatmapOsmdroidOverlay
+import com.example.heatmap.HeatmapSpatialCluster
+import com.example.heatmap.RadarHeatmapTileProvider
+import com.example.service.MapsConfig
+import com.example.state.AlertEncounter
+import com.example.state.MapViewTheme
+import com.example.state.RadarBand
+import com.example.state.SabreHistoricalAlert
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.LaserCrimson
+import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarTheme
+import com.example.ui.theme.SignalEmerald
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polygon
+import org.osmdroid.views.overlay.TilesOverlay
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+private const val EARTH_RADIUS_METERS = 6_371_000.0
+
+/**
+ * Interactive osmdroid Alert Heatmap with:
+ * - Unique-session Gaussian heatmap color shading
+ * - Independently toggleable alert-count cluster circles (radar spatial clusters + SABRE groups)
+ * - Toggleable Mute Zone geofence circles and directional heading cones (e.g. MRCD ±45°)
+ */
+@Composable
+internal fun GroupedAlertHeatmapCard(
+    currentLocation: Location?,
+    radarEncounters: List<AlertEncounter>,
+    sabreHistory: List<SabreHistoricalAlert>,
+    spatialClusters: List<HeatmapSpatialCluster>,
+    sabreGroups: List<HeatmapAlertGroup>,
+    selectedSpatialClusterId: String?,
+    selectedSabreGroupId: String?,
+    savedZones: List<AutoMuteZoneEntity>,
+    showCountCircles: Boolean,
+    showMutedZones: Boolean,
+    focusTarget: Pair<Double, Double>?,
+    focusNonce: Int,
+    useDarkMap: Boolean,
+    viewTheme: MapViewTheme,
+    onSpatialClusterTapped: (HeatmapSpatialCluster) -> Unit,
+    onSabreGroupTapped: (HeatmapAlertGroup) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val colors = RadarTheme.colors
+    val hasTomTomKey = MapsConfig.hasConfiguredTomTomKey()
+    var expanded by rememberSaveable { mutableStateOf(false) }
+
+    val mapView = remember {
+        MapView(context).apply {
+            setUseDataConnection(true)
+            isHorizontalMapRepetitionEnabled = true
+            isVerticalMapRepetitionEnabled = false
+            setMultiTouchControls(true)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+            isTilesScaledToDpi = true
+            minZoomLevel = 3.0
+            maxZoomLevel = 19.0
+            controller.setZoom(13.2)
+            val initGeo = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+                ?: spatialClusters.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                ?: GeoPoint(34.0522, -118.2437)
+            controller.setCenter(initGeo)
+            onResume()
+        }
+    }
+
+    val radarHeatProvider = remember { RadarHeatmapTileProvider(colorScheme = HeatmapColorScheme.RADAR_RF) }
+    val radarHeatOverlay = remember { HeatmapOsmdroidOverlay(radarHeatProvider) }
+    val sabreHeatProvider = remember { RadarHeatmapTileProvider(colorScheme = HeatmapColorScheme.SABRE_TRAP) }
+    val sabreHeatOverlay = remember { HeatmapOsmdroidOverlay(sabreHeatProvider) }
+    var labelsTileOverlay by remember { mutableStateOf<TilesOverlay?>(null) }
+    val clusterMarkers = remember { mutableListOf<Marker>() }
+    val mutedZonePolygons = remember { mutableListOf<Polygon>() }
+    val badgeDrawableCache = remember { HashMap<String, Drawable>(64) }
+    var initialAutoCentered by remember { mutableStateOf(false) }
+
+    val cache = remember {
+        object {
+            var useDarkMap: Boolean? = null
+            var viewTheme: MapViewTheme? = null
+            var radarList: List<AlertEncounter>? = null
+            var sabreList: List<SabreHistoricalAlert>? = null
+            var spatialClusters: List<HeatmapSpatialCluster>? = null
+            var sabreGroups: List<HeatmapAlertGroup>? = null
+            var selectedSpatialId: String? = null
+            var selectedSabreId: String? = null
+            var showCircles: Boolean? = null
+            var enabledZonesSig: List<String>? = null
+            var showMuted: Boolean? = null
+        }
+    }
+
+    LaunchedEffect(focusNonce, focusTarget) {
+        val target = focusTarget ?: return@LaunchedEffect
+        mapView.controller.animateTo(GeoPoint(target.first, target.second), 14.8, 360L)
+    }
+
+    LaunchedEffect(spatialClusters.size, sabreGroups.size, currentLocation) {
+        if (!initialAutoCentered) {
+            val anchor = spatialClusters.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                ?: currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+            if (anchor != null) {
+                initialAutoCentered = true
+                mapView.controller.setCenter(anchor)
+                mapView.controller.setZoom(13.5)
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                Lifecycle.Event.ON_DESTROY -> runCatching { mapView.onDetach() }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching {
+                labelsTileOverlay?.onDetach(mapView)
+                mapView.onPause()
+                mapView.onDetach()
+            }
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (expanded) 440.dp else 300.dp)
+                .testTag("heatmap_review_map")
+        ) {
+            AndroidView(
+                factory = {
+                    mapView.apply {
+                        applyTileStackToMapView(
+                            mapView = this,
+                            context = context,
+                            useDarkMap = useDarkMap,
+                            viewTheme = viewTheme,
+                            existingLabelsOverlay = labelsTileOverlay,
+                            clearCache = false,
+                            onLabelsOverlayUpdated = { updated -> labelsTileOverlay = updated }
+                        )
+                        cache.useDarkMap = useDarkMap
+                        cache.viewTheme = viewTheme
+                    }
+                },
+                update = { view ->
+                    var dirty = false
+                    if (cache.useDarkMap != useDarkMap || cache.viewTheme != viewTheme) {
+                        cache.useDarkMap = useDarkMap
+                        cache.viewTheme = viewTheme
+                        applyTileStackToMapView(
+                            mapView = view,
+                            context = context,
+                            useDarkMap = useDarkMap,
+                            viewTheme = viewTheme,
+                            existingLabelsOverlay = labelsTileOverlay,
+                            clearCache = true,
+                            onLabelsOverlayUpdated = { updated -> labelsTileOverlay = updated }
+                        )
+                        dirty = true
+                    }
+
+                    // 1. Radar unique-session Gaussian heatmap layer
+                    if (radarEncounters.isNotEmpty()) {
+                        if (cache.radarList != radarEncounters || !view.overlays.contains(radarHeatOverlay)) {
+                            val updated = radarHeatProvider.updateEncounters(radarEncounters)
+                            cache.radarList = radarEncounters
+                            radarHeatOverlay.isEnabled = true
+                            if (!view.overlays.contains(radarHeatOverlay)) view.overlays.add(radarHeatOverlay)
+                            if (updated) radarHeatOverlay.invalidateTiles(view)
+                            dirty = true
+                        }
+                    } else if (view.overlays.contains(radarHeatOverlay)) {
+                        radarHeatOverlay.isEnabled = false
+                        view.overlays.remove(radarHeatOverlay)
+                        cache.radarList = null
+                        dirty = true
+                    }
+
+                    // 2. SABRE heatmap layer
+                    if (sabreHistory.isNotEmpty()) {
+                        if (cache.sabreList != sabreHistory || !view.overlays.contains(sabreHeatOverlay)) {
+                            val updated = sabreHeatProvider.updateSabreAlerts(sabreHistory)
+                            cache.sabreList = sabreHistory
+                            sabreHeatOverlay.isEnabled = true
+                            if (!view.overlays.contains(sabreHeatOverlay)) view.overlays.add(sabreHeatOverlay)
+                            if (updated) sabreHeatOverlay.invalidateTiles(view)
+                            dirty = true
+                        }
+                    } else if (view.overlays.contains(sabreHeatOverlay)) {
+                        sabreHeatOverlay.isEnabled = false
+                        view.overlays.remove(sabreHeatOverlay)
+                        cache.sabreList = null
+                        dirty = true
+                    }
+
+                    // 3. Toggleable Mute Zones geofence circles + directional heading cones
+                    val enabledZones = if (showMutedZones) savedZones.filter { it.enabled } else emptyList()
+                    val enabledZonesSig = enabledZones.map {
+                        "${it.id}:${it.lat}:${it.lng}:${it.radiusMeters}:${it.matchHeading}:${it.bearingDeg}:${it.headingToleranceDeg}:${it.radarBand}"
+                    }
+                    if (cache.enabledZonesSig != enabledZonesSig || cache.showMuted != showMutedZones) {
+                        cache.enabledZonesSig = enabledZonesSig
+                        cache.showMuted = showMutedZones
+                        mutedZonePolygons.forEach { view.overlays.remove(it) }
+                        mutedZonePolygons.clear()
+                        if (showMutedZones) {
+                            enabledZones.forEach { zone ->
+                                val isMrcd = zone.resolvedRadarBand() == RadarBand.MRCD
+                                val ringFill = if (isMrcd) {
+                                    android.graphics.Color.argb(42, 255, 179, 0)
+                                } else {
+                                    android.graphics.Color.argb(44, 148, 163, 184)
+                                }
+                                val ringStroke = if (isMrcd) {
+                                    android.graphics.Color.argb(215, 255, 179, 0)
+                                } else {
+                                    android.graphics.Color.argb(210, 148, 163, 184)
+                                }
+                                val circlePoly = Polygon(view).apply {
+                                    points = Polygon.pointsAsCircle(
+                                        GeoPoint(zone.lat, zone.lng),
+                                        zone.radiusMeters
+                                    )
+                                    fillPaint.color = ringFill
+                                    outlinePaint.color = ringStroke
+                                    outlinePaint.strokeWidth = 3.2f
+                                    title = "Muted: ${zone.roadName}"
+                                }
+                                mutedZonePolygons.add(circlePoly)
+                                view.overlays.add(circlePoly)
+
+                                // Directional heading cone wedge for heading-matched zones (e.g. MRCD ±45°)
+                                val bearing = zone.bearingDeg
+                                if (zone.matchHeading && bearing != null) {
+                                    val wedgePoly = Polygon(view).apply {
+                                        points = buildHeadingWedgePoints(
+                                            centerLat = zone.lat,
+                                            centerLng = zone.lng,
+                                            radiusMeters = zone.radiusMeters,
+                                            bearingDeg = bearing,
+                                            halfToleranceDeg = zone.headingToleranceDeg.coerceIn(15.0, 120.0)
+                                        )
+                                        fillPaint.color = android.graphics.Color.argb(72, 255, 179, 0)
+                                        outlinePaint.color = android.graphics.Color.argb(235, 255, 213, 79)
+                                        outlinePaint.strokeWidth = 3.5f
+                                        title = "Heading ${AutoMuteIntelligenceEngine.formatCardinalHeading(bearing)} ±${zone.headingToleranceDeg.toInt()}°"
+                                    }
+                                    mutedZonePolygons.add(wedgePoly)
+                                    view.overlays.add(wedgePoly)
+                                }
+                            }
+                        }
+                        dirty = true
+                    }
+
+                    // 4. Independently toggleable alert-count circles (hiding reveals unobstructed shading)
+                    if (cache.spatialClusters != spatialClusters ||
+                        cache.sabreGroups != sabreGroups ||
+                        cache.selectedSpatialId != selectedSpatialClusterId ||
+                        cache.selectedSabreId != selectedSabreGroupId ||
+                        cache.showCircles != showCountCircles
+                    ) {
+                        cache.spatialClusters = spatialClusters
+                        cache.sabreGroups = sabreGroups
+                        cache.selectedSpatialId = selectedSpatialClusterId
+                        cache.selectedSabreId = selectedSabreGroupId
+                        cache.showCircles = showCountCircles
+
+                        clusterMarkers.forEach { view.overlays.remove(it) }
+                        clusterMarkers.clear()
+
+                        if (showCountCircles) {
+                            if (badgeDrawableCache.size > 110) {
+                                badgeDrawableCache.clear()
+                            }
+                            spatialClusters.forEach { cluster ->
+                                val isSelected = cluster.id == selectedSpatialClusterId
+                                val fillArgb = when {
+                                    cluster.isFullyMuted -> android.graphics.Color.rgb(100, 116, 139)
+                                    cluster.dominantBand == RadarBand.KA ||
+                                        cluster.dominantBand == RadarBand.LASER ||
+                                        cluster.dominantBand == RadarBand.POP -> LaserCrimson.toArgb()
+                                    cluster.dominantBand == RadarBand.MRCD -> RadarAmber.toArgb()
+                                    else -> ElectricCyan.toArgb()
+                                }
+                                val countText = cluster.totalSessionCount.toString()
+                                val badgeKey = "r:$countText:$fillArgb:$isSelected:${cluster.isFullyMuted}:${cluster.hasMutedSignatures}"
+                                val cachedIcon = badgeDrawableCache.getOrPut(badgeKey) {
+                                    createClusterCountBadgeDrawable(
+                                        context = context,
+                                        countText = countText,
+                                        fillArgb = fillArgb,
+                                        selected = isSelected,
+                                        isMuted = cluster.isFullyMuted,
+                                        hasPartialMute = cluster.hasMutedSignatures && !cluster.isFullyMuted
+                                    )
+                                }
+                                val marker = Marker(view).apply {
+                                    position = GeoPoint(cluster.centerLat, cluster.centerLng)
+                                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                    title = "${cluster.roadName} (${cluster.totalSessionCount}×)"
+                                    icon = cachedIcon
+                                    setOnMarkerClickListener { _, _ ->
+                                        onSpatialClusterTapped(cluster)
+                                        true
+                                    }
+                                }
+                                clusterMarkers.add(marker)
+                                view.overlays.add(marker)
+                            }
+
+                            sabreGroups.forEach { group ->
+                                val isSelected = group.id == selectedSabreGroupId
+                                val fillArgb = RadarAmber.toArgb()
+                                val countText = group.hitCount.toString()
+                                val badgeKey = "s:$countText:$fillArgb:$isSelected"
+                                val cachedIcon = badgeDrawableCache.getOrPut(badgeKey) {
+                                    createClusterCountBadgeDrawable(
+                                        context = context,
+                                        countText = countText,
+                                        fillArgb = fillArgb,
+                                        selected = isSelected,
+                                        isMuted = false,
+                                        hasPartialMute = false
+                                    )
+                                }
+                                val marker = Marker(view).apply {
+                                    position = GeoPoint(group.centerLat, group.centerLng)
+                                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                    title = "${group.primaryLabel} (${group.hitCount}×)"
+                                    icon = cachedIcon
+                                    setOnMarkerClickListener { _, _ ->
+                                        onSabreGroupTapped(group)
+                                        true
+                                    }
+                                }
+                                clusterMarkers.add(marker)
+                                view.overlays.add(marker)
+                            }
+                        }
+                        dirty = true
+                    }
+
+                    if (dirty) view.invalidate()
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Top-left status pill
+            val totalClusterCount = spatialClusters.size + sabreGroups.size
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.canvas.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Whatshot,
+                        contentDescription = null,
+                        tint = colors.warningAccent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = when {
+                            !hasTomTomKey -> "Add TOMTOM_API_KEY in Secrets for map tiles"
+                            !showCountCircles -> "Shading only • Count circles hidden"
+                            else -> "$totalClusterCount cluster(s) • Tap circle for signatures"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (hasTomTomKey) colors.textPrimary else RadarAmber
+                    )
+                }
+            }
+
+            // Top-right map action buttons (Expand + Recenter)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = colors.canvas.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, colors.outline),
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    IconButton(
+                        onClick = { expanded = !expanded },
+                        modifier = Modifier.testTag("toggle_heatmap_expand_button")
+                    ) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                            contentDescription = if (expanded) "Collapse heatmap" else "Expand heatmap",
+                            tint = colors.accent
+                        )
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = colors.canvas.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, colors.outline),
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    IconButton(
+                        onClick = {
+                            val target = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+                                ?: spatialClusters.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                                ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                            if (target != null) {
+                                mapView.controller.animateTo(target, 13.5, 350L)
+                            }
+                        },
+                        modifier = Modifier.testTag("recenter_heatmap_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MyLocation,
+                            contentDescription = "Recenter heatmap",
+                            tint = SignalEmerald
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Generates polygon vertices for a directional heading cone wedge centered at (centerLat, centerLng)
+ * spanning [bearingDeg - halfToleranceDeg, bearingDeg + halfToleranceDeg] at [radiusMeters].
+ */
+internal fun buildHeadingWedgePoints(
+    centerLat: Double,
+    centerLng: Double,
+    radiusMeters: Double,
+    bearingDeg: Double,
+    halfToleranceDeg: Double,
+    arcSteps: Int = 12
+): List<GeoPoint> {
+    val points = ArrayList<GeoPoint>(arcSteps + 3)
+    val center = GeoPoint(centerLat, centerLng)
+    points.add(center)
+    val startDeg = bearingDeg - halfToleranceDeg
+    val spanDeg = halfToleranceDeg * 2.0
+    for (step in 0..arcSteps) {
+        val az = startDeg + (spanDeg * step.toDouble() / arcSteps.toDouble())
+        points.add(destinationPoint(centerLat, centerLng, radiusMeters, az))
+    }
+    points.add(center)
+    return points
+}
+
+private fun destinationPoint(
+    latDeg: Double,
+    lngDeg: Double,
+    distanceMeters: Double,
+    bearingDeg: Double
+): GeoPoint {
+    val angularDist = distanceMeters / EARTH_RADIUS_METERS
+    val bearingRad = Math.toRadians(bearingDeg)
+    val lat1 = Math.toRadians(latDeg)
+    val lng1 = Math.toRadians(lngDeg)
+
+    val sinLat2 = sin(lat1) * cos(angularDist) + cos(lat1) * sin(angularDist) * cos(bearingRad)
+    val lat2 = asin(sinLat2.coerceIn(-1.0, 1.0))
+    val y = sin(bearingRad) * sin(angularDist) * cos(lat1)
+    val x = cos(angularDist) - sin(lat1) * sin(lat2)
+    val lng2 = lng1 + atan2(y, x)
+    return GeoPoint(Math.toDegrees(lat2), Math.toDegrees(lng2))
+}
+
+private val clusterBadgeBoldTypeface: Typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+private val clusterHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+private val clusterFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+private val clusterStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.WHITE
+    style = Paint.Style.STROKE
+}
+private val clusterMutedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.rgb(255, 193, 7)
+    style = Paint.Style.STROKE
+    pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
+}
+private val clusterTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = android.graphics.Color.WHITE
+    typeface = clusterBadgeBoldTypeface
+    textAlign = Paint.Align.CENTER
+}
+
+private fun createClusterCountBadgeDrawable(
+    context: Context,
+    countText: String,
+    fillArgb: Int,
+    selected: Boolean,
+    isMuted: Boolean,
+    hasPartialMute: Boolean
+): Drawable {
+    val density = context.resources.displayMetrics.density
+    val sizeDp = if (selected) 40f else 32f
+    val sizePx = (sizeDp * density).roundToInt().coerceAtLeast(36)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val cx = sizePx / 2f
+    val cy = sizePx / 2f
+    val r = sizePx * 0.42f
+
+    if (selected) {
+        clusterHaloPaint.color = fillArgb
+        clusterHaloPaint.alpha = 95
+        canvas.drawCircle(cx, cy, sizePx * 0.49f, clusterHaloPaint)
+    }
+
+    clusterFillPaint.color = fillArgb
+    clusterFillPaint.alpha = if (isMuted) 175 else 255
+    canvas.drawCircle(cx, cy, r, clusterFillPaint)
+
+    if (isMuted || hasPartialMute) {
+        clusterMutedStrokePaint.strokeWidth = (if (selected) 3f else 2.2f) * density
+        canvas.drawCircle(cx, cy, r, clusterMutedStrokePaint)
+    } else {
+        clusterStrokePaint.strokeWidth = (if (selected) 3f else 2f) * density
+        canvas.drawCircle(cx, cy, r, clusterStrokePaint)
+    }
+
+    clusterTextPaint.textSize = (if (countText.length > 2) 11f else 13f) * density
+    val textY = cy - (clusterTextPaint.descent() + clusterTextPaint.ascent()) / 2f
+    canvas.drawText(countText, cx, textY, clusterTextPaint)
+    return BitmapDrawable(context.resources, bmp)
+}

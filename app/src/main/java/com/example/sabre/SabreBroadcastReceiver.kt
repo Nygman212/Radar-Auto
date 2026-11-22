@@ -9,7 +9,9 @@ import android.os.Build
 import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.example.heatmap.SabreAlertHistoryStore
+import com.example.db.AlertDatabaseRepository
+import com.example.db.AutoMuteZoneEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.state.FilterMode
 import com.example.state.LatLngPoint
 import com.example.state.RadarAppState
@@ -55,12 +57,19 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
 
         const val ACTION_HANDSHAKE_RESPONSE = "app.sabre.HANDSHAKE_RESPONSE"
         const val ACTION_ALERT_RESPONSE = "app.sabre.ALERT_RESPONSE"
+        const val ACTION_ALERTS_RESPONSE = "app.sabre.ALERTS_RESPONSE"
+        const val ACTION_RESPONSE = "app.sabre.RESPONSE"
+        const val ACTION_DATA = "app.sabre.DATA"
         const val ACTION_ALERTS = "app.sabre.ALERTS"
         const val ACTION_ALERTS_UPDATED = "app.sabre.ALERTS_UPDATED"
         const val ACTION_WZSABRE_RESPONSE = "app.sabre.wzsabre.RESPONSE"
+        const val ACTION_WZSABRE_ALERTS = "app.sabre.wzsabre.ALERTS"
+        const val ACTION_WZSABRE_HANDSHAKE_RESPONSE = "app.sabre.wzsabre.HANDSHAKE_RESPONSE"
+        const val ACTION_WZSABRE_FETCH_RESPONSE = "app.sabre.wzsabre.FETCH_RESPONSE"
 
         const val SUFFIX_FETCH_RESPONSE = ".SABRE_FETCH_RESPONSE"
         const val SUFFIX_HANDSHAKE_RESPONSE = ".SABRE_HANDSHAKE_RESPONSE"
+        const val SUFFIX_GENERIC_RESPONSE = ".SABRE_RESPONSE"
 
         private val TRUSTED_SABRE_PACKAGES = setOf(
             "app.sabre.wzsabre",
@@ -68,6 +77,9 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
         )
 
         private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        @Volatile
+        internal var activeZonesOverrideForTest: List<AutoMuteZoneEntity>? = null
 
         fun isTrustedSabrePackage(packageName: String?): Boolean {
             if (packageName.isNullOrBlank()) return false
@@ -78,12 +90,19 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             if (action.isNullOrBlank()) return false
             return action == "${hostPackageName}$SUFFIX_FETCH_RESPONSE" ||
                 action == "${hostPackageName}$SUFFIX_HANDSHAKE_RESPONSE" ||
+                action == "${hostPackageName}$SUFFIX_GENERIC_RESPONSE" ||
                 action == SabreClient.ACTION_FETCH_RESPONSE ||
                 action == ACTION_HANDSHAKE_RESPONSE ||
                 action == ACTION_ALERT_RESPONSE ||
+                action == ACTION_ALERTS_RESPONSE ||
+                action == ACTION_RESPONSE ||
+                action == ACTION_DATA ||
                 action == ACTION_ALERTS ||
                 action == ACTION_ALERTS_UPDATED ||
-                action == ACTION_WZSABRE_RESPONSE
+                action == ACTION_WZSABRE_RESPONSE ||
+                action == ACTION_WZSABRE_ALERTS ||
+                action == ACTION_WZSABRE_HANDSHAKE_RESPONSE ||
+                action == ACTION_WZSABRE_FETCH_RESPONSE
         }
 
         fun hasLocationPermission(context: Context): Boolean {
@@ -169,12 +188,25 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
                 "payload",
                 "alerts",
                 "radar_alerts",
-                "waze_alerts"
+                "waze_alerts",
+                "json",
+                "response",
+                "result",
+                "body"
             )
             for (key in keys) {
                 val raw = intent.getStringExtra(key)
                 if (!raw.isNullOrBlank()) {
                     return if (raw.length <= MAX_PAYLOAD_CHARS) raw else null
+                }
+            }
+            // Fallback: scan any string extra containing a JSON object or array
+            val extras = intent.extras ?: return null
+            for (extraKey in extras.keySet()) {
+                val value = extras.getString(extraKey) ?: continue
+                val trimmed = value.trim()
+                if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && trimmed.length <= MAX_PAYLOAD_CHARS) {
+                    return value
                 }
             }
             return null
@@ -190,6 +222,10 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             if (verification is SenderVerificationResult.Denied) {
                 Log.w(TAG, "Rejected SABRE broadcast: ${verification.reason}")
                 RadarAppState.appendLog("SABRE SEC", verification.reason, isWarning = true)
+                RadarAppState.appendSabreIpcTrace(
+                    RadarAppState.SabreIpcDirection.WARN,
+                    "Rejected RX (${intent.action.orEmpty()}): ${verification.reason}"
+                )
                 return ProcessOutcome(accepted = false, rejectionReason = verification.reason)
             }
 
@@ -198,13 +234,27 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             val payload = extractPayloadJson(intent)
 
             val isHandshakeAction = action == "${context.packageName}$SUFFIX_HANDSHAKE_RESPONSE" ||
-                action == ACTION_HANDSHAKE_RESPONSE
+                action == ACTION_HANDSHAKE_RESPONSE ||
+                action == ACTION_WZSABRE_HANDSHAKE_RESPONSE
 
             if (isHandshakeAction) {
                 val ackPayload = payload ?: "{}"
-                SabreClient.notifyExternalHandshakeAck(ackPayload)
+                SabreClient.notifyExternalHandshakeAck(ackPayload, verifiedSource)
                 RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)
                 RadarAppState.updateSabreDiagnostic("Plugin IPC ready ($verifiedSource)")
+                RadarAppState.updateSabreIpcDiagnostics {
+                    it.copy(
+                        pluginPackage = verifiedSource,
+                        handshakeConfirmed = true,
+                        fallbackActive = false,
+                        lastResponseAtMs = System.currentTimeMillis(),
+                        lastSummary = "Handshake ACK received from $verifiedSource"
+                    )
+                }
+                RadarAppState.appendSabreIpcTrace(
+                    RadarAppState.SabreIpcDirection.RX,
+                    "Manifest RX Handshake ACK (${action.substringAfterLast('.')}) from $verifiedSource"
+                )
                 RadarAppState.appendLog("SABRE RX", "Handshake confirmed by $verifiedSource")
                 return ProcessOutcome(
                     accepted = true,
@@ -249,10 +299,16 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
                         it.has("alerts") || it.has("items")
                     } == true)
 
-                if (!hasAlertCollection && rootObj.has("protocol_version")) {
-                    SabreClient.notifyExternalHandshakeAck(trimmed)
+                if (!hasAlertCollection &&
+                    (rootObj.has("protocol_version") || rootObj.has("request_action") || rootObj.has("supported_sources"))
+                ) {
+                    SabreClient.notifyExternalHandshakeAck(trimmed, verifiedSource)
                     RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)
                     RadarAppState.updateSabreDiagnostic("Plugin IPC ready ($verifiedSource)")
+                    RadarAppState.appendSabreIpcTrace(
+                        RadarAppState.SabreIpcDirection.RX,
+                        "Manifest RX Discovery JSON from $verifiedSource"
+                    )
                     return ProcessOutcome(
                         accepted = true,
                         verifiedSource = verifiedSource,
@@ -262,7 +318,7 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             }
 
             SabreClient.notifyExternalFetchPayload(trimmed)
-            val parsedAlerts = SabreClient(context).parseSabreJson(
+            val parsedAlerts = SabreClient.parseSabreJson(
                 rawJson = trimmed,
                 source = "SABRE Plugin ($verifiedSource)"
             )
@@ -282,6 +338,14 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             val locationGranted = hasLocationPermission(context)
             val loc = if (locationGranted) RadarAppState.currentLocation.value else null
             val settings = RadarAppState.settings.value
+            val appContext = context.applicationContext
+            val repo = AlertDatabaseRepository.getInstance(appContext)
+            val activeZones = activeZonesOverrideForTest ?: repo.cachedAutoMuteZones
+            val visibleAlerts = if (settings.autoLockoutsEnabled && activeZones.isNotEmpty()) {
+                AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(alerts, activeZones)
+            } else {
+                alerts
+            }
 
             RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)
             if (loc != null) {
@@ -292,32 +356,55 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
                     bearingDeg = bearingDeg,
                     speedMps = speedMps,
                     routePoints = RadarAppState.routePoints.value,
-                    rawAlerts = alerts,
+                    rawAlerts = visibleAlerts,
                     corridorWidthMeters = settings.corridorWidthMeters.toDouble(),
                     lookaheadMiles = settings.lookaheadMiles.toDouble()
                 )
-                RadarAppState.updateSabreAlerts(alerts, filtered.alerts, filtered.mode)
+                RadarAppState.updateSabreAlerts(visibleAlerts, filtered.alerts, filtered.mode)
                 RadarAppState.updateSabreDiagnostic(
-                    "Plugin IPC active ($verifiedSource • ${alerts.size} alert(s), ${filtered.alerts.size} ahead)"
+                    "Plugin IPC active ($verifiedSource • ${visibleAlerts.size} alert(s), ${filtered.alerts.size} ahead)"
                 )
             } else {
-                RadarAppState.updateSabreAlerts(alerts, alerts, FilterMode.NO_FIX)
+                RadarAppState.updateSabreAlerts(visibleAlerts, visibleAlerts, FilterMode.NO_FIX)
                 val suffix = if (!locationGranted) {
                     " • Grant Location for corridor filtering"
                 } else {
                     " • Awaiting GPS fix"
                 }
                 RadarAppState.updateSabreDiagnostic(
-                    "Plugin IPC active ($verifiedSource • ${alerts.size} alert(s)$suffix)"
+                    "Plugin IPC active ($verifiedSource • ${visibleAlerts.size} alert(s)$suffix)"
                 )
             }
-            if (alerts.isNotEmpty()) {
-                val appContext = context.applicationContext
+            if (visibleAlerts.isNotEmpty()) {
                 receiverScope.launch(Dispatchers.IO) {
-                    runCatching { SabreAlertHistoryStore(appContext).recordAlerts(alerts) }
+                    runCatching {
+                        val persistedZones = activeZonesOverrideForTest ?: repo.getAllZonesSnapshot()
+                        val toPersist = if (settings.autoLockoutsEnabled && persistedZones.isNotEmpty()) {
+                            AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(visibleAlerts, persistedZones)
+                        } else {
+                            visibleAlerts
+                        }
+                        if (toPersist.isNotEmpty()) {
+                            repo.recordSabreAlerts(toPersist)
+                        }
+                    }
                 }
             }
-            RadarAppState.appendLog("SABRE RX", "Parsed ${alerts.size} alert(s) from $verifiedSource")
+            RadarAppState.updateSabreIpcDiagnostics {
+                it.copy(
+                    pluginPackage = verifiedSource,
+                    handshakeConfirmed = true,
+                    fallbackActive = false,
+                    lastResponseAtMs = System.currentTimeMillis(),
+                    lastAlertCount = visibleAlerts.size,
+                    lastSummary = "Received ${visibleAlerts.size} alert(s) from $verifiedSource"
+                )
+            }
+            RadarAppState.appendSabreIpcTrace(
+                RadarAppState.SabreIpcDirection.RX,
+                "Manifest RX ${visibleAlerts.size} alert(s) from $verifiedSource"
+            )
+            RadarAppState.appendLog("SABRE RX", "Parsed ${visibleAlerts.size} alert(s) from $verifiedSource")
         }
     }
 
