@@ -11,15 +11,23 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     entities = [
         AlertHistoryEntity::class,
         AutoMuteZoneEntity::class,
-        RejectedSuggestionEntity::class
+        RejectedSuggestionEntity::class,
+        RouteBreadcrumbEntity::class,
+        TrafficCameraEntity::class,
+        GpsLossMuteZoneEntity::class,
+        PerformanceRunEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class RadarAlertDatabase : RoomDatabase() {
     abstract fun alertHistoryDao(): AlertHistoryDao
     abstract fun autoMuteZoneDao(): AutoMuteZoneDao
     abstract fun rejectedSuggestionDao(): RejectedSuggestionDao
+    abstract fun routeBreadcrumbDao(): RouteBreadcrumbDao
+    abstract fun trafficCameraDao(): TrafficCameraDao
+    abstract fun gpsLossMuteZoneDao(): GpsLossMuteZoneDao
+    abstract fun performanceRunDao(): PerformanceRunDao
 
     companion object {
         private const val DATABASE_NAME = "radarhud_alerts_v1.db"
@@ -55,6 +63,91 @@ abstract class RadarAlertDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `route_breadcrumbs` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`startLat` REAL NOT NULL, " +
+                        "`startLng` REAL NOT NULL, " +
+                        "`endLat` REAL NOT NULL, " +
+                        "`endLng` REAL NOT NULL, " +
+                        "`corridorKey` TEXT NOT NULL, " +
+                        "`recordedAtMs` INTEGER NOT NULL, " +
+                        "`tripSessionId` TEXT NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_route_breadcrumbs_recordedAtMs` " +
+                        "ON `route_breadcrumbs` (`recordedAtMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_route_breadcrumbs_corridorKey` " +
+                        "ON `route_breadcrumbs` (`corridorKey`)"
+                )
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `traffic_cameras` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`cameraType` TEXT NOT NULL, " +
+                        "`lat` REAL NOT NULL, " +
+                        "`lng` REAL NOT NULL, " +
+                        "`bearingDeg` REAL, " +
+                        "`speedLimitMph` INTEGER, " +
+                        "`roadName` TEXT NOT NULL, " +
+                        "`source` TEXT NOT NULL, " +
+                        "`updatedAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_traffic_cameras_cameraType` " +
+                        "ON `traffic_cameras` (`cameraType`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_traffic_cameras_updatedAtMs` " +
+                        "ON `traffic_cameras` (`updatedAtMs`)"
+                )
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `gps_loss_mute_zones` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`label` TEXT NOT NULL, " +
+                        "`entryLat` REAL NOT NULL, " +
+                        "`entryLng` REAL NOT NULL, " +
+                        "`radiusMeters` REAL NOT NULL, " +
+                        "`hitCount` INTEGER NOT NULL, " +
+                        "`enabled` INTEGER NOT NULL, " +
+                        "`createdAtMs` INTEGER NOT NULL, " +
+                        "`lastTriggeredAtMs` INTEGER, " +
+                        "PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_gps_loss_mute_zones_enabled` " +
+                        "ON `gps_loss_mute_zones` (`enabled`)"
+                )
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `performance_runs` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`metricType` TEXT NOT NULL, " +
+                        "`value` REAL NOT NULL, " +
+                        "`startSpeedMph` REAL NOT NULL, " +
+                        "`endSpeedMph` REAL NOT NULL, " +
+                        "`peakSpeedMph` REAL NOT NULL, " +
+                        "`recordedAtMs` INTEGER NOT NULL, " +
+                        "`tripSessionId` TEXT NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_performance_runs_metricType_value` " +
+                        "ON `performance_runs` (`metricType`, `value`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_performance_runs_recordedAtMs` " +
+                        "ON `performance_runs` (`recordedAtMs`)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: RadarAlertDatabase? = null
 
@@ -65,7 +158,7 @@ abstract class RadarAlertDatabase : RoomDatabase() {
                     RadarAlertDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

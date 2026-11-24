@@ -23,6 +23,7 @@ import kotlin.math.roundToInt
  */
 object EnforcementRiskEngine {
 
+    const val CORRELATED_THREAT_RISK_BOOST: Int = 25
     private const val RECENT_R8_WINDOW_MS = 180_000L
     private const val NEARBY_CLUSTER_RADIUS_M = 3_218.0 // 2.0 mi
 
@@ -101,6 +102,7 @@ object EnforcementRiskEngine {
             activeRadar?.band == RadarBand.LASER -> 20
             activeRadar?.band == RadarBand.KA || activeRadar?.band == RadarBand.MRCD || activeRadar?.band == RadarBand.POP ->
                 if (activeRadar.signalBars >= 5) 20 else 16
+            activeRadar?.band == RadarBand.K && activeRadar.isCorrelatedThreat -> 16
             recentThreats.isNotEmpty() -> 11
             else -> 0
         }
@@ -122,7 +124,15 @@ object EnforcementRiskEngine {
             factors.add(if (first.orbitDetected) "Orbiting Aircraft (${first.callsign})" else "Patrol Air (${first.callsign})")
         }
 
-        val total = (heatmapPts + sabrePts + radarPts + aircraftPts).coerceIn(0, 100)
+        // 5. Uniden R8 + WzSabre Cross-Correlated Confidence Boost (+25 pts, capped at 100)
+        val correlatedBoost = if (activeRadar?.isCorrelatedThreat == true) {
+            factors.add(0, "CONFIRMED THREAT")
+            CORRELATED_THREAT_RISK_BOOST
+        } else {
+            0
+        }
+
+        val total = (heatmapPts + sabrePts + radarPts + aircraftPts + correlatedBoost).coerceIn(0, 100)
         return EnforcementRiskState(
             score = total,
             tier = scoreToTier(total),
@@ -131,6 +141,7 @@ object EnforcementRiskEngine {
             sabrePoints = sabrePts,
             radarPoints = radarPts,
             aircraftPoints = aircraftPts,
+            correlatedThreatBoost = correlatedBoost,
             updatedAtMs = nowMs
         )
     }

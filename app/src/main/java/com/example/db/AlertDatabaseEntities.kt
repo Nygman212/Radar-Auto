@@ -325,3 +325,178 @@ data class RejectedSuggestionEntity(
     fun resolvedRadarBand(): RadarBand =
         RadarBand.entries.firstOrNull { it.name == radarBand } ?: RadarBand.K
 }
+
+/**
+ * Driven map breadcrumb segment retained for 7 days in local Room storage.
+ * Repeated trips over the same quantized cell corridor thicken visually on the Android Auto map.
+ */
+@Entity(
+    tableName = "route_breadcrumbs",
+    indices = [
+        Index(value = ["recordedAtMs"]),
+        Index(value = ["corridorKey"])
+    ]
+)
+data class RouteBreadcrumbEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val startLat: Double,
+    val startLng: Double,
+    val endLat: Double,
+    val endLng: Double,
+    val corridorKey: String,
+    val recordedAtMs: Long,
+    val tripSessionId: String = ""
+)
+
+/**
+ * Locally cached speed & red-light camera database hydrated from OpenStreetMap Overpass and
+ * live SABRE/Waze camera alerts.
+ */
+@Entity(
+    tableName = "traffic_cameras",
+    indices = [
+        Index(value = ["cameraType"]),
+        Index(value = ["updatedAtMs"])
+    ]
+)
+data class TrafficCameraEntity(
+    @PrimaryKey val id: String,
+    val cameraType: String,
+    val lat: Double,
+    val lng: Double,
+    val bearingDeg: Double? = null,
+    val speedLimitMph: Int? = null,
+    val roadName: String = "",
+    val source: String = "OSM",
+    val updatedAtMs: Long = System.currentTimeMillis()
+) {
+    fun toModel(): com.example.state.TrafficCamera {
+        val parsedType = com.example.state.TrafficCameraType.entries
+            .firstOrNull { it.name == cameraType }
+            ?: com.example.state.TrafficCameraType.SPEED_CAMERA
+        return com.example.state.TrafficCamera(
+            id = id,
+            type = parsedType,
+            lat = lat,
+            lng = lng,
+            bearingDeg = bearingDeg,
+            speedLimitMph = speedLimitMph,
+            roadName = roadName,
+            source = source,
+            updatedAtMs = updatedAtMs
+        )
+    }
+
+    companion object {
+        fun fromModel(camera: com.example.state.TrafficCamera): TrafficCameraEntity = TrafficCameraEntity(
+            id = camera.id,
+            cameraType = camera.type.name,
+            lat = camera.lat,
+            lng = camera.lng,
+            bearingDeg = camera.bearingDeg,
+            speedLimitMph = camera.speedLimitMph,
+            roadName = camera.roadName,
+            source = camera.source,
+            updatedAtMs = camera.updatedAtMs
+        )
+    }
+}
+
+/**
+ * Saved GPS-loss dead zone (e.g. parking garage entrance) that automatically mutes all radar
+ * alerts from GPS signal drop until GPS lock recovers.
+ */
+@Entity(
+    tableName = "gps_loss_mute_zones",
+    indices = [
+        Index(value = ["enabled"])
+    ]
+)
+data class GpsLossMuteZoneEntity(
+    @PrimaryKey val id: String,
+    val label: String,
+    val entryLat: Double,
+    val entryLng: Double,
+    val radiusMeters: Double = 150.0,
+    val hitCount: Int = 1,
+    val enabled: Boolean = true,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastTriggeredAtMs: Long? = null
+) {
+    fun toModel(): com.example.state.GpsLossZone = com.example.state.GpsLossZone(
+        id = id,
+        label = label,
+        entryLat = entryLat,
+        entryLng = entryLng,
+        radiusMeters = radiusMeters,
+        hitCount = hitCount,
+        enabled = enabled,
+        createdAtMs = createdAtMs,
+        lastTriggeredAtMs = lastTriggeredAtMs
+    )
+
+    companion object {
+        fun fromModel(zone: com.example.state.GpsLossZone): GpsLossMuteZoneEntity = GpsLossMuteZoneEntity(
+            id = zone.id,
+            label = zone.label,
+            entryLat = zone.entryLat,
+            entryLng = zone.entryLng,
+            radiusMeters = zone.radiusMeters,
+            hitCount = zone.hitCount,
+            enabled = zone.enabled,
+            createdAtMs = zone.createdAtMs,
+            lastTriggeredAtMs = zone.lastTriggeredAtMs
+        )
+    }
+}
+
+/**
+ * Persisted acceleration, quarter-mile, and braking distance run records for all-time bests
+ * and trip telemetry history.
+ */
+@Entity(
+    tableName = "performance_runs",
+    indices = [
+        Index(value = ["metricType", "value"]),
+        Index(value = ["recordedAtMs"])
+    ]
+)
+data class PerformanceRunEntity(
+    @PrimaryKey val id: String,
+    val metricType: String,
+    val value: Double,
+    val startSpeedMph: Double,
+    val endSpeedMph: Double,
+    val peakSpeedMph: Double,
+    val recordedAtMs: Long = System.currentTimeMillis(),
+    val tripSessionId: String = ""
+) {
+    fun toModel(): com.example.state.PerformanceRunRecord? {
+        val type = com.example.state.PerformanceMetricType.entries
+            .firstOrNull { it.name == metricType } ?: return null
+        return com.example.state.PerformanceRunRecord(
+            id = id,
+            metricType = type,
+            value = value,
+            startSpeedMph = startSpeedMph,
+            endSpeedMph = endSpeedMph,
+            peakSpeedMph = peakSpeedMph,
+            recordedAtMs = recordedAtMs,
+            tripSessionId = tripSessionId
+        )
+    }
+
+    companion object {
+        fun fromModel(record: com.example.state.PerformanceRunRecord): PerformanceRunEntity = PerformanceRunEntity(
+            id = record.id,
+            metricType = record.metricType.name,
+            value = record.value,
+            startSpeedMph = record.startSpeedMph,
+            endSpeedMph = record.endSpeedMph,
+            peakSpeedMph = record.peakSpeedMph,
+            recordedAtMs = record.recordedAtMs,
+            tripSessionId = record.tripSessionId
+        )
+    }
+}
+

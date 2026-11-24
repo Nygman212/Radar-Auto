@@ -13,10 +13,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -56,6 +59,8 @@ internal fun SettingsAutoLockoutsSection(
 ) {
     val colors = RadarTheme.colors
     val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
+    val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
+    val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
     val quietLabel = if (settings.lowSpeedQuietMph > 0) "<${settings.lowSpeedQuietMph} mph" else "Off"
 
     CollapsibleSectionCard(
@@ -104,6 +109,23 @@ internal fun SettingsAutoLockoutsSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(bsmFilterEnabled = it)) },
             testTag = "toggle_bsm_filter"
         )
+        ToggleSettingRow(
+            icon = Icons.Default.CameraAlt,
+            title = stringResource(R.string.speed_camera_alerts_title),
+            subtitle = "${stringResource(R.string.speed_camera_alerts_subtitle)} (${trafficCameras.size} cached)",
+            checked = settings.speedCameraAlertsEnabled,
+            onCheckedChange = { viewModel.setSpeedCameraAlertsEnabled(it) },
+            testTag = "toggle_speed_camera_alerts"
+        )
+        ToggleSettingRow(
+            icon = Icons.Default.Traffic,
+            title = stringResource(R.string.red_light_camera_alerts_title),
+            subtitle = stringResource(R.string.red_light_camera_alerts_subtitle),
+            checked = settings.redLightCameraAlertsEnabled,
+            onCheckedChange = { viewModel.setRedLightCameraAlertsEnabled(it) },
+            testTag = "toggle_red_light_camera_alerts"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.Tune,
             title = stringResource(R.string.auto_r8_mode_title),
@@ -195,6 +217,77 @@ internal fun SettingsAutoLockoutsSection(
                         Icon(
                             Icons.Default.DeleteOutline,
                             contentDescription = "Delete lockout",
+                            tint = colors.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.GpsOff,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = "${stringResource(R.string.gps_loss_zones_title)} (${gpsLossZones.size})",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.accent
+            )
+        }
+        if (gpsLossZones.isEmpty()) {
+            Text(
+                text = stringResource(R.string.gps_loss_zones_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        } else {
+            gpsLossZones.take(8).forEach { zone ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = zone.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%.4f, %.4f • %dm radius • %dx muted",
+                                zone.entryLat,
+                                zone.entryLng,
+                                zone.radiusMeters.roundToInt(),
+                                zone.hitCount
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = zone.enabled,
+                        onCheckedChange = { viewModel.toggleGpsLossZone(zone.id, it) }
+                    )
+                    IconButton(
+                        onClick = { viewModel.deleteGpsLossZone(zone.id) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = "Delete garage mute zone",
                             tint = colors.textSecondary
                         )
                     }

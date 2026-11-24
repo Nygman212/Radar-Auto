@@ -157,7 +157,7 @@ class TomTomAndPoiFeaturesTest {
         assertTrue(url.contains("computeTravelTimeFor=all"))
         assertTrue(url.contains("avoid=tollRoads"))
         assertTrue(url.contains("avoid=motorways"))
-        assertTrue(url.contains("maxAlternatives=2"))
+        assertTrue(url.contains("maxAlternatives=3"))
 
         val waypointUrl = TomTomRoutingClient.buildRoutingUrl(
             origin = origin,
@@ -426,10 +426,16 @@ class TomTomAndPoiFeaturesTest {
         assertEquals("Sunset Blvd", carStep.road?.toString())
         assertEquals(CarColor.GREEN, CarNavigationTemplateHelper.buildDestinationTravelEstimate(clearStep).remainingTimeColor)
 
-        val moderateStep = clearStep.copy(trafficDelaySeconds = 180)
+        val threeMinNormalStep = clearStep.copy(trafficDelaySeconds = 180)
+        assertEquals(CarColor.GREEN, CarNavigationTemplateHelper.buildDestinationTravelEstimate(threeMinNormalStep).remainingTimeColor)
+
+        val moderateStep = clearStep.copy(trafficDelaySeconds = 240)
         assertEquals(CarColor.YELLOW, CarNavigationTemplateHelper.buildDestinationTravelEstimate(moderateStep).remainingTimeColor)
 
-        val heavyStep = clearStep.copy(trafficDelaySeconds = 420)
+        val tenMinModerateStep = clearStep.copy(trafficDelaySeconds = 600)
+        assertEquals(CarColor.YELLOW, CarNavigationTemplateHelper.buildDestinationTravelEstimate(tenMinModerateStep).remainingTimeColor)
+
+        val heavyStep = clearStep.copy(trafficDelaySeconds = 660)
         assertEquals(CarColor.RED, CarNavigationTemplateHelper.buildDestinationTravelEstimate(heavyStep).remainingTimeColor)
     }
 

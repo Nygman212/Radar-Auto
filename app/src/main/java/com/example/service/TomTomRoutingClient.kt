@@ -1,12 +1,15 @@
 package com.example.service
 
 import android.util.Log
+import com.example.state.LaneDirection
+import com.example.state.LaneGuidanceOption
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.OpenRoutePlan
 import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
+import com.example.state.RouteLaneSection
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -94,7 +97,7 @@ object TomTomRoutingClient {
                 destination.lng
             )
         }
-        val alternativesParam = if (waypoint == null) "&maxAlternatives=2" else ""
+        val alternativesParam = if (waypoint == null) "&maxAlternatives=3" else ""
         val avoidList = buildList {
             if (avoidTolls) add("tollRoads")
             if (avoidHighways) add("motorways")
@@ -106,10 +109,43 @@ object TomTomRoutingClient {
             "&departAt=now" +
             "&computeTravelTimeFor=all" +
             "&instructionsType=text" +
+            "&sectionType=lanes" +
+            "&sectionType=motorway" +
+            "&sectionType=traffic" +
             "&routeType=fastest" +
             "&travelMode=car" +
             avoidParam +
             alternativesParam
+    }
+
+    private val EXIT_NUMBER_REGEX = Regex(
+        pattern = """\bexit\s+([0-9]+[A-Za-z]?(?:-[0-9]+[A-Za-z]?)?)\b""",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    internal fun extractExitNumber(
+        explicitExitNumber: String?,
+        signpostExitNumber: String?,
+        maneuverRaw: String,
+        message: String
+    ): String? {
+        val direct = explicitExitNumber?.trim()?.takeIf { it.isNotBlank() }
+            ?: signpostExitNumber?.trim()?.takeIf { it.isNotBlank() }
+        if (direct != null) return normalizeExitNumber(direct)
+
+        val upperManeuver = maneuverRaw.trim().uppercase(Locale.US)
+        val looksLikeHighwayExit = upperManeuver.contains("EXIT") ||
+            upperManeuver.contains("RAMP") ||
+            upperManeuver.contains("MOTORWAY")
+        if (!looksLikeHighwayExit) return null
+
+        val match = EXIT_NUMBER_REGEX.find(message) ?: return null
+        return normalizeExitNumber(match.groupValues[1])
+    }
+
+    private fun normalizeExitNumber(raw: String): String {
+        val cleaned = raw.trim().removePrefix("Exit").removePrefix("EXIT").removePrefix("exit").trim()
+        return cleaned.uppercase(Locale.US)
     }
 
     internal fun parseTomTomRoutesJson(
@@ -142,6 +178,7 @@ object TomTomRoutingClient {
         val trafficDelaySec = summary.optInt("trafficDelayInSeconds", 0).coerceAtLeast(0)
         val historicDurationSec = summary.optInt("historicTrafficTravelTimeInSeconds", 0).coerceAtLeast(0)
         val noTrafficDurationSec = summary.optInt("noTrafficTravelTimeInSeconds", 0).coerceAtLeast(0)
+        val liveTrafficIncidentsSec = summary.optInt("liveTrafficIncidentsTravelTimeInSeconds", 0).coerceAtLeast(0)
 
         val points = buildList {
             val legs = routeObj.optJSONArray("legs")
@@ -205,6 +242,7 @@ object TomTomRoutingClient {
                 }
                 val segDist = (nextOffsetMeters - offsetMeters).coerceAtLeast(0)
 
+                val hasExplicitTime = ins.has("travelTimeInSeconds")
                 val timeSec = ins.optInt("travelTimeInSeconds", 0).coerceAtLeast(0)
                 val nextTimeSec = if (i + 1 < count) {
                     rawInstructions.optJSONObject(i + 1)
@@ -224,6 +262,22 @@ object TomTomRoutingClient {
                     }
                 }
 
+                val exitNumber = extractExitNumber(
+                    explicitExitNumber = ins.optString("exitNumber", ""),
+                    signpostExitNumber = ins.optJSONObject("signpost")?.optString("exitNumber", ""),
+                    maneuverRaw = maneuverRaw,
+                    message = message
+                )
+
+                val upperManeuver = maneuverRaw.trim().uppercase(Locale.US)
+                val isHighwayApproach = exitNumber != null ||
+                    upperManeuver.contains("MOTORWAY") ||
+                    upperManeuver.contains("HIGHWAY") ||
+                    direction == ManeuverDirection.RAMP_LEFT ||
+                    direction == ManeuverDirection.RAMP_RIGHT ||
+                    roadNum.startsWith("I-", ignoreCase = true) ||
+                    roadNum.startsWith("US-", ignoreCase = true)
+
                 steps.add(
                     OpenRouteStep(
                         instruction = message,
@@ -232,7 +286,11 @@ object TomTomRoutingClient {
                         maneuverLng = mLng,
                         distanceMeters = segDist,
                         durationSeconds = segDur,
-                        maneuverDirection = direction
+                        maneuverDirection = direction,
+                        exitNumber = exitNumber,
+                        routeOffsetMeters = offsetMeters,
+                        cumulativeTravelTimeSeconds = if (hasExplicitTime) timeSec else null,
+                        isHighwayApproach = isHighwayApproach
                     )
                 )
             }
@@ -247,6 +305,10 @@ object TomTomRoutingClient {
             }
         }
 
+        val laneSections = parseLaneSections(routeObj)
+        val motorwayPointRanges = parseMotorwaySections(routeObj)
+        val trafficSections = parseTrafficSections(routeObj)
+
         return OpenRoutePlan(
             destination = destination,
             points = points,
@@ -257,8 +319,103 @@ object TomTomRoutingClient {
             trafficDelaySeconds = trafficDelaySec,
             historicDurationSeconds = historicDurationSec,
             noTrafficDurationSeconds = noTrafficDurationSec,
-            routingProvider = PROVIDER_LABEL
+            liveTrafficIncidentsDurationSeconds = liveTrafficIncidentsSec,
+            routingProvider = PROVIDER_LABEL,
+            laneSections = laneSections,
+            motorwayPointRanges = motorwayPointRanges,
+            trafficSections = trafficSections
         )
+    }
+
+    internal fun parseMotorwaySections(routeObj: JSONObject): List<IntRange> {
+        val sections = routeObj.optJSONArray("sections") ?: return emptyList()
+        return buildList {
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                if (!sec.optString("sectionType", "").equals("MOTORWAY", ignoreCase = true)) continue
+                val startIdx = sec.optInt("startPointIndex", -1)
+                val endIdx = sec.optInt("endPointIndex", -1)
+                if (startIdx >= 0 && endIdx >= startIdx) {
+                    add(startIdx..endIdx)
+                }
+            }
+        }
+    }
+
+    internal fun parseTrafficSections(routeObj: JSONObject): List<com.example.state.RouteTrafficSection> {
+        val sections = routeObj.optJSONArray("sections") ?: return emptyList()
+        return buildList {
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                if (!sec.optString("sectionType", "").equals("TRAFFIC", ignoreCase = true)) continue
+                val startIdx = sec.optInt("startPointIndex", -1)
+                val endIdx = sec.optInt("endPointIndex", -1)
+                val delaySec = sec.optInt("delayInSeconds", 0).coerceAtLeast(0)
+                if (startIdx >= 0 && endIdx >= startIdx && delaySec > 0) {
+                    add(
+                        com.example.state.RouteTrafficSection(
+                            startPointIndex = startIdx,
+                            endPointIndex = endIdx,
+                            delaySeconds = delaySec
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    internal fun parseLaneSections(routeObj: JSONObject): List<RouteLaneSection> {
+        val sections = routeObj.optJSONArray("sections") ?: return emptyList()
+        return buildList {
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                if (!sec.optString("sectionType", "").equals("LANES", ignoreCase = true)) continue
+                val startIdx = sec.optInt("startPointIndex", -1)
+                val endIdx = sec.optInt("endPointIndex", -1)
+                val lanesArr = sec.optJSONArray("lanes") ?: continue
+                val parsedLanes = buildList {
+                    for (l in 0 until lanesArr.length()) {
+                        val laneObj = lanesArr.optJSONObject(l) ?: continue
+                        val dirsArr = laneObj.optJSONArray("directions")
+                        val directions = buildList {
+                            if (dirsArr != null) {
+                                for (d in 0 until dirsArr.length()) {
+                                    mapTomTomLaneDirection(dirsArr.optString(d, ""))?.let { add(it) }
+                                }
+                            }
+                        }.ifEmpty { listOf(LaneDirection.STRAIGHT) }
+                        val followRaw = laneObj.optString("follow", "").trim()
+                        val isRecommended = followRaw.isNotEmpty() &&
+                            !followRaw.equals("NONE", ignoreCase = true)
+                        add(LaneGuidanceOption(directions = directions, isRecommended = isRecommended))
+                    }
+                }
+                if (startIdx >= 0 && endIdx >= startIdx && parsedLanes.isNotEmpty()) {
+                    add(
+                        RouteLaneSection(
+                            startPointIndex = startIdx,
+                            endPointIndex = endIdx,
+                            lanes = parsedLanes
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    internal fun mapTomTomLaneDirection(raw: String): LaneDirection? {
+        return when (raw.trim().uppercase(Locale.US)) {
+            "LEFT" -> LaneDirection.LEFT
+            "SLIGHT_LEFT", "BEAR_LEFT" -> LaneDirection.SLIGHT_LEFT
+            "SHARP_LEFT" -> LaneDirection.SHARP_LEFT
+            "STRAIGHT", "GO_STRAIGHT" -> LaneDirection.STRAIGHT
+            "SLIGHT_RIGHT", "BEAR_RIGHT" -> LaneDirection.SLIGHT_RIGHT
+            "RIGHT" -> LaneDirection.RIGHT
+            "SHARP_RIGHT" -> LaneDirection.SHARP_RIGHT
+            "LEFT_U_TURN", "LEFT_UTURN" -> LaneDirection.LEFT_U_TURN
+            "RIGHT_U_TURN", "RIGHT_UTURN" -> LaneDirection.RIGHT_U_TURN
+            else -> null
+        }
     }
 
     internal fun mapTomTomManeuver(maneuver: String): ManeuverDirection {

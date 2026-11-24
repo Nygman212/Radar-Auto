@@ -278,7 +278,7 @@ internal class NavigationSearchDelegate(
     }
 
     fun refreshFavoriteEtas(force: Boolean = false) {
-        if (RadarAppState.serviceRunning.value && RadarAppState.onRefreshFavoriteEtasRequested != null) {
+        if (RadarAppState.serviceRunning.value) {
             RadarAppState.requestRefreshFavoriteEtas(force)
             return
         }

@@ -6,6 +6,8 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import com.example.ai.RadarAiRepository
+import com.example.ai.ensureAppCheckInitialized
+import com.example.ai.formatAiErrorMessage
 import com.example.audio.AlertAudioManager
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
@@ -105,6 +107,7 @@ class UnidenThreatSummaryService : Service() {
         RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Analyzing(records.size))
 
         try {
+            ensureAppCheckInitialized(applicationContext)
             val summary = withTimeout(AI_TIMEOUT_MS) {
                 RadarAiRepository.generateR8ThreatSummary(
                     records = records,
@@ -133,7 +136,7 @@ class UnidenThreatSummaryService : Service() {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini R8 threat summary failed", e)
-            val msg = e.localizedMessage ?: "Unable to summarize Uniden R8 telemetry."
+            val msg = formatAiErrorMessage(e, "Unable to summarize Uniden R8 telemetry.")
             RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Error(msg))
             RadarAppState.appendLog("R8 AI", msg, isWarning = true)
         }
@@ -147,9 +150,8 @@ class UnidenThreatSummaryService : Service() {
     }
 
     private suspend fun speakSummaryText(spokenText: String, queueFlush: Boolean) {
-        val longLivedSpeaker = RadarAppState.onSpeakTtsRequested
-        if (longLivedSpeaker != null) {
-            longLivedSpeaker.invoke(spokenText, queueFlush)
+        if (RadarAppState.serviceRunning.value) {
+            RadarAppState.requestSpeakTts(spokenText, queueFlush)
             return
         }
 

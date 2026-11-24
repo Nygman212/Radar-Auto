@@ -3,6 +3,8 @@ package com.example.phone
 import android.app.Application
 import android.util.Log
 import com.example.ai.RadarAiRepository
+import com.example.ai.ensureAppCheckInitialized
+import com.example.ai.formatAiErrorMessage
 import com.example.db.AlertDatabaseRepository
 import com.example.service.UnidenThreatSummaryService
 import com.example.state.AlertEncounter
@@ -41,6 +43,7 @@ internal class AiCopilotDelegate(
         scope.launch {
             _aiBriefState.value = AiBriefUiState.Loading
             try {
+                ensureAppCheckInitialized(application)
                 val brief = withTimeout(60_000L) {
                     RadarAiRepository.generateDriveBrief(
                         speedMph = RadarAppState.currentSpeedMph.value,
@@ -62,7 +65,7 @@ internal class AiCopilotDelegate(
             } catch (e: Exception) {
                 Log.e(AI_DELEGATE_TAG, "Firebase AI drive brief failed", e)
                 _aiBriefState.value = AiBriefUiState.Error(
-                    e.localizedMessage ?: "Unable to generate drive briefing."
+                    formatAiErrorMessage(e, "Unable to generate drive briefing.")
                 )
             }
         }
@@ -84,6 +87,7 @@ internal class AiCopilotDelegate(
             _copilotState.value = CopilotUiState.Loading
             val accumulated = StringBuilder()
             try {
+                ensureAppCheckInitialized(application)
                 withTimeout(60_000L) {
                     RadarAiRepository.streamCopilotAnswer(
                         userQuestion = trimmed,
@@ -117,14 +121,14 @@ internal class AiCopilotDelegate(
             } catch (e: Exception) {
                 Log.e(AI_DELEGATE_TAG, "Co-Pilot streaming failed", e)
                 _copilotState.value = CopilotUiState.Error(
-                    e.localizedMessage ?: "Co-Pilot request failed."
+                    formatAiErrorMessage(e, "Co-Pilot request failed.")
                 )
             }
         }
     }
 
     fun tagEncountersWithAi() {
-        if (RadarAppState.serviceRunning.value && RadarAppState.onAiTagEncountersRequested != null) {
+        if (RadarAppState.serviceRunning.value) {
             RadarAppState.requestAiTagEncounters()
             return
         }
@@ -134,6 +138,7 @@ internal class AiCopilotDelegate(
         scope.launch {
             RadarAppState.setTaggingEncounters(true)
             try {
+                ensureAppCheckInitialized(application)
                 val results = withTimeout(45_000L) {
                     RadarAiRepository.classifyAlertEncounters(targets, all)
                 }
@@ -152,7 +157,7 @@ internal class AiCopilotDelegate(
                     RadarAppState.appendLog("AI TAG", "Tagged ${updated.size} encounter(s) with Gemini")
                 }
             } catch (e: Exception) {
-                RadarAppState.appendLog("AI TAG", e.localizedMessage ?: "AI class tagging failed", isWarning = true)
+                RadarAppState.appendLog("AI TAG", formatAiErrorMessage(e, "AI class tagging failed"), isWarning = true)
             } finally {
                 RadarAppState.setTaggingEncounters(false)
             }

@@ -115,7 +115,12 @@ internal fun GroupedAlertHeatmapCard(
     var expanded by rememberSaveable { mutableStateOf(false) }
 
     val mapView = remember {
-        MapView(context).apply {
+        val initialStack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+        val cachedProvider = com.example.service.MapTileCacheManager.createTileProvider(
+            context,
+            initialStack.baseTileSource
+        )
+        MapView(context, cachedProvider, null, null).apply {
             setUseDataConnection(true)
             isHorizontalMapRepetitionEnabled = true
             isVerticalMapRepetitionEnabled = false

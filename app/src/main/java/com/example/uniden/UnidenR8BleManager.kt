@@ -39,7 +39,8 @@ class UnidenR8BleManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val onAlertReceived: (UnidenAlert?) -> Unit,
-    private val onMuteStateUpdated: (Boolean) -> Unit
+    private val onMuteStateUpdated: (Boolean) -> Unit,
+    private val onR8SpeedTelemetry: (Double?, Int?) -> Unit = { _, _ -> }
 ) {
 
     companion object {
@@ -994,14 +995,23 @@ class UnidenR8BleManager(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray
     ) {
-        // Companion R8w POI / status notification (15005991) — track cleanly as matched status telemetry
+        // Companion R8w POI / status notification (15005991) — track cleanly and extract R8 speed/limit telemetry
         if (UnidenPacketParser.isR8wPoiStatusCharacteristic(characteristic.uuid)) {
             packetCounter++
+            val speedTelemetry = UnidenPacketParser.parseSpeedAndLimitTelemetry(value)
+            if (speedTelemetry != null) {
+                onR8SpeedTelemetry(speedTelemetry.speedMph, speedTelemetry.speedLimitMph)
+            }
+            val telemNote = speedTelemetry?.let {
+                val sp = it.speedMph?.let { s -> "${s.toInt()}mph" } ?: "--"
+                val lim = it.speedLimitMph?.let { l -> "lim $l" } ?: "lim --"
+                " • $sp / $lim"
+            }.orEmpty()
             BlePacketLogger.logPacket(
                 direction = BlePacketDirection.RX_NOTIFY,
                 characteristicUuid = characteristic.uuid,
                 bytes = value,
-                parseSummary = "R8w POI/Status (${value.size}B): ${BlePacketLogger.formatHex(value)}",
+                parseSummary = "R8w POI/Status (${value.size}B$telemNote): ${BlePacketLogger.formatHex(value)}",
                 isParserMatch = true
             )
             RadarAppState.recordTelemetryPacket(isAlert = false)
@@ -1045,6 +1055,10 @@ class UnidenR8BleManager(
         packetCounter++
         if (packetCounter % 15L == 0L) {
             runCatching { g?.readRemoteRssi() }
+        }
+
+        UnidenPacketParser.parseSpeedAndLimitTelemetry(value)?.let { speedTelemetry ->
+            onR8SpeedTelemetry(speedTelemetry.speedMph, speedTelemetry.speedLimitMph)
         }
 
         when (val parsed = UnidenPacketParser.parseAlertPacket(value)) {

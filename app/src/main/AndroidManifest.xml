@@ -43,6 +43,9 @@
             <action android:name="app.sabre.wzsabre.HANDSHAKE" />
         </intent>
         <intent>
+            <action android:name="app.sabre.wzsabre.REQUEST" />
+        </intent>
+        <intent>
             <action android:name="app.sabre.REQUEST_ALERTS" />
         </intent>
         <intent>
@@ -120,18 +123,6 @@
             android:name=".service.UnidenThreatSummaryService"
             android:exported="false" />
 
-        <service
-            android:name=".wear.PhoneWearListenerService"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
-                <data
-                    android:host="*"
-                    android:pathPrefix="/radarhud/"
-                    android:scheme="wear" />
-            </intent-filter>
-        </service>
-
         <receiver
             android:name=".sabre.SabreBroadcastReceiver"
             android:enabled="true"
@@ -154,6 +145,15 @@
                 <action android:name="app.sabre.wzsabre.FETCH_RESPONSE" />
             </intent-filter>
         </receiver>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

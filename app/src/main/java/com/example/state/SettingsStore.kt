@@ -4,12 +4,14 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.radarSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -24,7 +26,6 @@ class SettingsStore(private val context: Context) {
         val CORRIDOR_WIDTH_METERS = floatPreferencesKey("corridor_width_meters")
         val LOOKAHEAD_MILES = floatPreferencesKey("lookahead_miles")
         val SABRE_POLL_SEC = intPreferencesKey("sabre_poll_sec")
-        val STANDALONE_FALLBACK = booleanPreferencesKey("standalone_fallback")
         val TTS_ENABLED = booleanPreferencesKey("tts_enabled")
         val AUDIO_DUCKING = booleanPreferencesKey("audio_ducking")
         val PREFERRED_R8_ADDRESS = stringPreferencesKey("preferred_r8_address")
@@ -60,8 +61,17 @@ class SettingsStore(private val context: Context) {
         val SPEED_THRESHOLD_SUPPRESSION_ENABLED = booleanPreferencesKey("speed_threshold_suppression_enabled")
         val SPEED_THRESHOLD_MARGIN_PERCENT = intPreferencesKey("speed_threshold_margin_percent")
         val HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN = intPreferencesKey("heatmap_weak_signal_threshold_ten")
-        val WEAR_COMPANION_ENABLED = booleanPreferencesKey("wear_companion_enabled")
-        val WEAR_BRIDGED_ALERTS_ENABLED = booleanPreferencesKey("wear_bridged_alerts_enabled")
+        val SHOW_BREADCRUMBS_7DAY = booleanPreferencesKey("show_breadcrumbs_7day")
+        val SHOW_ALTITUDE_IN_STATUS_PILL = booleanPreferencesKey("show_altitude_in_status_pill")
+        val SPEED_CAMERA_ALERTS_ENABLED = booleanPreferencesKey("speed_camera_alerts_enabled")
+        val RED_LIGHT_CAMERA_ALERTS_ENABLED = booleanPreferencesKey("red_light_camera_alerts_enabled")
+        val MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT = booleanPreferencesKey("mute_all_alerts_under_speed_limit")
+        val MACH_E_HEADLIGHT_MODE = stringPreferencesKey("mach_e_headlight_mode")
+        val HEADLIGHT_SOLAR_OFFSET_MIN = intPreferencesKey("headlight_solar_offset_min")
+        val CLUSTER_TBT_MODE = stringPreferencesKey("cluster_tbt_mode")
+        val LAST_PERFORMANCE_TRIP_SESSION_ID = stringPreferencesKey("last_performance_trip_session_id")
+        val LAST_VALID_GPS_LAT = doublePreferencesKey("last_valid_gps_lat")
+        val LAST_VALID_GPS_LNG = doublePreferencesKey("last_valid_gps_lng")
     }
 
     val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
@@ -82,7 +92,6 @@ class SettingsStore(private val context: Context) {
             corridorWidthMeters = prefs[Keys.CORRIDOR_WIDTH_METERS] ?: 45.0f,
             lookaheadMiles = prefs[Keys.LOOKAHEAD_MILES] ?: 5.0f,
             sabrePollingIntervalSec = prefs[Keys.SABRE_POLL_SEC] ?: 20,
-            useStandaloneSabreFallback = prefs[Keys.STANDALONE_FALLBACK] ?: true,
             ttsEnabled = prefs[Keys.TTS_ENABLED] ?: true,
             audioDuckingEnabled = prefs[Keys.AUDIO_DUCKING] ?: true,
             preferredR8Address = prefs[Keys.PREFERRED_R8_ADDRESS] ?: "",
@@ -118,8 +127,20 @@ class SettingsStore(private val context: Context) {
             speedThresholdSuppressionEnabled = prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] ?: true,
             speedThresholdMarginPercent = (prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] ?: 3).coerceIn(-15, 25),
             heatmapWeakSignalThresholdTen = (prefs[Keys.HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN] ?: 2).coerceIn(1, 4),
-            wearCompanionEnabled = prefs[Keys.WEAR_COMPANION_ENABLED] ?: true,
-            wearBridgedAlertsEnabled = prefs[Keys.WEAR_BRIDGED_ALERTS_ENABLED] ?: true
+            showBreadcrumbs7Day = prefs[Keys.SHOW_BREADCRUMBS_7DAY] ?: true,
+            showAltitudeInStatusPill = prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] ?: false,
+            speedCameraAlertsEnabled = prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] ?: true,
+            redLightCameraAlertsEnabled = prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] ?: true,
+            muteAllAlertsUnderSpeedLimit = prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] ?: false,
+            machEHeadlightMode = MachEHeadlightMode.entries.firstOrNull {
+                it.name == prefs[Keys.MACH_E_HEADLIGHT_MODE]
+            } ?: MachEHeadlightMode.SUNRISE_SUNSET,
+            headlightSolarOffsetMinutes = (prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] ?: 60).coerceIn(0, 100),
+            clusterTbtMode = ClusterTbtMode.entries.firstOrNull {
+                it.name == prefs[Keys.CLUSTER_TBT_MODE]
+            } ?: ClusterTbtMode.SMART_HYBRID_GATED,
+            lastValidGpsLat = prefs[Keys.LAST_VALID_GPS_LAT],
+            lastValidGpsLng = prefs[Keys.LAST_VALID_GPS_LNG]
         )
     }
 
@@ -130,7 +151,6 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.CORRIDOR_WIDTH_METERS] = settings.corridorWidthMeters
             prefs[Keys.LOOKAHEAD_MILES] = settings.lookaheadMiles
             prefs[Keys.SABRE_POLL_SEC] = settings.sabrePollingIntervalSec
-            prefs[Keys.STANDALONE_FALLBACK] = settings.useStandaloneSabreFallback
             prefs[Keys.TTS_ENABLED] = settings.ttsEnabled
             prefs[Keys.AUDIO_DUCKING] = settings.audioDuckingEnabled
             prefs[Keys.PREFERRED_R8_ADDRESS] = settings.preferredR8Address
@@ -166,10 +186,36 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] = settings.speedThresholdSuppressionEnabled
             prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] = settings.speedThresholdMarginPercent.coerceIn(-15, 25)
             prefs[Keys.HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN] = settings.heatmapWeakSignalThresholdTen.coerceIn(1, 4)
-            prefs[Keys.WEAR_COMPANION_ENABLED] = settings.wearCompanionEnabled
-            prefs[Keys.WEAR_BRIDGED_ALERTS_ENABLED] = settings.wearBridgedAlertsEnabled
+            prefs[Keys.SHOW_BREADCRUMBS_7DAY] = settings.showBreadcrumbs7Day
+            prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] = settings.showAltitudeInStatusPill
+            prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] = settings.speedCameraAlertsEnabled
+            prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] = settings.redLightCameraAlertsEnabled
+            prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] = settings.muteAllAlertsUnderSpeedLimit
+            prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
+            prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
+            prefs[Keys.CLUSTER_TBT_MODE] = settings.clusterTbtMode.name
+            val lat = settings.lastValidGpsLat
+            val lng = settings.lastValidGpsLng
+            if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
+                prefs[Keys.LAST_VALID_GPS_LAT] = lat
+                prefs[Keys.LAST_VALID_GPS_LNG] = lng
+            }
         }
         RadarAppState.updateSettings(settings)
+    }
+
+    suspend fun saveLastValidGpsFix(lat: Double, lng: Double) {
+        if (!lat.isFinite() || !lng.isFinite()) return
+        if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return
+        if (kotlin.math.abs(lat) < 1e-5 && kotlin.math.abs(lng) < 1e-5) return
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.LAST_VALID_GPS_LAT] = lat
+            prefs[Keys.LAST_VALID_GPS_LNG] = lng
+        }
+        val current = RadarAppState.settings.value
+        if (current.lastValidGpsLat != lat || current.lastValidGpsLng != lng) {
+            RadarAppState.updateSettings(current.copy(lastValidGpsLat = lat, lastValidGpsLng = lng))
+        }
     }
 
     suspend fun savePreferredR8Address(address: String) {
@@ -178,5 +224,17 @@ class SettingsStore(private val context: Context) {
         }
         val updated = RadarAppState.settings.value.copy(preferredR8Address = address)
         RadarAppState.updateSettings(updated)
+    }
+
+    suspend fun getLastPerformanceTripSessionId(): String? {
+        val prefs = context.radarSettingsDataStore.data.first()
+        return prefs[Keys.LAST_PERFORMANCE_TRIP_SESSION_ID]?.trim()?.ifBlank { null }
+    }
+
+    suspend fun saveLastPerformanceTripSessionId(sessionId: String?) {
+        val clean = sessionId?.trim().orEmpty()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.LAST_PERFORMANCE_TRIP_SESSION_ID] = clean
+        }
     }
 }

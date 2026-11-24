@@ -551,5 +551,71 @@ object UnidenPacketParser {
             val rawSummary: String? = null
         ) : ParsedR8Packet
     }
+
+    /**
+     * Extracted vehicle speed (mph) and posted speed limit (mph) telemetry reported directly
+     * by the Uniden R8 / R8w GPS & POI status channel (`15005991` or annotated CSV frames).
+     */
+    data class R8SpeedLimitTelemetry(
+        val speedMph: Double? = null,
+        val speedLimitMph: Int? = null
+    )
+
+    private const val KPH_TO_MPH = 0.62137119
+
+    fun parseSpeedAndLimitTelemetry(raw: ByteArray): R8SpeedLimitTelemetry? {
+        if (raw.isEmpty()) return null
+        val text = String(raw, StandardCharsets.US_ASCII)
+            .replace("\u0000", "")
+            .trim()
+        if (text.isEmpty()) return null
+
+        var speedMph: Double? = null
+        var limitMph: Int? = null
+
+        // Key-value / labeled format (e.g., SPD=62,LIM=55 or SPEED:62MPH,LIMIT:55)
+        val speedKeyMatch = Regex("""(?i)\b(?:SPD|SPEED)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(KPH|KMH|KM/H|MPH)?""").find(text)
+        if (speedKeyMatch != null) {
+            val rawVal = speedKeyMatch.groupValues[1].toDoubleOrNull()
+            val unit = speedKeyMatch.groupValues[2].uppercase(Locale.US)
+            if (rawVal != null && rawVal in 0.0..320.0) {
+                speedMph = if (unit.startsWith("K")) rawVal * KPH_TO_MPH else rawVal
+            }
+        }
+
+        val limitKeyMatch = Regex("""(?i)\b(?:LIM|LIMIT|SL|SPEEDLIMIT|SPD_LIM)\s*[:=]\s*(\d+)\s*(KPH|KMH|KM/H|MPH)?""").find(text)
+        if (limitKeyMatch != null) {
+            val rawVal = limitKeyMatch.groupValues[1].toDoubleOrNull()
+            val unit = limitKeyMatch.groupValues[2].uppercase(Locale.US)
+            if (rawVal != null) {
+                val converted = if (unit.startsWith("K")) kotlin.math.round(rawVal * KPH_TO_MPH).toInt() else rawVal.toInt()
+                if (converted in 5..100) limitMph = converted
+            }
+        }
+
+        // Uniden R8w POI/Status CSV pattern: e.g. `GPS,62,55,...` or `POI,SPD,62,LIM,55`
+        if (speedMph == null && limitMph == null && text.contains(',')) {
+            val tokens = text.split(',').map { it.trim().uppercase(Locale.US) }
+            val unitIsKph = tokens.any { it == "KPH" || it == "KMH" || it == "KM/H" }
+            if (tokens.firstOrNull() in setOf("GPS", "STS", "STATUS", "POI", "SPD") && tokens.size >= 2) {
+                val spdVal = tokens.getOrNull(1)?.toDoubleOrNull()
+                if (spdVal != null && spdVal in 0.0..240.0) {
+                    speedMph = if (unitIsKph) spdVal * KPH_TO_MPH else spdVal
+                }
+                val limVal = tokens.getOrNull(2)?.toIntOrNull()
+                if (limVal != null) {
+                    val conv = if (unitIsKph) kotlin.math.round(limVal * KPH_TO_MPH).toInt() else limVal
+                    if (conv in 5..100) limitMph = conv
+                }
+            }
+        }
+
+        return if (speedMph != null || limitMph != null) {
+            R8SpeedLimitTelemetry(speedMph = speedMph, speedLimitMph = limitMph)
+        } else {
+            null
+        }
+    }
 }
+
 

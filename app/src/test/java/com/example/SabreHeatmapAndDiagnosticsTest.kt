@@ -15,6 +15,7 @@ import com.example.heatmap.HeatmapColorScheme
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.heatmap.SabreAlertHistoryStore
 import com.example.phone.DiagnosticsContent
+import com.example.state.RadarAppState
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreHistoricalAlert
@@ -299,5 +300,70 @@ class SabreHeatmapAndDiagnosticsTest {
         assertTrue(markTxClicked)
         assertTrue(scanClicked)
         assertTrue(backClicked)
+    }
+
+    @Test
+    fun `DiagnosticsContent renders SABRE v1_2 IPC Trace card with TX and RX raw JSON payloads`() {
+        var testClicked = false
+        var clearClicked = false
+        val sabreIpc = RadarAppState.SabreIpcDiagnostics(
+            pluginPackage = "app.sabre.wzsabre",
+            pluginName = "WZSabre",
+            pluginVersion = "2.3",
+            resolvedReceiver = "app.sabre.wzsabre/.MainBroadcastReceiver",
+            advertisedRequestAction = "app.sabre.wzsabre.FETCH",
+            handshakeConfirmed = true,
+            lastAlertCount = 2,
+            lastSummary = "IPC reply OK: 2 alert(s) from app.sabre.wzsabre",
+            traceLog = listOf(
+                RadarAppState.SabreIpcLogEntry(
+                    timestampMs = 1_700_000_005_000L,
+                    direction = RadarAppState.SabreIpcDirection.RX,
+                    summary = """FETCH OK: 2 alert(s) from app.sabre.wzsabre | data={"alerts":[{"type":"POLICE"}]}"""
+                ),
+                RadarAppState.SabreIpcLogEntry(
+                    timestampMs = 1_700_000_004_000L,
+                    direction = RadarAppState.SabreIpcDirection.TX,
+                    summary = """FETCH (app.sabre.wzsabre.FETCH) -> app.sabre.wzsabre/.MainBroadcastReceiver | data={"latitude":40.7128,"longitude":-74.006,"radius":16093.44}"""
+                )
+            )
+        )
+
+        composeRule.setContent {
+            RadarHudTheme {
+                DiagnosticsContent(
+                    entries = emptyList(),
+                    totalCaptured = 0L,
+                    isPaused = false,
+                    unidenState = UnidenConnectionState.Disconnected,
+                    telemetryStats = TelemetryStats(),
+                    isScanningBle = false,
+                    r8Muted = false,
+                    onNavigateBack = {},
+                    onTogglePause = {},
+                    onClear = {},
+                    onExportText = { "" },
+                    onSendMuteTx = {},
+                    onSendMarkTx = {},
+                    onToggleScanBle = {},
+                    sabreIpc = sabreIpc,
+                    onTestSabreIpc = { testClicked = true },
+                    onClearSabreIpc = { clearClicked = true }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("diagnostics_hex_stream_list")
+            .performScrollToNode(hasTestTag("diagnostics_sabre_ipc_card"))
+        composeRule.onNodeWithText("SABRE v1.2 IPC TRACE").assertIsDisplayed()
+        composeRule.onNodeWithText("IPC OK").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_sabre_trace_log").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_sabre_test_button").performClick()
+        composeRule.onNodeWithTag("diagnostics_sabre_clear_button").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(testClicked)
+        assertTrue(clearClicked)
     }
 }

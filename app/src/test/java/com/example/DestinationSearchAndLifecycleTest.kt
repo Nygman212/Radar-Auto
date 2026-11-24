@@ -4,10 +4,16 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.service.DestinationSuggestion
 import com.example.state.RadarAppState
+import com.example.state.RadarCommand
 import com.example.state.RecentDestinationsStore
 import com.example.state.RouteDestination
 import com.example.state.SessionExitPolicy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -25,10 +31,6 @@ class DestinationSearchAndLifecycleTest {
 
     @After
     fun tearDown() {
-        RadarAppState.onDisconnectAndExitRequested = null
-        RadarAppState.onNavigateToDestinationRequested = null
-        RadarAppState.onStopGuidanceRequested = null
-        RadarAppState.onSaveAndResetTripRequested = null
         RadarAppState.resetSessionLifecycleForTest()
     }
 
@@ -89,58 +91,76 @@ class DestinationSearchAndLifecycleTest {
     fun `RadarAppState disconnects and signals exit once trip arrives and Android Auto disconnects`() {
         RadarAppState.resetSessionLifecycleForTest()
         var exitCallbackCount = 0
-        RadarAppState.onDisconnectAndExitRequested = { exitCallbackCount++ }
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val collectJob = collectorScope.launch {
+            RadarAppState.commands.collect { cmd ->
+                if (cmd is RadarCommand.DisconnectAndExit) exitCallbackCount++
+            }
+        }
+        try {
+            val dest = RouteDestination(
+                placeId = "place-austin-1",
+                name = "Austin Capitol",
+                address = "1100 Congress Ave, Austin, TX",
+                lat = 30.2747,
+                lng = -97.7404
+            )
 
-        val dest = RouteDestination(
-            placeId = "place-austin-1",
-            name = "Austin Capitol",
-            address = "1100 Congress Ave, Austin, TX",
-            lat = 30.2747,
-            lng = -97.7404
-        )
+            RadarAppState.onCarConnected()
+            RadarAppState.startNavigation(dest)
+            assertTrue(RadarAppState.carSessionActive.value)
+            assertFalse(RadarAppState.shouldExitApp.value)
 
-        RadarAppState.onCarConnected()
-        RadarAppState.startNavigation(dest)
-        assertTrue(RadarAppState.carSessionActive.value)
-        assertFalse(RadarAppState.shouldExitApp.value)
+            // Arriving while car still connected clears destination & marks trip completed, but waits for unplug
+            RadarAppState.markTripCompleted("Arrived at destination")
+            assertTrue(RadarAppState.tripCompleted.value)
+            assertNull(RadarAppState.activeDestination.value)
+            assertFalse(RadarAppState.shouldExitApp.value)
+            assertEquals(0, exitCallbackCount)
 
-        // Arriving while car still connected clears destination & marks trip completed, but waits for unplug
-        RadarAppState.markTripCompleted("Arrived at destination")
-        assertTrue(RadarAppState.tripCompleted.value)
-        assertNull(RadarAppState.activeDestination.value)
-        assertFalse(RadarAppState.shouldExitApp.value)
-        assertEquals(0, exitCallbackCount)
+            // Now Android Auto disconnects -> triggers disconnect & exit
+            RadarAppState.onCarDisconnected()
+            assertFalse(RadarAppState.carSessionActive.value)
+            assertTrue(RadarAppState.shouldExitApp.value)
+            assertEquals(1, exitCallbackCount)
 
-        // Now Android Auto disconnects -> triggers disconnect & exit
-        RadarAppState.onCarDisconnected()
-        assertFalse(RadarAppState.carSessionActive.value)
-        assertTrue(RadarAppState.shouldExitApp.value)
-        assertEquals(1, exitCallbackCount)
-
-        RadarAppState.acknowledgeExitHandled()
-        assertFalse(RadarAppState.shouldExitApp.value)
+            RadarAppState.acknowledgeExitHandled()
+            assertFalse(RadarAppState.shouldExitApp.value)
+        } finally {
+            collectJob.cancel()
+            collectorScope.cancel()
+        }
     }
 
     @Test
     fun `RadarAppState disconnects and signals exit if Auto disconnected mid-route and trip then ends`() {
         RadarAppState.resetSessionLifecycleForTest()
         var exitCallbackCount = 0
-        RadarAppState.onDisconnectAndExitRequested = { exitCallbackCount++ }
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val collectJob = collectorScope.launch {
+            RadarAppState.commands.collect { cmd ->
+                if (cmd is RadarCommand.DisconnectAndExit) exitCallbackCount++
+            }
+        }
+        try {
+            val dest = RouteDestination("p2", "Target", "Austin, TX", 30.2, -97.7)
+            RadarAppState.onCarConnected()
+            RadarAppState.startNavigation(dest)
 
-        val dest = RouteDestination("p2", "Target", "Austin, TX", 30.2, -97.7)
-        RadarAppState.onCarConnected()
-        RadarAppState.startNavigation(dest)
+            // Auto disconnects while route still marked active
+            RadarAppState.onCarDisconnected()
+            assertFalse(RadarAppState.shouldExitApp.value)
+            assertEquals(0, exitCallbackCount)
 
-        // Auto disconnects while route still marked active
-        RadarAppState.onCarDisconnected()
-        assertFalse(RadarAppState.shouldExitApp.value)
-        assertEquals(0, exitCallbackCount)
-
-        // User stops/ends navigation -> trip is over and Auto is already disconnected -> exit!
-        RadarAppState.stopNavigation(markTripEnded = true)
-        assertTrue(RadarAppState.tripCompleted.value)
-        assertTrue(RadarAppState.shouldExitApp.value)
-        assertEquals(1, exitCallbackCount)
+            // User stops/ends navigation -> trip is over and Auto is already disconnected -> exit!
+            RadarAppState.stopNavigation(markTripEnded = true)
+            assertTrue(RadarAppState.tripCompleted.value)
+            assertTrue(RadarAppState.shouldExitApp.value)
+            assertEquals(1, exitCallbackCount)
+        } finally {
+            collectJob.cancel()
+            collectorScope.cancel()
+        }
     }
 
     @Test

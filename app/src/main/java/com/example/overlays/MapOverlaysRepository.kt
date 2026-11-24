@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.location.Location
+import com.example.service.MapTileCacheManager
 import com.example.service.MapsConfig
 import com.example.service.SharedHttpClient
 import com.example.state.AircraftTarget
@@ -12,7 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONObject
-import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.overlay.TilesOverlay
@@ -53,7 +53,10 @@ object MapOverlaysRepository {
     }
 
     fun createNexradOsmdroidOverlay(context: Context): TilesOverlay {
-        val provider = MapTileProviderBasic(context.applicationContext, createNexradTileSource())
+        val provider = MapTileCacheManager.createTileProvider(
+            context.applicationContext,
+            createNexradTileSource()
+        )
         return TilesOverlay(provider, context.applicationContext).apply {
             loadingBackgroundColor = Color.TRANSPARENT
             loadingLineColor = Color.TRANSPARENT
@@ -92,7 +95,7 @@ object MapOverlaysRepository {
         apiKey: String,
         isDark: Boolean = true
     ): TilesOverlay {
-        val provider = MapTileProviderBasic(
+        val provider = MapTileCacheManager.createTileProvider(
             context.applicationContext,
             createTomTomTrafficTileSource(apiKey, isDark)
         )
@@ -131,7 +134,7 @@ object MapOverlaysRepository {
         apiKey: String,
         isDark: Boolean = true
     ): TilesOverlay {
-        val provider = MapTileProviderBasic(
+        val provider = MapTileCacheManager.createTileProvider(
             context.applicationContext,
             createTomTomIncidentsTileSource(apiKey, isDark)
         )

@@ -91,6 +91,11 @@ fun SettingsScreen(
                 SettingsMapStyleSection(viewModel = viewModel, settings = settings)
             }
 
+            // 2b. 21-Day Map Tile Cache Storage & API Savings
+            item(key = "section_map_tile_cache", contentType = "map_cache") {
+                SettingsMapTileCacheCard(viewModel = viewModel)
+            }
+
             // 3. Audio, Voice & Alerts (Collapsible; collects speedLimitMph locally)
             item(key = "section_audio_voice", contentType = "collapsible") {
                 SettingsAudioVoiceSection(viewModel = viewModel, settings = settings)

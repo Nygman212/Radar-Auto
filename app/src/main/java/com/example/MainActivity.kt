@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Whatshot
 import androidx.compose.material3.HorizontalDivider
@@ -87,6 +90,7 @@ import com.example.phone.DiagnosticsScreen
 import com.example.phone.HeatmapScreen
 import com.example.phone.InstantMuteHudFab
 import com.example.phone.NavigateScreen
+import com.example.phone.PerformanceScreen
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
 import com.example.service.NavigatorHolder
@@ -127,6 +131,13 @@ private enum class HudTab(
         selectedIcon = Icons.Filled.Whatshot,
         unselectedIcon = Icons.Outlined.Whatshot,
         testTag = "tab_heatmap"
+    ),
+    PERFORMANCE(
+        route = "performance",
+        labelRes = R.string.nav_performance,
+        selectedIcon = Icons.Filled.Speed,
+        unselectedIcon = Icons.Outlined.Speed,
+        testTag = "tab_performance"
     ),
     DEVICES(
         route = "devices",
@@ -212,6 +223,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        configureAppCheck(this, intent)
+    }
 }
 
 @Composable
@@ -225,8 +242,7 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val commandFeedback by viewModel.lastR8CommandFeedback.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
-    val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route ||
-        currentRoute == HudTab.NAVIGATE.route
+    val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route
 
     LaunchedEffect(commandFeedback?.id) {
         val fb = commandFeedback ?: return@LaunchedEffect
@@ -488,6 +504,12 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                     }
                                 }
                             }
+                        )
+                    }
+                    composable(HudTab.PERFORMANCE.route) {
+                        PerformanceScreen(
+                            viewModel = viewModel,
+                            isExpandedWidth = isExpanded
                         )
                     }
                     composable(HudTab.DEVICES.route) {

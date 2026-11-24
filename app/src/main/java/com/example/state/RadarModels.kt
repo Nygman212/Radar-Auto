@@ -27,7 +27,8 @@ data class UnidenAlert(
     val maxBars: Int = 8,
     val direction: RadarDirection,
     val isMuted: Boolean,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val isCorrelatedThreat: Boolean = false
 ) {
     fun formattedFrequency(): String {
         return when {
@@ -90,7 +91,8 @@ data class ThreatBanner(
     val radarSignalBars: Int = 0,
     val radarMaxBars: Int = 8,
     val radarDirection: RadarDirection? = null,
-    val radarGunFamily: String? = null
+    val radarGunFamily: String? = null,
+    val isCorrelatedThreat: Boolean = false
 )
 
 enum class NavSdkStatus(val label: String) {
@@ -104,7 +106,6 @@ enum class NavSdkStatus(val label: String) {
 enum class SabreStatus(val label: String) {
     IDLE("Idle"),
     PLUGIN_ACTIVE("Plugin IPC"),
-    STANDALONE_ACTIVE("Direct Feed"),
     ERROR("Error")
 }
 
@@ -341,6 +342,35 @@ enum class ManeuverDirection(val shortLabel: String) {
         get() = this != STRAIGHT && this != DEPART
 }
 
+enum class LaneDirection(val shortLabel: String) {
+    LEFT("Left"),
+    SLIGHT_LEFT("Slight Left"),
+    SHARP_LEFT("Sharp Left"),
+    STRAIGHT("Straight"),
+    SLIGHT_RIGHT("Slight Right"),
+    RIGHT("Right"),
+    SHARP_RIGHT("Sharp Right"),
+    LEFT_U_TURN("U-Turn Left"),
+    RIGHT_U_TURN("U-Turn Right")
+}
+
+data class LaneGuidanceOption(
+    val directions: List<LaneDirection>,
+    val isRecommended: Boolean
+)
+
+data class RouteLaneSection(
+    val startPointIndex: Int,
+    val endPointIndex: Int,
+    val lanes: List<LaneGuidanceOption>
+)
+
+data class RouteTrafficSection(
+    val startPointIndex: Int,
+    val endPointIndex: Int,
+    val delaySeconds: Int
+)
+
 data class NavStepPreview(
     val instruction: String,
     val roadName: String,
@@ -353,7 +383,10 @@ data class NavStepPreview(
     val historicDurationSeconds: Int = 0,
     val noTrafficDurationSeconds: Int = 0,
     val routingProvider: String = "TomTom Traffic",
-    val stepInitialDistanceMeters: Int = 0
+    val stepInitialDistanceMeters: Int = 0,
+    val laneGuidance: List<LaneGuidanceOption> = emptyList(),
+    val exitNumber: String? = null,
+    val isHighwayRoad: Boolean = false
 ) {
     /**
      * Compares live traffic ETA against TomTom historic typical travel time for this time of day.
@@ -376,7 +409,11 @@ data class OpenRouteStep(
     val maneuverLng: Double,
     val distanceMeters: Int,
     val durationSeconds: Int,
-    val maneuverDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
+    val maneuverDirection: ManeuverDirection = ManeuverDirection.STRAIGHT,
+    val exitNumber: String? = null,
+    val routeOffsetMeters: Int = 0,
+    val cumulativeTravelTimeSeconds: Int? = null,
+    val isHighwayApproach: Boolean = false
 )
 
 data class OpenRoutePlan(
@@ -389,8 +426,42 @@ data class OpenRoutePlan(
     val trafficDelaySeconds: Int = 0,
     val historicDurationSeconds: Int = 0,
     val noTrafficDurationSeconds: Int = 0,
-    val routingProvider: String = "TomTom Traffic"
+    val liveTrafficIncidentsDurationSeconds: Int = 0,
+    val routingProvider: String = "TomTom Traffic",
+    val laneSections: List<RouteLaneSection> = emptyList(),
+    val motorwayPointRanges: List<IntRange> = emptyList(),
+    val trafficSections: List<RouteTrafficSection> = emptyList()
 )
+
+data class FasterRouteOffer(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val candidatePlan: OpenRoutePlan,
+    val alternatives: List<OpenRoutePlan>,
+    val savedSeconds: Int,
+    val routeSummary: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = createdAtMs + AUTO_DISMISS_MS
+) {
+    companion object {
+        const val AUTO_DISMISS_MS: Long = 30_000L
+    }
+
+    val savedMinutes: Int
+        get() = ((savedSeconds + 30) / 60).coerceAtLeast(1)
+
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs >= expiresAtMs
+}
+
+data class UpcomingHotspotAlert(
+    val cluster: HeatMapCluster,
+    val distanceMeters: Double
+) {
+    val distanceFeet: Int
+        get() = kotlin.math.round(distanceMeters.coerceAtLeast(0.0) * 3.2808399).toInt().coerceAtLeast(0)
+
+    val distanceMiles: Double
+        get() = distanceMeters.coerceAtLeast(0.0) / 1609.344
+}
 
 enum class FilterMode(val label: String) {
     ROUTE_CORRIDOR("Route Corridor"),
@@ -441,13 +512,38 @@ enum class MapViewTheme(
     }
 }
 
+enum class MachEHeadlightMode(
+    val label: String,
+    val shortLabel: String
+) {
+    SUNRISE_SUNSET("Sunrise / Sunset", "Sunrise / Sunset"),
+    AUTO_CAR_DARK_MODE("Auto (Android Auto Dark Mode)", "Auto (Car Dark)");
+
+    fun next(): MachEHeadlightMode = when (this) {
+        SUNRISE_SUNSET -> AUTO_CAR_DARK_MODE
+        AUTO_CAR_DARK_MODE -> SUNRISE_SUNSET
+    }
+}
+
+enum class ClusterTbtMode(
+    val label: String,
+    val shortLabel: String
+) {
+    SMART_HYBRID_GATED("Smart Hybrid Gated", "Smart Gated"),
+    ALWAYS_ON("Always On", "Always On");
+
+    fun next(): ClusterTbtMode = when (this) {
+        SMART_HYBRID_GATED -> ALWAYS_ON
+        ALWAYS_ON -> SMART_HYBRID_GATED
+    }
+}
+
 data class RadarHudSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val alertThresholdMiles: Float = 1.5f,
     val corridorWidthMeters: Float = 45.0f,
     val lookaheadMiles: Float = 5.0f,
     val sabrePollingIntervalSec: Int = 20,
-    val useStandaloneSabreFallback: Boolean = true,
     val ttsEnabled: Boolean = true,
     val audioDuckingEnabled: Boolean = true,
     val preferredR8Address: String = "",
@@ -483,8 +579,16 @@ data class RadarHudSettings(
     val speedThresholdSuppressionEnabled: Boolean = true,
     val speedThresholdMarginPercent: Int = 3,
     val heatmapWeakSignalThresholdTen: Int = 2,
-    val wearCompanionEnabled: Boolean = true,
-    val wearBridgedAlertsEnabled: Boolean = true
+    val showBreadcrumbs7Day: Boolean = true,
+    val showAltitudeInStatusPill: Boolean = false,
+    val speedCameraAlertsEnabled: Boolean = true,
+    val redLightCameraAlertsEnabled: Boolean = true,
+    val muteAllAlertsUnderSpeedLimit: Boolean = false,
+    val machEHeadlightMode: MachEHeadlightMode = MachEHeadlightMode.SUNRISE_SUNSET,
+    val headlightSolarOffsetMinutes: Int = 60,
+    val clusterTbtMode: ClusterTbtMode = ClusterTbtMode.SMART_HYBRID_GATED,
+    val lastValidGpsLat: Double? = null,
+    val lastValidGpsLng: Double? = null
 )
 
 enum class RiskTier(val label: String, val badgeColorArgb: Int) {
@@ -502,6 +606,7 @@ data class EnforcementRiskState(
     val sabrePoints: Int = 0,
     val radarPoints: Int = 0,
     val aircraftPoints: Int = 0,
+    val correlatedThreatBoost: Int = 0,
     val updatedAtMs: Long = 0L
 )
 
@@ -544,18 +649,21 @@ data class AverageSpeedZoneState(
 )
 
 enum class PollingTier(val label: String) {
-    PARKED("Parked"),
-    CITY("City"),
+    STATIONARY_PAUSED("Stationary (Paused)"),
+    CONGESTED("Slow / Congested"),
+    SUBURBAN("Suburban / Arterial"),
     HIGHWAY("Highway")
 }
 
 data class PollingModeState(
-    val tier: PollingTier = PollingTier.CITY,
-    val sabreIntervalSec: Int = 20,
+    val tier: PollingTier = PollingTier.SUBURBAN,
+    val sabreIntervalSec: Int = 75,
     val aircraftIntervalSec: Int = 45,
     val speedLimitIntervalSec: Int = 12,
     val trafficIntervalSec: Int = 90,
-    val estimatedCallsSaved: Int = 0
+    val estimatedCallsSaved: Int = 0,
+    val isSabrePaused: Boolean = false,
+    val lastTransitionReason: String = ""
 )
 
 /**
@@ -1009,4 +1117,168 @@ data class RadarBandDashboardState(
     val hasAnyActiveBand: Boolean
         get() = xBand.isActive || kBand.isActive || kaBand.isActive || laserActive
 }
+
+/**
+ * Aggregated 7-day map breadcrumb segment quantized by spatial corridor cells.
+ * Repeated trips increase [tripCount], shifting rendering from Cyan (1x) to Teal/Gold (2-3x)
+ * to Warm Amber (4x+) with increasing stroke thickness.
+ */
+data class RenderedBreadcrumbSegment(
+    val startLat: Double,
+    val startLng: Double,
+    val endLat: Double,
+    val endLng: Double,
+    val tripCount: Int,
+    val lastRecordedAtMs: Long
+)
+
+/**
+ * Live reverse-geocoded street, city, state, and altitude snapshot for the Android Auto
+ * Free-Drive Location Status Box and optional Top-Right Altitude pill.
+ */
+data class FreeDriveLocationInfo(
+    val streetName: String = "",
+    val city: String = "",
+    val state: String = "",
+    val altitudeFeet: Int? = null,
+    val updatedAtMs: Long = 0L
+) {
+    fun formattedCityState(): String = listOf(city.trim(), state.trim())
+        .filter { it.isNotBlank() }
+        .joinToString(", ")
+
+    fun formattedAltitude(): String = altitudeFeet?.let {
+        String.format(java.util.Locale.US, "%,d ft", it)
+    } ?: "-- ft"
+}
+
+enum class TrafficCameraType(val label: String, val shortLabel: String) {
+    SPEED_CAMERA("Speed Camera", "SPD CAM"),
+    RED_LIGHT_CAMERA("Red-Light Camera", "RED LIGHT"),
+    COMBINED("Speed & Red-Light Camera", "CAM")
+}
+
+data class TrafficCamera(
+    val id: String,
+    val type: TrafficCameraType,
+    val lat: Double,
+    val lng: Double,
+    val bearingDeg: Double? = null,
+    val speedLimitMph: Int? = null,
+    val roadName: String = "",
+    val source: String = "OSM",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+data class ActiveCameraAlert(
+    val camera: TrafficCamera,
+    val distanceMeters: Int,
+    val announcedAtMs: Long = System.currentTimeMillis()
+) {
+    val distanceMiles: Double get() = distanceMeters / 1609.344
+
+    fun formattedDistance(): String {
+        val feet = kotlin.math.round(distanceMeters * 3.2808399).toInt()
+        return if (feet < 1000) {
+            "${((feet + 25) / 50 * 50).coerceAtLeast(50)} ft"
+        } else {
+            String.format(java.util.Locale.US, "%.2f mi", distanceMiles)
+        }
+    }
+}
+
+data class GpsLossZone(
+    val id: String,
+    val label: String,
+    val entryLat: Double,
+    val entryLng: Double,
+    val radiusMeters: Double = 150.0,
+    val hitCount: Int = 1,
+    val enabled: Boolean = true,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastTriggeredAtMs: Long? = null
+)
+
+data class GpsLossMuteState(
+    val isGpsLost: Boolean = false,
+    val isMutedForGpsLoss: Boolean = false,
+    val entryLat: Double? = null,
+    val entryLng: Double? = null,
+    val entryRoadName: String = "",
+    val matchedZoneId: String? = null,
+    val matchedZoneLabel: String? = null,
+    val shouldPromptSaveZone: Boolean = false,
+    val lostSinceMs: Long = 0L
+)
+
+enum class PerformanceMetricType(
+    val label: String,
+    val unit: String,
+    val lowerIsBetter: Boolean = true
+) {
+    ZERO_TO_30("0–30 mph", "s", true),
+    ZERO_TO_40("0–40 mph", "s", true),
+    ZERO_TO_60("0–60 mph", "s", true),
+    TWENTY_TO_40("20–40 mph", "s", true),
+    THIRTY_TO_60("30–60 mph", "s", true),
+    QUARTER_MILE("Quarter Mile", "s", true),
+    BRAKING_DISTANCE("Braking Distance", "ft", true)
+}
+
+data class PerformanceRunRecord(
+    val id: String,
+    val metricType: PerformanceMetricType,
+    val value: Double,
+    val startSpeedMph: Double,
+    val endSpeedMph: Double,
+    val peakSpeedMph: Double,
+    val recordedAtMs: Long = System.currentTimeMillis(),
+    val tripSessionId: String = ""
+) {
+    fun formattedValue(): String = when (metricType) {
+        PerformanceMetricType.BRAKING_DISTANCE -> String.format(java.util.Locale.US, "%.0f ft", value)
+        PerformanceMetricType.QUARTER_MILE -> {
+            val trapPart = if (endSpeedMph >= 20.0) " @ ${kotlin.math.round(endSpeedMph).toInt()} mph" else ""
+            String.format(java.util.Locale.US, "%.2fs%s", value, trapPart)
+        }
+        else -> String.format(java.util.Locale.US, "%.2fs", value)
+    }
+}
+
+data class PerformanceSummaryState(
+    val allTimeBests: Map<PerformanceMetricType, PerformanceRunRecord> = emptyMap(),
+    val tripBests: Map<PerformanceMetricType, PerformanceRunRecord> = emptyMap(),
+    val recentRuns: List<PerformanceRunRecord> = emptyList(),
+    val liveRunStatus: String = "Ready — Standing or Rolling Pull",
+    val isLaunchArmed: Boolean = false,
+    val isBrakingActive: Boolean = false,
+    val tripSessionId: String = "",
+    val isHoldingLastTrip: Boolean = false
+) {
+    val bestZeroTo60: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.ZERO_TO_60]
+    val bestQuarterMile: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.QUARTER_MILE]
+    val tripBestZeroTo60: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.ZERO_TO_60]
+    val tripBestQuarterMile: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.QUARTER_MILE]
+}
+
+enum class TelemetrySpeedSource(val label: String, val shortBadge: String) {
+    UNIDEN_R8("Uniden R8 Primary", "R8"),
+    TOMTOM_GPS("TomTom / GPS Fallback", "GPS"),
+    NONE("No Source", "--")
+}
+
+enum class SpeedLimitSource(val label: String, val shortBadge: String) {
+    UNIDEN_R8("Uniden R8 Primary", "R8"),
+    TOMTOM("TomTom API Fallback", "TT"),
+    NONE("Unavailable", "--")
+}
+
+data class SpeedSourceSnapshot(
+    val speedSource: TelemetrySpeedSource = TelemetrySpeedSource.NONE,
+    val speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
+    val r8SpeedMph: Double? = null,
+    val r8SpeedLimitMph: Int? = null,
+    val r8UpdatedAtMs: Long = 0L
+)
+
 

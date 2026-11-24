@@ -48,10 +48,12 @@
     <fields>;
 }
 
-# Wear OS Wearable Data Layer & Listener Service
+# Wear OS Wearable Data Layer & Remote Interactions
 -keep class com.example.wear.PhoneWearListenerService { *; }
 -keep class com.google.android.gms.wearable.** { *; }
+-keep class androidx.wear.remote.interactions.** { *; }
 -dontwarn com.google.android.gms.wearable.**
+-dontwarn androidx.wear.**
 
 # Keep Kotlin Metadata for reflection/JSON/Compose runtime stability
 -keep class kotlin.Metadata { *; }

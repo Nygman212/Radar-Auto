@@ -5,8 +5,11 @@ import android.graphics.Paint
 import android.graphics.drawable.Drawable
 import com.example.state.AircraftTarget
 import com.example.state.LatLngPoint
+import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RiskTier
 import com.example.state.ThreatRouteSegment
+import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
@@ -16,13 +19,70 @@ import java.util.Locale
 /**
  * Signature-gated OSMDroid map overlay helper shared between Android Auto [RadarNavScreen]
  * and Phone Map UI so 1Hz telemetry updates never trigger redundant polyline/marker rebuilds.
+ *
+ * Manages:
+ * - 7-Day Breadcrumb Route Trails (Cyan 1x -> Teal/Gold 2-3x -> Warm Amber 4x+ thickening)
+ * - Active Navigation Route Corridor & Risk Segments
+ * - Speed & Red-Light Traffic Camera Markers
+ * - ADS-B Aircraft Markers
  */
 class CarMapOverlayRenderer {
 
+    private val breadcrumbPolylines = mutableListOf<Polyline>()
     private val routePolylines = mutableListOf<Polyline>()
+    private val cameraMarkers = mutableListOf<Marker>()
     private val aircraftMarkers = mutableListOf<Marker>()
+    private var lastBreadcrumbSig: Int? = null
     private var lastRouteSig: Int? = null
+    private var lastCameraSig: Int? = null
     private var lastAircraftSig: Int? = null
+
+    fun renderBreadcrumbs7Day(
+        map: MapView,
+        showBreadcrumbs: Boolean,
+        segments: List<RenderedBreadcrumbSegment>,
+        density: Float = 1.5f,
+        activeRoutePoints: List<LatLngPoint> = emptyList()
+    ): Boolean {
+        val nextSig = computeBreadcrumbsSignature(showBreadcrumbs, segments, activeRoutePoints)
+        if (lastBreadcrumbSig == nextSig) return false
+        lastBreadcrumbSig = nextSig
+
+        if (breadcrumbPolylines.isNotEmpty()) {
+            map.overlays.removeAll(breadcrumbPolylines)
+            breadcrumbPolylines.clear()
+        }
+
+        if (showBreadcrumbs && segments.isNotEmpty()) {
+            // Suppress breadcrumbs lying along the active navigation corridor (while continuing
+            // to record them in Room for later display) so the active route stays crisp and uncluttered.
+            val visibleSegments = filterBreadcrumbsOutsideActiveRoute(segments, activeRoutePoints)
+            if (visibleSegments.isEmpty()) return true
+
+            // Merge contiguous same-tier segments into continuous multi-point polylines to slash
+            // OSMDroid overlay count and boost Android Auto map FPS. Draw lighter tiers first so
+            // frequent Warm Amber corridors render cleanly on top.
+            val chains = batchSegmentsIntoChains(visibleSegments)
+            val insertIndex = routePolylines.firstOrNull()?.let { firstRoute ->
+                map.overlays.indexOf(firstRoute).takeIf { it >= 0 }
+            } ?: map.overlays.size
+            var cursor = insertIndex
+            chains.forEach { chain ->
+                val (colorArgb, widthDp) = styleForBreadcrumbTripCount(chain.tier)
+                val poly = Polyline(map).apply {
+                    setPoints(chain.points.map { GeoPoint(it.lat, it.lng) })
+                    outlinePaint.color = colorArgb
+                    outlinePaint.strokeWidth = widthDp * density
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                breadcrumbPolylines.add(poly)
+                map.overlays.add(cursor.coerceIn(0, map.overlays.size), poly)
+                cursor++
+            }
+        }
+        return true
+    }
 
     fun renderRouteCorridor(
         map: MapView,
@@ -61,6 +121,50 @@ class CarMapOverlayRenderer {
             }
             routePolylines.add(poly)
             map.overlays.add(poly)
+        }
+        return true
+    }
+
+    fun renderTrafficCameras(
+        map: MapView,
+        cameras: List<TrafficCamera>,
+        speedCamEnabled: Boolean,
+        redLightCamEnabled: Boolean,
+        circleIconFactory: (fillArgb: Int, strokeArgb: Int, sizePx: Int) -> Drawable
+    ): Boolean {
+        val visible = cameras.filter { cam ->
+            when (cam.type) {
+                TrafficCameraType.SPEED_CAMERA -> speedCamEnabled
+                TrafficCameraType.RED_LIGHT_CAMERA -> redLightCamEnabled
+                TrafficCameraType.COMBINED -> speedCamEnabled || redLightCamEnabled
+            }
+        }.take(60)
+        val nextSig = computeCameraSignature(speedCamEnabled, redLightCamEnabled, visible)
+        if (lastCameraSig == nextSig) return false
+        lastCameraSig = nextSig
+
+        if (cameraMarkers.isNotEmpty()) {
+            map.overlays.removeAll(cameraMarkers)
+            cameraMarkers.clear()
+        }
+
+        visible.forEach { cam ->
+            val fill = when (cam.type) {
+                TrafficCameraType.SPEED_CAMERA -> Color.rgb(168, 85, 247) // Vivid Violet
+                TrafficCameraType.RED_LIGHT_CAMERA -> Color.rgb(239, 68, 68) // Crimson Red
+                TrafficCameraType.COMBINED -> Color.rgb(245, 158, 11) // Warm Amber
+            }
+            val limitPart = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
+            val roadPart = cam.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            val marker = Marker(map).apply {
+                position = GeoPoint(cam.lat, cam.lng)
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                title = cam.type.label
+                snippet = "${cam.source}$limitPart$roadPart"
+                icon = circleIconFactory(fill, Color.WHITE, 24)
+            }
+            cameraMarkers.add(marker)
+            map.overlays.add(marker)
         }
         return true
     }
@@ -118,18 +222,244 @@ class CarMapOverlayRenderer {
     }
 
     fun reset() {
+        breadcrumbPolylines.clear()
         routePolylines.clear()
+        cameraMarkers.clear()
         aircraftMarkers.clear()
+        lastBreadcrumbSig = null
         lastRouteSig = null
+        lastCameraSig = null
         lastAircraftSig = null
     }
 
+    data class BatchedBreadcrumbChain(
+        val tier: Int,
+        val points: List<LatLngPoint>
+    )
+
     companion object {
+        private const val ROUTE_MASK_CELL_DEG = 0.00042 // ~46m quantization cell
+        private const val CHAIN_CONNECT_DEG = 0.00018   // ~20m endpoint snap for polyline batching
+
+        fun breadcrumbTier(tripCount: Int): Int = when {
+            tripCount >= 4 -> 4
+            tripCount == 3 -> 3
+            tripCount == 2 -> 2
+            else -> 1
+        }
+
+        /**
+         * Returns `(colorArgb, strokeWidthDp)` for a 7-day breadcrumb corridor based on repeat trips:
+         * - 1x pass: Cyan (`3.5dp`)
+         * - 2-3x passes: Teal-Gold (`5.5dp`)
+         * - 4x+ passes: Warm Amber (`8.0dp`)
+         */
+        fun styleForBreadcrumbTripCount(tripCount: Int): Pair<Int, Float> = when {
+            tripCount >= 4 -> Color.argb(242, 245, 158, 11) to 8.0f
+            tripCount == 3 -> Color.argb(222, 250, 204, 21) to 6.0f
+            tripCount == 2 -> Color.argb(205, 45, 212, 191) to 5.2f
+            else -> Color.argb(165, 0, 229, 255) to 3.5f
+        }
+
+        /**
+         * Filters out breadcrumb segments that lie along the active navigation corridor (~50–65m
+         * half-width spatial grid mask), while leaving off-route historical trails visible and
+         * preserving background recording in Room for post-navigation display.
+         */
+        fun filterBreadcrumbsOutsideActiveRoute(
+            segments: List<RenderedBreadcrumbSegment>,
+            activeRoutePoints: List<LatLngPoint>
+        ): List<RenderedBreadcrumbSegment> {
+            if (activeRoutePoints.size < 2 || segments.isEmpty()) return segments
+            val corridorMask = buildActiveRouteCorridorCells(activeRoutePoints)
+            if (corridorMask.isEmpty()) return segments
+            return segments.filterNot { seg ->
+                val midLat = (seg.startLat + seg.endLat) * 0.5
+                val midLng = (seg.startLng + seg.endLng) * 0.5
+                isPointInCellMask(seg.startLat, seg.startLng, corridorMask) ||
+                    isPointInCellMask(midLat, midLng, corridorMask) ||
+                    isPointInCellMask(seg.endLat, seg.endLng, corridorMask)
+            }
+        }
+
+        /**
+         * Groups breadcrumb segments by visual tier (`1x`, `2x`, `3x`, `4x+`) and chains contiguous
+         * endpoints into continuous multi-point polylines to dramatically cut OSMDroid overlay
+         * draw calls on Android Auto. Returned chains are ordered from lightest (`1x`) to heaviest
+         * (`4x+`) so frequent Warm Amber corridors always draw cleanly on top.
+         */
+        fun batchSegmentsIntoChains(
+            segments: List<RenderedBreadcrumbSegment>
+        ): List<BatchedBreadcrumbChain> {
+            if (segments.isEmpty()) return emptyList()
+            val byTier = segments.groupBy { breadcrumbTier(it.tripCount) }
+            val result = mutableListOf<BatchedBreadcrumbChain>()
+
+            for (tier in 1..4) {
+                val tierSegs = byTier[tier] ?: continue
+                val n = tierSegs.size
+                val used = BooleanArray(n)
+                val cellToIndices = HashMap<Long, MutableList<Int>>(n * 2)
+
+                fun indexEndpoint(lat: Double, lng: Double, segIdx: Int) {
+                    val latCell = kotlin.math.floor(lat / CHAIN_CONNECT_DEG).toLong()
+                    val lngCell = kotlin.math.floor(lng / CHAIN_CONNECT_DEG).toLong()
+                    val key = packGridCell(latCell, lngCell)
+                    cellToIndices.getOrPut(key) { mutableListOf() }.add(segIdx)
+                }
+
+                for (i in 0 until n) {
+                    val s = tierSegs[i]
+                    indexEndpoint(s.startLat, s.startLng, i)
+                    indexEndpoint(s.endLat, s.endLng, i)
+                }
+
+                fun findConnectingSegment(anchor: LatLngPoint): Pair<Int, LatLngPoint>? {
+                    val baseLat = kotlin.math.floor(anchor.lat / CHAIN_CONNECT_DEG).toLong()
+                    val baseLng = kotlin.math.floor(anchor.lng / CHAIN_CONNECT_DEG).toLong()
+                    var bestIdx = -1
+                    var bestNext: LatLngPoint? = null
+                    var bestDistSq = CHAIN_CONNECT_DEG * CHAIN_CONNECT_DEG
+
+                    for (dLat in -1L..1L) {
+                        for (dLng in -1L..1L) {
+                            val candidates = cellToIndices[packGridCell(baseLat + dLat, baseLng + dLng)] ?: continue
+                            for (idx in candidates) {
+                                if (used[idx]) continue
+                                val cand = tierSegs[idx]
+                                val dStartLat = cand.startLat - anchor.lat
+                                val dStartLng = cand.startLng - anchor.lng
+                                val startDistSq = dStartLat * dStartLat + dStartLng * dStartLng
+                                if (startDistSq <= bestDistSq) {
+                                    bestDistSq = startDistSq
+                                    bestIdx = idx
+                                    bestNext = LatLngPoint(cand.endLat, cand.endLng)
+                                }
+                                val dEndLat = cand.endLat - anchor.lat
+                                val dEndLng = cand.endLng - anchor.lng
+                                val endDistSq = dEndLat * dEndLat + dEndLng * dEndLng
+                                if (endDistSq <= bestDistSq) {
+                                    bestDistSq = endDistSq
+                                    bestIdx = idx
+                                    bestNext = LatLngPoint(cand.startLat, cand.startLng)
+                                }
+                            }
+                        }
+                    }
+                    return if (bestIdx >= 0 && bestNext != null) bestIdx to bestNext else null
+                }
+
+                for (i in 0 until n) {
+                    if (used[i]) continue
+                    used[i] = true
+                    val seed = tierSegs[i]
+                    val chain = ArrayDeque<LatLngPoint>()
+                    chain.addLast(LatLngPoint(seed.startLat, seed.startLng))
+                    chain.addLast(LatLngPoint(seed.endLat, seed.endLng))
+
+                    // Extend forward from tail
+                    while (true) {
+                        val match = findConnectingSegment(chain.last()) ?: break
+                        used[match.first] = true
+                        chain.addLast(match.second)
+                    }
+                    // Extend backward from head
+                    while (true) {
+                        val match = findConnectingSegment(chain.first()) ?: break
+                        used[match.first] = true
+                        chain.addFirst(match.second)
+                    }
+                    result.add(BatchedBreadcrumbChain(tier = tier, points = chain.toList()))
+                }
+            }
+            return result
+        }
+
+        private fun buildActiveRouteCorridorCells(routePoints: List<LatLngPoint>): HashSet<Long> {
+            val cells = HashSet<Long>((routePoints.size * 6).coerceAtLeast(64))
+            val stepDeg = ROUTE_MASK_CELL_DEG * 0.75
+            for (i in 0 until routePoints.size - 1) {
+                val a = routePoints[i]
+                val b = routePoints[i + 1]
+                val span = maxOf(kotlin.math.abs(b.lat - a.lat), kotlin.math.abs(b.lng - a.lng))
+                val steps = kotlin.math.ceil(span / stepDeg).toInt().coerceIn(1, 200)
+                for (s in 0..steps) {
+                    val t = s.toDouble() / steps.toDouble()
+                    val lat = a.lat + (b.lat - a.lat) * t
+                    val lng = a.lng + (b.lng - a.lng) * t
+                    val cLat = kotlin.math.floor(lat / ROUTE_MASK_CELL_DEG).toLong()
+                    val cLng = kotlin.math.floor(lng / ROUTE_MASK_CELL_DEG).toLong()
+                    for (dLat in -1L..1L) {
+                        for (dLng in -1L..1L) {
+                            cells.add(packGridCell(cLat + dLat, cLng + dLng))
+                        }
+                    }
+                }
+            }
+            return cells
+        }
+
+        private fun isPointInCellMask(lat: Double, lng: Double, mask: HashSet<Long>): Boolean {
+            val cLat = kotlin.math.floor(lat / ROUTE_MASK_CELL_DEG).toLong()
+            val cLng = kotlin.math.floor(lng / ROUTE_MASK_CELL_DEG).toLong()
+            return packGridCell(cLat, cLng) in mask
+        }
+
+        private fun packGridCell(latIdx: Long, lngIdx: Long): Long =
+            (latIdx shl 32) xor (lngIdx and 0xFFFF_FFFFL)
+
         fun colorForRiskTier(tier: RiskTier): Int = when (tier) {
             RiskTier.LOW -> Color.argb(195, 0, 229, 255)
             RiskTier.MODERATE -> Color.argb(225, 255, 184, 0)
             RiskTier.HIGH -> Color.argb(235, 255, 107, 53)
             RiskTier.CRITICAL -> Color.argb(245, 255, 59, 92)
+        }
+
+        fun computeBreadcrumbsSignature(
+            showBreadcrumbs: Boolean,
+            segments: List<RenderedBreadcrumbSegment>,
+            activeRoutePoints: List<LatLngPoint> = emptyList()
+        ): Int {
+            if (!showBreadcrumbs) return -1
+            var hash = segments.size
+            segments.take(24).forEach { seg ->
+                hash = 31 * hash + (seg.startLat * 10000).toInt()
+                hash = 31 * hash + (seg.endLng * 10000).toInt()
+                hash = 31 * hash + seg.tripCount
+            }
+            if (segments.isNotEmpty()) {
+                hash = 31 * hash + segments.last().tripCount
+                hash = 31 * hash + (segments.last().lastRecordedAtMs / 1000L).toInt()
+            }
+            // Include active route corridor fingerprint so breadcrumbs mask/unmask cleanly
+            // whenever navigation starts, reroutes, or ends.
+            hash = 31 * hash + activeRoutePoints.size
+            if (activeRoutePoints.size >= 2) {
+                val first = activeRoutePoints.first()
+                val mid = activeRoutePoints[activeRoutePoints.size / 2]
+                val last = activeRoutePoints.last()
+                hash = 31 * hash + (first.lat * 10000).toInt()
+                hash = 31 * hash + (first.lng * 10000).toInt()
+                hash = 31 * hash + (mid.lat * 10000).toInt()
+                hash = 31 * hash + (mid.lng * 10000).toInt()
+                hash = 31 * hash + (last.lat * 10000).toInt()
+                hash = 31 * hash + (last.lng * 10000).toInt()
+            }
+            return hash
+        }
+
+        fun computeCameraSignature(
+            speedCamEnabled: Boolean,
+            redLightCamEnabled: Boolean,
+            cameras: List<TrafficCamera>
+        ): Int {
+            var hash = (if (speedCamEnabled) 1 else 0) + (if (redLightCamEnabled) 2 else 0)
+            hash = 31 * hash + cameras.size
+            cameras.forEach { cam ->
+                hash = 31 * hash + cam.id.hashCode()
+                hash = 31 * hash + cam.type.ordinal
+            }
+            return hash
         }
 
         fun computeRouteSignature(

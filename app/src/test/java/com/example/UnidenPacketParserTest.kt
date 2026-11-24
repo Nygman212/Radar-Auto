@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import androidx.test.core.app.ApplicationProvider
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarCommand
 import com.example.state.RadarDirection
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
@@ -15,6 +16,8 @@ import com.example.uniden.UnidenR8BleManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,11 +37,8 @@ class UnidenPacketParserTest {
     @After
     fun tearDown() {
         RadarAppState.resetSessionLifecycleForTest()
-        RadarAppState.onMuteR8WithResult = null
-        RadarAppState.onUserMarkR8WithResult = null
-        RadarAppState.onMuteR8Requested = null
-        RadarAppState.onUserMarkR8Requested = null
-        RadarAppState.onAutoConnectR8Requested = null
+        RadarAppState.setServiceRunning(false)
+        RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
         RadarAppState.clearR8CommandFeedback()
     }
 
@@ -168,30 +168,38 @@ class UnidenPacketParserTest {
 
     @Test
     fun `sendR8Mute and sendR8UserMark report hardware delivery truth and trigger auto-connect when unlinked`() {
-        var autoConnectCalls = 0
-        RadarAppState.onAutoConnectR8Requested = { autoConnectCalls++ }
-        RadarAppState.onMuteR8WithResult = { false }
-        RadarAppState.onUserMarkR8WithResult = { false }
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val dispatched = mutableListOf<RadarCommand>()
+        val collectJob = collectorScope.launch {
+            RadarAppState.commands.collect { dispatched.add(it) }
+        }
+        try {
+            RadarAppState.setServiceRunning(true)
+            RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
 
-        val disconnectedMute = RadarAppState.sendR8Mute()
-        assertFalse(disconnectedMute.deliveredToHardware)
-        assertTrue(autoConnectCalls >= 1)
-        assertNotNull(RadarAppState.lastR8CommandFeedback.value)
+            val disconnectedMute = RadarAppState.sendR8Mute()
+            assertFalse(disconnectedMute.deliveredToHardware)
+            assertTrue(dispatched.any { it is RadarCommand.AutoConnectR8 })
+            assertNotNull(RadarAppState.lastR8CommandFeedback.value)
 
-        val disconnectedMark = RadarAppState.sendR8UserMark()
-        assertFalse(disconnectedMark.deliveredToHardware)
+            val disconnectedMark = RadarAppState.sendR8UserMark()
+            assertFalse(disconnectedMark.deliveredToHardware)
 
-        RadarAppState.updateUnidenConnectionState(
-            UnidenConnectionState.Connected("Uniden R8", "AA:BB:CC:DD:EE:FF")
-        )
-        RadarAppState.onMuteR8WithResult = { true }
-        RadarAppState.onUserMarkR8WithResult = { true }
+            RadarAppState.updateUnidenConnectionState(
+                UnidenConnectionState.Connected("Uniden R8", "AA:BB:CC:DD:EE:FF")
+            )
 
-        val connectedMute = RadarAppState.sendR8Mute()
-        assertTrue(connectedMute.deliveredToHardware)
+            val connectedMute = RadarAppState.sendR8Mute()
+            assertTrue(connectedMute.deliveredToHardware)
+            assertTrue(dispatched.any { it is RadarCommand.MuteR8 })
 
-        val connectedMark = RadarAppState.sendR8UserMark()
-        assertTrue(connectedMark.deliveredToHardware)
+            val connectedMark = RadarAppState.sendR8UserMark()
+            assertTrue(connectedMark.deliveredToHardware)
+            assertTrue(dispatched.any { it is RadarCommand.UserMarkR8 })
+        } finally {
+            collectJob.cancel()
+            collectorScope.cancel()
+        }
     }
 
     @Test

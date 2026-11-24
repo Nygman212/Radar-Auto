@@ -26,12 +26,15 @@ import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SyncAlt
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -56,7 +59,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -64,9 +69,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.state.AircraftTarget
 import com.example.state.EnforcementRiskState
 import com.example.state.PollingModeState
+import com.example.state.RadarAppState
 import com.example.state.TelemetryStats
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
@@ -119,6 +126,10 @@ fun DiagnosticsScreen(
     val unidenAutomation by viewModel.unidenAutomation.collectAsStateWithLifecycle()
     val enforcementRisk by viewModel.enforcementRisk.collectAsStateWithLifecycle()
     val aircraftTargets by viewModel.aircraftTargets.collectAsStateWithLifecycle()
+    val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    var exportStatusMessage by remember { mutableStateOf<String?>(null) }
 
     DiagnosticsContent(
         entries = entries,
@@ -141,7 +152,30 @@ fun DiagnosticsScreen(
         pollingMode = pollingMode,
         unidenAutomation = unidenAutomation,
         enforcementRisk = enforcementRisk,
-        aircraftTargets = aircraftTargets
+        aircraftTargets = aircraftTargets,
+        sabreIpc = sabreIpc,
+        onTestSabreIpc = { viewModel.testSabreConnection() },
+        onClearSabreIpc = { viewModel.clearSabreIpcLog() },
+        onExportSabreIpcText = { viewModel.formatSabreDiagnosticsReport() },
+        exportStatusMessage = exportStatusMessage,
+        onExportSessionGpx = {
+            exportStatusMessage = "Building 24h GPX 1.1 export..."
+            viewModel.exportSessionGpx(context) { result ->
+                exportStatusMessage = result.fold(
+                    onSuccess = { it },
+                    onFailure = { "GPX export failed: ${it.localizedMessage ?: "unknown error"}" }
+                )
+            }
+        },
+        onExportSessionGeoJson = {
+            exportStatusMessage = "Building 24h GeoJSON export..."
+            viewModel.exportSessionGeoJson(context) { result ->
+                exportStatusMessage = result.fold(
+                    onSuccess = { it },
+                    onFailure = { "GeoJSON export failed: ${it.localizedMessage ?: "unknown error"}" }
+                )
+            }
+        }
     )
 }
 
@@ -165,11 +199,19 @@ fun DiagnosticsContent(
     pollingMode: PollingModeState = PollingModeState(),
     unidenAutomation: UnidenAutomationState = UnidenAutomationState(),
     enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
-    aircraftTargets: List<AircraftTarget> = emptyList()
+    aircraftTargets: List<AircraftTarget> = emptyList(),
+    sabreIpc: RadarAppState.SabreIpcDiagnostics = RadarAppState.SabreIpcDiagnostics(),
+    onTestSabreIpc: () -> Unit = {},
+    onClearSabreIpc: () -> Unit = {},
+    onExportSabreIpcText: () -> String = { sabreIpc.formatDiagnosticsReport("com.aistudio.radarhud.v8k2m") },
+    exportStatusMessage: String? = null,
+    onExportSessionGpx: () -> Unit = {},
+    onExportSessionGeoJson: () -> Unit = {}
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var copiedNotice by remember { mutableStateOf(false) }
+    var sabreCopiedNotice by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
@@ -238,7 +280,7 @@ fun DiagnosticsContent(
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
-                            text = "Uniden R8 BLE Hex Byte Stream",
+                            text = "Uniden R8 BLE Hex & SABRE v1.2 IPC Trace",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -490,12 +532,25 @@ fun DiagnosticsContent(
                         style = MaterialTheme.typography.labelSmall,
                         color = ElectricCyan
                     )
+                    val sabreCadenceLabel = if (pollingMode.isSabrePaused || pollingMode.sabreIntervalSec <= 0) {
+                        "PAUSED"
+                    } else {
+                        "${pollingMode.sabreIntervalSec}s"
+                    }
                     Text(
-                        text = "Polling: ${pollingMode.tier.label} (SABRE ${pollingMode.sabreIntervalSec}s • Air ${pollingMode.aircraftIntervalSec}s • Saved ${pollingMode.estimatedCallsSaved} calls)",
+                        text = "Polling: ${pollingMode.tier.label} (SABRE $sabreCadenceLabel • Air ${pollingMode.aircraftIntervalSec}s • Saved ${pollingMode.estimatedCallsSaved} calls)",
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
                         color = TextPrimary
                     )
+                    if (pollingMode.lastTransitionReason.isNotBlank()) {
+                        Text(
+                            text = "Cadence Log: ${pollingMode.lastTransitionReason}",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.5.sp,
+                            color = TextSecondary
+                        )
+                    }
                     Text(
                         text = "R8 Mode: ${unidenAutomation.activeMode.displayName} (${if (unidenAutomation.autoModeEnabled) "Auto" else "Manual"}) • BSM Filtered: ${unidenAutomation.bsmFilteredCount}" +
                             (unidenAutomation.lastBsmReason?.let { " [$it]" } ?: ""),
@@ -504,11 +559,364 @@ fun DiagnosticsContent(
                         color = TextPrimary
                     )
                     Text(
-                        text = "Risk Score: ${enforcementRisk.score}/100 (${enforcementRisk.tier.label}) • Aircraft: ${aircraftTargets.size} ($leCount LE / $orbitCount Orbit via $feedName)",
+                        text = "Risk Score: ${enforcementRisk.score}/100 (${enforcementRisk.tier.label})" +
+                            (if (enforcementRisk.correlatedThreatBoost > 0) " [+${enforcementRisk.correlatedThreatBoost} CONFIRMED]" else "") +
+                            " • Aircraft: ${aircraftTargets.size} ($leCount LE / $orbitCount Orbit via $feedName)",
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
                         color = TextSecondary
                     )
+                }
+            }
+        }
+
+        // One-Tap GPX 1.1 / GeoJSON Geospatial Session Export Card (Last 24h)
+        item(key = "diag_session_export_card") {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_session_export_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.diagnostics_session_export_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricCyan
+                    )
+                    Text(
+                        text = stringResource(R.string.diagnostics_session_export_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onExportSessionGpx,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_export_gpx_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.diagnostics_export_gpx),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onExportSessionGeoJson,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_export_geojson_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.diagnostics_export_geojson),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    if (!exportStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = exportStatusMessage,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = if (exportStatusMessage.startsWith("Exported")) SignalEmerald else RadarAmber,
+                            modifier = Modifier.testTag("diagnostics_export_status")
+                        )
+                    }
+                }
+            }
+        }
+
+        // SABRE v1.2 IPC Trace & Raw Payload Inspector Card
+        item(key = "diag_sabre_ipc_card") {
+            val colors = RadarTheme.colors
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        !sabreIpc.lastErrorMessage.isNullOrBlank() -> LaserCrimson.copy(alpha = 0.75f)
+                        sabreIpc.handshakeConfirmed -> SignalEmerald.copy(alpha = 0.65f)
+                        else -> ElectricCyan.copy(alpha = 0.45f)
+                    }
+                ),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_sabre_ipc_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SyncAlt,
+                                contentDescription = null,
+                                tint = ElectricCyan
+                            )
+                            Column {
+                                Text(
+                                    text = "SABRE v1.2 IPC TRACE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ElectricCyan
+                                )
+                                val pluginHeader = buildString {
+                                    append(sabreIpc.pluginName ?: sabreIpc.pluginPackage ?: "No SABRE plugin")
+                                    sabreIpc.pluginVersion?.let { append(" v$it") }
+                                    sabreIpc.lastAlertCount?.let { append(" • $it alert(s)") }
+                                }
+                                Text(
+                                    text = pluginHeader,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+                        SolidStatusBadge(
+                            text = when {
+                                !sabreIpc.lastErrorMessage.isNullOrBlank() -> "ERROR"
+                                sabreIpc.handshakeConfirmed -> "IPC OK"
+                                else -> "STANDBY"
+                            },
+                            containerColor = when {
+                                !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.dangerBg
+                                sabreIpc.handshakeConfirmed -> colors.successBg
+                                else -> colors.infoBg
+                            },
+                            contentColor = when {
+                                !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.onDanger
+                                sabreIpc.handshakeConfirmed -> colors.onSuccess
+                                else -> colors.onInfo
+                            }
+                        )
+                    }
+
+                    Text(
+                        text = buildString {
+                            append("Receiver: ${sabreIpc.resolvedReceiver ?: "not resolved"}")
+                            sabreIpc.receiverResolutionStatus?.let { append("\nQuery: $it") }
+                            append("\nAction: ${sabreIpc.advertisedRequestAction ?: "default"}")
+                            sabreIpc.supportedSourcesSummary?.let { append(" • Sources: $it") }
+                            append("\nConsecutive FETCH Timeouts: ${sabreIpc.consecutiveFetchTimeouts}")
+                            append("\nStatus: ${sabreIpc.lastSummary}")
+                        },
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = TextSecondary
+                    )
+
+                    sabreIpc.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
+                        Surface(
+                            color = LaserCrimsonDim.copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, LaserCrimson.copy(alpha = 0.65f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("diagnostics_sabre_error_banner")
+                        ) {
+                            Text(
+                                text = "WZSabre Error: $errMsg",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = LaserCrimson,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    if (sabreIpc.consecutiveFetchTimeouts > 0) {
+                        Surface(
+                            color = RadarAmberDim.copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, RadarAmber.copy(alpha = 0.65f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("diagnostics_sabre_timeout_note")
+                        ) {
+                            Text(
+                                text = if (sabreIpc.handshakeConfirmed) {
+                                    "HANDSHAKE OK, but FETCH timed out (${sabreIpc.consecutiveFetchTimeouts} consecutive) with 0 replies. Open Devices tab and tap Wake WZSabre (Alt Startup)."
+                                } else {
+                                    "FETCH timed out (${sabreIpc.consecutiveFetchTimeouts} consecutive) with 0 replies. Open Devices tab to Wake WZSabre (Alt Startup) or check Battery settings."
+                                },
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = RadarAmber,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onTestSabreIpc,
+                            enabled = !sabreIpc.isTesting,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_sabre_test_button")
+                        ) {
+                            if (sabreIpc.isTesting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Probing",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            } else {
+                                Text(
+                                    text = "Test FETCH",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(onExportSabreIpcText()))
+                                sabreCopiedNotice = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_sabre_copy_button")
+                        ) {
+                            Icon(
+                                imageVector = if (sabreCopiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (sabreCopiedNotice) "Copied" else "Copy IPC",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                sabreCopiedNotice = false
+                                onClearSabreIpc()
+                            },
+                            enabled = sabreIpc.traceLog.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_sabre_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = "Clear SABRE IPC trace",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = CockpitObsidian,
+                        border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.8f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_sabre_trace_log")
+                    ) {
+                        if (sabreIpc.traceLog.isEmpty()) {
+                            Text(
+                                text = "No SABRE v1.2 TX/RX IPC events yet. Tap Test FETCH above or drive with GPS to inspect raw outgoing and incoming JSON payloads.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                sabreIpc.traceLog.take(20).forEachIndexed { idx, trace ->
+                                    val traceColor = when (trace.direction) {
+                                        RadarAppState.SabreIpcDirection.TX -> ElectricCyan
+                                        RadarAppState.SabreIpcDirection.RX -> SignalEmerald
+                                        RadarAppState.SabreIpcDirection.FALLBACK -> RadarAmber
+                                        RadarAppState.SabreIpcDirection.WARN -> LaserCrimson
+                                    }
+                                    if (idx > 0) {
+                                        HorizontalDivider(color = CockpitDivider.copy(alpha = 0.45f))
+                                    }
+                                    Text(
+                                        text = trace.formattedLine(),
+                                        fontFamily = MonoFontFamily,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        color = traceColor,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

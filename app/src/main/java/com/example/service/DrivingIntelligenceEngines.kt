@@ -185,70 +185,87 @@ class EtaStabilizer {
                 "$mins min"
             }
         }
+
+        /**
+         * Formats the estimated local arrival clock time (e.g. `7:15 AM` or `19:15` in 24-hour mode)
+         * from the stabilized remaining duration and current epoch time.
+         */
+        fun formatArrivalClockTime(
+            remainingSeconds: Int,
+            remainingMeters: Int,
+            nowEpochMs: Long = System.currentTimeMillis(),
+            is24Hour: Boolean = false,
+            zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): String {
+            val clampedSec = clampRemainingSeconds(remainingSeconds, remainingMeters.toDouble())
+            val arrivalInstant = java.time.Instant.ofEpochMilli(nowEpochMs + clampedSec * 1000L)
+            val localArrival = arrivalInstant.atZone(zoneId)
+            val pattern = if (is24Hour) "HH:mm" else "h:mm a"
+            val formatter = java.time.format.DateTimeFormatter.ofPattern(pattern, java.util.Locale.US)
+            return localArrival.format(formatter)
+        }
     }
 
-    private var smoothedSpeedMps: Double? = null
     private var lastEstimatedSeconds: Int? = null
 
     fun reset() {
-        smoothedSpeedMps = null
         lastEstimatedSeconds = null
     }
 
     /**
-     * Blends TomTom's routed remaining duration (scaled by remaining route distance ratio)
-     * with an EMA-smoothed vehicle speed estimate, preventing erratic jumps and guaranteeing
-     * >= 60 seconds whenever remainingMeters > 152.4 m (500 ft).
+     * Stabilizes TomTom's traffic-aware remaining duration (live + historical traffic) without
+     * overriding it with instantaneous vehicle speed heuristics. Applies gentle per-tick jitter
+     * damping and guarantees >= 60 seconds whenever remainingMeters > 152.4 m (500 ft).
      */
-    fun estimateRemainingSeconds(
+    fun stabilizeTrafficAwareSeconds(
+        routedRemainingSeconds: Int,
         remainingMeters: Double,
-        totalRouteDistanceMeters: Int,
-        totalRouteDurationSeconds: Int,
-        instantaneousSpeedMps: Double?
+        forceImmediate: Boolean = false
     ): Int {
         val safeRemaining = remainingMeters.coerceAtLeast(0.0)
         if (safeRemaining <= 25.0) {
             lastEstimatedSeconds = 0
             return 0
         }
-
-        // Baseline from TomTom's routed duration scaled proportionally by remaining distance
-        val routeAverageSpeedMps = if (totalRouteDistanceMeters > 0 && totalRouteDurationSeconds > 0) {
-            (totalRouteDistanceMeters.toDouble() / totalRouteDurationSeconds.toDouble()).coerceIn(4.0, 38.0)
-        } else {
-            13.4 // ~30 mph fallback
-        }
-        val routedRemainingSec = safeRemaining / routeAverageSpeedMps
-
-        // Update EMA speed only when vehicle is actually moving (> 2.2 m/s ~ 5 mph)
-        val rawSpeed = instantaneousSpeedMps?.takeIf { it.isFinite() && it >= 2.2 }
-        if (rawSpeed != null) {
-            val clampedRaw = rawSpeed.coerceIn(2.2, 45.0)
-            val prev = smoothedSpeedMps
-            smoothedSpeedMps = if (prev == null) clampedRaw else (prev * 0.80 + clampedRaw * 0.20)
-        }
-
-        val blendedSec = if (smoothedSpeedMps != null && safeRemaining > 0.0) {
-            val liveSpeedSec = safeRemaining / smoothedSpeedMps!!
-            // Anchor 70% to TomTom's traffic-aware route duration, 30% to smoothed vehicle pace
-            routedRemainingSec * 0.70 + liveSpeedSec * 0.30
-        } else {
-            routedRemainingSec
-        }
-
+        val target = routedRemainingSeconds.coerceAtLeast(0)
         val prevSec = lastEstimatedSeconds
-        val smoothedSec = if (prevSec != null && prevSec > 0) {
-            // Rate-limit changes per GPS tick to eliminate flickering
-            val target = blendedSec.roundToInt()
-            val maxStep = maxOf(20, (prevSec * 0.15).roundToInt())
+        val smoothedSec = if (!forceImmediate && prevSec != null && prevSec > 0) {
+            val maxStep = maxOf(25, (prevSec * 0.15).roundToInt())
             target.coerceIn(prevSec - maxStep, prevSec + maxStep)
         } else {
-            blendedSec.roundToInt()
+            target
         }
-
         val clamped = clampRemainingSeconds(smoothedSec, safeRemaining)
         lastEstimatedSeconds = clamped
         return clamped
+    }
+
+    /**
+     * Traffic-aware ETA estimator anchored to TomTom's routed live + historical travel time
+     * (scaled by remaining route distance when per-segment traffic times are unavailable),
+     * avoiding instantaneous speed spike distortion while guaranteeing >= 60 seconds outside 500 ft.
+     */
+    fun estimateRemainingSeconds(
+        remainingMeters: Double,
+        totalRouteDistanceMeters: Int,
+        totalRouteDurationSeconds: Int,
+        @Suppress("UNUSED_PARAMETER") instantaneousSpeedMps: Double?
+    ): Int {
+        val safeRemaining = remainingMeters.coerceAtLeast(0.0)
+        if (safeRemaining <= 25.0) {
+            lastEstimatedSeconds = 0
+            return 0
+        }
+        val routeAverageSpeedMps = if (totalRouteDistanceMeters > 0 && totalRouteDurationSeconds > 0) {
+            (totalRouteDistanceMeters.toDouble() / totalRouteDurationSeconds.toDouble()).coerceIn(2.0, 42.0)
+        } else {
+            13.4 // ~30 mph fallback when route metadata is unavailable
+        }
+        val routedRemainingSec = (safeRemaining / routeAverageSpeedMps).roundToInt()
+        return stabilizeTrafficAwareSeconds(
+            routedRemainingSeconds = routedRemainingSec,
+            remainingMeters = safeRemaining
+        )
     }
 }
 

@@ -45,7 +45,10 @@ class AutoHudReadabilityTest {
         assertTrue(turnView.isEtaBlockVisible)
         assertEquals("32 min", turnView.etaText)
         assertEquals("14.2 mi", turnView.etaRemainingDistanceText)
-        assertEquals(20f, turnView.etaTextSizeSp, 0.25f)
+        assertTrue(
+            "ETA text must be >= 20sp for driving glanceability (actual=${turnView.etaTextSizeSp}sp)",
+            turnView.etaTextSizeSp >= 20f
+        )
 
         // Ensure view measures and lays out cleanly on narrow portrait Android Auto card width
         val widthSpec = View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY)

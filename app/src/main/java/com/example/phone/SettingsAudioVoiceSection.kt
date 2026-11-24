@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.GraphicEq
@@ -69,6 +70,17 @@ internal fun SettingsAudioVoiceSection(
             subtitle = "Lower music cleanly during spoken threat alerts",
             checked = settings.audioDuckingEnabled,
             onCheckedChange = { viewModel.saveSettings(settings.copy(audioDuckingEnabled = it)) }
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.AutoMirrored.Filled.VolumeOff,
+            title = stringResource(R.string.mute_all_under_speed_limit_title),
+            subtitle = stringResource(R.string.mute_all_under_speed_limit_subtitle),
+            checked = settings.muteAllAlertsUnderSpeedLimit,
+            onCheckedChange = {
+                viewModel.saveSettings(settings.copy(muteAllAlertsUnderSpeedLimit = it))
+            },
+            testTag = "toggle_mute_all_under_speed_limit"
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
@@ -155,14 +167,6 @@ internal fun SettingsAudioVoiceSection(
             subtitle = "Summarize multi-hit R8 bursts into concise voice cues",
             checked = settings.autoAiR8ThreatSummary,
             onCheckedChange = { viewModel.saveSettings(settings.copy(autoAiR8ThreatSummary = it)) }
-        )
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        ToggleSettingRow(
-            icon = Icons.Default.Hub,
-            title = "Standalone Direct Feed Fallback",
-            subtitle = "Fetch road alerts directly if WZSabre plugin is unavailable",
-            checked = settings.useStandaloneSabreFallback,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(useStandaloneSabreFallback = it)) }
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(

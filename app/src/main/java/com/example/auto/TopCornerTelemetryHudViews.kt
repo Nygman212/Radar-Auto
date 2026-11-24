@@ -1,0 +1,505 @@
+package com.example.auto
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Compact top-corner circular Enforcement Risk badge displaying the numeric risk score (0–100)
+ * inside a circle whose hue, saturation, and fill opacity ramp dynamically with current risk level.
+ */
+class RiskCircleBadgeView(context: Context) : View(context) {
+
+    data class RiskVisualStyle(
+        val clampedScore: Int,
+        val fillColor: Int,
+        val ringColor: Int,
+        val textColor: Int,
+        val fillAlpha: Int,
+        val ringWidthDp: Float
+    )
+
+    companion object {
+        /**
+         * Maps enforcement risk score [0..100] to a continuous hue/saturation/opacity ramp:
+         * - 0–29:  Low (muted emerald, lower fill alpha)
+         * - 30–54: Moderate (warm amber, medium fill alpha)
+         * - 55–79: High (vivid orange-red, strong fill alpha)
+         * - 80+:   Critical (saturated crimson, peak fill alpha + thick ring)
+         */
+        fun computeVisualStyle(score: Int, isNight: Boolean): RiskVisualStyle {
+            val s = score.coerceIn(0, 100)
+            val norm = s / 100f
+
+            val hue = when {
+                s <= 30 -> lerp(148f, 64f, s / 30f)
+                s <= 60 -> lerp(64f, 28f, (s - 30f) / 30f)
+                else -> lerp(28f, 352f, (s - 60f) / 40f)
+            }.let { ((it % 360f) + 360f) % 360f }
+
+            val saturation = lerp(0.58f, 0.96f, norm)
+            val value = if (isNight) lerp(0.58f, 0.96f, norm) else lerp(0.52f, 0.88f, norm)
+            val fillAlpha = lerp(96f, 246f, norm).roundToInt().coerceIn(88, 250)
+            val ringAlpha = lerp(185f, 255f, norm).roundToInt().coerceIn(180, 255)
+
+            val baseRgb = Color.HSVToColor(floatArrayOf(hue, saturation, value))
+            val fillColor = Color.argb(
+                fillAlpha,
+                Color.red(baseRgb),
+                Color.green(baseRgb),
+                Color.blue(baseRgb)
+            )
+            val ringRgb = Color.HSVToColor(
+                floatArrayOf(hue, (saturation + 0.08f).coerceAtMost(1f), (value + 0.10f).coerceAtMost(1f))
+            )
+            val ringColor = Color.argb(
+                ringAlpha,
+                Color.red(ringRgb),
+                Color.green(ringRgb),
+                Color.blue(ringRgb)
+            )
+            val textColor = when {
+                s in 28..54 && !isNight -> Color.rgb(15, 23, 42)
+                s in 32..52 && isNight -> Color.rgb(15, 23, 42)
+                else -> Color.WHITE
+            }
+            val ringWidthDp = lerp(1.8f, 3.2f, norm)
+
+            return RiskVisualStyle(
+                clampedScore = s,
+                fillColor = fillColor,
+                ringColor = ringColor,
+                textColor = textColor,
+                fillAlpha = fillAlpha,
+                ringWidthDp = ringWidthDp
+            )
+        }
+
+        private fun lerp(start: Float, end: Float, t: Float): Float {
+            val f = t.coerceIn(0f, 1f)
+            return start + (end - start) * f
+        }
+    }
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(value: Float): Int = (value * density).roundToInt()
+
+    private var currentScore: Int = 0
+    private var currentIsNight: Boolean = true
+    private var currentMuted: Boolean = false
+    private var currentStyle: RiskVisualStyle = computeVisualStyle(0, true)
+    private var bottomBarCompactMode: Boolean = false
+
+    val displayedScore: Int get() = currentScore
+    val activeStyle: RiskVisualStyle get() = currentStyle
+    val isBottomBarCompactMode: Boolean get() = bottomBarCompactMode
+    val isMutedState: Boolean get() = currentMuted
+
+    private val basePlatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val scorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+    private val captionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    private val muteBadgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.rgb(220, 38, 38)
+    }
+    private val muteBadgeRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.rgb(254, 226, 226)
+        strokeWidth = 1.6f * density
+    }
+    private val muteIconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val muteSlashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.WHITE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 1.8f * density
+    }
+    private val speakerPath = android.graphics.Path()
+
+    init {
+        elevation = dp(6f).toFloat()
+        isClickable = true
+        contentDescription = "Enforcement Risk 0. Tap to mute alerts"
+    }
+
+    fun setBottomBarCompactMode(compact: Boolean) {
+        if (bottomBarCompactMode == compact) return
+        bottomBarCompactMode = compact
+        requestLayout()
+        invalidate()
+    }
+
+    fun updateRisk(score: Int, isNight: Boolean, isMuted: Boolean = currentMuted) {
+        val clamped = score.coerceIn(0, 100)
+        if (currentScore == clamped && currentIsNight == isNight && currentMuted == isMuted) return
+        currentScore = clamped
+        currentIsNight = isNight
+        currentMuted = isMuted
+        currentStyle = computeVisualStyle(clamped, isNight)
+        contentDescription = if (isMuted) {
+            "Enforcement Risk $clamped, muted. Tap to unmute alerts"
+        } else {
+            "Enforcement Risk $clamped. Tap to mute alerts"
+        }
+        invalidate()
+    }
+
+    fun updateMuted(isMuted: Boolean) {
+        if (currentMuted == isMuted) return
+        updateRisk(currentScore, currentIsNight, isMuted)
+    }
+
+    /**
+     * Generous driving-ergonomics touch hit test expanding 12dp beyond the visible circle bounds.
+     */
+    fun hitTest(screenX: Float, screenY: Float): Boolean {
+        if (visibility != View.VISIBLE) return false
+        val loc = IntArray(2)
+        getLocationInWindow(loc)
+        val pad = 12f * density
+        return screenX in (loc[0] - pad)..(loc[0] + width + pad) &&
+            screenY in (loc[1] - pad)..(loc[1] + height + pad)
+    }
+
+    internal fun hitTestLocal(localX: Float, localY: Float, padDp: Float = 12f): Boolean {
+        if (visibility != View.VISIBLE) return false
+        val pad = padDp * density
+        return localX in (left - pad)..(right + pad) &&
+            localY in (top - pad)..(bottom + pad)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val sizePx = dp(if (bottomBarCompactMode) 58f else 60f)
+        setMeasuredDimension(
+            resolveSize(sizePx, widthMeasureSpec),
+            resolveSize(sizePx, heightMeasureSpec)
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val strokePx = (if (currentMuted) 2.8f else currentStyle.ringWidthDp) * density
+        // Leave slight headroom so the top-right muted-speaker badge fits cleanly inside bounds
+        val inset = dp(3f).toFloat()
+        val radius = (minOf(w, h) * 0.5f - strokePx * 0.6f - inset).coerceAtLeast(4f)
+
+        // Opaque backing plate ensures readability over bright or detailed map tiles
+        basePlatePaint.color = if (currentIsNight) Color.argb(235, 11, 17, 30) else Color.argb(238, 30, 41, 59)
+        canvas.drawCircle(cx, cy, radius, basePlatePaint)
+
+        // Dim risk fill slightly when muted while keeping numeric score sharp & legible
+        fillPaint.color = if (currentMuted) {
+            Color.argb(
+                (currentStyle.fillAlpha * 0.55f).roundToInt().coerceIn(48, 160),
+                Color.red(currentStyle.fillColor),
+                Color.green(currentStyle.fillColor),
+                Color.blue(currentStyle.fillColor)
+            )
+        } else {
+            currentStyle.fillColor
+        }
+        canvas.drawCircle(cx, cy, radius, fillPaint)
+
+        ringPaint.color = if (currentMuted) Color.rgb(239, 68, 68) else currentStyle.ringColor
+        ringPaint.strokeWidth = strokePx
+        canvas.drawCircle(cx, cy, radius, ringPaint)
+
+        val effectiveTextColor = if (currentMuted) Color.WHITE else currentStyle.textColor
+        scorePaint.color = effectiveTextColor
+        scorePaint.textSize = (if (currentScore >= 100) 16.5f else 19f) * density
+        val scoreBaseline = cy + scorePaint.textSize * 0.14f
+        canvas.drawText(currentScore.toString(), cx, scoreBaseline, scorePaint)
+
+        captionPaint.color = if (currentMuted) {
+            Color.rgb(254, 202, 202)
+        } else {
+            Color.argb(
+                215,
+                Color.red(effectiveTextColor),
+                Color.green(effectiveTextColor),
+                Color.blue(effectiveTextColor)
+            )
+        }
+        captionPaint.textSize = 8f * density
+        canvas.drawText(if (currentMuted) "MUTED" else "RISK", cx, cy + radius * 0.68f, captionPaint)
+
+        // Distinct top-right muted-speaker badge when muted
+        if (currentMuted) {
+            val badgeR = (10.5f * density).coerceAtLeast(8f)
+            val bx = (cx + radius * 0.68f).coerceAtMost(w - badgeR - 1f)
+            val by = (cy - radius * 0.68f).coerceAtLeast(badgeR + 1f)
+            canvas.drawCircle(bx, by, badgeR, muteBadgeFillPaint)
+            canvas.drawCircle(bx, by, badgeR, muteBadgeRingPaint)
+
+            // Crisp mini speaker cone + diagonal mute slash inside badge
+            val s = badgeR * 0.58f
+            speakerPath.reset()
+            speakerPath.moveTo(bx - s * 0.72f, by - s * 0.34f)
+            speakerPath.lineTo(bx - s * 0.30f, by - s * 0.34f)
+            speakerPath.lineTo(bx + s * 0.24f, by - s * 0.78f)
+            speakerPath.lineTo(bx + s * 0.24f, by + s * 0.78f)
+            speakerPath.lineTo(bx - s * 0.30f, by + s * 0.34f)
+            speakerPath.lineTo(bx - s * 0.72f, by + s * 0.34f)
+            speakerPath.close()
+            canvas.drawPath(speakerPath, muteIconFillPaint)
+
+            canvas.drawLine(
+                bx - s * 0.85f,
+                by - s * 0.85f,
+                bx + s * 0.85f,
+                by + s * 0.85f,
+                muteSlashPaint
+            )
+        }
+    }
+}
+
+/**
+ * NY-calibrated traffic delay classification:
+ * - GREEN  (Normal):             0 to 3 minutes
+ * - YELLOW (Slight to Moderate): 4 to 10 minutes
+ * - RED    (Heavy):              11+ minutes
+ */
+enum class NyTrafficDelayLevel(val label: String) {
+    GREEN("Normal"),
+    YELLOW("Moderate"),
+    RED("Heavy")
+}
+
+/**
+ * Compact top-corner Traffic Status Box rendering a color-coded 3-lens traffic light icon
+ * with the rounded `+X min` delay counter directly beneath it using exact NY-calibrated thresholds.
+ */
+class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
+
+    companion object {
+        fun computeRoundedDelayMinutes(delaySeconds: Int): Int {
+            return ((delaySeconds.coerceAtLeast(0) + 30) / 60).coerceAtLeast(0)
+        }
+
+        fun classifyDelayMinutes(delayMinutes: Int): NyTrafficDelayLevel {
+            val mins = delayMinutes.coerceAtLeast(0)
+            return when {
+                mins >= 11 -> NyTrafficDelayLevel.RED
+                mins >= 4 -> NyTrafficDelayLevel.YELLOW
+                else -> NyTrafficDelayLevel.GREEN
+            }
+        }
+
+        fun classifyDelaySeconds(delaySeconds: Int): NyTrafficDelayLevel {
+            return classifyDelayMinutes(computeRoundedDelayMinutes(delaySeconds))
+        }
+
+        fun formatDelayCounter(delayMinutes: Int): String {
+            return "+${delayMinutes.coerceAtLeast(0)} min"
+        }
+    }
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(value: Float): Int = (value * density).roundToInt()
+
+    private val cardDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(13f).toFloat()
+    }
+    private val trafficLightIcon: TrafficLightIconView
+    private val delayTextView: TextView
+
+    private var lastDelayMinutes: Int = -1
+    private var lastIsNight: Boolean? = null
+    private var bottomBarCompactMode: Boolean = false
+
+    val displayedDelayText: String get() = delayTextView.text.toString()
+    val currentLevel: NyTrafficDelayLevel get() = trafficLightIcon.level
+    val isBottomBarCompactMode: Boolean get() = bottomBarCompactMode
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        minimumWidth = dp(64f)
+        setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+        elevation = dp(6f).toFloat()
+        background = cardDrawable
+
+        trafficLightIcon = TrafficLightIconView(context).apply {
+            layoutParams = LayoutParams(dp(22f), dp(38f))
+        }
+
+        delayTextView = TextView(context).apply {
+            text = "+0 min"
+            textSize = 13f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4f)
+            }
+        }
+
+        addView(trafficLightIcon)
+        addView(delayTextView)
+        updateTrafficDelay(delaySeconds = 0, isNight = true)
+    }
+
+    /**
+     * Configures the Traffic Light indicator as a sleek horizontal 56dp-tall pill aligned
+     * seamlessly alongside REPORT, MUTE, and the circular Risk badge in the bottom control bar.
+     */
+    fun setBottomBarCompactMode(compact: Boolean) {
+        if (bottomBarCompactMode == compact) return
+        bottomBarCompactMode = compact
+        if (compact) {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56f)
+            minimumWidth = dp(86f)
+            setPadding(dp(9f), dp(6f), dp(11f), dp(6f))
+            cardDrawable.cornerRadius = dp(16f).toFloat()
+            trafficLightIcon.layoutParams = LayoutParams(dp(18f), dp(36f)).apply {
+                marginEnd = dp(7f)
+            }
+            delayTextView.textSize = 14f
+            delayTextView.layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 0
+            }
+        } else {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            minimumHeight = 0
+            minimumWidth = dp(64f)
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            cardDrawable.cornerRadius = dp(13f).toFloat()
+            trafficLightIcon.layoutParams = LayoutParams(dp(22f), dp(38f))
+            delayTextView.textSize = 13f
+            delayTextView.layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4f)
+            }
+        }
+        requestLayout()
+    }
+
+    fun updateTrafficDelay(delaySeconds: Int, isNight: Boolean) {
+        val delayMin = computeRoundedDelayMinutes(delaySeconds)
+        if (lastDelayMinutes == delayMin && lastIsNight == isNight) return
+        lastDelayMinutes = delayMin
+        lastIsNight = isNight
+
+        val level = classifyDelayMinutes(delayMin)
+        val formatted = formatDelayCounter(delayMin)
+        delayTextView.text = formatted
+        trafficLightIcon.setState(level = level, isNight = isNight)
+        contentDescription = String.format(Locale.US, "Traffic %s %s delay", level.label, formatted)
+
+        val accentColor = when (level) {
+            NyTrafficDelayLevel.GREEN -> if (isNight) Color.rgb(34, 197, 94) else Color.rgb(21, 128, 61)
+            NyTrafficDelayLevel.YELLOW -> if (isNight) Color.rgb(250, 204, 21) else Color.rgb(180, 83, 9)
+            NyTrafficDelayLevel.RED -> if (isNight) Color.rgb(248, 113, 113) else Color.rgb(185, 28, 28)
+        }
+        val strokeColor = when (level) {
+            NyTrafficDelayLevel.GREEN -> Color.rgb(34, 197, 94)
+            NyTrafficDelayLevel.YELLOW -> Color.rgb(245, 158, 11)
+            NyTrafficDelayLevel.RED -> Color.rgb(239, 68, 68)
+        }
+
+        cardDrawable.setColor(if (isNight) Color.argb(236, 11, 17, 30) else Color.argb(246, 248, 250, 252))
+        cardDrawable.setStroke(dp(1.6f).coerceAtLeast(1), strokeColor)
+        delayTextView.setTextColor(accentColor)
+    }
+
+    internal class TrafficLightIconView(context: Context) : View(context) {
+        private val density = context.resources.displayMetrics.density
+        var level: NyTrafficDelayLevel = NyTrafficDelayLevel.GREEN
+            private set
+        private var isNight: Boolean = true
+
+        private val housingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.2f * density
+        }
+        private val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+        fun setState(level: NyTrafficDelayLevel, isNight: Boolean) {
+            if (this.level == level && this.isNight == isNight) return
+            this.level = level
+            this.isNight = isNight
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat().coerceAtLeast(1f)
+            val h = height.toFloat().coerceAtLeast(1f)
+            val pad = 1.5f * density
+            val corner = 6f * density
+
+            housingPaint.color = if (isNight) Color.rgb(22, 31, 48) else Color.rgb(30, 41, 59)
+            borderPaint.color = if (isNight) Color.argb(145, 148, 163, 184) else Color.argb(175, 71, 85, 105)
+            canvas.drawRoundRect(pad, pad, w - pad, h - pad, corner, corner, housingPaint)
+            canvas.drawRoundRect(pad, pad, w - pad, h - pad, corner, corner, borderPaint)
+
+            val cx = w * 0.5f
+            val r = (minOf(w - pad * 4f, (h - pad * 4f) / 3.4f) * 0.44f).coerceAtLeast(2.5f * density)
+            val redY = h * 0.22f
+            val yellowY = h * 0.50f
+            val greenY = h * 0.78f
+
+            drawLens(canvas, cx, redY, r, active = level == NyTrafficDelayLevel.RED, activeColor = Color.rgb(255, 59, 92))
+            drawLens(canvas, cx, yellowY, r, active = level == NyTrafficDelayLevel.YELLOW, activeColor = Color.rgb(250, 204, 21))
+            drawLens(canvas, cx, greenY, r, active = level == NyTrafficDelayLevel.GREEN, activeColor = Color.rgb(34, 197, 94))
+        }
+
+        private fun drawLens(canvas: Canvas, cx: Float, cy: Float, r: Float, active: Boolean, activeColor: Int) {
+            if (active) {
+                glowPaint.color = Color.argb(85, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
+                canvas.drawCircle(cx, cy, r * 1.42f, glowPaint)
+                lensPaint.color = activeColor
+            } else {
+                lensPaint.color = Color.argb(65, 148, 163, 184)
+            }
+            canvas.drawCircle(cx, cy, r, lensPaint)
+        }
+    }
+}

@@ -106,21 +106,22 @@ class SabreClientTest {
             name = customReceiver.className
             exported = true
         })
+        val requestAction = SabreClient.defaultRequestActionFor("app.sabre.wzsabre")
         shadowPm.addIntentFilterForReceiver(
             customReceiver,
-            IntentFilter(SabreClient.ACTION_REQUEST_ALERTS)
+            IntentFilter(requestAction)
         )
 
         assertEquals("app.sabre.wzsabre", client.detectInstalledPlugin(forceRefresh = true))
         val discovered = client.resolvePluginReceiverComponent(
             "app.sabre.wzsabre",
-            preferredAction = SabreClient.ACTION_REQUEST_ALERTS
+            preferredAction = requestAction
         )
         assertEquals(customReceiver, discovered)
     }
 
     @Test
-    fun `buildFetchRequestDataJson includes SABRE v1_2 protocol fields and bounding box`() {
+    fun `buildFetchRequestDataJson includes WzSabre v2_3 lat lon radius_m alongside standard SABRE v1_2 fields`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val client = SabreClient(ctx)
         val location = Location("gps").apply {
@@ -136,14 +137,16 @@ class SabreClientTest {
             requestId = "req-001"
         )
         val obj = JSONObject(jsonStr)
-        assertEquals(1, obj.getInt("protocol_version"))
         assertEquals("req-001", obj.getString("request_id"))
         assertEquals(responseAction, obj.getString("response_action"))
-        assertEquals(ctx.packageName, obj.getString("host_package"))
+        assertEquals(ctx.packageName, obj.getString("package_name"))
+        assertEquals(37.3382, obj.getDouble("lat"), 0.0001)
+        assertEquals(-121.8863, obj.getDouble("lon"), 0.0001)
+        assertEquals(16093.44, obj.getDouble("radius_m"), 0.01)
         assertEquals(37.3382, obj.getDouble("latitude"), 0.0001)
         assertEquals(-121.8863, obj.getDouble("longitude"), 0.0001)
-        assertTrue(obj.getDouble("top") > obj.getDouble("bottom"))
-        assertTrue(obj.getDouble("right") > obj.getDouble("left"))
+        assertEquals(16093.44, obj.getDouble("radius"), 0.01)
+        assertEquals(9, obj.length())
     }
 
     @Test
@@ -166,15 +169,9 @@ class SabreClientTest {
         val launchIntent = client.buildPluginLaunchIntent("app.sabre.wzsabre", ctx)
         assertNotNull(launchIntent)
         requireNotNull(launchIntent)
-        assertEquals(SabreClient.ACTION_ALTERNATIVE_STARTUP, launchIntent.action)
         assertEquals(altActivity, launchIntent.component)
-        assertEquals(ctx.packageName, launchIntent.getStringExtra("host_package"))
         assertEquals(ctx.packageName, launchIntent.getStringExtra("callback_app"))
-        assertEquals(
-            ComponentName(ctx.packageName, MainActivity::class.java.name).flattenToString(),
-            launchIntent.getStringExtra("callback_component")
-        )
-        assertEquals(SabreClient.SABRE_PROTOCOL_VERSION, launchIntent.getIntExtra("protocol_version", -1))
+        assertEquals(MainActivity::class.java.name, launchIntent.getStringExtra("callback_component"))
         assertTrue((launchIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
     }
 }

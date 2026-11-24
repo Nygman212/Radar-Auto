@@ -218,6 +218,10 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             sentFromPackage: String?,
             sentFromUid: Int
         ): ProcessOutcome {
+            // Log raw incoming broadcast immediately before sender verification, request_id checks,
+            // or JSON deserialization (deduplicated against unified dynamic receiver within 250ms).
+            SabreClient.logRawIncomingBroadcast(intent, context.packageName)
+
             val verification = verifyIncomingBroadcast(context, intent, sentFromPackage, sentFromUid)
             if (verification is SenderVerificationResult.Denied) {
                 Log.w(TAG, "Rejected SABRE broadcast: ${verification.reason}")
@@ -239,23 +243,46 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
 
             if (isHandshakeAction) {
                 val ackPayload = payload ?: "{}"
+                val errorMsg = SabreClient.extractErrorMessage(ackPayload)
                 SabreClient.notifyExternalHandshakeAck(ackPayload, verifiedSource)
-                RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)
-                RadarAppState.updateSabreDiagnostic("Plugin IPC ready ($verifiedSource)")
+                RadarAppState.updateSabreStatus(
+                    if (errorMsg == null) SabreStatus.PLUGIN_ACTIVE else SabreStatus.ERROR,
+                    verifiedSource
+                )
+                RadarAppState.updateSabreDiagnostic(
+                    if (errorMsg == null) "Plugin IPC ready ($verifiedSource)"
+                    else "Handshake error ($verifiedSource): $errorMsg"
+                )
                 RadarAppState.updateSabreIpcDiagnostics {
                     it.copy(
                         pluginPackage = verifiedSource,
-                        handshakeConfirmed = true,
-                        fallbackActive = false,
+                        handshakeConfirmed = errorMsg == null,
+                        lastErrorMessage = errorMsg,
                         lastResponseAtMs = System.currentTimeMillis(),
-                        lastSummary = "Handshake ACK received from $verifiedSource"
+                        lastSummary = if (errorMsg == null) {
+                            "Handshake ACK received from $verifiedSource"
+                        } else {
+                            "Handshake error: $errorMsg"
+                        }
                     )
                 }
-                RadarAppState.appendSabreIpcTrace(
-                    RadarAppState.SabreIpcDirection.RX,
-                    "Manifest RX Handshake ACK (${action.substringAfterLast('.')}) from $verifiedSource"
+                val preview = SabreClient.formatRawPayloadPreview(ackPayload, SabreClient.MAX_TRACE_PAYLOAD_CHARS)
+                if (!errorMsg.isNullOrBlank()) {
+                    RadarAppState.appendSabreIpcTrace(
+                        RadarAppState.SabreIpcDirection.WARN,
+                        "Manifest RX Handshake ACK ERROR (${action.substringAfterLast('.')}) from $verifiedSource | error_message=$errorMsg | data=$preview"
+                    )
+                } else {
+                    RadarAppState.appendSabreIpcTrace(
+                        RadarAppState.SabreIpcDirection.RX,
+                        "Manifest RX Handshake ACK (${action.substringAfterLast('.')}) from $verifiedSource | data=$preview"
+                    )
+                }
+                RadarAppState.appendLog(
+                    "SABRE RX",
+                    if (errorMsg == null) "Handshake confirmed by $verifiedSource" else "Handshake error from $verifiedSource: $errorMsg",
+                    isWarning = errorMsg != null
                 )
-                RadarAppState.appendLog("SABRE RX", "Handshake confirmed by $verifiedSource")
                 return ProcessOutcome(
                     accepted = true,
                     verifiedSource = verifiedSource,
@@ -290,16 +317,10 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
                         rejectionReason = "Invalid JSON syntax in SABRE broadcast"
                     )
                 }
-                val hasAlertCollection = rootObj.has("alerts") ||
-                    rootObj.has("items") ||
-                    rootObj.has("radar_alerts") ||
-                    rootObj.has("waze_alerts") ||
-                    (rootObj.optJSONArray("data") != null) ||
-                    (rootObj.optJSONObject("data")?.let {
-                        it.has("alerts") || it.has("items")
-                    } == true)
+                val hasAlertCollection = SabreClient.hasAlertCollection(rootObj)
+                val hasErrorMsg = !SabreClient.extractErrorMessage(trimmed).isNullOrBlank()
 
-                if (!hasAlertCollection &&
+                if (!hasAlertCollection && !hasErrorMsg &&
                     (rootObj.has("protocol_version") || rootObj.has("request_action") || rootObj.has("supported_sources"))
                 ) {
                     SabreClient.notifyExternalHandshakeAck(trimmed, verifiedSource)
@@ -307,7 +328,7 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
                     RadarAppState.updateSabreDiagnostic("Plugin IPC ready ($verifiedSource)")
                     RadarAppState.appendSabreIpcTrace(
                         RadarAppState.SabreIpcDirection.RX,
-                        "Manifest RX Discovery JSON from $verifiedSource"
+                        "Manifest RX Discovery JSON from $verifiedSource | data=${SabreClient.formatRawPayloadPreview(trimmed, SabreClient.MAX_TRACE_PAYLOAD_CHARS)}"
                     )
                     return ProcessOutcome(
                         accepted = true,
@@ -317,23 +338,99 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
                 }
             }
 
-            SabreClient.notifyExternalFetchPayload(trimmed)
-            val parsedAlerts = SabreClient.parseSabreJson(
+            val handledByActiveFetch = SabreClient.notifyExternalFetchPayload(trimmed, verifiedSource)
+            val envelope = SabreClient.parseFetchResponseEnvelope(
                 rawJson = trimmed,
                 source = "SABRE Plugin ($verifiedSource)"
             )
-            publishAlertsToState(context, verifiedSource, parsedAlerts)
+            if (!handledByActiveFetch) {
+                publishLateFetchPayload(context, verifiedSource, trimmed)
+            }
             return ProcessOutcome(
                 accepted = true,
                 verifiedSource = verifiedSource,
-                alertsParsed = parsedAlerts.size
+                alertsParsed = envelope.alerts.size
             )
+        }
+
+        /**
+         * Parses and publishes a FETCH response payload received outside an active wait window
+         * (e.g., a late WzSabre reply arriving after the 20s timeout or an unsolicited push).
+         */
+        internal fun publishLateFetchPayload(
+            context: Context,
+            verifiedSource: String,
+            rawPayload: String
+        ) {
+            val sourceLabel = "SABRE Plugin ($verifiedSource)"
+            val envelope = SabreClient.parseFetchResponseEnvelope(
+                rawJson = rawPayload,
+                source = sourceLabel
+            )
+            // Multi-batch late reply keyed strictly by request_id: reassemble without double-counting
+            if (!envelope.requestId.isNullOrBlank() && envelope.nBatches > 1) {
+                val assembled = SabreClient.lateBatchAssembler.acceptPayload(
+                    rawPayload = rawPayload,
+                    fallbackSource = sourceLabel,
+                    autoCreateOnUnknownRequestId = true
+                )
+                if (assembled != null) {
+                    val (acc, outcome) = assembled
+                    if (!outcome.isComplete) {
+                        RadarAppState.appendSabreIpcTrace(
+                            RadarAppState.SabreIpcDirection.RX,
+                            "Late multi-batch buffered [${outcome.receivedCount}/${outcome.expectedBatches}] for req=${envelope.requestId.take(8)} from $verifiedSource"
+                        )
+                        return
+                    }
+                    val snapshot = acc.currentSnapshot()
+                    if (!snapshot.errorMessage.isNullOrBlank() && snapshot.alerts.isEmpty()) {
+                        publishLateFetchError(verifiedSource, rawPayload, snapshot.errorMessage)
+                    } else {
+                        publishAlertsToState(context, verifiedSource, snapshot.alerts, rawPayload, snapshot.errorMessage)
+                    }
+                    return
+                }
+            }
+
+            if (!envelope.errorMessage.isNullOrBlank() && envelope.alerts.isEmpty()) {
+                publishLateFetchError(verifiedSource, rawPayload, envelope.errorMessage)
+            } else {
+                publishAlertsToState(context, verifiedSource, envelope.alerts, rawPayload, envelope.errorMessage)
+            }
+        }
+
+        private fun publishLateFetchError(
+            verifiedSource: String,
+            rawPayload: String,
+            errorMessage: String
+        ) {
+            val rawPreview = SabreClient.formatRawPayloadPreview(rawPayload, SabreClient.MAX_TRACE_PAYLOAD_CHARS)
+            RadarAppState.updateSabreStatus(SabreStatus.ERROR, verifiedSource)
+            RadarAppState.updateSabreDiagnostic("WZSabre error: $errorMessage")
+            RadarAppState.updateSabreIpcDiagnostics {
+                it.copy(
+                    pluginPackage = verifiedSource,
+                    handshakeConfirmed = SabreClient.isHandshakeCached(verifiedSource),
+                    consecutiveFetchTimeouts = 0,
+                    lastErrorMessage = errorMessage,
+                    lastResponseAtMs = System.currentTimeMillis(),
+                    lastSummary = "Plugin error_message: $errorMessage"
+                )
+            }
+            RadarAppState.appendSabreIpcTrace(
+                RadarAppState.SabreIpcDirection.WARN,
+                "RX FETCH ERROR from $verifiedSource | error_message=$errorMessage | data=$rawPreview"
+            )
+            RadarAppState.appendLog("SABRE RX", "Plugin error: $errorMessage", isWarning = true)
         }
 
         private fun publishAlertsToState(
             context: Context,
             verifiedSource: String,
-            alerts: List<RoadAlert>
+            alerts: List<RoadAlert>,
+            rawPayloadJson: String = "",
+            errorMessage: String? = null
         ) {
             val locationGranted = hasLocationPermission(context)
             val loc = if (locationGranted) RadarAppState.currentLocation.value else null
@@ -348,7 +445,7 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             }
 
             RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)
-            if (loc != null) {
+            if (loc != null && SabreClient.isValidGpsCoordinates(loc.latitude, loc.longitude)) {
                 val speedMps = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
                 val bearingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null
                 val filtered = AheadFilter.filterAheadPoints(
@@ -393,22 +490,37 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             RadarAppState.updateSabreIpcDiagnostics {
                 it.copy(
                     pluginPackage = verifiedSource,
-                    handshakeConfirmed = true,
-                    fallbackActive = false,
+                    handshakeConfirmed = SabreClient.isHandshakeCached(verifiedSource) || errorMessage.isNullOrBlank(),
+                    consecutiveFetchTimeouts = 0,
+                    lastErrorMessage = errorMessage,
                     lastResponseAtMs = System.currentTimeMillis(),
                     lastAlertCount = visibleAlerts.size,
-                    lastSummary = "Received ${visibleAlerts.size} alert(s) from $verifiedSource"
+                    lastSummary = if (!errorMessage.isNullOrBlank()) {
+                        "Plugin error_message: $errorMessage (${visibleAlerts.size} alert(s))"
+                    } else {
+                        "Received ${visibleAlerts.size} alert(s) from $verifiedSource"
+                    }
                 )
             }
+            val rawSuffix = if (rawPayloadJson.isNotBlank()) {
+                " | data=${SabreClient.formatRawPayloadPreview(rawPayloadJson, SabreClient.MAX_TRACE_PAYLOAD_CHARS)}"
+            } else {
+                ""
+            }
+            val errSuffix = if (!errorMessage.isNullOrBlank()) " | error_message=$errorMessage" else ""
             RadarAppState.appendSabreIpcTrace(
-                RadarAppState.SabreIpcDirection.RX,
-                "Manifest RX ${visibleAlerts.size} alert(s) from $verifiedSource"
+                if (!errorMessage.isNullOrBlank()) RadarAppState.SabreIpcDirection.WARN else RadarAppState.SabreIpcDirection.RX,
+                "Manifest RX ${visibleAlerts.size} alert(s) from $verifiedSource$errSuffix$rawSuffix"
             )
             RadarAppState.appendLog("SABRE RX", "Parsed ${visibleAlerts.size} alert(s) from $verifiedSource")
         }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        // Immediately log raw incoming broadcast before any action filter, verification,
+        // request_id matching, or JSON parsing so late/malformed replies are always visible.
+        SabreClient.logRawIncomingBroadcast(intent, context.packageName)
+
         val sentFromPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching { sentFromPackage }.getOrNull()
         } else {

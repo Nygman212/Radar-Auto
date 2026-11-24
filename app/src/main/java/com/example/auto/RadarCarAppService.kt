@@ -12,7 +12,14 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.example.service.RadarForegroundService
 import com.example.state.RadarAppState
+import com.example.state.RadarCommand
 import com.example.state.RouteDestination
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 internal sealed interface ParsedGeoNavigationTarget {
@@ -38,18 +45,30 @@ class RadarCarAppService : CarAppService() {
 
     override fun onCreateSession(): Session = object : Session() {
 
+        private var sessionScope: CoroutineScope? = null
+        private var commandJob: Job? = null
+
         init {
             lifecycle.addObserver(object : DefaultLifecycleObserver {
                 override fun onCreate(owner: LifecycleOwner) {
                     RadarAppState.onCarConnected()
-                    RadarAppState.onFinishCarAppRequested = {
-                        runCatching { carContext.finishCarApp() }
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                    sessionScope = scope
+                    commandJob = scope.launch {
+                        RadarAppState.commands.collect { cmd ->
+                            if (cmd is RadarCommand.FinishCarApp) {
+                                runCatching { carContext.finishCarApp() }
+                            }
+                        }
                     }
                     RadarAppState.appendLog("AUTO", "Android Auto session initialized")
                 }
 
                 override fun onDestroy(owner: LifecycleOwner) {
-                    RadarAppState.onFinishCarAppRequested = null
+                    commandJob?.cancel()
+                    commandJob = null
+                    sessionScope?.cancel()
+                    sessionScope = null
                     RadarAppState.appendLog("AUTO", "Android Auto session ended")
                     RadarAppState.onCarDisconnected()
                 }

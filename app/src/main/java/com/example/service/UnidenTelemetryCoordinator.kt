@@ -51,6 +51,7 @@ class UnidenTelemetryCoordinator(
     private val encounterTracker = AlertEncounterTracker()
     private val recentBogeyWindow = ArrayDeque<UnidenAlert>()
     private var lastAutoLockoutMuteAtMs: Long = 0L
+    private var lastGpsLossMuteTxAtMs: Long = 0L
     private var lastAutoThreatSummaryMs: Long = 0L
     private var lastLoggedBsmCount: Int = 0
     private var encounterFlushJob: Job? = null
@@ -70,36 +71,24 @@ class UnidenTelemetryCoordinator(
 
         RadarAppState.enforceMuteExpirations(nowMs)
 
-        // 1. Geofenced Auto-Mute Zone suppression for K, X, and geofenced MRCD (Ka/Laser/POP always protected)
-        if (alert != null && settings.autoLockoutsEnabled) {
-            val matchedZone = AutoMuteIntelligenceEngine.findMatchingRadarMuteZone(
-                alert = alert,
-                location = loc,
-                zones = cachedAutoMuteZones
-            )
-            if (matchedZone != null) {
-                if (!alert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
-                    lastAutoLockoutMuteAtMs = nowMs
-                    RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
-                    bleManager.sendMuteCommand()
-                    val dirNote = if (matchedZone.matchHeading && matchedZone.bearingDeg != null) {
-                        " [${AutoMuteIntelligenceEngine.formatCardinalHeading(matchedZone.bearingDeg)} ±${matchedZone.headingToleranceDeg.toInt()}°]"
-                    } else {
-                        ""
-                    }
-                    RadarAppState.appendLog(
-                        "AUTO-MUTE",
-                        "Ignored ${alert.band.displayName} in geofenced mute zone (${matchedZone.roadName.ifBlank { "Saved Zone" }}$dirNote)"
-                    )
-                }
-                if (RadarAppState.activeRadarAlert.value != null) {
-                    RadarAppState.updateActiveRadarAlert(null)
-                }
-                return
+        // 0. GPS-Loss Dead Zone / Parking Garage Mute (silences ALL radar bands until GPS lock recovers)
+        if (alert != null && RadarAppState.isGpsLossRadarMuteActive()) {
+            val zoneLabel = RadarAppState.gpsLossMuteState.value.matchedZoneLabel ?: "GPS Dead Zone"
+            if (!alert.isMuted && (nowMs - lastGpsLossMuteTxAtMs) > 10_000L) {
+                lastGpsLossMuteTxAtMs = nowMs
+                bleManager.sendMuteCommand()
+                RadarAppState.appendLog(
+                    "GPS-LOSS MUTE",
+                    "Muted ${alert.band.displayName} in $zoneLabel until GPS lock recovers"
+                )
             }
+            if (RadarAppState.activeRadarAlert.value != null) {
+                RadarAppState.updateActiveRadarAlert(null)
+            }
+            return
         }
 
-        // 2. K-Band Moving Blind Spot Monitor (BSM) Classifier (never suppresses Ka/Laser/MRCD/POP)
+        // 1. K-Band Moving Blind Spot Monitor (BSM) Classifier (never suppresses Ka/Laser/MRCD/POP)
         val bsmEval = if (alert != null) {
             controller.evaluateBsm(
                 alert = alert,
@@ -130,10 +119,61 @@ class UnidenTelemetryCoordinator(
             return
         }
 
+        // 2. Live Uniden R8 + WzSabre Police/Speed-Trap Cross-Correlation (0.5 mi, ±30° heading)
+        val candidateSabreAlerts = RadarAppState.filteredSabreAlerts.value.ifEmpty {
+            RadarAppState.rawSabreAlerts.value
+        }
+        val correlation = if (alert != null) {
+            RadarSignalIntelligence.correlateWithSabrePolice(
+                alert = alert,
+                isLikelyBsm = false,
+                carLocation = loc,
+                aheadSabreAlerts = candidateSabreAlerts
+            )
+        } else {
+            RadarSignalIntelligence.SabreCorrelationResult(isCorrelated = false)
+        }
+        val isCorrelatedThreat = correlation.isCorrelated
+        val effectiveAlert = if (alert != null && isCorrelatedThreat) {
+            alert.copy(isCorrelatedThreat = true)
+        } else {
+            alert
+        }
+
+        // 3. Geofenced Auto-Mute Zone suppression for K, X, and geofenced MRCD
+        // (Ka/Laser/POP and R8+WzSabre correlated threats bypass soft geofenced auto-mute)
+        if (effectiveAlert != null && settings.autoLockoutsEnabled && !isCorrelatedThreat) {
+            val matchedZone = AutoMuteIntelligenceEngine.findMatchingRadarMuteZone(
+                alert = effectiveAlert,
+                location = loc,
+                zones = cachedAutoMuteZones
+            )
+            if (matchedZone != null) {
+                if (!effectiveAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+                    lastAutoLockoutMuteAtMs = nowMs
+                    RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
+                    bleManager.sendMuteCommand()
+                    val dirNote = if (matchedZone.matchHeading && matchedZone.bearingDeg != null) {
+                        " [${AutoMuteIntelligenceEngine.formatCardinalHeading(matchedZone.bearingDeg)} ±${matchedZone.headingToleranceDeg.toInt()}°]"
+                    } else {
+                        ""
+                    }
+                    RadarAppState.appendLog(
+                        "AUTO-MUTE",
+                        "Ignored ${effectiveAlert.band.displayName} in geofenced mute zone (${matchedZone.roadName.ifBlank { "Saved Zone" }}$dirNote)"
+                    )
+                }
+                if (RadarAppState.activeRadarAlert.value != null) {
+                    RadarAppState.updateActiveRadarAlert(null)
+                }
+                return
+            }
+        }
+
         // Record non-BSM packets into AlertEncounterTracker
         val weakThreshold = settings.heatmapWeakSignalThresholdTen
         encounterTracker.onAlertPacket(
-            alert = alert,
+            alert = effectiveAlert,
             location = loc,
             speedMph = speedMph,
             speedLimitMph = speedLimit,
@@ -143,7 +183,7 @@ class UnidenTelemetryCoordinator(
             weakSignalThresholdTen = weakThreshold
         )?.let(onCompletedEncounter)
 
-        if (alert == null) {
+        if (effectiveAlert == null) {
             if (encounterFlushJob?.isActive != true) {
                 encounterFlushJob = scope.launch {
                     delay(2_500L)
@@ -161,55 +201,73 @@ class UnidenTelemetryCoordinator(
 
         val instantMuteActive = RadarAppState.isInstantMuteActive(nowMs)
         val manualMuted = RadarAppState.isManualMuteActive(nowMs)
-        val tapMuted = RadarAppState.isAlertMuted(alert.id, nowMs)
-        val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(alert.band)
-        if ((alert.isMuted || manualMuted || instantMuteActive || tapMuted) && !isProtectedBand) {
+        val tapMuted = RadarAppState.isAlertMuted(effectiveAlert.id, nowMs)
+        val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(effectiveAlert.band) || isCorrelatedThreat
+        if ((effectiveAlert.isMuted || manualMuted || instantMuteActive || tapMuted) && !isProtectedBand) {
             RadarAppState.updateActiveRadarAlert(null)
             return
         }
 
-        RadarAppState.updateActiveRadarAlert(alert)
+        RadarAppState.updateActiveRadarAlert(effectiveAlert)
 
         val prevAlert = recentBogeyWindow.lastOrNull()
         val isIoJump = prevAlert != null &&
-            prevAlert.band == alert.band &&
-            RadarSignalIntelligence.isInstantOnJump(prevAlert.signalBars, alert.signalBars, nowMs - prevAlert.timestampMs)
-        recentBogeyWindow.addLast(alert)
+            prevAlert.band == effectiveAlert.band &&
+            RadarSignalIntelligence.isInstantOnJump(prevAlert.signalBars, effectiveAlert.signalBars, nowMs - prevAlert.timestampMs)
+        recentBogeyWindow.addLast(effectiveAlert)
         while (recentBogeyWindow.size > 24 || (recentBogeyWindow.isNotEmpty() && nowMs - recentBogeyWindow.first().timestampMs > 8_000L)) {
             recentBogeyWindow.removeFirst()
         }
         val bogeyCount = RadarSignalIntelligence.countActiveBogeys(recentBogeyWindow.toList(), nowMs)
 
-        val suppression = LockoutEngine.evaluateSuppression(
-            alert = alert,
-            location = loc,
-            speedMph = speedMph,
-            speedLimitMph = speedLimit,
+        val suppression = if (isCorrelatedThreat) {
+            LockoutEngine.AudioSuppressionDecision(shouldMuteAudio = false, matchedLockout = null, reason = null)
+        } else {
+            LockoutEngine.evaluateSuppression(
+                alert = effectiveAlert,
+                location = loc,
+                speedMph = speedMph,
+                speedLimitMph = speedLimit,
+                settings = settings,
+                lockouts = cachedLockoutRules
+            )
+        }
+        val isInstantOn = isIoJump || effectiveAlert.band == RadarBand.POP
+        val lowLevelSilentReason = if (isCorrelatedThreat) {
+            null
+        } else {
+            LowLevelAlertPolicy.silentReasonForRadar(
+                alert = effectiveAlert,
+                settings = settings,
+                isInstantOn = isInstantOn
+            )
+        }
+        // Keep Rear Ka/Laser/MRCD/POP and correlated threats active; suppress Rear K/X chatter
+        val rearChatterMuted = if (isCorrelatedThreat) false else VoiceAlertPolicy.shouldSuppressRearRadarVoice(effectiveAlert)
+        val speedThresholdMuted = if (isCorrelatedThreat) {
+            false
+        } else {
+            VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
+                currentSpeedMph = speedMph,
+                speedLimitMph = speedLimit,
+                settings = settings
+            )
+        }
+        val underSpeedLimitMuted = AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
             settings = settings,
-            lockouts = cachedLockoutRules
-        )
-        val isInstantOn = isIoJump || alert.band == RadarBand.POP
-        val lowLevelSilentReason = LowLevelAlertPolicy.silentReasonForRadar(
-            alert = alert,
-            settings = settings,
-            isInstantOn = isInstantOn
-        )
-        // Keep Rear Ka/Laser/MRCD/POP voice active; suppress Rear K/X voice chatter
-        val rearChatterMuted = VoiceAlertPolicy.shouldSuppressRearRadarVoice(alert)
-        val speedThresholdMuted = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
             currentSpeedMph = speedMph,
-            speedLimitMph = speedLimit,
-            settings = settings
+            speedLimitMph = speedLimit
         )
         val effectiveSuppressionReason = when {
-            tapMuted -> "Muted (${RadarAppState.remainingAlertMuteSeconds(alert.id, nowMs)}s)"
+            tapMuted -> "Muted (${RadarAppState.remainingAlertMuteSeconds(effectiveAlert.id, nowMs)}s)"
             manualMuted -> {
                 val rem = RadarAppState.remainingManualMuteSeconds(nowMs)
                 if (rem > 0) "Muted (${rem}s)" else "Muted"
             }
             instantMuteActive -> "Instant Mute (${RadarAppState.remainingInstantMuteSeconds(nowMs)}s)"
+            underSpeedLimitMuted -> "Muted (<= ${speedLimit ?: 0} mph)"
             suppression.reason != null -> suppression.reason
-            rearChatterMuted -> "Rear ${alert.band.displayName} Filtered"
+            rearChatterMuted -> "Rear ${effectiveAlert.band.displayName} Filtered"
             speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(speedLimit, settings.speedThresholdMarginPercent)
             else -> lowLevelSilentReason
         }
@@ -217,10 +275,12 @@ class UnidenTelemetryCoordinator(
             !manualMuted &&
             !instantMuteActive &&
             !tapMuted &&
+            !underSpeedLimitMuted &&
             !suppression.shouldMuteAudio
         val muteAudio = manualMuted ||
             instantMuteActive ||
             tapMuted ||
+            underSpeedLimitMuted ||
             suppression.shouldMuteAudio ||
             rearChatterMuted ||
             speedThresholdMuted ||
@@ -233,58 +293,64 @@ class UnidenTelemetryCoordinator(
         )
         publishAutomationState()
 
-        if (suppression.matchedLockout != null && !alert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+        if (suppression.matchedLockout != null && !effectiveAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
             lastAutoLockoutMuteAtMs = nowMs
             RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
             bleManager.sendMuteCommand()
             RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${suppression.reason} (max 30s)")
         }
 
-        RadarAppState.updateActiveTrip(tripTracker.onRadarAlert(alert.id, alert.band))
+        RadarAppState.updateActiveTrip(tripTracker.onRadarAlert(effectiveAlert.id, effectiveAlert.band))
 
-        val barsText = "${alert.signalBars}/${alert.maxBars}"
-        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(alert.band, alert.frequencyGhz)
-        val title = "${alert.band.displayName} ${alert.formattedFrequency()} • ${alert.direction.displayName}"
+        val barsText = "${effectiveAlert.signalBars}/${effectiveAlert.maxBars}"
+        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(effectiveAlert.band, effectiveAlert.frequencyGhz)
+        val title = "${effectiveAlert.band.displayName} ${effectiveAlert.formattedFrequency()} • ${effectiveAlert.direction.displayName}"
         val subtitle = buildString {
             append("Signal $barsText")
             if (gunHint != null) append(" • $gunHint")
-            if (effectiveSuppressionReason != null) {
+            if (isCorrelatedThreat) {
+                val distMi = (correlation.distanceMeters ?: 0.0) / 1609.344
+                append(String.format(java.util.Locale.US, " • CONFIRMED (WzSabre %.2f mi)", distMi))
+            } else if (effectiveSuppressionReason != null) {
                 append(" • $effectiveSuppressionReason")
             } else {
-                append(if (alert.isMuted) " • Muted" else " • Active Threat")
+                append(if (effectiveAlert.isMuted) " • Muted" else " • Active Threat")
             }
         }
 
         val threatBanner = ThreatBanner(
-            id = alert.id,
+            id = effectiveAlert.id,
             title = title,
             subtitle = subtitle,
             isRadar = true,
-            isCritical = !muteAudio && (alert.signalBars >= 5 || alert.band == RadarBand.LASER || isInstantOn),
+            isCritical = !muteAudio && (isCorrelatedThreat || effectiveAlert.signalBars >= 5 || effectiveAlert.band == RadarBand.LASER || isInstantOn),
             isSilent = muteAudio,
-            radarBand = alert.band,
-            radarFrequencyGhz = alert.frequencyGhz,
-            radarSignalBars = alert.signalBars,
-            radarMaxBars = alert.maxBars,
-            radarDirection = alert.direction,
-            radarGunFamily = gunHint
+            radarBand = effectiveAlert.band,
+            radarFrequencyGhz = effectiveAlert.frequencyGhz,
+            radarSignalBars = effectiveAlert.signalBars,
+            radarMaxBars = effectiveAlert.maxBars,
+            radarDirection = effectiveAlert.direction,
+            radarGunFamily = gunHint,
+            isCorrelatedThreat = isCorrelatedThreat
         )
 
         if (!muteAudio) {
             RadarAppState.postThreatBanner(threatBanner)
-            if (audioManager.shouldAnnounceRadar(alert, nowMs)) {
-                audioManager.speakRadarAlert(alert, isInstantOn = isInstantOn)
-                RadarAppState.appendLog("R8 HIT", "$title ($barsText)", isWarning = true)
+            if (audioManager.shouldAnnounceRadar(effectiveAlert, nowMs)) {
+                // Uses existing band tone (no extra TTS phrase for correlated threats)
+                audioManager.speakRadarAlert(effectiveAlert, isInstantOn = isInstantOn)
+                val tag = if (isCorrelatedThreat) "CORRELATED" else "R8 HIT"
+                RadarAppState.appendLog(tag, "$title ($barsText)", isWarning = true)
             } else {
-                audioManager.maybePlayGeigerTick(alert, nowMs)
+                audioManager.maybePlayGeigerTick(effectiveAlert, nowMs)
             }
-        } else if (isSilentLowLevel || isProtectedBand || speedThresholdMuted || rearChatterMuted || tapMuted) {
+        } else if (isSilentLowLevel || isProtectedBand || speedThresholdMuted || underSpeedLimitMuted || rearChatterMuted || tapMuted) {
             RadarAppState.postThreatBanner(threatBanner)
         }
 
         if (!muteAudio &&
             UnidenThreatSummaryService.shouldAutoTrigger(
-                alert = alert,
+                alert = effectiveAlert,
                 nowMs = nowMs,
                 lastAutoTriggerMs = lastAutoThreatSummaryMs,
                 settings = settings

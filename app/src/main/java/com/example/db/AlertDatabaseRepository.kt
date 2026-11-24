@@ -346,6 +346,12 @@ class AlertDatabaseRepository(
         }
     }
 
+    suspend fun getRadarEncountersSince(cutoffMs: Long): List<AlertEncounter> {
+        return withContext(Dispatchers.IO) {
+            alertDao.getAlertsSince(cutoffMs).mapNotNull { it.toAlertEncounter() }
+        }
+    }
+
     suspend fun getAllZonesSnapshot(): List<AutoMuteZoneEntity> {
         return withContext(Dispatchers.IO) {
             zoneDao.getAllZones().also { cachedAutoMuteZones = it }

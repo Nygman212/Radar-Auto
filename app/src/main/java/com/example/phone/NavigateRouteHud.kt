@@ -532,10 +532,28 @@ internal fun ActiveRouteGuidanceCard(
                     bearingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble(),
                     roadName = currentRoadName ?: step.roadName
                 )
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val arrivalClockText = EtaStabilizer.formatArrivalClockTime(
+                    remainingSeconds = step.remainingSeconds,
+                    remainingMeters = step.remainingMeters,
+                    is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+                )
                 val stabilizedEtaText = EtaStabilizer.formatRemainingMinutes(
                     remainingSeconds = step.remainingSeconds,
                     remainingMeters = step.remainingMeters
                 )
+                val remainingMilesText = com.example.auto.TurnManeuverHudView.formatRemainingTripDistance(
+                    step.remainingMeters
+                )
+                val combinedEtaLabel = buildString {
+                    append(arrivalClockText)
+                    append(" • ")
+                    append(stabilizedEtaText)
+                    if (remainingMilesText.isNotBlank()) {
+                        append(" • ")
+                        append(remainingMilesText)
+                    }
+                }
                 val stepProgress = DirectionProgressFormatter.computeStepProgress(
                     remainingMeters = step.distanceMeters,
                     initialStepMeters = step.stepInitialDistanceMeters
@@ -565,11 +583,13 @@ internal fun ActiveRouteGuidanceCard(
                         modifier = Modifier.testTag("stabilized_eta_badge")
                     ) {
                         Text(
-                            text = "$stabilizedEtaText left",
+                            text = combinedEtaLabel,
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = tc.successAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }

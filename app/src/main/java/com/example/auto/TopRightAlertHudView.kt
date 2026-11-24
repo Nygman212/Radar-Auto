@@ -33,6 +33,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private fun dp(value: Float): Int = (value * density).roundToInt()
 
     private val badgeView: TextView
+    private val confirmedThreatBadgeView: TextView
     private val directionPillView: TextView
     private val muteHintView: TextView
     private val titleView: TextView
@@ -47,6 +48,12 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(7f).toFloat()
     }
+    private val confirmedThreatDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(7f).toFloat()
+        setColor(Color.rgb(220, 38, 38))
+        setStroke(dp(1.2f), Color.rgb(254, 205, 211))
+    }
     private val directionPillDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(7f).toFloat()
@@ -60,9 +67,12 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastIsCritical: Boolean = false
     private var lastIsSilent: Boolean = false
     private var lastIsRadar: Boolean = false
+    private var lastIsCorrelatedThreat: Boolean = false
     private var lastMutedSeconds: Int = 0
 
     val badgeText: String get() = badgeView.text.toString()
+    val confirmedThreatBadgeText: String get() = confirmedThreatBadgeView.text.toString()
+    val isShowingConfirmedThreat: Boolean get() = lastIsCorrelatedThreat && confirmedThreatBadgeView.visibility == View.VISIBLE
     val titleText: String get() = titleView.text.toString()
     val subtitleText: String get() = subtitleView.text.toString()
     val directionText: String get() = directionPillView.text.toString()
@@ -88,7 +98,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         badgeView = TextView(context).apply {
             text = "ALERT"
-            textSize = 11f
+            textSize = 12.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             letterSpacing = 0.06f
             setTextColor(Color.WHITE)
@@ -99,7 +109,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         directionPillView = TextView(context).apply {
             text = ""
-            textSize = 12f
+            textSize = 13f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             letterSpacing = 0.04f
             setTextColor(Color.WHITE)
@@ -117,11 +127,11 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         muteHintView = TextView(context).apply {
             text = "TAP TO MUTE"
-            textSize = 10f
+            textSize = 11.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             letterSpacing = 0.04f
             setTextColor(Color.WHITE)
-            setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
+            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
             background = muteHintDrawable
             maxLines = 1
             layoutParams = LayoutParams(
@@ -138,7 +148,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         titleView = TextView(context).apply {
             text = ""
-            textSize = 14f
+            textSize = 16f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -152,7 +162,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         subtitleView = TextView(context).apply {
             text = ""
-            textSize = 12f
+            textSize = 13.5f
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LayoutParams(
@@ -173,8 +183,27 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        confirmedThreatBadgeView = TextView(context).apply {
+            text = "CONFIRMED THREAT"
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            letterSpacing = 0.08f
+            setTextColor(Color.WHITE)
+            setPadding(dp(9f), dp(3f), dp(9f), dp(3f))
+            background = confirmedThreatDrawable
+            maxLines = 1
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(5f)
+            }
+        }
+
         background = cardBackgroundDrawable
         addView(topTagRow)
+        addView(confirmedThreatBadgeView)
         addView(titleView)
         addView(subtitleView)
         addView(signalBarStripView)
@@ -286,9 +315,12 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (subtitleView.text != banner.subtitle) subtitleView.text = banner.subtitle
         }
 
+        lastIsCorrelatedThreat = banner.isCorrelatedThreat
+        confirmedThreatBadgeView.visibility = if (banner.isCorrelatedThreat) View.VISIBLE else View.GONE
+
         applyStyling(
             isNight = isNight,
-            isCritical = banner.isCritical,
+            isCritical = banner.isCritical || banner.isCorrelatedThreat,
             isSilent = banner.isSilent || lastMutedSeconds > 0,
             isRadar = banner.isRadar
         )
@@ -325,16 +357,16 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         if (isRadar) {
             minimumWidth = dp(296f)
             setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
-            badgeView.textSize = 12f
-            titleView.textSize = 21f
-            subtitleView.textSize = 14f
+            badgeView.textSize = 13f
+            titleView.textSize = 22f
+            subtitleView.textSize = 15f
             subtitleView.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         } else {
-            minimumWidth = dp(220f)
-            setPadding(dp(12f), dp(8f), dp(14f), dp(8f))
-            badgeView.textSize = 10.5f
-            titleView.textSize = 14f
-            subtitleView.textSize = 12f
+            minimumWidth = dp(228f)
+            setPadding(dp(13f), dp(9f), dp(14f), dp(9f))
+            badgeView.textSize = 12f
+            titleView.textSize = 16f
+            subtitleView.textSize = 13.5f
             subtitleView.typeface = Typeface.DEFAULT
         }
 

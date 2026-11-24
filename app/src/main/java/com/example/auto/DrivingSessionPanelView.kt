@@ -4,24 +4,34 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.service.DirectionProgressFormatter
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveTripTelemetry
+import com.example.state.FreeDriveLocationInfo
+import com.example.state.GpsLossMuteState
+import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Compact Android Auto 'Driving Session' dashboard panel displayed on the main map screen.
+ * Expanded, high-glanceability Android Auto 'Driving Session' dashboard panel pinned inside
+ * the fixed top-right HUD stack.
  *
- * Shows live cumulative telemetry for the current drive:
- * - Total elapsed drive time (MM:SS or Xh YYm)
- * - Max speed reached (mph) & total distance (mi)
- * - Per-band radar alert frequency badges (Ka, K, Laser, X, and MRCD/POP when encountered)
- *   styled with solid high-contrast badges and pure white text when active.
+ * Includes:
+ * 1. Free-Drive Location Status Box (shown at the TOP when no active navigation destination is set):
+ *    current street name, city, state, and altitude.
+ * 2. Top-Right Summary Pill showing Average Speed (`AVG xx mph`) and, when enabled in Settings,
+ *    current altitude (`ALT x,xxx ft`) alongside average speed.
+ * 3. Cumulative stats row (TIME | AVG | MAX SPEED) + enlarged radar band badges (Ka, K, LSR, X, MRCD).
+ * 4. Optional GPS-Loss Garage Mute status / 1-tap Save & Mute banner.
+ * 5. Permanently positioned lower "Now Traveling" bar anchored inside this container so top-left
+ *    radar popups never shift it horizontally.
  */
 class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
@@ -43,6 +53,30 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             return if (rounded > 0) "$rounded mph" else "-- mph"
         }
 
+        fun formatAvgSpeed(avgSpeedMph: Double): String {
+            val rounded = avgSpeedMph.roundToInt()
+            return if (rounded > 0) "$rounded mph" else "-- mph"
+        }
+
+        fun formatAltitudeFeet(altitudeFeet: Int?): String {
+            if (altitudeFeet == null) return "-- ft"
+            val formatted = NumberFormat.getIntegerInstance(Locale.US).format(altitudeFeet)
+            return "$formatted ft"
+        }
+
+        fun formatStatusSummaryPill(
+            avgSpeedMph: Double,
+            altitudeFeet: Int?,
+            showAltitude: Boolean
+        ): String {
+            val avgPart = "AVG ${formatAvgSpeed(avgSpeedMph)}"
+            return if (showAltitude) {
+                "$avgPart • ALT ${formatAltitudeFeet(altitudeFeet)}"
+            } else {
+                avgPart
+            }
+        }
+
         fun formatDistance(distanceMiles: Double): String {
             return String.format(Locale.US, "%.1f mi", distanceMiles.coerceAtLeast(0.0))
         }
@@ -51,26 +85,61 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
 
+    // 1. Free-Drive Location Status Box (top of Driving Session when no route is active)
+    private val freeDriveLocationBox: LinearLayout
+    private val freeDriveStreetView: TextView
+    private val freeDriveCityStateView: TextView
+    private val freeDriveAltitudeView: TextView
+
+    // 2. Header Row + Top-Right Summary Pill
     private val headerDotView: View
     private val headerTitleView: TextView
     private val drivingModeBadgeView: TextView
     private val distanceView: TextView
+    private val statusSummaryPillView: TextView
 
+    // 3. Stats Row (TIME | AVG | MAX)
+    private val statsRow: LinearLayout
     private val timeLabelView: TextView
     private val timeValueView: TextView
+    private val avgLabelView: TextView
+    private val avgValueView: TextView
     private val maxLabelView: TextView
     private val maxValueView: TextView
     private val dividerView: View
 
+    // 4. Radar Band Frequency Badges
     private val kaBadgeView: TextView
     private val kBadgeView: TextView
     private val laserBadgeView: TextView
     private val xBadgeView: TextView
     private val mrcdBadgeView: TextView
 
+    // 5. GPS-Loss Garage Mute / 1-Tap Save Prompt Banner
+    private val gpsLossBannerView: TextView
+
+    // 6. Permanently positioned lower "Now Traveling" bar
+    private val nowTravelingBarView: TextView
+
     private val cardBackgroundDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(14f).toFloat()
+        cornerRadius = dp(15f).toFloat()
+    }
+    private val freeDriveBoxDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(10f).toFloat()
+    }
+    private val statusPillDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(8f).toFloat()
+    }
+    private val nowTravelingBarDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(9f).toFloat()
+    }
+    private val gpsLossBannerDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(9f).toFloat()
     }
     private val drivingModeBadgeDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -93,11 +162,28 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastMaxSpeedHigh: Boolean? = null
     private var lastDrivingMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY
     private var lastNowMs: Long = System.currentTimeMillis()
+    private var lastIsFreeDrive: Boolean = true
+    private var lastFreeDriveLocation: FreeDriveLocationInfo = FreeDriveLocationInfo()
+    private var lastShowAltitudeInPill: Boolean = false
+    private var lastBearingDeg: Double? = null
+    private var lastCurrentRoadName: String? = null
+    private var lastGpsLossState: GpsLossMuteState = GpsLossMuteState()
+    private var compactTopBarMode: Boolean = false
+    val isCompactTopBarMode: Boolean get() = compactTopBarMode
 
     val durationText: String get() = timeValueView.text.toString()
+    val avgSpeedText: String get() = avgValueView.text.toString()
     val maxSpeedText: String get() = maxValueView.text.toString()
     val distanceText: String get() = distanceView.text.toString()
     val drivingModeText: String get() = drivingModeBadgeView.text.toString()
+    val statusSummaryPillText: String get() = statusSummaryPillView.text.toString()
+    val nowTravelingBarText: String get() = nowTravelingBarView.text.toString()
+    val isFreeDriveBoxVisible: Boolean get() = freeDriveLocationBox.visibility == View.VISIBLE
+    val freeDriveStreetText: String get() = freeDriveStreetView.text.toString()
+    val freeDriveCityStateText: String get() = freeDriveCityStateView.text.toString()
+    val freeDriveAltitudeText: String get() = freeDriveAltitudeView.text.toString()
+    val isGpsLossBannerVisible: Boolean get() = gpsLossBannerView.visibility == View.VISIBLE
+    val gpsLossBannerText: String get() = gpsLossBannerView.text.toString()
     val kaBadgeText: String get() = kaBadgeView.text.toString()
     val kBadgeText: String get() = kBadgeView.text.toString()
     val laserBadgeText: String get() = laserBadgeView.text.toString()
@@ -106,10 +192,69 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
     init {
         orientation = VERTICAL
-        setPadding(dp(12f), dp(9f), dp(12f), dp(10f))
+        setPadding(dp(13f), dp(10f), dp(13f), dp(11f))
         elevation = dp(6f).toFloat()
 
-        // ── Header Row: live status dot + DRIVING SESSION + distance ──
+        // ── 1. Free-Drive Location Status Box (Top of Driving Session when no route active) ──
+        freeDriveStreetView = TextView(context).apply {
+            text = "Locating road..."
+            textSize = 17.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        val freeDriveMetaRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(3f)
+            }
+        }
+
+        freeDriveCityStateView = TextView(context).apply {
+            text = "GPS Searching..."
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        freeDriveAltitudeView = TextView(context).apply {
+            text = "ALT -- ft"
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8f)
+            }
+        }
+
+        freeDriveMetaRow.addView(freeDriveCityStateView)
+        freeDriveMetaRow.addView(freeDriveAltitudeView)
+
+        freeDriveLocationBox = LinearLayout(context).apply {
+            orientation = VERTICAL
+            background = freeDriveBoxDrawable
+            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8f)
+            }
+            addView(freeDriveStreetView)
+            addView(freeDriveMetaRow)
+        }
+
+        // ── 2. Header Row: live status dot + DRIVING SESSION + mode + distance ──
         val headerRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -120,7 +265,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
 
         headerDotView = View(context).apply {
-            layoutParams = LayoutParams(dp(7f), dp(7f)).apply {
+            layoutParams = LayoutParams(dp(8f), dp(8f)).apply {
                 marginEnd = dp(6f)
             }
             background = GradientDrawable().apply {
@@ -131,8 +276,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
         headerTitleView = TextView(context).apply {
             text = "DRIVING SESSION"
-            textSize = 10f
-            letterSpacing = 0.08f
+            textSize = 11.5f
+            letterSpacing = 0.06f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             maxLines = 1
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -140,12 +285,12 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
         drivingModeBadgeView = TextView(context).apply {
             text = "CITY"
-            textSize = 9.5f
-            letterSpacing = 0.06f
+            textSize = 11f
+            letterSpacing = 0.05f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
             setTextColor(Color.WHITE)
-            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
             background = drivingModeBadgeDrawable
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -157,7 +302,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
         distanceView = TextView(context).apply {
             text = "0.0 mi"
-            textSize = 11f
+            textSize = 12.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
             layoutParams = LayoutParams(
@@ -173,10 +318,15 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         headerRow.addView(drivingModeBadgeView)
         headerRow.addView(distanceView)
 
-        // ── Core Cumulative Stats Row: TIME | MAX SPEED ──
-        val statsRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // ── Top-Right Summary Pill: AVG Speed (+ optional ALT when toggled in Settings) ──
+        statusSummaryPillView = TextView(context).apply {
+            text = "AVG -- mph"
+            textSize = 13f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = statusPillDrawable
+            setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -185,33 +335,47 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
+        // ── 3. Core Cumulative Stats Row: TIME | AVG | MAX SPEED ──
+        statsRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(7f)
+            }
+        }
+
         timeLabelView = createStatLabel(context, "TIME")
         timeValueView = createStatValue(context, "00:00")
         val timeCol = LinearLayout(context).apply {
             orientation = VERTICAL
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(16f)
-            }
+            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addView(timeLabelView)
             addView(timeValueView)
+        }
+
+        avgLabelView = createStatLabel(context, "AVG SPEED")
+        avgValueView = createStatValue(context, "-- mph")
+        val avgCol = LinearLayout(context).apply {
+            orientation = VERTICAL
+            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(avgLabelView)
+            addView(avgValueView)
         }
 
         maxLabelView = createStatLabel(context, "MAX SPEED")
         maxValueView = createStatValue(context, "-- mph")
         val maxCol = LinearLayout(context).apply {
             orientation = VERTICAL
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addView(maxLabelView)
             addView(maxValueView)
         }
 
         statsRow.addView(timeCol)
+        statsRow.addView(avgCol)
         statsRow.addView(maxCol)
 
         dividerView = View(context).apply {
@@ -224,7 +388,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
-        // ── Radar Band Frequency Row: Ka, K, LSR, X, (+ MRCD when active) ──
+        // ── 4. Radar Band Frequency Row: Ka, K, LSR, X, (+ MRCD when active) ──
         val bandsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -249,6 +413,41 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         bandsRow.addView(xBadgeView)
         bandsRow.addView(mrcdBadgeView)
 
+        // ── 5. GPS-Loss Garage Mute / 1-Tap Save Banner ──
+        gpsLossBannerView = TextView(context).apply {
+            text = ""
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            background = gpsLossBannerDrawable
+            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(7f)
+            }
+        }
+
+        // ── 6. Fixed lower "Now Traveling" bar (never shifts when top-left radar pops up) ──
+        nowTravelingBarView = TextView(context).apply {
+            text = "Now traveling"
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = nowTravelingBarDrawable
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8f)
+            }
+        }
+
         kaBadgeView.background = kaBadgeDrawable
         kBadgeView.background = kBadgeDrawable
         laserBadgeView.background = laserBadgeDrawable
@@ -256,19 +455,116 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         mrcdBadgeView.background = mrcdBadgeDrawable
         background = cardBackgroundDrawable
 
+        addView(freeDriveLocationBox)
         addView(headerRow)
+        addView(statusSummaryPillView)
         addView(statsRow)
         addView(dividerView)
         addView(bandsRow)
+        addView(gpsLossBannerView)
+        addView(nowTravelingBarView)
 
-        applyThemeAndValues(ActiveTripTelemetry(), isNight = true, nowMs = lastNowMs)
+        applyThemeAndValues(
+            trip = ActiveTripTelemetry(),
+            isNight = true,
+            nowMs = lastNowMs,
+            drivingMode = DrivingEnvironmentMode.CITY,
+            isFreeDrive = true,
+            freeDriveLocation = FreeDriveLocationInfo(),
+            showAltitudeInStatusPill = false,
+            bearingDeg = null,
+            currentRoadName = null,
+            gpsLossMuteState = GpsLossMuteState()
+        )
+    }
+
+    /**
+     * Switches the Driving Session card into a slim horizontal top-bar layout so it sits cleanly
+     * side-by-side next to [TurnManeuverHudView] across the full width of the portrait display
+     * without extending down into the center of the map.
+     */
+    fun setCompactTopBarMode(compact: Boolean) {
+        if (compactTopBarMode == compact) return
+        compactTopBarMode = compact
+        if (compact) {
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            freeDriveLocationBox.setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(4f)
+            freeDriveStreetView.textSize = 14.5f
+            freeDriveCityStateView.textSize = 11.5f
+            freeDriveAltitudeView.textSize = 11.5f
+
+            headerTitleView.text = "SESSION"
+            headerTitleView.textSize = 10.5f
+            drivingModeBadgeView.textSize = 10f
+            drivingModeBadgeView.setPadding(dp(5f), dp(2f), dp(5f), dp(2f))
+            distanceView.textSize = 11.5f
+
+            statusSummaryPillView.visibility = View.GONE
+            nowTravelingBarView.visibility = View.GONE
+
+            (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(4f)
+            timeLabelView.textSize = 9.5f
+            avgLabelView.textSize = 9.5f
+            maxLabelView.textSize = 9.5f
+            avgLabelView.text = "AVG"
+            maxLabelView.text = "MAX"
+            timeValueView.textSize = 14.5f
+            avgValueView.textSize = 14.5f
+            maxValueView.textSize = 14.5f
+
+            (dividerView.layoutParams as? LayoutParams)?.apply {
+                topMargin = dp(4f)
+                bottomMargin = dp(4f)
+            }
+            listOf(kaBadgeView, kBadgeView, laserBadgeView, xBadgeView, mrcdBadgeView).forEach { badge ->
+                badge.textSize = 11f
+                badge.setPadding(dp(6f), dp(2.5f), dp(6f), dp(2.5f))
+            }
+        } else {
+            setPadding(dp(13f), dp(10f), dp(13f), dp(11f))
+            freeDriveLocationBox.setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(8f)
+            freeDriveStreetView.textSize = 17.5f
+            freeDriveCityStateView.textSize = 13.5f
+            freeDriveAltitudeView.textSize = 13.5f
+
+            headerTitleView.text = "DRIVING SESSION"
+            headerTitleView.textSize = 11.5f
+            drivingModeBadgeView.textSize = 11f
+            drivingModeBadgeView.setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
+            distanceView.textSize = 12.5f
+
+            statusSummaryPillView.visibility = View.VISIBLE
+            nowTravelingBarView.visibility = View.VISIBLE
+
+            (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(7f)
+            timeLabelView.textSize = 11f
+            avgLabelView.textSize = 11f
+            maxLabelView.textSize = 11f
+            avgLabelView.text = "AVG SPEED"
+            maxLabelView.text = "MAX SPEED"
+            timeValueView.textSize = 17.5f
+            avgValueView.textSize = 17.5f
+            maxValueView.textSize = 17.5f
+
+            (dividerView.layoutParams as? LayoutParams)?.apply {
+                topMargin = dp(7f)
+                bottomMargin = dp(7f)
+            }
+            listOf(kaBadgeView, kBadgeView, laserBadgeView, xBadgeView, mrcdBadgeView).forEach { badge ->
+                badge.textSize = 12.5f
+                badge.setPadding(dp(8f), dp(3.5f), dp(8f), dp(3.5f))
+            }
+        }
+        requestLayout()
     }
 
     private fun createStatLabel(context: Context, title: String): TextView {
         return TextView(context).apply {
             text = title
-            textSize = 9.5f
-            letterSpacing = 0.06f
+            textSize = 11f
+            letterSpacing = 0.05f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             maxLines = 1
         }
@@ -277,7 +573,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private fun createStatValue(context: Context, initial: String): TextView {
         return TextView(context).apply {
             text = initial
-            textSize = 16f
+            textSize = 17.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
         }
@@ -286,11 +582,11 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private fun createBandBadge(context: Context, initial: String, endMarginDp: Float): TextView {
         return TextView(context).apply {
             text = initial
-            textSize = 11f
+            textSize = 12.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
             gravity = Gravity.CENTER
-            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
+            setPadding(dp(8f), dp(3.5f), dp(8f), dp(3.5f))
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -302,30 +598,84 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
     }
 
+    /**
+     * Hit-tests whether a screen-space tap landed on the GPS-Loss 1-tap Save & Mute prompt banner.
+     */
+    fun hitTestGpsLossSaveBanner(screenX: Float, screenY: Float): Boolean {
+        if (gpsLossBannerView.visibility != View.VISIBLE || !lastGpsLossState.shouldPromptSaveZone) {
+            return false
+        }
+        val loc = IntArray(2)
+        gpsLossBannerView.getLocationInWindow(loc)
+        val pad = 10f * density
+        return screenX in (loc[0] - pad)..(loc[0] + gpsLossBannerView.width + pad) &&
+            screenY in (loc[1] - pad)..(loc[1] + gpsLossBannerView.height + pad)
+    }
+
     fun updateSession(
         trip: ActiveTripTelemetry,
         isNight: Boolean,
         nowMs: Long = System.currentTimeMillis(),
-        drivingMode: DrivingEnvironmentMode = lastDrivingMode
+        drivingMode: DrivingEnvironmentMode = lastDrivingMode,
+        isFreeDrive: Boolean = lastIsFreeDrive,
+        freeDriveLocation: FreeDriveLocationInfo = lastFreeDriveLocation,
+        showAltitudeInStatusPill: Boolean = lastShowAltitudeInPill,
+        bearingDeg: Double? = lastBearingDeg,
+        currentRoadName: String? = lastCurrentRoadName,
+        gpsLossMuteState: GpsLossMuteState = lastGpsLossState
     ) {
         lastTrip = trip
         lastIsNight = isNight
         lastNowMs = nowMs
         lastDrivingMode = drivingMode
-        applyThemeAndValues(trip, isNight, nowMs, drivingMode)
+        lastIsFreeDrive = isFreeDrive
+        lastFreeDriveLocation = freeDriveLocation
+        lastShowAltitudeInPill = showAltitudeInStatusPill
+        lastBearingDeg = bearingDeg
+        lastCurrentRoadName = currentRoadName
+        lastGpsLossState = gpsLossMuteState
+        applyThemeAndValues(
+            trip = trip,
+            isNight = isNight,
+            nowMs = nowMs,
+            drivingMode = drivingMode,
+            isFreeDrive = isFreeDrive,
+            freeDriveLocation = freeDriveLocation,
+            showAltitudeInStatusPill = showAltitudeInStatusPill,
+            bearingDeg = bearingDeg,
+            currentRoadName = currentRoadName,
+            gpsLossMuteState = gpsLossMuteState
+        )
     }
 
     fun refreshTheme(isNight: Boolean) {
         if (lastIsNight == isNight) return
         lastIsNight = isNight
-        applyThemeAndValues(lastTrip, isNight, lastNowMs, lastDrivingMode)
+        applyThemeAndValues(
+            trip = lastTrip,
+            isNight = isNight,
+            nowMs = lastNowMs,
+            drivingMode = lastDrivingMode,
+            isFreeDrive = lastIsFreeDrive,
+            freeDriveLocation = lastFreeDriveLocation,
+            showAltitudeInStatusPill = lastShowAltitudeInPill,
+            bearingDeg = lastBearingDeg,
+            currentRoadName = lastCurrentRoadName,
+            gpsLossMuteState = lastGpsLossState
+        )
     }
 
     private fun applyThemeAndValues(
         trip: ActiveTripTelemetry,
         isNight: Boolean,
         nowMs: Long,
-        drivingMode: DrivingEnvironmentMode = lastDrivingMode
+        drivingMode: DrivingEnvironmentMode,
+        isFreeDrive: Boolean,
+        freeDriveLocation: FreeDriveLocationInfo,
+        showAltitudeInStatusPill: Boolean,
+        bearingDeg: Double?,
+        currentRoadName: String?,
+        gpsLossMuteState: GpsLossMuteState
     ) {
         val modeCode = drivingMode.shortCode
         if (drivingModeBadgeView.text != modeCode) {
@@ -333,9 +683,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
         drivingModeBadgeDrawable.setColor(
             if (drivingMode == DrivingEnvironmentMode.HIGHWAY) {
-                Color.rgb(3, 105, 161) // Deep Highway Blue
+                Color.rgb(3, 105, 161)
             } else {
-                Color.rgb(6, 95, 70) // Deep City Emerald
+                Color.rgb(6, 95, 70)
             }
         )
 
@@ -343,12 +693,30 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         if (themeChanged) {
             lastStyledIsNight = isNight
             if (isNight) {
-                cardBackgroundDrawable.setColor(Color.argb(224, 11, 17, 30))
-                cardBackgroundDrawable.setStroke(dp(1.2f).coerceAtLeast(1), Color.argb(175, 0, 229, 255))
+                cardBackgroundDrawable.setColor(Color.argb(230, 11, 17, 30))
+                cardBackgroundDrawable.setStroke(dp(1.3f).coerceAtLeast(1), Color.argb(180, 0, 229, 255))
+                freeDriveBoxDrawable.setColor(Color.argb(215, 20, 32, 52))
+                freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(120, 56, 189, 248))
+                statusPillDrawable.setColor(Color.argb(200, 18, 30, 48))
+                statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(115, 0, 229, 255))
+                nowTravelingBarDrawable.setColor(Color.argb(210, 15, 25, 42))
+                nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(120, 56, 189, 248))
             } else {
-                cardBackgroundDrawable.setColor(Color.argb(238, 241, 245, 249))
-                cardBackgroundDrawable.setStroke(dp(1.2f).coerceAtLeast(1), Color.argb(185, 15, 23, 42))
+                cardBackgroundDrawable.setColor(Color.argb(242, 241, 245, 249))
+                cardBackgroundDrawable.setStroke(dp(1.3f).coerceAtLeast(1), Color.argb(185, 15, 23, 42))
+                freeDriveBoxDrawable.setColor(Color.argb(235, 226, 232, 240))
+                freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(110, 3, 105, 161))
+                statusPillDrawable.setColor(Color.argb(230, 226, 232, 240))
+                statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(110, 15, 23, 42))
+                nowTravelingBarDrawable.setColor(Color.argb(235, 226, 232, 240))
+                nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(115, 3, 105, 161))
             }
+
+            freeDriveStreetView.setTextColor(if (isNight) Color.WHITE else Color.rgb(15, 23, 42))
+            freeDriveCityStateView.setTextColor(if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85))
+            freeDriveAltitudeView.setTextColor(if (isNight) Color.rgb(110, 231, 183) else Color.rgb(4, 120, 87))
+            statusSummaryPillView.setTextColor(if (isNight) Color.rgb(224, 242, 254) else Color.rgb(15, 23, 42))
+            nowTravelingBarView.setTextColor(if (isNight) Color.rgb(125, 211, 252) else Color.rgb(3, 105, 161))
 
             headerTitleView.setTextColor(
                 if (isNight) Color.rgb(0, 229, 255) else Color.rgb(3, 105, 161)
@@ -359,11 +727,45 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             val labelColor = if (isNight) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
             val primaryValueColor = if (isNight) Color.WHITE else Color.rgb(15, 23, 42)
             timeLabelView.setTextColor(labelColor)
+            avgLabelView.setTextColor(labelColor)
             maxLabelView.setTextColor(labelColor)
             timeValueView.setTextColor(primaryValueColor)
+            avgValueView.setTextColor(if (isNight) Color.rgb(125, 211, 252) else Color.rgb(3, 105, 161))
             dividerView.setBackgroundColor(
-                if (isNight) Color.argb(60, 148, 163, 184) else Color.argb(55, 15, 23, 42)
+                if (isNight) Color.argb(65, 148, 163, 184) else Color.argb(60, 15, 23, 42)
             )
+        }
+
+        // Free-Drive Location Status Box (shown when no destination is set)
+        if (isFreeDrive) {
+            if (freeDriveLocationBox.visibility != View.VISIBLE) {
+                freeDriveLocationBox.visibility = View.VISIBLE
+            }
+            val streetDisplay = freeDriveLocation.streetName.ifBlank {
+                currentRoadName?.takeIf { it.isNotBlank() } ?: "Free Drive"
+            }
+            val cityStateDisplay = listOf(freeDriveLocation.city, freeDriveLocation.state)
+                .filter { it.isNotBlank() }
+                .joinToString(", ")
+                .ifBlank { "Locating city & state..." }
+            val altDisplay = "ALT ${formatAltitudeFeet(freeDriveLocation.altitudeFeet)}"
+
+            if (freeDriveStreetView.text != streetDisplay) freeDriveStreetView.text = streetDisplay
+            if (freeDriveCityStateView.text != cityStateDisplay) freeDriveCityStateView.text = cityStateDisplay
+            if (freeDriveAltitudeView.text != altDisplay) freeDriveAltitudeView.text = altDisplay
+        } else if (freeDriveLocationBox.visibility != View.GONE) {
+            freeDriveLocationBox.visibility = View.GONE
+        }
+
+        // Top-Right Summary Pill: Average Speed (+ optional Altitude)
+        val avgMph = trip.averageSpeedMph
+        val nextSummaryPill = formatStatusSummaryPill(
+            avgSpeedMph = avgMph,
+            altitudeFeet = freeDriveLocation.altitudeFeet,
+            showAltitude = showAltitudeInStatusPill
+        )
+        if (statusSummaryPillView.text != nextSummaryPill) {
+            statusSummaryPillView.text = nextSummaryPill
         }
 
         val isHighSpeed = trip.maxSpeedMph >= 85.0
@@ -383,6 +785,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         if (distanceView.text != nextDist) distanceView.text = nextDist
         val nextDuration = formatSessionDuration(trip.elapsedMs(nowMs))
         if (timeValueView.text != nextDuration) timeValueView.text = nextDuration
+        val nextAvg = formatAvgSpeed(avgMph)
+        if (avgValueView.text != nextAvg) avgValueView.text = nextAvg
         val nextMax = formatMaxSpeed(trip.maxSpeedMph)
         if (maxValueView.text != nextMax) maxValueView.text = nextMax
 
@@ -392,58 +796,52 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         val x = trip.xBandCount
         val mrcd = trip.mrcdPopCount
 
-        styleBandBadge(
-            view = kaBadgeView,
-            drawable = kaBadgeDrawable,
-            text = "Ka $ka",
-            count = ka,
-            activeBgColor = Color.rgb(217, 45, 66), // Solid Crimson
-            isNight = isNight
-        )
-        styleBandBadge(
-            view = kBadgeView,
-            drawable = kBadgeDrawable,
-            text = "K $k",
-            count = k,
-            activeBgColor = Color.rgb(194, 94, 0), // Solid High-Contrast Amber
-            isNight = isNight
-        )
-        styleBandBadge(
-            view = laserBadgeView,
-            drawable = laserBadgeDrawable,
-            text = "LSR $laser",
-            count = laser,
-            activeBgColor = Color.rgb(185, 28, 28), // Solid Deep Red
-            isNight = isNight
-        )
-        styleBandBadge(
-            view = xBadgeView,
-            drawable = xBadgeDrawable,
-            text = "X $x",
-            count = x,
-            activeBgColor = Color.rgb(3, 105, 161), // Solid Deep Blue
-            isNight = isNight
-        )
+        styleBandBadge(kaBadgeView, kaBadgeDrawable, "Ka $ka", ka, Color.rgb(217, 45, 66), isNight)
+        styleBandBadge(kBadgeView, kBadgeDrawable, "K $k", k, Color.rgb(194, 94, 0), isNight)
+        styleBandBadge(laserBadgeView, laserBadgeDrawable, "LSR $laser", laser, Color.rgb(185, 28, 28), isNight)
+        styleBandBadge(xBadgeView, xBadgeDrawable, "X $x", x, Color.rgb(3, 105, 161), isNight)
 
         if (mrcd > 0) {
-            if (mrcdBadgeView.visibility != View.VISIBLE) {
-                mrcdBadgeView.visibility = View.VISIBLE
-            }
-            styleBandBadge(
-                view = mrcdBadgeView,
-                drawable = mrcdBadgeDrawable,
-                text = "MRCD $mrcd",
-                count = mrcd,
-                activeBgColor = Color.rgb(180, 83, 9), // Solid Amber
-                isNight = isNight
-            )
+            if (mrcdBadgeView.visibility != View.VISIBLE) mrcdBadgeView.visibility = View.VISIBLE
+            styleBandBadge(mrcdBadgeView, mrcdBadgeDrawable, "MRCD $mrcd", mrcd, Color.rgb(180, 83, 9), isNight)
         } else {
-            if (mrcdBadgeView.visibility != View.GONE) {
-                mrcdBadgeView.visibility = View.GONE
+            if (mrcdBadgeView.visibility != View.GONE) mrcdBadgeView.visibility = View.GONE
+            if (mrcdBadgeView.text != "MRCD 0") mrcdBadgeView.text = "MRCD 0"
+        }
+
+        // GPS-Loss Garage Mute Status / Prompt Banner
+        when {
+            gpsLossMuteState.isMutedForGpsLoss -> {
+                val label = gpsLossMuteState.matchedZoneLabel ?: "Garage Dead Zone"
+                val text = "GARAGE MUTE ON ($label) • Waiting for GPS"
+                if (gpsLossBannerView.text != text) gpsLossBannerView.text = text
+                gpsLossBannerView.setTextColor(Color.WHITE)
+                gpsLossBannerDrawable.setColor(Color.rgb(6, 95, 70))
+                gpsLossBannerDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(52, 211, 153))
+                if (gpsLossBannerView.visibility != View.VISIBLE) gpsLossBannerView.visibility = View.VISIBLE
             }
-            if (mrcdBadgeView.text != "MRCD 0") {
-                mrcdBadgeView.text = "MRCD 0"
+            gpsLossMuteState.shouldPromptSaveZone -> {
+                val text = "GPS SIGNAL LOST • Tap to Mute & Save Garage Zone"
+                if (gpsLossBannerView.text != text) gpsLossBannerView.text = text
+                gpsLossBannerView.setTextColor(Color.WHITE)
+                gpsLossBannerDrawable.setColor(Color.rgb(194, 94, 0))
+                gpsLossBannerDrawable.setStroke(dp(1.2f).coerceAtLeast(1), Color.rgb(253, 224, 71))
+                if (gpsLossBannerView.visibility != View.VISIBLE) gpsLossBannerView.visibility = View.VISIBLE
             }
+            else -> {
+                if (gpsLossBannerView.visibility != View.GONE) gpsLossBannerView.visibility = View.GONE
+            }
+        }
+
+        // Permanently positioned lower "Now Traveling" bar
+        val effectiveRoad = currentRoadName?.takeIf { it.isNotBlank() }
+            ?: freeDriveLocation.streetName.takeIf { it.isNotBlank() }
+        val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(
+            bearingDeg = bearingDeg,
+            roadName = effectiveRoad
+        )
+        if (nowTravelingBarView.text != nextNowTraveling) {
+            nowTravelingBarView.text = nextNowTraveling
         }
     }
 

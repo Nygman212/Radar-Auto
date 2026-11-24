@@ -24,13 +24,19 @@ import com.example.state.LatLngPoint
 import com.example.state.NavStepPreview
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarCommand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
 import com.example.state.RouteDestination
 import com.example.state.ThreatBanner
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,7 +69,6 @@ class V10DrivingFeaturesTest {
     @After
     fun tearDown() {
         NavigatorHolder.stopGuidance()
-        RadarAppState.onSpeakTtsRequested = null
         RadarAppState.resetSessionLifecycleForTest()
         RadarAppState.updateFavoriteDestinations(emptyList())
         Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -202,7 +207,12 @@ class V10DrivingFeaturesTest {
     @Test
     fun `NavigatorHolder keeps location tracking and preview alive silently without Recalculating route TTS`() {
         val spokenMessages = mutableListOf<String>()
-        RadarAppState.onSpeakTtsRequested = { msg, _ -> spokenMessages.add(msg) }
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val collectJob = collectorScope.launch {
+            RadarAppState.commands.collect { cmd ->
+                if (cmd is RadarCommand.SpeakTts) spokenMessages.add(cmd.message)
+            }
+        }
         try {
             NavigatorHolder.initializeInBackground(context.applicationContext as Application)
             val destination = RouteDestination("dest_1", "Downtown LA", "100 Main St", 34.0800, -118.2400)
@@ -258,7 +268,8 @@ class V10DrivingFeaturesTest {
                 afterContinue!!.remainingMeters < beforeRemaining
             )
         } finally {
-            RadarAppState.onSpeakTtsRequested = null
+            collectJob.cancel()
+            collectorScope.cancel()
         }
     }
 
@@ -448,7 +459,7 @@ class V10DrivingFeaturesTest {
         assertNull(MapsConfig.sanitizeApiKey("YOUR_TOMTOM_API_KEY"))
         assertEquals("live_key_123", MapsConfig.sanitizeApiKey(" live_key_123 "))
 
-        // Verify Android Auto NavigationTemplate TravelEstimate colors heavy traffic delay RED
+        // Verify Android Auto NavigationTemplate TravelEstimate applies NY-calibrated thresholds (4-10m YELLOW, 11+m RED)
         val preview = NavStepPreview(
             instruction = "Take exit toward I-105 W",
             roadName = "I-105 W",
@@ -458,8 +469,13 @@ class V10DrivingFeaturesTest {
             trafficDelaySeconds = 420,
             routingProvider = "TomTom Traffic"
         )
-        val estimate: TravelEstimate = CarNavigationTemplateHelper.buildDestinationTravelEstimate(step = preview)
-        assertEquals(CarColor.RED, estimate.remainingTimeColor)
-        assertEquals(1_080L, estimate.remainingTimeSeconds)
+        val moderateEstimate: TravelEstimate = CarNavigationTemplateHelper.buildDestinationTravelEstimate(step = preview)
+        assertEquals(CarColor.YELLOW, moderateEstimate.remainingTimeColor)
+        assertEquals(1_080L, moderateEstimate.remainingTimeSeconds)
+
+        val heavyEstimate: TravelEstimate = CarNavigationTemplateHelper.buildDestinationTravelEstimate(
+            step = preview.copy(trafficDelaySeconds = 660)
+        )
+        assertEquals(CarColor.RED, heavyEstimate.remainingTimeColor)
     }
 }

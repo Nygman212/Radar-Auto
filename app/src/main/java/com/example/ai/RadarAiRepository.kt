@@ -9,12 +9,14 @@ import com.example.state.RoadAlert
 import com.example.state.RouteDestination
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
+import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,8 +44,24 @@ data class EncounterTagResult(
  */
 object RadarAiRepository {
 
+    private const val TAG = "RadarAiRepository"
     private const val MODEL_NAME = "gemini-3.8-flash"
     private val tagByName = AlertClassTag.entries.associateBy { it.name }
+
+    private suspend fun <T> withAppCheckRetry(block: suspend () -> T): T {
+        ensureFreshAppCheckToken(context = null, forceRefresh = false)
+        return try {
+            block()
+        } catch (err: Throwable) {
+            if (isAppCheckTokenError(err)) {
+                Log.w(TAG, "App Check token rejected; requesting fresh token and retrying once.")
+                ensureFreshAppCheckToken(context = null, forceRefresh = true)
+                block()
+            } else {
+                throw err
+            }
+        }
+    }
 
     private val briefSchema = Schema.obj(
         properties = mapOf(
@@ -192,7 +210,7 @@ object RadarAiRepository {
             $telemetryPrompt
         """.trimIndent()
 
-        val response = briefModel.generateContent(prompt)
+        val response = withAppCheckRetry { briefModel.generateContent(prompt) }
         val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty response.")
         val json = JSONObject(rawJson)
 
@@ -230,8 +248,29 @@ object RadarAiRepository {
             $userQuestion
         """.trimIndent()
 
-        return copilotModel.generateContentStream(fullPrompt).map { chunk ->
-            chunk.text.orEmpty()
+        return flow {
+            ensureFreshAppCheckToken(context = null, forceRefresh = false)
+            var emittedAny = false
+            try {
+                copilotModel.generateContentStream(fullPrompt).collect { chunk ->
+                    val text = chunk.text.orEmpty()
+                    if (text.isNotEmpty()) {
+                        emittedAny = true
+                        emit(text)
+                    }
+                }
+            } catch (err: Throwable) {
+                if (!emittedAny && isAppCheckTokenError(err)) {
+                    Log.w(TAG, "Co-Pilot stream hit App Check token error; force-refreshing token and retrying once.")
+                    ensureFreshAppCheckToken(context = null, forceRefresh = true)
+                    copilotModel.generateContentStream(fullPrompt).collect { chunk ->
+                        val text = chunk.text.orEmpty()
+                        if (text.isNotEmpty()) emit(text)
+                    }
+                } else {
+                    throw err
+                }
+            }
         }
     }
 
@@ -242,7 +281,7 @@ object RadarAiRepository {
         if (encounters.isEmpty()) return emptyList()
         val batch = encounters.take(12)
         val prompt = buildEncounterTaggingPrompt(batch, allHistoricalEncounters)
-        val response = encounterTagModel.generateContent(prompt)
+        val response = withAppCheckRetry { encounterTagModel.generateContent(prompt) }
         val rawJson = response.text ?: throw IllegalStateException("Gemini returned empty classification JSON.")
         return parseEncounterTagsJson(rawJson)
     }
@@ -350,7 +389,7 @@ object RadarAiRepository {
             currentSpeedMph = currentSpeedMph,
             nowMs = nowMs
         )
-        val response = r8ThreatModel.generateContent(telemetryPrompt)
+        val response = withAppCheckRetry { r8ThreatModel.generateContent(telemetryPrompt) }
         val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty threat summary.")
         return parseR8ThreatSummaryJson(
             rawJson = rawJson,

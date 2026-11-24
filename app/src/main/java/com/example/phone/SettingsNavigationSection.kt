@@ -16,8 +16,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
@@ -41,7 +46,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.MapThemeResolver
+import com.example.overlays.MachEHeadlightController
 import com.example.state.AppThemeMode
+import com.example.state.ClusterTbtMode
+import com.example.state.MachEHeadlightMode
 import com.example.state.RadarHudSettings
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
@@ -173,6 +181,8 @@ internal fun SettingsMapStyleSection(
 ) {
     val colors = RadarTheme.colors
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
+    val currentLocation by RadarAppState.currentLocation.collectAsStateWithLifecycle()
+    val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
     val resolvedMap = MapThemeResolver.resolve(
         mode = settings.mapStyleMode,
         carHeadlightsDarkMode = carDarkMode,
@@ -180,10 +190,25 @@ internal fun SettingsMapStyleSection(
         appThemeMode = settings.appThemeMode
     )
     val normalizedMapTheme = settings.mapViewTheme.normalizedForTomTom()
+    val headlightsNowOn = MachEHeadlightController.shouldEnableHeadlights(
+        mode = settings.machEHeadlightMode,
+        offsetMinutes = settings.headlightSolarOffsetMinutes,
+        location = currentLocation,
+        carIsDarkMode = carDarkMode,
+        persistedLatitude = settings.lastValidGpsLat,
+        persistedLongitude = settings.lastValidGpsLng
+    )
+    val daytimeWindowSummary = MachEHeadlightController.formatDaytimeWindowSummary(
+        latitude = currentLocation?.takeIf { MachEHeadlightController.isValidGpsFix(it) }?.latitude,
+        longitude = currentLocation?.takeIf { MachEHeadlightController.isValidGpsFix(it) }?.longitude,
+        offsetMinutes = settings.headlightSolarOffsetMinutes,
+        persistedLatitude = settings.lastValidGpsLat,
+        persistedLongitude = settings.lastValidGpsLng
+    )
 
     CollapsibleSectionCard(
         title = "TomTom Map Style & Overlays",
-        subtitle = "Active: ${normalizedMapTheme.shortLabel} (${if (resolvedMap.isDark) "Night" else "Day"})",
+        subtitle = "Active: ${normalizedMapTheme.shortLabel} (${if (resolvedMap.isDark) "Night" else "Day"}) • Cluster: ${settings.clusterTbtMode.shortLabel}",
         icon = Icons.Default.Layers,
         badgeText = normalizedMapTheme.shortLabel,
         testTag = "section_map_style"
@@ -244,6 +269,127 @@ internal fun SettingsMapStyleSection(
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
+        // Blue Mach-E Map Icon Headlight Mode & Sunrise/Sunset Offset
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DirectionsCar,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.mache_headlight_section_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.accent
+                )
+            }
+            SolidStatusBadge(
+                text = if (headlightsNowOn) "Headlights ON" else "Daytime DRL",
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer
+            )
+        }
+        FlowWrapRow(
+            horizontalSpacing = 8.dp,
+            verticalSpacing = 6.dp
+        ) {
+            MachEHeadlightMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = settings.machEHeadlightMode == mode,
+                    onClick = { viewModel.saveSettings(settings.copy(machEHeadlightMode = mode)) },
+                    label = { Text(mode.label) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("mache_headlight_mode_${mode.name.lowercase()}")
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.mache_headlight_auto_dark_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
+        if (settings.machEHeadlightMode == MachEHeadlightMode.SUNRISE_SUNSET) {
+            SliderSettingRow(
+                title = stringResource(R.string.mache_headlight_offset_title),
+                value = settings.headlightSolarOffsetMinutes.toFloat(),
+                valueRange = 0f..100f,
+                valueFormatter = { "${it.roundToInt()} min" },
+                onValueCommitted = {
+                    viewModel.saveSettings(
+                        settings.copy(headlightSolarOffsetMinutes = it.roundToInt().coerceIn(0, 100))
+                    )
+                },
+                testTag = "mache_headlight_offset_slider"
+            )
+            Text(
+                text = "$daytimeWindowSummary • Auto-refreshes every 2 min",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // Instrument Cluster (Dashboard) Turn-by-Turn Mode
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Navigation,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.cluster_tbt_section_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.accent
+                )
+            }
+            SolidStatusBadge(
+                text = settings.clusterTbtMode.shortLabel,
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer
+            )
+        }
+        FlowWrapRow(
+            horizontalSpacing = 8.dp,
+            verticalSpacing = 6.dp
+        ) {
+            ClusterTbtMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = settings.clusterTbtMode == mode,
+                    onClick = { viewModel.saveSettings(settings.copy(clusterTbtMode = mode)) },
+                    label = { Text(mode.label) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("cluster_tbt_mode_${mode.name.lowercase()}")
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.cluster_tbt_gated_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
         ToggleSettingRow(
             icon = Icons.Default.Traffic,
             title = "TomTom Orbis Traffic & Incidents",
@@ -297,6 +443,35 @@ internal fun SettingsMapStyleSection(
             subtitle = "Show nearby ADS-B enforcement aircraft",
             checked = settings.showAircraftLayer,
             onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) }
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Route,
+            title = stringResource(R.string.breadcrumbs_7day_title),
+            subtitle = "${stringResource(R.string.breadcrumbs_7day_subtitle)} ($breadcrumbSegmentCount segments)",
+            checked = settings.showBreadcrumbs7Day,
+            onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
+            testTag = "settings_toggle_breadcrumbs_7day"
+        )
+        OutlinedButton(
+            onClick = { viewModel.clearBreadcrumbs7Day() },
+            border = BorderStroke(1.dp, colors.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("clear_breadcrumbs_button")
+        ) {
+            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(R.string.breadcrumbs_7day_clear))
+        }
+        ToggleSettingRow(
+            icon = Icons.Default.Landscape,
+            title = stringResource(R.string.altitude_pill_title),
+            subtitle = stringResource(R.string.altitude_pill_subtitle),
+            checked = settings.showAltitudeInStatusPill,
+            onCheckedChange = { viewModel.setShowAltitudeInStatusPill(it) },
+            testTag = "settings_toggle_altitude_pill"
         )
     }
 }

@@ -11,12 +11,16 @@ import com.example.service.RadarForegroundService
 import com.example.service.VoiceAlertPolicy
 import com.example.trip.AverageSpeedZoneTracker
 import com.example.voice.VoiceListeningState
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shared singleton repository bridging the ForegroundService, Uniden BLE client,
@@ -96,11 +100,14 @@ object RadarAppState {
         val pluginName: String? = null,
         val pluginVersion: String? = null,
         val resolvedReceiver: String? = null,
+        val receiverResolutionStatus: String? = null,
         val discoveredReceivers: List<String> = emptyList(),
         val advertisedRequestAction: String? = null,
         val supportedSourcesSummary: String? = null,
         val handshakeConfirmed: Boolean = false,
-        val fallbackActive: Boolean = false,
+        val lastErrorMessage: String? = null,
+        val lastFetchTxDetails: String? = null,
+        val consecutiveFetchTimeouts: Int = 0,
         val isTesting: Boolean = false,
         val lastRequestAtMs: Long? = null,
         val lastResponseAtMs: Long? = null,
@@ -115,8 +122,19 @@ object RadarAppState {
             if (!pluginName.isNullOrBlank() || !pluginVersion.isNullOrBlank()) {
                 appendLine("Plugin Info: ${pluginName.orEmpty()} ${pluginVersion.orEmpty()}".trim())
             }
-            appendLine("Handshake: ${if (handshakeConfirmed) "OK" else if (fallbackActive) "DIRECT FALLBACK" else "AWAITING ACK"}")
+            appendLine(
+                "Handshake: ${
+                    when {
+                        !lastErrorMessage.isNullOrBlank() && !handshakeConfirmed -> "PLUGIN ERROR"
+                        handshakeConfirmed -> "OK"
+                        else -> "AWAITING ACK"
+                    }
+                }"
+            )
             appendLine("Primary Receiver: ${resolvedReceiver ?: "Unresolved"}")
+            if (!receiverResolutionStatus.isNullOrBlank()) {
+                appendLine("Receiver Resolution: $receiverResolutionStatus")
+            }
             if (discoveredReceivers.isNotEmpty()) {
                 appendLine("Exported Receivers: ${discoveredReceivers.joinToString(", ")}")
             }
@@ -125,6 +143,13 @@ object RadarAppState {
             }
             if (!supportedSourcesSummary.isNullOrBlank()) {
                 appendLine("Supported Sources: $supportedSourcesSummary")
+            }
+            appendLine("Consecutive FETCH Timeouts: $consecutiveFetchTimeouts")
+            if (!lastErrorMessage.isNullOrBlank()) {
+                appendLine("Plugin Error: $lastErrorMessage")
+            }
+            if (!lastFetchTxDetails.isNullOrBlank()) {
+                appendLine("Last FETCH TX: $lastFetchTxDetails")
             }
             appendLine("Last Alert Count: $lastAlertCount")
             appendLine("Status: $lastSummary")
@@ -168,6 +193,13 @@ object RadarAppState {
     private val _routePoints = MutableStateFlow<List<LatLngPoint>>(emptyList())
     val routePoints: StateFlow<List<LatLngPoint>> = _routePoints.asStateFlow()
 
+    private val _routeAlternatives = MutableStateFlow<List<OpenRoutePlan>>(emptyList())
+    val routeAlternatives: StateFlow<List<OpenRoutePlan>> = _routeAlternatives.asStateFlow()
+
+    private val _selectedRouteIndex = MutableStateFlow(0)
+    val selectedRouteIndex: StateFlow<Int> = _selectedRouteIndex.asStateFlow()
+
+    private val settingsMutationVersion = AtomicLong(0L)
     private val _settings = MutableStateFlow(RadarHudSettings())
     val settings: StateFlow<RadarHudSettings> = _settings.asStateFlow()
 
@@ -225,6 +257,9 @@ object RadarAppState {
     private val _trafficSavingsNotice = MutableStateFlow<String?>(null)
     val trafficSavingsNotice: StateFlow<String?> = _trafficSavingsNotice.asStateFlow()
 
+    private val _fasterRouteOffer = MutableStateFlow<FasterRouteOffer?>(null)
+    val fasterRouteOffer: StateFlow<FasterRouteOffer?> = _fasterRouteOffer.asStateFlow()
+
     private val _carSessionActive = MutableStateFlow(false)
     val carSessionActive: StateFlow<Boolean> = _carSessionActive.asStateFlow()
 
@@ -249,12 +284,6 @@ object RadarAppState {
     private val _instantMuteUntilMs = MutableStateFlow<Long?>(null)
     val instantMuteUntilMs: StateFlow<Long?> = _instantMuteUntilMs.asStateFlow()
 
-    private val _wearNodeStatus = MutableStateFlow(com.example.wear.WearNodeStatus())
-    val wearNodeStatus: StateFlow<com.example.wear.WearNodeStatus> = _wearNodeStatus.asStateFlow()
-
-    private val _latestWearSnapshot = MutableStateFlow(com.example.wear.WearHudSnapshot())
-    val latestWearSnapshot: StateFlow<com.example.wear.WearHudSnapshot> = _latestWearSnapshot.asStateFlow()
-
     private val _activeAlertSuppressionReason = MutableStateFlow<String?>(null)
     val activeAlertSuppressionReason: StateFlow<String?> = _activeAlertSuppressionReason.asStateFlow()
 
@@ -269,6 +298,9 @@ object RadarAppState {
 
     private val _upcomingHotspotWarning = MutableStateFlow<Pair<HeatMapCluster, Double>?>(null)
     val upcomingHotspotWarning: StateFlow<Pair<HeatMapCluster, Double>?> = _upcomingHotspotWarning.asStateFlow()
+
+    private val _activeHotspotAlert = MutableStateFlow<UpcomingHotspotAlert?>(null)
+    val activeHotspotAlert: StateFlow<UpcomingHotspotAlert?> = _activeHotspotAlert.asStateFlow()
 
     private val _dismissedSabreIds = MutableStateFlow<Set<String>>(emptySet())
     val dismissedSabreIds: StateFlow<Set<String>> = _dismissedSabreIds.asStateFlow()
@@ -311,6 +343,33 @@ object RadarAppState {
 
     private val _mutedAlertDeadlines = MutableStateFlow<Map<String, Long>>(emptyMap())
     val mutedAlertDeadlines: StateFlow<Map<String, Long>> = _mutedAlertDeadlines.asStateFlow()
+
+    private val _breadcrumbs7Day = MutableStateFlow<List<RenderedBreadcrumbSegment>>(emptyList())
+    val breadcrumbs7Day: StateFlow<List<RenderedBreadcrumbSegment>> = _breadcrumbs7Day.asStateFlow()
+
+    private val _breadcrumbSegmentCount = MutableStateFlow(0)
+    val breadcrumbSegmentCount: StateFlow<Int> = _breadcrumbSegmentCount.asStateFlow()
+
+    private val _freeDriveLocationInfo = MutableStateFlow(FreeDriveLocationInfo())
+    val freeDriveLocationInfo: StateFlow<FreeDriveLocationInfo> = _freeDriveLocationInfo.asStateFlow()
+
+    private val _trafficCameras = MutableStateFlow<List<TrafficCamera>>(emptyList())
+    val trafficCameras: StateFlow<List<TrafficCamera>> = _trafficCameras.asStateFlow()
+
+    private val _activeCameraAlert = MutableStateFlow<ActiveCameraAlert?>(null)
+    val activeCameraAlert: StateFlow<ActiveCameraAlert?> = _activeCameraAlert.asStateFlow()
+
+    private val _gpsLossZones = MutableStateFlow<List<GpsLossZone>>(emptyList())
+    val gpsLossZones: StateFlow<List<GpsLossZone>> = _gpsLossZones.asStateFlow()
+
+    private val _gpsLossMuteState = MutableStateFlow(GpsLossMuteState())
+    val gpsLossMuteState: StateFlow<GpsLossMuteState> = _gpsLossMuteState.asStateFlow()
+
+    private val _performanceSummary = MutableStateFlow(PerformanceSummaryState())
+    val performanceSummary: StateFlow<PerformanceSummaryState> = _performanceSummary.asStateFlow()
+
+    private val _speedSourceSnapshot = MutableStateFlow(SpeedSourceSnapshot())
+    val speedSourceSnapshot: StateFlow<SpeedSourceSnapshot> = _speedSourceSnapshot.asStateFlow()
 
     data class R8CommandFeedback(
         val id: Long = System.nanoTime(),
@@ -384,6 +443,12 @@ object RadarAppState {
     private val _trafficSavingsNoticeLiveData = MutableLiveData<String?>(null)
     val trafficSavingsNoticeLiveData: LiveData<String?> = _trafficSavingsNoticeLiveData
 
+    private val _fasterRouteOfferLiveData = MutableLiveData<FasterRouteOffer?>(null)
+    val fasterRouteOfferLiveData: LiveData<FasterRouteOffer?> = _fasterRouteOfferLiveData
+
+    private val _activeHotspotAlertLiveData = MutableLiveData<UpcomingHotspotAlert?>(null)
+    val activeHotspotAlertLiveData: LiveData<UpcomingHotspotAlert?> = _activeHotspotAlertLiveData
+
     private val _currentRoadNameLiveData = MutableLiveData<String?>(null)
     val currentRoadNameLiveData: LiveData<String?> = _currentRoadNameLiveData
 
@@ -417,42 +482,50 @@ object RadarAppState {
     private val _drivingEnvironmentModeLiveData = MutableLiveData(DrivingEnvironmentMode.CITY)
     val drivingEnvironmentModeLiveData: LiveData<DrivingEnvironmentMode> = _drivingEnvironmentModeLiveData
 
-    // Action hooks bound by RadarForegroundService
-    var onMuteR8Requested: (() -> Unit)? = null
-    var onUserMarkR8Requested: (() -> Unit)? = null
-    var onMuteR8WithResult: (() -> Boolean)? = null
-    var onUserMarkR8WithResult: (() -> Boolean)? = null
-    var onAutoConnectR8Requested: (() -> Unit)? = null
-    var onStartBleScanRequested: (() -> Unit)? = null
-    var onStopBleScanRequested: (() -> Unit)? = null
-    var onConnectR8DeviceRequested: ((BluetoothDevice) -> Unit)? = null
-    var onConnectR8AddressRequested: ((String) -> Unit)? = null
-    var onDisconnectR8Requested: (() -> Unit)? = null
-    var onNavigateToDestinationRequested: ((RouteDestination) -> Unit)? = null
-    var onStopGuidanceRequested: (() -> Unit)? = null
-    var onDetourRouteRequested: (() -> Unit)? = null
-    var onPollSabreNowRequested: (() -> Unit)? = null
-    var onAutoDriveRequested: (() -> Unit)? = null
-    var onSaveAndResetTripRequested: (() -> Unit)? = null
-    var onStartVoiceRecognitionRequested: (() -> Unit)? = null
-    var onStopVoiceRecognitionRequested: (() -> Unit)? = null
-    var onProcessVoiceTranscriptRequested: ((String) -> Unit)? = null
-    var onSpeakTtsRequested: ((String, Boolean) -> Unit)? = null
-    var onDestinationSelectedSaveRequested: ((RouteDestination) -> Unit)? = null
-    var onDisconnectAndExitRequested: (() -> Unit)? = null
-    var onFinishCarAppRequested: (() -> Unit)? = null
-    var onLockoutActiveAlertRequested: (() -> Unit)? = null
-    var onCrowdVoteRequested: ((String, CrowdVoteType) -> Unit)? = null
-    var onReportTrapRequested: ((SabreAlertType) -> Unit)? = null
-    var onAiTagEncountersRequested: (() -> Unit)? = null
-    var onRefreshAircraftRequested: (() -> Unit)? = null
-    var onSilenceAudioRequested: (() -> Unit)? = null
-    var onRefreshFavoriteEtasRequested: ((Boolean) -> Unit)? = null
-    var onSetR8SensitivityModeRequested: ((UnidenSensitivityMode) -> Boolean)? = null
-    var onToggleAverageSpeedSimulatorRequested: (() -> Unit)? = null
-    var onPreviewBandToneRequested: ((RadarBand, Boolean) -> Unit)? = null
-    var onRefreshWearNodesRequested: (() -> Unit)? = null
-    var onPushWearTestAlertRequested: (() -> Unit)? = null
+    private val _breadcrumbs7DayLiveData = MutableLiveData<List<RenderedBreadcrumbSegment>>(emptyList())
+    val breadcrumbs7DayLiveData: LiveData<List<RenderedBreadcrumbSegment>> = _breadcrumbs7DayLiveData
+
+    private val _freeDriveLocationInfoLiveData = MutableLiveData(FreeDriveLocationInfo())
+    val freeDriveLocationInfoLiveData: LiveData<FreeDriveLocationInfo> = _freeDriveLocationInfoLiveData
+
+    private val _trafficCamerasLiveData = MutableLiveData<List<TrafficCamera>>(emptyList())
+    val trafficCamerasLiveData: LiveData<List<TrafficCamera>> = _trafficCamerasLiveData
+
+    private val _activeCameraAlertLiveData = MutableLiveData<ActiveCameraAlert?>(null)
+    val activeCameraAlertLiveData: LiveData<ActiveCameraAlert?> = _activeCameraAlertLiveData
+
+    private val _gpsLossMuteStateLiveData = MutableLiveData(GpsLossMuteState())
+    val gpsLossMuteStateLiveData: LiveData<GpsLossMuteState> = _gpsLossMuteStateLiveData
+
+    // Thread-safe typed command bus collected by RadarForegroundService & RadarCarAppService
+    private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = 32)
+    val commands: SharedFlow<RadarCommand> = _commands.asSharedFlow()
+
+    fun dispatch(command: RadarCommand): Boolean = _commands.tryEmit(command)
+
+    fun requestSpeakTts(message: String, queueFlush: Boolean = false) {
+        if (message.isNotBlank()) {
+            dispatch(RadarCommand.SpeakTts(message, queueFlush))
+        }
+    }
+
+    fun requestConnectR8Device(device: BluetoothDevice) {
+        dispatch(RadarCommand.ConnectR8Device(device))
+    }
+
+    fun requestConnectR8Address(address: String) {
+        if (address.isNotBlank()) {
+            dispatch(RadarCommand.ConnectR8Address(address))
+        }
+    }
+
+    fun requestDisconnectR8() {
+        dispatch(RadarCommand.DisconnectR8)
+    }
+
+    fun requestAutoDriveSimulation() {
+        dispatch(RadarCommand.AutoDriveSimulation)
+    }
 
     const val MAX_MUTE_DURATION_MS = VoiceAlertPolicy.MAX_MUTE_DURATION_MS
     const val INSTANT_MUTE_DURATION_MS = MAX_MUTE_DURATION_MS
@@ -466,14 +539,6 @@ object RadarAppState {
 
     fun markServiceUserStopped(stopped: Boolean) {
         _userStoppedService.value = stopped
-    }
-
-    fun updateWearNodeStatus(status: com.example.wear.WearNodeStatus) {
-        _wearNodeStatus.value = status
-    }
-
-    fun updateLatestWearSnapshot(snapshot: com.example.wear.WearHudSnapshot) {
-        _latestWearSnapshot.value = snapshot
     }
 
     fun updateNavSdkStatus(status: NavSdkStatus, message: String) {
@@ -506,6 +571,23 @@ object RadarAppState {
     fun updateTrafficSavingsNotice(notice: String?) {
         _trafficSavingsNotice.value = notice
         _trafficSavingsNoticeLiveData.setOrPost(notice)
+    }
+
+    fun updateFasterRouteOffer(offer: FasterRouteOffer?) {
+        if (_fasterRouteOffer.value != offer) {
+            _fasterRouteOffer.value = offer
+            _fasterRouteOfferLiveData.setOrPost(offer)
+        }
+    }
+
+    fun dismissFasterRouteOffer() {
+        updateFasterRouteOffer(null)
+    }
+
+    fun requestAcceptFasterRouteOffer() {
+        val offer = _fasterRouteOffer.value ?: return
+        updateFasterRouteOffer(null)
+        dispatch(RadarCommand.AcceptFasterRoute(offer))
     }
 
     fun updateCurrentRoadName(roadName: String?) {
@@ -598,19 +680,8 @@ object RadarAppState {
     }
 
     fun requestSetR8SensitivityMode(mode: UnidenSensitivityMode): Boolean {
-        val hook = onSetR8SensitivityModeRequested
-        if (hook != null) {
-            val ok = hook.invoke(mode)
-            if (_unidenAutomation.value.activeMode != mode) {
-                updateUnidenAutomation(
-                    _unidenAutomation.value.copy(
-                        activeMode = mode,
-                        lastModeSwitchMs = System.currentTimeMillis()
-                    )
-                )
-            }
-            return ok
-        }
+        val serviceActive = _serviceRunning.value
+        val conn = _unidenConnectionState.value
         updateUnidenAutomation(
             _unidenAutomation.value.copy(
                 activeMode = mode,
@@ -618,22 +689,25 @@ object RadarAppState {
                 lastModeSwitchMs = System.currentTimeMillis()
             )
         )
-        val msg = "R8 mode set to ${mode.displayName} locally (link R8 in Devices)"
-        publishR8CommandFeedback(
-            R8CommandFeedback(
-                command = "MODE",
-                deliveredToHardware = false,
-                message = msg
+        dispatch(RadarCommand.SetR8SensitivityMode(mode))
+        if (!serviceActive) {
+            val msg = "R8 mode set to ${mode.displayName} locally (link R8 in Devices)"
+            publishR8CommandFeedback(
+                R8CommandFeedback(
+                    command = "MODE",
+                    deliveredToHardware = false,
+                    message = msg
+                )
             )
-        )
-        appendLog("R8 MODE", msg, isWarning = true)
-        return false
+            appendLog("R8 MODE", msg, isWarning = true)
+            return false
+        }
+        return conn is UnidenConnectionState.Connected
     }
 
     fun requestToggleAverageSpeedSimulator() {
-        val hook = onToggleAverageSpeedSimulatorRequested
-        if (hook != null) {
-            hook.invoke()
+        if (_serviceRunning.value) {
+            dispatch(RadarCommand.ToggleAverageSpeedSimulator)
             return
         }
         val zoneState = averageSpeedZoneTracker.toggleSimulator(
@@ -652,7 +726,7 @@ object RadarAppState {
     }
 
     fun requestPreviewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
-        onPreviewBandToneRequested?.invoke(band, isInstantOn)
+        dispatch(RadarCommand.PreviewBandTone(band, isInstantOn))
     }
 
     private fun publishMutedLiveData(muted: Boolean) {
@@ -810,10 +884,10 @@ object RadarAppState {
         val safeDuration = durationMs.coerceIn(1_000L, MAX_MUTE_DURATION_MS)
         val deadline = nowMs + safeDuration
         _instantMuteUntilMs.value = deadline
-        onSilenceAudioRequested?.invoke()
+        dispatch(RadarCommand.SilenceAudio)
         val connState = _unidenConnectionState.value
         if (connState is UnidenConnectionState.Connected && !connState.isMuted && !_r8Muted.value) {
-            onMuteR8Requested?.invoke()
+            dispatch(RadarCommand.MuteR8(targetMuted = true))
         }
         appendLog("MUTE", "Instant Mute engaged for ${safeDuration / 1000L}s (max 30s)")
         return deadline
@@ -878,7 +952,7 @@ object RadarAppState {
             val pruned = current.filterValues { it > nowMs }
             pruned + (alertId to deadline)
         }
-        onSilenceAudioRequested?.invoke()
+        dispatch(RadarCommand.SilenceAudio)
         if (isRadar) {
             activateInstantMute(durationMs = clamped, nowMs = nowMs)
         } else {
@@ -962,6 +1036,24 @@ object RadarAppState {
 
     fun updateUpcomingHotspotWarning(warning: Pair<HeatMapCluster, Double>?) {
         _upcomingHotspotWarning.value = warning
+        val nextAlert = warning?.let { (cluster, distMi) ->
+            UpcomingHotspotAlert(cluster = cluster, distanceMeters = distMi * 1609.344)
+        }
+        if (_activeHotspotAlert.value != nextAlert) {
+            _activeHotspotAlert.value = nextAlert
+            _activeHotspotAlertLiveData.setOrPost(nextAlert)
+        }
+    }
+
+    fun updateActiveHotspotAlert(alert: UpcomingHotspotAlert?) {
+        if (_activeHotspotAlert.value != alert) {
+            _activeHotspotAlert.value = alert
+            _activeHotspotAlertLiveData.setOrPost(alert)
+        }
+        val pair = alert?.let { it.cluster to it.distanceMiles }
+        if (_upcomingHotspotWarning.value != pair) {
+            _upcomingHotspotWarning.value = pair
+        }
     }
 
     fun setTaggingEncounters(tagging: Boolean) {
@@ -969,19 +1061,19 @@ object RadarAppState {
     }
 
     fun requestLockoutActiveAlert() {
-        onLockoutActiveAlertRequested?.invoke()
+        dispatch(RadarCommand.LockoutActiveAlert)
     }
 
     fun requestAiTagEncounters() {
-        onAiTagEncountersRequested?.invoke()
+        dispatch(RadarCommand.AiTagEncounters)
     }
 
     fun requestRefreshAircraft() {
-        onRefreshAircraftRequested?.invoke()
+        dispatch(RadarCommand.RefreshAircraft)
     }
 
     fun requestRefreshFavoriteEtas(force: Boolean = false) {
-        onRefreshFavoriteEtasRequested?.invoke(force)
+        dispatch(RadarCommand.RefreshFavoriteEtas(force))
     }
 
     fun submitCrowdVote(alertId: String, vote: CrowdVoteType) {
@@ -999,12 +1091,12 @@ object RadarAppState {
                 _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
             }
         }
-        onCrowdVoteRequested?.invoke(alertId, vote)
+        dispatch(RadarCommand.CrowdVote(alertId, vote))
         appendLog("SABRE VOTE", "${vote.label} recorded for alert $alertId")
     }
 
     fun reportCrowdTrap(type: SabreAlertType) {
-        onReportTrapRequested?.invoke(type)
+        dispatch(RadarCommand.ReportTrap(type))
     }
 
     fun addDriverReportedAlert(alert: RoadAlert) {
@@ -1163,6 +1255,15 @@ object RadarAppState {
         _routePoints.value = points
     }
 
+    fun updateRouteAlternatives(alternatives: List<OpenRoutePlan>, selectedIndex: Int) {
+        _routeAlternatives.value = alternatives
+        _selectedRouteIndex.value = if (alternatives.isEmpty()) {
+            0
+        } else {
+            selectedIndex.coerceIn(0, alternatives.lastIndex)
+        }
+    }
+
     fun updateNavStepPreview(preview: NavStepPreview?) {
         _navStepPreview.value = preview
         _navStepPreviewLiveData.setOrPost(preview)
@@ -1176,7 +1277,20 @@ object RadarAppState {
         _activeThreatEvent.setOrPost(null)
     }
 
+    internal fun currentSettingsVersion(): Long = settingsMutationVersion.get()
+
+    internal fun hydrateSettingsIfUnchanged(expectedVersion: Long, loaded: RadarHudSettings): Boolean {
+        if (settingsMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            _settings.value = loaded
+            _mapStyleModeLiveData.setOrPost(loaded.mapStyleMode)
+            _mapViewThemeLiveData.setOrPost(loaded.mapViewTheme)
+            return true
+        }
+        return false
+    }
+
     fun updateSettings(newSettings: RadarHudSettings) {
+        settingsMutationVersion.incrementAndGet()
         _settings.value = newSettings
         _mapStyleModeLiveData.setOrPost(newSettings.mapStyleMode)
         _mapViewThemeLiveData.setOrPost(newSettings.mapViewTheme)
@@ -1198,7 +1312,7 @@ object RadarAppState {
     }
 
     fun saveAndResetTrip() {
-        onSaveAndResetTripRequested?.invoke()
+        dispatch(RadarCommand.SaveAndResetTrip)
     }
 
     fun updateVoiceState(state: VoiceListeningState) {
@@ -1207,15 +1321,15 @@ object RadarAppState {
     }
 
     fun startVoiceRecognition() {
-        onStartVoiceRecognitionRequested?.invoke()
+        dispatch(RadarCommand.StartVoiceRecognition)
     }
 
     fun stopVoiceRecognition() {
-        onStopVoiceRecognitionRequested?.invoke()
+        dispatch(RadarCommand.StopVoiceRecognition)
     }
 
     fun submitVoiceTranscript(transcript: String) {
-        onProcessVoiceTranscriptRequested?.invoke(transcript)
+        dispatch(RadarCommand.ProcessVoiceTranscript(transcript))
     }
 
     fun appendLog(tag: String, message: String, isWarning: Boolean = false) {
@@ -1237,7 +1351,7 @@ object RadarAppState {
         if (hardwareMuted) {
             if (!_r8Muted.value) {
                 setMutedInternal(true)
-                onSilenceAudioRequested?.invoke()
+                dispatch(RadarCommand.SilenceAudio)
             }
             val conn = _unidenConnectionState.value
             if (conn is UnidenConnectionState.Connected && !conn.isMuted) {
@@ -1270,7 +1384,7 @@ object RadarAppState {
         manualMuteTimestampMs = nowMs
         _manualMuteUntilMs.value = if (nextMuted) nowMs + MAX_MUTE_DURATION_MS else null
         if (nextMuted) {
-            onSilenceAudioRequested?.invoke()
+            dispatch(RadarCommand.SilenceAudio)
         }
         val conn = _unidenConnectionState.value
         if (conn is UnidenConnectionState.Connected) {
@@ -1278,17 +1392,9 @@ object RadarAppState {
             _unidenConnectionStateLiveData.setOrPost(_unidenConnectionState.value)
         }
 
-        val hwResultHook = onMuteR8WithResult
-        val legacyHook = onMuteR8Requested
-        val hwSent = when {
-            hwResultHook != null -> hwResultHook.invoke()
-            legacyHook != null -> {
-                legacyHook.invoke()
-                conn is UnidenConnectionState.Connected
-            }
-            else -> false
-        }
-        val feedback = if (hwSent) {
+        dispatch(RadarCommand.MuteR8(targetMuted = nextMuted))
+        val deliveredOptimistic = _serviceRunning.value && conn is UnidenConnectionState.Connected
+        val feedback = if (deliveredOptimistic) {
             R8CommandFeedback(
                 command = "MUTE",
                 deliveredToHardware = true,
@@ -1300,7 +1406,7 @@ object RadarAppState {
             )
         } else {
             if (conn !is UnidenConnectionState.Connected) {
-                onAutoConnectR8Requested?.invoke()
+                dispatch(RadarCommand.AutoConnectR8)
             }
             val msg = if (conn is UnidenConnectionState.Connected) {
                 if (nextMuted) {
@@ -1322,19 +1428,26 @@ object RadarAppState {
         return feedback
     }
 
+    /**
+     * Toggles persistent unified mute for the large bottom-bar HUD Mute button.
+     * Silences both app audio (TTS, alert tones, Geiger ticks, nav voice) and sends the
+     * Uniden R8 BLE mute command, remaining active until tapped again or explicitly unmuted.
+     */
+    fun toggleUnifiedHudMute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback {
+        val feedback = sendR8Mute(nowMs = nowMs)
+        if (_r8Muted.value) {
+            // Keep unified HUD mute latched until user taps MUTE again (no 30s auto-expiry).
+            _manualMuteUntilMs.value = null
+            manualMuteLatched = true
+        }
+        return feedback
+    }
+
     fun sendR8UserMark(): R8CommandFeedback {
         val conn = _unidenConnectionState.value
-        val hwResultHook = onUserMarkR8WithResult
-        val legacyHook = onUserMarkR8Requested
-        val hwSent = when {
-            hwResultHook != null -> hwResultHook.invoke()
-            legacyHook != null -> {
-                legacyHook.invoke()
-                conn is UnidenConnectionState.Connected
-            }
-            else -> false
-        }
-        val feedback = if (hwSent) {
+        dispatch(RadarCommand.UserMarkR8)
+        val deliveredOptimistic = _serviceRunning.value && conn is UnidenConnectionState.Connected
+        val feedback = if (deliveredOptimistic) {
             R8CommandFeedback(
                 command = "MARK",
                 deliveredToHardware = true,
@@ -1342,7 +1455,7 @@ object RadarAppState {
             )
         } else {
             if (conn !is UnidenConnectionState.Connected) {
-                onAutoConnectR8Requested?.invoke()
+                dispatch(RadarCommand.AutoConnectR8)
             }
             val msg = if (conn is UnidenConnectionState.Connected) {
                 "R8 User Mark GATT write rejected"
@@ -1365,11 +1478,11 @@ object RadarAppState {
     }
 
     fun startBleScan() {
-        onStartBleScanRequested?.invoke()
+        dispatch(RadarCommand.StartBleScan)
     }
 
     fun stopBleScan() {
-        onStopBleScanRequested?.invoke()
+        dispatch(RadarCommand.StopBleScan)
     }
 
     fun updateRecentDestinations(list: List<RouteDestination>) {
@@ -1394,10 +1507,31 @@ object RadarAppState {
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         dismissCompletedTripSummary()
+        updateFasterRouteOffer(null)
         _shouldExitApp.value = false
         _activeDestination.value = destination
-        onDestinationSelectedSaveRequested?.invoke(destination)
-        onNavigateToDestinationRequested?.invoke(destination)
+        dispatch(RadarCommand.SaveSelectedDestination(destination))
+        dispatch(RadarCommand.NavigateToDestination(destination))
+    }
+
+    /**
+     * Cleanly terminates the active route early (e.g. side-quest stop before destination)
+     * without marking the driving session for app exit or disrupting Uniden R8 radar monitoring.
+     */
+    fun endActiveRouteEarly() {
+        _activeDestination.value = null
+        _activePitStop.value = null
+        _activePitStopLiveData.setOrPost(null)
+        _trafficSavingsNotice.value = null
+        _trafficSavingsNoticeLiveData.setOrPost(null)
+        updateFasterRouteOffer(null)
+        _routePoints.value = emptyList()
+        _routeAlternatives.value = emptyList()
+        _selectedRouteIndex.value = 0
+        _navStepPreview.value = null
+        _navStepPreviewLiveData.setOrPost(null)
+        dispatch(RadarCommand.StopGuidance)
+        appendLog("NAV", "Ended active route early — radar monitoring active")
     }
 
     fun stopNavigation(markTripEnded: Boolean = true) {
@@ -1407,10 +1541,13 @@ object RadarAppState {
         _activePitStopLiveData.setOrPost(null)
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
+        updateFasterRouteOffer(null)
         _routePoints.value = emptyList()
+        _routeAlternatives.value = emptyList()
+        _selectedRouteIndex.value = 0
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
-        onStopGuidanceRequested?.invoke()
+        dispatch(RadarCommand.StopGuidance)
         if (markTripEnded && hadRoute) {
             markTripCompleted(reason = "Navigation stopped", arrivedAtDestination = false)
         }
@@ -1473,10 +1610,12 @@ object RadarAppState {
         _tripCompletedLiveData.setOrPost(true)
         _activeDestination.value = null
         _routePoints.value = emptyList()
+        _routeAlternatives.value = emptyList()
+        _selectedRouteIndex.value = 0
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         appendLog("TRIP", reason)
-        onSaveAndResetTripRequested?.invoke()
+        dispatch(RadarCommand.SaveAndResetTrip)
         evaluateDisconnectAndExit()
     }
 
@@ -1485,10 +1624,12 @@ object RadarAppState {
         _tripCompletedLiveData.setOrPost(true)
         _activeDestination.value = null
         _routePoints.value = emptyList()
+        _routeAlternatives.value = emptyList()
+        _selectedRouteIndex.value = 0
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
-        onStopGuidanceRequested?.invoke()
-        onFinishCarAppRequested?.invoke()
+        dispatch(RadarCommand.StopGuidance)
+        dispatch(RadarCommand.FinishCarApp)
         triggerDisconnectAndExit()
     }
 
@@ -1507,7 +1648,7 @@ object RadarAppState {
     private fun triggerDisconnectAndExit() {
         _carWasConnectedInSession.value = false
         _shouldExitApp.value = true
-        onDisconnectAndExitRequested?.invoke()
+        dispatch(RadarCommand.DisconnectAndExit)
     }
 
     fun acknowledgeExitHandled() {
@@ -1515,7 +1656,11 @@ object RadarAppState {
     }
 
     fun requestDetourRoute() {
-        onDetourRouteRequested?.invoke()
+        dispatch(RadarCommand.DetourRoute)
+    }
+
+    fun requestSelectRouteAlternative(index: Int) {
+        dispatch(RadarCommand.SelectRouteAlternative(index))
     }
 
     fun resetSessionLifecycleForTest() {
@@ -1524,6 +1669,8 @@ object RadarAppState {
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         dismissCompletedTripSummary()
+        _routeAlternatives.value = emptyList()
+        _selectedRouteIndex.value = 0
         _currentRoadName.value = null
         _currentRoadNameLiveData.setOrPost(null)
         _trafficIncidents.value = emptyList()
@@ -1550,6 +1697,8 @@ object RadarAppState {
         _routePoisLiveData.setOrPost(emptyList())
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
+        updateFasterRouteOffer(null)
+        updateActiveHotspotAlert(null)
         _instantMuteUntilMs.value = null
         _manualMuteUntilMs.value = null
         _autoMuteHoldUntilMs.value = null
@@ -1569,10 +1718,110 @@ object RadarAppState {
         _averageSpeedZoneLiveData.setOrPost(AverageSpeedZoneState())
         averageSpeedZoneTracker.clearZone()
         _pollingModeState.value = PollingModeState()
+        _breadcrumbs7Day.value = emptyList()
+        _breadcrumbs7DayLiveData.setOrPost(emptyList())
+        _breadcrumbSegmentCount.value = 0
+        _freeDriveLocationInfo.value = FreeDriveLocationInfo()
+        _freeDriveLocationInfoLiveData.setOrPost(FreeDriveLocationInfo())
+        _trafficCameras.value = emptyList()
+        _trafficCamerasLiveData.setOrPost(emptyList())
+        _activeCameraAlert.value = null
+        _activeCameraAlertLiveData.setOrPost(null)
+        _gpsLossZones.value = emptyList()
+        _gpsLossMuteState.value = GpsLossMuteState()
+        _gpsLossMuteStateLiveData.setOrPost(GpsLossMuteState())
+        _performanceSummary.value = PerformanceSummaryState()
+        _speedSourceSnapshot.value = SpeedSourceSnapshot()
         resetBandDashboardState()
     }
 
+    fun updateBreadcrumbs7Day(segments: List<RenderedBreadcrumbSegment>, rawCount: Int = segments.size) {
+        _breadcrumbs7Day.value = segments
+        _breadcrumbs7DayLiveData.setOrPost(segments)
+        _breadcrumbSegmentCount.value = rawCount.coerceAtLeast(segments.size)
+    }
+
+    fun requestClearBreadcrumbs7Day() {
+        dispatch(RadarCommand.ClearBreadcrumbs)
+    }
+
+    fun updateFreeDriveLocationInfo(info: FreeDriveLocationInfo) {
+        if (_freeDriveLocationInfo.value == info) return
+        _freeDriveLocationInfo.value = info
+        _freeDriveLocationInfoLiveData.setOrPost(info)
+    }
+
+    fun updateTrafficCameras(cameras: List<TrafficCamera>) {
+        _trafficCameras.value = cameras
+        _trafficCamerasLiveData.setOrPost(cameras)
+    }
+
+    fun updateActiveCameraAlert(alert: ActiveCameraAlert?) {
+        if (_activeCameraAlert.value == alert) return
+        _activeCameraAlert.value = alert
+        _activeCameraAlertLiveData.setOrPost(alert)
+    }
+
+    fun updateGpsLossZones(zones: List<GpsLossZone>) {
+        _gpsLossZones.value = zones
+    }
+
+    fun updateGpsLossMuteState(state: GpsLossMuteState) {
+        if (_gpsLossMuteState.value == state) return
+        _gpsLossMuteState.value = state
+        _gpsLossMuteStateLiveData.setOrPost(state)
+    }
+
+    fun isGpsLossRadarMuteActive(): Boolean = _gpsLossMuteState.value.isMutedForGpsLoss
+
+    fun requestConfirmSaveGpsLossZone(label: String? = null) {
+        dispatch(RadarCommand.ConfirmSaveGpsLossZone(label))
+    }
+
+    fun requestDismissGpsLossPrompt() {
+        dispatch(RadarCommand.DismissGpsLossPrompt)
+    }
+
+    fun requestToggleGpsLossZone(zoneId: String, enabled: Boolean) {
+        dispatch(RadarCommand.ToggleGpsLossZone(zoneId, enabled))
+    }
+
+    fun requestDeleteGpsLossZone(zoneId: String) {
+        dispatch(RadarCommand.DeleteGpsLossZone(zoneId))
+    }
+
+    fun updatePerformanceSummary(summary: PerformanceSummaryState) {
+        _performanceSummary.value = summary
+    }
+
+    fun requestResetPerformanceTrip() {
+        dispatch(RadarCommand.ResetPerformanceTrip)
+    }
+
+    fun requestClearPerformanceRecords() {
+        dispatch(RadarCommand.ClearPerformanceRecords)
+    }
+
+    fun updateSpeedSourceSnapshot(snapshot: SpeedSourceSnapshot) {
+        if (_speedSourceSnapshot.value == snapshot) return
+        _speedSourceSnapshot.value = snapshot
+    }
+
+    fun updateResolvedSpeedAndLimit(
+        speedMph: Double,
+        speedLimitMph: Int?,
+        snapshot: SpeedSourceSnapshot
+    ) {
+        _currentSpeedMph.value = speedMph
+        _currentSpeedMphLiveData.setOrPost(speedMph)
+        if (_speedLimitMph.value != speedLimitMph) {
+            _speedLimitMph.value = speedLimitMph
+            _speedLimitMphLiveData.setOrPost(speedLimitMph)
+        }
+        updateSpeedSourceSnapshot(snapshot)
+    }
+
     fun triggerSabrePollNow() {
-        onPollSabreNowRequested?.invoke()
+        dispatch(RadarCommand.PollSabreNow)
     }
 }

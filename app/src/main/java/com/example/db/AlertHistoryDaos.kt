@@ -104,3 +104,85 @@ interface RejectedSuggestionDao {
     @Query("DELETE FROM rejected_suggestions")
     suspend fun deleteAll()
 }
+
+@Dao
+interface RouteBreadcrumbDao {
+    @Query("SELECT * FROM route_breadcrumbs WHERE recordedAtMs >= :cutoffMs ORDER BY recordedAtMs DESC LIMIT :limit")
+    suspend fun getRecentSince(cutoffMs: Long, limit: Int = 12_000): List<RouteBreadcrumbEntity>
+
+    @Query("SELECT COUNT(*) FROM route_breadcrumbs WHERE recordedAtMs >= :cutoffMs")
+    suspend fun countSince(cutoffMs: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSegment(entity: RouteBreadcrumbEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSegments(entities: List<RouteBreadcrumbEntity>)
+
+    @Query("DELETE FROM route_breadcrumbs WHERE recordedAtMs < :cutoffMs")
+    suspend fun pruneBefore(cutoffMs: Long): Int
+
+    @Query("DELETE FROM route_breadcrumbs")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface TrafficCameraDao {
+    @Query("SELECT * FROM traffic_cameras ORDER BY updatedAtMs DESC")
+    suspend fun getAllCameras(): List<TrafficCameraEntity>
+
+    @Query("SELECT * FROM traffic_cameras ORDER BY updatedAtMs DESC")
+    fun observeAllCameras(): Flow<List<TrafficCameraEntity>>
+
+    @Query("SELECT COUNT(*) FROM traffic_cameras")
+    suspend fun countAll(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCameras(cameras: List<TrafficCameraEntity>)
+
+    @Query("DELETE FROM traffic_cameras WHERE updatedAtMs < :cutoffMs")
+    suspend fun pruneOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM traffic_cameras")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface GpsLossMuteZoneDao {
+    @Query("SELECT * FROM gps_loss_mute_zones ORDER BY createdAtMs DESC")
+    fun observeAllZones(): Flow<List<GpsLossMuteZoneEntity>>
+
+    @Query("SELECT * FROM gps_loss_mute_zones ORDER BY createdAtMs DESC")
+    suspend fun getAllZones(): List<GpsLossMuteZoneEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertZone(zone: GpsLossMuteZoneEntity)
+
+    @Query("UPDATE gps_loss_mute_zones SET enabled = :enabled WHERE id = :zoneId")
+    suspend fun setZoneEnabled(zoneId: String, enabled: Boolean)
+
+    @Query("UPDATE gps_loss_mute_zones SET lastTriggeredAtMs = :triggeredAtMs, hitCount = hitCount + 1 WHERE id = :zoneId")
+    suspend fun touchZoneTriggered(zoneId: String, triggeredAtMs: Long)
+
+    @Query("DELETE FROM gps_loss_mute_zones WHERE id = :zoneId")
+    suspend fun deleteZone(zoneId: String)
+
+    @Query("DELETE FROM gps_loss_mute_zones")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface PerformanceRunDao {
+    @Query("SELECT * FROM performance_runs ORDER BY recordedAtMs DESC LIMIT :limit")
+    suspend fun getRecentRuns(limit: Int = 100): List<PerformanceRunEntity>
+
+    @Query("SELECT * FROM performance_runs ORDER BY recordedAtMs DESC")
+    fun observeAllRuns(): Flow<List<PerformanceRunEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertRun(entity: PerformanceRunEntity)
+
+    @Query("DELETE FROM performance_runs")
+    suspend fun deleteAll()
+}
+

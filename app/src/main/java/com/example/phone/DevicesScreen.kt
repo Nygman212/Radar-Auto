@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -350,11 +352,6 @@ fun DevicesScreen(
                 }
             }
 
-            // Google Watch (Wear OS) Companion & Live Circular HUD Preview
-            item(key = "watch_companion_card", contentType = "watch_companion") {
-                WatchCompanionCard(viewModel = viewModel)
-            }
-
             // Uniden R8 Raw BLE Hex Packet Console (isolated in its own recomposition scope)
             item(key = "ble_hex_console", contentType = "console") {
                 BleRawPacketConsoleSlot(viewModel = viewModel)
@@ -468,13 +465,13 @@ fun DevicesScreen(
             // SABRE Bridge Status Card
             item(key = "sabre_bridge_card", contentType = "sabre") {
                 val ipcBadgeText = when {
+                    !sabreIpc.lastErrorMessage.isNullOrBlank() -> "PLUGIN ERROR"
                     sabreIpc.handshakeConfirmed -> "HANDSHAKE OK"
-                    sabreIpc.fallbackActive -> "DIRECT FALLBACK"
                     else -> "AWAITING ACK"
                 }
                 val ipcBadgeColor = when {
+                    !sabreIpc.lastErrorMessage.isNullOrBlank() -> colors.dangerAccent
                     sabreIpc.handshakeConfirmed -> colors.successAccent
-                    sabreIpc.fallbackActive -> colors.accent
                     else -> colors.warningAccent
                 }
                 Card(
@@ -530,8 +527,7 @@ fun DevicesScreen(
                                         "Plugin Detected: $sabrePluginPkg (Explicit MainBroadcastReceiver + SABRE v1.2)"
                                     }
                                 }
-                                sabreStatus == SabreStatus.STANDALONE_ACTIVE -> "Standalone Direct Feed Active (No external WZSabre APK detected)"
-                                else -> "SABRE Feed Idle"
+                                else -> "No WZSabre plugin detected (install WZSabre for live Waze alerts)"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textSecondary
@@ -567,6 +563,14 @@ fun DevicesScreen(
                                         color = colors.textSecondary
                                     )
                                 }
+                                sabreIpc.receiverResolutionStatus?.let { resolution ->
+                                    Text(
+                                        text = "Query: $resolution",
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (resolution.startsWith("NO ")) colors.warningAccent else colors.textSecondary
+                                    )
+                                }
                                 sabreIpc.advertisedRequestAction?.let { reqAction ->
                                     Text(
                                         text = "Fetch Action: $reqAction",
@@ -583,6 +587,22 @@ fun DevicesScreen(
                                         color = colors.accent
                                     )
                                 }
+                                if (sabreIpc.consecutiveFetchTimeouts > 0) {
+                                    Text(
+                                        text = "Consecutive FETCH Timeouts: ${sabreIpc.consecutiveFetchTimeouts}",
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.warningAccent
+                                    )
+                                }
+                                sabreIpc.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                                    Text(
+                                        text = "Error: $err",
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.dangerAccent
+                                    )
+                                }
                                 Text(
                                     text = sabreIpc.lastSummary,
                                     style = MaterialTheme.typography.bodySmall,
@@ -590,7 +610,33 @@ fun DevicesScreen(
                                 )
                             }
                         }
-                        if (sabrePluginPkg != null && !sabreIpc.handshakeConfirmed) {
+                        if (sabreIpc.consecutiveFetchTimeouts > 0) {
+                            Surface(
+                                color = colors.warningAccent.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("sabre_fetch_timeout_banner")
+                            ) {
+                                Text(
+                                    text = if (sabreIpc.handshakeConfirmed) {
+                                        stringResource(
+                                            R.string.sabre_handshake_ok_fetch_timeout_note,
+                                            sabreIpc.consecutiveFetchTimeouts
+                                        )
+                                    } else {
+                                        stringResource(
+                                            R.string.sabre_fetch_timeout_note,
+                                            sabreIpc.consecutiveFetchTimeouts
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.warningAccent,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        } else if (sabrePluginPkg != null && !sabreIpc.handshakeConfirmed) {
                             Surface(
                                 color = colors.warningAccent.copy(alpha = 0.10f),
                                 shape = RoundedCornerShape(10.dp),
@@ -605,32 +651,70 @@ fun DevicesScreen(
                                 )
                             }
                         }
+                        val highlightWakeAltStartup = sabreIpc.consecutiveFetchTimeouts > 0
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             FilledTonalButton(
                                 onClick = { viewModel.launchSabrePlugin(context) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag("launch_sabre_button")
                             ) {
-                                Text("Launch WZSabre")
-                            }
-                            OutlinedButton(
-                                onClick = { viewModel.testSabreConnection() },
-                                enabled = !sabreIpc.isTesting,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("poll_sabre_button")
-                            ) {
                                 Text(
-                                    if (sabreIpc.isTesting) stringResource(R.string.sabre_testing_label)
-                                    else "Test WZSabre"
+                                    text = "Launch WZSabre",
+                                    textAlign = TextAlign.Center
                                 )
                             }
+                            if (highlightWakeAltStartup) {
+                                Button(
+                                    onClick = { viewModel.wakeSabreAltStartup(context) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.warningBg,
+                                        contentColor = colors.onWarning
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("wake_sabre_alt_startup_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.sabre_wake_alt_startup_button),
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { viewModel.wakeSabreAltStartup(context) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("wake_sabre_alt_startup_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.sabre_wake_alt_startup_button),
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.testSabreConnection() },
+                            enabled = !sabreIpc.isTesting,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("poll_sabre_button")
+                        ) {
+                            Text(
+                                if (sabreIpc.isTesting) stringResource(R.string.sabre_testing_label)
+                                else "Test WZSabre"
+                            )
                         }
                         if (sabrePluginPkg != null) {
                             OutlinedButton(

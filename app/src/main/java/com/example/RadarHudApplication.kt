@@ -21,20 +21,22 @@ class RadarHudApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        // Load osmdroid config FIRST, then enforce unique User-Agent, app-private cacheDir,
-        // and bounded disk tile cache limits (150 MB max / 100 MB trim).
+        // Load osmdroid config FIRST, then enforce unique User-Agent, durable noBackupFilesDir,
+        // 21-day static tile retention, and bounded 500 MB / 400 MB LRU disk cache limits.
         runCatching {
             configureOsmDroidTileCache(this, Configuration.getInstance())
+            com.example.service.MapTileCacheManager.init(this)
         }
 
         // Load persisted preferences, favorites, and recent destinations into shared state early
         val settingsStore = SettingsStore(this)
         val recentsStore = com.example.state.RecentDestinationsStore(this)
         val favoritesStore = com.example.state.FavoriteDestinationsStore(this)
+        val settingsVersionBeforeLoad = RadarAppState.currentSettingsVersion()
         appScope.launch {
             runCatching {
                 val saved = settingsStore.settingsFlow.first()
-                RadarAppState.updateSettings(saved)
+                RadarAppState.hydrateSettingsIfUnchanged(settingsVersionBeforeLoad, saved)
             }
             runCatching {
                 val favorites = favoritesStore.favoriteDestinationsFlow.first()
@@ -48,10 +50,15 @@ class RadarHudApplication : Application() {
         NavigatorHolder.initializeInBackground(this)
     }
 
+    override fun onTerminate() {
+        appScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        super.onTerminate()
+    }
+
     companion object {
-        const val OSM_TILE_EXPIRATION_MS = 7L * 24L * 60L * 60L * 1000L
-        const val OSM_TILE_CACHE_MAX_BYTES = 150L * 1024L * 1024L
-        const val OSM_TILE_CACHE_TRIM_BYTES = 100L * 1024L * 1024L
+        const val OSM_TILE_EXPIRATION_MS = com.example.service.MapTileCachePolicy.STATIC_TILE_TTL_MS
+        const val OSM_TILE_CACHE_MAX_BYTES = com.example.service.MapTileCachePolicy.CACHE_MAX_BYTES
+        const val OSM_TILE_CACHE_TRIM_BYTES = com.example.service.MapTileCachePolicy.CACHE_TRIM_BYTES
 
         internal fun configureOsmDroidTileCache(
             context: Context,
@@ -62,7 +69,7 @@ class RadarHudApplication : Application() {
                 context.getSharedPreferences("osmdroid_prefs", Context.MODE_PRIVATE)
             )
             osmConfig.userAgentValue = com.example.service.MapsConfig.USER_AGENT
-            val osmBase = File(context.cacheDir, "osmdroid").apply { mkdirs() }
+            val osmBase = com.example.service.MapTileCacheManager.resolveDurableOsmBaseDir(context)
             val tileCache = File(osmBase, "tiles").apply { mkdirs() }
             osmConfig.osmdroidBasePath = osmBase
             osmConfig.osmdroidTileCache = tileCache

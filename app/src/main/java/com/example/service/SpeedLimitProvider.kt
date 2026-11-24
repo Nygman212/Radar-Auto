@@ -13,7 +13,9 @@ data class ResolvedRoadLimit(
     val limitMph: Int?,
     val roadName: String? = null,
     val source: String = "NONE",
-    val roadUseTags: List<String> = emptyList()
+    val roadUseTags: List<String> = emptyList(),
+    val city: String? = null,
+    val state: String? = null
 )
 
 /**
@@ -42,6 +44,8 @@ class SpeedLimitProvider(
     private var lastResolvedLimitMph: Int? = null
     private var lastResolvedRoadName: String? = null
     private var lastResolvedRoadUseTags: List<String> = emptyList()
+    private var lastResolvedCity: String? = null
+    private var lastResolvedState: String? = null
     private var consecutiveEmptyCount: Int = 0
 
     fun shouldQuery(
@@ -79,7 +83,9 @@ class SpeedLimitProvider(
                     limitMph = lastResolvedLimitMph,
                     roadName = lastResolvedRoadName,
                     source = "CACHE",
-                    roadUseTags = lastResolvedRoadUseTags
+                    roadUseTags = lastResolvedRoadUseTags,
+                    city = lastResolvedCity,
+                    state = lastResolvedState
                 )
             )
         }
@@ -108,6 +114,12 @@ class SpeedLimitProvider(
 
                 if (resolved.roadName != null) {
                     lastResolvedRoadName = resolved.roadName
+                }
+                if (resolved.city != null) {
+                    lastResolvedCity = resolved.city
+                }
+                if (resolved.state != null) {
+                    lastResolvedState = resolved.state
                 }
                 if (resolved.roadUseTags.isNotEmpty()) {
                     lastResolvedRoadUseTags = resolved.roadUseTags
@@ -185,11 +197,22 @@ class SpeedLimitProvider(
             }
         }
 
+        val city = addr.optString("municipality", "").trim()
+            .ifBlank { addr.optString("municipalitySubdivision", "").trim() }
+            .ifBlank { addr.optString("localName", "").trim() }
+            .ifBlank { null }
+        val state = addr.optString("countrySubdivisionCode", "").trim()
+            .ifBlank { addr.optString("countrySubdivisionName", "").trim() }
+            .ifBlank { addr.optString("countrySubdivision", "").trim() }
+            .ifBlank { null }
+
         return ResolvedRoadLimit(
             limitMph = parsedMph,
             roadName = roadName,
             source = if (parsedMph != null) "TOMTOM_SPEED_LIMIT" else "TOMTOM_ROAD_ONLY",
-            roadUseTags = roadUseTags
+            roadUseTags = roadUseTags,
+            city = city,
+            state = state
         )
     }
 

@@ -72,8 +72,6 @@ class OverhaulIntelligenceTest {
     fun tearDown() {
         AlertToneSynthesizer.playbackRunnerForTest = null
         AlertToneSynthesizer.stopActiveTone()
-        RadarAppState.onSetR8SensitivityModeRequested = null
-        RadarAppState.onToggleAverageSpeedSimulatorRequested = null
         RadarAppState.clearR8CommandFeedback()
         RadarAppState.resetSessionLifecycleForTest()
         RadarAppState.updateSettings(RadarHudSettings())
@@ -355,22 +353,25 @@ class OverhaulIntelligenceTest {
     }
 
     @Test
-    fun `AdaptivePollingPolicy enters PARKED after 45s stopped and saves calls`() {
+    fun `AdaptivePollingPolicy adjusts WzSabre cadence across speed tiers and pauses after 2 min stationary`() {
         val policy = AdaptivePollingPolicy()
         val settings = RadarHudSettings(sabrePollingIntervalSec = 20, adaptivePollingEnabled = true)
 
         val hwy = policy.onSpeedSample(speedMph = 68.0, settings = settings, nowMs = 1_000L)
         assertEquals(PollingTier.HIGHWAY, hwy.tier)
-        assertEquals(15, hwy.sabreIntervalSec)
+        assertEquals(45, hwy.sabreIntervalSec)
+        assertFalse(hwy.isSabrePaused)
 
-        // Slow to < 2 mph -> still CITY until 45s elapses
+        // Slow to < 3 mph -> CONGESTED (120s) until > 2 minutes stationary elapses
         val justStopped = policy.onSpeedSample(speedMph = 0.5, settings = settings, nowMs = 10_000L)
-        assertEquals(PollingTier.CITY, justStopped.tier)
+        assertEquals(PollingTier.CONGESTED, justStopped.tier)
+        assertEquals(120, justStopped.sabreIntervalSec)
 
-        val parked = policy.onSpeedSample(speedMph = 0.0, settings = settings, nowMs = 56_000L)
-        assertEquals(PollingTier.PARKED, parked.tier)
-        assertEquals(120, parked.sabreIntervalSec)
-        assertEquals(0, parked.speedLimitIntervalSec)
+        val paused = policy.onSpeedSample(speedMph = 0.0, settings = settings, nowMs = 135_000L)
+        assertEquals(PollingTier.STATIONARY_PAUSED, paused.tier)
+        assertEquals(0, paused.sabreIntervalSec)
+        assertTrue(paused.isSabrePaused)
+        assertEquals(0, paused.speedLimitIntervalSec)
 
         assertEquals(2, policy.recordSkippedPoll(2))
     }
@@ -640,7 +641,7 @@ class OverhaulIntelligenceTest {
 
     @Test
     fun `Shared AverageSpeedZoneTracker and offline R8 mode switching keep state and feedback synchronized`() {
-        RadarAppState.onToggleAverageSpeedSimulatorRequested = null
+        RadarAppState.setServiceRunning(false)
         RadarAppState.requestToggleAverageSpeedSimulator()
         assertTrue(RadarAppState.averageSpeedZone.value.active)
         assertTrue(RadarAppState.averageSpeedZoneTracker.isActive())
@@ -649,7 +650,6 @@ class OverhaulIntelligenceTest {
         assertFalse(RadarAppState.averageSpeedZone.value.active)
         assertFalse(RadarAppState.averageSpeedZoneTracker.isActive())
 
-        RadarAppState.onSetR8SensitivityModeRequested = null
         val sent = RadarAppState.requestSetR8SensitivityMode(UnidenSensitivityMode.HIGHWAY)
         assertFalse(sent)
         assertEquals(UnidenSensitivityMode.HIGHWAY, RadarAppState.unidenAutomation.value.activeMode)

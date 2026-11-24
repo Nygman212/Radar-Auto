@@ -146,9 +146,8 @@ class CarSettingsScreen(carContext: CarContext) : Screen(carContext) {
 
         val sabreSubtitle = when (sabreStatus) {
             SabreStatus.PLUGIN_ACTIVE -> "WZSabre Active • $aheadCount alerts ahead • Tap to refresh"
-            SabreStatus.STANDALONE_ACTIVE -> "Direct Feed • $aheadCount alerts ahead • Tap to refresh"
-            SabreStatus.ERROR -> "Feed retry needed • Tap to poll now"
-            SabreStatus.IDLE -> "Idle • Tap to poll road alerts"
+            SabreStatus.ERROR -> "WZSabre retry needed • Tap to poll now"
+            SabreStatus.IDLE -> "Idle • Tap to poll WZSabre alerts"
         }
 
         val quietSummary = if (current.lowSpeedQuietMph > 0) {

@@ -8,6 +8,7 @@ import com.example.audio.AlertAudioManager
 import com.example.auto.MapThemeResolver
 import com.example.state.MapStyleMode
 import com.example.state.RadarAppState
+import com.example.state.RadarCommand
 import com.example.state.TripSummary
 import com.example.trip.TripSessionTracker
 import com.example.trip.TripSummaryStore
@@ -18,7 +19,9 @@ import com.example.voice.VoiceListeningState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -118,9 +121,14 @@ class VoiceTripAndThemeTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val audioManager = AlertAudioManager(context)
         val coordinator = VoiceCommandCoordinator(context, scope, audioManager)
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var muteInvoked = 0
+        val collectJob = collectorScope.launch {
+            RadarAppState.commands.collect { cmd ->
+                if (cmd is RadarCommand.MuteR8) muteInvoked++
+            }
+        }
         try {
-            var muteInvoked = 0
-            RadarAppState.onMuteR8Requested = { muteInvoked++ }
             RadarAppState.setR8Muted(false)
             val initialMuteCalls = muteInvoked
 
@@ -133,7 +141,8 @@ class VoiceTripAndThemeTest {
             assertTrue(voiceState is VoiceListeningState.Executed)
             assertEquals("Radar detector muted", (voiceState as VoiceListeningState.Executed).feedback)
         } finally {
-            RadarAppState.onMuteR8Requested = null
+            collectJob.cancel()
+            collectorScope.cancel()
             coordinator.destroy()
             audioManager.shutdown()
         }

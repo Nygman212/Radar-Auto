@@ -81,12 +81,19 @@ object CarNavigationTemplateHelper {
      */
     fun buildFormattedStepCue(step: NavStepPreview): CharSequence {
         val road = step.roadName.trim()
+        val exitPrefix = step.exitNumber?.trim()?.takeIf { it.isNotBlank() }?.let { "Exit $it" }
+        val headline = when {
+            exitPrefix != null && road.isNotBlank() -> "$exitPrefix • $road"
+            exitPrefix != null -> exitPrefix
+            road.isNotBlank() -> road
+            else -> ""
+        }
         val instr = step.instruction.trim().ifBlank { "Continue on route" }
-        if (road.isBlank()) return instr
+        if (headline.isBlank()) return instr
         val sb = SpannableStringBuilder()
-        sb.append(road)
-        sb.setSpan(StyleSpan(Typeface.BOLD), 0, road.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-        if (!instr.equals(road, ignoreCase = true)) {
+        sb.append(headline)
+        sb.setSpan(StyleSpan(Typeface.BOLD), 0, headline.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (!instr.equals(road, ignoreCase = true) && !instr.equals(headline, ignoreCase = true)) {
             sb.append("\n").append(instr)
         }
         return sb
@@ -105,8 +112,11 @@ object CarNavigationTemplateHelper {
     }
 
     /**
-     * Builds the bottom-left Android Auto ETA estimate bar using TomTom live traffic delay
-     * color-coding (Green = clear / faster than historic, Yellow = moderate delay, Red = heavy delay).
+     * Builds the Android Auto ETA estimate bar using NY-calibrated TomTom live+historical traffic
+     * delay color-coding:
+     * - Green (Normal): 0 to 3 minutes delay
+     * - Yellow (Slight to Moderate): 4 to 10 minutes delay
+     * - Red (Heavy): 11+ minutes delay
      */
     fun buildDestinationTravelEstimate(
         step: NavStepPreview,
@@ -121,9 +131,10 @@ object CarNavigationTemplateHelper {
         val offsetSeconds = tz.getOffset(arrivalMs) / 1_000
         val arrivalTime = DateTimeWithZone.create(arrivalMs, offsetSeconds, tz.id)
 
+        val delayMinutes = ((step.trafficDelaySeconds.coerceAtLeast(0) + 30) / 60)
         val timeColor = when {
-            step.trafficDelaySeconds >= 300 -> CarColor.RED
-            step.trafficDelaySeconds >= 120 -> CarColor.YELLOW
+            delayMinutes >= 11 -> CarColor.RED
+            delayMinutes >= 4 -> CarColor.YELLOW
             else -> CarColor.GREEN
         }
 

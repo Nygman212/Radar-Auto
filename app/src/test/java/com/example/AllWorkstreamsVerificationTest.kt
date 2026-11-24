@@ -246,7 +246,7 @@ class AllWorkstreamsVerificationTest {
     // ── Workstream 4: WZSabre IPC v1.2 Request & Broadened Response Handling ──
 
     @Test
-    fun `SabreClient v1_2 request payload includes lon radius_m and bounding box fields`() {
+    fun `SabreClient v1_2 request payload contains WzSabre v2_3 lat lon radius_m and standard SABRE v1_2 fields`() {
         val client = SabreClient(appContext)
         val loc = Location("gps").apply {
             latitude = 34.0522
@@ -259,14 +259,17 @@ class AllWorkstreamsVerificationTest {
             requestId = "req_123"
         )
         val obj = JSONObject(jsonStr)
+        assertEquals(9, obj.length())
         assertEquals("req_123", obj.getString("request_id"))
         assertEquals(34.0522, obj.getDouble("lat"), 0.0001)
-        assertEquals(-118.2437, obj.getDouble("lng"), 0.0001)
         assertEquals(-118.2437, obj.getDouble("lon"), 0.0001)
-        assertTrue(obj.getDouble("radius_miles") >= 10.0)
-        assertTrue(obj.getInt("radius_m") > 16000)
-        assertTrue(obj.has("north") && obj.has("south") && obj.has("east") && obj.has("west"))
-        assertTrue(obj.has("bounds"))
+        assertTrue(obj.getDouble("radius_m") >= 16093.44)
+        assertEquals(34.0522, obj.getDouble("latitude"), 0.0001)
+        assertEquals(-118.2437, obj.getDouble("longitude"), 0.0001)
+        assertTrue(obj.getDouble("radius") >= 16093.44)
+        assertEquals(obj.getDouble("radius"), obj.getDouble("radius_m"), 0.001)
+        assertEquals("${appContext.packageName}.SABRE_FETCH_RESPONSE", obj.getString("response_action"))
+        assertEquals(appContext.packageName, obj.getString("package_name"))
     }
 
     @Test

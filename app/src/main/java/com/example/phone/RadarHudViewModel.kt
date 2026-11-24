@@ -39,6 +39,7 @@ import com.example.state.PoiCategory
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
+import com.example.state.RadarCommand
 import com.example.state.RadarHudSettings
 import com.example.state.RecentDestinationsStore
 import com.example.state.RouteDestination
@@ -170,6 +171,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val recentR8Telemetry = RadarAppState.recentR8Telemetry
     val r8ThreatSummaryState = RadarAppState.r8ThreatSummaryState
     val routePoints = RadarAppState.routePoints
+    val routeAlternatives = RadarAppState.routeAlternatives
+    val selectedRouteIndex = RadarAppState.selectedRouteIndex
     val routePois = RadarAppState.routePois
     val activePitStop = RadarAppState.activePitStop
     val trafficSavingsNotice = RadarAppState.trafficSavingsNotice
@@ -193,8 +196,15 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val pollingModeState = RadarAppState.pollingModeState
     val drivingEnvironmentMode = RadarAppState.drivingEnvironmentMode
     val mutedAlertDeadlines = RadarAppState.mutedAlertDeadlines
-    val wearNodeStatus = RadarAppState.wearNodeStatus
-    val latestWearSnapshot = RadarAppState.latestWearSnapshot
+    val breadcrumbs7Day = RadarAppState.breadcrumbs7Day
+    val breadcrumbSegmentCount = RadarAppState.breadcrumbSegmentCount
+    val freeDriveLocationInfo = RadarAppState.freeDriveLocationInfo
+    val trafficCameras = RadarAppState.trafficCameras
+    val activeCameraAlert = RadarAppState.activeCameraAlert
+    val gpsLossZones = RadarAppState.gpsLossZones
+    val gpsLossMuteState = RadarAppState.gpsLossMuteState
+    val performanceSummary = RadarAppState.performanceSummary
+    val speedSourceSnapshot = RadarAppState.speedSourceSnapshot
     val bleHexPackets = BlePacketLogger.entries
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
@@ -462,15 +472,15 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             startHudService()
             viewModelScope.launch {
                 delay(250L)
-                RadarAppState.onConnectR8AddressRequested?.invoke(address)
+                RadarAppState.requestConnectR8Address(address)
             }
         } else {
-            RadarAppState.onConnectR8AddressRequested?.invoke(address)
+            RadarAppState.requestConnectR8Address(address)
         }
     }
 
     fun disconnectR8() {
-        RadarAppState.onDisconnectR8Requested?.invoke()
+        RadarAppState.requestDisconnectR8()
     }
 
     private fun ensureServiceStartedIfPermitted(): Boolean {
@@ -541,7 +551,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 RadarAppState.updateSabreDiagnostic("$pkg detected — tap Launch WZSabre if background IPC sleeps")
             }
         } else {
-            RadarAppState.updateSabreStatus(com.example.state.SabreStatus.STANDALONE_ACTIVE, null)
+            RadarAppState.updateSabreStatus(com.example.state.SabreStatus.IDLE, null)
             RadarAppState.updateSabreIpcDiagnostics {
                 it.copy(
                     pluginPackage = null,
@@ -552,11 +562,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     advertisedRequestAction = null,
                     supportedSourcesSummary = null,
                     handshakeConfirmed = false,
-                    fallbackActive = false,
-                    lastSummary = "No app.sabre.* plugin installed — using Standalone Direct Feed"
+                    lastErrorMessage = null,
+                    lastSummary = "No app.sabre.* plugin installed"
                 )
             }
-            RadarAppState.updateSabreDiagnostic("Standalone Direct Feed Ready")
+            RadarAppState.updateSabreDiagnostic("No WZSabre plugin installed")
         }
     }
 
@@ -569,30 +579,37 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 sabreClient.resetIpcCooldown()
                 val pkg = sabreClient.detectInstalledPlugin(forceRefresh = true)
                 if (pkg != null) {
-                    val ack = sabreClient.performHandshake(pkg)
-                    val loc = currentLocation.value ?: android.location.Location("sabre_test").apply {
-                        latitude = 34.0522
-                        longitude = -118.2437
-                    }
-                    val (status, alerts) = sabreClient.fetchAlerts(
-                        location = loc,
-                        lookaheadMiles = settings.value.lookaheadMiles.toDouble(),
-                        allowStandaloneFallback = settings.value.useStandaloneSabreFallback,
-                        forcePluginProbe = true
-                    )
-                    RadarAppState.updateSabreStatus(status, pkg)
-                    if (alerts.isNotEmpty() && !RadarAppState.serviceRunning.value) {
-                        val mode = if (currentLocation.value != null) {
-                            com.example.state.FilterMode.CRUISE_CONE
-                        } else {
-                            com.example.state.FilterMode.NO_FIX
-                        }
-                        RadarAppState.updateSabreAlerts(alerts, alerts, mode)
-                    }
-                    if (status == com.example.state.SabreStatus.PLUGIN_ACTIVE && (alerts.isNotEmpty() || ack)) {
-                        RadarAppState.updateSabreDiagnostic(
-                            "WZSabre IPC OK ($pkg • handshake=${if (ack) "ACK" else "direct"} • ${alerts.size} alert(s))"
+                    val ack = sabreClient.performHandshake(pkg, forceRefresh = true)
+                    val loc = currentLocation.value
+                    if (loc == null || !com.example.sabre.SabreClient.isValidGpsCoordinates(loc.latitude, loc.longitude)) {
+                        RadarAppState.appendSabreIpcTrace(
+                            RadarAppState.SabreIpcDirection.WARN,
+                            "Test FETCH skipped: awaiting valid non-zero live GPS fix"
                         )
+                        RadarAppState.updateSabreStatus(com.example.state.SabreStatus.PLUGIN_ACTIVE, pkg)
+                        RadarAppState.updateSabreDiagnostic(
+                            if (ack) "WZSabre handshake OK ($pkg) • Waiting for live GPS fix before FETCH"
+                            else "$pkg handshake failed • Waiting for live GPS fix"
+                        )
+                    } else {
+                        val (status, alerts) = sabreClient.fetchAlerts(
+                            location = loc,
+                            lookaheadMiles = settings.value.lookaheadMiles.toDouble(),
+                            forcePluginProbe = true
+                        )
+                        RadarAppState.updateSabreStatus(status, pkg)
+                        if (alerts.isNotEmpty() && !RadarAppState.serviceRunning.value) {
+                            RadarAppState.updateSabreAlerts(
+                                alerts,
+                                alerts,
+                                com.example.state.FilterMode.CRUISE_CONE
+                            )
+                        }
+                        if (status == com.example.state.SabreStatus.PLUGIN_ACTIVE && (alerts.isNotEmpty() || ack)) {
+                            RadarAppState.updateSabreDiagnostic(
+                                "WZSabre IPC OK ($pkg • handshake=${if (ack) "ACK" else "direct"} • ${alerts.size} alert(s))"
+                            )
+                        }
                     }
                 } else {
                     pollSabreNow()
@@ -625,11 +642,31 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             }
     }
 
+    /**
+     * One-tap on-demand wake for WZSabre's AltStartupActivity when FETCH repeatedly times out.
+     * Deliberately leaves normal background polling cadence untouched.
+     */
+    fun wakeSabreAltStartup(activityContext: android.content.Context) {
+        sabreClient.wakeSabreAltStartup(activityContext)
+            .onSuccess { target ->
+                RadarAppState.updateSabreDiagnostic("Woke WZSabre via $target — tap Test WZSabre to verify FETCH")
+                RadarAppState.appendLog("SABRE", "Invoked AltStartupActivity ($target)")
+            }
+            .onFailure { err ->
+                val message = err.localizedMessage ?: "Failed to wake WZSabre (Alt Startup)"
+                RadarAppState.updateSabreDiagnostic(message)
+                RadarAppState.appendLog("SABRE", message, isWarning = true)
+            }
+    }
+
     fun testAudioDucking() = audioManager.speakTestAlert()
 
     fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
-        val hook = RadarAppState.onPreviewBandToneRequested
-        if (hook != null) hook.invoke(band, isInstantOn) else audioManager.previewBandTone(band, isInstantOn)
+        if (serviceRunning.value) {
+            RadarAppState.requestPreviewBandTone(band, isInstantOn)
+        } else {
+            audioManager.previewBandTone(band, isInstantOn)
+        }
     }
 
     fun setManualR8SensitivityMode(mode: UnidenSensitivityMode) {
@@ -638,7 +675,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             startHudService()
             viewModelScope.launch {
                 delay(250L)
-                if (RadarAppState.onSetR8SensitivityModeRequested != null) {
+                if (serviceRunning.value) {
                     RadarAppState.requestSetR8SensitivityMode(mode)
                 }
             }
@@ -669,6 +706,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         navSearchDelegate.saveCurrentLocationAsFavorite(slotType, customLabel)
     fun removeFavoriteDestination(id: String) = navSearchDelegate.removeFavoriteDestination(id)
     fun stopNavigation() = RadarAppState.stopNavigation()
+    fun clearActiveRouteOverview() = RadarAppState.endActiveRouteEarly()
+    fun selectRouteAlternative(index: Int) {
+        if (serviceRunning.value) {
+            RadarAppState.requestSelectRouteAlternative(index)
+        } else {
+            NavigatorHolder.selectRouteAlternative(index)
+        }
+    }
     fun togglePoiCategory(category: PoiCategory) = navSearchDelegate.togglePoiCategory(category)
     fun addPoiPitStop(poi: RoutePoi) = NavigatorHolder.setPitStopWaypoint(poi)
     fun clearPitStop() = NavigatorHolder.clearPitStopWaypoint()
@@ -684,7 +729,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun triggerAutoDriveSim() {
-        RadarAppState.onAutoDriveRequested?.invoke()
+        RadarAppState.requestAutoDriveSimulation()
     }
 
     // Delegated AI & Co-Pilot API
@@ -697,18 +742,27 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun tagEncountersWithAi() = aiDelegate.tagEncountersWithAi()
 
     fun startVoiceRecognition() {
-        val hook = RadarAppState.onStartVoiceRecognitionRequested
-        if (hook != null) hook.invoke() else fallbackVoiceCoordinator.startListening()
+        if (serviceRunning.value) {
+            RadarAppState.startVoiceRecognition()
+        } else {
+            fallbackVoiceCoordinator.startListening()
+        }
     }
 
     fun stopVoiceRecognition() {
-        val hook = RadarAppState.onStopVoiceRecognitionRequested
-        if (hook != null) hook.invoke() else fallbackVoiceCoordinator.stopListening()
+        if (serviceRunning.value) {
+            RadarAppState.stopVoiceRecognition()
+        } else {
+            fallbackVoiceCoordinator.stopListening()
+        }
     }
 
     fun handleVoiceTranscript(transcript: String) {
-        val hook = RadarAppState.onProcessVoiceTranscriptRequested
-        if (hook != null) hook.invoke(transcript) else fallbackVoiceCoordinator.handleTranscript(transcript)
+        if (serviceRunning.value) {
+            RadarAppState.dispatch(RadarCommand.ProcessVoiceTranscript(transcript))
+        } else {
+            fallbackVoiceCoordinator.handleTranscript(transcript)
+        }
     }
 
     fun saveCurrentTrip() {
@@ -819,7 +873,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun reportPoliceTrap() = RadarAppState.reportCrowdTrap(SabreAlertType.POLICE)
 
     fun refreshAircraftOverlay() {
-        if (serviceRunning.value && RadarAppState.onRefreshAircraftRequested != null) {
+        if (serviceRunning.value) {
             RadarAppState.requestRefreshAircraft()
             return
         }
@@ -830,88 +884,186 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun refreshWatchConnection() {
-        RadarAppState.onRefreshWearNodesRequested?.invoke()
+    val mapTileCacheStats: StateFlow<com.example.service.MapTileCacheStats>
+        get() = com.example.service.MapTileCacheManager.stats
+
+    fun refreshMapTileCacheStats() {
+        com.example.service.MapTileCacheManager.refreshStatsAsync(getApplication())
     }
 
-    fun sendWatchTestKaAlert() {
-        val hook = RadarAppState.onPushWearTestAlertRequested
-        if (hook != null) {
-            hook.invoke()
-            return
-        }
-        val nowMs = System.currentTimeMillis()
-        val alertId = "wear_preview_ka_${nowMs / 1000L}"
-        val prev = RadarAppState.latestWearSnapshot.value
-        val speed = maxOf(prev.speedMph, RadarAppState.currentSpeedMph.value.toInt().takeIf { it > 0 } ?: 68)
-        val snapshot = com.example.wear.WearHudSnapshot(
-            speedMph = speed,
-            speedLimitMph = prev.speedLimitMph ?: RadarAppState.speedLimitMph.value ?: 65,
-            isNavigating = prev.isNavigating,
-            maneuverDirection = prev.maneuverDirection,
-            turnDistanceMeters = prev.turnDistanceMeters,
-            turnRoadName = prev.turnRoadName,
-            alertActive = true,
-            alertId = alertId,
-            alertIsRadar = true,
-            alertSeverity = com.example.wear.WearAlertSeverity.CRITICAL_KA_LASER,
-            alertTitle = "KA FRONT",
-            alertSubtitle = "34.700 GHz",
-            alertBand = RadarBand.KA.name,
-            signalBars = 7,
-            maxBars = 8,
-            directionShort = "FWD",
-            isMuted = false,
-            muteRemainingSec = 0,
-            serviceRunning = true,
-            timestampMs = nowMs
-        )
-        RadarAppState.updateLatestWearSnapshot(snapshot)
+    fun clearMapTileCache() {
+        com.example.service.MapTileCacheManager.clearCacheAsync(getApplication())
     }
 
-    fun sendWatchTestTurnPreview() {
-        val nowMs = System.currentTimeMillis()
-        val prev = RadarAppState.latestWearSnapshot.value
-        val nextDirection = when (prev.maneuverDirection) {
-            com.example.state.ManeuverDirection.RIGHT.name -> com.example.state.ManeuverDirection.LEFT.name
-            com.example.state.ManeuverDirection.LEFT.name -> com.example.state.ManeuverDirection.RAMP_RIGHT.name
-            else -> com.example.state.ManeuverDirection.RIGHT.name
-        }
-        val nextRoad = when (nextDirection) {
-            com.example.state.ManeuverDirection.LEFT.name -> "I-10 West"
-            com.example.state.ManeuverDirection.RAMP_RIGHT.name -> "Exit 42B • Sunset Blvd"
-            else -> "US-101 North"
-        }
-        RadarAppState.updateLatestWearSnapshot(
-            prev.copy(
-                speedMph = prev.speedMph.takeIf { it > 0 } ?: 64,
-                speedLimitMph = prev.speedLimitMph ?: 65,
-                isNavigating = true,
-                maneuverDirection = nextDirection,
-                turnDistanceMeters = 420,
-                turnRoadName = nextRoad,
-                serviceRunning = true,
-                timestampMs = nowMs
-            )
-        )
+    fun setShowBreadcrumbs7Day(enabled: Boolean) {
+        saveSettings(settings.value.copy(showBreadcrumbs7Day = enabled))
     }
 
-    fun muteActiveWatchAlert() {
-        val nowMs = System.currentTimeMillis()
-        val current = RadarAppState.latestWearSnapshot.value
-        val alertId = current.alertId
-        if (!alertId.isNullOrBlank()) {
-            RadarAppState.muteAlertOnTap(alertId, current.alertIsRadar, RadarAppState.MAX_MUTE_DURATION_MS, nowMs)
+    fun clearBreadcrumbs7Day() {
+        if (serviceRunning.value) {
+            RadarAppState.dispatch(RadarCommand.ClearBreadcrumbs)
         } else {
-            RadarAppState.activateInstantMute(RadarAppState.MAX_MUTE_DURATION_MS, nowMs)
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val dao = com.example.db.RadarAlertDatabase.getInstance(getApplication()).routeBreadcrumbDao()
+                    dao.deleteAll()
+                }
+                RadarAppState.updateBreadcrumbs7Day(emptyList(), rawCount = 0)
+            }
         }
-        RadarAppState.updateLatestWearSnapshot(
-            current.copy(
-                isMuted = true,
-                muteRemainingSec = 30,
-                timestampMs = nowMs
-            )
+    }
+
+    fun setShowAltitudeInStatusPill(enabled: Boolean) {
+        saveSettings(settings.value.copy(showAltitudeInStatusPill = enabled))
+    }
+
+    fun setSpeedCameraAlertsEnabled(enabled: Boolean) {
+        saveSettings(settings.value.copy(speedCameraAlertsEnabled = enabled))
+    }
+
+    fun setRedLightCameraAlertsEnabled(enabled: Boolean) {
+        saveSettings(settings.value.copy(redLightCameraAlertsEnabled = enabled))
+    }
+
+    fun confirmSaveGpsLossZone(label: String? = null) {
+        RadarAppState.requestConfirmSaveGpsLossZone(label)
+    }
+
+    fun dismissGpsLossPrompt() {
+        RadarAppState.requestDismissGpsLossPrompt()
+    }
+
+    fun toggleGpsLossZone(zoneId: String, enabled: Boolean) {
+        if (serviceRunning.value) {
+            RadarAppState.requestToggleGpsLossZone(zoneId, enabled)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                        .gpsLossMuteZoneDao()
+                        .setZoneEnabled(zoneId, enabled)
+                }
+                RadarAppState.updateGpsLossZones(
+                    RadarAppState.gpsLossZones.value.map { z ->
+                        if (z.id == zoneId) z.copy(enabled = enabled) else z
+                    }
+                )
+            }
+        }
+    }
+
+    fun deleteGpsLossZone(zoneId: String) {
+        if (serviceRunning.value) {
+            RadarAppState.requestDeleteGpsLossZone(zoneId)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                        .gpsLossMuteZoneDao()
+                        .deleteZone(zoneId)
+                }
+                RadarAppState.updateGpsLossZones(
+                    RadarAppState.gpsLossZones.value.filterNot { it.id == zoneId }
+                )
+            }
+        }
+    }
+
+    fun resetPerformanceTrip() {
+        RadarAppState.requestResetPerformanceTrip()
+    }
+
+    fun clearPerformanceRecords() {
+        if (serviceRunning.value) {
+            RadarAppState.requestClearPerformanceRecords()
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                        .performanceRunDao()
+                        .deleteAll()
+                }
+                RadarAppState.updatePerformanceSummary(com.example.state.PerformanceSummaryState())
+            }
+        }
+    }
+
+    fun exportSessionGpx(
+        activityContext: android.content.Context,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        exportSessionGeospatial(
+            activityContext = activityContext,
+            format = com.example.service.GeospatialExportFormat.GPX,
+            onResult = onResult
         )
+    }
+
+    fun exportSessionGeoJson(
+        activityContext: android.content.Context,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        exportSessionGeospatial(
+            activityContext = activityContext,
+            format = com.example.service.GeospatialExportFormat.GEOJSON,
+            onResult = onResult
+        )
+    }
+
+    private fun exportSessionGeospatial(
+        activityContext: android.content.Context,
+        format: com.example.service.GeospatialExportFormat,
+        onResult: (Result<String>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val nowMs = System.currentTimeMillis()
+                    val cutoffMs = nowMs - com.example.service.SessionGeospatialExporter.DEFAULT_EXPORT_WINDOW_MS
+                    val breadcrumbRepo = com.example.service.RouteBreadcrumbRepository(appCtx)
+                    val breadcrumbs = breadcrumbRepo.getBreadcrumbsSince(cutoffMs)
+                    val encounters = alertDbRepository.getRadarEncountersSince(cutoffMs)
+                    val activeSabre = RadarAppState.filteredSabreAlerts.value
+                        .ifEmpty { RadarAppState.rawSabreAlerts.value }
+
+                    val payload = when (format) {
+                        com.example.service.GeospatialExportFormat.GPX ->
+                            com.example.service.SessionGeospatialExporter.buildGpx11Xml(
+                                breadcrumbs = breadcrumbs,
+                                encounters = encounters,
+                                sabreAlerts = activeSabre,
+                                generatedAtMs = nowMs
+                            )
+                        com.example.service.GeospatialExportFormat.GEOJSON ->
+                            com.example.service.SessionGeospatialExporter.buildGeoJsonFeatureCollection(
+                                breadcrumbs = breadcrumbs,
+                                encounters = encounters,
+                                sabreAlerts = activeSabre,
+                                generatedAtMs = nowMs
+                            )
+                    }
+                    val file = com.example.service.SessionGeospatialExporter.writeExportFile(
+                        context = appCtx,
+                        format = format,
+                        content = payload,
+                        nowMs = nowMs
+                    )
+                    val shareIntent = com.example.service.SessionGeospatialExporter.buildShareIntent(
+                        context = appCtx,
+                        file = file,
+                        format = format
+                    )
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        activityContext.startActivity(shareIntent)
+                    }
+                    val summary = "Exported ${format.label}: ${breadcrumbs.size} track segs, ${encounters.size} R8 hits, ${activeSabre.size} WzSabre"
+                    RadarAppState.appendLog("EXPORT", "$summary (${file.name})")
+                    summary
+                }
+            }
+            onResult(result)
+        }
     }
 
     private fun readPermissionsSnapshot(): PermissionStatusSnapshot {

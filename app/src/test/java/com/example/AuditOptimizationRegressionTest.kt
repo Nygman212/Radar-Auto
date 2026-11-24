@@ -20,16 +20,19 @@ import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarCommand
 import com.example.state.RadarDirection
 import com.example.state.RoadAlert
 import com.example.state.RouteDestination
 import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
+import com.example.state.UnidenConnectionState
 import com.example.uniden.UnidenR8BleManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -74,12 +77,23 @@ class AuditOptimizationRegressionTest {
     @Test
     fun `manual mute latch survives live unmuted R8w alert packets and syncs r8MutedLiveData`() {
         val nowMs = System.currentTimeMillis()
-        RadarAppState.onMuteR8WithResult = { true }
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val muteCommands = mutableListOf<RadarCommand.MuteR8>()
+        val collectJob = collectorScope.launch {
+            RadarAppState.commands.collect { cmd ->
+                if (cmd is RadarCommand.MuteR8) muteCommands.add(cmd)
+            }
+        }
+        RadarAppState.setServiceRunning(true)
+        RadarAppState.updateUnidenConnectionState(
+            UnidenConnectionState.Connected("Uniden R8", "AA:BB:CC:DD:EE:FF")
+        )
         try {
             val fb = RadarAppState.sendR8Mute()
             assertTrue(fb.deliveredToHardware)
             assertTrue(RadarAppState.r8Muted.value)
             assertEquals(true, RadarAppState.r8MutedLiveData.value)
+            assertEquals(1, muteCommands.size)
 
             // Simulate incoming live R8w CSV packet reporting isMuted = false during active alert
             val livePacket = UnidenAlert(
@@ -102,8 +116,12 @@ class AuditOptimizationRegressionTest {
             assertTrue(unmuteFb.deliveredToHardware)
             assertFalse(RadarAppState.r8Muted.value)
             assertEquals(false, RadarAppState.r8MutedLiveData.value)
+            assertEquals(2, muteCommands.size)
         } finally {
-            RadarAppState.onMuteR8WithResult = null
+            collectJob.cancel()
+            collectorScope.cancel()
+            RadarAppState.setServiceRunning(false)
+            RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
         }
     }
 

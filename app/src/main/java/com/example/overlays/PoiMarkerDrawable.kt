@@ -17,8 +17,15 @@ import kotlin.math.roundToInt
  */
 object PoiMarkerDrawable {
 
+    private const val MAX_CACHE_ENTRIES = 32
+    private val bitmapCache = LinkedHashMap<String, Bitmap>(MAX_CACHE_ENTRIES, 0.75f, true)
+
     fun createBitmap(category: PoiCategory, sizePx: Int, isActivePitStop: Boolean = false): Bitmap {
         val safeSize = sizePx.coerceIn(28, 160)
+        val cacheKey = "${category.name}|$safeSize|$isActivePitStop"
+        synchronized(bitmapCache) {
+            bitmapCache[cacheKey]?.takeIf { !it.isRecycled }?.let { return it }
+        }
         val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val cx = safeSize * 0.5f
@@ -59,6 +66,13 @@ object PoiMarkerDrawable {
         val baselineY = cy - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(glyph, cx, baselineY, textPaint)
 
+        synchronized(bitmapCache) {
+            bitmapCache[cacheKey] = bmp
+            while (bitmapCache.size > MAX_CACHE_ENTRIES) {
+                val eldestKey = bitmapCache.keys.firstOrNull() ?: break
+                bitmapCache.remove(eldestKey)
+            }
+        }
         return bmp
     }
 
@@ -72,4 +86,12 @@ object PoiMarkerDrawable {
         val px = (sizeDp * density).roundToInt().coerceAtLeast(32)
         return BitmapDrawable(context.resources, createBitmap(category, px, isActivePitStop))
     }
+
+    fun clearCache() {
+        synchronized(bitmapCache) {
+            bitmapCache.clear()
+        }
+    }
+
+    internal fun cachedEntryCount(): Int = synchronized(bitmapCache) { bitmapCache.size }
 }

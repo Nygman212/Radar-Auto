@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Application
 import android.location.Location
 import com.example.sabre.AheadFilter
+import com.example.state.FasterRouteOffer
+import com.example.state.LaneGuidanceOption
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavSdkStatus
@@ -30,11 +32,12 @@ import kotlin.math.sin
 
 /**
  * Pure TomTom Turn-by-Turn Routing & Guidance engine providing:
- * - Live + historic traffic-minimizing TomTom Extended Routing (honoring Avoid Tolls / Avoid Highways)
- * - Silent mid-drive traffic optimizer (auto-switches if a faster route saves >= 3 minutes)
+ * - Live + historical traffic routing (`traffic=true`, `departAt=now`, `computeTravelTimeFor=all`)
+ * - Separated free-flow vs traffic-adjusted duration & NY-calibrated traffic delay tracking
+ * - 5-minute silent faster-route polling with tap-to-switch offer (>= 3 min saved, 30s auto-dismiss)
+ * - Road-class lane guidance thresholds (1.5 mi on highways / 750 ft on surface streets) & exit badges
  * - Silent off-route recalculation keeping live vehicle arrow tracking uninterrupted
  * - Intermediate Pit-Stop waypoint support with 80m arrival auto-clear and 1-tap Skip Stop
- * - Multi-alternative 1-tap Detour switching with lateral bypass fallback
  */
 object NavigatorHolder {
 
@@ -47,11 +50,28 @@ object NavigatorHolder {
     private const val OFF_ROUTE_RECOVER_METERS = 45.0
     private const val REROUTE_COOLDOWN_MS = 8_000L
 
-    internal const val TRAFFIC_REEVAL_INTERVAL_MS = 240_000L // 4 minutes
-    internal const val TRAFFIC_MIN_SAVINGS_SECONDS = 180   // 3+ minutes saved triggers silent auto-switch
-    private const val MIN_REMAINING_METERS_FOR_REEVAL = 3_200.0
-    private const val MIN_SPEED_MPS_FOR_REEVAL = 2.2f
+    internal const val TRAFFIC_REEVAL_INTERVAL_MS = 300_000L // 5 minutes
+    internal const val TRAFFIC_MIN_SAVINGS_SECONDS = 180     // 3+ minutes saved triggers silent switch offer
+    internal const val FASTER_ROUTE_OFFER_TTL_MS = FasterRouteOffer.AUTO_DISMISS_MS // 30 seconds
+    private const val MIN_REMAINING_METERS_FOR_REEVAL = 1_600.0
     internal const val PIT_STOP_ARRIVAL_RADIUS_METERS = 80.0
+
+    internal const val HIGHWAY_LANE_GUIDANCE_MAX_METERS = 2_414 // 1.5 miles (7,920 ft)
+    internal const val SURFACE_LANE_GUIDANCE_MAX_METERS = 229   // 750 feet
+
+    private val HIGHWAY_ROAD_TAGS = setOf(
+        "limitedaccess",
+        "motorway",
+        "highway",
+        "freeway",
+        "expressway",
+        "ramp"
+    )
+
+    private val HIGHWAY_SHIELD_REGEX = Regex(
+        pattern = """(^|\b)(I-\d+|US-\d+|SR-\d+|INTERSTATE|FREEWAY|FWY|HIGHWAY|HWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|MOTORWAY|TOLLWAY)(\b|$)""",
+        option = RegexOption.IGNORE_CASE
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val routeRequestSeq = AtomicLong(0L)
@@ -101,6 +121,9 @@ object NavigatorHolder {
     private var trafficReevalJob: Job? = null
 
     @Volatile
+    private var fasterRouteDismissJob: Job? = null
+
+    @Volatile
     private var simulationJob: Job? = null
 
     @Volatile
@@ -135,6 +158,7 @@ object NavigatorHolder {
     fun startRoute(destination: RouteDestination, autoSimulate: Boolean = false) {
         routeFetchJob?.cancel()
         trafficReevalJob?.cancel()
+        fasterRouteDismissJob?.cancel()
         simulationJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
         offRouteStrikeCount = 0
@@ -146,6 +170,7 @@ object NavigatorHolder {
         detourSideSign = 1
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
+        RadarAppState.updateFasterRouteOffer(null)
 
         val origin = RadarAppState.currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
             ?: LatLngPoint(destination.lat - 0.04, destination.lng - 0.04)
@@ -355,7 +380,7 @@ object NavigatorHolder {
             RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
             RadarAppState.appendLog("DETOUR", msg)
             if (!RadarAppState.r8Muted.value) {
-                RadarAppState.onSpeakTtsRequested?.invoke("Detour active$viaText", true)
+                RadarAppState.requestSpeakTts("Detour active$viaText", true)
             }
             return
         }
@@ -400,14 +425,14 @@ object NavigatorHolder {
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
                     RadarAppState.appendLog("DETOUR", msg)
                     if (!RadarAppState.r8Muted.value) {
-                        RadarAppState.onSpeakTtsRequested?.invoke(msg, true)
+                        RadarAppState.requestSpeakTts(msg, true)
                     }
                 } else {
                     restorePreviewAfterRecalcFailure(previousStep, currentDest.placeId)
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Already on fastest route")
                     RadarAppState.appendLog("DETOUR", "No alternate corridor found; staying on current route")
                     if (!RadarAppState.r8Muted.value) {
-                        RadarAppState.onSpeakTtsRequested?.invoke("Already on fastest route", true)
+                        RadarAppState.requestSpeakTts("Already on fastest route", true)
                     }
                 }
             } finally {
@@ -416,6 +441,36 @@ object NavigatorHolder {
                 }
             }
         }
+    }
+
+    /**
+     * Immediately promotes the alternative route at [index] to the active primary route,
+     * refreshing shared route geometry and turn-by-turn state (automatically synced to Android Auto).
+     */
+    fun selectRouteAlternative(index: Int): Boolean {
+        val currentAlternatives = alternativePlans
+        if (index !in currentAlternatives.indices) return false
+        if (index == activeAlternativeIndex && activePlan === currentAlternatives[index]) {
+            return true
+        }
+        val selectedPlan = currentAlternatives[index]
+        applyPlan(selectedPlan, alternatives = currentAlternatives, selectedIndex = index)
+        lastTrafficReevalAtMs = System.currentTimeMillis()
+        val viaText = selectedPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
+        val totalMin = ((selectedPlan.totalDurationSeconds + 30) / 60).coerceAtLeast(1)
+        val msg = "Route switched$viaText ($totalMin min)"
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
+        RadarAppState.appendLog("NAV", msg)
+        return true
+    }
+
+    internal fun seedAlternativePlansForTest(plans: List<OpenRoutePlan>, selectedIndex: Int = 0) {
+        if (plans.isEmpty()) {
+            clearActivePlanState()
+            return
+        }
+        val clamped = selectedIndex.coerceIn(0, plans.lastIndex)
+        applyPlan(plans[clamped], alternatives = plans, selectedIndex = clamped)
     }
 
     private fun applyPlan(
@@ -437,6 +492,7 @@ object NavigatorHolder {
         trackedStepIndex = initialIdx
         etaStabilizer.reset()
         RadarAppState.updateRoutePoints(plan.points)
+        RadarAppState.updateRouteAlternatives(alternatives, activeAlternativeIndex)
 
         val upcoming = plan.steps.getOrNull(initialIdx) ?: plan.steps.firstOrNull()
         val initialStepDistance = if (initialIdx == 1) {
@@ -449,6 +505,22 @@ object NavigatorHolder {
             remainingSeconds = plan.totalDurationSeconds,
             remainingMeters = plan.totalDistanceMeters.toDouble()
         )
+        val initialIsHighway = upcoming?.let {
+            isHighwayRoadForStep(plan = plan, step = it, carPointIndex = 0)
+        } ?: false
+        val initialLanes = upcoming?.let {
+            resolveLaneGuidanceForStep(
+                plan = plan,
+                step = it,
+                distanceToStepMeters = initialStepDistance,
+                isHighway = initialIsHighway
+            )
+        }.orEmpty()
+        val separatedDelaySec = computeSeparatedTrafficDelaySeconds(
+            trafficAdjustedSeconds = clampedDurationSec,
+            freeFlowSeconds = plan.noTrafficDurationSeconds,
+            reportedDelaySeconds = plan.trafficDelaySeconds
+        )
         RadarAppState.updateNavStepPreview(
             NavStepPreview(
                 instruction = upcoming?.instruction ?: "Proceed toward ${plan.destination.name}",
@@ -458,11 +530,14 @@ object NavigatorHolder {
                 remainingSeconds = clampedDurationSec,
                 maneuverDirection = upcoming?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
                 isRecalculating = false,
-                trafficDelaySeconds = plan.trafficDelaySeconds,
+                trafficDelaySeconds = separatedDelaySec,
                 historicDurationSeconds = plan.historicDurationSeconds,
                 noTrafficDurationSeconds = plan.noTrafficDurationSeconds,
                 routingProvider = plan.routingProvider,
-                stepInitialDistanceMeters = currentStepInitialDistanceMeters
+                stepInitialDistanceMeters = currentStepInitialDistanceMeters,
+                laneGuidance = initialLanes,
+                exitNumber = upcoming?.exitNumber,
+                isHighwayRoad = initialIsHighway
             )
         )
     }
@@ -546,16 +621,42 @@ object NavigatorHolder {
         return (currentRemainingSeconds - candidateDurationSeconds) >= minSavingsSeconds
     }
 
+    /**
+     * Immediately switches the active route to the driver-accepted faster route offer
+     * (silent — zero TTS or audio chime) and clears the prompt.
+     */
+    fun acceptFasterRouteOffer(offer: FasterRouteOffer) {
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
+        RadarAppState.updateFasterRouteOffer(null)
+        applyPlan(offer.candidatePlan, alternatives = offer.alternatives, selectedIndex = 0)
+        lastTrafficReevalAtMs = System.currentTimeMillis()
+        val label = "Switched to faster route (-${offer.savedMinutes} min)"
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, label)
+        RadarAppState.appendLog("TRAFFIC", label)
+    }
+
+    internal fun publishFasterRouteOffer(offer: FasterRouteOffer) {
+        fasterRouteDismissJob?.cancel()
+        RadarAppState.updateFasterRouteOffer(offer)
+        val ttlMs = (offer.expiresAtMs - System.currentTimeMillis()).coerceIn(1_000L, FASTER_ROUTE_OFFER_TTL_MS)
+        fasterRouteDismissJob = scope.launch {
+            delay(ttlMs)
+            if (RadarAppState.fasterRouteOffer.value?.id == offer.id) {
+                RadarAppState.updateFasterRouteOffer(null)
+            }
+        }
+    }
+
     private fun maybeEvaluateFasterTrafficRoute(
         carPt: LatLngPoint,
         destination: RouteDestination,
         currentRemainingSeconds: Int,
-        remainingMeters: Double,
-        speedMps: Float
+        remainingMeters: Double
     ) {
         if (!MapsConfig.hasConfiguredTomTomKey()) return
         if (isRecalculatingRoute || isTrafficReevaluating) return
-        if (speedMps < MIN_SPEED_MPS_FOR_REEVAL || remainingMeters < MIN_REMAINING_METERS_FOR_REEVAL) return
+        if (remainingMeters < MIN_REMAINING_METERS_FOR_REEVAL) return
 
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastTrafficReevalAtMs < TRAFFIC_REEVAL_INTERVAL_MS) return
@@ -577,15 +678,21 @@ object NavigatorHolder {
                 }
                 val fastest = candidates.firstOrNull() ?: return@launch
                 val latestRemaining = RadarAppState.navStepPreview.value?.remainingSeconds ?: currentRemainingSeconds
+                val savedSeconds = latestRemaining - fastest.totalDurationSeconds
                 if (shouldAutoSwitchTrafficRoute(latestRemaining, fastest.totalDurationSeconds)) {
-                    val savedMinutes = ((latestRemaining - fastest.totalDurationSeconds) / 60.0)
-                        .roundToInt()
-                        .coerceAtLeast(3)
-                    applyPlan(fastest, alternatives = candidates, selectedIndex = 0)
-                    val notice = "Faster route: saved $savedMinutes min"
-                    RadarAppState.updateTrafficSavingsNotice(notice)
-                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, notice)
-                    RadarAppState.appendLog("TRAFFIC", "Auto-switched silently to faster TomTom route ($notice)")
+                    // Present a silent tap-to-switch notification (no audio chime or TTS, auto-dismisses after 30s)
+                    val offer = FasterRouteOffer(
+                        candidatePlan = fastest,
+                        alternatives = candidates,
+                        savedSeconds = savedSeconds,
+                        routeSummary = fastest.routeSummary,
+                        createdAtMs = System.currentTimeMillis()
+                    )
+                    publishFasterRouteOffer(offer)
+                    RadarAppState.appendLog(
+                        "TRAFFIC",
+                        "Faster route available (-${offer.savedMinutes} min) — awaiting driver tap"
+                    )
                 }
             } finally {
                 isTrafficReevaluating = false
@@ -648,24 +755,29 @@ object NavigatorHolder {
             }
         }
 
-        val remainingRatio = if (plan.totalDistanceMeters > 0) {
-            (distToDestMeters / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
-        } else {
-            1.0
-        }
-        val scaledTrafficDelaySec = (plan.trafficDelaySeconds * remainingRatio).roundToInt().coerceAtLeast(0)
-        val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
-        val scaledNoTrafficSec = (plan.noTrafficDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
-
+        val carPointIdx = findNearestPointIndex(carPt, plan.points)
         val steps = plan.steps
         val instSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else null
         if (steps.isEmpty()) {
-            val etaSec = etaStabilizer.estimateRemainingSeconds(
-                remainingMeters = distToDestMeters,
-                totalRouteDistanceMeters = plan.totalDistanceMeters,
-                totalRouteDurationSeconds = plan.totalDurationSeconds,
-                instantaneousSpeedMps = instSpeedMps
+            val remainingRatio = if (plan.totalDistanceMeters > 0) {
+                (distToDestMeters / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
+            } else {
+                1.0
+            }
+            val rawTrafficDuration = (plan.totalDurationSeconds * remainingRatio).roundToInt()
+            val etaSec = etaStabilizer.stabilizeTrafficAwareSeconds(
+                routedRemainingSeconds = rawTrafficDuration,
+                remainingMeters = distToDestMeters
             )
+            val freeFlowSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
+            val delaySec = computeRemainingTrafficDelaySeconds(
+                plan = plan,
+                carPointIndex = carPointIdx,
+                remainingRatio = remainingRatio,
+                trafficAdjustedRemainingSec = etaSec,
+                freeFlowRemainingSec = freeFlowSec
+            )
+            val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
             RadarAppState.updateNavStepPreview(
                 NavStepPreview(
                     instruction = "Continue toward ${plan.destination.name}",
@@ -675,11 +787,13 @@ object NavigatorHolder {
                     remainingSeconds = etaSec,
                     maneuverDirection = ManeuverDirection.STRAIGHT,
                     isRecalculating = false,
-                    trafficDelaySeconds = scaledTrafficDelaySec,
+                    trafficDelaySeconds = delaySec,
                     historicDurationSeconds = scaledHistoricSec,
-                    noTrafficDurationSeconds = scaledNoTrafficSec,
+                    noTrafficDurationSeconds = freeFlowSec,
                     routingProvider = plan.routingProvider,
-                    stepInitialDistanceMeters = plan.totalDistanceMeters.coerceAtLeast(distToDestMeters.roundToInt())
+                    stepInitialDistanceMeters = plan.totalDistanceMeters.coerceAtLeast(distToDestMeters.roundToInt()),
+                    exitNumber = null,
+                    isHighwayRoad = RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
                 )
             )
             return
@@ -718,13 +832,40 @@ object NavigatorHolder {
         }
         val remainingTailMeters = steps.drop(idx).sumOf { it.distanceMeters }
         val totalRemainingMeters = (stepDist + remainingTailMeters).coerceAtLeast(distToDestMeters.roundToInt())
-        val etaSec = etaStabilizer.estimateRemainingSeconds(
-            remainingMeters = totalRemainingMeters.toDouble(),
-            totalRouteDistanceMeters = plan.totalDistanceMeters,
-            totalRouteDurationSeconds = plan.totalDurationSeconds,
-            instantaneousSpeedMps = instSpeedMps
-        )
+        val remainingRatio = if (plan.totalDistanceMeters > 0) {
+            (totalRemainingMeters.toDouble() / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
+        } else {
+            1.0
+        }
 
+        // Traffic-aware ETA using TomTom's per-step live + historical travel times (separated from free-flow)
+        val rawRoutedRemainingSec = computeTrafficAwareRemainingSeconds(
+            plan = plan,
+            currentStepIndex = idx,
+            distanceToCurrentStepMeters = stepDist,
+            totalRemainingMeters = totalRemainingMeters
+        )
+        val etaSec = etaStabilizer.stabilizeTrafficAwareSeconds(
+            routedRemainingSeconds = rawRoutedRemainingSec,
+            remainingMeters = totalRemainingMeters.toDouble()
+        )
+        val freeFlowRemainingSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
+        val remainingDelaySec = computeRemainingTrafficDelaySeconds(
+            plan = plan,
+            carPointIndex = carPointIdx,
+            remainingRatio = remainingRatio,
+            trafficAdjustedRemainingSec = etaSec,
+            freeFlowRemainingSec = freeFlowRemainingSec
+        )
+        val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
+
+        val isHighway = isHighwayRoadForStep(plan = plan, step = currentStep, carPointIndex = carPointIdx)
+        val activeLanes = resolveLaneGuidanceForStep(
+            plan = plan,
+            step = currentStep,
+            distanceToStepMeters = stepDist,
+            isHighway = isHighway
+        )
         RadarAppState.updateNavStepPreview(
             NavStepPreview(
                 instruction = currentStep.instruction,
@@ -734,11 +875,14 @@ object NavigatorHolder {
                 remainingSeconds = etaSec,
                 maneuverDirection = currentStep.maneuverDirection,
                 isRecalculating = false,
-                trafficDelaySeconds = scaledTrafficDelaySec,
+                trafficDelaySeconds = remainingDelaySec,
                 historicDurationSeconds = scaledHistoricSec,
-                noTrafficDurationSeconds = scaledNoTrafficSec,
+                noTrafficDurationSeconds = freeFlowRemainingSec,
                 routingProvider = plan.routingProvider,
-                stepInitialDistanceMeters = currentStepInitialDistanceMeters
+                stepInitialDistanceMeters = currentStepInitialDistanceMeters,
+                laneGuidance = activeLanes,
+                exitNumber = currentStep.exitNumber,
+                isHighwayRoad = isHighway
             )
         )
 
@@ -746,8 +890,7 @@ object NavigatorHolder {
             carPt = carPt,
             destination = plan.destination,
             currentRemainingSeconds = etaSec,
-            remainingMeters = totalRemainingMeters.toDouble(),
-            speedMps = if (location.hasSpeed()) location.speed else 0f
+            remainingMeters = totalRemainingMeters.toDouble()
         )
     }
 
@@ -798,15 +941,20 @@ object NavigatorHolder {
     fun cleanup() {
         routeFetchJob?.cancel()
         trafficReevalJob?.cancel()
+        fasterRouteDismissJob?.cancel()
         simulationJob?.cancel()
         activePlan = null
         alternativePlans = emptyList()
+        activeAlternativeIndex = 0
         isRecalculatingRoute = false
         isTrafficReevaluating = false
+        RadarAppState.updateRouteAlternatives(emptyList(), 0)
     }
 
     private fun clearActivePlanState() {
         trafficReevalJob?.cancel()
+        fasterRouteDismissJob?.cancel()
+        fasterRouteDismissJob = null
         activePlan = null
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
@@ -818,9 +966,166 @@ object NavigatorHolder {
         isRecalculatingRoute = false
         isTrafficReevaluating = false
         RadarAppState.updateRoutePoints(emptyList())
+        RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateNavStepPreview(null)
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
+        RadarAppState.updateFasterRouteOffer(null)
+    }
+
+    internal fun computeTrafficAwareRemainingSeconds(
+        plan: OpenRoutePlan,
+        currentStepIndex: Int,
+        distanceToCurrentStepMeters: Int,
+        totalRemainingMeters: Int
+    ): Int {
+        val currentStep = plan.steps.getOrNull(currentStepIndex)
+        val stepCumSec = currentStep?.cumulativeTravelTimeSeconds
+        if (stepCumSec != null && plan.totalDurationSeconds > 0) {
+            val prevStep = plan.steps.getOrNull(currentStepIndex - 1)
+            val prevCumSec = prevStep?.cumulativeTravelTimeSeconds ?: 0
+            val approachTotalSec = (stepCumSec - prevCumSec).coerceAtLeast(0)
+            val approachTotalMeters = (prevStep?.distanceMeters ?: currentStep.distanceMeters).coerceAtLeast(1)
+            val approachFrac = (distanceToCurrentStepMeters.toDouble() / approachTotalMeters.toDouble()).coerceIn(0.0, 1.0)
+            val remainingAfterStepSec = (plan.totalDurationSeconds - stepCumSec).coerceAtLeast(0)
+            return (approachTotalSec * approachFrac + remainingAfterStepSec).roundToInt().coerceAtLeast(0)
+        }
+        val ratio = if (plan.totalDistanceMeters > 0) {
+            (totalRemainingMeters.toDouble() / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
+        } else {
+            1.0
+        }
+        return (plan.totalDurationSeconds * ratio).roundToInt().coerceAtLeast(0)
+    }
+
+    internal fun computeRemainingFreeFlowSeconds(
+        plan: OpenRoutePlan,
+        remainingRatio: Double
+    ): Int {
+        val baseFreeFlow = when {
+            plan.noTrafficDurationSeconds > 0 -> plan.noTrafficDurationSeconds
+            plan.totalDurationSeconds > plan.trafficDelaySeconds -> plan.totalDurationSeconds - plan.trafficDelaySeconds
+            else -> plan.totalDurationSeconds
+        }
+        return (baseFreeFlow * remainingRatio.coerceIn(0.0, 1.0)).roundToInt().coerceAtLeast(0)
+    }
+
+    internal fun computeSeparatedTrafficDelaySeconds(
+        trafficAdjustedSeconds: Int,
+        freeFlowSeconds: Int,
+        reportedDelaySeconds: Int
+    ): Int {
+        val directDiff = if (freeFlowSeconds > 0 && trafficAdjustedSeconds > freeFlowSeconds) {
+            trafficAdjustedSeconds - freeFlowSeconds
+        } else {
+            0
+        }
+        return maxOf(reportedDelaySeconds.coerceAtLeast(0), directDiff)
+    }
+
+    internal fun computeRemainingTrafficDelaySeconds(
+        plan: OpenRoutePlan,
+        carPointIndex: Int,
+        remainingRatio: Double,
+        trafficAdjustedRemainingSec: Int,
+        freeFlowRemainingSec: Int
+    ): Int {
+        val sectionDelay = if (plan.trafficSections.isNotEmpty() && carPointIndex >= 0) {
+            var sum = 0.0
+            for (sec in plan.trafficSections) {
+                if (sec.endPointIndex < carPointIndex) continue
+                val span = (sec.endPointIndex - sec.startPointIndex).coerceAtLeast(1)
+                val remainingSpan = if (carPointIndex <= sec.startPointIndex) {
+                    span
+                } else {
+                    (sec.endPointIndex - carPointIndex).coerceAtLeast(0)
+                }
+                sum += sec.delaySeconds * (remainingSpan.toDouble() / span.toDouble())
+            }
+            sum.roundToInt().coerceAtLeast(0)
+        } else {
+            (plan.trafficDelaySeconds * remainingRatio.coerceIn(0.0, 1.0)).roundToInt().coerceAtLeast(0)
+        }
+
+        return computeSeparatedTrafficDelaySeconds(
+            trafficAdjustedSeconds = trafficAdjustedRemainingSec,
+            freeFlowSeconds = freeFlowRemainingSec,
+            reportedDelaySeconds = sectionDelay
+        )
+    }
+
+    internal fun isHighwayRoadForStep(
+        plan: OpenRoutePlan,
+        step: OpenRouteStep,
+        carPointIndex: Int,
+        roadUseTags: List<String> = RadarAppState.currentRoadUseTags.value,
+        currentRoadName: String? = RadarAppState.currentRoadName.value,
+        drivingMode: DrivingEnvironmentMode = RadarAppState.drivingEnvironmentMode.value
+    ): Boolean {
+        if (carPointIndex >= 0 && plan.motorwayPointRanges.any { carPointIndex in it }) {
+            return true
+        }
+        val stepPointIdx = findNearestPointIndex(LatLngPoint(step.maneuverLat, step.maneuverLng), plan.points)
+        if (stepPointIdx >= 0 && plan.motorwayPointRanges.any { stepPointIdx in it || (stepPointIdx - 1) in it }) {
+            return true
+        }
+        if (step.isHighwayApproach || !step.exitNumber.isNullOrBlank()) {
+            return true
+        }
+        val normalizedTags = roadUseTags.map { it.trim().lowercase() }
+        if (normalizedTags.any { tag -> HIGHWAY_ROAD_TAGS.any { tag.contains(it) } }) {
+            return true
+        }
+        val combinedRoad = listOfNotNull(currentRoadName, step.roadName).joinToString(" ")
+        if (combinedRoad.isNotBlank() && HIGHWAY_SHIELD_REGEX.containsMatchIn(combinedRoad)) {
+            return true
+        }
+        return drivingMode == DrivingEnvironmentMode.HIGHWAY
+    }
+
+    private fun findNearestPointIndex(targetPt: LatLngPoint, points: List<LatLngPoint>): Int {
+        if (points.isEmpty()) return -1
+        var nearestIdx = -1
+        var bestDist = Double.MAX_VALUE
+        for (i in points.indices) {
+            val d = AheadFilter.haversineMeters(points[i], targetPt)
+            if (d < bestDist) {
+                bestDist = d
+                nearestIdx = i
+            }
+        }
+        return nearestIdx
+    }
+
+    internal fun laneGuidanceThresholdMeters(isHighway: Boolean): Int {
+        return if (isHighway) HIGHWAY_LANE_GUIDANCE_MAX_METERS else SURFACE_LANE_GUIDANCE_MAX_METERS
+    }
+
+    internal fun resolveLaneGuidanceForStep(
+        plan: OpenRoutePlan,
+        step: OpenRouteStep,
+        distanceToStepMeters: Int,
+        isHighway: Boolean = step.isHighwayApproach || !step.exitNumber.isNullOrBlank()
+    ): List<LaneGuidanceOption> {
+        if (plan.laneSections.isEmpty() || plan.points.isEmpty()) return emptyList()
+        val maxThresholdMeters = laneGuidanceThresholdMeters(isHighway)
+        if (distanceToStepMeters !in 0..maxThresholdMeters) return emptyList()
+
+        val targetPt = LatLngPoint(step.maneuverLat, step.maneuverLng)
+        val nearestPointIdx = findNearestPointIndex(targetPt, plan.points)
+        if (nearestPointIdx < 0) return emptyList()
+        val matched = plan.laneSections.firstOrNull { sec ->
+            nearestPointIdx in (sec.startPointIndex - 4)..(sec.endPointIndex + 4)
+        } ?: plan.laneSections.minByOrNull { sec ->
+            val endPt = plan.points.getOrNull(sec.endPointIndex.coerceIn(0, plan.points.lastIndex))
+                ?: return@minByOrNull Double.MAX_VALUE
+            AheadFilter.haversineMeters(endPt, targetPt)
+        }?.takeIf { sec ->
+            val endPt = plan.points.getOrNull(sec.endPointIndex.coerceIn(0, plan.points.lastIndex))
+                ?: return@takeIf false
+            AheadFilter.haversineMeters(endPt, targetPt) <= 250.0
+        }
+        return matched?.lanes.orEmpty()
     }
 
     internal fun shouldSkipIntermediateStep(

@@ -26,7 +26,10 @@ internal class BackgroundPollingCoordinator(
     private val currentPollingStateProvider: () -> PollingModeState,
     private val onPollSabreOnce: suspend (Boolean) -> Unit,
     private val onRefreshEnforcementRisk: () -> Unit,
-    private val onRefreshThreatSegments: () -> Unit
+    private val onRefreshThreatSegments: () -> Unit,
+    private val onRoadLimitResolved: (ResolvedRoadLimit) -> Unit = { resolved ->
+        RadarAppState.updateSpeedLimitMph(resolved.limitMph)
+    }
 ) {
     private val pollingWakeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
 
@@ -97,7 +100,7 @@ internal class BackgroundPollingCoordinator(
         speedLimitJob = scope.launch {
             speedLimitProvider.maybeFetchRoadLimit(location, minRefreshIntervalMs = minIntervalMs)
                 .onSuccess { resolved ->
-                    RadarAppState.updateSpeedLimitMph(resolved.limitMph)
+                    onRoadLimitResolved(resolved)
                     if (!resolved.roadName.isNullOrBlank()) {
                         RadarAppState.updateCurrentRoadName(resolved.roadName)
                     }
@@ -109,7 +112,7 @@ internal class BackgroundPollingCoordinator(
                         val roadSuffix = resolved.roadName?.let { " on $it" }.orEmpty()
                         RadarAppState.appendLog(
                             "LIMIT",
-                            "Posted/Road limit ${resolved.limitMph} mph$roadSuffix (${resolved.source})"
+                            "TomTom limit ${resolved.limitMph} mph$roadSuffix (${resolved.source})"
                         )
                     }
                 }
@@ -231,11 +234,24 @@ internal class BackgroundPollingCoordinator(
         sabrePollingJob?.cancel()
         sabrePollingJob = scope.launch {
             while (isActive) {
+                val settings = RadarAppState.settings.value
+                val pollingState = currentPollingStateProvider()
+                if (settings.adaptivePollingEnabled && (pollingState.isSabrePaused || pollingState.sabreIntervalSec <= 0)) {
+                    val saved = pollingPolicy.recordSkippedPoll()
+                    RadarAppState.updatePollingModeState(pollingState.copy(estimatedCallsSaved = saved))
+                    delayInterruptible(30_000L)
+                    continue
+                }
                 onPollSabreOnce(false)
-                val adaptiveSec = currentPollingStateProvider().sabreIntervalSec
-                val fallbackSec = RadarAppState.settings.value.sabrePollingIntervalSec.coerceIn(10, 120)
-                val intervalSec = if (RadarAppState.settings.value.adaptivePollingEnabled) adaptiveSec else fallbackSec
-                delayInterruptible(intervalSec.coerceIn(10, 120) * 1_000L)
+                val postPollState = currentPollingStateProvider()
+                val adaptiveSec = postPollState.sabreIntervalSec
+                val fallbackSec = RadarAppState.settings.value.sabrePollingIntervalSec.coerceIn(10, 180)
+                val intervalSec = if (RadarAppState.settings.value.adaptivePollingEnabled) {
+                    if (postPollState.isSabrePaused || adaptiveSec <= 0) 30 else adaptiveSec
+                } else {
+                    fallbackSec
+                }
+                delayInterruptible(intervalSec.coerceIn(10, 180) * 1_000L)
             }
         }
     }

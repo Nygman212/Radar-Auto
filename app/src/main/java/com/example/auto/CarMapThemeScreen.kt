@@ -126,10 +126,14 @@ class CarMapThemeScreen(carContext: CarContext) : Screen(carContext) {
         val actionStrip = ActionStrip.Builder()
             .addAction(
                 Action.Builder()
-                    .setTitle(if (overlaysOnly) "Themes" else "Overlays")
+                    .setTitle(if (overlaysOnly) "HUD & Cams" else "Overlays")
                     .setOnClickListener {
-                        overlaysOnly = !overlaysOnly
-                        invalidate()
+                        if (overlaysOnly) {
+                            screenManager.push(CarHudAndCameraSettingsScreen(carContext))
+                        } else {
+                            overlaysOnly = true
+                            invalidate()
+                        }
                     }
                     .build()
             )
@@ -137,7 +141,12 @@ class CarMapThemeScreen(carContext: CarContext) : Screen(carContext) {
                 Action.Builder()
                     .setIcon(cycleIcon)
                     .setOnClickListener {
-                        cycleToNextTheme()
+                        if (overlaysOnly) {
+                            overlaysOnly = false
+                            invalidate()
+                        } else {
+                            cycleToNextTheme()
+                        }
                     }
                     .build()
             )

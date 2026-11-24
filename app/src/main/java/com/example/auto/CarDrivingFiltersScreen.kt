@@ -85,7 +85,8 @@ class CarDrivingFiltersScreen(carContext: CarContext) : Screen(carContext) {
             onCycleLowSpeedQuiet: () -> Unit,
             onOpenQuickActions: () -> Unit,
             onMuteClick: () -> Unit,
-            onCycleVoiceSpeedMargin: (() -> Unit)? = null
+            onCycleVoiceSpeedMargin: (() -> Unit)? = null,
+            onToggleMuteAllUnderSpeedLimit: ((Boolean) -> Unit)? = null
         ): ListTemplate {
             val quietLabel = if (current.lowSpeedQuietMph == 0) "Off" else "Below ${current.lowSpeedQuietMph} MPH"
             val silentBandLabel = when {
@@ -133,22 +134,36 @@ class CarDrivingFiltersScreen(carContext: CarContext) : Screen(carContext) {
                         .build()
                 )
                 .addItem(
-                    if (onCycleVoiceSpeedMargin != null) {
-                        Row.Builder()
-                            .setTitle("Voice Speed Threshold: $voiceMarginLabel")
-                            .addText("Quiet <= limit + margin (30 mph default) • Tap to cycle")
-                            .setOnClickListener { onCycleVoiceSpeedMargin() }
-                            .build()
-                    } else {
-                        Row.Builder()
-                            .setTitle("Quiet Below Speed Limit")
-                            .addText("Suppress K/X chimes at or under posted speed limit")
-                            .setToggle(
-                                Toggle.Builder { enabled -> onToggleQuietBelowLimit(enabled) }
-                                    .setChecked(current.quietBelowSpeedLimit)
-                                    .build()
-                            )
-                            .build()
+                    when {
+                        onToggleMuteAllUnderSpeedLimit != null -> {
+                            Row.Builder()
+                                .setTitle("Mute All Under Speed Limit")
+                                .addText("Silence all alerts & nav voice when <= posted speed limit")
+                                .setToggle(
+                                    Toggle.Builder { enabled -> onToggleMuteAllUnderSpeedLimit(enabled) }
+                                        .setChecked(current.muteAllAlertsUnderSpeedLimit)
+                                        .build()
+                                )
+                                .build()
+                        }
+                        onCycleVoiceSpeedMargin != null -> {
+                            Row.Builder()
+                                .setTitle("Voice Speed Threshold: $voiceMarginLabel")
+                                .addText("Quiet <= limit + margin (30 mph default) • Tap to cycle")
+                                .setOnClickListener { onCycleVoiceSpeedMargin() }
+                                .build()
+                        }
+                        else -> {
+                            Row.Builder()
+                                .setTitle("Quiet Below Speed Limit")
+                                .addText("Suppress K/X chimes at or under posted speed limit")
+                                .setToggle(
+                                    Toggle.Builder { enabled -> onToggleQuietBelowLimit(enabled) }
+                                        .setChecked(current.quietBelowSpeedLimit)
+                                        .build()
+                                )
+                                .build()
+                        }
                     }
                 )
                 .addItem(
@@ -268,10 +283,16 @@ class CarDrivingFiltersScreen(carContext: CarContext) : Screen(carContext) {
             onCycleLowSpeedQuiet = { cycleLowSpeedQuietMph() },
             onOpenQuickActions = { screenManager.push(CarQuickActionsScreen(carContext)) },
             onMuteClick = {
-                val fb = RadarAppState.sendR8Mute()
+                val fb = RadarAppState.toggleUnifiedHudMute()
                 CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
             },
-            onCycleVoiceSpeedMargin = { cycleVoiceSpeedMargin() }
+            onCycleVoiceSpeedMargin = { cycleVoiceSpeedMargin() },
+            onToggleMuteAllUnderSpeedLimit = { enabled ->
+                persist(
+                    current.copy(muteAllAlertsUnderSpeedLimit = enabled),
+                    if (enabled) "Mute Under Speed Limit: ON" else "Mute Under Speed Limit: OFF"
+                )
+            }
         )
     }
 }

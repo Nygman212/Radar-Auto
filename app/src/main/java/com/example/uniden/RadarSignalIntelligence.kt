@@ -1,16 +1,35 @@
 package com.example.uniden
 
+import android.location.Location
+import com.example.sabre.AheadFilter
+import com.example.state.LatLngPoint
 import com.example.state.RadarBand
+import com.example.state.RoadAlert
+import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Pure RF signal intelligence utilities:
  * - Ka-band police radar gun family hints
  * - Instant-On (I/O) spike classification
  * - Multi-bogey distinct frequency tracking
+ * - Live Uniden R8 + WzSabre police/speed-trap cross-correlation
  */
 object RadarSignalIntelligence {
+
+    const val CORRELATION_MAX_DISTANCE_METERS: Double = 804.672 // 0.5 miles
+    const val CORRELATION_MAX_HEADING_DELTA_DEG: Double = 30.0
+
+    data class SabreCorrelationResult(
+        val isCorrelated: Boolean,
+        val matchedAlert: RoadAlert? = null,
+        val distanceMeters: Double? = null,
+        val headingDeltaDeg: Double? = null
+    )
 
     fun identifyGunFamilyHint(band: RadarBand, frequencyGhz: Double?): String? {
         if (frequencyGhz == null || frequencyGhz <= 0.0) return null
@@ -83,5 +102,90 @@ object RadarSignalIntelligence {
             .map { frequencyKey(it.band, it.frequencyGhz) }
             .distinct()
             .size
+    }
+
+    /**
+     * Cross-correlates a live Uniden R8 hit (`KA`, `MRCD`, `POP`, `LASER`, or non-BSM `K` — even
+     * at 1–2 signal bars) against active forward-corridor WzSabre `POLICE` / `SPEED_TRAP` alerts
+     * within 0.5 miles ([CORRELATION_MAX_DISTANCE_METERS]) and ±30° heading alignment.
+     */
+    fun correlateWithSabrePolice(
+        alert: UnidenAlert,
+        isLikelyBsm: Boolean,
+        carLocation: Location?,
+        aheadSabreAlerts: List<RoadAlert>
+    ): SabreCorrelationResult {
+        val eligibleBand = when (alert.band) {
+            RadarBand.KA, RadarBand.MRCD, RadarBand.POP, RadarBand.LASER -> true
+            RadarBand.K -> !isLikelyBsm
+            else -> false
+        }
+        if (!eligibleBand || carLocation == null || aheadSabreAlerts.isEmpty()) {
+            return SabreCorrelationResult(isCorrelated = false)
+        }
+
+        val hasBearing = carLocation.hasBearing()
+        val carBearingDeg = if (hasBearing) carLocation.bearing.toDouble() else null
+
+        var bestAlert: RoadAlert? = null
+        var bestDist = Double.MAX_VALUE
+        var bestHeadingDelta: Double? = null
+
+        for (candidate in aheadSabreAlerts) {
+            if (candidate.type != SabreAlertType.POLICE && candidate.type != SabreAlertType.SPEED_TRAP) {
+                continue
+            }
+            val distMeters = AheadFilter.haversineMeters(
+                LatLngPoint(carLocation.latitude, carLocation.longitude),
+                LatLngPoint(candidate.lat, candidate.lng)
+            )
+            if (distMeters > CORRELATION_MAX_DISTANCE_METERS) continue
+
+            val headingDelta = if (carBearingDeg != null && distMeters > 5.0) {
+                val bearingToAlert = computeBearingDeg(
+                    carLocation.latitude,
+                    carLocation.longitude,
+                    candidate.lat,
+                    candidate.lng
+                )
+                val delta = shortestAngleDeltaDeg(carBearingDeg, bearingToAlert)
+                if (delta > CORRELATION_MAX_HEADING_DELTA_DEG) continue
+                delta
+            } else {
+                0.0
+            }
+
+            if (distMeters < bestDist) {
+                bestDist = distMeters
+                bestAlert = candidate
+                bestHeadingDelta = headingDelta
+            }
+        }
+
+        return if (bestAlert != null) {
+            SabreCorrelationResult(
+                isCorrelated = true,
+                matchedAlert = bestAlert,
+                distanceMeters = bestDist,
+                headingDeltaDeg = bestHeadingDelta
+            )
+        } else {
+            SabreCorrelationResult(isCorrelated = false)
+        }
+    }
+
+    internal fun computeBearingDeg(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val phi1 = Math.toRadians(lat1)
+        val phi2 = Math.toRadians(lat2)
+        val dLambda = Math.toRadians(lng2 - lng1)
+        val y = sin(dLambda) * cos(phi2)
+        val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLambda)
+        return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+    }
+
+    internal fun shortestAngleDeltaDeg(aDeg: Double, bDeg: Double): Double {
+        var diff = (bDeg - aDeg + 540.0) % 360.0 - 180.0
+        if (diff < -180.0) diff += 360.0
+        return abs(diff)
     }
 }
