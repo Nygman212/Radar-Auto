@@ -203,7 +203,11 @@ class CarPoiScreen(carContext: CarContext) : Screen(carContext) {
                             .setTitle(poi.name)
                             .addText(detailLine)
                             .setOnClickListener {
-                                selectPitStop(poi)
+                                if (poi.category == PoiCategory.EV_CHARGING) {
+                                    screenManager.push(CarEvChargerDetailScreen.fromRoutePoi(carContext, poi))
+                                } else {
+                                    selectPitStop(poi)
+                                }
                             }
                             .build()
                     )

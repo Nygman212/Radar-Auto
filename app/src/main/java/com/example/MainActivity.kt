@@ -64,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -72,6 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -339,6 +341,11 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             ) {
                 if (isExpanded) {
                     NavigationRail(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .zIndex(1f)
+                            .testTag("expanded_navigation_rail"),
+                        windowInsets = WindowInsets(0, 0, 0, 0),
                         containerColor = colors.chromeSurface,
                         header = {
                             Surface(
@@ -449,7 +456,9 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                         )
                     }
                     VerticalDivider(
-                        modifier = Modifier.fillMaxHeight(),
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .zIndex(1f),
                         thickness = 1.dp,
                         color = colors.divider
                     )
@@ -466,11 +475,18 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     }
                 }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = HudTab.COCKPIT.route,
-                    modifier = Modifier.fillMaxSize()
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clipToBounds()
+                        .testTag("main_content_pane")
                 ) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = HudTab.COCKPIT.route,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
                     composable(HudTab.COCKPIT.route) {
                         CockpitScreen(
                             viewModel = viewModel,
@@ -546,6 +562,7 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 }
                             }
                         )
+                    }
                     }
                 }
             }

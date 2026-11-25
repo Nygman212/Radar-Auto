@@ -537,11 +537,6 @@ internal fun SettingsCorridorFiltersSection(
                 },
                 label = { Text("City (2.5 mi)") }
             )
-            FilterChip(
-                selected = !isHighwayPreset && !isCityPreset,
-                onClick = {},
-                label = { Text("Custom") }
-            )
         }
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)

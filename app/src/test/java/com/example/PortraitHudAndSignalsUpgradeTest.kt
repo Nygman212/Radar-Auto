@@ -202,9 +202,9 @@ class PortraitHudAndSignalsUpgradeTest {
     fun `computeBottomSafeMarginPx elevates bottom controls cleanly above docks and zero-inset bezels`() {
         val density = 2f
 
-        // Zero inset still lifts by >= 32dp (64px)
+        // Zero inset floats cleanly by uniform 14dp (28px at 2x density)
         assertEquals(
-            64,
+            28,
             RadarNavScreen.computeBottomSafeMarginPx(
                 surfaceHeight = 1400,
                 stableAreaBottom = 1400,
@@ -213,9 +213,9 @@ class PortraitHudAndSignalsUpgradeTest {
             )
         )
 
-        // When stableAreaBottom reserves 96px dock, lifts 96 + 28dp (56px) = 152px
+        // When stableAreaBottom reserves 96px dock, lifts 96 + 14dp (28px) = 124px
         assertEquals(
-            152,
+            124,
             RadarNavScreen.computeBottomSafeMarginPx(
                 surfaceHeight = 1400,
                 stableAreaBottom = 1304,
@@ -224,9 +224,9 @@ class PortraitHudAndSignalsUpgradeTest {
             )
         )
 
-        // When visibleAreaBottom is even higher (120px inset), respects the larger inset + 28dp
+        // When visibleAreaBottom is even higher (120px inset), respects the larger inset + 14dp
         assertEquals(
-            176,
+            148,
             RadarNavScreen.computeBottomSafeMarginPx(
                 surfaceHeight = 1400,
                 stableAreaBottom = 1340,

@@ -31,7 +31,9 @@ object MapThemeResolver {
         val baseTileSource: OnlineTileSourceBase,
         val overlayTileSource: OnlineTileSourceBase? = null,
         val invertBaseColors: Boolean = false,
-        val requiresTomTomKey: Boolean = false
+        val requiresTomTomKey: Boolean = false,
+        val useUprightVectorLabels: Boolean = false,
+        val vectorLabelApiKey: String? = null
     )
 
     fun resolveEffectiveDarkMode(
@@ -112,9 +114,11 @@ object MapThemeResolver {
             )
             MapViewTheme.SATELLITE -> TileStackSpec(
                 baseTileSource = tomTomSatelliteTileSource(apiKey = tomTomKey),
-                overlayTileSource = tomTomHybridOverlayTileSource(isDark = isDark, apiKey = tomTomKey),
+                overlayTileSource = null,
                 invertBaseColors = false,
-                requiresTomTomKey = false
+                requiresTomTomKey = false,
+                useUprightVectorLabels = true,
+                vectorLabelApiKey = tomTomKey
             )
         }
     }

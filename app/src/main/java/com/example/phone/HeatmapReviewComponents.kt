@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -474,93 +475,124 @@ fun SavedAutoMuteZoneCard(
             .fillMaxWidth()
             .testTag("saved_zone_card_${zone.id}")
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = badgeColor.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
-                modifier = Modifier.size(42.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.DoNotDisturbOn,
-                        contentDescription = null,
-                        tint = badgeColor,
-                        modifier = Modifier.size(20.dp)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = badgeColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.DoNotDisturbOn,
+                            contentDescription = null,
+                            tint = badgeColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = zone.roadName.ifBlank { "Saved Auto-Mute Zone" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (zone.enabled) colors.textPrimary else colors.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val headingSuffix = if (source == AlertSource.RADAR) {
+                        if (zone.matchHeading && zone.bearingDeg != null) {
+                            " • ${com.example.heatmap.AutoMuteIntelligenceEngine.formatCardinalHeading(zone.bearingDeg)} ±${zone.headingToleranceDeg.toInt()}°"
+                        } else {
+                            " • Any dir"
+                        }
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "$badgeLabel • ${zone.radiusMeters.toInt()} m$headingSuffix • ${zone.resolvedOrigin().label}",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+
+                Switch(
+                    checked = zone.enabled,
+                    onCheckedChange = { onToggleEnabled(zone.id) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.onSuccess,
+                        checkedTrackColor = colors.successBg
+                    ),
+                    modifier = Modifier.testTag("toggle_zone_${zone.id}")
+                )
             }
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = zone.roadName.ifBlank { "Saved Auto-Mute Zone" },
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (zone.enabled) colors.textPrimary else colors.textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val headingSuffix = if (source == AlertSource.RADAR) {
-                    if (zone.matchHeading && zone.bearingDeg != null) {
-                        " • ${com.example.heatmap.AutoMuteIntelligenceEngine.formatCardinalHeading(zone.bearingDeg)} ±${zone.headingToleranceDeg.toInt()}°"
-                    } else {
-                        " • Any dir"
-                    }
-                } else {
-                    ""
+                TextButton(
+                    onClick = { onFocusOnMap(zone) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("locate_zone_${zone.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MyLocation,
+                        contentDescription = "Locate zone on map",
+                        tint = colors.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Locate",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accent,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
-                Text(
-                    text = "$badgeLabel • ${zone.radiusMeters.toInt()} m$headingSuffix • ${zone.resolvedOrigin().label}",
-                    fontFamily = MonoFontFamily,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
 
-            IconButton(
-                onClick = { onFocusOnMap(zone) },
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("locate_zone_${zone.id}")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.MyLocation,
-                    contentDescription = "Locate zone on map",
-                    tint = colors.accent
-                )
-            }
-
-            Switch(
-                checked = zone.enabled,
-                onCheckedChange = { onToggleEnabled(zone.id) },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = colors.onSuccess,
-                    checkedTrackColor = colors.successBg
-                ),
-                modifier = Modifier.testTag("toggle_zone_${zone.id}")
-            )
-
-            IconButton(
-                onClick = { onDelete(zone.id) },
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("delete_zone_${zone.id}")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.DeleteOutline,
-                    contentDescription = "Delete auto-mute zone",
-                    tint = colors.dangerAccent
-                )
+                TextButton(
+                    onClick = { onDelete(zone.id) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("delete_zone_${zone.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "Delete auto-mute zone",
+                        tint = colors.dangerAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Remove",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.dangerAccent,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }

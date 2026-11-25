@@ -11,8 +11,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.state.ThreatDistanceFormatter
 import com.example.state.UpcomingHotspotAlert
-import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -30,11 +30,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     companion object {
         const val APPROACH_THRESHOLD_FEET: Int = 2_640 // 0.5 miles
 
-        fun formatFeetCountdown(distanceFeet: Int): String {
-            val safe = distanceFeet.coerceAtLeast(0)
-            val formatted = NumberFormat.getIntegerInstance(Locale.US).format(safe)
-            return "$formatted ft"
-        }
+        fun formatFeetCountdown(distanceFeet: Int): String =
+            ThreatDistanceFormatter.formatDistanceFeet(distanceFeet)
     }
 
     private val density = context.resources.displayMetrics.density

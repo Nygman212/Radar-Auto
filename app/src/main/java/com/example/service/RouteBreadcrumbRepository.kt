@@ -26,10 +26,36 @@ class RouteBreadcrumbRepository(
     companion object {
         const val RETENTION_MS: Long = 7L * 24L * 60L * 60L * 1_000L
         const val MIN_SEGMENT_METERS: Double = 25.0
-        const val MAX_SEGMENT_METERS: Double = 350.0
+        const val MAX_GAP_DURATION_MS: Long = 120_000L
+        const val MAX_GAP_DISTANCE_METERS: Double = 2_414.016 // 1.5 miles
+        const val MAX_SEGMENT_METERS: Double = MAX_GAP_DISTANCE_METERS
+        const val SUBDIVIDE_STEP_METERS: Double = 220.0
         const val MIN_RECORD_SPEED_MPH: Double = 5.0
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
         private const val MAX_RENDERED_SEGMENTS: Int = 900
+        private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
+
+        /**
+         * Determines whether two consecutive points within a trip should be connected
+         * continuously ("connect the dots") or broken into a new polyline segment.
+         */
+        fun shouldConnectGap(
+            previousTripSessionId: String?,
+            currentTripSessionId: String,
+            elapsedMs: Long,
+            distanceMeters: Double
+        ): Boolean {
+            if (previousTripSessionId != null &&
+                previousTripSessionId.isNotBlank() &&
+                currentTripSessionId.isNotBlank() &&
+                previousTripSessionId != currentTripSessionId
+            ) {
+                return false
+            }
+            if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
+            if (!distanceMeters.isFinite() || distanceMeters >= MAX_GAP_DISTANCE_METERS) return false
+            return true
+        }
 
         /**
          * Produces an undirected spatial corridor key for two endpoints quantized to ~35m cells
@@ -84,55 +110,181 @@ class RouteBreadcrumbRepository(
     }
 
     private var lastAnchor: LatLngPoint? = null
+    private var lastAnchorTimestampMs: Long? = null
+    private var lastAnchorTripSessionId: String? = null
     private var lastPrunedAtMs: Long = 0L
+    private val freeDriveSnapWindow = ArrayDeque<TomTomRoadSnapper.RawGpsFix>()
+    private var lastFreeDriveSnapMs: Long = 0L
 
     fun resetAnchor() {
         lastAnchor = null
+        lastAnchorTimestampMs = null
+        lastAnchorTripSessionId = null
+        freeDriveSnapWindow.clear()
+        lastFreeDriveSnapMs = 0L
     }
 
     suspend fun recordLocation(
         location: Location,
         speedMph: Double,
         tripSessionId: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        isDeadReckoned: Boolean = false,
+        activeRoutePoints: List<LatLngPoint> = emptyList(),
+        enableFreeDriveRoadSnap: Boolean = true,
+        freeDriveSnapFn: ((List<TomTomRoadSnapper.RawGpsFix>) -> List<LatLngPoint>?)? = null
     ): Boolean = withContext(Dispatchers.IO) {
-        if (location.hasAccuracy() && location.accuracy > 55f) return@withContext false
+        if (!isDeadReckoned && location.hasAccuracy() && location.accuracy > 55f) return@withContext false
         if (speedMph < MIN_RECORD_SPEED_MPH) return@withContext false
 
         val current = LatLngPoint(location.latitude, location.longitude)
+        val currentHeading = if (location.hasBearing()) location.bearing.toDouble() else null
         val prev = lastAnchor
-        if (prev == null) {
+        val prevTs = lastAnchorTimestampMs
+        if (prev == null || prevTs == null) {
             lastAnchor = current
+            lastAnchorTimestampMs = nowMs
+            lastAnchorTripSessionId = tripSessionId
+            freeDriveSnapWindow.clear()
+            freeDriveSnapWindow.addLast(TomTomRoadSnapper.RawGpsFix(current.lat, current.lng, currentHeading, nowMs))
             return@withContext false
         }
 
+        val elapsedMs = (nowMs - prevTs).coerceAtLeast(0L)
         val distMeters = AheadFilter.haversineMeters(prev, current)
-        if (distMeters < MIN_SEGMENT_METERS) return@withContext false
-        if (distMeters > MAX_SEGMENT_METERS) {
-            // GPS jump/tunnel recovery: reset anchor without drawing a false straight line
+
+        // Start a fresh polyline anchor across separate trips or gaps >= 120s / >= 1.5 miles
+        if (!shouldConnectGap(lastAnchorTripSessionId, tripSessionId, elapsedMs, distMeters)) {
             lastAnchor = current
+            lastAnchorTimestampMs = nowMs
+            lastAnchorTripSessionId = tripSessionId
+            freeDriveSnapWindow.clear()
+            freeDriveSnapWindow.addLast(TomTomRoadSnapper.RawGpsFix(current.lat, current.lng, currentHeading, nowMs))
             return@withContext false
         }
 
-        val key = buildCorridorKey(prev.lat, prev.lng, current.lat, current.lng)
-        dao.insertSegment(
-            RouteBreadcrumbEntity(
-                startLat = prev.lat,
-                startLng = prev.lng,
-                endLat = current.lat,
-                endLng = current.lng,
-                corridorKey = key,
-                recordedAtMs = nowMs,
-                tripSessionId = tripSessionId
+        if (distMeters < MIN_SEGMENT_METERS) return@withContext false
+
+        // Tier 1: Active Navigation — locally snap segment onto TomTom active route curve (zero API cost)
+        val routeSnappedPath = if (activeRoutePoints.size >= 2) {
+            TomTomRoadSnapper.snapSegmentToActiveRoute(
+                start = prev,
+                end = current,
+                activeRoutePoints = activeRoutePoints,
+                headingDeg = currentHeading
             )
-        )
-        lastAnchor = current
+        } else {
+            null
+        }
+
+        // Tier 2: Free-Driving — snap sliding GPS window via TomTom Snap to Roads v1
+        val snappedPath: List<LatLngPoint>? = if (routeSnappedPath != null) {
+            freeDriveSnapWindow.clear()
+            routeSnappedPath
+        } else if (enableFreeDriveRoadSnap) {
+            freeDriveSnapWindow.addLast(TomTomRoadSnapper.RawGpsFix(current.lat, current.lng, currentHeading, nowMs))
+            while (freeDriveSnapWindow.size > TomTomRoadSnapper.MAX_FREE_DRIVE_BATCH_POINTS) {
+                freeDriveSnapWindow.removeFirst()
+            }
+            val shouldQuerySnapApi = freeDriveSnapFn != null ||
+                (MapsConfig.tomTomApiKey() != null &&
+                    freeDriveSnapWindow.size >= 2 &&
+                    (nowMs - lastFreeDriveSnapMs >= FREE_DRIVE_SNAP_MIN_INTERVAL_MS || distMeters >= 90.0))
+            if (shouldQuerySnapApi) {
+                lastFreeDriveSnapMs = nowMs
+                val batch = freeDriveSnapWindow.toList()
+                val snapped = if (freeDriveSnapFn != null) {
+                    runCatching { freeDriveSnapFn(batch) }.getOrNull()
+                } else {
+                    TomTomRoadSnapper.snapFreeDriveBatch(batch)
+                }
+                if (snapped != null && snapped.size >= 2) {
+                    // Retain only the tail fix to anchor the next consecutive batch cleanly
+                    val tail = freeDriveSnapWindow.lastOrNull()
+                    freeDriveSnapWindow.clear()
+                    if (tail != null) {
+                        freeDriveSnapWindow.addLast(
+                            tail.copy(lat = snapped.last().lat, lng = snapped.last().lng)
+                        )
+                    }
+                    snapped
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        if (snappedPath != null && snappedPath.size >= 2) {
+            insertPolylineSegments(snappedPath, nowMs, tripSessionId)
+            lastAnchor = snappedPath.last()
+        } else {
+            // Subdivide larger bridged gaps into connected subsegments with shared endpoints so
+            // corridor aggregation and polyline chaining preserve a seamless continuous trail.
+            val hops = kotlin.math.ceil(distMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
+            var segStart: LatLngPoint = prev
+            for (i in 1..hops) {
+                val fraction = i.toDouble() / hops.toDouble()
+                val segEnd = if (i == hops) {
+                    current
+                } else {
+                    LatLngPoint(
+                        lat = prev.lat + (current.lat - prev.lat) * fraction,
+                        lng = prev.lng + (current.lng - prev.lng) * fraction
+                    )
+                }
+                val key = buildCorridorKey(segStart.lat, segStart.lng, segEnd.lat, segEnd.lng)
+                dao.insertSegment(
+                    RouteBreadcrumbEntity(
+                        startLat = segStart.lat,
+                        startLng = segStart.lng,
+                        endLat = segEnd.lat,
+                        endLng = segEnd.lng,
+                        corridorKey = key,
+                        recordedAtMs = nowMs,
+                        tripSessionId = tripSessionId
+                    )
+                )
+                segStart = segEnd
+            }
+            lastAnchor = current
+        }
+
+        lastAnchorTimestampMs = nowMs
+        lastAnchorTripSessionId = tripSessionId
 
         if (nowMs - lastPrunedAtMs > 6L * 60L * 60L * 1_000L) {
             lastPrunedAtMs = nowMs
             dao.pruneBefore(nowMs - RETENTION_MS)
         }
         true
+    }
+
+    private suspend fun insertPolylineSegments(
+        path: List<LatLngPoint>,
+        nowMs: Long,
+        tripSessionId: String
+    ) {
+        for (i in 0 until path.lastIndex) {
+            val a = path[i]
+            val b = path[i + 1]
+            if (AheadFilter.haversineMeters(a, b) < 1.5) continue
+            val key = buildCorridorKey(a.lat, a.lng, b.lat, b.lng)
+            dao.insertSegment(
+                RouteBreadcrumbEntity(
+                    startLat = a.lat,
+                    startLng = a.lng,
+                    endLat = b.lat,
+                    endLng = b.lng,
+                    corridorKey = key,
+                    recordedAtMs = nowMs,
+                    tripSessionId = tripSessionId
+                )
+            )
+        }
     }
 
     suspend fun loadAggregated7DayTrail(nowMs: Long = System.currentTimeMillis()): List<RenderedBreadcrumbSegment> =
@@ -154,7 +306,7 @@ class RouteBreadcrumbRepository(
         }
 
     suspend fun clearAll() = withContext(Dispatchers.IO) {
-        lastAnchor = null
+        resetAnchor()
         dao.deleteAll()
     }
 }

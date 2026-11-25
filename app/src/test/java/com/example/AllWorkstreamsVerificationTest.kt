@@ -185,7 +185,9 @@ class AllWorkstreamsVerificationTest {
             tomTomApiKeyOverride = fakeKey
         )
         assertEquals("TomTomSatelliteMain", forcedSat.baseTileSource.name())
-        assertNotNull(forcedSat.overlayTileSource)
+        assertNull(forcedSat.overlayTileSource)
+        assertTrue(forcedSat.useUprightVectorLabels)
+        assertEquals(fakeKey, forcedSat.vectorLabelApiKey)
 
         val missingKeyStack = MapThemeResolver.resolveTileStack(
             isDark = true,

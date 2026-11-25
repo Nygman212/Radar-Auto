@@ -31,6 +31,12 @@ enum class RightRailAction {
  */
 class AutoRightActionRailView(context: Context) : LinearLayout(context) {
 
+    companion object {
+        val CONTAINER_BG_ARGB: Int = Color.argb(217, 15, 23, 42) // rgba(15, 23, 42, 0.85)
+        val CONTAINER_BORDER_NIGHT_ARGB: Int = Color.argb(215, 148, 163, 184)
+        val CONTAINER_BORDER_DAY_ARGB: Int = Color.argb(225, 15, 23, 42)
+    }
+
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
 
@@ -41,6 +47,13 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         val icon: ImageView
     )
 
+    private val containerBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(18f).toFloat()
+        setColor(CONTAINER_BG_ARGB)
+        setStroke(dp(1.4f).coerceAtLeast(1), CONTAINER_BORDER_NIGHT_ARGB)
+    }
+
     private val searchSlot: RailButtonSlot
     private val smartContextSlot: RailButtonSlot
     private val settingsSlot: RailButtonSlot
@@ -50,12 +63,17 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
     private var lastIsNavigating: Boolean? = null
 
     val isNavigatingContext: Boolean get() = lastIsNavigating == true
+    val containerBackgroundColorArgb: Int get() = CONTAINER_BG_ARGB
 
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         clipToPadding = false
         clipChildren = false
+        val pad = dp(6f)
+        setPadding(pad, pad, pad, pad)
+        elevation = dp(8f).toFloat()
+        background = containerBg
 
         searchSlot = createRailButton(
             action = RightRailAction.SEARCH,
@@ -89,7 +107,7 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
     ): RailButtonSlot {
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(14f).toFloat()
+            cornerRadius = dp(13f).toFloat()
         }
         val iconView = ImageView(context).apply {
             setImageResource(iconRes)
@@ -101,7 +119,7 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         val container = FrameLayout(context).apply {
             minimumWidth = sizePx
             minimumHeight = sizePx
-            elevation = dp(6f).toFloat()
+            elevation = dp(2f).toFloat()
             background = bg
             contentDescription = description
             layoutParams = LayoutParams(sizePx, sizePx).apply {
@@ -136,11 +154,18 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
             }
         }
 
-        val fillColor = if (isNight) Color.argb(232, 11, 17, 30) else Color.argb(244, 248, 250, 252)
-        val strokeColor = if (isNight) Color.argb(175, 0, 229, 255) else Color.argb(185, 15, 23, 42)
-        val iconTint = if (isNight) Color.rgb(226, 232, 240) else Color.rgb(15, 23, 42)
-        val accentTint = if (isNight) Color.rgb(0, 229, 255) else Color.rgb(2, 132, 199)
-        val strokePx = dp(1.4f).coerceAtLeast(1)
+        // High-contrast dark translucent backing container keeps icons crisp over heatmap blobs
+        containerBg.setColor(CONTAINER_BG_ARGB)
+        containerBg.setStroke(
+            dp(1.4f).coerceAtLeast(1),
+            if (isNight) CONTAINER_BORDER_NIGHT_ARGB else CONTAINER_BORDER_DAY_ARGB
+        )
+
+        val fillColor = Color.argb(235, 15, 23, 42)
+        val strokeColor = if (isNight) Color.argb(190, 0, 229, 255) else Color.argb(210, 148, 163, 184)
+        val iconTint = Color.WHITE
+        val accentTint = Color.rgb(0, 229, 255)
+        val strokePx = dp(1.2f).coerceAtLeast(1)
 
         allSlots.forEach { slot ->
             slot.bg.setColor(fillColor)

@@ -4,6 +4,7 @@ import android.location.Location
 import com.example.state.FilterMode
 import com.example.state.LatLngPoint
 import com.example.state.RoadAlert
+import com.example.state.SabreAlertType
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -11,7 +12,18 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Spatial filtering engine ("Ahead on My Road").
+ * Spatial & directional filtering engine ("Ahead on My Road").
+ *
+ * Directional WzSabre Rule:
+ * - **Bidirectional Police/Enforcement Exception:** Always retains `POLICE`, `SPEED_TRAP`, and
+ *   `CAMERA` alerts regardless of heading so radar/speed traps on both sides of divided highways
+ *   are displayed, logged to heatmaps, and scored.
+ * - **Directional Filter for Other Alerts (`HAZARD`, `ACCIDENT`, `JAM`, `ROAD_CLOSED` /
+ *   `CONSTRUCTION`, `WEATHER`, `OTHER`):** Compares reported alert heading (`magvar` / `direction`)
+ *   against the nearest active route polyline segment bearing (or live vehicle GPS heading when
+ *   free-driving) and discards alerts with circular angular difference > 45°.
+ * - **Missing-Bearing Fallback:** Non-police alerts without a valid bearing are retained only if
+ *   they snap within 25m of the active route polyline.
  *
  * Mode 1 (Active Route Corridor): Projects alerts onto the remaining upcoming route polyline
  * ahead of the car. Retains alerts within [corridorWidthMeters] lateral offset and
@@ -26,11 +38,117 @@ object AheadFilter {
     private const val METERS_PER_MILE = 1_609.344
     private const val CRUISE_CONE_HALF_ANGLE_DEG = 30.0
     private const val MIN_CRUISE_SPEED_MPS = 2.2352 // ~5 mph
+    const val MAX_DIRECTIONAL_ALERT_ANGLE_DEG: Double = 45.0
+    const val MISSING_BEARING_ROUTE_SNAP_MAX_METERS: Double = 25.0
 
     data class FilterResult(
         val alerts: List<RoadAlert>,
         val mode: FilterMode
     )
+
+    /**
+     * Bidirectional Police / Enforcement exception: `POLICE`, `SPEED_TRAP`, and `CAMERA` alerts
+     * are always retained regardless of travel heading.
+     */
+    fun isBidirectionalPoliceException(type: SabreAlertType): Boolean {
+        return type == SabreAlertType.POLICE ||
+            type == SabreAlertType.SPEED_TRAP ||
+            type == SabreAlertType.CAMERA
+    }
+
+    /**
+     * Shortest circular angular difference in degrees (`0.0..180.0`) between two bearings (`0..359°`):
+     * `abs((((alertBearing - travelBearing + 540) % 360 + 360) % 360) - 180)`.
+     */
+    fun shortestCircularAngleDiffDeg(alertBearingDeg: Double, travelBearingDeg: Double): Double {
+        if (!alertBearingDeg.isFinite() || !travelBearingDeg.isFinite()) return 180.0
+        val raw = ((alertBearingDeg - travelBearingDeg + 540.0) % 360.0 + 360.0) % 360.0
+        return abs(raw - 180.0)
+    }
+
+    /**
+     * Finds the nearest segment on [route] to [point] and returns Pair(segmentBearingDeg, lateralMeters),
+     * or null when [route] has fewer than 2 non-degenerate points.
+     */
+    fun nearestRouteSegmentBearingAndDistance(
+        point: LatLngPoint,
+        route: List<LatLngPoint>
+    ): Pair<Double, Double>? {
+        if (!point.lat.isFinite() || !point.lng.isFinite() || route.size < 2) return null
+        var bestLateral = Double.MAX_VALUE
+        var bestBearing = 0.0
+        for (i in 0 until route.size - 1) {
+            val a = route[i]
+            val b = route[i + 1]
+            if (!a.lat.isFinite() || !a.lng.isFinite() || !b.lat.isFinite() || !b.lng.isFinite()) continue
+            if (haversineMeters(a, b) < 0.5) continue
+            val (perpDist, _) = pointToSegmentMeters(point, a, b)
+            if (perpDist < bestLateral) {
+                bestLateral = perpDist
+                bestBearing = bearingDegrees(a, b)
+            }
+        }
+        return if (bestLateral < Double.MAX_VALUE) bestBearing to bestLateral else null
+    }
+
+    /**
+     * Evaluates whether a single WzSabre [alert] passes directional filtering.
+     */
+    fun shouldRetainAlertByDirection(
+        alert: RoadAlert,
+        routePoints: List<LatLngPoint>,
+        vehicleBearingDeg: Double?,
+        maxAngleDiffDeg: Double = MAX_DIRECTIONAL_ALERT_ANGLE_DEG,
+        missingBearingMaxRouteMeters: Double = MISSING_BEARING_ROUTE_SNAP_MAX_METERS
+    ): Boolean {
+        if (!alert.lat.isFinite() || !alert.lng.isFinite()) {
+            return false
+        }
+        if (isBidirectionalPoliceException(alert.type)) {
+            return true
+        }
+
+        val alertPt = LatLngPoint(alert.lat, alert.lng)
+        val routeMatch = nearestRouteSegmentBearingAndDistance(alertPt, routePoints)
+        val travelBearing = routeMatch?.first ?: vehicleBearingDeg?.takeIf { it.isFinite() }
+        val alertBearing = alert.bearingDeg?.takeIf { it.isFinite() && it in 0.0..360.0 }
+
+        if (alertBearing != null) {
+            if (travelBearing == null) {
+                // Without any route or GPS travel heading yet, retain only if snapped tightly to route
+                return routeMatch != null && routeMatch.second <= missingBearingMaxRouteMeters
+            }
+            val diff = shortestCircularAngleDiffDeg(alertBearing, travelBearing)
+            return diff <= maxAngleDiffDeg
+        }
+
+        // Non-police alert omits a valid bearing: retain only if it snaps within 25m of active route polyline
+        return routeMatch != null && routeMatch.second <= missingBearingMaxRouteMeters
+    }
+
+    /**
+     * Filters WzSabre alerts across ingestion, heatmap persistence, map markers, and Risk Score
+     * so opposite-direction (`~180°`) and cross-street (`~90°`) non-police alerts are excluded
+     * while bidirectional `POLICE` / `SPEED_TRAP` / `CAMERA` alerts are always retained.
+     */
+    fun filterAlertsByDirection(
+        alerts: List<RoadAlert>,
+        routePoints: List<LatLngPoint>,
+        vehicleBearingDeg: Double?,
+        maxAngleDiffDeg: Double = MAX_DIRECTIONAL_ALERT_ANGLE_DEG,
+        missingBearingMaxRouteMeters: Double = MISSING_BEARING_ROUTE_SNAP_MAX_METERS
+    ): List<RoadAlert> {
+        if (alerts.isEmpty()) return emptyList()
+        return alerts.filter { alert ->
+            shouldRetainAlertByDirection(
+                alert = alert,
+                routePoints = routePoints,
+                vehicleBearingDeg = vehicleBearingDeg,
+                maxAngleDiffDeg = maxAngleDiffDeg,
+                missingBearingMaxRouteMeters = missingBearingMaxRouteMeters
+            )
+        }
+    }
 
     fun filterAhead(
         carLocation: Location?,
@@ -67,12 +185,17 @@ object AheadFilter {
         lookaheadMiles: Double = 5.0
     ): FilterResult {
         val maxLookaheadMeters = lookaheadMiles * METERS_PER_MILE
+        val directionallyValidAlerts = filterAlertsByDirection(
+            alerts = rawAlerts,
+            routePoints = routePoints,
+            vehicleBearingDeg = bearingDeg
+        )
 
         if (routePoints.size >= 2) {
             val filtered = filterAlongRoute(
                 carPt = carPoint,
                 route = routePoints,
-                alerts = rawAlerts,
+                alerts = directionallyValidAlerts,
                 maxCorridorMeters = corridorWidthMeters,
                 maxLookaheadMeters = maxLookaheadMeters
             )
@@ -83,7 +206,7 @@ object AheadFilter {
             val filtered = filterByHeadingCone(
                 carPt = carPoint,
                 bearingDeg = bearingDeg,
-                alerts = rawAlerts,
+                alerts = directionallyValidAlerts,
                 maxLookaheadMeters = maxLookaheadMeters
             )
             return FilterResult(filtered, FilterMode.CRUISE_CONE)

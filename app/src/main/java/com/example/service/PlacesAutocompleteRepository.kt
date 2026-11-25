@@ -5,6 +5,7 @@ import android.location.Location
 import android.net.Uri
 import com.example.sabre.AheadFilter
 import com.example.state.LatLngPoint
+import com.example.state.PoiCategory
 import com.example.state.RouteDestination
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,7 +22,8 @@ data class DestinationSuggestion(
     val secondaryText: String,
     val distanceMeters: Int? = null,
     val lat: Double? = null,
-    val lng: Double? = null
+    val lng: Double? = null,
+    val isEvChargingStation: Boolean = false
 ) {
     fun formattedDistanceMiles(): String? {
         val meters = distanceMeters ?: return null
@@ -223,6 +225,7 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
                             else -> null
                         }
                         val id = item.optString("id", "").ifBlank { "tt_$i" }
+                        val isEvCharger = detectEvChargingStation(poi, primary)
 
                         add(
                             DestinationSuggestion(
@@ -231,12 +234,56 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
                                 secondaryText = secondary,
                                 distanceMeters = distMeters,
                                 lat = lat,
-                                lng = lng
+                                lng = lng,
+                                isEvChargingStation = isEvCharger
                             )
                         )
                     }
                 }
             }.getOrDefault(emptyList())
+        }
+
+        internal fun detectEvChargingStation(poiObj: JSONObject?, primaryName: String): Boolean {
+            val catSetArr = poiObj?.optJSONArray("categorySet")
+            if (catSetArr != null) {
+                for (i in 0 until catSetArr.length()) {
+                    val id = catSetArr.optJSONObject(i)?.optInt("id", -1) ?: -1
+                    if (id > 0 && PoiCategory.EV_CHARGING.matchesTomTomCategoryId(id)) {
+                        return true
+                    }
+                }
+            }
+            val categoriesArr = poiObj?.optJSONArray("categories")
+            if (categoriesArr != null) {
+                for (i in 0 until categoriesArr.length()) {
+                    val cat = categoriesArr.optString(i, "").lowercase(Locale.US)
+                    if (cat.contains("electric vehicle") ||
+                        cat.contains("charging station") ||
+                        cat.contains("ev charging")
+                    ) {
+                        return true
+                    }
+                }
+            }
+            val classificationsArr = poiObj?.optJSONArray("classifications")
+            if (classificationsArr != null) {
+                for (i in 0 until classificationsArr.length()) {
+                    val code = classificationsArr.optJSONObject(i)?.optString("code", "")?.uppercase(Locale.US).orEmpty()
+                    if (code.contains("ELECTRIC_VEHICLE") || code.contains("CHARGING_STATION")) {
+                        return true
+                    }
+                }
+            }
+            val lowerName = primaryName.lowercase(Locale.US)
+            return lowerName.contains("supercharger") ||
+                lowerName.contains("electrify america") ||
+                lowerName.contains("evgo") ||
+                lowerName.contains("chargepoint") ||
+                lowerName.contains("charging station") ||
+                lowerName.contains("ev charger") ||
+                lowerName.contains("fast charger") ||
+                lowerName.contains("ionna") ||
+                lowerName.contains("blink charging")
         }
     }
 }

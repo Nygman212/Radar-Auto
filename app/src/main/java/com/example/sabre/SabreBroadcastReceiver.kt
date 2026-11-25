@@ -445,41 +445,56 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             }
 
             RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)
-            if (loc != null && SabreClient.isValidGpsCoordinates(loc.latitude, loc.longitude)) {
-                val speedMps = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
-                val bearingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null
+            val routePoints = RadarAppState.routePoints.value
+            val validLoc = loc?.takeIf { SabreClient.isValidGpsCoordinates(it.latitude, it.longitude) }
+            val bearingDeg = if (validLoc != null && validLoc.hasBearing()) validLoc.bearing.toDouble() else null
+            val directionallyFilteredAlerts = if (validLoc != null || routePoints.size >= 2) {
+                AheadFilter.filterAlertsByDirection(
+                    alerts = visibleAlerts,
+                    routePoints = routePoints,
+                    vehicleBearingDeg = bearingDeg
+                )
+            } else {
+                visibleAlerts
+            }
+            if (validLoc != null) {
+                val speedMps = if (validLoc.hasSpeed()) validLoc.speed.toDouble() else 0.0
                 val filtered = AheadFilter.filterAheadPoints(
-                    carPoint = LatLngPoint(loc.latitude, loc.longitude),
+                    carPoint = LatLngPoint(validLoc.latitude, validLoc.longitude),
                     bearingDeg = bearingDeg,
                     speedMps = speedMps,
-                    routePoints = RadarAppState.routePoints.value,
-                    rawAlerts = visibleAlerts,
+                    routePoints = routePoints,
+                    rawAlerts = directionallyFilteredAlerts,
                     corridorWidthMeters = settings.corridorWidthMeters.toDouble(),
                     lookaheadMiles = settings.lookaheadMiles.toDouble()
                 )
-                RadarAppState.updateSabreAlerts(visibleAlerts, filtered.alerts, filtered.mode)
+                RadarAppState.updateSabreAlerts(directionallyFilteredAlerts, filtered.alerts, filtered.mode)
                 RadarAppState.updateSabreDiagnostic(
-                    "Plugin IPC active ($verifiedSource • ${visibleAlerts.size} alert(s), ${filtered.alerts.size} ahead)"
+                    "Plugin IPC active ($verifiedSource • ${directionallyFilteredAlerts.size} alert(s), ${filtered.alerts.size} ahead)"
                 )
             } else {
-                RadarAppState.updateSabreAlerts(visibleAlerts, visibleAlerts, FilterMode.NO_FIX)
+                RadarAppState.updateSabreAlerts(
+                    directionallyFilteredAlerts,
+                    directionallyFilteredAlerts,
+                    FilterMode.NO_FIX
+                )
                 val suffix = if (!locationGranted) {
                     " • Grant Location for corridor filtering"
                 } else {
                     " • Awaiting GPS fix"
                 }
                 RadarAppState.updateSabreDiagnostic(
-                    "Plugin IPC active ($verifiedSource • ${visibleAlerts.size} alert(s)$suffix)"
+                    "Plugin IPC active ($verifiedSource • ${directionallyFilteredAlerts.size} alert(s)$suffix)"
                 )
             }
-            if (visibleAlerts.isNotEmpty()) {
+            if (directionallyFilteredAlerts.isNotEmpty()) {
                 receiverScope.launch(Dispatchers.IO) {
                     runCatching {
                         val persistedZones = activeZonesOverrideForTest ?: repo.getAllZonesSnapshot()
                         val toPersist = if (settings.autoLockoutsEnabled && persistedZones.isNotEmpty()) {
-                            AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(visibleAlerts, persistedZones)
+                            AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(directionallyFilteredAlerts, persistedZones)
                         } else {
-                            visibleAlerts
+                            directionallyFilteredAlerts
                         }
                         if (toPersist.isNotEmpty()) {
                             repo.recordSabreAlerts(toPersist)

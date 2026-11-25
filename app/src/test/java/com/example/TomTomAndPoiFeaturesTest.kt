@@ -92,9 +92,9 @@ class TomTomAndPoiFeaturesTest {
         assertFalse(satStack.invertBaseColors)
         val satBaseUrl = satStack.baseTileSource.getTileURLString(sampleTile)
         assertTrue("Expected TomTom sat/main tile URL, got: $satBaseUrl", satBaseUrl.contains("/sat/main/12/655/1583.jpg?key=$fakeKey"))
-        assertNotNull("Satellite Hybrid should pair TomTom Satellite with TomTom Hybrid labels", satStack.overlayTileSource)
-        val hybridUrl = satStack.overlayTileSource!!.getTileURLString(sampleTile)
-        assertTrue("Expected TomTom hybrid overlay URL, got: $hybridUrl", hybridUrl.contains("/hybrid/night/12/655/1583.png?key=$fakeKey"))
+        assertNull("Satellite should not stack rasterized hybrid text tiles that rotate upside-down", satStack.overlayTileSource)
+        assertTrue("Satellite should enable upright vector road labels and highway shields", satStack.useUprightVectorLabels)
+        assertEquals(fakeKey, satStack.vectorLabelApiKey)
     }
 
     @Test

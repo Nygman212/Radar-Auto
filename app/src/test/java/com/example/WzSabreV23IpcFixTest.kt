@@ -359,4 +359,125 @@ class WzSabreV23IpcFixTest {
             }
         )
     }
+
+    @Test
+    fun `rapid duplicate startup handshake calls within 1500ms coalesce into a single HANDSHAKE broadcast`() = runBlocking {
+        installWzSabre()
+        var fakeNowMs = 10_000L
+        SabreClient.handshakeClockMs = { fakeNowMs }
+        shadowOf(ctx).clearBroadcastIntents()
+
+        // 1. Two concurrent startup callers with forceRefresh = false must coalesce onto 1 broadcast
+        val caller1 = async {
+            client.performHandshake("app.sabre.wzsabre", forceRefresh = false, timeoutMs = 400L)
+        }
+        val caller2 = async {
+            delay(25L)
+            client.performHandshake("app.sabre.wzsabre", forceRefresh = false, timeoutMs = 400L)
+        }
+
+        delay(60L)
+        val handshakeBroadcastsWhileInFlight = shadowOf(ctx).broadcastIntents
+            .filter { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        assertEquals(
+            "Concurrent duplicate startup handshakes must emit only 1 HANDSHAKE broadcast",
+            1,
+            handshakeBroadcastsWhileInFlight.size
+        )
+        assertEquals(1, SabreClient.activeHandshakeAttemptCountForTest())
+
+        // Deliver ACK and verify both coalesced callers resolve true
+        SabreClient.notifyExternalHandshakeAck(
+            """{"protocol_version":1,"name":"WZSabre","version":"2.3","request_action":"app.sabre.wzsabre.REQUEST"}""",
+            sourcePackage = "app.sabre.wzsabre"
+        )
+        assertTrue(caller1.await())
+        assertTrue(caller2.await())
+
+        // 2. Sequential duplicate after uncached timeout within 1500ms debounce window must be skipped
+        SabreClient.clearDiscoveryCacheForTest()
+        fakeNowMs = 50_000L
+        SabreClient.handshakeClockMs = { fakeNowMs }
+        shadowOf(ctx).clearBroadcastIntents()
+
+        // First call times out quickly without ACK
+        assertFalse(client.performHandshake("app.sabre.wzsabre", forceRefresh = false, timeoutMs = 40L))
+        assertEquals(
+            1,
+            shadowOf(ctx).broadcastIntents.count { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        )
+
+        // Second call 500ms later (< 1500ms debounce) must be skipped without sending a broadcast
+        fakeNowMs += 500L
+        assertFalse(client.performHandshake("app.sabre.wzsabre", forceRefresh = false, timeoutMs = 40L))
+        assertEquals(
+            "Duplicate HANDSHAKE within 1500ms debounce window must be skipped",
+            1,
+            shadowOf(ctx).broadcastIntents.count { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        )
+
+        // Third call after >= 1500ms window elapses dispatches normally
+        fakeNowMs += SabreClient.HANDSHAKE_DEBOUNCE_WINDOW_MS
+        assertFalse(client.performHandshake("app.sabre.wzsabre", forceRefresh = false, timeoutMs = 40L))
+        assertEquals(
+            "HANDSHAKE after 1500ms debounce window should dispatch again",
+            2,
+            shadowOf(ctx).broadcastIntents.count { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        )
+    }
+
+    @Test
+    fun `forceRefresh true bypasses both in-flight check and 1500ms debounce window to dispatch immediately`() = runBlocking {
+        installWzSabre()
+        var fakeNowMs = 20_000L
+        SabreClient.handshakeClockMs = { fakeNowMs }
+        shadowOf(ctx).clearBroadcastIntents()
+
+        // Start an in-flight handshake with forceRefresh = false
+        val inFlight = async {
+            client.performHandshake("app.sabre.wzsabre", forceRefresh = false, timeoutMs = 400L)
+        }
+        delay(40L)
+        assertEquals(
+            1,
+            shadowOf(ctx).broadcastIntents.count { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        )
+
+        // Manual test action (forceRefresh = true) 100ms later while still in-flight must dispatch immediately
+        fakeNowMs += 100L
+        val forced = async {
+            client.performHandshake("app.sabre.wzsabre", forceRefresh = true, timeoutMs = 400L)
+        }
+        delay(40L)
+        assertEquals(
+            "forceRefresh = true must bypass in-flight & debounce checks and dispatch immediately",
+            2,
+            shadowOf(ctx).broadcastIntents.count { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        )
+
+        // Complete both with ACK
+        SabreClient.notifyExternalHandshakeAck(
+            """{"protocol_version":1,"name":"WZSabre","version":"2.3","request_action":"app.sabre.wzsabre.REQUEST"}""",
+            sourcePackage = "app.sabre.wzsabre"
+        )
+        assertTrue(inFlight.await())
+        assertTrue(forced.await())
+
+        // Even immediately after an ACK (within 1500ms and cached), forceRefresh = true dispatches again immediately
+        fakeNowMs += 150L
+        val forcedAfterAck = async {
+            client.performHandshake("app.sabre.wzsabre", forceRefresh = true, timeoutMs = 200L)
+        }
+        delay(40L)
+        assertEquals(
+            "forceRefresh = true must dispatch immediately even inside 1500ms debounce window after ACK",
+            3,
+            shadowOf(ctx).broadcastIntents.count { it.action == "app.sabre.wzsabre.HANDSHAKE" }
+        )
+        SabreClient.notifyExternalHandshakeAck(
+            """{"protocol_version":1,"name":"WZSabre","version":"2.3","request_action":"app.sabre.wzsabre.REQUEST"}""",
+            sourcePackage = "app.sabre.wzsabre"
+        )
+        assertTrue(forcedAfterAck.await())
+    }
 }

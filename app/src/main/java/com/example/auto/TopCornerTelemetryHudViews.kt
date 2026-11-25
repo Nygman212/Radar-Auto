@@ -31,63 +31,46 @@ class RiskCircleBadgeView(context: Context) : View(context) {
 
     companion object {
         /**
-         * Maps enforcement risk score [0..100] to a continuous hue/saturation/opacity ramp:
-         * - 0–29:  Low (muted emerald, lower fill alpha)
-         * - 30–54: Moderate (warm amber, medium fill alpha)
-         * - 55–79: High (vivid orange-red, strong fill alpha)
-         * - 80+:   Critical (saturated crimson, peak fill alpha + thick ring)
+         * Maps enforcement risk score [0..100] to discrete high-contrast color thresholds:
+         * - 0–39:   Green (#10B981)
+         * - 40–69:  Amber (#F59E0B)
+         * - 70–100: Red (#EF4444)
          */
         fun computeVisualStyle(score: Int, isNight: Boolean): RiskVisualStyle {
             val s = score.coerceIn(0, 100)
-            val norm = s / 100f
-
-            val hue = when {
-                s <= 30 -> lerp(148f, 64f, s / 30f)
-                s <= 60 -> lerp(64f, 28f, (s - 30f) / 30f)
-                else -> lerp(28f, 352f, (s - 60f) / 40f)
-            }.let { ((it % 360f) + 360f) % 360f }
-
-            val saturation = lerp(0.58f, 0.96f, norm)
-            val value = if (isNight) lerp(0.58f, 0.96f, norm) else lerp(0.52f, 0.88f, norm)
-            val fillAlpha = lerp(96f, 246f, norm).roundToInt().coerceIn(88, 250)
-            val ringAlpha = lerp(185f, 255f, norm).roundToInt().coerceIn(180, 255)
-
-            val baseRgb = Color.HSVToColor(floatArrayOf(hue, saturation, value))
-            val fillColor = Color.argb(
-                fillAlpha,
-                Color.red(baseRgb),
-                Color.green(baseRgb),
-                Color.blue(baseRgb)
-            )
-            val ringRgb = Color.HSVToColor(
-                floatArrayOf(hue, (saturation + 0.08f).coerceAtMost(1f), (value + 0.10f).coerceAtMost(1f))
-            )
-            val ringColor = Color.argb(
-                ringAlpha,
-                Color.red(ringRgb),
-                Color.green(ringRgb),
-                Color.blue(ringRgb)
-            )
-            val textColor = when {
-                s in 28..54 && !isNight -> Color.rgb(15, 23, 42)
-                s in 32..52 && isNight -> Color.rgb(15, 23, 42)
-                else -> Color.WHITE
+            val fillColor: Int
+            val ringColor: Int
+            val textColor: Int
+            val ringWidthDp: Float
+            when {
+                s >= 70 -> {
+                    fillColor = Color.rgb(239, 68, 68)   // #EF4444 Red
+                    ringColor = Color.rgb(252, 165, 165) // #FCA5A5
+                    textColor = Color.WHITE
+                    ringWidthDp = 2.6f
+                }
+                s >= 40 -> {
+                    fillColor = Color.rgb(245, 158, 11)  // #F59E0B Amber
+                    ringColor = Color.rgb(253, 230, 138) // #FDE68A
+                    textColor = Color.rgb(15, 23, 42)
+                    ringWidthDp = 2.2f
+                }
+                else -> {
+                    fillColor = Color.rgb(16, 185, 129)  // #10B981 Green
+                    ringColor = Color.rgb(167, 243, 208) // #A7F3D0
+                    textColor = Color.WHITE
+                    ringWidthDp = 2.0f
+                }
             }
-            val ringWidthDp = lerp(1.8f, 3.2f, norm)
 
             return RiskVisualStyle(
                 clampedScore = s,
                 fillColor = fillColor,
                 ringColor = ringColor,
                 textColor = textColor,
-                fillAlpha = fillAlpha,
+                fillAlpha = 255,
                 ringWidthDp = ringWidthDp
             )
-        }
-
-        private fun lerp(start: Float, end: Float, t: Float): Float {
-            val f = t.coerceIn(0f, 1f)
-            return start + (end - start) * f
         }
     }
 
@@ -196,7 +179,7 @@ class RiskCircleBadgeView(context: Context) : View(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val sizePx = dp(if (bottomBarCompactMode) 58f else 60f)
+        val sizePx = dp(if (bottomBarCompactMode) 48f else 60f)
         setMeasuredDimension(
             resolveSize(sizePx, widthMeasureSpec),
             resolveSize(sizePx, heightMeasureSpec)
@@ -209,9 +192,8 @@ class RiskCircleBadgeView(context: Context) : View(context) {
         val h = height.toFloat().coerceAtLeast(1f)
         val cx = w * 0.5f
         val cy = h * 0.5f
-        val strokePx = (if (currentMuted) 2.8f else currentStyle.ringWidthDp) * density
-        // Leave slight headroom so the top-right muted-speaker badge fits cleanly inside bounds
-        val inset = dp(3f).toFloat()
+        val strokePx = (if (currentMuted) 2.4f else currentStyle.ringWidthDp) * density
+        val inset = dp(if (bottomBarCompactMode) 1.5f else 3f).toFloat()
         val radius = (minOf(w, h) * 0.5f - strokePx * 0.6f - inset).coerceAtLeast(4f)
 
         // Opaque backing plate ensures readability over bright or detailed map tiles
@@ -237,26 +219,31 @@ class RiskCircleBadgeView(context: Context) : View(context) {
 
         val effectiveTextColor = if (currentMuted) Color.WHITE else currentStyle.textColor
         scorePaint.color = effectiveTextColor
-        scorePaint.textSize = (if (currentScore >= 100) 16.5f else 19f) * density
-        val scoreBaseline = cy + scorePaint.textSize * 0.14f
+        val scoreSp = if (bottomBarCompactMode) {
+            if (currentScore >= 100) 13.5f else 15.5f
+        } else {
+            if (currentScore >= 100) 16.5f else 19f
+        }
+        scorePaint.textSize = scoreSp * density
+        val scoreBaseline = cy + scorePaint.textSize * 0.10f
         canvas.drawText(currentScore.toString(), cx, scoreBaseline, scorePaint)
 
         captionPaint.color = if (currentMuted) {
             Color.rgb(254, 202, 202)
         } else {
             Color.argb(
-                215,
+                235,
                 Color.red(effectiveTextColor),
                 Color.green(effectiveTextColor),
                 Color.blue(effectiveTextColor)
             )
         }
-        captionPaint.textSize = 8f * density
+        captionPaint.textSize = (if (bottomBarCompactMode) 7f else 8f) * density
         canvas.drawText(if (currentMuted) "MUTED" else "RISK", cx, cy + radius * 0.68f, captionPaint)
 
         // Distinct top-right muted-speaker badge when muted
         if (currentMuted) {
-            val badgeR = (10.5f * density).coerceAtLeast(8f)
+            val badgeR = (if (bottomBarCompactMode) 8.5f else 10.5f) * density
             val bx = (cx + radius * 0.68f).coerceAtMost(w - badgeR - 1f)
             val by = (cy - radius * 0.68f).coerceAtLeast(badgeR + 1f)
             canvas.drawCircle(bx, by, badgeR, muteBadgeFillPaint)
@@ -377,8 +364,8 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
     }
 
     /**
-     * Configures the Traffic Light indicator as a sleek horizontal 56dp-tall pill aligned
-     * seamlessly alongside REPORT, MUTE, and the circular Risk badge in the bottom control bar.
+     * Configures the Traffic Light indicator as a sleek horizontal 48dp-tall pill aligned
+     * seamlessly alongside REPORT and the circular Risk badge on a shared baseline.
      */
     fun setBottomBarCompactMode(compact: Boolean) {
         if (bottomBarCompactMode == compact) return
@@ -386,14 +373,14 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
         if (compact) {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56f)
-            minimumWidth = dp(86f)
-            setPadding(dp(9f), dp(6f), dp(11f), dp(6f))
-            cardDrawable.cornerRadius = dp(16f).toFloat()
-            trafficLightIcon.layoutParams = LayoutParams(dp(18f), dp(36f)).apply {
+            minimumHeight = dp(48f)
+            minimumWidth = dp(84f)
+            setPadding(dp(9f), dp(4f), dp(11f), dp(4f))
+            cardDrawable.cornerRadius = dp(14f).toFloat()
+            trafficLightIcon.layoutParams = LayoutParams(dp(16f), dp(32f)).apply {
                 marginEnd = dp(7f)
             }
-            delayTextView.textSize = 14f
+            delayTextView.textSize = 13.5f
             delayTextView.layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT

@@ -300,7 +300,17 @@ class UnidenTelemetryCoordinator(
             RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${suppression.reason} (max 30s)")
         }
 
-        RadarAppState.updateActiveTrip(tripTracker.onRadarAlert(effectiveAlert.id, effectiveAlert.band))
+        val radarLoc = RadarAppState.currentLocation.value
+        val radarPinLabel = "${effectiveAlert.band.displayName} ${effectiveAlert.formattedFrequency()}".trim()
+        RadarAppState.updateActiveTrip(
+            tripTracker.onRadarAlert(
+                alertKey = effectiveAlert.id,
+                band = effectiveAlert.band,
+                lat = radarLoc?.latitude,
+                lng = radarLoc?.longitude,
+                label = radarPinLabel
+            )
+        )
 
         val barsText = "${effectiveAlert.signalBars}/${effectiveAlert.maxBars}"
         val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(effectiveAlert.band, effectiveAlert.frequencyGhz)

@@ -1,9 +1,13 @@
 package com.example.trip
 
 import android.location.Location
+import com.example.sabre.AheadFilter
 import com.example.state.ActiveTripTelemetry
+import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.SabreAlertType
+import com.example.state.TripEncounterKind
+import com.example.state.TripEncounterPin
 import com.example.state.TripSummary
 import java.util.Locale
 import java.util.UUID
@@ -24,6 +28,9 @@ class TripSessionTracker {
         private const val MAX_GPS_GAP_MS = 30_000L // >30s without valid fix = GPS outage
         private const val METERS_PER_MILE = 1609.344
         private const val MPS_TO_MPH = 2.23693629
+        private const val ROUTE_SAMPLE_MIN_METERS = 25.0
+        private const val MAX_DRIVEN_ROUTE_POINTS = 1_200
+        private const val MAX_TRIP_ENCOUNTER_PINS = 120
 
         fun isSpeedTrapAlertType(type: SabreAlertType): Boolean {
             return type == SabreAlertType.SPEED_TRAP ||
@@ -47,6 +54,8 @@ class TripSessionTracker {
     private val lastRadarTimes = mutableMapOf<String, Long>()
     private val encounteredSabreIds = mutableSetOf<String>()
     private val encounteredSpeedTrapIds = mutableSetOf<String>()
+    private val drivenRoutePoints = mutableListOf<LatLngPoint>()
+    private val encounterPinsById = LinkedHashMap<String, TripEncounterPin>()
 
     fun startSession(nowMs: Long = System.currentTimeMillis(), destination: String? = null) {
         active = true
@@ -62,6 +71,8 @@ class TripSessionTracker {
         lastRadarTimes.clear()
         encounteredSabreIds.clear()
         encounteredSpeedTrapIds.clear()
+        drivenRoutePoints.clear()
+        encounterPinsById.clear()
         destinationName = destination
     }
 
@@ -124,7 +135,29 @@ class TripSessionTracker {
             }
         }
 
+        appendDrivenRoutePoint(LatLngPoint(location.latitude, location.longitude))
+
         return snapshot(nowMs)
+    }
+
+    private fun appendDrivenRoutePoint(pt: LatLngPoint) {
+        val last = drivenRoutePoints.lastOrNull()
+        if (last == null || AheadFilter.haversineMeters(last, pt) >= ROUTE_SAMPLE_MIN_METERS) {
+            drivenRoutePoints.add(pt)
+            if (drivenRoutePoints.size > MAX_DRIVEN_ROUTE_POINTS) {
+                // Uniformly decimate interior points while preserving exact start & end anchors
+                val compacted = ArrayList<LatLngPoint>((MAX_DRIVEN_ROUTE_POINTS / 2) + 2)
+                compacted.add(drivenRoutePoints.first())
+                var idx = 1
+                while (idx < drivenRoutePoints.lastIndex) {
+                    compacted.add(drivenRoutePoints[idx])
+                    idx += 2
+                }
+                compacted.add(drivenRoutePoints.last())
+                drivenRoutePoints.clear()
+                drivenRoutePoints.addAll(compacted)
+            }
+        }
     }
 
     private fun isValidGpsFix(location: Location): Boolean {
@@ -145,7 +178,10 @@ class TripSessionTracker {
     fun onRadarAlert(
         alertKey: String,
         band: RadarBand,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        lat: Double? = null,
+        lng: Double? = null,
+        label: String? = null
     ): ActiveTripTelemetry {
         if (!active) {
             startSession(nowMs, destinationName)
@@ -154,6 +190,18 @@ class TripSessionTracker {
         if (lastSeen == null || nowMs - lastSeen >= RADAR_COUNT_COOLDOWN_MS) {
             radarAlertCount++
             bandAlertCounts[band] = (bandAlertCounts[band] ?: 0) + 1
+            val pinLat = lat?.takeIf { it.isFinite() } ?: lastLocation?.latitude
+            val pinLng = lng?.takeIf { it.isFinite() } ?: lastLocation?.longitude
+            if (pinLat != null && pinLng != null && encounterPinsById.size < MAX_TRIP_ENCOUNTER_PINS) {
+                val pinId = "radar_${alertKey}_$radarAlertCount"
+                encounterPinsById[pinId] = TripEncounterPin(
+                    id = pinId,
+                    kind = TripEncounterKind.RADAR_HIT,
+                    lat = pinLat,
+                    lng = pinLng,
+                    label = label?.takeIf { it.isNotBlank() } ?: band.displayName
+                )
+            }
         }
         lastRadarTimes[alertKey] = nowMs
         return snapshot(nowMs)
@@ -179,20 +227,38 @@ class TripSessionTracker {
     fun onSabreAlert(
         alertId: String,
         type: SabreAlertType = SabreAlertType.OTHER,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        lat: Double? = null,
+        lng: Double? = null,
+        label: String? = null
     ): ActiveTripTelemetry {
         if (!active) {
             startSession(nowMs, destinationName)
         }
-        encounteredSabreIds.add(alertId)
-        if (isSpeedTrapAlertType(type)) {
+        val isNew = encounteredSabreIds.add(alertId)
+        val isTrap = isSpeedTrapAlertType(type)
+        if (isTrap) {
             encounteredSpeedTrapIds.add(alertId)
+        }
+        if (isNew || !encounterPinsById.containsKey("sabre_$alertId")) {
+            val pinLat = lat?.takeIf { it.isFinite() } ?: lastLocation?.latitude
+            val pinLng = lng?.takeIf { it.isFinite() } ?: lastLocation?.longitude
+            if (pinLat != null && pinLng != null && encounterPinsById.size < MAX_TRIP_ENCOUNTER_PINS) {
+                encounterPinsById["sabre_$alertId"] = TripEncounterPin(
+                    id = "sabre_$alertId",
+                    kind = if (isTrap) TripEncounterKind.REPORTED_TRAP else TripEncounterKind.HAZARD,
+                    lat = pinLat,
+                    lng = pinLng,
+                    label = label?.takeIf { it.isNotBlank() } ?: if (isTrap) "Police" else "Hazard"
+                )
+            }
         }
         return snapshot(nowMs)
     }
 
     fun snapshot(nowMs: Long = System.currentTimeMillis()): ActiveTripTelemetry {
         val avgMph = computeAverageSpeedMph(nowMs)
+        val routeSnapshot = buildRouteSnapshot()
         return ActiveTripTelemetry(
             isActive = active,
             startedAtMs = startedAtMs,
@@ -203,8 +269,22 @@ class TripSessionTracker {
             hazardAlertsCount = encounteredSabreIds.size,
             speedTrapsCount = encounteredSpeedTrapIds.size,
             destinationName = destinationName,
-            radarBandCounts = bandAlertCounts.toMap()
+            radarBandCounts = bandAlertCounts.toMap(),
+            completedRoutePoints = routeSnapshot,
+            encounterPins = encounterPinsById.values.toList()
         )
+    }
+
+    private fun buildRouteSnapshot(): List<LatLngPoint> {
+        val tail = lastLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+        if (drivenRoutePoints.isEmpty()) return listOfNotNull(tail)
+        if (tail == null) return drivenRoutePoints.toList()
+        val copy = ArrayList<LatLngPoint>(drivenRoutePoints.size + 1)
+        copy.addAll(drivenRoutePoints)
+        if (AheadFilter.haversineMeters(copy.last(), tail) >= 3.0) {
+            copy.add(tail)
+        }
+        return copy
     }
 
     fun finishSession(
@@ -232,7 +312,11 @@ class TripSessionTracker {
             radarAlertsCount = snap.radarAlertsCount,
             hazardAlertsCount = snap.hazardAlertsCount,
             speedTrapsCount = snap.speedTrapsCount,
-            destinationName = snap.destinationName
+            destinationName = snap.destinationName,
+            completedRoutePoints = snap.completedRoutePoints,
+            encounterPins = snap.encounterPins,
+            originPoint = snap.completedRoutePoints.firstOrNull(),
+            destinationPoint = snap.completedRoutePoints.lastOrNull()
         )
     }
 

@@ -86,6 +86,14 @@ fun SettingsScreen(
                 )
             }
 
+            // 1b. Phone-only Vehicle & Color/Stripe Map Avatar Gallery (hidden from Android Auto)
+            item(key = "vehicle_avatar_gallery", contentType = "vehicle_avatar") {
+                VehicleAvatarGalleryCard(
+                    settings = settings,
+                    onSaveSettings = { viewModel.saveSettings(it) }
+                )
+            }
+
             // 2. Map Style & Overlays (Collapsible)
             item(key = "section_map_style", contentType = "collapsible") {
                 SettingsMapStyleSection(viewModel = viewModel, settings = settings)

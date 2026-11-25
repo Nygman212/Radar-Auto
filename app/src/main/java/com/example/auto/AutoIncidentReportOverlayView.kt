@@ -32,7 +32,7 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
 
     private val bgDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(16f).toFloat()
+        cornerRadius = dp(14f).toFloat()
     }
     private val dotView: View
     private val labelView: TextView
@@ -41,16 +41,16 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(56f)
-        minimumWidth = dp(112f)
-        setPadding(dp(14f), dp(12f), dp(16f), dp(12f))
+        minimumHeight = dp(48f)
+        minimumWidth = dp(104f)
+        setPadding(dp(13f), dp(8f), dp(15f), dp(8f))
         elevation = dp(8f).toFloat()
         background = bgDrawable
         contentDescription = "Report road hazard"
 
         dotView = View(context).apply {
-            layoutParams = LayoutParams(dp(11f), dp(11f)).apply {
-                marginEnd = dp(8f)
+            layoutParams = LayoutParams(dp(10f), dp(10f)).apply {
+                marginEnd = dp(7f)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -60,10 +60,11 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
 
         labelView = TextView(context).apply {
             text = "REPORT"
-            textSize = 15f
+            textSize = 14f
             letterSpacing = 0.05f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             maxLines = 1
+            includeFontPadding = false
         }
 
         addView(dotView)

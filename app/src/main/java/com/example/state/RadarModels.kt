@@ -75,7 +75,8 @@ data class RoadAlert(
     val distanceMiles: Double = 0.0,
     val lateralMeters: Double = 0.0,
     val roadName: String = "",
-    val source: String = "SABRE"
+    val source: String = "SABRE",
+    val bearingDeg: Double? = null
 )
 
 data class ThreatBanner(
@@ -92,7 +93,11 @@ data class ThreatBanner(
     val radarMaxBars: Int = 8,
     val radarDirection: RadarDirection? = null,
     val radarGunFamily: String? = null,
-    val isCorrelatedThreat: Boolean = false
+    val isCorrelatedThreat: Boolean = false,
+    val isSabreAlert: Boolean = false,
+    val sabreAlertType: SabreAlertType? = null,
+    val distanceFeet: Int? = null,
+    val queuedAlertsCount: Int = 0
 )
 
 enum class NavSdkStatus(val label: String) {
@@ -261,9 +266,7 @@ data class TrafficIncident(
 
     fun formattedAheadLabel(): String {
         val distPart = if (distanceAheadMeters > 0) {
-            val miles = distanceAheadMeters / 1609.344
-            if (miles < 10.0) String.format(java.util.Locale.US, "%.1f mi", miles)
-            else String.format(java.util.Locale.US, "%d mi", kotlin.math.round(miles).toInt())
+            ThreatDistanceFormatter.formatDistanceMeters(distanceAheadMeters.toDouble())
         } else {
             "Ahead"
         }
@@ -430,7 +433,8 @@ data class OpenRoutePlan(
     val routingProvider: String = "TomTom Traffic",
     val laneSections: List<RouteLaneSection> = emptyList(),
     val motorwayPointRanges: List<IntRange> = emptyList(),
-    val trafficSections: List<RouteTrafficSection> = emptyList()
+    val trafficSections: List<RouteTrafficSection> = emptyList(),
+    val tunnelPointRanges: List<IntRange> = emptyList()
 )
 
 data class FasterRouteOffer(
@@ -588,7 +592,152 @@ data class RadarHudSettings(
     val headlightSolarOffsetMinutes: Int = 60,
     val clusterTbtMode: ClusterTbtMode = ClusterTbtMode.SMART_HYBRID_GATED,
     val lastValidGpsLat: Double? = null,
-    val lastValidGpsLng: Double? = null
+    val lastValidGpsLng: Double? = null,
+    val vehicleAvatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
+    val vehiclePaintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
+    val vehicleStripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE
+) {
+    val effectiveVehicleStripeStyle: VehicleStripeStyle
+        get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
+}
+
+enum class VehicleAvatarModel(
+    val displayName: String,
+    val shortName: String,
+    val supportsStripes: Boolean
+) {
+    MACH_E("Ford Mustang Mach-E", "Mach-E", supportsStripes = true),
+    MUSTANG("Ford Mustang", "Mustang", supportsStripes = true),
+    EXPLORER("Ford Explorer", "Explorer", supportsStripes = false),
+    BRONCO("Ford Bronco", "Bronco", supportsStripes = false);
+
+    companion object {
+        fun fromStorageName(raw: String?): VehicleAvatarModel =
+            entries.firstOrNull { it.name == raw } ?: MACH_E
+    }
+}
+
+enum class VehiclePaintColor(
+    val displayName: String,
+    val baseArgb: Int,
+    val highlightArgb: Int,
+    val midtoneArgb: Int,
+    val shadowArgb: Int,
+    val isLightPaint: Boolean = false
+) {
+    VELOCITY_BLUE(
+        displayName = "Velocity Blue",
+        baseArgb = 0xFF12387C.toInt(),
+        highlightArgb = 0xFF2162C4.toInt(),
+        midtoneArgb = 0xFF15428E.toInt(),
+        shadowArgb = 0xFF08193A.toInt()
+    ),
+    OXFORD_WHITE(
+        displayName = "Oxford White",
+        baseArgb = 0xFFE8EEF5.toInt(),
+        highlightArgb = 0xFFFFFFFF.toInt(),
+        midtoneArgb = 0xFFD6E0EC.toInt(),
+        shadowArgb = 0xFF94A3B8.toInt(),
+        isLightPaint = true
+    ),
+    SHADOW_BLACK(
+        displayName = "Shadow Black",
+        baseArgb = 0xFF181C24.toInt(),
+        highlightArgb = 0xFF3A4252.toInt(),
+        midtoneArgb = 0xFF212733.toInt(),
+        shadowArgb = 0xFF090B0F.toInt()
+    ),
+    RAPID_RED(
+        displayName = "Rapid Red",
+        baseArgb = 0xFFB91C1C.toInt(),
+        highlightArgb = 0xFFEF4444.toInt(),
+        midtoneArgb = 0xFFDC2626.toInt(),
+        shadowArgb = 0xFF5C0A0A.toInt()
+    ),
+    ICONIC_SILVER(
+        displayName = "Iconic Silver",
+        baseArgb = 0xFFB8C2CE.toInt(),
+        highlightArgb = 0xFFE2E8F0.toInt(),
+        midtoneArgb = 0xFFC7D0DB.toInt(),
+        shadowArgb = 0xFF64748B.toInt(),
+        isLightPaint = true
+    ),
+    CARBONIZED_GRAY(
+        displayName = "Carbonized Gray",
+        baseArgb = 0xFF475569.toInt(),
+        highlightArgb = 0xFF7B8A9F.toInt(),
+        midtoneArgb = 0xFF56657A.toInt(),
+        shadowArgb = 0xFF1E293B.toInt()
+    ),
+    ERUPTION_GREEN(
+        displayName = "Eruption Green",
+        baseArgb = 0xFF166534.toInt(),
+        highlightArgb = 0xFF22A052.toInt(),
+        midtoneArgb = 0xFF1B7D40.toInt(),
+        shadowArgb = 0xFF0A3319.toInt()
+    ),
+    CYBER_ORANGE(
+        displayName = "Cyber Orange",
+        baseArgb = 0xFFEA580C.toInt(),
+        highlightArgb = 0xFFFB923C.toInt(),
+        midtoneArgb = 0xFFF97316.toInt(),
+        shadowArgb = 0xFF7C2D12.toInt()
+    ),
+    GRABBER_YELLOW(
+        displayName = "Yellow",
+        baseArgb = 0xFFEAB308.toInt(),
+        highlightArgb = 0xFFFDE047.toInt(),
+        midtoneArgb = 0xFFFACC15.toInt(),
+        shadowArgb = 0xFF854D0E.toInt(),
+        isLightPaint = true
+    ),
+    GRABBER_BLUE(
+        displayName = "Grabber Blue",
+        baseArgb = 0xFF0284C7.toInt(),
+        highlightArgb = 0xFF38BDF8.toInt(),
+        midtoneArgb = 0xFF0EA5E9.toInt(),
+        shadowArgb = 0xFF075985.toInt()
+    );
+
+    companion object {
+        fun fromStorageName(raw: String?): VehiclePaintColor =
+            entries.firstOrNull { it.name == raw } ?: VELOCITY_BLUE
+    }
+}
+
+enum class VehicleStripeStyle(
+    val displayName: String,
+    val shortLabel: String,
+    val stripeArgb: Int?
+) {
+    NONE("No Stripes", "None", null),
+    BLUE("Blue Stripes", "Blue", 0xFF1D4ED8.toInt()),
+    GOLD("Gold Stripes", "Gold", 0xFFEAB308.toInt()),
+    WHITE("White Stripes", "White", 0xFFF8FAFC.toInt()),
+    BLACK("Black Stripes", "Black", 0xFF0F172A.toInt());
+
+    companion object {
+        fun fromStorageName(raw: String?): VehicleStripeStyle =
+            entries.firstOrNull { it.name == raw } ?: NONE
+
+        fun normalizeForModel(
+            model: VehicleAvatarModel,
+            stripe: VehicleStripeStyle
+        ): VehicleStripeStyle = if (model.supportsStripes) stripe else NONE
+    }
+}
+
+data class DeadReckoningState(
+    val isActive: Boolean = false,
+    val isReconciling: Boolean = false,
+    val isRouteSnapped: Boolean = false,
+    val elapsedMs: Long = 0L,
+    val imputedDistanceMeters: Double = 0.0,
+    val speedMps: Double = 0.0,
+    val speedSource: String = "",
+    val isCapped: Boolean = false,
+    val isHoldingGracePeriod: Boolean = false,
+    val isImuStopped: Boolean = false
 )
 
 enum class RiskTier(val label: String, val badgeColorArgb: Int) {
@@ -707,10 +856,40 @@ object LowLevelAlertPolicy {
         isInstantOn: Boolean = false
     ): Boolean = silentReasonForRadar(alert, settings, isInstantOn) != null
 
+    private val TRAFFIC_JAM_KEYWORDS = listOf(
+        "jam",
+        "heavy traffic",
+        "standstill",
+        "traffic slow",
+        "congestion",
+        "stop and go",
+        "stop-and-go"
+    )
+
+    /**
+     * Identifies Waze "Jam / Heavy Traffic" alerts so they remain strictly visual-only
+     * ("Silent Hazard") and never trigger repetitive TTS announcements or audio chimes
+     * during stop-and-go highway driving.
+     */
+    fun isTrafficJamAlert(alert: RoadAlert): Boolean {
+        if (alert.type == SabreAlertType.POLICE ||
+            alert.type == SabreAlertType.SPEED_TRAP ||
+            alert.type == SabreAlertType.CAMERA ||
+            alert.type == SabreAlertType.ACCIDENT
+        ) {
+            return false
+        }
+        val combined = "${alert.label} ${alert.description} ${alert.id}".lowercase(java.util.Locale.US)
+        return TRAFFIC_JAM_KEYWORDS.any { keyword -> combined.contains(keyword) }
+    }
+
     fun silentReasonForSabre(
         alert: RoadAlert,
         settings: RadarHudSettings
     ): String? {
+        if (isTrafficJamAlert(alert)) {
+            return "Silent Hazard"
+        }
         if (!settings.silentLowLevelAlerts) return null
         return if (alert.type in NON_POLICE_LOW_LEVEL_SABRE_TYPES) {
             "Silent Hazard"
@@ -747,6 +926,20 @@ data class TelemetryStats(
     val rssiDbm: Int? = null
 )
 
+enum class TripEncounterKind {
+    RADAR_HIT,
+    REPORTED_TRAP,
+    HAZARD
+}
+
+data class TripEncounterPin(
+    val id: String,
+    val kind: TripEncounterKind,
+    val lat: Double,
+    val lng: Double,
+    val label: String
+)
+
 data class ActiveTripTelemetry(
     val isActive: Boolean = false,
     val startedAtMs: Long = 0L,
@@ -757,7 +950,9 @@ data class ActiveTripTelemetry(
     val hazardAlertsCount: Int = 0,
     val speedTrapsCount: Int = 0,
     val destinationName: String? = null,
-    val radarBandCounts: Map<RadarBand, Int> = emptyMap()
+    val radarBandCounts: Map<RadarBand, Int> = emptyMap(),
+    val completedRoutePoints: List<LatLngPoint> = emptyList(),
+    val encounterPins: List<TripEncounterPin> = emptyList()
 ) {
     val distanceMiles: Double get() = distanceMeters / 1609.344
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
@@ -783,7 +978,11 @@ data class TripSummary(
     val radarAlertsCount: Int,
     val hazardAlertsCount: Int,
     val speedTrapsCount: Int = 0,
-    val destinationName: String? = null
+    val destinationName: String? = null,
+    val completedRoutePoints: List<LatLngPoint> = emptyList(),
+    val encounterPins: List<TripEncounterPin> = emptyList(),
+    val originPoint: LatLngPoint? = null,
+    val destinationPoint: LatLngPoint? = null
 ) {
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
     val alertedSpeedTrapsEncountered: Int get() = speedTrapsCount + radarAlertsCount
@@ -1149,7 +1348,7 @@ data class FreeDriveLocationInfo(
 
     fun formattedAltitude(): String = altitudeFeet?.let {
         String.format(java.util.Locale.US, "%,d ft", it)
-    } ?: "-- ft"
+    } ?: "--"
 }
 
 enum class TrafficCameraType(val label: String, val shortLabel: String) {

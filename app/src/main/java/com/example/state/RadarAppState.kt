@@ -8,6 +8,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.RadarForegroundService
+import com.example.service.TomTomRoadSnapper
 import com.example.service.VoiceAlertPolicy
 import com.example.trip.AverageSpeedZoneTracker
 import com.example.voice.VoiceListeningState
@@ -199,6 +200,9 @@ object RadarAppState {
     private val _selectedRouteIndex = MutableStateFlow(0)
     val selectedRouteIndex: StateFlow<Int> = _selectedRouteIndex.asStateFlow()
 
+    private val _routeOverviewPendingDestination = MutableStateFlow<RouteDestination?>(null)
+    val routeOverviewPendingDestination: StateFlow<RouteDestination?> = _routeOverviewPendingDestination.asStateFlow()
+
     private val settingsMutationVersion = AtomicLong(0L)
     private val _settings = MutableStateFlow(RadarHudSettings())
     val settings: StateFlow<RadarHudSettings> = _settings.asStateFlow()
@@ -371,6 +375,30 @@ object RadarAppState {
     private val _speedSourceSnapshot = MutableStateFlow(SpeedSourceSnapshot())
     val speedSourceSnapshot: StateFlow<SpeedSourceSnapshot> = _speedSourceSnapshot.asStateFlow()
 
+    private val _deadReckoningState = MutableStateFlow(DeadReckoningState())
+    val deadReckoningState: StateFlow<DeadReckoningState> = _deadReckoningState.asStateFlow()
+
+    private val _carHardwareSpeedMps = MutableStateFlow<Double?>(null)
+    val carHardwareSpeedMps: StateFlow<Double?> = _carHardwareSpeedMps.asStateFlow()
+
+    private val _clusterHandedOffToExternalNav = MutableStateFlow(false)
+    val clusterHandedOffToExternalNav: StateFlow<Boolean> = _clusterHandedOffToExternalNav.asStateFlow()
+
+    private val _routeTunnelPointRanges = MutableStateFlow<List<IntRange>>(emptyList())
+    val routeTunnelPointRanges: StateFlow<List<IntRange>> = _routeTunnelPointRanges.asStateFlow()
+
+    private val _activeSabreBannerQueue = MutableStateFlow<List<ThreatBanner>>(emptyList())
+    val activeSabreBannerQueue: StateFlow<List<ThreatBanner>> = _activeSabreBannerQueue.asStateFlow()
+
+    private val _activePersistentSabreBanner = MutableStateFlow<ThreatBanner?>(null)
+    val activePersistentSabreBanner: StateFlow<ThreatBanner?> = _activePersistentSabreBanner.asStateFlow()
+
+    private val _dismissedHotspotIds = MutableStateFlow<Set<String>>(emptySet())
+    val dismissedHotspotIds: StateFlow<Set<String>> = _dismissedHotspotIds.asStateFlow()
+
+    private val _activeThreatUiState = MutableStateFlow(ActiveThreatUiState())
+    val activeThreatUiState: StateFlow<ActiveThreatUiState> = _activeThreatUiState.asStateFlow()
+
     data class R8CommandFeedback(
         val id: Long = System.nanoTime(),
         val command: String,
@@ -418,6 +446,27 @@ object RadarAppState {
 
     private val _telemetryStatsLiveData = MutableLiveData(TelemetryStats())
     val telemetryStatsLiveData: LiveData<TelemetryStats> = _telemetryStatsLiveData
+
+    private val _deadReckoningStateLiveData = MutableLiveData(DeadReckoningState())
+    val deadReckoningStateLiveData: LiveData<DeadReckoningState> = _deadReckoningStateLiveData
+
+    private val _clusterHandedOffToExternalNavLiveData = MutableLiveData(false)
+    val clusterHandedOffToExternalNavLiveData: LiveData<Boolean> = _clusterHandedOffToExternalNavLiveData
+
+    private val _activePersistentSabreBannerLiveData = MutableLiveData<ThreatBanner?>(null)
+    val activePersistentSabreBannerLiveData: LiveData<ThreatBanner?> = _activePersistentSabreBannerLiveData
+
+    private val _activeThreatUiStateLiveData = MutableLiveData(ActiveThreatUiState())
+    val activeThreatUiStateLiveData: LiveData<ActiveThreatUiState> = _activeThreatUiStateLiveData
+
+    private val _routeOverviewPendingDestinationLiveData = MutableLiveData<RouteDestination?>(null)
+    val routeOverviewPendingDestinationLiveData: LiveData<RouteDestination?> = _routeOverviewPendingDestinationLiveData
+
+    private val _routeAlternativesLiveData = MutableLiveData<List<OpenRoutePlan>>(emptyList())
+    val routeAlternativesLiveData: LiveData<List<OpenRoutePlan>> = _routeAlternativesLiveData
+
+    private val _selectedRouteIndexLiveData = MutableLiveData(0)
+    val selectedRouteIndexLiveData: LiveData<Int> = _selectedRouteIndexLiveData
 
     private val _filterModeLiveData = MutableLiveData(FilterMode.NO_FIX)
     val filterModeLiveData: LiveData<FilterMode> = _filterModeLiveData
@@ -1256,12 +1305,15 @@ object RadarAppState {
     }
 
     fun updateRouteAlternatives(alternatives: List<OpenRoutePlan>, selectedIndex: Int) {
-        _routeAlternatives.value = alternatives
-        _selectedRouteIndex.value = if (alternatives.isEmpty()) {
+        val clamped = if (alternatives.isEmpty()) {
             0
         } else {
             selectedIndex.coerceIn(0, alternatives.lastIndex)
         }
+        _routeAlternatives.value = alternatives
+        _selectedRouteIndex.value = clamped
+        _routeAlternativesLiveData.setOrPost(alternatives)
+        _selectedRouteIndexLiveData.setOrPost(clamped)
     }
 
     fun updateNavStepPreview(preview: NavStepPreview?) {
@@ -1290,10 +1342,158 @@ object RadarAppState {
     }
 
     fun updateSettings(newSettings: RadarHudSettings) {
+        val normalized = newSettings.copy(
+            vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
+                model = newSettings.vehicleAvatarModel,
+                stripe = newSettings.vehicleStripeStyle
+            )
+        )
         settingsMutationVersion.incrementAndGet()
-        _settings.value = newSettings
-        _mapStyleModeLiveData.setOrPost(newSettings.mapStyleMode)
-        _mapViewThemeLiveData.setOrPost(newSettings.mapViewTheme)
+        _settings.value = normalized
+        _mapStyleModeLiveData.setOrPost(normalized.mapStyleMode)
+        _mapViewThemeLiveData.setOrPost(normalized.mapViewTheme)
+    }
+
+    fun updateDeadReckoningState(state: DeadReckoningState) {
+        if (_deadReckoningState.value == state) return
+        _deadReckoningState.value = state
+        _deadReckoningStateLiveData.setOrPost(state)
+    }
+
+    fun updateCarHardwareSpeedMps(speedMps: Double?) {
+        val clean = speedMps?.takeIf { it.isFinite() && it >= 0.0 }
+        _carHardwareSpeedMps.value = clean
+    }
+
+    fun updateActiveSabreBannerQueue(queue: List<ThreatBanner>) {
+        val dismissed = _dismissedSabreIds.value
+        val filtered = queue.filterNot { it.id in dismissed }
+        _activeSabreBannerQueue.value = filtered
+        val head = filtered.firstOrNull()
+        if (_activePersistentSabreBanner.value != head) {
+            _activePersistentSabreBanner.value = head
+            _activePersistentSabreBannerLiveData.setOrPost(head)
+        }
+    }
+
+    /**
+     * Mutes and dismisses the tapped WzSabre alert, removes its pinned map marker from active
+     * lists, and immediately promotes the next queued WzSabre alert (or null if none remain).
+     */
+    fun dismissSabreAlertOnTap(
+        alertId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ThreatBanner? {
+        muteAlertOnTap(alertId = alertId, isRadar = false, nowMs = nowMs)
+        _dismissedSabreIds.update { it + alertId }
+        _rawSabreAlerts.update { list -> list.filterNot { it.id == alertId } }
+        _filteredSabreAlerts.update { list -> list.filterNot { it.id == alertId } }
+        _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
+
+        val remaining = _activeSabreBannerQueue.value
+            .filterNot { it.id == alertId }
+            .mapIndexed { _, b -> b.copy(queuedAlertsCount = (_activeSabreBannerQueue.value.size - 2).coerceAtLeast(0)) }
+        _activeSabreBannerQueue.value = remaining
+        val nextBanner = remaining.firstOrNull()
+        _activePersistentSabreBanner.value = nextBanner
+        _activePersistentSabreBannerLiveData.setOrPost(nextBanner)
+        return nextBanner
+    }
+
+    /**
+     * Clears alerts that the vehicle has passed (`bearing delta > 100°` & `distance > 150 ft`),
+     * removing both their pinned map markers and active HUD banner.
+     */
+    fun markSabreAlertsPassed(passedIds: Set<String>) {
+        if (passedIds.isEmpty()) return
+        _rawSabreAlerts.update { list -> list.filterNot { it.id in passedIds } }
+        _filteredSabreAlerts.update { list -> list.filterNot { it.id in passedIds } }
+        _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
+        val remaining = _activeSabreBannerQueue.value.filterNot { it.id in passedIds }
+        _activeSabreBannerQueue.value = remaining
+        val nextBanner = remaining.firstOrNull()
+        if (_activePersistentSabreBanner.value != nextBanner) {
+            _activePersistentSabreBanner.value = nextBanner
+            _activePersistentSabreBannerLiveData.setOrPost(nextBanner)
+        }
+    }
+
+    /**
+     * Atomically publishes the unified [ActiveThreatUiState] and synchronizes the shared
+     * [EnforcementRiskState] so the Priority Alert Card, Telemetry Footer, and RISK badge
+     * always render from the exact same threat list and distance calculation.
+     */
+    fun updateActiveThreatUiState(state: ActiveThreatUiState) {
+        if (_activeThreatUiState.value != state) {
+            _activeThreatUiState.value = state
+            _activeThreatUiStateLiveData.setOrPost(state)
+        }
+        if (_enforcementRisk.value != state.enforcementRisk) {
+            _enforcementRisk.value = state.enforcementRisk
+            _enforcementRiskLiveData.setOrPost(state.enforcementRisk)
+        }
+    }
+
+    /**
+     * Handles tapping the unified Priority Alert Card:
+     * - Active Radar: mutes radar for the configured window without hiding the radar lock.
+     * - Waze/SABRE Police or Road Hazard: mutes & dismisses the alert and promotes the next queued threat.
+     * - Historical Hotspot: dismisses the hotspot for the current approach and promotes the next threat.
+     * - TomTom Incident: dismisses the incident and promotes the next threat.
+     */
+    fun dismissPrimaryThreatOnTap(
+        item: ActiveThreatItem,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        val current = _activeThreatUiState.value
+        if (item.isRadar) {
+            val deadline = muteAlertOnTap(alertId = item.id, isRadar = true, nowMs = nowMs)
+            val mutedSecs = (((deadline - nowMs) + 999L) / 1000L).toInt().coerceIn(1, 30)
+            val updatedRanked = current.rankedThreats.map { threat ->
+                if (threat.id == item.id) {
+                    threat.copy(isSilent = true, mutedRemainingSeconds = mutedSecs)
+                } else {
+                    threat
+                }
+            }
+            val nextState = current.copy(
+                primaryThreat = updatedRanked.firstOrNull(),
+                rankedThreats = updatedRanked,
+                additionalThreatsCount = (updatedRanked.size - 1).coerceAtLeast(0),
+                updatedAtMs = nowMs
+            )
+            updateActiveThreatUiState(nextState)
+            return "Radar muted for ${mutedSecs}s"
+        }
+
+        val toastMessage = when {
+            item.isSabreAlert -> {
+                dismissSabreAlertOnTap(alertId = item.id, nowMs = nowMs)
+                "Alert muted & dismissed"
+            }
+            item.isHotspot -> {
+                _dismissedHotspotIds.update { it + item.id }
+                val activeSpot = _activeHotspotAlert.value
+                if (activeSpot != null && "hotspot_${activeSpot.cluster.id}" == item.id) {
+                    updateActiveHotspotAlert(null)
+                }
+                "Hotspot dismissed"
+            }
+            else -> {
+                _dismissedSabreIds.update { it + item.id }
+                "Hazard dismissed"
+            }
+        }
+
+        val remaining = current.rankedThreats.filterNot { it.id == item.id }
+        val nextState = current.copy(
+            primaryThreat = remaining.firstOrNull(),
+            rankedThreats = remaining,
+            additionalThreatsCount = (remaining.size - 1).coerceAtLeast(0),
+            updatedAtMs = nowMs
+        )
+        updateActiveThreatUiState(nextState)
+        return toastMessage
     }
 
     fun updateCarDarkMode(isDark: Boolean) {
@@ -1503,12 +1703,59 @@ object RadarAppState {
         startNavigation(destination)
     }
 
+    /**
+     * Opens a selected destination in Android Auto's zoomed-out Route Overview Preview mode,
+     * calculating primary + alternative routes while deferring active turn-by-turn guidance
+     * until the user taps "Go" or the 30-second motion auto-start countdown finishes.
+     */
+    fun openRouteOverviewPreview(context: Context, destination: RouteDestination) {
+        if (!_serviceRunning.value) {
+            RadarForegroundService.start(context.applicationContext)
+        }
+        _tripCompleted.value = false
+        _tripCompletedLiveData.setOrPost(false)
+        _completedTripSummary.value = null
+        _completedTripSummaryLiveData.setOrPost(null)
+        updateFasterRouteOffer(null)
+        _shouldExitApp.value = false
+        _routeOverviewPendingDestination.value = destination
+        _routeOverviewPendingDestinationLiveData.setOrPost(destination)
+        setClusterHandedOffToExternalNav(false)
+        _activeDestination.value = destination
+        dispatch(RadarCommand.SaveSelectedDestination(destination))
+        dispatch(RadarCommand.NavigateToDestination(destination))
+    }
+
+    /**
+     * Transitions the pending Route Overview Preview into full active turn-by-turn navigation
+     * on the currently selected route alternative.
+     */
+    fun commitRouteOverviewToActiveNavigation() {
+        if (_routeOverviewPendingDestination.value == null) return
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
+        appendLog("NAV", "Started active navigation on route #${_selectedRouteIndex.value + 1}")
+    }
+
+    /**
+     * Cancels an in-progress Android Auto Route Overview Preview without starting guidance.
+     */
+    fun cancelRouteOverviewPreview() {
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
+        endActiveRouteEarly()
+    }
+
     fun startNavigation(destination: RouteDestination) {
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
-        dismissCompletedTripSummary()
+        _completedTripSummary.value = null
+        _completedTripSummaryLiveData.setOrPost(null)
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
         _shouldExitApp.value = false
+        setClusterHandedOffToExternalNav(false)
         _activeDestination.value = destination
         dispatch(RadarCommand.SaveSelectedDestination(destination))
         dispatch(RadarCommand.NavigateToDestination(destination))
@@ -1519,6 +1766,9 @@ object RadarAppState {
      * without marking the driving session for app exit or disrupting Uniden R8 radar monitoring.
      */
     fun endActiveRouteEarly() {
+        setClusterHandedOffToExternalNav(false)
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
         _activeDestination.value = null
         _activePitStop.value = null
         _activePitStopLiveData.setOrPost(null)
@@ -1526,8 +1776,11 @@ object RadarAppState {
         _trafficSavingsNoticeLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
         _routePoints.value = emptyList()
+        _routeTunnelPointRanges.value = emptyList()
         _routeAlternatives.value = emptyList()
+        _routeAlternativesLiveData.setOrPost(emptyList())
         _selectedRouteIndex.value = 0
+        _selectedRouteIndexLiveData.setOrPost(0)
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         dispatch(RadarCommand.StopGuidance)
@@ -1536,6 +1789,9 @@ object RadarAppState {
 
     fun stopNavigation(markTripEnded: Boolean = true) {
         val hadRoute = _activeDestination.value != null
+        setClusterHandedOffToExternalNav(false)
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
         _activeDestination.value = null
         _activePitStop.value = null
         _activePitStopLiveData.setOrPost(null)
@@ -1543,8 +1799,11 @@ object RadarAppState {
         _trafficSavingsNoticeLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
         _routePoints.value = emptyList()
+        _routeTunnelPointRanges.value = emptyList()
         _routeAlternatives.value = emptyList()
+        _routeAlternativesLiveData.setOrPost(emptyList())
         _selectedRouteIndex.value = 0
+        _selectedRouteIndexLiveData.setOrPost(0)
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         dispatch(RadarCommand.StopGuidance)
@@ -1570,9 +1829,33 @@ object RadarAppState {
         _completedTripSummaryLiveData.setOrPost(summary)
     }
 
+    /**
+     * Dismisses the unified Trip Summary overlay and guarantees any residual active trip/route
+     * state is completely cleared with no secondary arrival cards remaining.
+     */
     fun dismissCompletedTripSummary() {
+        setClusterHandedOffToExternalNav(false)
         _completedTripSummary.value = null
         _completedTripSummaryLiveData.setOrPost(null)
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
+        _activeDestination.value = null
+        _activePitStop.value = null
+        _activePitStopLiveData.setOrPost(null)
+        _trafficSavingsNotice.value = null
+        _trafficSavingsNoticeLiveData.setOrPost(null)
+        updateFasterRouteOffer(null)
+        _routePoints.value = emptyList()
+        _routeTunnelPointRanges.value = emptyList()
+        _routeAlternatives.value = emptyList()
+        _routeAlternativesLiveData.setOrPost(emptyList())
+        _selectedRouteIndex.value = 0
+        _selectedRouteIndexLiveData.setOrPost(0)
+        _navStepPreview.value = null
+        _navStepPreviewLiveData.setOrPost(null)
+        _tripCompleted.value = false
+        _tripCompletedLiveData.setOrPost(false)
+        dispatch(RadarCommand.StopGuidance)
     }
 
     fun markTripCompleted(
@@ -1591,6 +1874,20 @@ object RadarAppState {
             ?: tripSnapshot.destinationName
 
         if (arrivedAtDestination) {
+            val rawCompletedRoute = if (tripSnapshot.completedRoutePoints.size >= 2) {
+                tripSnapshot.completedRoutePoints
+            } else {
+                _routePoints.value
+            }
+            val cleanedCompletedRoute = if (rawCompletedRoute.size >= 4) {
+                TomTomRoadSnapper.cleanPlannedRouteGeometry(rawCompletedRoute)
+            } else {
+                rawCompletedRoute
+            }
+            val originPt = cleanedCompletedRoute.firstOrNull()
+            val destPt = _activeDestination.value?.let { LatLngPoint(it.lat, it.lng) }
+                ?: _currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
+                ?: cleanedCompletedRoute.lastOrNull()
             val arrivalSummary = TripSummary(
                 id = UUID.randomUUID().toString(),
                 startedAtMs = if (tripSnapshot.startedAtMs > 0L) tripSnapshot.startedAtMs else nowMs,
@@ -1601,7 +1898,11 @@ object RadarAppState {
                 radarAlertsCount = tripSnapshot.radarAlertsCount,
                 hazardAlertsCount = tripSnapshot.hazardAlertsCount,
                 speedTrapsCount = tripSnapshot.speedTrapsCount,
-                destinationName = resolvedDestName
+                destinationName = resolvedDestName,
+                completedRoutePoints = cleanedCompletedRoute,
+                encounterPins = tripSnapshot.encounterPins,
+                originPoint = originPt,
+                destinationPoint = destPt
             )
             publishCompletedTripSummary(arrivalSummary)
         }
@@ -1668,9 +1969,14 @@ object RadarAppState {
         _carWasConnectedInSession.value = false
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
-        dismissCompletedTripSummary()
+        _completedTripSummary.value = null
+        _completedTripSummaryLiveData.setOrPost(null)
+        _routeOverviewPendingDestination.value = null
+        _routeOverviewPendingDestinationLiveData.setOrPost(null)
         _routeAlternatives.value = emptyList()
+        _routeAlternativesLiveData.setOrPost(emptyList())
         _selectedRouteIndex.value = 0
+        _selectedRouteIndexLiveData.setOrPost(0)
         _currentRoadName.value = null
         _currentRoadNameLiveData.setOrPost(null)
         _trafficIncidents.value = emptyList()
@@ -1732,7 +2038,30 @@ object RadarAppState {
         _gpsLossMuteStateLiveData.setOrPost(GpsLossMuteState())
         _performanceSummary.value = PerformanceSummaryState()
         _speedSourceSnapshot.value = SpeedSourceSnapshot()
+        _deadReckoningState.value = DeadReckoningState()
+        _deadReckoningStateLiveData.setOrPost(DeadReckoningState())
+        _carHardwareSpeedMps.value = null
+        _clusterHandedOffToExternalNav.value = false
+        _clusterHandedOffToExternalNavLiveData.setOrPost(false)
+        _routeTunnelPointRanges.value = emptyList()
+        _activeSabreBannerQueue.value = emptyList()
+        _activePersistentSabreBanner.value = null
+        _activePersistentSabreBannerLiveData.setOrPost(null)
+        _dismissedSabreIds.value = emptySet()
+        _dismissedHotspotIds.value = emptySet()
+        _activeThreatUiState.value = ActiveThreatUiState()
+        _activeThreatUiStateLiveData.setOrPost(ActiveThreatUiState())
         resetBandDashboardState()
+    }
+
+    fun setClusterHandedOffToExternalNav(handedOff: Boolean) {
+        if (_clusterHandedOffToExternalNav.value == handedOff) return
+        _clusterHandedOffToExternalNav.value = handedOff
+        _clusterHandedOffToExternalNavLiveData.setOrPost(handedOff)
+    }
+
+    fun updateRouteTunnelPointRanges(ranges: List<IntRange>) {
+        _routeTunnelPointRanges.value = ranges
     }
 
     fun updateBreadcrumbs7Day(segments: List<RenderedBreadcrumbSegment>, rawCount: Int = segments.size) {

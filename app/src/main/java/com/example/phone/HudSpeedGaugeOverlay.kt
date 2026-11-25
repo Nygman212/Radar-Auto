@@ -190,18 +190,12 @@ fun HudSpeedRadarGaugeOverlay(
                 Row(
                     modifier = if (compact) Modifier else Modifier.fillMaxWidth(),
                     horizontalArrangement = if (compact) {
-                        Arrangement.spacedBy(if (isTightWidth) 5.dp else 8.dp)
+                        Arrangement.spacedBy(if (isTightWidth) 8.dp else 10.dp)
                     } else {
-                        Arrangement.SpaceBetween
+                        Arrangement.SpaceEvenly
                     },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SpeedometerArcGauge(
-                        snapshot = snapshot,
-                        size = gaugeSize,
-                        compact = compact
-                    )
-
                     SpeedAndLimitPlaquesRow(
                         snapshot = snapshot,
                         compact = compact,
@@ -360,191 +354,6 @@ private fun SpeedAndLimitPlaquesRow(
 }
 
 @Composable
-private fun SpeedometerArcGauge(
-    snapshot: HudGaugeSnapshot,
-    size: Dp,
-    compact: Boolean
-) {
-    val animatedProgress by animateFloatAsState(
-        targetValue = snapshot.speedGaugeProgress,
-        animationSpec = tween(durationMillis = 280),
-        label = "speedGaugeProgress"
-    )
-    val zoneColor by animateColorAsState(
-        targetValue = when (snapshot.speedZone) {
-            SpeedZone.NORMAL -> ElectricCyan
-            SpeedZone.WARNING_ORANGE -> HudSpeedOrange
-            SpeedZone.DANGER_RED -> LaserCrimson
-        },
-        animationSpec = tween(durationMillis = 220),
-        label = "speedZoneColor"
-    )
-
-    Box(
-        modifier = Modifier
-            .size(size)
-            .testTag("hud_speed_gauge"),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val strokePx = if (compact) 6.5.dp.toPx() else 8.5.dp.toPx()
-            val inset = strokePx / 2f + 4.dp.toPx()
-            val arcSize = Size(this.size.width - inset * 2f, this.size.height - inset * 2f)
-            val topLeft = Offset(inset, inset)
-            val startAngle = 155f
-            val totalSweep = 230f
-
-            // Subtle dial halo
-            drawArc(
-                color = zoneColor.copy(alpha = 0.10f),
-                startAngle = startAngle,
-                sweepAngle = totalSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokePx * 1.45f, cap = StrokeCap.Round)
-            )
-
-            // Background dial track
-            drawArc(
-                color = CockpitCardElevated,
-                startAngle = startAngle,
-                sweepAngle = totalSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
-            )
-
-            // Overspeed zone bands along track when speed limit is available
-            val limit = snapshot.speedLimitMph
-            val orangeMax = snapshot.orangeMaxMph
-            if (limit != null && orangeMax != null) {
-                val maxScale = snapshot.maxGaugeSpeedMph.toFloat()
-                val orangeStartFrac = (limit.toFloat() / maxScale).coerceIn(0f, 1f)
-                val orangeEndFrac = (orangeMax.toFloat() / maxScale).coerceIn(orangeStartFrac, 1f)
-
-                if (orangeEndFrac > orangeStartFrac) {
-                    drawArc(
-                        color = HudSpeedOrange.copy(alpha = 0.45f),
-                        startAngle = startAngle + totalSweep * orangeStartFrac,
-                        sweepAngle = totalSweep * (orangeEndFrac - orangeStartFrac),
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx * 0.65f, cap = StrokeCap.Butt)
-                    )
-                }
-                if (orangeEndFrac < 1f) {
-                    drawArc(
-                        color = LaserCrimson.copy(alpha = 0.40f),
-                        startAngle = startAngle + totalSweep * orangeEndFrac,
-                        sweepAngle = totalSweep * (1f - orangeEndFrac),
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx * 0.65f, cap = StrokeCap.Butt)
-                    )
-                }
-            }
-
-            if (animatedProgress > 0.005f) {
-                drawArc(
-                    color = zoneColor,
-                    startAngle = startAngle,
-                    sweepAngle = totalSweep * animatedProgress,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                )
-            }
-
-            val center = Offset(this.size.width / 2f, this.size.height / 2f)
-            val radius = (this.size.minDimension / 2f) - inset
-            val tickCount = snapshot.maxGaugeSpeedMph / 20
-            for (i in 0..tickCount) {
-                val frac = i.toFloat() / tickCount.toFloat()
-                val angleDeg = startAngle + totalSweep * frac
-                val rad = angleDeg * (PI / 180.0)
-                val innerR = radius - strokePx * 0.9f
-                val outerR = radius - strokePx * 0.35f
-                drawLine(
-                    color = TextMuted.copy(alpha = 0.65f),
-                    start = Offset(
-                        center.x + (innerR * cos(rad)).toFloat(),
-                        center.y + (innerR * sin(rad)).toFloat()
-                    ),
-                    end = Offset(
-                        center.x + (outerR * cos(rad)).toFloat(),
-                        center.y + (outerR * sin(rad)).toFloat()
-                    ),
-                    strokeWidth = 1.4.dp.toPx()
-                )
-            }
-
-            snapshot.speedLimitGaugeProgress?.let { limitFrac ->
-                val limitAngleRad = (startAngle + totalSweep * limitFrac) * (PI / 180.0)
-                val rIn = radius - strokePx * 1.15f
-                val rOut = radius + strokePx * 0.45f
-                drawLine(
-                    color = TextPrimary,
-                    start = Offset(
-                        center.x + (rIn * cos(limitAngleRad)).toFloat(),
-                        center.y + (rIn * sin(limitAngleRad)).toFloat()
-                    ),
-                    end = Offset(
-                        center.x + (rOut * cos(limitAngleRad)).toFloat(),
-                        center.y + (rOut * sin(limitAngleRad)).toFloat()
-                    ),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
-
-            // Needle pointer
-            val needleAngleRad = (startAngle + totalSweep * animatedProgress) * (PI / 180.0)
-            val needleLen = radius - strokePx * 1.15f
-            drawLine(
-                color = TextPrimary,
-                start = center,
-                end = Offset(
-                    center.x + (needleLen * cos(needleAngleRad)).toFloat(),
-                    center.y + (needleLen * sin(needleAngleRad)).toFloat()
-                ),
-                strokeWidth = if (compact) 2.dp.toPx() else 2.5.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawCircle(
-                color = zoneColor,
-                radius = if (compact) 3.5.dp.toPx() else 4.5.dp.toPx(),
-                center = center
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = if (compact) 2.dp else 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = "SPD",
-                fontSize = if (compact) 8.sp else 9.sp,
-                fontWeight = FontWeight.Bold,
-                color = zoneColor
-            )
-            Text(
-                text = "0-${snapshot.maxGaugeSpeedMph}",
-                fontFamily = MonoFontFamily,
-                fontSize = if (compact) 7.5.sp else 8.5.sp,
-                color = TextMuted
-            )
-        }
-    }
-}
-
-@Composable
 private fun RadarIntensityArcGauge(
     snapshot: HudGaugeSnapshot,
     activeRadar: UnidenAlert?,
@@ -552,6 +361,10 @@ private fun RadarIntensityArcGauge(
     compact: Boolean,
     onClick: (() -> Unit)? = null
 ) {
+    val disconnectRed = Color(0xFFEF4444)
+    val pairedEmerald = Color(0xFF10B981)
+    val mutedAmber = Color(0xFFF59E0B)
+
     val animatedIntensity by animateFloatAsState(
         targetValue = snapshot.radarIntensity,
         animationSpec = tween(durationMillis = 220),
@@ -559,11 +372,11 @@ private fun RadarIntensityArcGauge(
     )
     val accent by animateColorAsState(
         targetValue = when {
-            snapshot.isLaserAlert || snapshot.radarBars >= 6 -> LaserCrimson
-            snapshot.isRadarAlertActive -> HudSpeedOrange
-            snapshot.isR8Connected && snapshot.isR8Muted -> RadarAmber
-            snapshot.isR8Connected -> SignalEmerald
-            else -> TextMuted
+            snapshot.isLaserAlert || snapshot.radarBars >= 6 -> disconnectRed
+            snapshot.isRadarAlertActive -> mutedAmber
+            snapshot.isR8Connected && snapshot.isR8Muted -> mutedAmber
+            snapshot.isR8Connected -> pairedEmerald
+            else -> disconnectRed
         },
         animationSpec = tween(durationMillis = 220),
         label = "radarAccentColor"
@@ -611,9 +424,9 @@ private fun RadarIntensityArcGauge(
                 val active = snapshot.isLaserAlert || i < snapshot.radarBars
                 val segColor = when {
                     !active -> CockpitCardElevated
-                    i >= segments - 2 || snapshot.isLaserAlert -> LaserCrimson
-                    i >= segments / 2 -> HudSpeedOrange
-                    else -> SignalEmerald
+                    i >= segments - 2 || snapshot.isLaserAlert -> disconnectRed
+                    i >= segments / 2 -> mutedAmber
+                    else -> pairedEmerald
                 }
                 drawArc(
                     color = segColor,
@@ -651,24 +464,55 @@ private fun RadarIntensityArcGauge(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = if (compact) 1.dp else 3.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(1.dp)
         ) {
-            Text(
-                text = snapshot.radarTitle,
-                fontFamily = MonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = if (compact) 9.sp else 10.5.sp,
-                color = accent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            val badgeBorder = when {
+                snapshot.isRadarAlertActive -> accent
+                !snapshot.isR8Connected -> disconnectRed
+                snapshot.isR8Muted -> mutedAmber
+                else -> pairedEmerald
+            }
+            val badgeBg = when {
+                snapshot.isRadarAlertActive -> accent.copy(alpha = 0.24f)
+                !snapshot.isR8Connected -> Color(0xFF450A0A)
+                snapshot.isR8Muted -> Color(0xFF451A03)
+                else -> Color(0xFF064E3B)
+            }
+            val badgeLabel = when {
+                snapshot.isRadarAlertActive -> snapshot.radarTitle
+                snapshot.isR8Connected -> snapshot.radarTitle
+                else -> "NO R8"
+            }
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = badgeBg,
+                border = BorderStroke(1.2.dp, badgeBorder),
+                modifier = Modifier.testTag("hud_r8_status_badge")
+            ) {
+                Text(
+                    text = badgeLabel,
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = if (compact) 8.sp else 9.5.sp,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
             Text(
                 text = activeRadar?.frequencyGhz?.takeIf { it > 0.0 }?.let {
                     String.format(Locale.US, "%.2fG", it)
-                } ?: snapshot.radarSubtitle,
+                } ?: if (snapshot.isR8Connected) snapshot.radarSubtitle else snapshot.radarTitle,
                 fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Medium,
                 fontSize = if (compact) 7.5.sp else 8.5.sp,
-                color = TextSecondary,
+                color = if (!snapshot.isR8Connected && !snapshot.isRadarAlertActive) {
+                    Color(0xFFFCA5A5)
+                } else {
+                    Color(0xFFE2E8F0)
+                },
                 maxLines = 1
             )
         }

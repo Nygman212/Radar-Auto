@@ -8,26 +8,39 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.state.ActiveThreatCategory
+import com.example.state.ActiveThreatUiState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
+import com.example.state.SabreAlertType
 import com.example.state.ThreatBanner
+import com.example.state.ThreatDistanceFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * High-contrast Android Auto HUD alert card pinned inside the top-right vertical stack
- * directly underneath the Driving Session summary panel (never overlapping it).
+ * Unified Priority Alert Card pinned directly underneath the top-right Driving Session bar.
  *
- * Radar alerts render in an enlarged, glanceable cockpit layout with oversized band/frequency
- * typography, explicit gun-family identification, directional arrow pill, and an 8-segment
- * visual signal strength bar meter so updates stay unmistakably legible without repeating audio.
+ * Replaces stacked HOTSPOT AHEAD, POLICE, and ROAD HAZARD cards with a single compact container
+ * strictly capped at [MAX_CARD_HEIGHT_DP] (84dp):
+ * - Top row: Colored category pill (`RADAR`, `POLICE`, `HAZARD`, `HOTSPOT`) + optional radar
+ *   direction / `CONFIRMED` pill + top-right `+N MORE` overflow badge when additional threats
+ *   are simultaneously active.
+ * - Middle line: Primary distance/frequency header (e.g., `"Police • 1.4 mi"`, `"Ka 34.702 GHz"`).
+ * - Bottom line: Deduplicated directional/source context (e.g., `"Same Direction • Confirmed by Waze"`).
+ * - Active radar lock also renders a slim 6dp 8-segment inline signal strip inside the 84dp budget.
  */
 class TopRightAlertHudView(context: Context) : LinearLayout(context) {
+
+    companion object {
+        const val MAX_CARD_HEIGHT_DP: Float = 84f
+    }
 
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
@@ -36,41 +49,51 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private val confirmedThreatBadgeView: TextView
     private val directionPillView: TextView
     private val muteHintView: TextView
+    private val moreBadgeView: TextView
     private val titleView: TextView
     private val subtitleView: TextView
     private val signalBarStripView: SignalBarStripView
 
     private val cardBackgroundDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(16f).toFloat()
+        cornerRadius = dp(14f).toFloat()
     }
     private val badgeBackgroundDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(7f).toFloat()
+        cornerRadius = dp(6f).toFloat()
     }
     private val confirmedThreatDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(7f).toFloat()
+        cornerRadius = dp(6f).toFloat()
         setColor(Color.rgb(220, 38, 38))
-        setStroke(dp(1.2f), Color.rgb(254, 205, 211))
+        setStroke(dp(1f).coerceAtLeast(1), Color.rgb(254, 205, 211))
     }
     private val directionPillDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(7f).toFloat()
+        cornerRadius = dp(6f).toFloat()
     }
     private val muteHintDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(7f).toFloat()
+        cornerRadius = dp(6f).toFloat()
+        setColor(Color.rgb(185, 28, 28))
+    }
+    private val moreBadgeDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(6f).toFloat()
     }
 
     private var lastIsNight: Boolean? = null
+    private var lastCategory: ActiveThreatCategory = ActiveThreatCategory.HAZARD
     private var lastIsCritical: Boolean = false
     private var lastIsSilent: Boolean = false
     private var lastIsRadar: Boolean = false
     private var lastIsCorrelatedThreat: Boolean = false
     private var lastMutedSeconds: Int = 0
 
+    val maxCardHeightPx: Int get() = dp(MAX_CARD_HEIGHT_DP)
     val badgeText: String get() = badgeView.text.toString()
+    val moreBadgeText: String get() = moreBadgeView.text.toString()
+    val isShowingMoreBadge: Boolean get() = moreBadgeView.visibility == View.VISIBLE
     val confirmedThreatBadgeText: String get() = confirmedThreatBadgeView.text.toString()
     val isShowingConfirmedThreat: Boolean get() = lastIsCorrelatedThreat && confirmedThreatBadgeView.visibility == View.VISIBLE
     val titleText: String get() = titleView.text.toString()
@@ -83,9 +106,10 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     init {
         orientation = VERTICAL
-        setPadding(dp(12f), dp(8f), dp(14f), dp(8f))
+        setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
         elevation = dp(8f).toFloat()
-        minimumWidth = dp(220f)
+        minimumWidth = dp(236f)
+        clipToPadding = false
 
         val topTagRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -97,23 +121,25 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         badgeView = TextView(context).apply {
-            text = "ALERT"
-            textSize = 12.5f
+            text = "HAZARD"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             letterSpacing = 0.06f
+            includeFontPadding = false
             setTextColor(Color.WHITE)
-            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            setPadding(dp(7f), dp(2f), dp(7f), dp(2f))
             background = badgeBackgroundDrawable
             maxLines = 1
         }
 
         directionPillView = TextView(context).apply {
             text = ""
-            textSize = 13f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             letterSpacing = 0.04f
+            includeFontPadding = false
             setTextColor(Color.WHITE)
-            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
             background = directionPillDrawable
             maxLines = 1
             visibility = View.GONE
@@ -121,75 +147,18 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(8f)
-            }
-        }
-
-        muteHintView = TextView(context).apply {
-            text = "TAP TO MUTE"
-            textSize = 11.5f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.04f
-            setTextColor(Color.WHITE)
-            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
-            background = muteHintDrawable
-            maxLines = 1
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = dp(8f)
-            }
-        }
-
-        topTagRow.addView(badgeView)
-        topTagRow.addView(directionPillView)
-        topTagRow.addView(muteHintView)
-
-        titleView = TextView(context).apply {
-            text = ""
-            textSize = 16f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(4f)
-            }
-        }
-
-        subtitleView = TextView(context).apply {
-            text = ""
-            textSize = 13.5f
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(3f)
-            }
-        }
-
-        signalBarStripView = SignalBarStripView(context).apply {
-            visibility = View.GONE
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(16f)
-            ).apply {
-                topMargin = dp(8f)
+                marginStart = dp(6f)
             }
         }
 
         confirmedThreatBadgeView = TextView(context).apply {
-            text = "CONFIRMED THREAT"
-            textSize = 12f
+            text = "CONFIRMED"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            letterSpacing = 0.08f
+            letterSpacing = 0.06f
+            includeFontPadding = false
             setTextColor(Color.WHITE)
-            setPadding(dp(9f), dp(3f), dp(9f), dp(3f))
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
             background = confirmedThreatDrawable
             maxLines = 1
             visibility = View.GONE
@@ -197,132 +166,294 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(5f)
+                marginStart = dp(6f)
+            }
+        }
+
+        val spacer = View(context).apply {
+            layoutParams = LayoutParams(0, 1, 1f)
+        }
+
+        muteHintView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.04f
+            includeFontPadding = false
+            setTextColor(Color.WHITE)
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            background = muteHintDrawable
+            maxLines = 1
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6f)
+            }
+        }
+
+        moreBadgeView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.04f
+            includeFontPadding = false
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            background = moreBadgeDrawable
+            maxLines = 1
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        topTagRow.addView(badgeView)
+        topTagRow.addView(directionPillView)
+        topTagRow.addView(confirmedThreatBadgeView)
+        topTagRow.addView(spacer)
+        topTagRow.addView(muteHintView)
+        topTagRow.addView(moreBadgeView)
+
+        titleView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(3f)
+            }
+        }
+
+        subtitleView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2f)
+            }
+        }
+
+        signalBarStripView = SignalBarStripView(context).apply {
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(6f)
+            ).apply {
+                topMargin = dp(4f)
             }
         }
 
         background = cardBackgroundDrawable
         addView(topTagRow)
-        addView(confirmedThreatBadgeView)
         addView(titleView)
         addView(subtitleView)
         addView(signalBarStripView)
 
-        applyStyling(isNight = true, isCritical = false, isSilent = false, isRadar = false)
+        applyStyling(
+            isNight = true,
+            category = ActiveThreatCategory.HAZARD,
+            isCritical = false,
+            isSilent = false,
+            isRadar = false
+        )
     }
 
-    fun updateBanner(
-        banner: ThreatBanner,
-        isNight: Boolean,
-        mutedRemainingSeconds: Int = 0
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxHeightPx = dp(MAX_CARD_HEIGHT_DP)
+        val heightMode = MeasureSpec.getMode(heightMeasureSpec)
+        val heightSize = MeasureSpec.getSize(heightMeasureSpec)
+        val cappedHeightSpec = when (heightMode) {
+            MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(heightSize, maxHeightPx), MeasureSpec.EXACTLY)
+            MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(heightSize, maxHeightPx), MeasureSpec.AT_MOST)
+            else -> MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+        }
+        super.onMeasure(widthMeasureSpec, cappedHeightSpec)
+        if (measuredHeight > maxHeightPx) {
+            setMeasuredDimension(measuredWidth, maxHeightPx)
+        }
+    }
+
+    /**
+     * Primary binding API driven directly by the single [ActiveThreatUiState] source of truth.
+     */
+    fun updateThreat(
+        state: ActiveThreatUiState,
+        isNight: Boolean
     ) {
-        lastMutedSeconds = mutedRemainingSeconds.coerceAtLeast(0)
-        val nextMuteHint = if (lastMutedSeconds > 0) {
-            "MUTED ${lastMutedSeconds}s"
+        val primary = state.primaryThreat ?: return
+        lastMutedSeconds = primary.mutedRemainingSeconds.coerceAtLeast(0)
+
+        if (badgeView.text != primary.badgeLabel) {
+            badgeView.text = primary.badgeLabel
+        }
+
+        if (lastMutedSeconds > 0) {
+            val mutedLabel = "MUTED ${lastMutedSeconds}s"
+            if (muteHintView.text != mutedLabel) muteHintView.text = mutedLabel
+            if (muteHintView.visibility != View.VISIBLE) muteHintView.visibility = View.VISIBLE
         } else {
-            "TAP TO MUTE"
+            if (muteHintView.text.isNotEmpty()) muteHintView.text = ""
+            if (muteHintView.visibility != View.GONE) muteHintView.visibility = View.GONE
         }
-        if (muteHintView.text != nextMuteHint) {
-            muteHintView.text = nextMuteHint
+
+        val extraCount = state.additionalThreatsCount.coerceAtLeast(0)
+        if (extraCount > 0) {
+            val moreLabel = "+$extraCount MORE"
+            if (moreBadgeView.text != moreLabel) moreBadgeView.text = moreLabel
+            if (moreBadgeView.visibility != View.VISIBLE) moreBadgeView.visibility = View.VISIBLE
+        } else {
+            if (moreBadgeView.text.isNotEmpty()) moreBadgeView.text = ""
+            if (moreBadgeView.visibility != View.GONE) moreBadgeView.visibility = View.GONE
         }
-        muteHintDrawable.setColor(
-            if (lastMutedSeconds > 0) {
-                Color.rgb(185, 28, 28) // High-contrast Red muted badge
-            } else if (isNight) {
-                Color.rgb(30, 41, 59)
-            } else {
-                Color.rgb(51, 65, 85)
-            }
-        )
 
-        val nextBadge = when {
-            banner.isSilent -> "SILENT"
-            banner.isRadar && banner.radarBand != null -> when (banner.radarBand) {
-                RadarBand.KA -> "KA RADAR"
-                RadarBand.K -> "K RADAR"
-                RadarBand.X -> "X RADAR"
-                RadarBand.LASER -> "LASER"
-                RadarBand.MRCD -> "MRCD"
-                RadarBand.POP -> "POP RADAR"
-                RadarBand.UNKNOWN -> "RADAR"
-            }
-            banner.isCritical && banner.isRadar -> "RADAR"
-            banner.isCritical -> "CRITICAL"
-            banner.isRadar -> "RADAR"
-            else -> "ALERT"
-        }
-        if (badgeView.text != nextBadge) badgeView.text = nextBadge
-
-        if (banner.isRadar) {
-            val primaryTitle = when {
-                banner.radarBand == RadarBand.LASER -> "LASER DETECTED"
-                banner.radarFrequencyGhz != null && banner.radarFrequencyGhz > 0.0 -> {
-                    val bandPrefix = banner.radarBand?.displayName?.uppercase(Locale.US) ?: "RADAR"
-                    "$bandPrefix  ${String.format(Locale.US, "%.3f GHz", banner.radarFrequencyGhz)}"
-                }
-                else -> banner.title
-            }
-            if (titleView.text != primaryTitle) titleView.text = primaryTitle
-
-            val dirText = when (banner.radarDirection) {
+        if (primary.isRadar) {
+            val dirText = when (primary.radarDirection) {
                 RadarDirection.FRONT -> "▲ FRONT"
                 RadarDirection.REAR -> "▼ REAR"
                 RadarDirection.SIDE -> "◀▶ SIDE"
                 else -> ""
             }
             if (dirText.isNotBlank()) {
-                directionPillView.text = dirText
-                directionPillView.visibility = View.VISIBLE
-            } else {
+                if (directionPillView.text != dirText) directionPillView.text = dirText
+                if (directionPillView.visibility != View.VISIBLE) directionPillView.visibility = View.VISIBLE
+            } else if (directionPillView.visibility != View.GONE) {
                 directionPillView.visibility = View.GONE
             }
 
-            val barsText = if (banner.radarSignalBars > 0) {
-                "Signal ${banner.radarSignalBars}/${banner.radarMaxBars}"
-            } else {
-                ""
-            }
-            val radarSubtitle = buildString {
-                if (!banner.radarGunFamily.isNullOrBlank()) {
-                    append(banner.radarGunFamily)
-                }
-                if (barsText.isNotBlank()) {
-                    if (isNotEmpty()) append(" • ")
-                    append(barsText)
-                }
-                if (isEmpty()) {
-                    append(banner.subtitle)
-                }
-            }
-            if (subtitleView.text != radarSubtitle) subtitleView.text = radarSubtitle
-
             signalBarStripView.updateBars(
-                bars = banner.radarSignalBars,
-                maxBars = banner.radarMaxBars.coerceAtLeast(1),
-                isCritical = banner.isCritical,
-                isSilent = banner.isSilent,
+                bars = primary.radarSignalBars,
+                maxBars = primary.radarMaxBars.coerceAtLeast(1),
+                isCritical = primary.isCritical,
+                isSilent = primary.isSilent,
                 isNight = isNight
             )
-            signalBarStripView.visibility = if (banner.radarSignalBars > 0 || banner.radarBand != null) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+            val showBars = primary.radarSignalBars > 0 || primary.radarBand != null
+            signalBarStripView.visibility = if (showBars) View.VISIBLE else View.GONE
         } else {
-            directionPillView.visibility = View.GONE
-            signalBarStripView.visibility = View.GONE
-            if (titleView.text != banner.title) titleView.text = banner.title
-            if (subtitleView.text != banner.subtitle) subtitleView.text = banner.subtitle
+            if (directionPillView.visibility != View.GONE) directionPillView.visibility = View.GONE
+            if (signalBarStripView.visibility != View.GONE) signalBarStripView.visibility = View.GONE
         }
 
-        lastIsCorrelatedThreat = banner.isCorrelatedThreat
-        confirmedThreatBadgeView.visibility = if (banner.isCorrelatedThreat) View.VISIBLE else View.GONE
+        if (titleView.text != primary.primaryHeader) {
+            titleView.text = primary.primaryHeader
+        }
+        if (subtitleView.text != primary.contextSubtitle) {
+            subtitleView.text = primary.contextSubtitle
+        }
+
+        lastIsCorrelatedThreat = primary.isCorrelatedThreat
+        confirmedThreatBadgeView.visibility = if (primary.isCorrelatedThreat) View.VISIBLE else View.GONE
+
+        contentDescription = buildString {
+            append(primary.badgeLabel)
+            append(", ")
+            append(primary.primaryHeader)
+            append(", ")
+            append(primary.contextSubtitle)
+            if (extraCount > 0) {
+                append(", plus ")
+                append(extraCount)
+                append(" more")
+            }
+        }
 
         applyStyling(
             isNight = isNight,
-            isCritical = banner.isCritical || banner.isCorrelatedThreat,
-            isSilent = banner.isSilent || lastMutedSeconds > 0,
-            isRadar = banner.isRadar
+            category = primary.category,
+            isCritical = primary.isCritical || primary.isCorrelatedThreat,
+            isSilent = primary.isSilent || lastMutedSeconds > 0,
+            isRadar = primary.isRadar
+        )
+    }
+
+    /**
+     * Backwards-compatible binding API for legacy [ThreatBanner] callers.
+     */
+    fun updateBanner(
+        banner: ThreatBanner,
+        isNight: Boolean,
+        mutedRemainingSeconds: Int = 0
+    ) {
+        val category = when {
+            banner.isRadar -> ActiveThreatCategory.RADAR
+            banner.isSabreAlert && (
+                banner.sabreAlertType == SabreAlertType.POLICE ||
+                    banner.sabreAlertType == SabreAlertType.SPEED_TRAP ||
+                    banner.sabreAlertType == SabreAlertType.CAMERA
+                ) -> ActiveThreatCategory.POLICE
+            else -> ActiveThreatCategory.HAZARD
+        }
+        val primaryHeader = if (banner.isRadar) {
+            when {
+                banner.radarBand == RadarBand.LASER -> "LASER DETECTED"
+                banner.radarFrequencyGhz != null && banner.radarFrequencyGhz > 0.0 -> {
+                    val bandPrefix = banner.radarBand?.displayName?.uppercase(Locale.US) ?: "RADAR"
+                    "$bandPrefix ${String.format(Locale.US, "%.3f GHz", banner.radarFrequencyGhz)}"
+                }
+                else -> banner.title
+            }
+        } else {
+            val hasUnit = banner.title.contains(" ft") || banner.title.contains(" mi")
+            if (banner.isSabreAlert && banner.distanceFeet != null && !hasUnit) {
+                "${banner.title} • ${ThreatDistanceFormatter.formatDistanceFeet(banner.distanceFeet)}"
+            } else {
+                banner.title
+            }
+        }
+        val subtitle = if (banner.isRadar) {
+            buildList {
+                if (!banner.radarGunFamily.isNullOrBlank()) add(banner.radarGunFamily)
+                if (banner.radarSignalBars > 0) add("Signal ${banner.radarSignalBars}/${banner.radarMaxBars}")
+            }.joinToString(" • ").ifBlank { banner.subtitle }
+        } else {
+            banner.subtitle
+        }
+
+        val synthItem = com.example.state.ActiveThreatItem(
+            id = banner.id,
+            category = category,
+            badgeLabel = category.badgeLabel,
+            shortLabel = banner.title,
+            primaryHeader = primaryHeader,
+            contextSubtitle = subtitle,
+            source = if (banner.isRadar) com.example.state.ActiveThreatSource.UNIDEN_R8 else com.example.state.ActiveThreatSource.WAZE,
+            distanceFeet = banner.distanceFeet,
+            formattedDistance = banner.distanceFeet?.let { ThreatDistanceFormatter.formatDistanceFeet(it) },
+            isRadar = banner.isRadar,
+            isSabreAlert = banner.isSabreAlert,
+            isSilent = banner.isSilent,
+            isCritical = banner.isCritical,
+            isCorrelatedThreat = banner.isCorrelatedThreat,
+            sabreAlertType = banner.sabreAlertType,
+            radarBand = banner.radarBand,
+            radarFrequencyGhz = banner.radarFrequencyGhz,
+            radarSignalBars = banner.radarSignalBars,
+            radarMaxBars = banner.radarMaxBars,
+            radarDirection = banner.radarDirection,
+            radarGunFamily = banner.radarGunFamily,
+            mutedRemainingSeconds = mutedRemainingSeconds
+        )
+        updateThreat(
+            state = ActiveThreatUiState(
+                primaryThreat = synthItem,
+                rankedThreats = listOf(synthItem),
+                additionalThreatsCount = banner.queuedAlertsCount.coerceAtLeast(0),
+                hasActiveRadarLock = banner.isRadar
+            ),
+            isNight = isNight
         )
     }
 
@@ -330,6 +461,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         if (lastIsNight == isNight) return
         applyStyling(
             isNight = isNight,
+            category = lastCategory,
             isCritical = lastIsCritical,
             isSilent = lastIsSilent,
             isRadar = lastIsRadar
@@ -338,11 +470,13 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     private fun applyStyling(
         isNight: Boolean,
+        category: ActiveThreatCategory,
         isCritical: Boolean,
         isSilent: Boolean,
         isRadar: Boolean
     ) {
         if (lastIsNight == isNight &&
+            lastCategory == category &&
             lastIsCritical == isCritical &&
             lastIsSilent == isSilent &&
             lastIsRadar == isRadar
@@ -350,37 +484,26 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             return
         }
         lastIsNight = isNight
+        lastCategory = category
         lastIsCritical = isCritical
         lastIsSilent = isSilent
         lastIsRadar = isRadar
 
-        if (isRadar) {
-            minimumWidth = dp(296f)
-            setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
-            badgeView.textSize = 13f
-            titleView.textSize = 22f
-            subtitleView.textSize = 15f
-            subtitleView.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        } else {
-            minimumWidth = dp(228f)
-            setPadding(dp(13f), dp(9f), dp(14f), dp(9f))
-            badgeView.textSize = 12f
-            titleView.textSize = 16f
-            subtitleView.textSize = 13.5f
-            subtitleView.typeface = Typeface.DEFAULT
+        val badgeColor = when (category) {
+            ActiveThreatCategory.RADAR -> if (isSilent) Color.rgb(71, 85, 105) else Color.rgb(220, 38, 38)
+            ActiveThreatCategory.POLICE -> if (isSilent) Color.rgb(71, 85, 105) else Color.rgb(220, 38, 38)
+            ActiveThreatCategory.HAZARD -> if (isSilent) Color.rgb(71, 85, 105) else Color.rgb(217, 119, 6)
+            ActiveThreatCategory.HOTSPOT -> Color.rgb(180, 83, 9)
         }
 
         val borderColor = when {
-            isSilent -> if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
-            isCritical -> Color.rgb(239, 68, 68)
-            isRadar -> Color.rgb(245, 158, 11)
-            else -> if (isNight) Color.rgb(0, 229, 255) else Color.rgb(3, 105, 161)
-        }
-
-        val badgeColor = when {
-            isSilent -> Color.rgb(51, 65, 85)
-            isCritical -> Color.rgb(220, 38, 38)
-            else -> Color.rgb(194, 94, 0)
+            isSilent && category != ActiveThreatCategory.HOTSPOT ->
+                if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
+            category == ActiveThreatCategory.RADAR || category == ActiveThreatCategory.POLICE || isCritical ->
+                Color.rgb(239, 68, 68)
+            category == ActiveThreatCategory.HAZARD || category == ActiveThreatCategory.HOTSPOT ->
+                Color.rgb(245, 158, 11)
+            else -> if (isNight) Color.rgb(56, 189, 248) else Color.rgb(3, 105, 161)
         }
 
         if (isNight) {
@@ -390,16 +513,22 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 Color.argb(242, 11, 17, 30)
             }
             cardBackgroundDrawable.setColor(bg)
+            moreBadgeDrawable.setColor(Color.rgb(30, 41, 59))
+            moreBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(71, 85, 105))
+            moreBadgeView.setTextColor(Color.rgb(226, 232, 240))
         } else {
             cardBackgroundDrawable.setColor(Color.argb(248, 248, 250, 252))
+            moreBadgeDrawable.setColor(Color.rgb(226, 232, 240))
+            moreBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(100, 116, 139))
+            moreBadgeView.setTextColor(Color.rgb(15, 23, 42))
         }
+
         val strokeDp = when {
-            isRadar && isCritical && !isSilent -> 2.8f
-            isRadar -> 2.2f
-            isCritical && !isSilent -> 2.0f
+            isRadar && isCritical && !isSilent -> 2.2f
+            isCritical && !isSilent -> 1.8f
             else -> 1.3f
         }
-        cardBackgroundDrawable.setStroke(dp(strokeDp), borderColor)
+        cardBackgroundDrawable.setStroke(dp(strokeDp).coerceAtLeast(1), borderColor)
         badgeBackgroundDrawable.setColor(badgeColor)
         directionPillDrawable.setColor(
             if (isNight) Color.rgb(30, 41, 59) else Color.rgb(15, 23, 42)
@@ -445,10 +574,10 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val count = maxBars.coerceAtLeast(1)
-            val gap = 4f * density
+            val gap = 3.5f * density
             val totalGap = gap * (count - 1)
             val segWidth = ((width - totalGap) / count).coerceAtLeast(4f)
-            val corner = 3.5f * density
+            val corner = 2.5f * density
             val h = height.toFloat()
 
             for (i in 0 until count) {
@@ -460,7 +589,7 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                     isSilent -> Color.rgb(148, 163, 184)
                     i >= 5 || isCritical -> Color.rgb(239, 68, 68)
                     i >= 3 -> Color.rgb(245, 158, 11)
-                    else -> Color.rgb(0, 230, 118)
+                    else -> Color.rgb(16, 185, 129)
                 }
                 canvas.drawRoundRect(rect, corner, corner, fillPaint)
             }

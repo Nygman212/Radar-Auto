@@ -350,6 +350,7 @@ class SabreClient(private val context: Context) {
         const val DEFAULT_WZSABRE_ALT_STARTUP_ACTIVITY = "app.sabre.wzsabre.AltStartupActivity"
 
         internal const val HANDSHAKE_TIMEOUT_MS = 4_500L
+        internal const val HANDSHAKE_DEBOUNCE_WINDOW_MS = 1_500L
         internal const val FETCH_TIMEOUT_MS = 20_000L
         internal const val BATCH_ASSEMBLY_TTL_MS = 30_000L
         internal const val IPC_FAILURE_COOLDOWN_MS = 60_000L
@@ -371,7 +372,10 @@ class SabreClient(private val context: Context) {
             val statusSummary: String
         )
 
+        private val handshakeDispatchLock = Any()
         private val activeHandshakeAttempts = ConcurrentHashMap<String, HandshakeAttempt>()
+        private val lastHandshakeDispatchedAtMs = ConcurrentHashMap<String, Long>()
+        internal var handshakeClockMs: () -> Long = { System.currentTimeMillis() }
         internal val fetchBatchAssembler = SabreBatchAssembler()
         internal val lateBatchAssembler = SabreBatchAssembler()
         private val cachedDiscoveryProfiles = ConcurrentHashMap<String, SabreDiscoveryProfile>()
@@ -630,11 +634,15 @@ class SabreClient(private val context: Context) {
             sessionHandshakeConfirmedPackages.clear()
             fetchBatchAssembler.clear()
             lateBatchAssembler.clear()
-            activeHandshakeAttempts.values.forEach { attempt ->
-                attempt.timeoutJob?.cancel()
-                attempt.deferred.cancel()
+            synchronized(handshakeDispatchLock) {
+                activeHandshakeAttempts.values.forEach { attempt ->
+                    attempt.timeoutJob?.cancel()
+                    attempt.deferred.cancel()
+                }
+                activeHandshakeAttempts.clear()
+                lastHandshakeDispatchedAtMs.clear()
+                handshakeClockMs = { System.currentTimeMillis() }
             }
-            activeHandshakeAttempts.clear()
             synchronized(unifiedReceiverLock) {
                 unifiedReceiverInstance?.let { rx ->
                     runCatching { unifiedReceiverAppContext?.unregisterReceiver(rx) }
@@ -1252,6 +1260,23 @@ class SabreClient(private val context: Context) {
                 ) ?: defaultNowSec
                 val timestampSec = if (rawTimestamp > 10_000_000_000L) rawTimestamp / 1000L else rawTimestamp
 
+                val rawBearing = attr.optFiniteDouble(
+                    "magvar",
+                    "direction",
+                    "heading",
+                    "bearing",
+                    "course"
+                ) ?: item.optFiniteDouble(
+                    "magvar",
+                    "direction",
+                    "heading",
+                    "bearing",
+                    "course"
+                )
+                val normalizedBearing = rawBearing
+                    ?.takeIf { it.isFinite() && it >= 0.0 && it <= 360.0 }
+                    ?.let { ((it % 360.0) + 360.0) % 360.0 }
+
                 alerts.add(
                     RoadAlert(
                         id = id,
@@ -1263,7 +1288,8 @@ class SabreClient(private val context: Context) {
                         timestampSec = timestampSec,
                         confidenceThumbs = thumbs,
                         roadName = street,
-                        source = source
+                        source = source,
+                        bearingDeg = normalizedBearing
                     )
                 )
             }
@@ -1651,6 +1677,12 @@ class SabreClient(private val context: Context) {
         putExtra("data", dataJson)
     }
 
+    private sealed interface HandshakeDispatchGate {
+        data class Proceed(val attempt: HandshakeAttempt) : HandshakeDispatchGate
+        data class CoalesceInFlight(val existing: HandshakeAttempt) : HandshakeDispatchGate
+        data class Debounced(val elapsedMs: Long) : HandshakeDispatchGate
+    }
+
     suspend fun performHandshake(
         pluginPkg: String,
         forceRefresh: Boolean = false,
@@ -1663,9 +1695,55 @@ class SabreClient(private val context: Context) {
 
         val responseAction = "${context.packageName}.SABRE_HANDSHAKE_RESPONSE"
         val handshakeAction = handshakeActionFor(pluginPkg)
-        val attemptToken = UUID.randomUUID().toString()
-        val attempt = HandshakeAttempt(token = attemptToken, pluginPkg = pluginPkg)
-        activeHandshakeAttempts[attemptToken] = attempt
+
+        // Atomically enforce the 1500ms debounce window and active/in-flight check unless forceRefresh = true.
+        val gate: HandshakeDispatchGate = synchronized(handshakeDispatchLock) {
+            val nowMs = handshakeClockMs()
+            if (!forceRefresh) {
+                if (isHandshakeCached(pluginPkg)) {
+                    return@withContext true
+                }
+                val inFlight = activeHandshakeAttempts.values.firstOrNull { existing ->
+                    existing.pluginPkg == pluginPkg && !existing.deferred.isCompleted
+                }
+                if (inFlight != null) {
+                    HandshakeDispatchGate.CoalesceInFlight(inFlight)
+                } else {
+                    val lastDispatched = lastHandshakeDispatchedAtMs[pluginPkg]
+                    val elapsedMs = if (lastDispatched != null) nowMs - lastDispatched else Long.MAX_VALUE
+                    if (lastDispatched != null && elapsedMs in 0L until HANDSHAKE_DEBOUNCE_WINDOW_MS) {
+                        HandshakeDispatchGate.Debounced(elapsedMs)
+                    } else {
+                        val attemptToken = UUID.randomUUID().toString()
+                        val created = HandshakeAttempt(token = attemptToken, pluginPkg = pluginPkg)
+                        activeHandshakeAttempts[attemptToken] = created
+                        lastHandshakeDispatchedAtMs[pluginPkg] = nowMs
+                        HandshakeDispatchGate.Proceed(created)
+                    }
+                }
+            } else {
+                val attemptToken = UUID.randomUUID().toString()
+                val created = HandshakeAttempt(token = attemptToken, pluginPkg = pluginPkg)
+                activeHandshakeAttempts[attemptToken] = created
+                lastHandshakeDispatchedAtMs[pluginPkg] = nowMs
+                HandshakeDispatchGate.Proceed(created)
+            }
+        }
+
+        when (gate) {
+            is HandshakeDispatchGate.CoalesceInFlight -> {
+                val coalescedReply = runCatching { gate.existing.deferred.await() }.getOrNull()
+                val coalescedError = coalescedReply?.let { extractErrorMessage(it) }
+                return@withContext (coalescedReply != null && coalescedError == null) || isHandshakeCached(pluginPkg)
+            }
+            is HandshakeDispatchGate.Debounced -> {
+                return@withContext isHandshakeCached(pluginPkg)
+            }
+            is HandshakeDispatchGate.Proceed -> Unit
+        }
+
+        val attempt = gate.attempt
+        val attemptToken = attempt.token
 
         try {
             val exportedReceivers = discoverExportedReceivers(pluginPkg)
@@ -1910,7 +1988,8 @@ class SabreClient(private val context: Context) {
             distanceMiles = 0.05,
             lateralMeters = 0.0,
             roadName = roadName,
-            source = if (pluginPkg != null) "SABRE Report" else "Driver Report"
+            source = if (pluginPkg != null) "SABRE Report" else "Driver Report",
+            bearingDeg = if (location.hasBearing()) ((location.bearing.toDouble() % 360.0) + 360.0) % 360.0 else null
         )
     }
 

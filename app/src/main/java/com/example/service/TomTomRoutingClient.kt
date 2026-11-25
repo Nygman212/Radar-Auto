@@ -112,6 +112,7 @@ object TomTomRoutingClient {
             "&sectionType=lanes" +
             "&sectionType=motorway" +
             "&sectionType=traffic" +
+            "&sectionType=tunnel" +
             "&routeType=fastest" +
             "&travelMode=car" +
             avoidParam +
@@ -308,6 +309,7 @@ object TomTomRoutingClient {
         val laneSections = parseLaneSections(routeObj)
         val motorwayPointRanges = parseMotorwaySections(routeObj)
         val trafficSections = parseTrafficSections(routeObj)
+        val tunnelPointRanges = parseTunnelSections(routeObj)
 
         return OpenRoutePlan(
             destination = destination,
@@ -323,7 +325,8 @@ object TomTomRoutingClient {
             routingProvider = PROVIDER_LABEL,
             laneSections = laneSections,
             motorwayPointRanges = motorwayPointRanges,
-            trafficSections = trafficSections
+            trafficSections = trafficSections,
+            tunnelPointRanges = tunnelPointRanges
         )
     }
 
@@ -333,6 +336,21 @@ object TomTomRoutingClient {
             for (i in 0 until sections.length()) {
                 val sec = sections.optJSONObject(i) ?: continue
                 if (!sec.optString("sectionType", "").equals("MOTORWAY", ignoreCase = true)) continue
+                val startIdx = sec.optInt("startPointIndex", -1)
+                val endIdx = sec.optInt("endPointIndex", -1)
+                if (startIdx >= 0 && endIdx >= startIdx) {
+                    add(startIdx..endIdx)
+                }
+            }
+        }
+    }
+
+    internal fun parseTunnelSections(routeObj: JSONObject): List<IntRange> {
+        val sections = routeObj.optJSONArray("sections") ?: return emptyList()
+        return buildList {
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                if (!sec.optString("sectionType", "").equals("TUNNEL", ignoreCase = true)) continue
                 val startIdx = sec.optInt("startPointIndex", -1)
                 val endIdx = sec.optInt("endPointIndex", -1)
                 if (startIdx >= 0 && endIdx >= startIdx) {

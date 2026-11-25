@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
+import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +44,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -73,6 +75,11 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
+import com.example.overlays.ProximityRingStyle
+import com.example.overlays.TomTomVectorLabelOverlay
+import com.example.overlays.ZoneLabelBadgeOverlay
+import com.example.state.LatLngPoint
+import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.TilesOverlay
 import kotlin.math.asin
@@ -121,6 +128,13 @@ internal fun GroupedAlertHeatmapCard(
             initialStack.baseTileSource
         )
         MapView(context, cachedProvider, null, null).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
             setUseDataConnection(true)
             isHorizontalMapRepetitionEnabled = true
             isVerticalMapRepetitionEnabled = false
@@ -143,7 +157,10 @@ internal fun GroupedAlertHeatmapCard(
     val radarHeatOverlay = remember { HeatmapOsmdroidOverlay(radarHeatProvider) }
     val sabreHeatProvider = remember { RadarHeatmapTileProvider(colorScheme = HeatmapColorScheme.SABRE_TRAP) }
     val sabreHeatOverlay = remember { HeatmapOsmdroidOverlay(sabreHeatProvider) }
-    var labelsTileOverlay by remember { mutableStateOf<TilesOverlay?>(null) }
+    var labelsTileOverlay by remember { mutableStateOf<Overlay?>(null) }
+    val zoneBadgeOverlay = remember(context) {
+        ZoneLabelBadgeOverlay(density = context.resources.displayMetrics.density)
+    }
     val clusterMarkers = remember { mutableListOf<Marker>() }
     val mutedZonePolygons = remember { mutableListOf<Polygon>() }
     val badgeDrawableCache = remember { HashMap<String, Drawable>(64) }
@@ -213,6 +230,7 @@ internal fun GroupedAlertHeatmapCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(if (expanded) 440.dp else 300.dp)
+                .clipToBounds()
                 .testTag("heatmap_review_map")
         ) {
             AndroidView(
@@ -293,26 +311,14 @@ internal fun GroupedAlertHeatmapCard(
                         mutedZonePolygons.forEach { view.overlays.remove(it) }
                         mutedZonePolygons.clear()
                         if (showMutedZones) {
+                            val ringDensity = context.resources.displayMetrics.density
                             enabledZones.forEach { zone ->
-                                val isMrcd = zone.resolvedRadarBand() == RadarBand.MRCD
-                                val ringFill = if (isMrcd) {
-                                    android.graphics.Color.argb(42, 255, 179, 0)
-                                } else {
-                                    android.graphics.Color.argb(44, 148, 163, 184)
-                                }
-                                val ringStroke = if (isMrcd) {
-                                    android.graphics.Color.argb(215, 255, 179, 0)
-                                } else {
-                                    android.graphics.Color.argb(210, 148, 163, 184)
-                                }
                                 val circlePoly = Polygon(view).apply {
                                     points = Polygon.pointsAsCircle(
                                         GeoPoint(zone.lat, zone.lng),
                                         zone.radiusMeters
                                     )
-                                    fillPaint.color = ringFill
-                                    outlinePaint.color = ringStroke
-                                    outlinePaint.strokeWidth = 3.2f
+                                    ProximityRingStyle.applyDashedProximityRingStyle(this, ringDensity)
                                     title = "Muted: ${zone.roadName}"
                                 }
                                 mutedZonePolygons.add(circlePoly)
@@ -387,6 +393,8 @@ internal fun GroupedAlertHeatmapCard(
                                 val marker = Marker(view).apply {
                                     position = GeoPoint(cluster.centerLat, cluster.centerLng)
                                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                    isFlat = false
+                                    rotation = ProximityRingStyle.ICON_ROTATE_DEG
                                     title = "${cluster.roadName} (${cluster.totalSessionCount}×)"
                                     icon = cachedIcon
                                     setOnMarkerClickListener { _, _ ->
@@ -416,6 +424,8 @@ internal fun GroupedAlertHeatmapCard(
                                 val marker = Marker(view).apply {
                                     position = GeoPoint(group.centerLat, group.centerLng)
                                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                    isFlat = false
+                                    rotation = ProximityRingStyle.ICON_ROTATE_DEG
                                     title = "${group.primaryLabel} (${group.hitCount}×)"
                                     icon = cachedIcon
                                     setOnMarkerClickListener { _, _ ->
@@ -430,9 +440,51 @@ internal fun GroupedAlertHeatmapCard(
                         dirty = true
                     }
 
+                    // 5. High-contrast upright pill badges at center of each heatmap zone & geofence ring
+                    val vehiclePoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+                    val vehicleHeading = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+                    zoneBadgeOverlay.updateVehicleContext(
+                        location = vehiclePoint,
+                        headingDeg = vehicleHeading,
+                        avatarExclusionRadiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
+                    )
+                    (labelsTileOverlay as? TomTomVectorLabelOverlay)?.updateVehicleAvatarExclusion(
+                        location = vehiclePoint,
+                        radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
+                    )
+                    val zoneBadges = buildList {
+                        spatialClusters.forEach { add(ZoneLabelBadgeOverlay.fromSpatialCluster(it)) }
+                        sabreGroups.forEach { add(ZoneLabelBadgeOverlay.fromSabreGroup(it)) }
+                        if (showMutedZones) {
+                            enabledZones.forEach { add(ZoneLabelBadgeOverlay.fromLockoutZone(it)) }
+                        }
+                    }
+                    if (zoneBadgeOverlay.updateBadges(zoneBadges)) {
+                        dirty = true
+                    }
+                    if (zoneBadges.isNotEmpty()) {
+                        if (!view.overlays.contains(zoneBadgeOverlay)) {
+                            view.overlays.add(zoneBadgeOverlay)
+                            dirty = true
+                        }
+                    } else if (view.overlays.contains(zoneBadgeOverlay)) {
+                        view.overlays.remove(zoneBadgeOverlay)
+                        dirty = true
+                    }
+
+                    // Ensure satellite vector labels always stay at index 0 beneath heatmaps & geofence rings
+                    labelsTileOverlay?.let { labelLayer ->
+                        if (view.overlays.contains(labelLayer) && view.overlays.firstOrNull() !== labelLayer) {
+                            view.overlays.remove(labelLayer)
+                            view.overlays.add(0, labelLayer)
+                        }
+                    }
+
                     if (dirty) view.invalidate()
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
             )
 
             // Top-left status pill

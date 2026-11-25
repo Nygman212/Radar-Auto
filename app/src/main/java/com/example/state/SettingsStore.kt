@@ -72,6 +72,9 @@ class SettingsStore(private val context: Context) {
         val LAST_PERFORMANCE_TRIP_SESSION_ID = stringPreferencesKey("last_performance_trip_session_id")
         val LAST_VALID_GPS_LAT = doublePreferencesKey("last_valid_gps_lat")
         val LAST_VALID_GPS_LNG = doublePreferencesKey("last_valid_gps_lng")
+        val VEHICLE_AVATAR_MODEL = stringPreferencesKey("vehicle_avatar_model")
+        val VEHICLE_PAINT_COLOR = stringPreferencesKey("vehicle_paint_color")
+        val VEHICLE_STRIPE_STYLE = stringPreferencesKey("vehicle_stripe_style")
     }
 
     val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
@@ -140,7 +143,13 @@ class SettingsStore(private val context: Context) {
                 it.name == prefs[Keys.CLUSTER_TBT_MODE]
             } ?: ClusterTbtMode.SMART_HYBRID_GATED,
             lastValidGpsLat = prefs[Keys.LAST_VALID_GPS_LAT],
-            lastValidGpsLng = prefs[Keys.LAST_VALID_GPS_LNG]
+            lastValidGpsLng = prefs[Keys.LAST_VALID_GPS_LNG],
+            vehicleAvatarModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
+            vehiclePaintColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR]),
+            vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
+                model = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
+                stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            )
         )
     }
 
@@ -200,8 +209,21 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.LAST_VALID_GPS_LAT] = lat
                 prefs[Keys.LAST_VALID_GPS_LNG] = lng
             }
+            val normalizedStripe = VehicleStripeStyle.normalizeForModel(
+                model = settings.vehicleAvatarModel,
+                stripe = settings.vehicleStripeStyle
+            )
+            prefs[Keys.VEHICLE_AVATAR_MODEL] = settings.vehicleAvatarModel.name
+            prefs[Keys.VEHICLE_PAINT_COLOR] = settings.vehiclePaintColor.name
+            prefs[Keys.VEHICLE_STRIPE_STYLE] = normalizedStripe.name
         }
-        RadarAppState.updateSettings(settings)
+        val normalizedSettings = settings.copy(
+            vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
+                model = settings.vehicleAvatarModel,
+                stripe = settings.vehicleStripeStyle
+            )
+        )
+        RadarAppState.updateSettings(normalizedSettings)
     }
 
     suspend fun saveLastValidGpsFix(lat: Double, lng: Double) {

@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import androidx.car.app.CarContext
 import androidx.car.app.CarToast
 import androidx.car.app.Screen
+import androidx.car.app.constraints.ConstraintManager
 import androidx.car.app.model.Action
 import androidx.car.app.model.ActionStrip
 import androidx.car.app.model.CarIcon
@@ -99,9 +100,15 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                     invalidate()
                 }
                 is VoiceListeningState.Executed -> {
-                    val activeId = RadarAppState.activeDestination.value?.placeId
-                    if (activeId != null && activeId != initialDestPlaceId) {
-                        screenManager.pop()
+                    val activeDest = RadarAppState.activeDestination.value
+                    val activeId = activeDest?.placeId
+                    if (activeDest != null && activeId != initialDestPlaceId) {
+                        RadarAppState.openRouteOverviewPreview(carContext, activeDest)
+                        runCatching {
+                            if (screenManager.stackSize > 1) {
+                                screenManager.pop()
+                            }
+                        }
                     } else {
                         invalidate()
                     }
@@ -140,6 +147,37 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
 
     companion object {
         private const val MAX_AUTO_LIST_ITEMS = 6
+        private const val MIN_AUTO_LIST_ITEMS = 2
+
+        /**
+         * Queries Android Auto's [ConstraintManager] for the active head-unit list row limit
+         * and clamps safely to `2..6` so templates never violate CarUxRestrictions row caps.
+         */
+        internal fun resolveListRowLimit(carContext: CarContext): Int {
+            val hostLimit = runCatching {
+                carContext.getCarService(ConstraintManager::class.java)
+                    .getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST)
+            }.getOrNull()
+            return if (hostLimit != null && hostLimit > 0) {
+                hostLimit.coerceIn(MIN_AUTO_LIST_ITEMS, MAX_AUTO_LIST_ITEMS)
+            } else {
+                MAX_AUTO_LIST_ITEMS
+            }
+        }
+
+        /**
+         * Checks whether keyboard text entry is restricted by driving motion / CarUxRestrictions
+         * (parked = keyboard enabled; driving > 5 mph = keep keyboard collapsed & highlight Voice).
+         */
+        internal fun isKeyboardRestrictedNow(speedMph: Double = RadarAppState.currentSpeedMph.value): Boolean {
+            val hwMps = RadarAppState.carHardwareSpeedMps.value
+            val effectiveMph = if (hwMps != null && hwMps.isFinite() && hwMps >= 0.0) {
+                hwMps * 2.23693629
+            } else {
+                speedMph
+            }
+            return effectiveMph > RouteOverviewAutoStartController.MOTION_THRESHOLD_MPH
+        }
 
         internal fun buildSearchTemplate(
             context: android.content.Context,
@@ -156,8 +194,11 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             onSuggestionClick: (DestinationSuggestion) -> Unit,
             favoriteDestinations: List<FavoriteDestination> = emptyList(),
             onFavoriteClick: (FavoriteDestination) -> Unit = { onRecentClick(it.destination) },
-            favoriteEtas: Map<String, FavoriteEtaSummary> = emptyMap()
+            favoriteEtas: Map<String, FavoriteEtaSummary> = emptyMap(),
+            maxListItems: Int = MAX_AUTO_LIST_ITEMS,
+            isKeyboardRestricted: Boolean = false
         ): SearchTemplate {
+            val safeMaxRows = maxListItems.coerceIn(MIN_AUTO_LIST_ITEMS, MAX_AUTO_LIST_ITEMS)
             val micIcon = CarIcon.Builder(
                 IconCompat.createWithResource(
                     context,
@@ -175,6 +216,12 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                 )
                 .build()
 
+            val searchHint = if (isKeyboardRestricted) {
+                "Driving • Tap Voice or pick Favorite / Recent"
+            } else {
+                "Type when parked or tap Voice to speak"
+            }
+
             val builder = SearchTemplate.Builder(
                 object : SearchTemplate.SearchCallback {
                     override fun onSearchTextChanged(searchText: String) {
@@ -188,8 +235,8 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             )
                 .setHeaderAction(Action.BACK)
                 .setActionStrip(actionStrip)
-                .setSearchHint("Type or dictate address / destination")
-                .setShowKeyboardByDefault(true)
+                .setSearchHint(searchHint)
+                .setShowKeyboardByDefault(!isKeyboardRestricted)
                 .setLoading(isLoading)
 
             // Car App Library throws IllegalStateException if setItemList() is called while isLoading == true.
@@ -203,7 +250,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                         .mapNotNull { it.destination.placeId.takeIf { pid -> pid.isNotBlank() } }
                         .toSet()
 
-                    favoriteDestinations.take(MAX_AUTO_LIST_ITEMS).forEach { fav ->
+                    favoriteDestinations.take(safeMaxRows).forEach { fav ->
                         val eta = favoriteEtas[fav.id]
                         val baseTitle = when (fav.slotType) {
                             FavoriteSlotType.HOME -> "Home"
@@ -233,7 +280,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                         addedCount++
                     }
 
-                    val remainingSlots = (MAX_AUTO_LIST_ITEMS - addedCount).coerceAtLeast(0)
+                    val remainingSlots = (safeMaxRows - addedCount).coerceAtLeast(0)
                     if (remainingSlots > 0) {
                         recentDestinations
                             .filterNot { rec ->
@@ -264,9 +311,9 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                 } else if (suggestions.isEmpty()) {
                     listBuilder.setNoItemsMessage(statusMessage.ifBlank { "No matching places found" })
                 } else {
-                    suggestions.take(MAX_AUTO_LIST_ITEMS).forEach { suggestion ->
+                    suggestions.take(safeMaxRows).forEach { suggestion ->
                         val title = suggestion.primaryText.trim().ifBlank { "Destination" }
-                        val secondary = suggestion.formattedSecondaryLine().trim().ifBlank { "Tap to start guidance" }
+                        val secondary = suggestion.formattedSecondaryLine().trim().ifBlank { "Tap to preview routes" }
                         listBuilder.addItem(
                             Row.Builder()
                                 .setTitle(title)
@@ -295,11 +342,13 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             onVoiceClick = { triggerVoiceDestinationSearch() },
             onSearchTextChanged = { handleSearchTextChanged(it) },
             onSearchSubmitted = { handleSearchSubmitted(it) },
-            onRecentClick = { sendDestinationAndClose(it) },
+            onRecentClick = { openRouteOverviewAndClose(it) },
             onSuggestionClick = { selectSuggestion(it) },
             favoriteDestinations = favoriteDestinations,
-            onFavoriteClick = { sendDestinationAndClose(it.destination) },
-            favoriteEtas = favoriteEtas
+            onFavoriteClick = { openRouteOverviewAndClose(it.destination) },
+            favoriteEtas = favoriteEtas,
+            maxListItems = resolveListRowLimit(carContext),
+            isKeyboardRestricted = isKeyboardRestrictedNow()
         )
     }
 
@@ -376,7 +425,17 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             ).onSuccess { dest ->
                 if (selectionSeq != searchRequestSeq) return@onSuccess
                 isLoading = false
-                sendDestinationAndClose(dest)
+                if (suggestion.isEvChargingStation) {
+                    screenManager.push(
+                        CarEvChargerDetailScreen.fromDestination(
+                            carContext = carContext,
+                            destination = dest,
+                            distanceMeters = suggestion.distanceMeters
+                        )
+                    )
+                } else {
+                    openRouteOverviewAndClose(dest)
+                }
             }.onFailure { err ->
                 if (selectionSeq != searchRequestSeq) return@onFailure
                 isLoading = false
@@ -388,11 +447,11 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         }
     }
 
-    private fun sendDestinationAndClose(destination: RouteDestination) {
-        RadarAppState.sendDestinationToNavigation(carContext, destination)
+    private fun openRouteOverviewAndClose(destination: RouteDestination) {
+        RadarAppState.openRouteOverviewPreview(carContext, destination)
         CarToast.makeText(
             carContext,
-            "Navigating to ${destination.name.ifBlank { "Destination" }}",
+            "Previewing routes to ${destination.name.ifBlank { "Destination" }}",
             CarToast.LENGTH_SHORT
         ).show()
         runCatching {

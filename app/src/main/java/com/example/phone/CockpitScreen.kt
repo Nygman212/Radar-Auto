@@ -77,7 +77,6 @@ fun CockpitScreen(
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val averageSpeedZone by viewModel.averageSpeedZone.collectAsStateWithLifecycle()
-    val upcomingHotspot by viewModel.upcomingHotspotWarning.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val showOnboarding = (navStatus != NavSdkStatus.READY && navStatus != NavSdkStatus.NAVIGATING) ||
@@ -100,6 +99,9 @@ fun CockpitScreen(
                 }
                 item(key = "speed_radar_gauge", contentType = "gauge") {
                     CockpitSpeedGaugeSlot(viewModel = viewModel)
+                }
+                item(key = "unified_priority_threat", contentType = "priority_threat") {
+                    CockpitPriorityThreatSlot(viewModel = viewModel)
                 }
                 item(key = "gps_loss_banner", contentType = "gps_loss") {
                     CockpitGpsLossBannerSlot(viewModel = viewModel)
@@ -124,16 +126,6 @@ fun CockpitScreen(
                 if (settings.riskScoreEnabled) {
                     item(key = "enforcement_risk", contentType = "risk") {
                         CockpitEnforcementRiskSlot(viewModel = viewModel)
-                    }
-                }
-                upcomingHotspot?.let { (cluster, distMi) ->
-                    item(key = "hotspot_${cluster.id}", contentType = "hotspot") {
-                        CockpitPredictiveHotspotSlot(
-                            viewModel = viewModel,
-                            cluster = cluster,
-                            distanceMiles = distMi,
-                            onOpenHeatMap = onOpenNavigateTab
-                        )
                     }
                 }
                 if (showOnboarding) {
@@ -209,6 +201,9 @@ fun CockpitScreen(
             item(key = "speed_radar_gauge", contentType = "gauge") {
                 CockpitSpeedGaugeSlot(viewModel = viewModel)
             }
+            item(key = "unified_priority_threat", contentType = "priority_threat") {
+                CockpitPriorityThreatSlot(viewModel = viewModel)
+            }
             item(key = "gps_loss_banner", contentType = "gps_loss") {
                 CockpitGpsLossBannerSlot(viewModel = viewModel)
             }
@@ -232,16 +227,6 @@ fun CockpitScreen(
             if (settings.riskScoreEnabled) {
                 item(key = "enforcement_risk", contentType = "risk") {
                     CockpitEnforcementRiskSlot(viewModel = viewModel)
-                }
-            }
-            upcomingHotspot?.let { (cluster, distMi) ->
-                item(key = "hotspot_${cluster.id}", contentType = "hotspot") {
-                    CockpitPredictiveHotspotSlot(
-                        viewModel = viewModel,
-                        cluster = cluster,
-                        distanceMiles = distMi,
-                        onOpenHeatMap = onOpenNavigateTab
-                    )
                 }
             }
             if (showOnboarding) {
@@ -548,28 +533,26 @@ private fun CockpitQuickActionDockSlot(
 }
 
 @Composable
-private fun CockpitEnforcementRiskSlot(viewModel: RadarHudViewModel) {
-    val enforcementRisk by viewModel.enforcementRisk.collectAsStateWithLifecycle()
-    EnforcementRiskGaugeCard(risk = enforcementRisk)
+private fun CockpitPriorityThreatSlot(viewModel: RadarHudViewModel) {
+    val activeThreatState by viewModel.activeThreatUiState.collectAsStateWithLifecycle()
+    if (activeThreatState.primaryThreat != null) {
+        UnifiedPriorityThreatCard(
+            state = activeThreatState,
+            onTapPrimaryThreat = { viewModel.dismissPrimaryThreat() }
+        )
+    }
 }
 
 @Composable
-private fun CockpitPredictiveHotspotSlot(
-    viewModel: RadarHudViewModel,
-    cluster: com.example.state.HeatMapCluster,
-    distanceMiles: Double,
-    onOpenHeatMap: () -> Unit
-) {
-    val muteRemainingMap by viewModel.alertMuteRemainingSecMap.collectAsStateWithLifecycle()
-    val hotspotKey = "hotspot_${cluster.id}"
-    val hotspotMuteSec = muteRemainingMap[hotspotKey] ?: 0
-    PredictiveHotspotBanner(
-        cluster = cluster,
-        distanceMiles = distanceMiles,
-        mutedRemainingSec = hotspotMuteSec,
-        onTapToMute = { viewModel.muteAlertOnTap(hotspotKey, isRadar = false) },
-        onOpenHeatMap = onOpenHeatMap
-    )
+private fun CockpitEnforcementRiskSlot(viewModel: RadarHudViewModel) {
+    val activeThreatState by viewModel.activeThreatUiState.collectAsStateWithLifecycle()
+    val enforcementRisk by viewModel.enforcementRisk.collectAsStateWithLifecycle()
+    val syncedRisk = if (activeThreatState.updatedAtMs > 0L) {
+        activeThreatState.enforcementRisk
+    } else {
+        enforcementRisk
+    }
+    EnforcementRiskGaugeCard(risk = syncedRisk)
 }
 
 @Composable

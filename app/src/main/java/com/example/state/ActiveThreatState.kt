@@ -1,0 +1,543 @@
+package com.example.state
+
+import com.example.audio.AlertAudioManager
+import com.example.heatmap.EnforcementRiskEngine
+import com.example.overlays.ProximityRingStyle
+import com.example.overlays.ZoneLabelBadgeOverlay
+import com.example.sabre.AheadFilter
+import com.example.service.VoiceAlertPolicy
+import com.example.uniden.RadarSignalIntelligence
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Standardized distance formatter shared across the Top-Right Priority Alert Card,
+ * Bottom-Right Telemetry Footer, RISK engine factors, map markers, and Phone Cockpit.
+ *
+ * Rule:
+ * - Strictly under 1,000 ft  -> feet ("<N> ft", e.g., "850 ft")
+ * - At or above 1,000 ft     -> miles with 0.1 mi precision ("<X.X> mi", e.g., "0.2 mi", "1.4 mi")
+ */
+object ThreatDistanceFormatter {
+    const val FEET_PER_METER: Double = 3.2808399
+    const val METERS_PER_MILE: Double = 1_609.344
+    const val FEET_PER_MILE: Double = 5_280.0
+    const val FEET_TO_MILES_THRESHOLD_FEET: Int = 1_000
+
+    fun metersToFeet(distanceMeters: Double): Int {
+        if (!distanceMeters.isFinite()) return 0
+        return (distanceMeters.coerceAtLeast(0.0) * FEET_PER_METER).roundToInt().coerceAtLeast(0)
+    }
+
+    fun formatDistanceFeet(distanceFeet: Int): String {
+        val safeFeet = distanceFeet.coerceAtLeast(0)
+        return if (safeFeet < FEET_TO_MILES_THRESHOLD_FEET) {
+            "$safeFeet ft"
+        } else {
+            val miles = (safeFeet.toDouble() / FEET_PER_MILE).coerceAtLeast(0.2)
+            String.format(Locale.US, "%.1f mi", miles)
+        }
+    }
+
+    fun formatDistanceMeters(distanceMeters: Double): String {
+        if (!distanceMeters.isFinite()) return "0 ft"
+        val safeMeters = distanceMeters.coerceAtLeast(0.0)
+        val feet = metersToFeet(safeMeters)
+        return if (feet < FEET_TO_MILES_THRESHOLD_FEET) {
+            "$feet ft"
+        } else {
+            val miles = (safeMeters / METERS_PER_MILE).coerceAtLeast(0.2)
+            String.format(Locale.US, "%.1f mi", miles)
+        }
+    }
+
+    fun formatDistanceMiles(distanceMiles: Double): String {
+        if (!distanceMiles.isFinite()) return "0 ft"
+        return formatDistanceMeters(distanceMiles.coerceAtLeast(0.0) * METERS_PER_MILE)
+    }
+
+    fun formatSpokenDistanceMeters(distanceMeters: Double): String {
+        if (!distanceMeters.isFinite()) return "ahead"
+        val safeMeters = distanceMeters.coerceAtLeast(0.0)
+        val feet = metersToFeet(safeMeters)
+        return if (feet < FEET_TO_MILES_THRESHOLD_FEET) {
+            val roundedFeet = ((feet + 25) / 50 * 50).coerceAtLeast(50)
+            "$roundedFeet feet"
+        } else {
+            val miles = (safeMeters / METERS_PER_MILE).coerceAtLeast(0.2)
+            val formatted = String.format(Locale.US, "%.1f", miles)
+            val unit = if (formatted == "1.0") "mile" else "miles"
+            "$formatted $unit"
+        }
+    }
+}
+
+/**
+ * Priority ranking tiers for the single unified HUD alert container:
+ * Active Radar (4) > Live Waze Police (3) > Road Hazard (2) > Historical Hotspot (1).
+ */
+enum class ActiveThreatCategory(
+    val priorityRank: Int,
+    val badgeLabel: String
+) {
+    RADAR(priorityRank = 4, badgeLabel = "RADAR"),
+    POLICE(priorityRank = 3, badgeLabel = "POLICE"),
+    HAZARD(priorityRank = 2, badgeLabel = "HAZARD"),
+    HOTSPOT(priorityRank = 1, badgeLabel = "HOTSPOT")
+}
+
+/**
+ * Explicit data source attribution rendered in the bottom-right telemetry footer and
+ * Priority Alert Card context subtitle when no active Uniden R8 radar lock is present.
+ */
+enum class ActiveThreatSource(
+    val footerTag: String,
+    val attributionLabel: String
+) {
+    UNIDEN_R8(footerTag = "RADAR", attributionLabel = "Uniden R8"),
+    WAZE(footerTag = "WAZE", attributionLabel = "Confirmed by Waze"),
+    TOMTOM(footerTag = "TOMTOM", attributionLabel = "Confirmed by TomTom"),
+    HEATMAP(footerTag = "HEATMAP", attributionLabel = "Recorded Hotspot")
+}
+
+data class ActiveThreatItem(
+    val id: String,
+    val category: ActiveThreatCategory,
+    val badgeLabel: String,
+    val shortLabel: String,
+    val primaryHeader: String,
+    val contextSubtitle: String,
+    val source: ActiveThreatSource,
+    val distanceMeters: Double? = null,
+    val distanceFeet: Int? = null,
+    val distanceMiles: Double? = null,
+    val formattedDistance: String? = null,
+    val isRadar: Boolean = false,
+    val isSabreAlert: Boolean = false,
+    val isHotspot: Boolean = false,
+    val isTrafficJam: Boolean = false,
+    val isSilent: Boolean = false,
+    val isCritical: Boolean = false,
+    val isCorrelatedThreat: Boolean = false,
+    val sabreAlertType: SabreAlertType? = null,
+    val radarBand: RadarBand? = null,
+    val radarFrequencyGhz: Double? = null,
+    val radarSignalBars: Int = 0,
+    val radarMaxBars: Int = 8,
+    val radarDirection: RadarDirection? = null,
+    val radarGunFamily: String? = null,
+    val mutedRemainingSeconds: Int = 0
+)
+
+/**
+ * Single source of truth driving:
+ * 1) Top-Right Unified Priority Alert Card (maxHeight = 84dp + "+N MORE" badge)
+ * 2) Bottom-Right Telemetry Footer (exact same distance, units, and WAZE/TOMTOM attribution)
+ * 3) Bottom-Left RISK circular badge & Phone Cockpit EnforcementRiskGaugeCard
+ */
+data class ActiveThreatUiState(
+    val primaryThreat: ActiveThreatItem? = null,
+    val rankedThreats: List<ActiveThreatItem> = emptyList(),
+    val additionalThreatsCount: Int = 0,
+    val hasActiveRadarLock: Boolean = false,
+    val enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
+    val updatedAtMs: Long = 0L
+)
+
+/**
+ * Pure, deterministic resolver that computes distances once, ranks all active threats by
+ * severity tier then proximity, strips duplicate copy, and computes the synchronized
+ * [EnforcementRiskState] from the exact same threat list.
+ */
+object ActiveThreatResolver {
+
+    private const val TRAFFIC_INCIDENT_DUPLICATE_RADIUS_M = 250.0
+    private const val OPPOSITE_DIRECTION_BEARING_THRESHOLD_DEG = 120.0
+
+    fun resolve(
+        carPoint: LatLngPoint?,
+        carHeadingDeg: Double?,
+        activeRadar: UnidenAlert?,
+        aheadAlerts: List<RoadAlert>,
+        dismissedAlertIds: Set<String>,
+        dismissedHotspotIds: Set<String>,
+        trafficIncidents: List<TrafficIncident>,
+        upcomingHotspot: UpcomingHotspotAlert?,
+        clusters: List<HeatMapCluster>,
+        recentR8Telemetry: List<R8TelemetryRecord>,
+        aircraftTargets: List<AircraftTarget>,
+        routePoints: List<LatLngPoint>,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        alertThresholdMiles: Double,
+        settings: RadarHudSettings,
+        mutedRemainingProvider: (id: String, isRadar: Boolean) -> Int = { _, _ -> 0 },
+        nowMs: Long = System.currentTimeMillis()
+    ): ActiveThreatUiState {
+        val candidates = mutableListOf<ActiveThreatItem>()
+
+        // 1. Synchronize distances once for all forward Waze/SABRE alerts (auto-dismissing passed hazards > 150 ft)
+        val normalizedAheadAlerts = aheadAlerts
+            .filterNot { alert ->
+                alert.id in dismissedAlertIds ||
+                    (ZoneLabelBadgeOverlay.isHazardAlertType(alert.type) &&
+                        ProximityRingStyle.isEventPassedBeyondFeet(
+                            eventLat = alert.lat,
+                            eventLng = alert.lng,
+                            carPoint = carPoint,
+                            carHeadingDeg = carHeadingDeg,
+                            routePoints = routePoints
+                        ))
+            }
+            .map { alert ->
+                val distMeters = if (carPoint != null) {
+                    AheadFilter.haversineMeters(carPoint, LatLngPoint(alert.lat, alert.lng))
+                } else {
+                    alert.distanceMiles.coerceAtLeast(0.0) * ThreatDistanceFormatter.METERS_PER_MILE
+                }
+                val distMiles = distMeters / ThreatDistanceFormatter.METERS_PER_MILE
+                alert.copy(distanceMiles = distMiles) to distMeters
+            }
+            .sortedBy { it.second }
+
+        val synchronizedAlertsForRisk = normalizedAheadAlerts.map { it.first }
+
+        // 2. Active Uniden R8 Radar Lock (Priority Tier 4)
+        val hasActiveRadarLock = activeRadar != null
+        if (activeRadar != null) {
+            val bandPrefix = when (activeRadar.band) {
+                RadarBand.KA -> "Ka"
+                RadarBand.K -> "K"
+                RadarBand.X -> "X"
+                RadarBand.LASER -> "LASER"
+                RadarBand.MRCD -> "MRCD"
+                RadarBand.POP -> "POP"
+                RadarBand.UNKNOWN -> "Radar"
+            }
+            val primaryHeader = when {
+                activeRadar.band == RadarBand.LASER -> "LASER DETECTED"
+                activeRadar.frequencyGhz != null && activeRadar.frequencyGhz > 0.0 ->
+                    "$bandPrefix ${String.format(Locale.US, "%.3f GHz", activeRadar.frequencyGhz)}"
+                else -> "$bandPrefix Radar"
+            }
+            val gunFamily = RadarSignalIntelligence.identifyGunFamilyHint(
+                band = activeRadar.band,
+                frequencyGhz = activeRadar.frequencyGhz
+            )
+            val dirLabel = when (activeRadar.direction) {
+                RadarDirection.FRONT -> "Front"
+                RadarDirection.REAR -> "Rear"
+                RadarDirection.SIDE -> "Side"
+                RadarDirection.UNKNOWN -> null
+            }
+            val mutedSec = mutedRemainingProvider(activeRadar.id, true)
+            val isRadarSilent = activeRadar.isMuted || mutedSec > 0 ||
+                LowLevelAlertPolicy.isSilentRadarAlert(activeRadar, settings)
+            val contextSubtitle = buildList {
+                if (dirLabel != null) add(dirLabel)
+                if (!gunFamily.isNullOrBlank()) add(gunFamily)
+                if (activeRadar.signalBars > 0) add("Signal ${activeRadar.signalBars}/8")
+                if (activeRadar.isCorrelatedThreat) add("Confirmed Threat")
+            }.joinToString(" • ").ifBlank { "Uniden R8 Active" }
+
+            val shortLabel = when {
+                activeRadar.band == RadarBand.LASER -> "Laser"
+                activeRadar.frequencyGhz != null && activeRadar.frequencyGhz > 0.0 ->
+                    "$bandPrefix ${String.format(Locale.US, "%.1f", activeRadar.frequencyGhz)}"
+                else -> activeRadar.band.displayName
+            }
+
+            candidates.add(
+                ActiveThreatItem(
+                    id = activeRadar.id,
+                    category = ActiveThreatCategory.RADAR,
+                    badgeLabel = ActiveThreatCategory.RADAR.badgeLabel,
+                    shortLabel = shortLabel,
+                    primaryHeader = primaryHeader,
+                    contextSubtitle = contextSubtitle,
+                    source = ActiveThreatSource.UNIDEN_R8,
+                    distanceMeters = 0.0,
+                    distanceFeet = 0,
+                    distanceMiles = 0.0,
+                    formattedDistance = null,
+                    isRadar = true,
+                    isSilent = isRadarSilent,
+                    isCritical = activeRadar.isCorrelatedThreat ||
+                        activeRadar.band == RadarBand.LASER ||
+                        activeRadar.band == RadarBand.KA ||
+                        activeRadar.signalBars >= 5,
+                    isCorrelatedThreat = activeRadar.isCorrelatedThreat,
+                    radarBand = activeRadar.band,
+                    radarFrequencyGhz = activeRadar.frequencyGhz,
+                    radarSignalBars = activeRadar.signalBars,
+                    radarMaxBars = 8,
+                    radarDirection = activeRadar.direction,
+                    radarGunFamily = gunFamily,
+                    mutedRemainingSeconds = mutedSec
+                )
+            )
+        }
+
+        // 3. Live Waze / SABRE Police (Priority Tier 3) and Road Hazards (Priority Tier 2)
+        val withinRangeAlerts = normalizedAheadAlerts.filter { (alert, _) ->
+            alert.distanceMiles <= alertThresholdMiles
+        }
+        withinRangeAlerts.forEach { (alert, distMeters) ->
+            val distFeet = ThreatDistanceFormatter.metersToFeet(distMeters)
+            val formattedDist = ThreatDistanceFormatter.formatDistanceMeters(distMeters)
+            val isPoliceTier = alert.type == SabreAlertType.POLICE ||
+                alert.type == SabreAlertType.SPEED_TRAP ||
+                alert.type == SabreAlertType.CAMERA
+            val category = if (isPoliceTier) {
+                ActiveThreatCategory.POLICE
+            } else {
+                ActiveThreatCategory.HAZARD
+            }
+            val source = resolveSourceForAlert(alert)
+            val isJam = LowLevelAlertPolicy.isTrafficJamAlert(alert)
+            val lowLevelSilent = LowLevelAlertPolicy.silentReasonForSabre(alert, settings) != null
+            val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(speedMph, speedLimitMph, settings)
+            val underLimitMuted = AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
+                settings = settings,
+                currentSpeedMph = speedMph,
+                speedLimitMph = speedLimitMph
+            )
+            val mutedSec = mutedRemainingProvider(alert.id, false)
+            val isSilent = isJam || lowLevelSilent || speedQuiet || underLimitMuted || mutedSec > 0
+
+            val cleanTitleBase = resolveCleanPrimaryTitleBase(alert, isJam)
+            val primaryHeader = "$cleanTitleBase • $formattedDist"
+            val contextSubtitle = buildDirectionalSourceContext(
+                alert = alert,
+                source = source,
+                carHeadingDeg = carHeadingDeg,
+                isJam = isJam
+            )
+
+            candidates.add(
+                ActiveThreatItem(
+                    id = alert.id,
+                    category = category,
+                    badgeLabel = category.badgeLabel,
+                    shortLabel = cleanTitleBase,
+                    primaryHeader = primaryHeader,
+                    contextSubtitle = contextSubtitle,
+                    source = source,
+                    distanceMeters = distMeters,
+                    distanceFeet = distFeet,
+                    distanceMiles = alert.distanceMiles,
+                    formattedDistance = formattedDist,
+                    isSabreAlert = true,
+                    isTrafficJam = isJam,
+                    isSilent = isSilent,
+                    isCritical = !isSilent && (isPoliceTier || distFeet < ThreatDistanceFormatter.FEET_TO_MILES_THRESHOLD_FEET),
+                    sabreAlertType = alert.type,
+                    mutedRemainingSeconds = mutedSec
+                )
+            )
+        }
+
+        // 4. TomTom Corridor Traffic Incidents (Priority Tier 2 — deduplicated against Waze alerts)
+        if (carPoint != null && trafficIncidents.isNotEmpty()) {
+            val alertThresholdMeters = alertThresholdMiles * ThreatDistanceFormatter.METERS_PER_MILE
+            trafficIncidents
+                .filterNot { incident ->
+                    incident.id in dismissedAlertIds ||
+                        ProximityRingStyle.isEventPassedBeyondFeet(
+                            eventLat = incident.lat,
+                            eventLng = incident.lng,
+                            carPoint = carPoint,
+                            carHeadingDeg = carHeadingDeg,
+                            routePoints = routePoints
+                        )
+                }
+                .forEach { incident ->
+                    val distMeters = AheadFilter.haversineMeters(
+                        carPoint,
+                        LatLngPoint(incident.lat, incident.lng)
+                    )
+                    if (distMeters > alertThresholdMeters) return@forEach
+                    if (carHeadingDeg != null && !VoiceAlertPolicy.isPointAheadOfVehicle(
+                            carLat = carPoint.lat,
+                            carLng = carPoint.lng,
+                            bearingDeg = carHeadingDeg,
+                            targetLat = incident.lat,
+                            targetLng = incident.lng
+                        )
+                    ) {
+                        return@forEach
+                    }
+                    val duplicatedByWaze = withinRangeAlerts.any { (alert, _) ->
+                        AheadFilter.haversineMeters(
+                            LatLngPoint(alert.lat, alert.lng),
+                            LatLngPoint(incident.lat, incident.lng)
+                        ) <= TRAFFIC_INCIDENT_DUPLICATE_RADIUS_M
+                    }
+                    if (duplicatedByWaze) return@forEach
+
+                    val distFeet = ThreatDistanceFormatter.metersToFeet(distMeters)
+                    val distMiles = distMeters / ThreatDistanceFormatter.METERS_PER_MILE
+                    val formattedDist = ThreatDistanceFormatter.formatDistanceMeters(distMeters)
+                    val isJam = incident.category == TrafficIncidentCategory.JAM
+                    val cleanTitle = if (isJam) "Heavy Traffic" else incident.category.label
+                    val roadDetail = incident.roadNumber.takeIf { it.isNotBlank() }?.let { "on $it" }
+                        ?: "Same Direction"
+                    val contextSubtitle = if (isJam) {
+                        "Silent Hazard • TomTom Traffic"
+                    } else {
+                        "$roadDetail • ${ActiveThreatSource.TOMTOM.attributionLabel}"
+                    }
+
+                    candidates.add(
+                        ActiveThreatItem(
+                            id = incident.id,
+                            category = ActiveThreatCategory.HAZARD,
+                            badgeLabel = ActiveThreatCategory.HAZARD.badgeLabel,
+                            shortLabel = cleanTitle,
+                            primaryHeader = "$cleanTitle • $formattedDist",
+                            contextSubtitle = contextSubtitle,
+                            source = ActiveThreatSource.TOMTOM,
+                            distanceMeters = distMeters,
+                            distanceFeet = distFeet,
+                            distanceMiles = distMiles,
+                            formattedDistance = formattedDist,
+                            isSabreAlert = false,
+                            isTrafficJam = isJam,
+                            isSilent = isJam || !incident.isCritical,
+                            isCritical = !isJam && incident.isCritical,
+                            sabreAlertType = if (incident.category == TrafficIncidentCategory.ACCIDENT) {
+                                SabreAlertType.ACCIDENT
+                            } else {
+                                SabreAlertType.HAZARD
+                            }
+                        )
+                    )
+                }
+        }
+
+        // 5. Historical Heatmap Hotspot (Priority Tier 1)
+        if (upcomingHotspot != null) {
+            val hotspotId = "hotspot_${upcomingHotspot.cluster.id}"
+            if (hotspotId !in dismissedHotspotIds) {
+                val distMeters = upcomingHotspot.distanceMeters.coerceAtLeast(0.0)
+                val distFeet = ThreatDistanceFormatter.metersToFeet(distMeters)
+                val distMiles = distMeters / ThreatDistanceFormatter.METERS_PER_MILE
+                val formattedDist = ThreatDistanceFormatter.formatDistanceMeters(distMeters)
+                val cluster = upcomingHotspot.cluster
+                val freqHint = cluster.dominantFrequencyGhz?.let {
+                    String.format(Locale.US, " %.1f", it)
+                }.orEmpty()
+                val roadHint = cluster.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                val contextSubtitle = "${cluster.dominantBand.displayName}$freqHint (${cluster.encounterCount} prior)$roadHint"
+
+                candidates.add(
+                    ActiveThreatItem(
+                        id = hotspotId,
+                        category = ActiveThreatCategory.HOTSPOT,
+                        badgeLabel = ActiveThreatCategory.HOTSPOT.badgeLabel,
+                        shortLabel = "Hotspot",
+                        primaryHeader = "Hotspot • $formattedDist",
+                        contextSubtitle = contextSubtitle,
+                        source = ActiveThreatSource.HEATMAP,
+                        distanceMeters = distMeters,
+                        distanceFeet = distFeet,
+                        distanceMiles = distMiles,
+                        formattedDistance = formattedDist,
+                        isHotspot = true,
+                        isSilent = true,
+                        isCritical = false
+                    )
+                )
+            }
+        }
+
+        // Deterministic sort: Severity Tier DESC -> Distance ASC -> Stable ID
+        val ranked = candidates.sortedWith(
+            compareByDescending<ActiveThreatItem> { it.category.priorityRank }
+                .thenBy { it.distanceMeters ?: Double.MAX_VALUE }
+                .thenBy { it.id }
+        )
+
+        // Synchronized Enforcement Risk computed from the exact same threat list & distances
+        val riskState = if (settings.riskScoreEnabled) {
+            EnforcementRiskEngine.computeRiskState(
+                carPoint = carPoint,
+                clusters = clusters,
+                aheadAlerts = synchronizedAlertsForRisk,
+                activeRadar = activeRadar,
+                recentR8Telemetry = recentR8Telemetry,
+                aircraftTargets = aircraftTargets,
+                nowMs = nowMs,
+                routePoints = routePoints,
+                vehicleBearingDeg = carHeadingDeg
+            )
+        } else {
+            EnforcementRiskState(updatedAtMs = nowMs)
+        }
+
+        return ActiveThreatUiState(
+            primaryThreat = ranked.firstOrNull(),
+            rankedThreats = ranked,
+            additionalThreatsCount = (ranked.size - 1).coerceAtLeast(0),
+            hasActiveRadarLock = hasActiveRadarLock,
+            enforcementRisk = riskState,
+            updatedAtMs = nowMs
+        )
+    }
+
+    internal fun resolveSourceForAlert(alert: RoadAlert): ActiveThreatSource {
+        val src = alert.source.uppercase(Locale.US)
+        return when {
+            src.contains("TOMTOM") -> ActiveThreatSource.TOMTOM
+            else -> ActiveThreatSource.WAZE
+        }
+    }
+
+    internal fun resolveCleanPrimaryTitleBase(alert: RoadAlert, isJam: Boolean): String {
+        if (isJam) return "Heavy Traffic"
+        return when (alert.type) {
+            SabreAlertType.POLICE -> "Police"
+            SabreAlertType.SPEED_TRAP -> "Speed Trap"
+            SabreAlertType.CAMERA -> "Traffic Camera"
+            SabreAlertType.ACCIDENT -> "Crash"
+            SabreAlertType.CONSTRUCTION -> "Construction"
+            SabreAlertType.WEATHER -> "Weather Hazard"
+            SabreAlertType.HAZARD -> {
+                val cleanDesc = alert.description.trim()
+                val label = alert.label.trim()
+                when {
+                    label.isNotBlank() && !label.equals("Alert", ignoreCase = true) -> label
+                    cleanDesc.isNotBlank() -> cleanDesc
+                    else -> "Road Hazard"
+                }
+            }
+            SabreAlertType.OTHER -> alert.label.ifBlank { "Road Hazard" }
+        }
+    }
+
+    internal fun buildDirectionalSourceContext(
+        alert: RoadAlert,
+        source: ActiveThreatSource,
+        carHeadingDeg: Double?,
+        isJam: Boolean
+    ): String {
+        if (isJam) {
+            val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            val trafficOrigin = if (source == ActiveThreatSource.TOMTOM) "TomTom Traffic" else "Waze Traffic"
+            return "Silent Hazard • $trafficOrigin$roadSuffix"
+        }
+        val directionContext = when {
+            carHeadingDeg != null && alert.bearingDeg != null -> {
+                val delta = VoiceAlertPolicy.angularDeltaDegrees(carHeadingDeg, alert.bearingDeg)
+                if (delta >= OPPOSITE_DIRECTION_BEARING_THRESHOLD_DEG) {
+                    "Opposite Direction"
+                } else {
+                    "Same Direction"
+                }
+            }
+            alert.roadName.isNotBlank() -> "Ahead on ${alert.roadName.trim()}"
+            else -> "Same Direction"
+        }
+        return "$directionContext • ${source.attributionLabel}"
+    }
+}

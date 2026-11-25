@@ -10,6 +10,7 @@ import com.example.state.RadarBand
 import com.example.state.RiskTier
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
+import com.example.state.ThreatDistanceFormatter
 import com.example.state.ThreatRouteSegment
 import com.example.state.TrafficIncident
 import com.example.state.UnidenAlert
@@ -41,9 +42,20 @@ object EnforcementRiskEngine {
         activeRadar: UnidenAlert?,
         recentR8Telemetry: List<R8TelemetryRecord>,
         aircraftTargets: List<AircraftTarget>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        routePoints: List<LatLngPoint> = emptyList(),
+        vehicleBearingDeg: Double? = null
     ): EnforcementRiskState {
         val factors = mutableListOf<String>()
+        val directionallyValidAlerts = if (routePoints.size >= 2 || vehicleBearingDeg != null) {
+            AheadFilter.filterAlertsByDirection(
+                alerts = aheadAlerts,
+                routePoints = routePoints,
+                vehicleBearingDeg = vehicleBearingDeg
+            )
+        } else {
+            aheadAlerts
+        }
 
         // 1. Historical heatmap clusters within 2 miles (0-35 pts)
         val nearbyClusters = if (carPoint != null) {
@@ -66,11 +78,9 @@ object EnforcementRiskEngine {
             factors.add(if (topRoad != null) "Hotspot ($topRoad)" else "${nearbyClusters.size} Cluster(s)")
         }
 
-        // 2. Live SABRE enforcement reports ahead (0-35 pts)
-        val enforcementAhead = aheadAlerts.filter {
-            it.type == SabreAlertType.POLICE ||
-                it.type == SabreAlertType.SPEED_TRAP ||
-                it.type == SabreAlertType.CAMERA
+        // 2. Live SABRE enforcement reports ahead (0-35 pts) — POLICE/SPEED_TRAP/CAMERA bidirectional
+        val enforcementAhead = directionallyValidAlerts.filter {
+            AheadFilter.isBidirectionalPoliceException(it.type)
         }
         val sabrePts = if (enforcementAhead.isEmpty()) {
             0
@@ -87,7 +97,8 @@ object EnforcementRiskEngine {
         }
         if (sabrePts > 0) {
             val closest = enforcementAhead.minByOrNull { it.distanceMiles }
-            factors.add("${closest?.label ?: "Police"} ${String.format(java.util.Locale.US, "%.1f mi", closest?.distanceMiles ?: 0.0)}")
+            val distText = ThreatDistanceFormatter.formatDistanceMiles(closest?.distanceMiles ?: 0.0)
+            factors.add("${closest?.label ?: "Police"} $distText")
         }
 
         // 3. Active or recent R8 Ka/Laser/MRCD/POP alerts (0-20 pts)
@@ -154,9 +165,15 @@ object EnforcementRiskEngine {
         routePoints: List<LatLngPoint>,
         clusters: List<HeatMapCluster>,
         alertsAhead: List<RoadAlert>,
-        trafficIncidents: List<TrafficIncident>
+        trafficIncidents: List<TrafficIncident>,
+        vehicleBearingDeg: Double? = null
     ): List<ThreatRouteSegment> {
         if (routePoints.size < 2) return emptyList()
+        val directionallyValidAlerts = AheadFilter.filterAlertsByDirection(
+            alerts = alertsAhead,
+            routePoints = routePoints,
+            vehicleBearingDeg = vehicleBearingDeg
+        )
 
         val targetChunkMeters = 420.0
         val chunks = mutableListOf<List<LatLngPoint>>()
@@ -186,7 +203,7 @@ object EnforcementRiskEngine {
             var bestScore = 0
             var reason: String? = null
 
-            alertsAhead.forEach { a ->
+            directionallyValidAlerts.forEach { a ->
                 val d = AheadFilter.haversineMeters(mid, LatLngPoint(a.lat, a.lng))
                 if (d <= 550.0) {
                     val pts = when (a.type) {

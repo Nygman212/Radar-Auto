@@ -5,6 +5,7 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.location.Location
 import android.view.View
+import android.view.ViewGroup
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,7 +45,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -57,11 +60,21 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.auto.HeadingSmoother
 import com.example.auto.MapThemeResolver
-import com.example.overlays.VehicleArrowDrawable
+import com.example.overlays.ProximityRingStyle
+import com.example.overlays.TomTomVectorLabelOverlay
+import com.example.overlays.MachEHeadlightController
+import com.example.overlays.MachEVehicleDrawable
+import com.example.overlays.WzSabreMarkerDrawables
+import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.service.MapsConfig
+import com.example.service.TomTomRoadSnapper
+import com.example.service.WzSabreBannerManager
+import com.example.state.DeadReckoningState
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.OpenRoutePlan
+import com.example.state.RadarHudSettings
+import com.example.state.RoadAlert
 import com.example.state.RouteDestination
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
@@ -119,7 +132,10 @@ internal fun RouteOverviewMapCanvas(
     onSelectAlternativeRoute: (Int) -> Unit,
     modifier: Modifier = Modifier,
     carSessionActive: Boolean = false,
-    isMapTabActive: Boolean = true
+    isMapTabActive: Boolean = true,
+    settings: RadarHudSettings = RadarHudSettings(),
+    deadReckoningState: DeadReckoningState = DeadReckoningState(),
+    sabreAlerts: List<RoadAlert> = emptyList()
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -140,6 +156,13 @@ internal fun RouteOverviewMapCanvas(
             initialStack.baseTileSource
         )
         MapView(context, cachedProvider, null, null).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
             setUseDataConnection(!latestIsMapPaused)
             isHorizontalMapRepetitionEnabled = true
             isVerticalMapRepetitionEnabled = false
@@ -160,8 +183,9 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    var labelsTileOverlay by remember { mutableStateOf<TilesOverlay?>(null) }
+    var labelsTileOverlay by remember { mutableStateOf<Overlay?>(null) }
     val routeOverlays = remember { mutableListOf<Overlay>() }
+    val sabreMarkerOverlays = remember { mutableListOf<Marker>() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
     var previousLocation by remember { mutableStateOf<Location?>(null) }
     val headingSession = remember { HeadingSmoother.Session() }
@@ -270,19 +294,64 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    // Render vehicle position marker (kept subtle so routes remain the hero; halted while paused)
-    LaunchedEffect(mapView, currentLocation?.latitude, currentLocation?.longitude, currentLocation?.bearing, isMapPaused) {
+    // Render shared top-down vehicle avatar puck (matching model, paint, stripes, headlights & DR badge)
+    val vehicleHeadlightsOn = remember(
+        settings.machEHeadlightMode,
+        settings.headlightSolarOffsetMinutes,
+        useDarkMap,
+        currentLocation?.latitude,
+        currentLocation?.longitude,
+        settings.lastValidGpsLat,
+        settings.lastValidGpsLng
+    ) {
+        MachEHeadlightController.shouldEnableHeadlights(
+            mode = settings.machEHeadlightMode,
+            offsetMinutes = settings.headlightSolarOffsetMinutes,
+            location = currentLocation,
+            carIsDarkMode = useDarkMap,
+            persistedLatitude = settings.lastValidGpsLat,
+            persistedLongitude = settings.lastValidGpsLng
+        )
+    }
+
+    LaunchedEffect(
+        mapView,
+        labelsTileOverlay,
+        currentLocation?.latitude,
+        currentLocation?.longitude,
+        currentLocation?.bearing,
+        settings.vehicleAvatarModel,
+        settings.vehiclePaintColor,
+        settings.effectiveVehicleStripeStyle,
+        vehicleHeadlightsOn,
+        deadReckoningState.isActive,
+        isMapPaused
+    ) {
         if (isMapPaused) return@LaunchedEffect
         val loc = currentLocation ?: return@LaunchedEffect
         val geo = GeoPoint(loc.latitude, loc.longitude)
+        val avatarPoint = LatLngPoint(loc.latitude, loc.longitude)
+        (labelsTileOverlay as? TomTomVectorLabelOverlay)?.updateVehicleAvatarExclusion(
+            location = avatarPoint,
+            radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
+        )
+        val avatarIcon = MachEVehicleDrawable.create(
+            context = context,
+            sizeDp = MachEVehicleDrawable.PHONE_MAP_SIZE_DP,
+            headlightsOn = vehicleHeadlightsOn,
+            model = settings.vehicleAvatarModel,
+            paintColor = settings.vehiclePaintColor,
+            stripeStyle = settings.effectiveVehicleStripeStyle,
+            isDeadReckoning = deadReckoningState.isActive
+        )
         val marker = carMarker ?: Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-            icon = VehicleArrowDrawable.create(context, sizeDp = 36f)
             isFlat = true
             setInfoWindow(null)
             mapView.overlays.add(this)
             carMarker = this
         }
+        marker.icon = avatarIcon
         marker.position = geo
         val rawBearing = when {
             loc.hasBearing() -> loc.bearing
@@ -311,6 +380,65 @@ internal fun RouteOverviewMapCanvas(
         mapView.invalidate()
     }
 
+    // Render viewport-locked WzSabre alert markers (30dp high-contrast dark circular badge for hazards;
+    // auto-dismiss passed hazards > 150 ft behind vehicle)
+    LaunchedEffect(
+        mapView,
+        sabreAlerts,
+        currentLocation?.latitude,
+        currentLocation?.longitude,
+        currentLocation?.bearing,
+        routePoints,
+        isMapPaused
+    ) {
+        if (isMapPaused) return@LaunchedEffect
+        if (sabreAlerts.isEmpty() && sabreMarkerOverlays.isEmpty()) return@LaunchedEffect
+        if (sabreMarkerOverlays.isNotEmpty()) {
+            mapView.overlays.removeAll(sabreMarkerOverlays)
+            sabreMarkerOverlays.clear()
+        }
+        val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+        val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+            ?: headingSession.currentHeadingDeg?.toDouble()
+        sabreAlerts.forEach { alert ->
+            val isHazard = ZoneLabelBadgeOverlay.isHazardAlertType(alert.type)
+            if (isHazard && ProximityRingStyle.isEventPassedBeyondFeet(
+                    eventLat = alert.lat,
+                    eventLng = alert.lng,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = routePoints
+                )
+            ) {
+                return@forEach
+            }
+            val m = Marker(mapView).apply {
+                position = GeoPoint(alert.lat, alert.lng)
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                isFlat = false
+                rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                title = alert.label
+                snippet = WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
+                icon = WzSabreMarkerDrawables.createMarkerDrawable(
+                    context = context,
+                    alertType = alert.type,
+                    sizeDp = WzSabreMarkerDrawables.recommendedSizeDpFor(
+                        type = alert.type,
+                        offCorridor = false
+                    ),
+                    dimmed = false
+                )
+            }
+            sabreMarkerOverlays.add(m)
+            mapView.overlays.add(m)
+        }
+        carMarker?.let { marker ->
+            mapView.overlays.remove(marker)
+            mapView.overlays.add(marker)
+        }
+        mapView.invalidate()
+    }
+
     // Render layered routes (muted alternatives underneath, bold cyan + traffic active route on top),
     // Start/Destination pins, and tappable time-delta callout pills
     LaunchedEffect(
@@ -333,7 +461,12 @@ internal fun RouteOverviewMapCanvas(
             0
         }
         val activePlan = routeAlternatives.getOrNull(clampedSelectedIdx)
-        val activePts = activePlan?.points?.takeIf { it.size >= 2 } ?: routePoints
+        val rawActivePts = activePlan?.points?.takeIf { it.size >= 2 } ?: routePoints
+        val activePts = if (rawActivePts.size >= 4) {
+            TomTomRoadSnapper.cleanPlannedRouteGeometry(rawActivePts)
+        } else {
+            rawActivePts
+        }
 
         // 1) Muted translucent alternative routes rendered underneath the active route
         if (routeAlternatives.size > 1) {
@@ -350,7 +483,12 @@ internal fun RouteOverviewMapCanvas(
 
             routeAlternatives.forEachIndexed { idx, altPlan ->
                 if (idx == clampedSelectedIdx || altPlan.points.size < 2) return@forEachIndexed
-                val altGeoPts = altPlan.points.map { GeoPoint(it.lat, it.lng) }
+                val cleanedAltPts = if (altPlan.points.size >= 4) {
+                    TomTomRoadSnapper.cleanPlannedRouteGeometry(altPlan.points)
+                } else {
+                    altPlan.points
+                }
+                val altGeoPts = cleanedAltPts.map { GeoPoint(it.lat, it.lng) }
 
                 val altCasing = Polyline(mapView).apply {
                     setPoints(altGeoPts)
@@ -591,11 +729,23 @@ internal fun RouteOverviewMapCanvas(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .clipToBounds()
             .testTag("live_navigation_map")
     ) {
         AndroidView(
             factory = { mapView },
-            modifier = Modifier.fillMaxSize()
+            update = { view ->
+                view.clipChildren = true
+                view.clipToPadding = true
+                view.clipToOutline = true
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .onSizeChanged {
+                    mapView.requestLayout()
+                    mapView.invalidate()
+                }
         )
 
         // Subtle warning banner only if TomTom API key is not configured
@@ -682,11 +832,16 @@ internal fun applyTileStackToMapView(
     context: Context,
     useDarkMap: Boolean,
     viewTheme: MapViewTheme,
-    existingLabelsOverlay: TilesOverlay?,
+    existingLabelsOverlay: Overlay?,
     clearCache: Boolean,
-    onLabelsOverlayUpdated: (TilesOverlay?) -> Unit
+    onLabelsOverlayUpdated: (Overlay?) -> Unit,
+    tomTomApiKeyOverride: String? = null
 ) {
-    val stack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+    val stack = if (tomTomApiKeyOverride != null) {
+        MapThemeResolver.resolveTileStack(useDarkMap, viewTheme, tomTomApiKeyOverride)
+    } else {
+        MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+    }
     val bgColor = MapThemeResolver.loadingBackgroundArgb(useDarkMap)
     val gridColor = MapThemeResolver.loadingGridLineArgb(useDarkMap)
     val sourceChanged = mapView.tileProvider.tileSource?.name() != stack.baseTileSource.name()
@@ -702,21 +857,38 @@ internal fun applyTileStackToMapView(
     if (sourceChanged) {
         mapView.setTileSource(stack.baseTileSource)
     }
-    syncLabelTileOverlay(mapView, context, stack.overlayTileSource, existingLabelsOverlay, onLabelsOverlayUpdated)
+    syncLabelTileOverlay(
+        mapView = mapView,
+        context = context,
+        stack = stack,
+        existingOverlay = existingLabelsOverlay,
+        onUpdated = onLabelsOverlayUpdated
+    )
     mapView.invalidate()
 }
 
 private fun syncLabelTileOverlay(
     mapView: MapView,
     context: Context,
-    labelSource: org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase?,
-    existingOverlay: TilesOverlay?,
-    onUpdated: (TilesOverlay?) -> Unit
+    stack: MapThemeResolver.TileStackSpec,
+    existingOverlay: Overlay?,
+    onUpdated: (Overlay?) -> Unit
 ) {
     existingOverlay?.let { existing ->
         runCatching { existing.onDetach(mapView) }
         mapView.overlays.remove(existing)
     }
+    if (stack.useUprightVectorLabels) {
+        val density = context.resources.displayMetrics.density
+        val vectorOverlay = TomTomVectorLabelOverlay(
+            apiKey = stack.vectorLabelApiKey,
+            density = density
+        )
+        mapView.overlays.add(0, vectorOverlay)
+        onUpdated(vectorOverlay)
+        return
+    }
+    val labelSource = stack.overlayTileSource
     if (labelSource == null) {
         onUpdated(null)
         return

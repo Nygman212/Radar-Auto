@@ -105,7 +105,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desiredW = (284 * density).toInt()
+        val desiredW = (206 * density).toInt()
         val desiredH = (84 * density).toInt()
         setMeasuredDimension(
             resolveSize(desiredW, widthMeasureSpec),
@@ -119,26 +119,18 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val gaugeDiameter = minOf(h - 4f * density, 76f * density)
+        val gaugeDiameter = minOf(h - 4f * density, 78f * density)
         val gap = 8f * density
-        val boxWidth = 54f * density
-        val boxHeight = minOf(h - 8f * density, 70f * density)
+        val boxWidth = 56f * density
+        val boxHeight = minOf(h - 8f * density, 72f * density)
         val topGauge = (h - gaugeDiameter) / 2f
         val topBox = (h - boxHeight) / 2f
 
-        val totalContentW = gaugeDiameter * 2f + boxWidth * 2f + gap * 3f
+        val totalContentW = boxWidth * 2f + gaugeDiameter + gap * 2f
         val startX = ((w - totalContentW) / 2f).coerceAtLeast(0f)
 
-        // 1. Left Gauge: Vehicle Speedometer
-        drawSpeedGauge(
-            canvas = canvas,
-            left = startX,
-            top = topGauge,
-            diameter = gaugeDiameter
-        )
-
-        // 2. White Actual Speed Box
-        val speedBoxLeft = startX + gaugeDiameter + gap
+        // 1. White Actual Speed Box (left analog speedometer dial removed to reclaim HUD space)
+        val speedBoxLeft = startX
         drawSpeedBox(
             canvas = canvas,
             left = speedBoxLeft,
@@ -147,7 +139,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
             height = boxHeight
         )
 
-        // 3. Black Speed Limit Box right next to White Actual Speed Box
+        // 2. Black Speed Limit Box right next to White Actual Speed Box
         val limitBoxLeft = speedBoxLeft + boxWidth + gap
         drawLimitBox(
             canvas = canvas,
@@ -157,7 +149,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
             height = boxHeight
         )
 
-        // 4. Right Gauge: Radar Alert Intensity
+        // 3. Right Gauge: Radar Alert Intensity & High-Contrast Uniden R8 Status Badge
         val radarGaugeLeft = limitBoxLeft + boxWidth + gap
         drawRadarGauge(
             canvas = canvas,
@@ -165,97 +157,6 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
             top = topGauge,
             diameter = gaugeDiameter
         )
-    }
-
-    private fun drawSpeedGauge(canvas: Canvas, left: Float, top: Float, diameter: Float) {
-        val strokeW = 6.5f * density
-        val inset = strokeW / 2f + 2f * density
-        arcBounds.set(left + inset, top + inset, left + diameter - inset, top + diameter - inset)
-
-        val startAngle = 155f
-        val totalSweep = 230f
-
-        val zoneColor = when (snapshot.speedZone) {
-            SpeedZone.NORMAL -> if (isNightTheme) Color.rgb(0, 229, 255) else Color.rgb(2, 132, 199)
-            SpeedZone.WARNING_ORANGE -> Color.rgb(251, 140, 0)
-            SpeedZone.DANGER_RED -> Color.rgb(255, 59, 92)
-        }
-
-        trackPaint.strokeWidth = strokeW
-        trackPaint.color = if (isNightTheme) Color.rgb(30, 41, 61) else Color.rgb(203, 213, 225)
-        canvas.drawArc(arcBounds, startAngle, totalSweep, false, trackPaint)
-
-        // Draw Orange & Red zone hints on dial when speed limit exists
-        val limit = snapshot.speedLimitMph
-        val orangeMax = snapshot.orangeMaxMph
-        if (limit != null && orangeMax != null) {
-            val maxScale = snapshot.maxGaugeSpeedMph.toFloat()
-            val orangeStart = (limit.toFloat() / maxScale).coerceIn(0f, 1f)
-            val orangeEnd = (orangeMax.toFloat() / maxScale).coerceIn(orangeStart, 1f)
-            segmentPaint.strokeWidth = strokeW * 0.65f
-            if (orangeEnd > orangeStart) {
-                segmentPaint.color = Color.argb(120, 251, 140, 0)
-                canvas.drawArc(
-                    arcBounds,
-                    startAngle + totalSweep * orangeStart,
-                    totalSweep * (orangeEnd - orangeStart),
-                    false,
-                    segmentPaint
-                )
-            }
-            if (orangeEnd < 1f) {
-                segmentPaint.color = Color.argb(110, 255, 59, 92)
-                canvas.drawArc(
-                    arcBounds,
-                    startAngle + totalSweep * orangeEnd,
-                    totalSweep * (1f - orangeEnd),
-                    false,
-                    segmentPaint
-                )
-            }
-        }
-
-        if (snapshot.speedGaugeProgress > 0.005f) {
-            trackPaint.color = zoneColor
-            canvas.drawArc(arcBounds, startAngle, totalSweep * snapshot.speedGaugeProgress, false, trackPaint)
-        }
-
-        val cx = left + diameter / 2f
-        val cy = top + diameter / 2f
-        val radius = (diameter / 2f) - inset
-
-        // Limit notch
-        snapshot.speedLimitGaugeProgress?.let { frac ->
-            val rad = (startAngle + totalSweep * frac) * (PI / 180.0)
-            needlePaint.color = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
-            needlePaint.strokeWidth = 2f * density
-            canvas.drawLine(
-                cx + ((radius - strokeW) * cos(rad)).toFloat(),
-                cy + ((radius - strokeW) * sin(rad)).toFloat(),
-                cx + ((radius + strokeW * 0.45f) * cos(rad)).toFloat(),
-                cy + ((radius + strokeW * 0.45f) * sin(rad)).toFloat(),
-                needlePaint
-            )
-        }
-
-        // Needle
-        val needleRad = (startAngle + totalSweep * snapshot.speedGaugeProgress) * (PI / 180.0)
-        val needleLen = radius - strokeW
-        needlePaint.color = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
-        needlePaint.strokeWidth = 2.2f * density
-        canvas.drawLine(
-            cx,
-            cy,
-            cx + (needleLen * cos(needleRad)).toFloat(),
-            cy + (needleLen * sin(needleRad)).toFloat(),
-            needlePaint
-        )
-        fillPaint.color = zoneColor
-        canvas.drawCircle(cx, cy, 3.8f * density, fillPaint)
-
-        labelPaint.textSize = 8.5f * density
-        labelPaint.color = if (isNightTheme) Color.rgb(159, 176, 201) else Color.rgb(71, 85, 105)
-        canvas.drawText("MPH", cx, top + diameter - 5f * density, labelPaint)
     }
 
     private fun drawSpeedBox(canvas: Canvas, left: Float, top: Float, width: Float, height: Float) {
@@ -341,12 +242,16 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         val gapDeg = 5f
         val segSweep = (totalSweep - gapDeg * (segments - 1)) / segments
 
+        val disconnectRed = Color.rgb(239, 68, 68)   // #EF4444
+        val pairedEmerald = Color.rgb(16, 185, 129)  // #10B981
+        val mutedAmber = Color.rgb(245, 158, 11)     // #F59E0B
+
         val accent = when {
-            snapshot.isLaserAlert || snapshot.radarBars >= 6 -> Color.rgb(255, 59, 92)
-            snapshot.isRadarAlertActive -> Color.rgb(251, 140, 0)
-            snapshot.isR8Connected && snapshot.isR8Muted -> Color.rgb(255, 179, 0)
-            snapshot.isR8Connected -> Color.rgb(16, 185, 129)
-            else -> Color.rgb(107, 125, 153)
+            snapshot.isLaserAlert || snapshot.radarBars >= 6 -> disconnectRed
+            snapshot.isRadarAlertActive -> mutedAmber
+            snapshot.isR8Connected && snapshot.isR8Muted -> mutedAmber
+            snapshot.isR8Connected -> pairedEmerald
+            else -> disconnectRed
         }
 
         segmentPaint.strokeWidth = strokeW
@@ -354,9 +259,9 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
             val active = snapshot.isLaserAlert || i < snapshot.radarBars
             segmentPaint.color = when {
                 !active -> if (isNightTheme) Color.rgb(30, 41, 61) else Color.rgb(203, 213, 225)
-                i >= segments - 2 || snapshot.isLaserAlert -> Color.rgb(255, 59, 92)
-                i >= segments / 2 -> Color.rgb(251, 140, 0)
-                else -> Color.rgb(16, 185, 129)
+                i >= segments - 2 || snapshot.isLaserAlert -> disconnectRed
+                i >= segments / 2 -> mutedAmber
+                else -> pairedEmerald
             }
             canvas.drawArc(
                 arcBounds,
@@ -410,31 +315,64 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         }
 
         if (snapshot.isRadarAlertActive) {
-            val pillW = 36f * density
-            val pillH = 12f * density
+            val pillW = 42f * density
+            val pillH = 13f * density
             val pillLeft = cx - pillW / 2f
-            val pillTop = top + diameter - 21f * density
+            val pillTop = top + diameter - 23f * density
             boxRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
             fillPaint.color = if (snapshot.isLaserAlert || snapshot.radarBars >= 6) {
                 Color.rgb(198, 40, 40)
             } else {
                 Color.rgb(194, 94, 0)
             }
-            canvas.drawRoundRect(boxRect, 4f * density, 4f * density, fillPaint)
+            canvas.drawRoundRect(boxRect, 4.5f * density, 4.5f * density, fillPaint)
             monoBoldPaint.textSize = 9f * density
             monoBoldPaint.color = Color.WHITE
-            canvas.drawText(snapshot.radarTitle, cx, pillTop + 9f * density, monoBoldPaint)
-        } else {
-            monoBoldPaint.textSize = 9.5f * density
-            monoBoldPaint.color = accent
-            canvas.drawText(snapshot.radarTitle, cx, top + diameter - 12f * density, monoBoldPaint)
-        }
+            canvas.drawText(snapshot.radarTitle, cx, pillTop + 9.5f * density, monoBoldPaint)
 
-        labelPaint.textSize = 7.5f * density
-        labelPaint.color = if (isNightTheme) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59)
-        val sub = activeRadar?.frequencyGhz?.takeIf { it > 0.0 }?.let {
-            String.format(Locale.US, "%.2fG", it)
-        } ?: snapshot.radarSubtitle
-        canvas.drawText(sub, cx, top + diameter - 2.5f * density, labelPaint)
+            labelPaint.textSize = 8f * density
+            labelPaint.color = if (isNightTheme) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59)
+            val sub = activeRadar?.frequencyGhz?.takeIf { it > 0.0 }?.let {
+                String.format(Locale.US, "%.2fG", it)
+            } ?: snapshot.radarSubtitle
+            canvas.drawText(sub, cx, top + diameter - 2f * density, labelPaint)
+        } else {
+            // High-contrast hardware connection status badge (#EF4444 disconnected, #10B981 paired)
+            val statusBorder = when {
+                !snapshot.isR8Connected -> disconnectRed
+                snapshot.isR8Muted -> mutedAmber
+                else -> pairedEmerald
+            }
+            val statusBg = when {
+                !snapshot.isR8Connected -> Color.argb(236, 69, 10, 10)
+                snapshot.isR8Muted -> Color.argb(232, 69, 26, 3)
+                else -> Color.argb(232, 6, 78, 59)
+            }
+            val statusText = when {
+                !snapshot.isR8Connected -> Color.rgb(254, 202, 202)
+                snapshot.isR8Muted -> Color.rgb(254, 243, 199)
+                else -> Color.rgb(209, 250, 229)
+            }
+            val badgeLabel = if (snapshot.isR8Connected) snapshot.radarTitle else "NO R8"
+            val badgeW = 54f * density
+            val badgeH = 15f * density
+            val badgeLeft = cx - badgeW / 2f
+            val badgeTop = top + diameter - 25f * density
+            boxRect.set(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
+            fillPaint.color = statusBg
+            canvas.drawRoundRect(boxRect, 5f * density, 5f * density, fillPaint)
+            borderPaint.strokeWidth = 1.4f * density
+            borderPaint.color = statusBorder
+            canvas.drawRoundRect(boxRect, 5f * density, 5f * density, borderPaint)
+
+            monoBoldPaint.textSize = 8.5f * density
+            monoBoldPaint.color = Color.WHITE
+            canvas.drawText(badgeLabel, cx, badgeTop + 10.6f * density, monoBoldPaint)
+
+            labelPaint.textSize = 7.5f * density
+            labelPaint.color = statusText
+            val subText = if (snapshot.isR8Connected) snapshot.radarSubtitle else snapshot.radarTitle
+            canvas.drawText(subText, cx, top + diameter - 2f * density, labelPaint)
+        }
     }
 }

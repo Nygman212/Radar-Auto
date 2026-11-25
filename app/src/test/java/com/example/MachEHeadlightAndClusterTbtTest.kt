@@ -193,12 +193,12 @@ class MachEHeadlightAndClusterTbtTest {
     // ── 4. Smart Hybrid Gating State Machine & Hysteresis ────────────────────────────────
 
     @Test
-    fun highwayGatingTriggersAtOnePointFiveMilesAndClearsAfterCompletion() {
+    fun highwayGatingTriggersAtThreeMilesOr120SecondsAndClearsAfterCompletion() {
         val sm = ClusterGatingStateMachine()
         val highwayExit = NavStepPreview(
             instruction = "Take exit 42A toward I-94 East",
             roadName = "I-94 E",
-            distanceMeters = 3000, // ~1.86 mi -> outside 1.5 mi window
+            distanceMeters = 6_000, // ~3.73 mi and at 31 m/s (~194s) -> outside 3.0 mi / 120s window
             remainingMeters = 25_000,
             remainingSeconds = 900,
             maneuverDirection = ManeuverDirection.RAMP_RIGHT,
@@ -206,7 +206,7 @@ class MachEHeadlightAndClusterTbtTest {
             isHighwayRoad = true
         )
 
-        // 1.86 mi out -> OFF
+        // 3.73 mi & 194s out -> OFF
         val farDecision = sm.evaluate(
             ClusterGatingInput(
                 mode = ClusterTbtMode.SMART_HYBRID_GATED,
@@ -219,21 +219,21 @@ class MachEHeadlightAndClusterTbtTest {
         )
         assertFalse(farDecision.shouldBeActive)
 
-        // 1.45 mi out (2333 m <= 2414.016 m) -> ON
+        // 2.8 mi out (4,500 m <= 4,828.032 m) -> ON via 3.0 mi distance trigger
         val triggerDecision = sm.evaluate(
             ClusterGatingInput(
                 mode = ClusterTbtMode.SMART_HYBRID_GATED,
                 hasActiveDestination = true,
                 isTripCompleted = false,
-                step = highwayExit.copy(distanceMeters = 2333),
-                currentSpeedMps = 31.0,
+                step = highwayExit.copy(distanceMeters = 4_500),
+                currentSpeedMps = 25.0,
                 drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
             )
         )
         assertTrue(triggerDecision.shouldBeActive)
-        assertEquals("highway_distance_1_5mi", triggerDecision.triggerReason)
+        assertEquals("highway_distance_3_0mi", triggerDecision.triggerReason)
 
-        // Completed exit -> next highway step is 6 miles away -> OFF
+        // Completed exit -> next highway step is 6 miles away (~311s at 31 m/s) -> OFF
         val nextLongStep = NavStepPreview(
             instruction = "Take exit 50 toward M-39",
             roadName = "M-39 S",
@@ -255,6 +255,21 @@ class MachEHeadlightAndClusterTbtTest {
             )
         )
         assertFalse(afterTurnDecision.shouldBeActive)
+
+        // Time-based highway trigger: 5,200 m (~3.23 mi) at 45 m/s (~115.6s <= 120s) -> ON
+        val smTime = ClusterGatingStateMachine()
+        val timeDecision = smTime.evaluate(
+            ClusterGatingInput(
+                mode = ClusterTbtMode.SMART_HYBRID_GATED,
+                hasActiveDestination = true,
+                isTripCompleted = false,
+                step = highwayExit.copy(distanceMeters = 5_200),
+                currentSpeedMps = 45.0,
+                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
+            )
+        )
+        assertTrue(timeDecision.shouldBeActive)
+        assertEquals("highway_time_120s", timeDecision.triggerReason)
     }
 
     @Test

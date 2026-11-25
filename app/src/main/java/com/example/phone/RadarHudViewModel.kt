@@ -205,6 +205,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val gpsLossMuteState = RadarAppState.gpsLossMuteState
     val performanceSummary = RadarAppState.performanceSummary
     val speedSourceSnapshot = RadarAppState.speedSourceSnapshot
+    val deadReckoningState = RadarAppState.deadReckoningState
+    val activePersistentSabreBanner = RadarAppState.activePersistentSabreBanner
+    val activeThreatUiState = RadarAppState.activeThreatUiState
     val bleHexPackets = BlePacketLogger.entries
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
@@ -224,6 +227,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         favoriteDestinationsStore = favoriteDestinationsStore,
         placesRepository = placesRepository
     )
+
+    fun dismissPrimaryThreat(): String? {
+        val primary = RadarAppState.activeThreatUiState.value.primaryThreat ?: return null
+        return RadarAppState.dismissPrimaryThreatOnTap(primary)
+    }
 
     private val aiDelegate = AiCopilotDelegate(
         application = application,
@@ -599,9 +607,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                         )
                         RadarAppState.updateSabreStatus(status, pkg)
                         if (alerts.isNotEmpty() && !RadarAppState.serviceRunning.value) {
+                            val directional = com.example.sabre.AheadFilter.filterAlertsByDirection(
+                                alerts = alerts,
+                                routePoints = RadarAppState.routePoints.value,
+                                vehicleBearingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null
+                            )
                             RadarAppState.updateSabreAlerts(
-                                alerts,
-                                alerts,
+                                directional,
+                                directional,
                                 com.example.state.FilterMode.CRUISE_CONE
                             )
                         }

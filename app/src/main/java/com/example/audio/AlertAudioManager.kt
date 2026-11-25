@@ -8,12 +8,14 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
+import com.example.state.ThreatDistanceFormatter
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import java.util.Locale
@@ -116,14 +118,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         }
 
         fun formatSabreSpeech(alert: RoadAlert, concise: Boolean = false): String {
-            val distStr = String.format(Locale.US, "%.1f", alert.distanceMiles.coerceAtLeast(0.1))
-            val unit = if (distStr == "1.0") "mile" else "miles"
-            if (concise) {
-                val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " on $it" } ?: ""
-                return "${alert.label}, $distStr $unit$roadSuffix"
-            }
+            val spokenDistance = ThreatDistanceFormatter.formatSpokenDistanceMeters(
+                alert.distanceMiles.coerceAtLeast(0.0) * ThreatDistanceFormatter.METERS_PER_MILE
+            )
             val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " on $it" } ?: ""
-            return "${alert.label} reported $distStr $unit ahead$roadSuffix"
+            if (concise) {
+                return "${alert.label}, $spokenDistance$roadSuffix"
+            }
+            return "${alert.label} reported $spokenDistance ahead$roadSuffix"
         }
 
         fun geigerIntervalMs(signalBars: Int): Long {
@@ -261,6 +263,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun shouldAnnounceSabre(alert: RoadAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (LowLevelAlertPolicy.isTrafficJamAlert(alert)) return false
         if (isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
@@ -341,6 +344,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun speakSabreAlert(alert: RoadAlert) {
+        if (LowLevelAlertPolicy.isTrafficJamAlert(alert)) return
         val nowMs = System.currentTimeMillis()
         if (isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||

@@ -110,7 +110,7 @@ class CarClusterAndHeadlightSettingsScreen(carContext: CarContext) : Screen(carC
 
         val clusterSubtitle = when (current.clusterTbtMode) {
             ClusterTbtMode.SMART_HYBRID_GATED ->
-                "Active: Smart Hybrid Gated (1.5 mi hwy • 750 ft / 25s surface)"
+                "Active: Smart Hybrid Gated (3.0 mi / 120s hwy • 750 ft / 25s surface)"
             ClusterTbtMode.ALWAYS_ON ->
                 "Active: Always On (continuous instrument cluster TBT)"
         }

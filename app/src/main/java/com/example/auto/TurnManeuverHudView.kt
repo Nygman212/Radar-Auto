@@ -105,6 +105,77 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             val feet = (distanceMeters.coerceAtLeast(0) * FEET_PER_METER).roundToInt()
             return feet <= IMMINENT_TURN_FEET
         }
+
+        private val MANEUVER_PREFIX_REGEX = Regex(
+            """^(?:continue|stay|keep|follow|proceed|head\s+(?:north|south|east|west|northeast|northwest|southeast|southwest)|turn\s+(?:slight\s+|sharp\s+)?(?:left|right)|bear\s+(?:left|right)|merge|take\s+exit\s+\S+)\s+(?:on|onto|toward|towards|via)\s+""",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Normalizes road strings so identical or redundant primary/current road labels
+         * (e.g. "I-287 E • Cross Westchester Expy E" repeated on two consecutive lines)
+         * are detected reliably regardless of punctuation, bullets, maneuver prefixes, or casing.
+         */
+        internal fun normalizeRoadKey(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val stripped = raw.trim().replace(MANEUVER_PREFIX_REGEX, "")
+            return stripped
+                .lowercase(Locale.US)
+                .replace(Regex("""[^a-z0-9]+"""), " ")
+                .trim()
+        }
+
+        /**
+         * Deduplicates repeated compound road segments separated by bullets/slashes
+         * (e.g., "I-287 E • I-287 E" -> "I-287 E").
+         */
+        fun deduplicateRoadDisplay(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return ""
+            if (!trimmed.contains('•') && !trimmed.contains('/') && !trimmed.contains('|')) {
+                return trimmed
+            }
+            val delimiter = when {
+                trimmed.contains('•') -> " • "
+                trimmed.contains('|') -> " | "
+                else -> " / "
+            }
+            val seen = LinkedHashSet<String>()
+            val unique = mutableListOf<String>()
+            trimmed.split('•', '/', '|').forEach { part ->
+                val clean = part.trim()
+                val key = normalizeRoadKey(clean)
+                if (clean.isNotEmpty() && key.isNotEmpty() && seen.add(key)) {
+                    unique.add(clean)
+                }
+            }
+            return if (unique.isEmpty()) trimmed else unique.joinToString(delimiter)
+        }
+
+        fun isDuplicateRoadName(primaryRoad: String?, secondaryRoad: String?): Boolean {
+            val p = normalizeRoadKey(primaryRoad)
+            val s = normalizeRoadKey(secondaryRoad)
+            if (p.isEmpty() || s.isEmpty()) return false
+            if (p == s) return true
+            // Suppress redundant secondary label when the primary road already contains it cleanly
+            if (s.length >= 4 && p.contains(s)) return true
+            if (p.length >= 4 && s.contains(p)) return true
+            // Handle reordered multi-part aliases (e.g., "I-287 E • Cross Westchester Expy E" vs "Cross Westchester Expy E • I-287 E")
+            val pParts = primaryRoad.orEmpty()
+                .split('•', '/', '|')
+                .map { normalizeRoadKey(it) }
+                .filter { it.length >= 3 }
+                .toSet()
+            val sParts = secondaryRoad.orEmpty()
+                .split('•', '/', '|')
+                .map { normalizeRoadKey(it) }
+                .filter { it.length >= 3 }
+                .toSet()
+            if (pParts.isNotEmpty() && sParts.isNotEmpty()) {
+                if (sParts.all { it in pParts } || pParts.all { it in sParts }) return true
+            }
+            return false
+        }
     }
 
     private val density = context.resources.displayMetrics.density
@@ -124,6 +195,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     private val nowTravelingView: TextView
     private val directionProgressBar: DirectionProgressBarView
     private val footerRow: LinearLayout
+    private val footerLeftColumn: LinearLayout
     private val currentRoadNameView: TextView
     private val endTripButtonView: TextView
     private var compactTopBarMode: Boolean = false
@@ -169,7 +241,18 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             return currentRoadNameView.textSize / (dm.density * fontScale)
         }
     val endTripButtonText: String get() = endTripButtonView.text.toString()
+    val endTripButtonTextColor: Int get() = endTripButtonView.currentTextColor
     val isEndTripButtonVisible: Boolean get() = endTripButtonView.visibility == View.VISIBLE
+
+    /**
+     * Verifies after measure/layout that the horizontal maneuver progress bar terminates strictly
+     * to the left of the END TRIP button without clipping or overlapping behind it.
+     */
+    fun isProgressBarLeftOfEndTrip(): Boolean {
+        if (directionProgressBar.width <= 0 || endTripButtonView.width <= 0) return false
+        val progressRightInFooter = footerLeftColumn.left + directionProgressBar.right
+        return progressRightInFooter <= endTripButtonView.left
+    }
     val etaText: String get() = etaView.text.toString()
     val etaClockText: String get() = etaView.text.toString()
     val etaRemainingDistanceText: String get() = etaRemainingDistanceView.text.toString()
@@ -356,15 +439,17 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         directionProgressBar = DirectionProgressBarView(context).apply {
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(6f)
+                dp(4f)
             ).apply {
-                topMargin = dp(6f)
+                marginStart = dp(4f)
+                marginEnd = dp(4f)
             }
         }
 
-        // Footer directly beneath next-turn instruction & progress bar:
-        // Left: Larger high-contrast Current Road Name for driving glanceability
-        // Right: One-tap >=48dp "END TRIP" quick-action button
+        // Footer directly beneath next-turn instruction:
+        // Left (weight=1): Constrained progress bar + optional distinct Current Road Name,
+        //   guaranteed to terminate cleanly to the left of END TRIP without clipping behind it.
+        // Right: One-tap >=48dp "END TRIP" quick-action button with crisp white (#FFFFFF) label.
         footerRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -372,7 +457,15 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(8f)
+                topMargin = dp(6f)
+            }
+        }
+
+        footerLeftColumn = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10f)
             }
         }
 
@@ -384,16 +477,23 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
             visibility = View.GONE
-            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(10f)
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(5f)
             }
         }
+
+        footerLeftColumn.addView(directionProgressBar)
+        footerLeftColumn.addView(currentRoadNameView)
 
         endTripButtonView = TextView(context).apply {
             text = "END TRIP"
             textSize = 13f
             letterSpacing = 0.04f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             maxLines = 1
             minHeight = dp(48f)
@@ -406,7 +506,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             )
         }
 
-        footerRow.addView(currentRoadNameView)
+        footerRow.addView(footerLeftColumn)
         footerRow.addView(endTripButtonView)
 
         topRow.addView(distanceView)
@@ -427,10 +527,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         actionView.setTextColor(Color.WHITE)
         etaContainer.background = etaBadgeDrawable
         endTripButtonView.background = endTripButtonDrawable
+        endTripButtonView.setTextColor(Color.WHITE)
 
         addView(mainRow)
         addView(nowTravelingView)
-        addView(directionProgressBar)
         addView(footerRow)
 
         applyStyling(isNight = true, imminent = false, recalculating = false)
@@ -471,9 +571,13 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             roadView.textSize = 13.5f
             (directionProgressBar.layoutParams as? LayoutParams)?.apply {
                 height = dp(4f)
-                topMargin = dp(4f)
+                topMargin = 0
+                marginStart = dp(4f)
+                marginEnd = dp(4f)
             }
             (footerRow.layoutParams as? LayoutParams)?.topMargin = dp(4f)
+            (footerLeftColumn.layoutParams as? LayoutParams)?.marginEnd = dp(8f)
+            (currentRoadNameView.layoutParams as? LayoutParams)?.topMargin = dp(3f)
             currentRoadNameView.textSize = 14.5f
             endTripButtonView.textSize = 11.5f
             endTripButtonView.minHeight = dp(48f)
@@ -505,10 +609,14 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             etaRemainingDistanceView.textSize = 12.5f
             roadView.textSize = 15f
             (directionProgressBar.layoutParams as? LayoutParams)?.apply {
-                height = dp(6f)
-                topMargin = dp(6f)
+                height = dp(4f)
+                topMargin = 0
+                marginStart = dp(4f)
+                marginEnd = dp(4f)
             }
-            (footerRow.layoutParams as? LayoutParams)?.topMargin = dp(8f)
+            (footerRow.layoutParams as? LayoutParams)?.topMargin = dp(6f)
+            (footerLeftColumn.layoutParams as? LayoutParams)?.marginEnd = dp(10f)
+            (currentRoadNameView.layoutParams as? LayoutParams)?.topMargin = dp(5f)
             currentRoadNameView.textSize = 18.5f
             endTripButtonView.textSize = 13f
             endTripButtonView.minHeight = dp(48f)
@@ -567,7 +675,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             nextDistance = formatCountdownDistance(step.distanceMeters)
             nextAction = step.maneuverDirection.shortLabel.uppercase(Locale.US)
-            nextRoad = step.roadName.ifBlank { step.instruction }
+            nextRoad = deduplicateRoadDisplay(step.roadName.ifBlank { step.instruction })
         }
         if (distanceView.text != nextDistance) distanceView.text = nextDistance
         if (actionView.text != nextAction) actionView.text = nextAction
@@ -634,9 +742,18 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             nowTravelingView.text = nextNowTraveling
         }
 
-        if (!roadForNowTraveling.isNullOrBlank()) {
-            if (currentRoadNameView.text != roadForNowTraveling) {
-                currentRoadNameView.text = roadForNowTraveling
+        // Deduplicate road name: only show secondary currentRoadNameView when it differs from both
+        // the primary maneuver road line and instruction so identical street copy never repeats.
+        val distinctCurrentRoad = deduplicateRoadDisplay(currentRoadName)
+            .takeIf {
+                it.isNotBlank() &&
+                    !isDuplicateRoadName(nextRoad, it) &&
+                    !isDuplicateRoadName(step.instruction, it)
+            }
+
+        if (distinctCurrentRoad != null) {
+            if (currentRoadNameView.text != distinctCurrentRoad) {
+                currentRoadNameView.text = distinctCurrentRoad
             }
             if (currentRoadNameView.visibility != View.VISIBLE) {
                 currentRoadNameView.visibility = View.VISIBLE
@@ -961,12 +1078,11 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             val w = width.toFloat().coerceAtLeast(1f)
             val h = height.toFloat().coerceAtLeast(1f)
             val radius = h * 0.5f
-            trackPaint.color = if (isNight) Color.argb(95, 71, 85, 105) else Color.argb(95, 148, 163, 184)
+            trackPaint.color = if (isNight) Color.rgb(51, 65, 85) else Color.rgb(203, 213, 225) // #334155 track
             canvas.drawRoundRect(0f, 0f, w, h, radius, radius, trackPaint)
             fillPaint.color = when {
-                imminent -> Color.rgb(245, 158, 11)
-                isNight -> Color.rgb(0, 229, 255)
-                else -> Color.rgb(3, 105, 161)
+                imminent -> Color.rgb(245, 158, 11) // #F59E0B imminent accent
+                else -> Color.rgb(56, 189, 248)     // #38BDF8 sky fill
             }
             val fillWidth = (w * progress).coerceIn(h, w)
             canvas.drawRoundRect(0f, 0f, fillWidth, h, radius, radius, fillPaint)

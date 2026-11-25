@@ -3,6 +3,8 @@ package com.example.auto
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
+import com.example.overlays.TomTomVectorLabelOverlay
+import com.example.service.TomTomRoadSnapper
 import com.example.state.AircraftTarget
 import com.example.state.LatLngPoint
 import com.example.state.RenderedBreadcrumbSegment
@@ -63,9 +65,10 @@ class CarMapOverlayRenderer {
             // OSMDroid overlay count and boost Android Auto map FPS. Draw lighter tiers first so
             // frequent Warm Amber corridors render cleanly on top.
             val chains = batchSegmentsIntoChains(visibleSegments)
+            val minInsertIndex = if (map.overlays.firstOrNull() is TomTomVectorLabelOverlay) 1 else 0
             val insertIndex = routePolylines.firstOrNull()?.let { firstRoute ->
-                map.overlays.indexOf(firstRoute).takeIf { it >= 0 }
-            } ?: map.overlays.size
+                map.overlays.indexOf(firstRoute).takeIf { it >= minInsertIndex }
+            } ?: map.overlays.size.coerceAtLeast(minInsertIndex)
             var cursor = insertIndex
             chains.forEach { chain ->
                 val (colorArgb, widthDp) = styleForBreadcrumbTripCount(chain.tier)
@@ -77,7 +80,7 @@ class CarMapOverlayRenderer {
                     outlinePaint.strokeJoin = Paint.Join.ROUND
                 }
                 breadcrumbPolylines.add(poly)
-                map.overlays.add(cursor.coerceIn(0, map.overlays.size), poly)
+                map.overlays.add(cursor.coerceIn(minInsertIndex, map.overlays.size), poly)
                 cursor++
             }
         }
@@ -100,24 +103,28 @@ class CarMapOverlayRenderer {
 
         if (threatSegments.isNotEmpty()) {
             threatSegments.forEach { seg ->
-                if (seg.points.size >= 2) {
+                val snappedSegPts = TomTomRoadSnapper.cleanPlannedRouteGeometry(seg.points)
+                if (snappedSegPts.size >= 2) {
                     val colorArgb = colorForRiskTier(seg.riskTier)
                     val poly = Polyline(map).apply {
-                        setPoints(seg.points.map { GeoPoint(it.lat, it.lng) })
+                        setPoints(snappedSegPts.map { GeoPoint(it.lat, it.lng) })
                         outlinePaint.color = colorArgb
                         outlinePaint.strokeWidth = 11f
                         outlinePaint.strokeCap = Paint.Cap.ROUND
+                        outlinePaint.strokeJoin = Paint.Join.ROUND
                     }
                     routePolylines.add(poly)
                     map.overlays.add(poly)
                 }
             }
         } else if (routePoints.size >= 2) {
+            val snappedRoutePts = TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
             val poly = Polyline(map).apply {
-                setPoints(routePoints.map { GeoPoint(it.lat, it.lng) })
+                setPoints(snappedRoutePts.map { GeoPoint(it.lat, it.lng) })
                 outlinePaint.color = Color.argb(190, 0, 229, 255)
                 outlinePaint.strokeWidth = 10f
                 outlinePaint.strokeCap = Paint.Cap.ROUND
+                outlinePaint.strokeJoin = Paint.Join.ROUND
             }
             routePolylines.add(poly)
             map.overlays.add(poly)
@@ -159,6 +166,8 @@ class CarMapOverlayRenderer {
             val marker = Marker(map).apply {
                 position = GeoPoint(cam.lat, cam.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                isFlat = false
+                rotation = 0f
                 title = cam.type.label
                 snippet = "${cam.source}$limitPart$roadPart"
                 icon = circleIconFactory(fill, Color.WHITE, 24)

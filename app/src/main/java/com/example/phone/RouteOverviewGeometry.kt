@@ -330,34 +330,34 @@ object RouteOverviewMarkerDrawables {
         return BitmapDrawable(context.resources, createDestinationPinBitmap(d))
     }
 
+    const val DELTA_PILL_TEXT_SIZE_SP: Float = 14.5f
+    val DELTA_PILL_BG_ARGB: Int = Color.argb(235, 15, 23, 42) // rgba(15, 23, 42, 0.92)
+    const val DELTA_PILL_TEXT_ARGB: Int = Color.WHITE // #FFFFFF
+
     fun createDeltaCalloutPillBitmap(
         pill: RouteDeltaPillModel,
         isDarkMap: Boolean,
         density: Float
     ): Bitmap {
         val d = density.coerceAtLeast(1f)
-        val cacheKey = "${pill.text}|$isDarkMap|${(d * 10f).roundToInt()}"
+        val cacheKey = "v3|${pill.text}|${pill.isFaster}|${pill.isSameEta}|${(d * 10f).roundToInt()}"
         synchronized(pillBitmapCache) {
             pillBitmapCache[cacheKey]?.takeIf { !it.isRecycled }?.let { return it }
         }
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 12.5f * d
+            textSize = DELTA_PILL_TEXT_SIZE_SP * d
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            color = when {
-                pill.isFaster -> if (isDarkMap) Color.rgb(0, 230, 118) else Color.rgb(0, 128, 64)
-                pill.isSameEta -> if (isDarkMap) Color.rgb(226, 236, 248) else Color.rgb(15, 23, 42)
-                else -> if (isDarkMap) Color.rgb(255, 200, 87) else Color.rgb(146, 64, 14)
-            }
+            color = DELTA_PILL_TEXT_ARGB
         }
         val textWidth = textPaint.measureText(pill.text)
         val fm = textPaint.fontMetrics
         val textHeight = fm.descent - fm.ascent
 
-        val hPad = 12f * d
-        val vPad = 7f * d
-        val pillW = (textWidth + hPad * 2f).coerceAtLeast(78f * d)
-        val pillH = (textHeight + vPad * 2f).coerceAtLeast(30f * d)
+        val hPad = 15f * d
+        val vPad = 9f * d
+        val pillW = (textWidth + hPad * 2f).coerceAtLeast(88f * d)
+        val pillH = (textHeight + vPad * 2f).coerceAtLeast(36f * d)
 
         // Include subtle outer tap/shadow margin so total bitmap meets ergonomic >= 48dp tap target
         val marginX = 6f * d
@@ -373,34 +373,30 @@ object RouteOverviewMarkerDrawables {
         val pillRect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
         val cornerRadius = pillH * 0.5f
 
-        // Drop shadow
-        val shadowRect = RectF(pillRect).apply { offset(0f, 2f * d) }
+        // Crisp drop shadow for separation over satellite, daylight, and heatmap layers
+        val shadowRect = RectF(pillRect).apply { offset(0f, 2.5f * d) }
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(if (isDarkMap) 150 else 85, 0, 0, 0)
+            color = Color.argb(175, 0, 0, 0)
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
 
-        // Capsule background
+        // Solid dark slate capsule background (rgba(15, 23, 42, 0.92)) across all themes
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (isDarkMap) {
-                Color.argb(242, 13, 21, 36)
-            } else {
-                Color.argb(248, 255, 255, 255)
-            }
+            color = DELTA_PILL_BG_ARGB
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
 
-        // Crisp accent border
+        // Crisp semantic accent border
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = when {
                 pill.isFaster -> Color.rgb(0, 230, 118)
-                pill.isSameEta -> if (isDarkMap) Color.argb(210, 148, 163, 184) else Color.argb(210, 100, 116, 139)
-                else -> if (isDarkMap) Color.argb(220, 255, 179, 0) else Color.argb(220, 217, 119, 6)
+                pill.isSameEta -> Color.argb(235, 148, 163, 184)
+                else -> Color.rgb(255, 179, 0)
             }
             style = Paint.Style.STROKE
-            strokeWidth = (1.6f * d).coerceAtLeast(1.5f)
+            strokeWidth = (2.0f * d).coerceAtLeast(2.0f)
         }
         canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, borderPaint)
 

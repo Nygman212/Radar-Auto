@@ -114,7 +114,7 @@
     <string name="mache_headlight_auto_dark_note">Requires Android Auto Day/Night mode set to Automatic, not Always Dark</string>
     <string name="mache_headlight_offset_title">Sunrise / Sunset Offset</string>
     <string name="cluster_tbt_section_title">Instrument Cluster Turn-by-Turn</string>
-    <string name="cluster_tbt_gated_desc">Smart Hybrid Gated activates the cluster within 1.5 mi on highways or 750 ft / 25s on surface streets. Switch to Always On if your head unit stutters on gated transitions.</string>
+    <string name="cluster_tbt_gated_desc">Smart Hybrid Gated activates the cluster within 3.0 mi or 120s on highways, and 750 ft / 25s on surface streets. Switch to Always On if your head unit stutters on gated transitions.</string>
     <string name="overview_search_placeholder">Search destination…</string>
     <string name="overview_fit_route">Fit Route</string>
     <string name="overview_recenter">Recenter</string>
@@ -128,4 +128,13 @@
     <string name="sabre_wake_alt_startup_button">Wake WZSabre (Alt Startup)</string>
     <string name="sabre_handshake_ok_fetch_timeout_note">HANDSHAKE succeeded, but FETCH timed out (%1$d consecutive) with 0 replies. Tap Wake WZSabre (Alt Startup) to wake its receiver.</string>
     <string name="sabre_fetch_timeout_note">FETCH timed out (%1$d consecutive) with 0 replies. Tap Wake WZSabre (Alt Startup) or verify Battery → Unrestricted.</string>
+    <string name="vehicle_avatar_gallery_title">Vehicle Map Avatar</string>
+    <string name="vehicle_avatar_gallery_subtitle">Shared across Phone Map &amp; Android Auto • Phone Settings only</string>
+    <string name="vehicle_avatar_model_label">Vehicle Model</string>
+    <string name="vehicle_avatar_paint_label">Factory Paint Color</string>
+    <string name="vehicle_avatar_stripes_label">Racing Stripes (Mach-E &amp; Mustang)</string>
+    <string name="vehicle_avatar_preview_night">Night Headlights</string>
+    <string name="vehicle_avatar_preview_day">Daytime DRL</string>
+    <string name="vehicle_avatar_preset_white_blue">White + Blue Stripes</string>
+    <string name="vehicle_avatar_preset_black_gold">Black + Gold Stripes</string>
 </resources>

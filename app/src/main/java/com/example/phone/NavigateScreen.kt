@@ -38,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -81,6 +82,12 @@ fun NavigateScreen(
     val selectedRouteIndex by viewModel.selectedRouteIndex.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
+    val deadReckoningState by viewModel.deadReckoningState.collectAsStateWithLifecycle()
+    val filteredSabreAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
+    val rawSabreAlerts by viewModel.rawSabreAlerts.collectAsStateWithLifecycle()
+    val mapSabreAlerts = remember(filteredSabreAlerts, rawSabreAlerts) {
+        if (filteredSabreAlerts.isNotEmpty()) filteredSabreAlerts else rawSabreAlerts
+    }
 
     var showSearchSheet by remember { mutableStateOf(false) }
     var assignCandidate by remember { mutableStateOf<FavoriteCandidate?>(null) }
@@ -101,6 +108,7 @@ fun NavigateScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .clipToBounds()
             .testTag("navigate_screen_root")
     ) {
         // 1) Full-bleed high-level route overview map
@@ -114,6 +122,9 @@ fun NavigateScreen(
             viewTheme = settings.mapViewTheme,
             carSessionActive = carSessionActive,
             isMapTabActive = true,
+            settings = settings,
+            deadReckoningState = deadReckoningState,
+            sabreAlerts = mapSabreAlerts,
             onSelectAlternativeRoute = { idx ->
                 viewModel.selectRouteAlternative(idx)
             },

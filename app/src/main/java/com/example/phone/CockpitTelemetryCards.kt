@@ -484,11 +484,11 @@ internal fun EnforcementRiskGaugeCard(
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
-    val (tierColor, badgeBg, badgeFg) = when (risk.tier) {
-        RiskTier.CRITICAL -> Triple(tc.dangerAccent, tc.dangerBg, tc.onDanger)
-        RiskTier.HIGH -> Triple(tc.warningAccent, tc.dangerBg, tc.onDanger)
-        RiskTier.MODERATE -> Triple(tc.warningAccent, tc.warningBg, tc.onWarning)
-        RiskTier.LOW -> Triple(tc.successAccent, tc.successBg, tc.onSuccess)
+    val score = risk.score.coerceIn(0, 100)
+    val (tierColor, badgeBg, badgeFg) = when {
+        score >= 70 -> Triple(Color(0xFFEF4444), Color(0xFFEF4444), Color.White)
+        score >= 40 -> Triple(Color(0xFFF59E0B), Color(0xFFF59E0B), Color(0xFF0F172A))
+        else -> Triple(Color(0xFF10B981), Color(0xFF10B981), Color.White)
     }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),

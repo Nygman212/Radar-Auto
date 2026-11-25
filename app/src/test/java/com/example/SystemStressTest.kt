@@ -356,7 +356,8 @@ class SystemStressTest {
             assertFalse(darkStack.requiresTomTomKey)
             assertFalse(darkStack.invertBaseColors)
             if (theme == MapViewTheme.SATELLITE) {
-                assertNotNull(darkStack.overlayTileSource)
+                assertNull(darkStack.overlayTileSource)
+                assertTrue(darkStack.useUprightVectorLabels)
             }
         }
         val missingKeyStack = MapThemeResolver.resolveTileStack(

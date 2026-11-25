@@ -7,13 +7,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -44,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,12 +65,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.state.ActiveThreatCategory
+import com.example.state.ActiveThreatUiState
 import com.example.state.ActiveTripTelemetry
 import com.example.state.CrowdVoteType
 import com.example.state.FilterMode
 import com.example.state.HeatMapCluster
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
+import com.example.state.ThreatDistanceFormatter
 import com.example.state.ThreatSummaryStatus
 import com.example.state.TripSummary
 import com.example.ui.theme.MonoFontFamily
@@ -167,68 +174,122 @@ internal fun RouteAndTripCombinedCard(
             HorizontalDivider(thickness = 1.dp, color = tc.divider)
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("trip_summary_metrics_row"),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TripStatColumn(
                     label = "DISTANCE",
-                    value = String.format(Locale.US, "%.1f mi", trip.distanceMiles)
+                    value = String.format(Locale.US, "%.1f mi", trip.distanceMiles),
+                    modifier = Modifier.weight(1f)
+                )
+                VerticalDivider(
+                    modifier = Modifier.height(34.dp),
+                    thickness = 1.dp,
+                    color = tc.divider
                 )
                 TripStatColumn(
                     label = "AVG SPD",
-                    value = "${trip.averageSpeedMph.toInt()} mph"
+                    value = "${trip.averageSpeedMph.toInt()} mph",
+                    modifier = Modifier.weight(1f)
+                )
+                VerticalDivider(
+                    modifier = Modifier.height(34.dp),
+                    thickness = 1.dp,
+                    color = tc.divider
                 )
                 TripStatColumn(
                     label = "ALERTS",
-                    value = "${trip.totalAlerts} (${trip.radarAlertsCount} R8)"
+                    value = "${trip.totalAlerts} (${trip.radarAlertsCount} R8)",
+                    modifier = Modifier.weight(1f)
                 )
-                if (trip.isActive) {
-                    OutlinedButton(
-                        onClick = onSaveTrip,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("save_trip_button")
-                    ) {
-                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Save")
-                    }
-                }
             }
 
-            if (latestSavedTrip != null) {
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "Last saved: %.1f mi • Avg %d mph • %d alerts",
-                        latestSavedTrip.distanceMiles,
-                        latestSavedTrip.averageSpeedMph.toInt(),
-                        latestSavedTrip.totalAlerts
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tc.textMuted
-                )
+            if (trip.isActive || latestSavedTrip != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("trip_summary_footer_row"),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (latestSavedTrip != null) {
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "Last saved: %.1f mi • Avg %d mph • %d alerts",
+                                latestSavedTrip.distanceMiles,
+                                latestSavedTrip.averageSpeedMph.toInt(),
+                                latestSavedTrip.totalAlerts
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tc.textMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                    if (trip.isActive) {
+                        OutlinedButton(
+                            onClick = onSaveTrip,
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .widthIn(min = 84.dp)
+                                .heightIn(min = 48.dp)
+                                .testTag("save_trip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Save,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Save",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TripStatColumn(label: String, value: String) {
+private fun TripStatColumn(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
     val tc = RadarTheme.colors
-    Column {
+    Column(
+        modifier = modifier.padding(horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = tc.textMuted
+            color = tc.textMuted,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = value,
             fontFamily = MonoFontFamily,
             fontWeight = FontWeight.Bold,
-            style = MaterialTheme.typography.titleMedium,
-            color = tc.accent
+            style = MaterialTheme.typography.titleSmall,
+            color = tc.accent,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -345,7 +406,9 @@ private fun SegmentTabPill(
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            color = if (selected) accent else tc.textSecondary
+            color = if (selected) accent else tc.textSecondary,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -360,30 +423,39 @@ private fun R8ThreatSection(
     val tc = RadarTheme.colors
     val isAnalyzing = status is ThreatSummaryStatus.Analyzing
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = if (recentAlertsCount == 0) "No recent R8 hits buffered"
-                else "$recentAlertsCount recent R8 telemetry event(s)",
-                style = MaterialTheme.typography.labelSmall,
-                color = tc.textSecondary
+        Text(
+            text = if (recentAlertsCount == 0) "No recent R8 hits buffered"
+            else "$recentAlertsCount recent R8 telemetry event(s)",
+            style = MaterialTheme.typography.labelSmall,
+            color = tc.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        FilledTonalButton(
+            onClick = onSummarizeAndSpeak,
+            enabled = !isAnalyzing,
+            shape = RoundedCornerShape(50),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("r8_threat_summary_button"),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = tc.warningBg,
+                contentColor = tc.onWarning
             )
-            FilledTonalButton(
-                onClick = onSummarizeAndSpeak,
-                enabled = !isAnalyzing,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("r8_threat_summary_button"),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = tc.warningBg,
-                    contentColor = tc.onWarning
-                )
-            ) {
-                Text(if (isAnalyzing) "Analyzing..." else "Summarize TTS")
-            }
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = if (isAnalyzing) "Analyzing..." else "Summarize TTS",
+                maxLines = 1,
+                softWrap = false
+            )
         }
 
         when (status) {
@@ -480,29 +552,38 @@ private fun DriveBriefSection(
     val tc = RadarTheme.colors
     val isLoading = state is AiBriefUiState.Loading
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Live corridor & detector synthesis",
-                style = MaterialTheme.typography.labelSmall,
-                color = tc.textSecondary
+        Text(
+            text = "Live corridor & detector synthesis",
+            style = MaterialTheme.typography.labelSmall,
+            color = tc.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        FilledTonalButton(
+            onClick = onGenerateBrief,
+            enabled = !isLoading,
+            shape = RoundedCornerShape(50),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("generate_ai_brief_button"),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = tc.accentContainer,
+                contentColor = tc.onAccentContainer
             )
-            FilledTonalButton(
-                onClick = onGenerateBrief,
-                enabled = !isLoading,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("generate_ai_brief_button"),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = tc.accentContainer,
-                    contentColor = tc.onAccentContainer
-                )
-            ) {
-                Text(if (state is AiBriefUiState.Success) "Refresh" else "Brief Me")
-            }
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = if (state is AiBriefUiState.Success) "Refresh Brief" else "Brief Me",
+                maxLines = 1,
+                softWrap = false
+            )
         }
 
         when (state) {
@@ -695,6 +776,136 @@ internal fun ClearRoadEmptyState(filterMode: FilterMode) {
 }
 
 @Composable
+internal fun UnifiedPriorityThreatCard(
+    state: ActiveThreatUiState,
+    onTapPrimaryThreat: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val primary = state.primaryThreat ?: return
+    val tc = RadarTheme.colors
+    val accentColor = when {
+        primary.isSilent && primary.category != ActiveThreatCategory.HOTSPOT -> Color(0xFF64748B)
+        primary.category == ActiveThreatCategory.RADAR || primary.category == ActiveThreatCategory.POLICE ->
+            Color(0xFFEF4444)
+        primary.category == ActiveThreatCategory.HAZARD || primary.category == ActiveThreatCategory.HOTSPOT ->
+            Color(0xFFF59E0B)
+        else -> tc.accent
+    }
+    val badgeBg = when (primary.category) {
+        ActiveThreatCategory.RADAR, ActiveThreatCategory.POLICE ->
+            if (primary.isSilent) Color(0xFF475569) else Color(0xFFDC2626)
+        ActiveThreatCategory.HAZARD ->
+            if (primary.isSilent) Color(0xFF475569) else Color(0xFFD97706)
+        ActiveThreatCategory.HOTSPOT -> Color(0xFFB45309)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.5.dp, accentColor),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(max = 84.dp)
+            .clickable(onClick = onTapPrimaryThreat)
+            .testTag("unified_priority_threat_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badgeBg
+                ) {
+                    Text(
+                        text = primary.badgeLabel,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+                if (primary.isCorrelatedThreat) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFFDC2626)
+                    ) {
+                        Text(
+                            text = "CONFIRMED",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                if (primary.mutedRemainingSeconds > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFFB91C1C)
+                    ) {
+                        Text(
+                            text = "MUTED ${primary.mutedRemainingSeconds}s",
+                            color = Color.White,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (state.additionalThreatsCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF1E293B),
+                        border = BorderStroke(1.dp, Color(0xFF475569)),
+                        modifier = Modifier.testTag("priority_threat_more_badge")
+                    ) {
+                        Text(
+                            text = "+${state.additionalThreatsCount} MORE",
+                            color = Color(0xFFE2E8F0),
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = primary.primaryHeader,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Text(
+                text = primary.contextSubtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = tc.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 internal fun PredictiveHotspotBanner(
     cluster: HeatMapCluster,
     distanceMiles: Double,
@@ -703,6 +914,7 @@ internal fun PredictiveHotspotBanner(
     onOpenHeatMap: () -> Unit
 ) {
     val tc = RadarTheme.colors
+    val formattedDist = ThreatDistanceFormatter.formatDistanceMiles(distanceMiles).uppercase(Locale.US)
     Card(
         colors = CardDefaults.cardColors(containerColor = tc.warningAccent.copy(alpha = 0.14f)),
         border = BorderStroke(1.dp, if (mutedRemainingSec > 0) tc.dangerAccent else tc.warningAccent.copy(alpha = 0.65f)),
@@ -725,7 +937,7 @@ internal fun PredictiveHotspotBanner(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "HISTORICAL HOTSPOT • ${String.format(Locale.US, "%.1f mi AHEAD", distanceMiles)}",
+                        text = "HOTSPOT • $formattedDist AHEAD",
                         style = MaterialTheme.typography.labelSmall,
                         color = tc.warningAccent
                     )
@@ -850,7 +1062,7 @@ internal fun RoadAlertItemCard(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = String.format(Locale.US, "%.1f mi", alert.distanceMiles),
+                        text = ThreatDistanceFormatter.formatDistanceMiles(alert.distanceMiles),
                         fontFamily = MonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp,

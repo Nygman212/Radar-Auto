@@ -15,6 +15,7 @@ import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveTripTelemetry
 import com.example.state.FreeDriveLocationInfo
 import com.example.state.GpsLossMuteState
+import com.example.state.RadarBand
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -59,7 +60,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
 
         fun formatAltitudeFeet(altitudeFeet: Int?): String {
-            if (altitudeFeet == null) return "-- ft"
+            if (altitudeFeet == null) return "--"
             val formatted = NumberFormat.getIntegerInstance(Locale.US).format(altitudeFeet)
             return "$formatted ft"
         }
@@ -168,6 +169,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastBearingDeg: Double? = null
     private var lastCurrentRoadName: String? = null
     private var lastGpsLossState: GpsLossMuteState = GpsLossMuteState()
+    private var lastActiveRadarBand: RadarBand? = null
     private var compactTopBarMode: Boolean = false
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
 
@@ -225,7 +227,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
 
         freeDriveAltitudeView = TextView(context).apply {
-            text = "ALT -- ft"
+            text = "ALT --"
             textSize = 13.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
@@ -474,7 +476,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             showAltitudeInStatusPill = false,
             bearingDeg = null,
             currentRoadName = null,
-            gpsLossMuteState = GpsLossMuteState()
+            gpsLossMuteState = GpsLossMuteState(),
+            activeRadarBand = null
         )
     }
 
@@ -622,7 +625,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         showAltitudeInStatusPill: Boolean = lastShowAltitudeInPill,
         bearingDeg: Double? = lastBearingDeg,
         currentRoadName: String? = lastCurrentRoadName,
-        gpsLossMuteState: GpsLossMuteState = lastGpsLossState
+        gpsLossMuteState: GpsLossMuteState = lastGpsLossState,
+        activeRadarBand: RadarBand? = lastActiveRadarBand
     ) {
         lastTrip = trip
         lastIsNight = isNight
@@ -634,6 +638,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         lastBearingDeg = bearingDeg
         lastCurrentRoadName = currentRoadName
         lastGpsLossState = gpsLossMuteState
+        lastActiveRadarBand = activeRadarBand
         applyThemeAndValues(
             trip = trip,
             isNight = isNight,
@@ -644,7 +649,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             showAltitudeInStatusPill = showAltitudeInStatusPill,
             bearingDeg = bearingDeg,
             currentRoadName = currentRoadName,
-            gpsLossMuteState = gpsLossMuteState
+            gpsLossMuteState = gpsLossMuteState,
+            activeRadarBand = activeRadarBand
         )
     }
 
@@ -661,7 +667,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             showAltitudeInStatusPill = lastShowAltitudeInPill,
             bearingDeg = lastBearingDeg,
             currentRoadName = lastCurrentRoadName,
-            gpsLossMuteState = lastGpsLossState
+            gpsLossMuteState = lastGpsLossState,
+            activeRadarBand = lastActiveRadarBand
         )
     }
 
@@ -675,7 +682,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         showAltitudeInStatusPill: Boolean,
         bearingDeg: Double?,
         currentRoadName: String?,
-        gpsLossMuteState: GpsLossMuteState
+        gpsLossMuteState: GpsLossMuteState,
+        activeRadarBand: RadarBand?
     ) {
         val modeCode = drivingMode.shortCode
         if (drivingModeBadgeView.text != modeCode) {
@@ -796,14 +804,70 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         val x = trip.xBandCount
         val mrcd = trip.mrcdPopCount
 
-        styleBandBadge(kaBadgeView, kaBadgeDrawable, "Ka $ka", ka, Color.rgb(217, 45, 66), isNight)
-        styleBandBadge(kBadgeView, kBadgeDrawable, "K $k", k, Color.rgb(194, 94, 0), isNight)
-        styleBandBadge(laserBadgeView, laserBadgeDrawable, "LSR $laser", laser, Color.rgb(185, 28, 28), isNight)
-        styleBandBadge(xBadgeView, xBadgeDrawable, "X $x", x, Color.rgb(3, 105, 161), isNight)
+        val kaLive = activeRadarBand == RadarBand.KA
+        val kLive = activeRadarBand == RadarBand.K
+        val laserLive = activeRadarBand == RadarBand.LASER
+        val xLive = activeRadarBand == RadarBand.X
+        val mrcdLive = activeRadarBand == RadarBand.MRCD || activeRadarBand == RadarBand.POP
 
-        if (mrcd > 0) {
+        val activeRedBg = Color.rgb(239, 68, 68)       // #EF4444
+        val activeRedBorder = Color.rgb(252, 165, 165) // #FCA5A5
+        val activeAmberBg = Color.rgb(245, 158, 11)    // #F59E0B
+        val activeAmberBorder = Color.rgb(253, 230, 138) // #FDE68A
+
+        styleBandBadge(
+            view = kaBadgeView,
+            drawable = kaBadgeDrawable,
+            text = "Ka $ka",
+            active = ka > 0 || kaLive,
+            activeBgColor = activeRedBg,
+            activeBorderColor = activeRedBorder,
+            activeTextColor = Color.WHITE,
+            isNight = isNight
+        )
+        styleBandBadge(
+            view = kBadgeView,
+            drawable = kBadgeDrawable,
+            text = "K $k",
+            active = k > 0 || kLive,
+            activeBgColor = activeAmberBg,
+            activeBorderColor = activeAmberBorder,
+            activeTextColor = Color.rgb(15, 23, 42),
+            isNight = isNight
+        )
+        styleBandBadge(
+            view = laserBadgeView,
+            drawable = laserBadgeDrawable,
+            text = "LSR $laser",
+            active = laser > 0 || laserLive,
+            activeBgColor = activeRedBg,
+            activeBorderColor = activeRedBorder,
+            activeTextColor = Color.WHITE,
+            isNight = isNight
+        )
+        styleBandBadge(
+            view = xBadgeView,
+            drawable = xBadgeDrawable,
+            text = "X $x",
+            active = x > 0 || xLive,
+            activeBgColor = activeAmberBg,
+            activeBorderColor = activeAmberBorder,
+            activeTextColor = Color.rgb(15, 23, 42),
+            isNight = isNight
+        )
+
+        if (mrcd > 0 || mrcdLive) {
             if (mrcdBadgeView.visibility != View.VISIBLE) mrcdBadgeView.visibility = View.VISIBLE
-            styleBandBadge(mrcdBadgeView, mrcdBadgeDrawable, "MRCD $mrcd", mrcd, Color.rgb(180, 83, 9), isNight)
+            styleBandBadge(
+                view = mrcdBadgeView,
+                drawable = mrcdBadgeDrawable,
+                text = "MRCD $mrcd",
+                active = true,
+                activeBgColor = activeAmberBg,
+                activeBorderColor = activeAmberBorder,
+                activeTextColor = Color.rgb(15, 23, 42),
+                isNight = isNight
+            )
         } else {
             if (mrcdBadgeView.visibility != View.GONE) mrcdBadgeView.visibility = View.GONE
             if (mrcdBadgeView.text != "MRCD 0") mrcdBadgeView.text = "MRCD 0"
@@ -849,25 +913,33 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         view: TextView,
         drawable: GradientDrawable,
         text: String,
-        count: Int,
+        active: Boolean,
         activeBgColor: Int,
+        activeBorderColor: Int,
+        activeTextColor: Int,
         isNight: Boolean
     ) {
         if (view.text != text) {
             view.text = text
         }
-        val stateTag = (if (count > 0) 2 else 0) or (if (isNight) 1 else 0)
+        val stateTag = (if (active) 2 else 0) or (if (isNight) 1 else 0)
         if (view.tag == stateTag) return
         view.tag = stateTag
-        if (count > 0) {
-            view.setTextColor(Color.WHITE)
+        val strokePx = dp(1f).coerceAtLeast(1)
+        if (active) {
+            view.setTextColor(activeTextColor)
             drawable.setColor(activeBgColor)
+            drawable.setStroke(strokePx, activeBorderColor)
         } else {
             view.setTextColor(
-                if (isNight) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
+                if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85) // #CBD5E1 at night
             )
             drawable.setColor(
-                if (isNight) Color.argb(120, 30, 41, 59) else Color.argb(160, 226, 232, 240)
+                if (isNight) Color.argb(185, 15, 23, 42) else Color.argb(215, 226, 232, 240)
+            )
+            drawable.setStroke(
+                strokePx,
+                if (isNight) Color.rgb(71, 85, 105) else Color.rgb(100, 116, 139) // #475569 1dp border
             )
         }
     }
