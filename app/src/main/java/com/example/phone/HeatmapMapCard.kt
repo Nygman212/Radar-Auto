@@ -5,26 +5,26 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.location.Location
 import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.Card
@@ -40,19 +40,27 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
 import com.example.auto.MapThemeResolver
 import com.example.db.AutoMuteZoneEntity
 import com.example.heatmap.AutoMuteIntelligenceEngine
@@ -61,13 +69,18 @@ import com.example.heatmap.HeatmapColorScheme
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.HeatmapSpatialCluster
 import com.example.heatmap.RadarHeatmapTileProvider
+import com.example.overlays.ProximityRingStyle
+import com.example.overlays.TomTomVectorLabelOverlay
+import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.service.MapsConfig
 import com.example.state.AlertEncounter
+import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.RadarBand
 import com.example.state.SabreHistoricalAlert
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LaserCrimson
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
@@ -75,13 +88,8 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
-import com.example.overlays.ProximityRingStyle
-import com.example.overlays.TomTomVectorLabelOverlay
-import com.example.overlays.ZoneLabelBadgeOverlay
-import com.example.state.LatLngPoint
 import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polygon
-import org.osmdroid.views.overlay.TilesOverlay
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -113,13 +121,15 @@ internal fun GroupedAlertHeatmapCard(
     useDarkMap: Boolean,
     viewTheme: MapViewTheme,
     onSpatialClusterTapped: (HeatmapSpatialCluster) -> Unit,
-    onSabreGroupTapped: (HeatmapAlertGroup) -> Unit
+    onSabreGroupTapped: (HeatmapAlertGroup) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val colors = RadarTheme.colors
     val hasTomTomKey = MapsConfig.hasConfiguredTomTomKey()
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    val density = context.resources.displayMetrics.density
+    var mapViewportPx by remember { mutableStateOf(IntSize.Zero) }
 
     val mapView = remember {
         val initialStack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
@@ -224,13 +234,29 @@ internal fun GroupedAlertHeatmapCard(
         colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
         shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(if (expanded) 440.dp else 300.dp)
+                .fillMaxSize()
                 .clipToBounds()
+                .onSizeChanged { size ->
+                    if (size.width > 0 && size.height > 0 && size != mapViewportPx) {
+                        mapViewportPx = size
+                        val w = size.width.toFloat()
+                        val h = size.height.toFloat()
+                        val exclusionRects = listOf(
+                            RectF(0f, 0f, (268f * density).coerceAtMost(w * 0.72f), 54f * density),
+                            RectF((w - 72f * density).coerceAtLeast(0f), 0f, w, 72f * density),
+                            RectF(0f, (h - 56f * density).coerceAtLeast(0f), (210f * density).coerceAtMost(w * 0.65f), h)
+                        )
+                        zoneBadgeOverlay.updateExclusionRects(exclusionRects)
+                        mapView.post {
+                            mapView.requestLayout()
+                            mapView.invalidate()
+                        }
+                    }
+                }
                 .testTag("heatmap_review_map")
         ) {
             AndroidView(
@@ -440,7 +466,7 @@ internal fun GroupedAlertHeatmapCard(
                         dirty = true
                     }
 
-                    // 5. High-contrast upright pill badges at center of each heatmap zone & geofence ring
+                    // 5. High-contrast upright pill badges pinned cleanly below count circles when visible
                     val vehiclePoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
                     val vehicleHeading = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
                     zoneBadgeOverlay.updateVehicleContext(
@@ -448,6 +474,9 @@ internal fun GroupedAlertHeatmapCard(
                         headingDeg = vehicleHeading,
                         avatarExclusionRadiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
                     )
+                    if (zoneBadgeOverlay.updateVerticalAnchorOffsetDp(if (showCountCircles) 30f else 0f)) {
+                        dirty = true
+                    }
                     (labelsTileOverlay as? TomTomVectorLabelOverlay)?.updateVehicleAvatarExclusion(
                         location = vehiclePoint,
                         radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
@@ -487,7 +516,7 @@ internal fun GroupedAlertHeatmapCard(
                     .clipToBounds()
             )
 
-            // Top-left status pill
+            // Top-left status pill (end clearance prevents collision with top-right 48dp recenter button on 360dp widths)
             val totalClusterCount = spatialClusters.size + sabreGroups.size
             Surface(
                 shape = RoundedCornerShape(10.dp),
@@ -495,7 +524,8 @@ internal fun GroupedAlertHeatmapCard(
                 border = BorderStroke(1.dp, colors.outline),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(10.dp)
+                    .padding(start = 10.dp, top = 10.dp, end = 68.dp, bottom = 10.dp)
+                    .testTag("heatmap_map_status_pill")
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -515,58 +545,93 @@ internal fun GroupedAlertHeatmapCard(
                             else -> "$totalClusterCount cluster(s) • Tap circle for signatures"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (hasTomTomKey) colors.textPrimary else RadarAmber
+                        color = if (hasTomTomKey) colors.textPrimary else RadarAmber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            // Top-right map action buttons (Expand + Recenter)
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            // Top-right recenter map button
+            Surface(
+                shape = CircleShape,
+                color = colors.canvas.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, colors.outline),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(10.dp)
+                    .size(48.dp)
             ) {
-                Surface(
-                    shape = CircleShape,
-                    color = colors.canvas.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, colors.outline),
-                    modifier = Modifier.size(48.dp)
+                IconButton(
+                    onClick = {
+                        val target = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
+                            ?: spatialClusters.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                            ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
+                        if (target != null) {
+                            mapView.controller.animateTo(target, 13.5, 350L)
+                        }
+                    },
+                    modifier = Modifier.testTag("recenter_heatmap_button")
                 ) {
-                    IconButton(
-                        onClick = { expanded = !expanded },
-                        modifier = Modifier.testTag("toggle_heatmap_expand_button")
-                    ) {
-                        Icon(
-                            imageVector = if (expanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                            contentDescription = if (expanded) "Collapse heatmap" else "Expand heatmap",
-                            tint = colors.accent
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.MyLocation,
+                        contentDescription = "Recenter heatmap",
+                        tint = SignalEmerald
+                    )
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = colors.canvas.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, colors.outline),
-                    modifier = Modifier.size(48.dp)
+            }
+
+            // Bottom-left compact thermal gradient legend (Low -> High)
+            val legendCd = stringResource(R.string.heatmap_legend_cd)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.canvas.copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(10.dp)
+                    .semantics(mergeDescendants = true) { contentDescription = legendCd }
+                    .testTag("heatmap_thermal_legend")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    IconButton(
-                        onClick = {
-                            val target = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
-                                ?: spatialClusters.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
-                                ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
-                            if (target != null) {
-                                mapView.controller.animateTo(target, 13.5, 350L)
-                            }
-                        },
-                        modifier = Modifier.testTag("recenter_heatmap_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MyLocation,
-                            contentDescription = "Recenter heatmap",
-                            tint = SignalEmerald
-                        )
-                    }
+                    Text(
+                        text = stringResource(R.string.heatmap_legend_low),
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(84.dp)
+                            .height(8.dp)
+                            .background(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        ElectricCyan,
+                                        SignalEmerald,
+                                        RadarAmber,
+                                        LaserCrimson
+                                    )
+                                ),
+                                shape = RoundedCornerShape(4.dp)
+                            )
+                    )
+                    Text(
+                        text = stringResource(R.string.heatmap_legend_high),
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }

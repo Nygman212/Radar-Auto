@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.car.app.connection.CarConnection
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -221,6 +222,7 @@ class RadarForegroundService : Service() {
     private lateinit var breadcrumbRepository: RouteBreadcrumbRepository
     private lateinit var trafficCameraRepository: TrafficCameraRepository
     private lateinit var radarDb: RadarAlertDatabase
+    private lateinit var vehicleProfileMonitor: VehicleProfileMonitor
 
     private val speedEnricher = LocationSpeedEnricher()
     private val tripTracker = TripSessionTracker()
@@ -242,6 +244,7 @@ class RadarForegroundService : Service() {
 
     @Volatile private var cachedAutoMuteZones: List<AutoMuteZoneEntity> = emptyList()
     @Volatile private var cachedLockoutRules: List<GeoLockoutRule> = emptyList()
+    private val lockoutCandidates = mutableListOf<LockoutEngine.LockoutCandidate>()
     @Volatile private var cachedEncounters: List<AlertEncounter> = emptyList()
     @Volatile private var cachedClusters: List<HeatMapCluster> = emptyList()
     @Volatile private var cachedGpsLossZones: List<GpsLossZone> = emptyList()
@@ -438,6 +441,11 @@ class RadarForegroundService : Service() {
         locationController.start()
         NavigatorHolder.initializeInBackground(application)
         pollingCoordinator.startAllLoops()
+        vehicleProfileMonitor = VehicleProfileMonitor(
+            context = this,
+            scope = serviceScope,
+            settingsStore = settingsStore
+        ).also { it.start() }
         if (isCarConnectionProviderAvailable(this)) {
             runCatching {
                 carConnection = CarConnection(this).also { conn ->
@@ -530,6 +538,23 @@ class RadarForegroundService : Service() {
                 }
             }
         }
+        serviceScope.launch {
+            var previouslyActive = RadarAppState.carSessionActive.value
+            RadarAppState.carSessionActive.collect { active ->
+                if (active && !previouslyActive) {
+                    vehicleProfileMonitor.refreshNow()
+                    if (RadarAppState.unidenConnectionState.value !is UnidenConnectionState.Connected) {
+                        bleManager.startSessionDiscoveryScan(
+                            preferredAddress = RadarAppState.settings.value.preferredR8Address,
+                            resetSessionConnectedFlag = true
+                        )
+                    }
+                } else if (!active && previouslyActive) {
+                    vehicleProfileMonitor.refreshNow()
+                }
+                previouslyActive = active
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -549,13 +574,18 @@ class RadarForegroundService : Service() {
             return START_NOT_STICKY
         }
         locationController.start()
+        vehicleProfileMonitor.refreshNow()
 
-        // Auto-connect to preferred/paired/nearby Uniden R8 if Bluetooth permissions are granted
+        // Ephemeral 6-second passive BLE detector discovery at session startup
         val connState = RadarAppState.unidenConnectionState.value
-        if ((connState is UnidenConnectionState.Disconnected || connState is UnidenConnectionState.PairingRequired) &&
-            bleManager.hasBluetoothPermissions()
+        if (connState !is UnidenConnectionState.Connected &&
+            connState !is UnidenConnectionState.Connecting &&
+            connState !is UnidenConnectionState.Scanning
         ) {
-            bleManager.autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address, scanIfUnpaired = true)
+            bleManager.startSessionDiscoveryScan(
+                preferredAddress = RadarAppState.settings.value.preferredR8Address,
+                resetSessionConnectedFlag = true
+            )
         }
 
         return START_NOT_STICKY
@@ -649,6 +679,12 @@ class RadarForegroundService : Service() {
                     scanIfUnpaired = true
                 )
             }
+            RadarCommand.StartSessionDetectorScan -> {
+                bleManager.startSessionDiscoveryScan(
+                    preferredAddress = RadarAppState.settings.value.preferredR8Address,
+                    resetSessionConnectedFlag = false
+                )
+            }
             RadarCommand.StartBleScan -> bleManager.startBleScan()
             RadarCommand.StopBleScan -> bleManager.stopBleScan()
             is RadarCommand.ConnectR8Device -> {
@@ -740,7 +776,11 @@ class RadarForegroundService : Service() {
                 }
             }
             RadarCommand.SilenceAudio -> audioManager.silenceRadarSpeech()
-            is RadarCommand.SpeakTts -> audioManager.speak(command.message, queueFlush = command.queueFlush)
+            is RadarCommand.SpeakTts -> audioManager.speak(
+                message = command.message,
+                queueFlush = command.queueFlush,
+                isThreatAlert = command.isThreatAlert
+            )
             is RadarCommand.PreviewBandTone -> {
                 audioManager.previewBandTone(command.band, command.isInstantOn)
             }
@@ -1011,8 +1051,9 @@ class RadarForegroundService : Service() {
                 if (!speedQuiet && !RadarAppState.isManualMuteActive(nowMs) && !RadarAppState.isInstantMuteActive(nowMs)) {
                     val recMph = (zoneState.recommendedExitSpeedMph ?: zoneState.speedLimitMph.toDouble()).toInt()
                     audioManager.speak(
-                        "Average speed zone, cruise at $recMph miles per hour.",
-                        queueFlush = false
+                        message = "Average speed zone, cruise at $recMph miles per hour.",
+                        queueFlush = false,
+                        isThreatAlert = true
                     )
                 }
             } else if (!zoneState.active) {
@@ -1338,7 +1379,7 @@ class RadarForegroundService : Service() {
                     }
                     append(".")
                 }
-                audioManager.speak(spoken, queueFlush = false)
+                audioManager.speak(spoken, queueFlush = false, isThreatAlert = true)
             }
             RadarAppState.appendLog("CAMERA", "$label $distLabel$limitSuffix$roadSuffix", isWarning = true)
         }
@@ -1661,6 +1702,33 @@ class RadarForegroundService : Service() {
         }
         serviceScope.launch(Dispatchers.IO) {
             alertDbRepository.recordRadarEncounter(encounter)
+            val currentSettings = RadarAppState.settings.value
+            if (currentSettings.autoLockoutsEnabled &&
+                LockoutEngine.isEligibleForAutoLockout(encounter.band)
+            ) {
+                val learnedRule = synchronized(lockoutCandidates) {
+                    LockoutEngine.recordCandidatePass(
+                        candidates = lockoutCandidates,
+                        lat = encounter.lat,
+                        lng = encounter.lng,
+                        band = encounter.band,
+                        frequencyGhz = encounter.frequencyGhz,
+                        bearingDeg = encounter.bearingDeg,
+                        roadName = encounter.roadName,
+                        sabreCorroborated = encounter.sabreCorroborated,
+                        existingRules = cachedLockoutRules,
+                        requiredPassCount = currentSettings.autoLockoutPassCount,
+                        nowMs = encounter.endedAtMs
+                    )
+                }
+                if (learnedRule != null) {
+                    alertDbRepository.saveGeoLockoutRule(learnedRule, AutoMuteOrigin.LIVE_LOCKOUT)
+                    RadarAppState.appendLog(
+                        "AUTO-LOCKOUT",
+                        "Auto-locked ${learnedRule.band.displayName} after ${learnedRule.passCount} consistent passes"
+                    )
+                }
+            }
             if (!encounter.aiTagged && !encounter.excludedWeakSignal) {
                 triggerAiEncounterTagging(forceAll = false)
             }
@@ -1686,8 +1754,11 @@ class RadarForegroundService : Service() {
         if (targets.isEmpty()) return
 
         RadarAppState.setTaggingEncounters(true)
+        RadarAppState.recordAiTriageAnalyzing(true)
+        val startedMs = SystemClock.elapsedRealtime()
         try {
             val results = RadarAiRepository.classifyAlertEncounters(targets, current)
+            RadarAppState.recordAiTriageResult(latencyMs = SystemClock.elapsedRealtime() - startedMs)
             val resultMap = results.associateBy { it.encounterId }
             val updated = targets.mapNotNull { enc ->
                 val res = resultMap[enc.id] ?: return@mapNotNull null
@@ -1703,6 +1774,10 @@ class RadarForegroundService : Service() {
                 RadarAppState.appendLog("AI TAG", "Tagged ${updated.size} radar encounter(s) on heat map")
             }
         } catch (err: Exception) {
+            RadarAppState.recordAiTriageResult(
+                latencyMs = SystemClock.elapsedRealtime() - startedMs,
+                errorMessage = err.localizedMessage ?: "offline"
+            )
             RadarAppState.appendLog("AI TAG", "AI class tagging skipped: ${err.localizedMessage ?: "offline"}")
         } finally {
             RadarAppState.setTaggingEncounters(false)
@@ -1887,6 +1962,9 @@ class RadarForegroundService : Service() {
         RadarAppState.updateActiveCameraAlert(null)
         NavigatorHolder.onSimulatedLocationListener = null
         locationController.stop()
+        if (::vehicleProfileMonitor.isInitialized) {
+            vehicleProfileMonitor.stop()
+        }
         runCatching { carConnection?.type?.removeObserver(carConnectionObserver) }
         carConnection = null
         commandCollectorJob?.cancel()

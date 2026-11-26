@@ -6,24 +6,33 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
@@ -32,15 +41,18 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Whatshot
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -51,16 +63,20 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +88,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
@@ -234,7 +251,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
+internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val colors = RadarTheme.colors
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -245,6 +262,18 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
     val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route
+    var showMoreSheet by rememberSaveable { mutableStateOf(false) }
+
+    val openDiagnostics: () -> Unit = {
+        navController.navigate(ROUTE_DIAGNOSTICS) {
+            launchSingleTop = true
+        }
+    }
+    val openCopilot: () -> Unit = {
+        navController.navigate(ROUTE_COPILOT) {
+            launchSingleTop = true
+        }
+    }
 
     LaunchedEffect(commandFeedback?.id) {
         val fb = commandFeedback ?: return@LaunchedEffect
@@ -274,6 +303,20 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     ) {
         val isExpanded = maxWidth >= 600.dp
 
+        LaunchedEffect(isExpanded) {
+            if (isExpanded && showMoreSheet) {
+                showMoreSheet = false
+            }
+        }
+
+        val compactPrimaryTabs = remember {
+            listOf(HudTab.COCKPIT, HudTab.NAVIGATE, HudTab.HEATMAP, HudTab.SETTINGS)
+        }
+        val isMoreDestinationActive = currentRoute == HudTab.PERFORMANCE.route ||
+            currentRoute == HudTab.DEVICES.route ||
+            currentRoute == ROUTE_COPILOT ||
+            currentRoute == ROUTE_DIAGNOSTICS
+
         Scaffold(
             containerColor = Color.Transparent,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -294,26 +337,38 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             },
             bottomBar = {
                 if (!isExpanded) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("compact_bottom_navigation_bar")
+                    ) {
                         HorizontalDivider(thickness = 1.dp, color = colors.divider)
                         NavigationBar(
                             containerColor = colors.chromeSurface,
                             tonalElevation = 0.dp
                         ) {
-                            HudTab.entries.forEach { tab ->
-                                val selected = currentRoute == tab.route
+                            compactPrimaryTabs.forEach { tab ->
+                                val selected = currentRoute == tab.route && !showMoreSheet
+                                val compactLabelRes = if (tab == HudTab.NAVIGATE) {
+                                    R.string.nav_map
+                                } else {
+                                    tab.labelRes
+                                }
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { navigateToTab(navController, tab.route) },
+                                    onClick = {
+                                        showMoreSheet = false
+                                        navigateToTab(navController, tab.route)
+                                    },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = stringResource(tab.labelRes)
+                                            contentDescription = stringResource(compactLabelRes)
                                         )
                                     },
                                     label = {
                                         Text(
-                                            text = stringResource(tab.labelRes),
+                                            text = stringResource(compactLabelRes),
                                             maxLines = 1,
                                             softWrap = false,
                                             style = MaterialTheme.typography.labelSmall
@@ -329,6 +384,33 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                     modifier = Modifier.testTag(tab.testTag)
                                 )
                             }
+                            val moreSelected = showMoreSheet || isMoreDestinationActive
+                            NavigationBarItem(
+                                selected = moreSelected,
+                                onClick = { showMoreSheet = true },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (moreSelected) Icons.Filled.MoreHoriz else Icons.Outlined.MoreHoriz,
+                                        contentDescription = stringResource(R.string.nav_more)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = stringResource(R.string.nav_more),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = colors.onAccentContainer,
+                                    selectedTextColor = colors.onAccentContainer,
+                                    indicatorColor = colors.accentContainer,
+                                    unselectedIconColor = colors.textSecondary,
+                                    unselectedTextColor = colors.textSecondary
+                                ),
+                                modifier = Modifier.testTag("tab_more")
+                            )
                         }
                     }
                 }
@@ -464,17 +546,6 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     )
                 }
 
-                val openDiagnostics = {
-                    navController.navigate(ROUTE_DIAGNOSTICS) {
-                        launchSingleTop = true
-                    }
-                }
-                val openCopilot = {
-                    navController.navigate(ROUTE_COPILOT) {
-                        launchSingleTop = true
-                    }
-                }
-
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -566,6 +637,164 @@ private fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     }
                 }
             }
+        }
+
+        if (showMoreSheet && !isExpanded) {
+            CompactMoreToolsSheet(
+                currentRoute = currentRoute,
+                onSelectPerformance = {
+                    showMoreSheet = false
+                    navigateToTab(navController, HudTab.PERFORMANCE.route)
+                },
+                onSelectDevices = {
+                    showMoreSheet = false
+                    navigateToTab(navController, HudTab.DEVICES.route)
+                },
+                onSelectCopilot = {
+                    showMoreSheet = false
+                    openCopilot()
+                },
+                onSelectDiagnostics = {
+                    showMoreSheet = false
+                    openDiagnostics()
+                },
+                onDismiss = { showMoreSheet = false }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CompactMoreToolsSheet(
+    currentRoute: String,
+    onSelectPerformance: () -> Unit,
+    onSelectDevices: () -> Unit,
+    onSelectCopilot: () -> Unit,
+    onSelectDiagnostics: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.card,
+        contentColor = colors.textPrimary,
+        modifier = Modifier.testTag("compact_more_tools_sheet")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.more_menu_title),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = colors.textPrimary,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+
+            CompactMoreMenuRow(
+                icon = Icons.Filled.Speed,
+                title = stringResource(R.string.nav_performance),
+                subtitle = stringResource(R.string.more_menu_perf_desc),
+                selected = currentRoute == HudTab.PERFORMANCE.route,
+                onClick = onSelectPerformance,
+                testTag = "more_sheet_perf"
+            )
+            CompactMoreMenuRow(
+                icon = Icons.Filled.Bluetooth,
+                title = stringResource(R.string.nav_devices),
+                subtitle = stringResource(R.string.more_menu_devices_desc),
+                selected = currentRoute == HudTab.DEVICES.route,
+                onClick = onSelectDevices,
+                testTag = "more_sheet_devices"
+            )
+            CompactMoreMenuRow(
+                icon = Icons.Filled.AutoAwesome,
+                title = stringResource(R.string.nav_copilot),
+                subtitle = stringResource(R.string.more_menu_copilot_desc),
+                selected = currentRoute == ROUTE_COPILOT,
+                onClick = onSelectCopilot,
+                testTag = "more_sheet_copilot"
+            )
+            CompactMoreMenuRow(
+                icon = Icons.Filled.Terminal,
+                title = stringResource(R.string.nav_diagnostics),
+                subtitle = stringResource(R.string.more_menu_diagnostics_desc),
+                selected = currentRoute == ROUTE_DIAGNOSTICS,
+                onClick = onSelectDiagnostics,
+                testTag = "more_sheet_diagnostics"
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun CompactMoreMenuRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) colors.accentContainer else colors.cardElevated,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) colors.accent else colors.outline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) colors.onAccentContainer else colors.accent,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) colors.onAccentContainer else colors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selected) colors.onAccentContainer.copy(alpha = 0.85f) else colors.textSecondary,
+                    maxLines = 1
+                )
+            }
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = null,
+                tint = if (selected) colors.onAccentContainer else colors.textMuted,
+                modifier = Modifier.size(20.dp)
+            )
         }
     }
 }

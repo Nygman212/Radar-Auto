@@ -534,6 +534,15 @@ object NavigatorHolder {
             freeFlowSeconds = plan.noTrafficDurationSeconds,
             reportedDelaySeconds = plan.trafficDelaySeconds
         )
+        val initialNextStep = cleanedPlan.steps.getOrNull(1)?.let { second ->
+            com.example.state.NextNavStepPreview(
+                instruction = second.instruction,
+                roadName = second.roadName,
+                distanceMeters = second.distanceMeters,
+                maneuverDirection = second.maneuverDirection,
+                exitNumber = second.exitNumber
+            )
+        }
         RadarAppState.updateNavStepPreview(
             NavStepPreview(
                 instruction = upcoming?.instruction ?: "Proceed toward ${plan.destination.name}",
@@ -550,7 +559,8 @@ object NavigatorHolder {
                 stepInitialDistanceMeters = currentStepInitialDistanceMeters,
                 laneGuidance = initialLanes,
                 exitNumber = upcoming?.exitNumber,
-                isHighwayRoad = initialIsHighway
+                isHighwayRoad = initialIsHighway,
+                nextStep = initialNextStep
             )
         )
     }
@@ -981,6 +991,15 @@ object NavigatorHolder {
             distanceToStepMeters = stepDist,
             isHighway = isHighway
         )
+        val previewNextStep = steps.getOrNull(idx + 1)?.let { following ->
+            com.example.state.NextNavStepPreview(
+                instruction = following.instruction,
+                roadName = following.roadName,
+                distanceMeters = following.distanceMeters,
+                maneuverDirection = following.maneuverDirection,
+                exitNumber = following.exitNumber
+            )
+        }
         RadarAppState.updateNavStepPreview(
             NavStepPreview(
                 instruction = currentStep.instruction,
@@ -997,7 +1016,8 @@ object NavigatorHolder {
                 stepInitialDistanceMeters = currentStepInitialDistanceMeters,
                 laneGuidance = activeLanes,
                 exitNumber = currentStep.exitNumber,
-                isHighwayRoad = isHighway
+                isHighwayRoad = isHighway,
+                nextStep = previewNextStep
             )
         )
 

@@ -97,6 +97,9 @@ class ZoneLabelBadgeOverlay(
     @Volatile
     private var avatarExclusionRadiusDp: Float = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
 
+    @Volatile
+    private var verticalAnchorOffsetDp: Float = 0f
+
     private val screenPt = Point()
     private val avatarScreenPt = Point()
     private val occupiedRects = ArrayList<RectF>(MAX_ONSCREEN_BADGES + 4)
@@ -144,6 +147,22 @@ class ZoneLabelBadgeOverlay(
     }
 
     fun currentExclusionRects(): List<RectF> = exclusionRects
+
+    /**
+     * Offsets drawn pills vertically (in dp) relative to each badge's geo-coordinate anchor.
+     * On the Alert Heatmap when cluster count circles are visible, pinning pills cleanly below
+     * the circle prevents count badges (e.g. "2") from overlapping MRCD or LOCKOUT pills.
+     */
+    fun updateVerticalAnchorOffsetDp(offsetDp: Float): Boolean {
+        val sanitized = if (offsetDp.isFinite()) offsetDp else 0f
+        if (verticalAnchorOffsetDp == sanitized) return false
+        verticalAnchorOffsetDp = sanitized
+        return true
+    }
+
+    fun currentVerticalAnchorOffsetDp(): Float = verticalAnchorOffsetDp
+
+    internal fun lastDrawnBadgeBounds(): List<RectF> = occupiedRects.map { RectF(it) }
 
     /**
      * Updates the live vehicle location/heading/route context so zone pills:
@@ -207,8 +226,8 @@ class ZoneLabelBadgeOverlay(
             }
             projection.toPixels(GeoPoint(badge.lat, badge.lng), screenPt)
             val cx = screenPt.x.toFloat()
-            val cy = screenPt.y.toFloat()
-            if (cx < -margin || cx > viewW + margin || cy < -margin || cy > viewH + margin) {
+            val baseCy = screenPt.y.toFloat() + (verticalAnchorOffsetDp * density)
+            if (cx < -margin || cx > viewW + margin || baseCy < -margin || baseCy > viewH + margin) {
                 continue
             }
 
@@ -221,31 +240,41 @@ class ZoneLabelBadgeOverlay(
             val halfW = pillW * 0.5f
             val halfH = pillH * 0.5f
 
-            val pillBounds = RectF(
-                cx - halfW,
-                cy - halfH,
-                cx + halfW,
-                cy + halfH
-            )
-            if (overlapsAnyRect(hudExclusions, pillBounds)) continue
-            if (hasAvatarExclusion && TomTomVectorLabelOverlay.rectIntersectsCircle(
-                    rect = pillBounds,
-                    cx = avatarScreenPt.x.toFloat(),
-                    cy = avatarScreenPt.y.toFloat(),
-                    radiusPx = avatarRadiusPx
+            // Try primary position cleanly below count circle; if co-located with another pill
+            // (e.g. MRCD + LOCKOUT at same cluster), step down one row so both stay legible.
+            val candidateYs = floatArrayOf(baseCy, baseCy + pillH + collisionPad)
+            var resolvedCy: Float? = null
+            var resolvedCheckRect: RectF? = null
+            for (candY in candidateYs) {
+                val pillBounds = RectF(
+                    cx - halfW,
+                    candY - halfH,
+                    cx + halfW,
+                    candY + halfH
                 )
-            ) {
-                continue
+                if (overlapsAnyRect(hudExclusions, pillBounds)) continue
+                if (hasAvatarExclusion && TomTomVectorLabelOverlay.rectIntersectsCircle(
+                        rect = pillBounds,
+                        cx = avatarScreenPt.x.toFloat(),
+                        cy = avatarScreenPt.y.toFloat(),
+                        radiusPx = avatarRadiusPx
+                    )
+                ) {
+                    continue
+                }
+                val checkRect = RectF(
+                    cx - halfW - collisionPad,
+                    candY - halfH - collisionPad,
+                    cx + halfW + collisionPad,
+                    candY + halfH + collisionPad
+                )
+                if (overlapsAny(checkRect)) continue
+                resolvedCy = candY
+                resolvedCheckRect = checkRect
+                break
             }
-
-            val checkRect = RectF(
-                cx - halfW - collisionPad,
-                cy - halfH - collisionPad,
-                cx + halfW + collisionPad,
-                cy + halfH + collisionPad
-            )
-            if (overlapsAny(checkRect)) continue
-            occupiedRects.add(checkRect)
+            val cy = resolvedCy ?: continue
+            occupiedRects.add(resolvedCheckRect ?: continue)
 
             canvas.save()
             canvas.translate(cx, cy)

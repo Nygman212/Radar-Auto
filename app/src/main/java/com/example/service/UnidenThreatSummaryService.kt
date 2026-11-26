@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import com.example.ai.RadarAiRepository
 import com.example.ai.ensureAppCheckInitialized
@@ -105,6 +106,8 @@ class UnidenThreatSummaryService : Service() {
     private suspend fun executeThreatSummary(speakResult: Boolean, autoTriggered: Boolean) {
         val records = snapshotTelemetryRecords()
         RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Analyzing(records.size))
+        RadarAppState.recordAiTriageAnalyzing(true)
+        val startedMs = SystemClock.elapsedRealtime()
 
         try {
             ensureAppCheckInitialized(applicationContext)
@@ -115,7 +118,8 @@ class UnidenThreatSummaryService : Service() {
                     currentSpeedMph = RadarAppState.currentSpeedMph.value
                 )
             }
-
+            val elapsedMs = SystemClock.elapsedRealtime() - startedMs
+            RadarAppState.recordAiTriageResult(latencyMs = elapsedMs)
             RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Ready(summary))
             val tagPrefix = if (autoTriggered) "Auto R8 AI" else "R8 AI"
             RadarAppState.appendLog(
@@ -130,13 +134,22 @@ class UnidenThreatSummaryService : Service() {
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Gemini R8 threat summary timed out", e)
             val msg = "Threat summary timed out after 45 seconds."
+            RadarAppState.recordAiTriageResult(
+                latencyMs = SystemClock.elapsedRealtime() - startedMs,
+                errorMessage = "Timeout"
+            )
             RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Error(msg))
             RadarAppState.appendLog("R8 AI", msg, isWarning = true)
         } catch (e: CancellationException) {
+            RadarAppState.recordAiTriageAnalyzing(false)
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini R8 threat summary failed", e)
             val msg = formatAiErrorMessage(e, "Unable to summarize Uniden R8 telemetry.")
+            RadarAppState.recordAiTriageResult(
+                latencyMs = SystemClock.elapsedRealtime() - startedMs,
+                errorMessage = msg
+            )
             RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Error(msg))
             RadarAppState.appendLog("R8 AI", msg, isWarning = true)
         }
@@ -151,7 +164,7 @@ class UnidenThreatSummaryService : Service() {
 
     private suspend fun speakSummaryText(spokenText: String, queueFlush: Boolean) {
         if (RadarAppState.serviceRunning.value) {
-            RadarAppState.requestSpeakTts(spokenText, queueFlush)
+            RadarAppState.requestSpeakTts(spokenText, queueFlush, isThreatAlert = true)
             return
         }
 
@@ -160,7 +173,7 @@ class UnidenThreatSummaryService : Service() {
         }
         withTimeoutOrNull(TTS_WAIT_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
-                audio.speak(spokenText, queueFlush = queueFlush) {
+                audio.speak(spokenText, queueFlush = queueFlush, isThreatAlert = true) {
                     if (cont.isActive) {
                         cont.resume(Unit)
                     }

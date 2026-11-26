@@ -44,6 +44,26 @@ object RadarAppState {
     private val _unidenConnectionState = MutableStateFlow<UnidenConnectionState>(UnidenConnectionState.Disconnected)
     val unidenConnectionState: StateFlow<UnidenConnectionState> = _unidenConnectionState.asStateFlow()
 
+    private val _detectorSessionMode = MutableStateFlow(DetectorSessionMode.STANDALONE_GPS)
+    val detectorSessionMode: StateFlow<DetectorSessionMode> = _detectorSessionMode.asStateFlow()
+
+    private val _wasDetectorConnectedThisSession = MutableStateFlow(false)
+    val wasDetectorConnectedThisSession: StateFlow<Boolean> = _wasDetectorConnectedThisSession.asStateFlow()
+
+    private val _vehicleProfiles = MutableStateFlow(
+        VehicleProfileClassifier.ensureBaseProfiles(emptyMap())
+    )
+    val vehicleProfiles: StateFlow<Map<String, VehicleProfile>> = _vehicleProfiles.asStateFlow()
+
+    private val _activeVehicleProfile = MutableStateFlow(VehicleProfile.defaultStandalone())
+    val activeVehicleProfile: StateFlow<VehicleProfile> = _activeVehicleProfile.asStateFlow()
+
+    private val _connectedVehicleIdentity = MutableStateFlow<VehicleIdentity?>(null)
+    val connectedVehicleIdentity: StateFlow<VehicleIdentity?> = _connectedVehicleIdentity.asStateFlow()
+
+    private val _carHardwareModelInfo = MutableStateFlow<VehicleIdentity?>(null)
+    val carHardwareModelInfo: StateFlow<VehicleIdentity?> = _carHardwareModelInfo.asStateFlow()
+
     private val _activeRadarAlert = MutableStateFlow<UnidenAlert?>(null)
     val activeRadarAlert: StateFlow<UnidenAlert?> = _activeRadarAlert.asStateFlow()
 
@@ -240,6 +260,12 @@ object RadarAppState {
     private val _r8ThreatSummaryState = MutableStateFlow<ThreatSummaryStatus>(ThreatSummaryStatus.Idle)
     val r8ThreatSummaryState: StateFlow<ThreatSummaryStatus> = _r8ThreatSummaryState.asStateFlow()
 
+    private val _tomTomApiHealth = MutableStateFlow(TomTomApiHealthState())
+    val tomTomApiHealth: StateFlow<TomTomApiHealthState> = _tomTomApiHealth.asStateFlow()
+
+    private val _aiTriageHealth = MutableStateFlow(AiTriageHealthState())
+    val aiTriageHealth: StateFlow<AiTriageHealthState> = _aiTriageHealth.asStateFlow()
+
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
     val recentDestinations: StateFlow<List<RouteDestination>> = _recentDestinations.asStateFlow()
 
@@ -293,6 +319,9 @@ object RadarAppState {
 
     private val _activeBogeyCount = MutableStateFlow(0)
     val activeBogeyCount: StateFlow<Int> = _activeBogeyCount.asStateFlow()
+
+    private val _activeTrackedBogeys = MutableStateFlow<List<TrackedBogey>>(emptyList())
+    val activeTrackedBogeys: StateFlow<List<TrackedBogey>> = _activeTrackedBogeys.asStateFlow()
 
     private val _activeInstantOn = MutableStateFlow(false)
     val activeInstantOn: StateFlow<Boolean> = _activeInstantOn.asStateFlow()
@@ -552,9 +581,13 @@ object RadarAppState {
 
     fun dispatch(command: RadarCommand): Boolean = _commands.tryEmit(command)
 
-    fun requestSpeakTts(message: String, queueFlush: Boolean = false) {
+    fun requestSpeakTts(
+        message: String,
+        queueFlush: Boolean = false,
+        isThreatAlert: Boolean = false
+    ) {
         if (message.isNotBlank()) {
-            dispatch(RadarCommand.SpeakTts(message, queueFlush))
+            dispatch(RadarCommand.SpeakTts(message, queueFlush, isThreatAlert))
         }
     }
 
@@ -797,14 +830,79 @@ object RadarAppState {
         _unidenConnectionState.value = state
         _unidenConnectionStateLiveData.setOrPost(state)
         if (state is UnidenConnectionState.Connected) {
+            _wasDetectorConnectedThisSession.value = true
+            _detectorSessionMode.value = DetectorSessionMode.R8_ACTIVE
             if (!manualMuteLatched || state.isMuted) {
                 setMutedInternal(state.isMuted)
             }
+        } else if (state is UnidenConnectionState.Scanning) {
+            _detectorSessionMode.value = DetectorSessionMode.SCANNING
         } else if (state is UnidenConnectionState.Disconnected) {
             _activeRadarAlert.value = null
             _activeRadarAlertLiveData.setOrPost(null)
             resetBandDashboardState()
             resetTelemetryStats()
+            if (_detectorSessionMode.value != DetectorSessionMode.SCANNING) {
+                _detectorSessionMode.value = DetectorSessionMode.STANDALONE_GPS
+            }
+        }
+    }
+
+    fun updateDetectorSessionMode(mode: DetectorSessionMode) {
+        _detectorSessionMode.value = mode
+    }
+
+    fun setWasDetectorConnectedThisSession(connected: Boolean) {
+        _wasDetectorConnectedThisSession.value = connected
+    }
+
+    fun updateVehicleProfiles(profiles: Map<String, VehicleProfile>) {
+        val ensured = VehicleProfileClassifier.ensureBaseProfiles(profiles)
+        _vehicleProfiles.value = ensured
+        val activeId = _activeVehicleProfile.value.id
+        ensured[activeId]?.let { refreshed ->
+            if (refreshed != _activeVehicleProfile.value) {
+                applyActiveVehicleProfile(refreshed)
+            }
+        }
+    }
+
+    fun updateConnectedVehicleIdentity(identity: VehicleIdentity?) {
+        _connectedVehicleIdentity.value = identity?.takeIf { it.hasVehicleSignal }
+    }
+
+    fun updateCarHardwareModelInfo(make: String?, model: String?, year: Int?) {
+        val cleanMake = make?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanModel = model?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanYear = year?.takeIf { it > 1990 }
+        val info = if (cleanMake != null || cleanModel != null || cleanYear != null) {
+            VehicleIdentity(
+                carMake = cleanMake,
+                carModel = cleanModel,
+                carYear = cleanYear
+            )
+        } else {
+            null
+        }
+        if (_carHardwareModelInfo.value != info) {
+            _carHardwareModelInfo.value = info
+        }
+    }
+
+    fun applyActiveVehicleProfile(profile: VehicleProfile) {
+        val normalized = profile.copy(
+            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle)
+        )
+        _activeVehicleProfile.value = normalized
+        val cur = _settings.value
+        val projected = cur.copy(
+            vehicleAvatarModel = normalized.avatarModel,
+            vehiclePaintColor = normalized.paintColor,
+            vehicleStripeStyle = normalized.effectiveStripeStyle,
+            clusterTelemetryMode = normalized.clusterTelemetryMode
+        )
+        if (projected != cur) {
+            updateSettings(projected)
         }
     }
 
@@ -902,6 +1000,43 @@ object RadarAppState {
             val updated = _bandDashboardState.value.copy(bogeyCount = bogeys)
             _bandDashboardState.value = updated
             _bandDashboardStateLiveData.setOrPost(updated)
+        }
+    }
+
+    @Synchronized
+    fun upsertTrackedBogey(
+        bogey: TrackedBogey,
+        nowMs: Long = bogey.lastSeenMs,
+        ttlMs: Long = 6_000L
+    ) {
+        val cutoff = nowMs - ttlMs
+        val byKey = LinkedHashMap<String, TrackedBogey>()
+        for (existing in _activeTrackedBogeys.value) {
+            if (existing.lastSeenMs >= cutoff) {
+                byKey[existing.key] = existing
+            }
+        }
+        byKey[bogey.key] = bogey.copy(lastSeenMs = nowMs)
+        _activeTrackedBogeys.value = byKey.values
+            .sortedWith(
+                compareBy<TrackedBogey> { it.status.sortPriority }
+                    .thenByDescending { it.signalBars }
+                    .thenByDescending { it.lastSeenMs }
+            )
+            .take(8)
+    }
+
+    @Synchronized
+    fun pruneTrackedBogeys(
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = 6_000L
+    ) {
+        val current = _activeTrackedBogeys.value
+        if (current.isEmpty()) return
+        val cutoff = nowMs - ttlMs
+        val remaining = current.filter { it.lastSeenMs >= cutoff }
+        if (remaining.size != current.size) {
+            _activeTrackedBogeys.value = remaining
         }
     }
 
@@ -1190,6 +1325,58 @@ object RadarAppState {
     fun updateR8ThreatSummary(status: ThreatSummaryStatus) {
         _r8ThreatSummaryState.value = status
         _r8ThreatSummaryLiveData.setOrPost(status)
+    }
+
+    fun recordTomTomApiResult(
+        httpCode: Int? = null,
+        latencyMs: Long? = null,
+        missingKey: Boolean = false,
+        networkError: Boolean = false,
+        endpoint: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val status = when {
+            missingKey || httpCode == 401 || httpCode == 403 -> TomTomHealthStatus.KEY_ERROR
+            httpCode == 429 -> TomTomHealthStatus.RATE_LIMIT
+            networkError || (httpCode != null && httpCode !in 200..299) -> TomTomHealthStatus.NETWORK_ERROR
+            else -> TomTomHealthStatus.OK
+        }
+        _tomTomApiHealth.value = TomTomApiHealthState(
+            status = status,
+            lastHttpCode = httpCode,
+            lastLatencyMs = latencyMs?.coerceAtLeast(0L),
+            lastUpdatedAtMs = nowMs,
+            lastEndpoint = endpoint
+        )
+    }
+
+    fun recordAiTriageAnalyzing(analyzing: Boolean) {
+        _aiTriageHealth.update { current ->
+            current.copy(isAnalyzing = analyzing)
+        }
+    }
+
+    fun recordAiTriageResult(
+        latencyMs: Long,
+        errorMessage: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        _aiTriageHealth.update { current ->
+            if (errorMessage == null) {
+                current.copy(
+                    isAnalyzing = false,
+                    lastLatencyMs = latencyMs.coerceAtLeast(0L),
+                    lastError = null,
+                    lastSuccessAtMs = nowMs
+                )
+            } else {
+                current.copy(
+                    isAnalyzing = false,
+                    lastLatencyMs = latencyMs.coerceAtLeast(0L),
+                    lastError = errorMessage
+                )
+            }
+        }
     }
 
     fun updatePairedDevices(devices: List<PairedBtDevice>) {
@@ -1681,6 +1868,10 @@ object RadarAppState {
         dispatch(RadarCommand.StartBleScan)
     }
 
+    fun startSessionDetectorScan() {
+        dispatch(RadarCommand.StartSessionDetectorScan)
+    }
+
     fun stopBleScan() {
         dispatch(RadarCommand.StopBleScan)
     }
@@ -1873,7 +2064,7 @@ object RadarAppState {
             ?: _activeDestination.value?.name
             ?: tripSnapshot.destinationName
 
-        if (arrivedAtDestination) {
+        if (arrivedAtDestination && _settings.value.arrivalDebriefDurationSec > 0) {
             val rawCompletedRoute = if (tripSnapshot.completedRoutePoints.size >= 2) {
                 tripSnapshot.completedRoutePoints
             } else {
@@ -1993,6 +2184,7 @@ object RadarAppState {
         _activeThreatEvent.setOrPost(null)
         _activeAlertSuppressionReason.value = null
         _activeBogeyCount.value = 0
+        _activeTrackedBogeys.value = emptyList()
         _activeInstantOn.value = false
         _lastR8CommandFeedback.value = null
         _shouldExitApp.value = false

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ReportProblem
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.ThumbDown
@@ -96,14 +97,18 @@ internal fun RouteAndTripCombinedCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(18.dp)
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cockpit_route_trip_card")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Dedicated non-truncated section title + action button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -112,62 +117,87 @@ internal fun RouteAndTripCombinedCard(
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Surface(
-                        shape = CircleShape,
+                        shape = RoundedCornerShape(10.dp),
                         color = tc.accentContainer,
-                        modifier = Modifier.size(42.dp)
+                        modifier = Modifier.size(30.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = if (destinationName != null) Icons.Default.Navigation else Icons.Default.DirectionsCar,
+                                imageVector = Icons.Default.Route,
                                 contentDescription = null,
-                                tint = tc.onAccentContainer
+                                tint = tc.onAccentContainer,
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
-                    Column {
-                        Text(
-                            text = destinationName ?: "Cruise Mode Active",
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val subtitle = when {
-                            instruction != null && distanceMeters != null ->
-                                "${formatMetersShort(distanceMeters)} • $instruction"
-                            destinationName != null -> "Calculating TurnByTurn route..."
-                            else -> "Monitoring ahead cone without active destination"
-                        }
-                        Text(
-                            text = if (!roadName.isNullOrBlank()) "$subtitle ($roadName)" else subtitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tc.textSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = stringResource(R.string.cockpit_route_trip_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tc.textPrimary,
+                        maxLines = 2
+                    )
                 }
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
                 if (destinationName != null) {
                     OutlinedButton(
                         onClick = onStopGuidance,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("stop_guidance_button")
                     ) {
-                        Text("Stop")
+                        Text("Stop", maxLines = 1, softWrap = false)
                     }
                 } else {
                     FilledTonalButton(
                         onClick = onOpenRoute,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("open_route_button")
                     ) {
-                        Text("Route")
+                        Text("Route", maxLines = 1, softWrap = false)
                     }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (destinationName != null) Icons.Default.Navigation else Icons.Default.DirectionsCar,
+                    contentDescription = null,
+                    tint = tc.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = destinationName ?: "Cruise Mode Active",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tc.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val subtitle = when {
+                        instruction != null && distanceMeters != null ->
+                            "${formatMetersShort(distanceMeters)} • $instruction"
+                        destinationName != null -> "Calculating turn-by-turn route..."
+                        else -> "Monitoring ahead cone without active destination"
+                    }
+                    Text(
+                        text = if (!roadName.isNullOrBlank()) "$subtitle ($roadName)" else subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tc.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -185,7 +215,7 @@ internal fun RouteAndTripCombinedCard(
                     modifier = Modifier.weight(1f)
                 )
                 VerticalDivider(
-                    modifier = Modifier.height(34.dp),
+                    modifier = Modifier.height(38.dp),
                     thickness = 1.dp,
                     color = tc.divider
                 )
@@ -195,13 +225,14 @@ internal fun RouteAndTripCombinedCard(
                     modifier = Modifier.weight(1f)
                 )
                 VerticalDivider(
-                    modifier = Modifier.height(34.dp),
+                    modifier = Modifier.height(38.dp),
                     thickness = 1.dp,
                     color = tc.divider
                 )
                 TripStatColumn(
                     label = "ALERTS",
-                    value = "${trip.totalAlerts} (${trip.radarAlertsCount} R8)",
+                    value = "${trip.totalAlerts}",
+                    subValue = "${trip.radarAlertsCount} R8",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -265,32 +296,44 @@ internal fun RouteAndTripCombinedCard(
 private fun TripStatColumn(
     label: String,
     value: String,
+    subValue: String? = null,
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
     Column(
-        modifier = modifier.padding(horizontal = 6.dp),
+        modifier = modifier.padding(horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
+            fontSize = 10.sp,
             color = tc.textMuted,
             maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis
+            softWrap = false
         )
         Text(
             text = value,
             fontFamily = MonoFontFamily,
             fontWeight = FontWeight.Bold,
             style = MaterialTheme.typography.titleSmall,
+            fontSize = 13.sp,
             color = tc.accent,
             maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis
+            softWrap = false
         )
+        if (!subValue.isNullOrBlank()) {
+            Text(
+                text = subValue,
+                fontFamily = MonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = tc.textSecondary,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }
 
@@ -691,23 +734,43 @@ internal fun AheadHeaderRow(
 ) {
     val tc = RadarTheme.colors
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cockpit_ahead_header_row"),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = "${stringResource(R.string.ahead_alerts_title)} ($count)",
-                style = MaterialTheme.typography.titleLarge
-            )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.ahead_alerts_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                SolidStatusBadge(
+                    text = "$count",
+                    containerColor = if (count > 0) tc.warningBg else tc.cardElevated,
+                    contentColor = if (count > 0) tc.onWarning else tc.textSecondary
+                )
+            }
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = tc.accentContainer
             ) {
                 Text(
-                    text = filterMode.label.uppercase(),
+                    text = filterMode.label.uppercase(Locale.US),
                     style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
                     color = tc.onAccentContainer,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }

@@ -34,6 +34,7 @@ class SettingsStore(private val context: Context) {
         val MAP_HEADING_UP = booleanPreferencesKey("map_heading_up")
         val AUTO_AI_R8_THREAT_SUMMARY = booleanPreferencesKey("auto_ai_r8_threat_summary")
         val AUTO_LOCKOUTS_ENABLED = booleanPreferencesKey("auto_lockouts_enabled")
+        val AUTO_LOCKOUT_PASS_COUNT = intPreferencesKey("auto_lockout_pass_count")
         val LOW_SPEED_QUIET_MPH = intPreferencesKey("low_speed_quiet_mph")
         val QUIET_BELOW_SPEED_LIMIT = booleanPreferencesKey("quiet_below_speed_limit")
         val SHOW_HEATMAP_LAYER = booleanPreferencesKey("show_heatmap_layer")
@@ -51,6 +52,8 @@ class SettingsStore(private val context: Context) {
         val ALERT_TONES_ENABLED = booleanPreferencesKey("alert_tones_enabled")
         val GEIGER_TICKS_ENABLED = booleanPreferencesKey("geiger_ticks_enabled")
         val BSM_FILTER_ENABLED = booleanPreferencesKey("bsm_filter_enabled")
+        val BSM_SUPPRESSION_THRESHOLD = intPreferencesKey("bsm_suppression_threshold")
+        val ENABLED_BSM_MANUFACTURERS = stringPreferencesKey("enabled_bsm_manufacturers")
         val AUTO_R8_MODE_ENABLED = booleanPreferencesKey("auto_r8_mode_enabled")
         val CITY_MAX_MPH = intPreferencesKey("city_max_mph")
         val HIGHWAY_MIN_MPH = intPreferencesKey("highway_min_mph")
@@ -60,8 +63,13 @@ class SettingsStore(private val context: Context) {
         val SPEED_AUTO_ZOOM_ENABLED = booleanPreferencesKey("speed_auto_zoom_enabled")
         val SPEED_THRESHOLD_SUPPRESSION_ENABLED = booleanPreferencesKey("speed_threshold_suppression_enabled")
         val SPEED_THRESHOLD_MARGIN_PERCENT = intPreferencesKey("speed_threshold_margin_percent")
+        val XK_AUTO_MUTE_DELAY_SEC = intPreferencesKey("xk_auto_mute_delay_sec")
+        val KA_MRCD_OTHER_AUTO_MUTE_DELAY_SEC = intPreferencesKey("ka_mrcd_other_auto_mute_delay_sec")
         val HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN = intPreferencesKey("heatmap_weak_signal_threshold_ten")
         val SHOW_BREADCRUMBS_7DAY = booleanPreferencesKey("show_breadcrumbs_7day")
+        val ARRIVAL_DEBRIEF_DURATION_SEC = intPreferencesKey("arrival_debrief_duration_sec")
+        val TBT_HIGHWAY_ADVANCE_MILES = floatPreferencesKey("tbt_highway_advance_miles")
+        val TBT_SURFACE_ADVANCE_FEET = intPreferencesKey("tbt_surface_advance_feet")
         val SHOW_ALTITUDE_IN_STATUS_PILL = booleanPreferencesKey("show_altitude_in_status_pill")
         val SPEED_CAMERA_ALERTS_ENABLED = booleanPreferencesKey("speed_camera_alerts_enabled")
         val RED_LIGHT_CAMERA_ALERTS_ENABLED = booleanPreferencesKey("red_light_camera_alerts_enabled")
@@ -69,12 +77,30 @@ class SettingsStore(private val context: Context) {
         val MACH_E_HEADLIGHT_MODE = stringPreferencesKey("mach_e_headlight_mode")
         val HEADLIGHT_SOLAR_OFFSET_MIN = intPreferencesKey("headlight_solar_offset_min")
         val CLUSTER_TBT_MODE = stringPreferencesKey("cluster_tbt_mode")
+        val CLUSTER_TELEMETRY_MODE = stringPreferencesKey("cluster_telemetry_mode")
         val LAST_PERFORMANCE_TRIP_SESSION_ID = stringPreferencesKey("last_performance_trip_session_id")
         val LAST_VALID_GPS_LAT = doublePreferencesKey("last_valid_gps_lat")
         val LAST_VALID_GPS_LNG = doublePreferencesKey("last_valid_gps_lng")
         val VEHICLE_AVATAR_MODEL = stringPreferencesKey("vehicle_avatar_model")
         val VEHICLE_PAINT_COLOR = stringPreferencesKey("vehicle_paint_color")
         val VEHICLE_STRIPE_STYLE = stringPreferencesKey("vehicle_stripe_style")
+        val VEHICLE_PROFILES_JSON = stringPreferencesKey("vehicle_profiles_json")
+    }
+
+    val vehicleProfilesFlow: Flow<Map<String, VehicleProfile>> = context.radarSettingsDataStore.data.map { prefs ->
+        val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+        val legacyColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR])
+        val legacyStripe = VehicleStripeStyle.normalizeForModel(
+            model = legacyModel,
+            stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+        )
+        val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
+        VehicleProfileClassifier.ensureBaseProfiles(
+            stored = decoded,
+            legacyModel = legacyModel,
+            legacyColor = legacyColor,
+            legacyStripe = legacyStripe
+        )
     }
 
     val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
@@ -87,7 +113,15 @@ class SettingsStore(private val context: Context) {
         val enabledPois = rawPois.split(',')
             .mapNotNull { token -> PoiCategory.entries.firstOrNull { it.name == token.trim() } }
             .toSet()
-        val cityMax = (prefs[Keys.CITY_MAX_MPH] ?: 35).coerceIn(15, 50)
+        val rawBsmMfrs = prefs[Keys.ENABLED_BSM_MANUFACTURERS]
+        val enabledBsmMfrs = when {
+            rawBsmMfrs == null -> BsmManufacturer.DEFAULT_ENABLED
+            rawBsmMfrs == EMPTY_SET_SENTINEL || rawBsmMfrs.isBlank() -> emptySet()
+            else -> rawBsmMfrs.split(',')
+                .mapNotNull { token -> BsmManufacturer.entries.firstOrNull { it.name == token.trim() } }
+                .toSet()
+        }
+        val cityMax = (prefs[Keys.CITY_MAX_MPH] ?: 40).coerceIn(15, 50)
         val highwayMin = (prefs[Keys.HIGHWAY_MIN_MPH] ?: 55).coerceIn(cityMax + 10, 80)
         RadarHudSettings(
             appThemeMode = appThemeMode,
@@ -103,6 +137,7 @@ class SettingsStore(private val context: Context) {
             mapHeadingUp = prefs[Keys.MAP_HEADING_UP] ?: true,
             autoAiR8ThreatSummary = prefs[Keys.AUTO_AI_R8_THREAT_SUMMARY] ?: true,
             autoLockoutsEnabled = prefs[Keys.AUTO_LOCKOUTS_ENABLED] ?: true,
+            autoLockoutPassCount = (prefs[Keys.AUTO_LOCKOUT_PASS_COUNT] ?: 3).coerceIn(2, 8),
             lowSpeedQuietMph = prefs[Keys.LOW_SPEED_QUIET_MPH] ?: 25,
             quietBelowSpeedLimit = prefs[Keys.QUIET_BELOW_SPEED_LIMIT] ?: false,
             showHeatmapLayer = prefs[Keys.SHOW_HEATMAP_LAYER] ?: true,
@@ -120,6 +155,8 @@ class SettingsStore(private val context: Context) {
             alertTonesEnabled = prefs[Keys.ALERT_TONES_ENABLED] ?: true,
             geigerTicksEnabled = prefs[Keys.GEIGER_TICKS_ENABLED] ?: true,
             bsmFilterEnabled = prefs[Keys.BSM_FILTER_ENABLED] ?: true,
+            bsmSuppressionThreshold = (prefs[Keys.BSM_SUPPRESSION_THRESHOLD] ?: 3).coerceIn(1, 8),
+            enabledBsmManufacturers = enabledBsmMfrs,
             autoR8ModeEnabled = prefs[Keys.AUTO_R8_MODE_ENABLED] ?: false,
             cityMaxMph = cityMax,
             highwayMinMph = highwayMin,
@@ -129,8 +166,13 @@ class SettingsStore(private val context: Context) {
             speedAutoZoomEnabled = prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] ?: true,
             speedThresholdSuppressionEnabled = prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] ?: true,
             speedThresholdMarginPercent = (prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] ?: 3).coerceIn(-15, 25),
+            xKAutoMuteDelaySec = (prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] ?: 4).coerceIn(0, 20),
+            kaMrcdOtherAutoMuteDelaySec = (prefs[Keys.KA_MRCD_OTHER_AUTO_MUTE_DELAY_SEC] ?: 10).coerceIn(0, 20),
             heatmapWeakSignalThresholdTen = (prefs[Keys.HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN] ?: 2).coerceIn(1, 4),
             showBreadcrumbs7Day = prefs[Keys.SHOW_BREADCRUMBS_7DAY] ?: true,
+            arrivalDebriefDurationSec = (prefs[Keys.ARRIVAL_DEBRIEF_DURATION_SEC] ?: 20).coerceIn(0, 60),
+            tbtHighwayAdvanceMiles = (prefs[Keys.TBT_HIGHWAY_ADVANCE_MILES] ?: 1.5f).coerceIn(0.5f, 3.0f),
+            tbtSurfaceAdvanceFeet = (prefs[Keys.TBT_SURFACE_ADVANCE_FEET] ?: 750).coerceIn(300, 1500),
             showAltitudeInStatusPill = prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] ?: false,
             speedCameraAlertsEnabled = prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] ?: true,
             redLightCameraAlertsEnabled = prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] ?: true,
@@ -142,6 +184,7 @@ class SettingsStore(private val context: Context) {
             clusterTbtMode = ClusterTbtMode.entries.firstOrNull {
                 it.name == prefs[Keys.CLUSTER_TBT_MODE]
             } ?: ClusterTbtMode.SMART_HYBRID_GATED,
+            clusterTelemetryMode = ClusterTelemetryMode.fromStorageName(prefs[Keys.CLUSTER_TELEMETRY_MODE]),
             lastValidGpsLat = prefs[Keys.LAST_VALID_GPS_LAT],
             lastValidGpsLng = prefs[Keys.LAST_VALID_GPS_LNG],
             vehicleAvatarModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
@@ -168,6 +211,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.MAP_HEADING_UP] = settings.mapHeadingUp
             prefs[Keys.AUTO_AI_R8_THREAT_SUMMARY] = settings.autoAiR8ThreatSummary
             prefs[Keys.AUTO_LOCKOUTS_ENABLED] = settings.autoLockoutsEnabled
+            prefs[Keys.AUTO_LOCKOUT_PASS_COUNT] = settings.autoLockoutPassCount.coerceIn(2, 8)
             prefs[Keys.LOW_SPEED_QUIET_MPH] = settings.lowSpeedQuietMph
             prefs[Keys.QUIET_BELOW_SPEED_LIMIT] = settings.quietBelowSpeedLimit
             prefs[Keys.SHOW_HEATMAP_LAYER] = settings.showHeatmapLayer
@@ -185,6 +229,12 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.ALERT_TONES_ENABLED] = settings.alertTonesEnabled
             prefs[Keys.GEIGER_TICKS_ENABLED] = settings.geigerTicksEnabled
             prefs[Keys.BSM_FILTER_ENABLED] = settings.bsmFilterEnabled
+            prefs[Keys.BSM_SUPPRESSION_THRESHOLD] = settings.bsmSuppressionThreshold.coerceIn(1, 8)
+            prefs[Keys.ENABLED_BSM_MANUFACTURERS] = if (settings.enabledBsmManufacturers.isEmpty()) {
+                EMPTY_SET_SENTINEL
+            } else {
+                settings.enabledBsmManufacturers.joinToString(",") { it.name }
+            }
             prefs[Keys.AUTO_R8_MODE_ENABLED] = settings.autoR8ModeEnabled
             prefs[Keys.CITY_MAX_MPH] = settings.cityMaxMph
             prefs[Keys.HIGHWAY_MIN_MPH] = settings.highwayMinMph
@@ -194,8 +244,13 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] = settings.speedAutoZoomEnabled
             prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] = settings.speedThresholdSuppressionEnabled
             prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] = settings.speedThresholdMarginPercent.coerceIn(-15, 25)
+            prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] = settings.xKAutoMuteDelaySec.coerceIn(0, 20)
+            prefs[Keys.KA_MRCD_OTHER_AUTO_MUTE_DELAY_SEC] = settings.kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
             prefs[Keys.HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN] = settings.heatmapWeakSignalThresholdTen.coerceIn(1, 4)
             prefs[Keys.SHOW_BREADCRUMBS_7DAY] = settings.showBreadcrumbs7Day
+            prefs[Keys.ARRIVAL_DEBRIEF_DURATION_SEC] = settings.arrivalDebriefDurationSec.coerceIn(0, 60)
+            prefs[Keys.TBT_HIGHWAY_ADVANCE_MILES] = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f)
+            prefs[Keys.TBT_SURFACE_ADVANCE_FEET] = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500)
             prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] = settings.showAltitudeInStatusPill
             prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] = settings.speedCameraAlertsEnabled
             prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] = settings.redLightCameraAlertsEnabled
@@ -203,6 +258,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
             prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
             prefs[Keys.CLUSTER_TBT_MODE] = settings.clusterTbtMode.name
+            prefs[Keys.CLUSTER_TELEMETRY_MODE] = settings.clusterTelemetryMode.name
             val lat = settings.lastValidGpsLat
             val lng = settings.lastValidGpsLng
             if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
@@ -224,6 +280,67 @@ class SettingsStore(private val context: Context) {
             )
         )
         RadarAppState.updateSettings(normalizedSettings)
+    }
+
+    suspend fun getVehicleProfiles(): Map<String, VehicleProfile> {
+        return vehicleProfilesFlow.first()
+    }
+
+    suspend fun saveVehicleProfile(profile: VehicleProfile): Map<String, VehicleProfile> {
+        val normalized = profile.copy(
+            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle)
+        )
+        var updatedMap: Map<String, VehicleProfile> = emptyMap()
+        context.radarSettingsDataStore.edit { prefs ->
+            val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+            val legacyColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR])
+            val legacyStripe = VehicleStripeStyle.normalizeForModel(
+                model = legacyModel,
+                stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            )
+            val existing = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
+                legacyModel = legacyModel,
+                legacyColor = legacyColor,
+                legacyStripe = legacyStripe
+            )
+            val mutable = LinkedHashMap(existing)
+            mutable[normalized.id] = normalized
+            updatedMap = mutable
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+            if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
+                prefs[Keys.VEHICLE_AVATAR_MODEL] = normalized.avatarModel.name
+                prefs[Keys.VEHICLE_PAINT_COLOR] = normalized.paintColor.name
+                prefs[Keys.VEHICLE_STRIPE_STYLE] = normalized.effectiveStripeStyle.name
+                prefs[Keys.CLUSTER_TELEMETRY_MODE] = normalized.clusterTelemetryMode.name
+            }
+        }
+        RadarAppState.updateVehicleProfiles(updatedMap)
+        if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
+            RadarAppState.applyActiveVehicleProfile(normalized)
+        }
+        return updatedMap
+    }
+
+    suspend fun deleteVehicleProfile(profileId: String): Map<String, VehicleProfile> {
+        if (profileId == VehicleProfile.DEFAULT_STANDALONE_ID ||
+            profileId == VehicleProfile.PRESET_MACH_E_ID ||
+            profileId == VehicleProfile.PRESET_FORD_FLEX_ID
+        ) {
+            return getVehicleProfiles()
+        }
+        var updatedMap: Map<String, VehicleProfile> = emptyMap()
+        context.radarSettingsDataStore.edit { prefs ->
+            val existing = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
+            )
+            val mutable = LinkedHashMap(existing)
+            mutable.remove(profileId)
+            updatedMap = mutable
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+        }
+        RadarAppState.updateVehicleProfiles(updatedMap)
+        return updatedMap
     }
 
     suspend fun saveLastValidGpsFix(lat: Double, lng: Double) {
@@ -258,5 +375,9 @@ class SettingsStore(private val context: Context) {
         context.radarSettingsDataStore.edit { prefs ->
             prefs[Keys.LAST_PERFORMANCE_TRIP_SESSION_ID] = clean
         }
+    }
+
+    private companion object {
+        const val EMPTY_SET_SENTINEL = "__NONE__"
     }
 }

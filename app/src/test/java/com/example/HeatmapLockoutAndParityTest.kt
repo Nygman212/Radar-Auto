@@ -235,16 +235,16 @@ class HeatmapLockoutAndParityTest {
         // K-band door opener should learn only after 3 spaced passes (>2 minutes apart)
         assertNull(
             LockoutEngine.recordCandidatePass(
-                candidates, 34.0500, -118.2500, RadarBand.K, 24.150, 90.0, "Main St", false, emptyList(), now
+                candidates, 34.0500, -118.2500, RadarBand.K, 24.150, 90.0, "Main St", false, emptyList(), nowMs = now
             )
         )
         assertNull(
             LockoutEngine.recordCandidatePass(
-                candidates, 34.0501, -118.2501, RadarBand.K, 24.151, 90.0, "Main St", false, emptyList(), now + 180_000L
+                candidates, 34.0501, -118.2501, RadarBand.K, 24.151, 90.0, "Main St", false, emptyList(), nowMs = now + 180_000L
             )
         )
         val learnedRule = LockoutEngine.recordCandidatePass(
-            candidates, 34.0502, -118.2500, RadarBand.K, 24.149, 90.0, "Main St", false, emptyList(), now + 360_000L
+            candidates, 34.0502, -118.2500, RadarBand.K, 24.149, 90.0, "Main St", false, emptyList(), nowMs = now + 360_000L
         )
         assertNotNull(learnedRule)
         assertTrue(learnedRule!!.isAutoLearned)

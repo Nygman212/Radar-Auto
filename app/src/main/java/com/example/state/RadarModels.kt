@@ -389,7 +389,8 @@ data class NavStepPreview(
     val stepInitialDistanceMeters: Int = 0,
     val laneGuidance: List<LaneGuidanceOption> = emptyList(),
     val exitNumber: String? = null,
-    val isHighwayRoad: Boolean = false
+    val isHighwayRoad: Boolean = false,
+    val nextStep: NextNavStepPreview? = null
 ) {
     /**
      * Compares live traffic ETA against TomTom historic typical travel time for this time of day.
@@ -542,6 +543,47 @@ enum class ClusterTbtMode(
     }
 }
 
+/**
+ * Automotive K-band Blind Spot Monitor (BSM) platforms mapped to observed narrowband
+ * sub-windows within 24.050–24.250 GHz.
+ *
+ * Top 5 highest-false-rate brands are enabled by default; critical police K-band
+ * frequencies (24.125 GHz and 24.150 GHz ± 0.002 GHz) always bypass BSM suppression.
+ */
+enum class BsmManufacturer(
+    val displayName: String,
+    val minGhz: Double,
+    val maxGhz: Double,
+    val defaultEnabled: Boolean
+) {
+    HONDA_ACURA("Honda / Acura", 24.194, 24.208, defaultEnabled = true),
+    MAZDA("Mazda", 24.120, 24.129, defaultEnabled = true),
+    GM_CADILLAC("GM / Cadillac", 24.155, 24.172, defaultEnabled = true),
+    FORD_LINCOLN("Ford / Lincoln", 24.102, 24.119, defaultEnabled = true),
+    HYUNDAI_KIA("Hyundai / Kia", 24.173, 24.193, defaultEnabled = true),
+    CHRYSLER_JEEP_DODGE("Chrysler / Jeep / Dodge", 24.086, 24.101, defaultEnabled = false),
+    TOYOTA_LEXUS("Toyota / Lexus", 24.209, 24.228, defaultEnabled = false),
+    SUBARU("Subaru", 24.130, 24.147, defaultEnabled = false),
+    VW_AUDI("VW / Audi", 24.060, 24.085, defaultEnabled = false),
+    MERCEDES_BMW("Mercedes-Benz / BMW", 24.229, 24.250, defaultEnabled = false);
+
+    val frequencyRange: ClosedFloatingPointRange<Double>
+        get() = minGhz..maxGhz
+
+    fun containsFrequency(frequencyGhz: Double): Boolean =
+        frequencyGhz >= minGhz && frequencyGhz <= maxGhz
+
+    fun formattedWindow(): String =
+        String.format(java.util.Locale.US, "%.3f–%.3f GHz", minGhz, maxGhz)
+
+    companion object {
+        val DEFAULT_ENABLED: Set<BsmManufacturer> = entries.filter { it.defaultEnabled }.toSet()
+
+        val FREQUENCY_WINDOWS: Map<BsmManufacturer, ClosedFloatingPointRange<Double>> =
+            entries.associateWith { it.frequencyRange }
+    }
+}
+
 data class RadarHudSettings(
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val alertThresholdMiles: Float = 1.5f,
@@ -556,6 +598,7 @@ data class RadarHudSettings(
     val mapHeadingUp: Boolean = true,
     val autoAiR8ThreatSummary: Boolean = true,
     val autoLockoutsEnabled: Boolean = true,
+    val autoLockoutPassCount: Int = 3,
     val lowSpeedQuietMph: Int = 25,
     val quietBelowSpeedLimit: Boolean = false,
     val showHeatmapLayer: Boolean = true,
@@ -573,8 +616,10 @@ data class RadarHudSettings(
     val alertTonesEnabled: Boolean = true,
     val geigerTicksEnabled: Boolean = true,
     val bsmFilterEnabled: Boolean = true,
+    val bsmSuppressionThreshold: Int = 3,
+    val enabledBsmManufacturers: Set<BsmManufacturer> = BsmManufacturer.DEFAULT_ENABLED,
     val autoR8ModeEnabled: Boolean = false,
-    val cityMaxMph: Int = 35,
+    val cityMaxMph: Int = 40,
     val highwayMinMph: Int = 55,
     val adaptivePollingEnabled: Boolean = true,
     val riskScoreEnabled: Boolean = true,
@@ -582,8 +627,13 @@ data class RadarHudSettings(
     val speedAutoZoomEnabled: Boolean = true,
     val speedThresholdSuppressionEnabled: Boolean = true,
     val speedThresholdMarginPercent: Int = 3,
+    val xKAutoMuteDelaySec: Int = 4,
+    val kaMrcdOtherAutoMuteDelaySec: Int = 10,
     val heatmapWeakSignalThresholdTen: Int = 2,
     val showBreadcrumbs7Day: Boolean = true,
+    val arrivalDebriefDurationSec: Int = 20,
+    val tbtHighwayAdvanceMiles: Float = 1.5f,
+    val tbtSurfaceAdvanceFeet: Int = 750,
     val showAltitudeInStatusPill: Boolean = false,
     val speedCameraAlertsEnabled: Boolean = true,
     val redLightCameraAlertsEnabled: Boolean = true,
@@ -591,6 +641,7 @@ data class RadarHudSettings(
     val machEHeadlightMode: MachEHeadlightMode = MachEHeadlightMode.SUNRISE_SUNSET,
     val headlightSolarOffsetMinutes: Int = 60,
     val clusterTbtMode: ClusterTbtMode = ClusterTbtMode.SMART_HYBRID_GATED,
+    val clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.AUTO,
     val lastValidGpsLat: Double? = null,
     val lastValidGpsLng: Double? = null,
     val vehicleAvatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
@@ -599,6 +650,12 @@ data class RadarHudSettings(
 ) {
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
+
+    fun autoMuteDelaySecondsForBand(band: RadarBand): Int = when (band) {
+        RadarBand.X, RadarBand.K -> xKAutoMuteDelaySec.coerceIn(0, 20)
+        RadarBand.KA, RadarBand.MRCD, RadarBand.POP, RadarBand.LASER, RadarBand.UNKNOWN ->
+            kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
+    }
 }
 
 enum class VehicleAvatarModel(
@@ -609,7 +666,8 @@ enum class VehicleAvatarModel(
     MACH_E("Ford Mustang Mach-E", "Mach-E", supportsStripes = true),
     MUSTANG("Ford Mustang", "Mustang", supportsStripes = true),
     EXPLORER("Ford Explorer", "Explorer", supportsStripes = false),
-    BRONCO("Ford Bronco", "Bronco", supportsStripes = false);
+    BRONCO("Ford Bronco", "Bronco", supportsStripes = false),
+    FLEX("Ford Flex", "Flex", supportsStripes = false);
 
     companion object {
         fun fromStorageName(raw: String?): VehicleAvatarModel =
@@ -1063,6 +1121,7 @@ enum class HeatmapBandQuickFilter(
     ALL("All", RadarBand.entries.toSet()),
     KA("Ka", setOf(RadarBand.KA)),
     K("K", setOf(RadarBand.K)),
+    X("X", setOf(RadarBand.X)),
     MRCD("MRCD", setOf(RadarBand.MRCD, RadarBand.POP)),
     LASER("Laser", setOf(RadarBand.LASER));
 
@@ -1478,6 +1537,78 @@ data class SpeedSourceSnapshot(
     val r8SpeedMph: Double? = null,
     val r8SpeedLimitMph: Int? = null,
     val r8UpdatedAtMs: Long = 0L
+) {
+    fun formatSourceCaption(): String {
+        return when (speedSource) {
+            TelemetrySpeedSource.UNIDEN_R8 -> when (speedLimitSource) {
+                SpeedLimitSource.TOMTOM -> "Source: R8 + TomTom"
+                SpeedLimitSource.UNIDEN_R8, SpeedLimitSource.NONE -> "Source: Uniden R8 GPS"
+            }
+            TelemetrySpeedSource.TOMTOM_GPS -> when (speedLimitSource) {
+                SpeedLimitSource.UNIDEN_R8 -> "Source: GPS + R8"
+                SpeedLimitSource.TOMTOM -> "Source: GPS + TomTom"
+                SpeedLimitSource.NONE -> "Source: GPS"
+            }
+            TelemetrySpeedSource.NONE -> when (speedLimitSource) {
+                SpeedLimitSource.UNIDEN_R8 -> "Source: Uniden R8"
+                SpeedLimitSource.TOMTOM, SpeedLimitSource.NONE -> "Source: GPS + TomTom"
+            }
+        }
+    }
+}
+
+enum class BogeyTelemetryStatus(val label: String, val sortPriority: Int) {
+    LIVE_THREAT("LIVE THREAT", 0),
+    LOCKED_OUT("LOCKED OUT", 1),
+    BSM("BSM", 2)
+}
+
+data class TrackedBogey(
+    val key: String,
+    val alertId: String,
+    val band: RadarBand,
+    val frequencyGhz: Double?,
+    val direction: RadarDirection,
+    val signalBars: Int,
+    val maxBars: Int = 8,
+    val status: BogeyTelemetryStatus = BogeyTelemetryStatus.LIVE_THREAT,
+    val detailLabel: String? = null,
+    val isInstantOn: Boolean = false,
+    val isCorrelatedThreat: Boolean = false,
+    val lastSeenMs: Long = System.currentTimeMillis()
+) {
+    fun formattedFrequency(): String {
+        val freq = frequencyGhz
+        return when {
+            band == RadarBand.LASER -> "904 nm"
+            freq != null && freq > 0.0 -> String.format(java.util.Locale.US, "%.3f GHz", freq)
+            else -> "${band.displayName} Band"
+        }
+    }
+}
+
+enum class TomTomHealthStatus {
+    UNCHECKED,
+    OK,
+    KEY_ERROR,
+    RATE_LIMIT,
+    NETWORK_ERROR
+}
+
+data class TomTomApiHealthState(
+    val status: TomTomHealthStatus = TomTomHealthStatus.UNCHECKED,
+    val lastHttpCode: Int? = null,
+    val lastLatencyMs: Long? = null,
+    val lastUpdatedAtMs: Long = 0L,
+    val lastEndpoint: String = ""
 )
+
+data class AiTriageHealthState(
+    val isAnalyzing: Boolean = false,
+    val lastLatencyMs: Long? = null,
+    val lastError: String? = null,
+    val lastSuccessAtMs: Long = 0L
+)
+
 
 

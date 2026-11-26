@@ -3,6 +3,7 @@ package com.example.uniden
 import android.location.Location
 import com.example.sabre.AheadFilter
 import com.example.service.DrivingEnvironmentMode
+import com.example.state.BsmManufacturer
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
@@ -17,15 +18,21 @@ import kotlin.math.abs
 data class BsmEvaluation(
     val isLikelyBsm: Boolean,
     val shouldSuppressAudio: Boolean,
-    val reason: String? = null
+    val reason: String? = null,
+    val matchedManufacturer: BsmManufacturer? = null,
+    val effectiveThreshold: Int = 0,
+    val isPoliceSafeguardBypass: Boolean = false
 )
 
 /**
  * Provides two R8 intelligence capabilities:
- * 1) Moving K-band Blind Spot Monitor (BSM) false-alert classifier (frequency 24.05-24.25 GHz,
- *    persistent co-movement > 250 m without pass-by peak, never suppresses Ka/Laser/MRCD/POP).
- * 2) Automatic speed-based Uniden R8 sensitivity mode switching (City / Auto / Highway) with
- *    +/-4 mph hysteresis and 15-second dwell cooldown.
+ * 1) Manufacturer-aware dynamic K-band Blind Spot Monitor (BSM) suppression engine
+ *    (24.050–24.250 GHz across 10 OEM platforms, Level 1–8 threshold, +3 Stationary/Crawl Boost
+ *    under 5 mph capped at Level 8, unconditional Police K-Band Safeguard at 24.125 & 24.150 GHz,
+ *    and never suppresses Ka/Laser/MRCD/POP).
+ * 2) Automatic speed-based Uniden R8 sensitivity mode switching preserving the hysteresis deadband
+ *    between City Mode Max Speed (default 40 mph) and Highway Mode Min Speed (default 55 mph),
+ *    so speeds in the interim zone retain whichever mode was previously active without flapping.
  */
 class BsmFilterAndModeController {
 
@@ -43,6 +50,8 @@ class BsmFilterAndModeController {
     )
 
     private var activeKTracker: KHitTracker? = null
+    private var lastSuppressedKey: String? = null
+    private var lastSuppressedAtMs: Long = 0L
     private var bsmFilteredTotal: Int = 0
     private var lastBsmReasonText: String? = null
 
@@ -55,8 +64,9 @@ class BsmFilterAndModeController {
     val lastSwitchTimestampMs: Long get() = lastModeSwitchMs
 
     /**
-     * Evaluates whether an incoming Uniden alert is likely a moving-vehicle K-band BSM false positive.
-     * Protected bands (Ka, Laser, MRCD, POP) are NEVER filtered.
+     * Evaluates whether an incoming Uniden alert should be suppressed as a K-band BSM false alert.
+     * Protected bands (Ka, Laser, MRCD, POP) and Police K-Band Safeguard frequencies
+     * (24.125 GHz & 24.150 GHz ± 0.002 GHz) are NEVER suppressed.
      */
     fun evaluateBsm(
         alert: UnidenAlert,
@@ -72,17 +82,71 @@ class BsmFilterAndModeController {
         if (alert.band != RadarBand.K) {
             return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
         }
-        // High bars >= 6 or known corroborated SABRE police/speed trap nearby -> preserve full threat alert
-        if (alert.signalBars >= 6 || hasNearbySabrePolice(location, sabreAlerts)) {
+        // Known corroborated SABRE police/speed trap nearby -> preserve full threat alert
+        if (hasNearbySabrePolice(location, sabreAlerts)) {
             return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
         }
 
-        val freqInBsmWindow = alert.frequencyGhz == null || alert.frequencyGhz in 24.050..24.250
-        if (!freqInBsmWindow) {
-            return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
+        // Police K-Band Safeguard: unconditionally bypass BSM suppression for 24.125 & 24.150 GHz
+        if (isPoliceSafeguardedKFrequency(alert.frequencyGhz)) {
+            return BsmEvaluation(
+                isLikelyBsm = false,
+                shouldSuppressAudio = false,
+                isPoliceSafeguardBypass = true
+            )
         }
 
-        val key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz)
+        val effectiveThreshold = effectiveSuppressionThreshold(
+            baseThreshold = settings.bsmSuppressionThreshold,
+            speedMph = speedMph
+        )
+        val crawlBoostActive = isCrawlBoostActive(speedMph)
+
+        val freq = alert.frequencyGhz
+        if (freq != null) {
+            if (freq !in BSM_WINDOW_MIN_GHZ..BSM_WINDOW_MAX_GHZ) {
+                return BsmEvaluation(
+                    isLikelyBsm = false,
+                    shouldSuppressAudio = false,
+                    effectiveThreshold = effectiveThreshold
+                )
+            }
+
+            val matchedManufacturer = matchingEnabledManufacturer(freq, settings.enabledBsmManufacturers)
+            if (matchedManufacturer != null && alert.signalBars <= effectiveThreshold) {
+                val key = RadarSignalIntelligence.frequencyKey(alert.band, freq)
+                val freqLabel = String.format(Locale.US, "%.3f", freq)
+                val boostTag = if (crawlBoostActive) " +3 Crawl" else ""
+                val reason = "BSM Filtered (${matchedManufacturer.displayName} $freqLabel GHz • Lvl ${alert.signalBars}/$effectiveThreshold$boostTag)"
+                recordFilteredHit(key = key, reason = reason, nowMs = nowMs)
+                return BsmEvaluation(
+                    isLikelyBsm = true,
+                    shouldSuppressAudio = true,
+                    reason = reason,
+                    matchedManufacturer = matchedManufacturer,
+                    effectiveThreshold = effectiveThreshold
+                )
+            }
+
+            return BsmEvaluation(
+                isLikelyBsm = false,
+                shouldSuppressAudio = false,
+                matchedManufacturer = matchedManufacturer,
+                effectiveThreshold = effectiveThreshold
+            )
+        }
+
+        // Frequency-less K-band packet fallback: require at least one enabled manufacturer and
+        // signal bars within active threshold plus multi-sample co-movement/side persistence.
+        if (settings.enabledBsmManufacturers.isEmpty() || alert.signalBars > effectiveThreshold) {
+            return BsmEvaluation(
+                isLikelyBsm = false,
+                shouldSuppressAudio = false,
+                effectiveThreshold = effectiveThreshold
+            )
+        }
+
+        val key = RadarSignalIntelligence.frequencyKey(alert.band, null)
         val lat = location?.latitude
         val lng = location?.longitude
 
@@ -104,7 +168,11 @@ class BsmFilterAndModeController {
             } else {
                 null
             }
-            return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
+            return BsmEvaluation(
+                isLikelyBsm = false,
+                shouldSuppressAudio = false,
+                effectiveThreshold = effectiveThreshold
+            )
         }
 
         existing.lastSeenMs = nowMs
@@ -126,19 +194,18 @@ class BsmFilterAndModeController {
         val barSpread = existing.maxBars - existing.minBars
         val movingFollowBsm = speedMph >= 15.0 &&
             travelMeters >= 250.0 &&
-            existing.maxBars <= 5 &&
+            existing.maxBars <= effectiveThreshold &&
             barSpread <= 2 &&
             alert.direction != RadarDirection.UNKNOWN
 
         val weakBriefSideBsm = speedMph >= 25.0 &&
             existing.samples >= 3 &&
-            existing.maxBars <= 3 &&
+            existing.maxBars <= effectiveThreshold &&
             alert.direction == RadarDirection.SIDE &&
             (nowMs - existing.firstSeenMs) >= 3_500L
 
         if (movingFollowBsm || weakBriefSideBsm) {
-            val freqLabel = alert.frequencyGhz?.let { String.format(Locale.US, "%.2f", it) } ?: "K"
-            val reason = "BSM Filtered ($freqLabel)"
+            val reason = "BSM Filtered (K-Band • Lvl ${alert.signalBars}/$effectiveThreshold)"
             if (lastBsmReasonText != reason || existing.samples % 5 == 0) {
                 bsmFilteredTotal++
             }
@@ -146,16 +213,35 @@ class BsmFilterAndModeController {
             return BsmEvaluation(
                 isLikelyBsm = true,
                 shouldSuppressAudio = true,
-                reason = reason
+                reason = reason,
+                effectiveThreshold = effectiveThreshold
             )
         }
 
-        return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
+        return BsmEvaluation(
+            isLikelyBsm = false,
+            shouldSuppressAudio = false,
+            effectiveThreshold = effectiveThreshold
+        )
+    }
+
+    private fun recordFilteredHit(key: String, reason: String, nowMs: Long) {
+        val isNewEncounter = lastSuppressedKey != key || (nowMs - lastSuppressedAtMs) > 6_000L
+        if (isNewEncounter) {
+            bsmFilteredTotal++
+        }
+        lastSuppressedKey = key
+        lastSuppressedAtMs = nowMs
+        lastBsmReasonText = reason
     }
 
     /**
-     * Computes whether speed + hysteresis + debounce justify switching Uniden R8 sensitivity mode.
-     * Returns the new [UnidenSensitivityMode] if a switch should happen now, else null.
+     * Evaluates speed-based Uniden R8 sensitivity mode switching with a clean deadband hysteresis
+     * between [RadarHudSettings.cityMaxMph] (default 40 mph) and [RadarHudSettings.highwayMinMph]
+     * (default 55 mph):
+     * - speed <= cityMaxMph  -> CITY
+     * - speed >= highwayMinMph -> HIGHWAY
+     * - cityMaxMph < speed < highwayMinMph (41–54 mph) -> retain previously active mode
      */
     fun evaluateAutoModeSwitch(
         speedMph: Double,
@@ -169,24 +255,11 @@ class BsmFilterAndModeController {
 
         val cityMax = settings.cityMaxMph.coerceIn(15, 50).toDouble()
         val highwayMin = settings.highwayMinMph.coerceIn(cityMax.toInt() + 10, 80).toDouble()
-        val hys = SPEED_HYSTERESIS_MPH
 
-        val target = when (currentMode) {
-            UnidenSensitivityMode.CITY -> when {
-                speedMph >= highwayMin + hys -> UnidenSensitivityMode.HIGHWAY
-                speedMph >= cityMax + hys -> UnidenSensitivityMode.AUTO
-                else -> UnidenSensitivityMode.CITY
-            }
-            UnidenSensitivityMode.AUTO -> when {
-                speedMph < cityMax - hys -> UnidenSensitivityMode.CITY
-                speedMph >= highwayMin + hys -> UnidenSensitivityMode.HIGHWAY
-                else -> UnidenSensitivityMode.AUTO
-            }
-            UnidenSensitivityMode.HIGHWAY -> when {
-                speedMph < cityMax - hys -> UnidenSensitivityMode.CITY
-                speedMph < highwayMin - hys -> UnidenSensitivityMode.AUTO
-                else -> UnidenSensitivityMode.HIGHWAY
-            }
+        val target = when {
+            speedMph <= cityMax -> UnidenSensitivityMode.CITY
+            speedMph >= highwayMin -> UnidenSensitivityMode.HIGHWAY
+            else -> currentMode // Hysteresis interim zone (e.g., 41–54 mph): hold previous mode
         }
 
         if (target != currentMode) {
@@ -229,6 +302,8 @@ class BsmFilterAndModeController {
 
     fun reset() {
         activeKTracker = null
+        lastSuppressedKey = null
+        lastSuppressedAtMs = 0L
         bsmFilteredTotal = 0
         lastBsmReasonText = null
         currentMode = UnidenSensitivityMode.AUTO
@@ -245,7 +320,48 @@ class BsmFilterAndModeController {
     }
 
     companion object {
+        const val MIN_BSM_THRESHOLD: Int = 1
+        const val MAX_BSM_THRESHOLD: Int = 8
+        const val DEFAULT_BSM_THRESHOLD: Int = 3
+        const val CRAWL_BOOST_SPEED_MPH: Double = 5.0
+        const val CRAWL_BOOST_BARS: Int = 3
+        const val BSM_WINDOW_MIN_GHZ: Double = 24.050
+        const val BSM_WINDOW_MAX_GHZ: Double = 24.250
+        const val POLICE_K_SAFEGUARD_TOLERANCE_GHZ: Double = 0.002
+        val POLICE_K_SAFEGUARD_FREQS_GHZ: DoubleArray = doubleArrayOf(24.125, 24.150)
+
         internal const val SPEED_HYSTERESIS_MPH = 4.0
         internal const val MODE_SWITCH_COOLDOWN_MS = 15_000L
+
+        fun isCrawlBoostActive(speedMph: Double): Boolean =
+            speedMph.isFinite() && speedMph < CRAWL_BOOST_SPEED_MPH
+
+        fun effectiveSuppressionThreshold(baseThreshold: Int, speedMph: Double): Int {
+            val clampedBase = baseThreshold.coerceIn(MIN_BSM_THRESHOLD, MAX_BSM_THRESHOLD)
+            return if (isCrawlBoostActive(speedMph)) {
+                (clampedBase + CRAWL_BOOST_BARS).coerceAtMost(MAX_BSM_THRESHOLD)
+            } else {
+                clampedBase
+            }
+        }
+
+        fun isPoliceSafeguardedKFrequency(frequencyGhz: Double?): Boolean {
+            val freq = frequencyGhz ?: return false
+            if (!freq.isFinite()) return false
+            return POLICE_K_SAFEGUARD_FREQS_GHZ.any { target ->
+                abs(freq - target) <= POLICE_K_SAFEGUARD_TOLERANCE_GHZ + 1e-9
+            }
+        }
+
+        fun matchingEnabledManufacturer(
+            frequencyGhz: Double?,
+            enabledManufacturers: Set<BsmManufacturer>
+        ): BsmManufacturer? {
+            val freq = frequencyGhz ?: return null
+            if (!freq.isFinite() || enabledManufacturers.isEmpty()) return null
+            return BsmManufacturer.entries.firstOrNull { mfr ->
+                mfr in enabledManufacturers && mfr.containsFrequency(freq)
+            }
+        }
     }
 }

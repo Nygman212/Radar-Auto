@@ -49,11 +49,15 @@ import com.example.auto.MapThemeResolver
 import com.example.overlays.MachEHeadlightController
 import com.example.state.AppThemeMode
 import com.example.state.ClusterTbtMode
+import com.example.state.ClusterTelemetryMode
 import com.example.state.MachEHeadlightMode
 import com.example.state.RadarHudSettings
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
+import com.example.state.VehicleIdentity
+import com.example.state.VehicleProfile
+import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
 import kotlin.math.abs
@@ -61,10 +65,15 @@ import kotlin.math.roundToInt
 
 @Composable
 internal fun SettingsAppearanceCard(
+    viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
-    onSaveSettings: (RadarHudSettings) -> Unit
+    onSaveSettings: (RadarHudSettings) -> Unit,
+    editingProfile: VehicleProfile? = null,
+    connectedIdentity: VehicleIdentity? = null,
+    onSaveVehicleProfile: ((VehicleProfile) -> Unit)? = null
 ) {
     val colors = RadarTheme.colors
+    val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(1.dp, colors.outline),
@@ -117,7 +126,7 @@ internal fun SettingsAppearanceCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 AppThemeMode.entries.forEach { mode ->
                     val selected = settings.appThemeMode == mode
@@ -133,15 +142,20 @@ internal fun SettingsAppearanceCard(
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
                                 .testTag("app_theme_${mode.name.lowercase()}"),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = colors.accent,
                                 contentColor = if (colors.isDark) colors.canvas else colors.onDanger
                             )
                         ) {
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(mode.shortLabel, maxLines = 1, softWrap = false)
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     } else {
                         OutlinedButton(
@@ -150,18 +164,19 @@ internal fun SettingsAppearanceCard(
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
                                 .testTag("app_theme_${mode.name.lowercase()}"),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
                             border = BorderStroke(1.dp, colors.outline)
                         ) {
                             Icon(
                                 icon,
                                 contentDescription = null,
                                 tint = colors.textSecondary,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                mode.shortLabel,
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = colors.textPrimary,
                                 maxLines = 1,
                                 softWrap = false
@@ -170,6 +185,212 @@ internal fun SettingsAppearanceCard(
                     }
                 }
             }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // North-Up Arrival Debrief Duration (0s [Off] – 60s, default 20s)
+            SliderSettingRow(
+                title = stringResource(R.string.arrival_debrief_duration_title),
+                value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
+                valueRange = 0f..60f,
+                steps = 11,
+                valueFormatter = { raw ->
+                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                    if (snapped == 0) "Off" else "${snapped}s"
+                },
+                onValueCommitted = { raw ->
+                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                    onSaveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
+                },
+                testTag = "slider_arrival_debrief_duration"
+            )
+            Text(
+                text = stringResource(R.string.arrival_debrief_duration_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // 7-Day Breadcrumb Trail toggle (moved from Map Style; Clear Trail stays in Map Style)
+            ToggleSettingRow(
+                icon = Icons.Default.Route,
+                title = stringResource(R.string.breadcrumbs_7day_title),
+                subtitle = "${stringResource(R.string.breadcrumbs_7day_subtitle)} ($breadcrumbSegmentCount segments)",
+                checked = settings.showBreadcrumbs7Day,
+                onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
+                testTag = "settings_toggle_breadcrumbs_7day"
+            )
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // Cluster Telemetry Mode (Auto / Gated / Continuous Full-Trip) — saved per vehicle profile
+            val selectedClusterMode = editingProfile?.clusterTelemetryMode ?: settings.clusterTelemetryMode
+            val resolvedClusterCaption = VehicleProfileClassifier.describeResolution(
+                telemetryMode = selectedClusterMode,
+                profile = editingProfile,
+                identity = if (editingProfile == null || editingProfile.id == RadarAppState.activeVehicleProfile.value.id) {
+                    connectedIdentity
+                } else {
+                    null
+                }
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Navigation,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = stringResource(R.string.cluster_telemetry_mode_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.accent
+                        )
+                        if (editingProfile != null) {
+                            Text(
+                                text = stringResource(
+                                    R.string.vehicle_profile_editing_caption,
+                                    editingProfile.displayName
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                        }
+                    }
+                }
+                SolidStatusBadge(
+                    text = selectedClusterMode.shortLabel,
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cluster_telemetry_mode_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ClusterTelemetryMode.entries.forEach { mode ->
+                    val selected = selectedClusterMode == mode
+                    val onSelectMode = {
+                        if (editingProfile != null && onSaveVehicleProfile != null) {
+                            onSaveVehicleProfile(editingProfile.copy(clusterTelemetryMode = mode))
+                        } else {
+                            onSaveSettings(settings.copy(clusterTelemetryMode = mode))
+                        }
+                    }
+                    if (selected) {
+                        Button(
+                            onClick = onSelectMode,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("cluster_telemetry_mode_${mode.name.lowercase()}"),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = if (colors.isDark) colors.canvas else colors.onDanger
+                            )
+                        ) {
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onSelectMode,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("cluster_telemetry_mode_${mode.name.lowercase()}"),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.outline)
+                        ) {
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                text = resolvedClusterCaption,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("cluster_telemetry_resolution_caption")
+            )
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // Smart Hybrid Gated TBT Thresholds (Highway mi + Surface ft)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Navigation,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.smart_hybrid_tbt_thresholds_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.accent
+                )
+            }
+            SliderSettingRow(
+                title = stringResource(R.string.tbt_highway_advance_title),
+                value = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f),
+                valueRange = 0.5f..3.0f,
+                steps = 9,
+                valueFormatter = { raw ->
+                    val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
+                    if (snapped % 0.5f == 0f) {
+                        String.format(Locale.US, "%.1f mi", snapped)
+                    } else {
+                        String.format(Locale.US, "%.2f mi", snapped)
+                    }
+                },
+                onValueCommitted = { raw ->
+                    val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
+                    onSaveSettings(settings.copy(tbtHighwayAdvanceMiles = snapped))
+                },
+                testTag = "slider_tbt_highway_advance"
+            )
+            SliderSettingRow(
+                title = stringResource(R.string.tbt_surface_advance_title),
+                value = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500).toFloat(),
+                valueRange = 300f..1500f,
+                steps = 23,
+                valueFormatter = { raw ->
+                    val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
+                    "$snapped ft"
+                },
+                onValueCommitted = { raw ->
+                    val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
+                    onSaveSettings(settings.copy(tbtSurfaceAdvanceFeet = snapped))
+                },
+                testTag = "slider_tbt_surface_advance"
+            )
         }
     }
 }
@@ -445,14 +666,6 @@ internal fun SettingsMapStyleSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) }
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        ToggleSettingRow(
-            icon = Icons.Default.Route,
-            title = stringResource(R.string.breadcrumbs_7day_title),
-            subtitle = "${stringResource(R.string.breadcrumbs_7day_subtitle)} ($breadcrumbSegmentCount segments)",
-            checked = settings.showBreadcrumbs7Day,
-            onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
-            testTag = "settings_toggle_breadcrumbs_7day"
-        )
         OutlinedButton(
             onClick = { viewModel.clearBreadcrumbs7Day() },
             border = BorderStroke(1.dp, colors.outline),
@@ -463,7 +676,7 @@ internal fun SettingsMapStyleSection(
         ) {
             Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text(stringResource(R.string.breadcrumbs_7day_clear))
+            Text("${stringResource(R.string.breadcrumbs_7day_clear)} ($breadcrumbSegmentCount)")
         }
         ToggleSettingRow(
             icon = Icons.Default.Landscape,

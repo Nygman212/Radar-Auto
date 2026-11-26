@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.service.VoiceAlertPolicy
 import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
@@ -145,10 +146,23 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             speedLimitMph: Int?
         ): Boolean {
             if (!settings.muteAllAlertsUnderSpeedLimit) return false
+            if (VoiceAlertPolicy.isOverSpeedLimitThreshold(currentSpeedMph, speedLimitMph, settings)) {
+                return false
+            }
             val limit = speedLimitMph ?: return false
             if (limit <= 0) return false
             return currentSpeedMph <= limit.toDouble()
         }
+
+        /**
+         * Navigation Audio Ducking is strictly bound to spoken radar/SABRE threat TTS alerts
+         * (and explicit threat-audio preview/test calls) so silent visual navigation route
+         * transitions and non-threat prompts never duck background media audio.
+         */
+        fun shouldRequestAudioDucking(
+            settings: RadarHudSettings,
+            isThreatAlertSpeech: Boolean
+        ): Boolean = settings.audioDuckingEnabled && isThreatAlertSpeech
     }
 
     private data class PendingSpeech(
@@ -156,6 +170,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         val queueFlush: Boolean,
         val isAlertSpeech: Boolean = false,
         val bypassMute: Boolean = false,
+        val allowDucking: Boolean = isAlertSpeech,
         val onComplete: (() -> Unit)? = null
     )
 
@@ -401,7 +416,13 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             if (latestSettings.ttsEnabled) {
                 val label = if (isInstantOn) "Instant on, ${formatRadarSpeech(sampleAlert, concise = true)}"
                 else formatRadarSpeech(sampleAlert, concise = true)
-                speak(label, queueFlush = true, isAlertSpeech = false, bypassMute = true)
+                speak(
+                    message = label,
+                    queueFlush = true,
+                    isAlertSpeech = false,
+                    bypassMute = true,
+                    allowDucking = true
+                )
             } else if (activeUtteranceIds.isEmpty()) {
                 abandonFocus()
             }
@@ -413,7 +434,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             message = "Radar HUD audio ducking active. K A band, Stalker D S R, 34.7, ahead.",
             queueFlush = true,
             isAlertSpeech = false,
-            bypassMute = true
+            bypassMute = true,
+            allowDucking = true
         )
     }
 
@@ -444,13 +466,15 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     fun speak(
         message: String,
         queueFlush: Boolean = false,
+        isThreatAlert: Boolean = false,
         onComplete: (() -> Unit)? = null
     ) {
         speak(
             message = message,
             queueFlush = queueFlush,
-            isAlertSpeech = false,
+            isAlertSpeech = isThreatAlert,
             bypassMute = false,
+            allowDucking = isThreatAlert,
             onComplete = onComplete
         )
     }
@@ -460,6 +484,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         queueFlush: Boolean,
         isAlertSpeech: Boolean,
         bypassMute: Boolean = false,
+        allowDucking: Boolean = isAlertSpeech,
         onComplete: (() -> Unit)? = null
     ) {
         val clean = message.trim()
@@ -493,7 +518,16 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     dropped.forEach { it.onComplete?.invoke() }
                 }
                 if (pendingQueue.size < 4) {
-                    pendingQueue.addLast(PendingSpeech(clean, queueFlush, isAlertSpeech, bypassMute, onComplete))
+                    pendingQueue.addLast(
+                        PendingSpeech(
+                            message = clean,
+                            queueFlush = queueFlush,
+                            isAlertSpeech = isAlertSpeech,
+                            bypassMute = bypassMute,
+                            allowDucking = allowDucking,
+                            onComplete = onComplete
+                        )
+                    )
                 } else {
                     droppedDueToOverflow = true
                 }
@@ -505,7 +539,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             return
         }
 
-        dispatchUtterance(clean, queueFlush, settings.audioDuckingEnabled, onComplete)
+        val duckAudio = shouldRequestAudioDucking(settings, isThreatAlertSpeech = allowDucking)
+        dispatchUtterance(clean, queueFlush, duckAudio, onComplete)
     }
 
     private fun flushPendingQueue() {
@@ -523,7 +558,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 )
             if (settings.ttsEnabled && !mutedNow) {
                 dispatchedAny = true
-                dispatchUtterance(item.message, item.queueFlush, settings.audioDuckingEnabled, item.onComplete)
+                val duckAudio = shouldRequestAudioDucking(settings, isThreatAlertSpeech = item.allowDucking)
+                dispatchUtterance(item.message, item.queueFlush, duckAudio, item.onComplete)
             } else {
                 item.onComplete?.invoke()
             }

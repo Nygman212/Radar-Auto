@@ -240,7 +240,7 @@ fun HeatmapScreen(
         }
     }
 
-    val mapCardBlock: @Composable () -> Unit = {
+    val mapCardBlock: @Composable (Modifier) -> Unit = { mapModifier ->
         GroupedAlertHeatmapCard(
             currentLocation = currentLocation,
             radarEncounters = visibleRadarForHeat,
@@ -267,7 +267,8 @@ fun HeatmapScreen(
                 selectedSabreGroupId = group.id
                 mapFocusPoint = group.centerLat to group.centerLng
                 mapFocusNonce++
-            }
+            },
+            modifier = mapModifier
         )
     }
 
@@ -372,7 +373,7 @@ fun HeatmapScreen(
                         )
                     }
 
-                    // Row 2: Quick Band Filter Chips (All, Ka, K, MRCD, Laser)
+                    // Row 2: Quick Band Filter Chips (All, Ka, K, X, MRCD, Laser)
                     if (sourceFilter != HeatmapSourceFilter.SABRE) {
                         FlowWrapRow(horizontalSpacing = 8.dp, verticalSpacing = 6.dp) {
                             HeatmapBandQuickFilter.entries.forEach { quickBand ->
@@ -386,7 +387,9 @@ fun HeatmapScreen(
                                         Text(
                                             text = quickBand.label,
                                             fontFamily = MonoFontFamily,
-                                            fontWeight = FontWeight.SemiBold
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     },
                                     colors = FilterChipDefaults.filterChipColors(
@@ -940,35 +943,94 @@ fun HeatmapScreen(
         ) {
             Column(
                 modifier = Modifier
-                    .weight(1.1f)
+                    .weight(1.15f)
                     .fillMaxHeight()
                     .testTag("heatmap_expanded_map_pane"),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 headerBlock()
-                mapCardBlock()
+                mapCardBlock(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
             }
             LazyColumn(
                 modifier = Modifier
-                    .weight(0.9f)
+                    .weight(0.85f)
                     .fillMaxHeight()
                     .testTag("heatmap_expanded_inspector_pane"),
-                contentPadding = PaddingValues(bottom = 104.dp),
+                contentPadding = PaddingValues(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 content = controlsAndListsBlock
             )
         }
     } else {
-        LazyColumn(
+        Column(
             modifier = modifier
                 .fillMaxSize()
-                .testTag("heatmap_review_screen"),
-            contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 104.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .testTag("heatmap_review_screen")
         ) {
-            item(key = "heatmap_header", contentType = "header") { headerBlock() }
-            item(key = "heatmap_map_card", contentType = "map") { mapCardBlock() }
-            controlsAndListsBlock()
+            // Top 45%: Compact header + pinned map canvas
+            Column(
+                modifier = Modifier
+                    .weight(0.45f)
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 8.dp)
+                    .testTag("heatmap_compact_map_pane"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.heatmap_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.accentContainer,
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                        modifier = Modifier.testTag("rolling_db_badge")
+                    ) {
+                        Text(
+                            text = "${timeWindow.shortLabel.uppercase(Locale.US)} • $totalRetainedCount",
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onAccentContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                mapCardBlock(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // Bottom 55%: Scrollable filters, cluster list, Auto-Mute Suggestions & Mute Zones
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.55f)
+                    .fillMaxWidth()
+                    .testTag("heatmap_compact_controls_pane"),
+                contentPadding = PaddingValues(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = controlsAndListsBlock
+            )
         }
     }
 

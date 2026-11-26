@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.os.SystemClock
 import android.util.Log
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
@@ -38,7 +39,11 @@ object TomTomRoutingClient {
         avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
         avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways
     ): List<OpenRoutePlan> {
-        val apiKey = MapsConfig.tomTomApiKey() ?: return emptyList()
+        val apiKey = MapsConfig.tomTomApiKey()
+        if (apiKey == null) {
+            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Routing")
+            return emptyList()
+        }
         val url = buildRoutingUrl(
             origin = origin,
             destination = destination,
@@ -54,16 +59,33 @@ object TomTomRoutingClient {
             .header("Accept", "application/json")
             .build()
 
+        val startMs = SystemClock.elapsedRealtime()
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
+                    RadarAppState.recordTomTomApiResult(
+                        httpCode = resp.code,
+                        latencyMs = elapsedMs,
+                        endpoint = "Routing"
+                    )
                     Log.w(TAG, "TomTom routing HTTP ${resp.code}")
                     return emptyList()
                 }
+                RadarAppState.recordTomTomApiResult(
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    endpoint = "Routing"
+                )
                 val body = resp.body?.string().orEmpty()
                 parseTomTomRoutesJson(body, destination, origin)
             }
         }.onFailure { err ->
+            RadarAppState.recordTomTomApiResult(
+                latencyMs = SystemClock.elapsedRealtime() - startMs,
+                networkError = true,
+                endpoint = "Routing"
+            )
             Log.w(TAG, "TomTom routing request failed", err)
         }.getOrDefault(emptyList())
     }

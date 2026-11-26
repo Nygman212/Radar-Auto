@@ -742,9 +742,13 @@ internal fun RouteOverviewMapCanvas(
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
-                .onSizeChanged {
-                    mapView.requestLayout()
-                    mapView.invalidate()
+                .onSizeChanged { size ->
+                    if (size.width > 0 && size.height > 0) {
+                        mapView.post {
+                            mapView.requestLayout()
+                            mapView.invalidate()
+                        }
+                    }
                 }
         )
 

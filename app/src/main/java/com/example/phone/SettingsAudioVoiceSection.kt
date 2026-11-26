@@ -67,7 +67,7 @@ internal fun SettingsAudioVoiceSection(
         ToggleSettingRow(
             icon = Icons.Default.GraphicEq,
             title = "Navigation Audio Ducking",
-            subtitle = "Lower music cleanly during spoken threat alerts",
+            subtitle = stringResource(R.string.audio_ducking_threat_only_subtitle),
             checked = settings.audioDuckingEnabled,
             onCheckedChange = { viewModel.saveSettings(settings.copy(audioDuckingEnabled = it)) }
         )
@@ -160,6 +160,44 @@ internal fun SettingsAudioVoiceSection(
                     .testTag("chip_silent_k_band")
             )
         }
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        SliderSettingRow(
+            title = stringResource(R.string.auto_mute_xk_title),
+            value = settings.xKAutoMuteDelaySec.coerceIn(0, 20).toFloat(),
+            valueRange = 0f..20f,
+            steps = 19,
+            valueFormatter = { v ->
+                val sec = v.roundToInt().coerceIn(0, 20)
+                if (sec == 0) "Off" else "${sec}s"
+            },
+            onValueCommitted = { v ->
+                viewModel.saveSettings(
+                    settings.copy(xKAutoMuteDelaySec = v.roundToInt().coerceIn(0, 20))
+                )
+            },
+            testTag = "slider_auto_mute_xk"
+        )
+        SliderSettingRow(
+            title = stringResource(R.string.auto_mute_ka_other_title),
+            value = settings.kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20).toFloat(),
+            valueRange = 0f..20f,
+            steps = 19,
+            valueFormatter = { v ->
+                val sec = v.roundToInt().coerceIn(0, 20)
+                if (sec == 0) "Off" else "${sec}s"
+            },
+            onValueCommitted = { v ->
+                viewModel.saveSettings(
+                    settings.copy(kaMrcdOtherAutoMuteDelaySec = v.roundToInt().coerceIn(0, 20))
+                )
+            },
+            testTag = "slider_auto_mute_ka_other"
+        )
+        Text(
+            text = stringResource(R.string.auto_mute_split_caption),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.AutoAwesome,

@@ -219,19 +219,19 @@ class MachEHeadlightAndClusterTbtTest {
         )
         assertFalse(farDecision.shouldBeActive)
 
-        // 2.8 mi out (4,500 m <= 4,828.032 m) -> ON via 3.0 mi distance trigger
+        // 1.4 mi out (2,250 m <= 2,414.016 m default 1.5 mi) -> ON via highway distance trigger
         val triggerDecision = sm.evaluate(
             ClusterGatingInput(
                 mode = ClusterTbtMode.SMART_HYBRID_GATED,
                 hasActiveDestination = true,
                 isTripCompleted = false,
-                step = highwayExit.copy(distanceMeters = 4_500),
-                currentSpeedMps = 25.0,
+                step = highwayExit.copy(distanceMeters = 2_250),
+                currentSpeedMps = 15.0,
                 drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
             )
         )
         assertTrue(triggerDecision.shouldBeActive)
-        assertEquals("highway_distance_3_0mi", triggerDecision.triggerReason)
+        assertEquals("highway_distance", triggerDecision.triggerReason)
 
         // Completed exit -> next highway step is 6 miles away (~311s at 31 m/s) -> OFF
         val nextLongStep = NavStepPreview(
@@ -340,7 +340,7 @@ class MachEHeadlightAndClusterTbtTest {
             )
         )
         assertTrue(distTriggered.shouldBeActive)
-        assertEquals("surface_distance_750ft", distTriggered.triggerReason)
+        assertEquals("surface_distance", distTriggered.triggerReason)
     }
 
     @Test

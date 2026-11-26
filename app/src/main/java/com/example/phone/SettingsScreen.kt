@@ -2,11 +2,11 @@ package com.example.phone
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,8 +14,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -39,6 +39,19 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import com.example.R
+import com.example.state.VehicleProfile
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 
@@ -46,6 +59,9 @@ import com.example.ui.theme.RadarTheme
  * Slim Settings coordinator that delegates section rendering and high-frequency StateFlow
  * collection (activity logs, speed limits, polling stats, lockouts) to focused section composables
  * in [SettingsNavigationSection.kt], [SettingsAudioVoiceSection.kt], and [SettingsRadarSection.kt].
+ *
+ * Uses a balanced 1.15fr / 0.85fr 2-column grid on Expanded screens (>= 600dp) and reflows cleanly
+ * into a single-column vertical stack on Compact screens (< 600dp).
  */
 @Composable
 fun SettingsScreen(
@@ -57,114 +73,224 @@ fun SettingsScreen(
 ) {
     val colors = RadarTheme.colors
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val vehicleProfilesMap by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
+    val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
+    val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
 
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.TopCenter
-    ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (isExpandedWidth) Modifier.widthIn(max = 760.dp) else Modifier)
-                .testTag("settings_screen_list"),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            item(key = "settings_header", contentType = "header") {
+    var editingProfileId by remember { mutableStateOf(activeVehicleProfile.id) }
+    LaunchedEffect(activeVehicleProfile.id) {
+        editingProfileId = activeVehicleProfile.id
+    }
+
+    val orderedProfiles = remember(vehicleProfilesMap) {
+        vehicleProfilesMap.values.toList()
+    }
+    val editingProfile = vehicleProfilesMap[editingProfileId] ?: activeVehicleProfile
+
+    val primaryAppearanceAndMapItems: LazyListScope.() -> Unit = {
+        item(key = "settings_header", contentType = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
                     text = "Settings",
                     style = MaterialTheme.typography.headlineMedium,
                     color = colors.textPrimary
                 )
-            }
-
-            // 1. Always-visible Appearance (Day / Night / System) card
-            item(key = "appearance_card", contentType = "appearance") {
-                SettingsAppearanceCard(
-                    settings = settings,
-                    onSaveSettings = { viewModel.saveSettings(it) }
-                )
-            }
-
-            // 1b. Phone-only Vehicle & Color/Stripe Map Avatar Gallery (hidden from Android Auto)
-            item(key = "vehicle_avatar_gallery", contentType = "vehicle_avatar") {
-                VehicleAvatarGalleryCard(
-                    settings = settings,
-                    onSaveSettings = { viewModel.saveSettings(it) }
-                )
-            }
-
-            // 2. Map Style & Overlays (Collapsible)
-            item(key = "section_map_style", contentType = "collapsible") {
-                SettingsMapStyleSection(viewModel = viewModel, settings = settings)
-            }
-
-            // 2b. 21-Day Map Tile Cache Storage & API Savings
-            item(key = "section_map_tile_cache", contentType = "map_cache") {
-                SettingsMapTileCacheCard(viewModel = viewModel)
-            }
-
-            // 3. Audio, Voice & Alerts (Collapsible; collects speedLimitMph locally)
-            item(key = "section_audio_voice", contentType = "collapsible") {
-                SettingsAudioVoiceSection(viewModel = viewModel, settings = settings)
-            }
-
-            // 4. Driving & Corridor Filters (Collapsible)
-            item(key = "section_corridor_filters", contentType = "collapsible") {
-                SettingsCorridorFiltersSection(viewModel = viewModel, settings = settings)
-            }
-
-            // 5. Auto-Lockouts & Quiet Ride (Collapsible; collects lockoutRules locally)
-            item(key = "section_lockouts", contentType = "collapsible") {
-                SettingsAutoLockoutsSection(viewModel = viewModel, settings = settings)
-            }
-
-            // 5b. Smart Protection & Power (Collapsible; collects pollingMode/avgZone locally)
-            item(key = "section_smart_protection", contentType = "collapsible") {
-                SettingsSmartProtectionSection(viewModel = viewModel, settings = settings)
-            }
-
-            // 6. Trip History & Telemetry Log (Collapsible; collects trips/activityLog locally)
-            item(key = "section_history_logs", contentType = "collapsible") {
-                SettingsHistoryAndLogsSection(viewModel = viewModel)
-            }
-
-            // 7. Secondary Tools Shortcuts (Diagnostics & AI Co-Pilot)
-            item(key = "secondary_shortcuts", contentType = "actions") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                val isCarConnected = connectedVehicleIdentity != null
+                val badgeLabel = if (isCarConnected) {
+                    stringResource(R.string.vehicle_profile_connected_badge, activeVehicleProfile.displayName)
+                } else {
+                    stringResource(R.string.vehicle_profile_standalone_badge)
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isCarConnected) colors.successBg.copy(alpha = 0.22f) else colors.cardElevated,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isCarConnected) colors.successAccent.copy(alpha = 0.6f) else colors.outline
+                    ),
+                    modifier = Modifier.testTag("settings_connected_vehicle_badge")
                 ) {
-                    OutlinedButton(
-                        onClick = onOpenDiagnostics,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_open_diagnostics_button"),
-                        border = BorderStroke(1.dp, colors.outline)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Diagnostics", maxLines = 1, softWrap = false)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenCopilot,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_open_copilot_button"),
-                        border = BorderStroke(1.dp, colors.outline)
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("AI Co-Pilot", maxLines = 1, softWrap = false)
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (isCarConnected) colors.successAccent else colors.textMuted)
+                        )
+                        Icon(
+                            imageVector = Icons.Default.DirectionsCar,
+                            contentDescription = null,
+                            tint = if (isCarConnected) colors.successAccent else colors.textSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isCarConnected) colors.textPrimary else colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
+        }
 
-            item(key = "settings_bottom_spacer", contentType = "spacer") {
-                Spacer(modifier = Modifier.height(16.dp))
+        // 1. Always-visible Appearance & Cockpit Display card
+        item(key = "appearance_card", contentType = "appearance") {
+            SettingsAppearanceCard(
+                viewModel = viewModel,
+                settings = settings,
+                onSaveSettings = { viewModel.saveSettings(it) },
+                editingProfile = editingProfile,
+                connectedIdentity = connectedVehicleIdentity,
+                onSaveVehicleProfile = { viewModel.saveVehicleProfile(it) }
+            )
+        }
+
+        // 1b. Phone-only Vehicle & Color/Stripe Map Avatar Gallery (hidden from Android Auto)
+        item(key = "vehicle_avatar_gallery", contentType = "vehicle_avatar") {
+            VehicleAvatarGalleryCard(
+                settings = settings,
+                onSaveSettings = { viewModel.saveSettings(it) },
+                editingProfile = editingProfile,
+                allProfiles = orderedProfiles,
+                activeProfileId = activeVehicleProfile.id,
+                connectedIdentity = connectedVehicleIdentity,
+                onSelectProfileToEdit = { selectedId -> editingProfileId = selectedId },
+                onSaveVehicleProfile = { viewModel.saveVehicleProfile(it) }
+            )
+        }
+
+        // 2. Map Style & Overlays (Collapsible)
+        item(key = "section_map_style", contentType = "collapsible") {
+            SettingsMapStyleSection(viewModel = viewModel, settings = settings)
+        }
+
+        // 2b. 21-Day Map Tile Cache Storage & API Savings
+        item(key = "section_map_tile_cache", contentType = "map_cache") {
+            SettingsMapTileCacheCard(viewModel = viewModel)
+        }
+    }
+
+    val radarAudioAndSystemItems: LazyListScope.() -> Unit = {
+        // 3. Audio, Voice & Alerts (Collapsible; collects speedLimitMph locally)
+        item(key = "section_audio_voice", contentType = "collapsible") {
+            SettingsAudioVoiceSection(viewModel = viewModel, settings = settings)
+        }
+
+        // 4. Driving & Corridor Filters (Collapsible)
+        item(key = "section_corridor_filters", contentType = "collapsible") {
+            SettingsCorridorFiltersSection(viewModel = viewModel, settings = settings)
+        }
+
+        // 5. Auto-Lockouts & Quiet Ride (Collapsible; collects lockoutRules locally)
+        item(key = "section_lockouts", contentType = "collapsible") {
+            SettingsAutoLockoutsSection(viewModel = viewModel, settings = settings)
+        }
+
+        // 5b. Smart Protection & Power (Collapsible; collects pollingMode/avgZone locally)
+        item(key = "section_smart_protection", contentType = "collapsible") {
+            SettingsSmartProtectionSection(viewModel = viewModel, settings = settings)
+        }
+
+        // 6. Trip History & Telemetry Log (Collapsible; collects trips/activityLog locally)
+        item(key = "section_history_logs", contentType = "collapsible") {
+            SettingsHistoryAndLogsSection(viewModel = viewModel)
+        }
+
+        // 6b. Compact System & API Health Status Row (taps through to Diagnostics)
+        item(key = "section_system_api_health", contentType = "system_health") {
+            SettingsSystemApiHealthRow(
+                viewModel = viewModel,
+                settings = settings,
+                onOpenDiagnostics = onOpenDiagnostics
+            )
+        }
+
+        // 7. Secondary Tools Shortcuts (Diagnostics & AI Co-Pilot)
+        item(key = "secondary_shortcuts", contentType = "actions") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenDiagnostics,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_open_diagnostics_button"),
+                    border = BorderStroke(1.dp, colors.outline)
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Diagnostics", maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onOpenCopilot,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_open_copilot_button"),
+                    border = BorderStroke(1.dp, colors.outline)
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("AI Co-Pilot", maxLines = 1, softWrap = false)
+                }
             }
+        }
+
+        item(key = "settings_bottom_spacer", contentType = "spacer") {
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+
+    if (isExpandedWidth) {
+        Row(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .testTag("settings_screen_list"),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1.15f)
+                    .fillMaxHeight()
+                    .testTag("settings_expanded_left_pane"),
+                contentPadding = PaddingValues(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = primaryAppearanceAndMapItems
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.85f)
+                    .fillMaxHeight()
+                    .testTag("settings_expanded_right_pane"),
+                contentPadding = PaddingValues(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = radarAudioAndSystemItems
+            )
+        }
+    } else {
+        LazyColumn(
+            modifier = modifier
+                .fillMaxSize()
+                .testTag("settings_screen_list"),
+            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            primaryAppearanceAndMapItems()
+            radarAudioAndSystemItems()
         }
     }
 }

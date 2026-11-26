@@ -347,7 +347,7 @@ class LocationDrivingModeClassifier(
 
             return when {
                 speedMph >= 55.0 -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
-                speedMph in 1.0..35.0 -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+                speedMph in 1.0..40.0 -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
                 else -> null
             }
         }
@@ -464,6 +464,32 @@ object VoiceAlertPolicy {
         if (!settings.speedThresholdSuppressionEnabled) return false
         val threshold = effectiveVoiceThresholdMph(speedLimitMph, settings.speedThresholdMarginPercent)
         return currentSpeedMph <= threshold
+    }
+
+    /**
+     * Strict Speed-Limit Override: returns true whenever speed-limit Quiet Ride awareness is
+     * enabled (Voice Speed Threshold or Quiet Below Speed Limit) and current vehicle speed
+     * strictly exceeds `(postedSpeedLimit + speedLimitMargin)`.
+     *
+     * When true, Low-Speed Quiet Ride and speed-based alert suppression MUST be overridden
+     * so active radar/laser alerts are never silenced while speeding (e.g., 38 mph in a 25 mph zone).
+     */
+    fun isOverSpeedLimitThreshold(
+        currentSpeedMph: Double,
+        speedLimitMph: Int?,
+        settings: RadarHudSettings
+    ): Boolean {
+        val speedLimitQuietEnabled = settings.speedThresholdSuppressionEnabled ||
+            settings.quietBelowSpeedLimit ||
+            settings.muteAllAlertsUnderSpeedLimit
+        if (!speedLimitQuietEnabled) return false
+        val limit = speedLimitMph?.takeIf { it > 0 } ?: return false
+        val threshold = if (settings.speedThresholdSuppressionEnabled) {
+            effectiveVoiceThresholdMph(limit, settings.speedThresholdMarginPercent)
+        } else {
+            limit.toDouble()
+        }
+        return currentSpeedMph > threshold
     }
 
     fun formatSpeedSuppressionReason(speedLimitMph: Int?, marginPercent: Int): String {

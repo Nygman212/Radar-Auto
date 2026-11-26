@@ -84,13 +84,17 @@ fun InstantMuteHudFab(
                     fontFamily = MonoFontFamily,
                     fontWeight = FontWeight.ExtraBold,
                     style = MaterialTheme.typography.titleMedium,
-                    color = contentColor
+                    color = contentColor,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 Text(
                     text = if (isMuted) "TAP TO UNMUTE EARLY" else "SILENCE RADAR 30s",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
-                    color = contentColor.copy(alpha = 0.88f)
+                    color = contentColor.copy(alpha = 0.88f),
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }

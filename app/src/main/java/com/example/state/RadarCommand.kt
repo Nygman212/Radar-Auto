@@ -14,6 +14,7 @@ sealed interface RadarCommand {
     data class MuteR8(val targetMuted: Boolean? = null) : RadarCommand
     data object UserMarkR8 : RadarCommand
     data object AutoConnectR8 : RadarCommand
+    data object StartSessionDetectorScan : RadarCommand
     data object StartBleScan : RadarCommand
     data object StopBleScan : RadarCommand
     data class ConnectR8Device(val device: BluetoothDevice) : RadarCommand
@@ -43,7 +44,11 @@ sealed interface RadarCommand {
 
     // Audio, TTS & Voice Recognition
     data object SilenceAudio : RadarCommand
-    data class SpeakTts(val message: String, val queueFlush: Boolean = false) : RadarCommand
+    data class SpeakTts(
+        val message: String,
+        val queueFlush: Boolean = false,
+        val isThreatAlert: Boolean = false
+    ) : RadarCommand
     data class PreviewBandTone(val band: RadarBand, val isInstantOn: Boolean = false) : RadarCommand
     data object StartVoiceRecognition : RadarCommand
     data object StopVoiceRecognition : RadarCommand

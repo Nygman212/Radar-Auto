@@ -21,11 +21,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.GpsOff
-import androidx.compose.material.icons.filled.Radar
-import androidx.compose.material.icons.filled.Route
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -45,14 +42,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.state.NavSdkStatus
+import com.example.state.RadarBand
 import com.example.state.RoadAlert
-import com.example.state.TelemetrySpeedSource
-import com.example.state.ThreatSummaryStatus
 import com.example.state.UnidenConnectionState
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import com.example.voice.VoiceListeningState
-import java.util.Locale
 
 /**
  * Primary Cockpit HUD screen.
@@ -90,7 +85,7 @@ fun CockpitScreen(
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             LazyColumn(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1.15f),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 96.dp)
             ) {
@@ -141,17 +136,10 @@ fun CockpitScreen(
                         )
                     }
                 }
-                item(key = "section_r8", contentType = "collapsible") {
-                    CockpitUnidenSectionSlot(
-                        viewModel = viewModel,
-                        onOpenDevicesTab = onOpenDevicesTab,
-                        onOpenDiagnostics = onOpenDiagnostics
-                    )
-                }
             }
 
             LazyColumn(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.85f),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 96.dp)
             ) {
@@ -175,16 +163,17 @@ fun CockpitScreen(
                         CockpitRoadAlertItemSlot(viewModel = viewModel, alert = alert)
                     }
                 }
-                item(key = "section_trip", contentType = "collapsible") {
+                item(key = "section_trip", contentType = "trip_summary") {
                     CockpitRouteAndTripSectionSlot(
                         viewModel = viewModel,
                         onOpenNavigateTab = onOpenNavigateTab
                     )
                 }
-                item(key = "section_copilot", contentType = "collapsible") {
-                    CockpitAiCopilotSectionSlot(
+                item(key = "section_band_bogey", contentType = "bogey_telemetry") {
+                    CockpitActiveBandBogeySlot(
                         viewModel = viewModel,
-                        onOpenCopilot = onOpenCopilot
+                        onOpenDevicesTab = onOpenDevicesTab,
+                        onOpenDiagnostics = onOpenDiagnostics
                     )
                 }
             }
@@ -192,7 +181,7 @@ fun CockpitScreen(
     } else {
         LazyColumn(
             modifier = modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 104.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 116.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item(key = "hero_banner", contentType = "hero") {
@@ -262,23 +251,17 @@ fun CockpitScreen(
                     CockpitRoadAlertItemSlot(viewModel = viewModel, alert = alert)
                 }
             }
-            item(key = "section_r8", contentType = "collapsible") {
-                CockpitUnidenSectionSlot(
-                    viewModel = viewModel,
-                    onOpenDevicesTab = onOpenDevicesTab,
-                    onOpenDiagnostics = onOpenDiagnostics
-                )
-            }
-            item(key = "section_trip", contentType = "collapsible") {
+            item(key = "section_trip", contentType = "trip_summary") {
                 CockpitRouteAndTripSectionSlot(
                     viewModel = viewModel,
                     onOpenNavigateTab = onOpenNavigateTab
                 )
             }
-            item(key = "section_copilot", contentType = "collapsible") {
-                CockpitAiCopilotSectionSlot(
+            item(key = "section_band_bogey", contentType = "bogey_telemetry") {
+                CockpitActiveBandBogeySlot(
                     viewModel = viewModel,
-                    onOpenCopilot = onOpenCopilot
+                    onOpenDevicesTab = onOpenDevicesTab,
+                    onOpenDiagnostics = onOpenDiagnostics
                 )
             }
             item(key = "bottom_spacer", contentType = "spacer") {
@@ -295,6 +278,7 @@ private fun CockpitHeroBannerSlot(
 ) {
     val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorSessionMode by viewModel.detectorSessionMode.collectAsStateWithLifecycle()
     val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
     val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
     val drivingMode by viewModel.drivingEnvironmentMode.collectAsStateWithLifecycle()
@@ -303,12 +287,14 @@ private fun CockpitHeroBannerSlot(
         destinationName = activeDest?.name,
         navStatus = navStatus,
         unidenState = unidenState,
+        detectorSessionMode = detectorSessionMode,
         sabreStatus = sabreStatus,
         serviceRunning = serviceRunning,
         drivingMode = drivingMode,
         onToggleService = {
             if (serviceRunning) viewModel.stopHudService() else viewModel.startHudService()
-        }
+        },
+        onScanForDetector = { viewModel.startSessionDetectorScan() }
     )
 }
 
@@ -335,27 +321,17 @@ private fun CockpitSpeedGaugeSlot(viewModel: RadarHudViewModel) {
             onRadarGaugeClick = { viewModel.toggleMuteR8() },
             modifier = Modifier.fillMaxWidth()
         )
-        Row(
+        Text(
+            text = speedSource.formatSourceCaption(),
+            fontFamily = MonoFontFamily,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.textMuted,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val isR8Primary = speedSource.speedSource == TelemetrySpeedSource.UNIDEN_R8
-            Text(
-                text = "SPEED: ${speedSource.speedSource.label.uppercase(Locale.US)}",
-                fontFamily = MonoFontFamily,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (isR8Primary) colors.successAccent else colors.textSecondary
-            )
-            Text(
-                text = "LIMIT: ${speedSource.speedLimitSource.label.uppercase(Locale.US)}",
-                fontFamily = MonoFontFamily,
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.textSecondary
-            )
-        }
+                .padding(horizontal = 6.dp)
+                .testTag("cockpit_speed_source_caption")
+        )
     }
 }
 
@@ -498,9 +474,8 @@ private fun CockpitQuickActionDockSlot(
     recordAudioGranted: Boolean
 ) {
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
-    val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
+    val activeAlert by viewModel.activeRadarAlert.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
-    val r8ThreatSummaryState by viewModel.r8ThreatSummaryState.collectAsStateWithLifecycle()
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -511,13 +486,14 @@ private fun CockpitQuickActionDockSlot(
         }
     }
 
+    val hasActiveLockoutCandidate = activeAlert != null &&
+        (activeAlert?.band == RadarBand.K || activeAlert?.band == RadarBand.X)
+
     CockpitQuickActionDock(
         isR8Connected = unidenState is UnidenConnectionState.Connected,
-        isMuted = r8Muted,
+        hasActiveLockoutCandidate = hasActiveLockoutCandidate,
         voiceState = voiceState,
-        isAnalyzingR8 = r8ThreatSummaryState is ThreatSummaryStatus.Analyzing,
-        onToggleMute = { viewModel.toggleMuteR8() },
-        onUserMark = { viewModel.sendUserMarkR8() },
+        onMarkClick = { viewModel.markActiveOrSendR8Mark() },
         onReportTrap = { viewModel.reportPoliceTrap() },
         onVoiceClick = {
             if (voiceState is VoiceListeningState.Listening) {
@@ -527,8 +503,7 @@ private fun CockpitQuickActionDockSlot(
             } else {
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
-        },
-        onSummarizeR8 = { viewModel.requestR8ThreatSummary(speakResult = true) }
+        }
     )
 }
 
@@ -571,80 +546,6 @@ private fun CockpitRoadAlertItemSlot(
 }
 
 @Composable
-private fun CockpitUnidenSectionSlot(
-    viewModel: RadarHudViewModel,
-    onOpenDevicesTab: () -> Unit,
-    onOpenDiagnostics: () -> Unit
-) {
-    val colors = RadarTheme.colors
-    val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
-    val activeAlert by viewModel.activeRadarAlert.collectAsStateWithLifecycle()
-    val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
-    val bogeyCount by viewModel.activeBogeyCount.collectAsStateWithLifecycle()
-    val isInstantOn by viewModel.activeInstantOn.collectAsStateWithLifecycle()
-    val suppressionReason by viewModel.activeAlertSuppressionReason.collectAsStateWithLifecycle()
-    val unidenAutomation by viewModel.unidenAutomation.collectAsStateWithLifecycle()
-    val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
-    val muteRemainingMap by viewModel.alertMuteRemainingSecMap.collectAsStateWithLifecycle()
-
-    val isR8Connected = unidenState is UnidenConnectionState.Connected
-    val radarMuteKey = activeAlert?.let { "radar_${it.band.name}" }
-    val activeRadarMuteSec = maxOf(
-        instantMuteRemainingSec,
-        radarMuteKey?.let { muteRemainingMap[it] } ?: 0
-    )
-
-    val r8BadgeText = when {
-        activeAlert != null -> "${activeAlert!!.band.displayName} ${activeAlert!!.signalBars}/${activeAlert!!.maxBars}"
-        isR8Connected -> if (r8Muted) "Muted" else "Armed"
-        else -> "Standby"
-    }
-    val r8BadgeBg = when {
-        activeAlert != null -> colors.dangerBg
-        isR8Connected && r8Muted -> colors.warningBg
-        isR8Connected -> colors.successBg
-        else -> colors.accentContainer
-    }
-    val r8BadgeFg = when {
-        activeAlert != null -> colors.onDanger
-        isR8Connected && r8Muted -> colors.onWarning
-        isR8Connected -> colors.onSuccess
-        else -> colors.onAccentContainer
-    }
-
-    CollapsibleSectionCard(
-        title = "Uniden R8 Telemetry",
-        subtitle = if (activeAlert != null) "${activeAlert!!.band.displayName} ${activeAlert!!.formattedFrequency()}" else "Band monitor, lockouts & BLE diagnostics",
-        icon = Icons.Default.Radar,
-        badgeText = r8BadgeText,
-        badgeColor = r8BadgeBg,
-        badgeContentColor = r8BadgeFg,
-        initiallyExpanded = activeAlert != null,
-        testTag = "cockpit_section_r8"
-    ) {
-        UnidenTelemetryCard(
-            connectionState = unidenState,
-            activeAlert = activeAlert,
-            isMuted = r8Muted,
-            bogeyCount = bogeyCount,
-            isInstantOn = isInstantOn,
-            suppressionReason = suppressionReason,
-            automationState = unidenAutomation,
-            activeMuteRemainingSec = activeRadarMuteSec,
-            onMuteActiveAlert = {
-                activeAlert?.let { hit ->
-                    viewModel.muteAlertOnTap("radar_${hit.band.name}", isRadar = true)
-                }
-            },
-            onCycleR8Mode = { next -> viewModel.setManualR8SensitivityMode(next) },
-            onLockoutActive = { viewModel.lockoutActiveAlert() },
-            onOpenDevices = onOpenDevicesTab,
-            onOpenDiagnostics = onOpenDiagnostics
-        )
-    }
-}
-
-@Composable
 private fun CockpitRouteAndTripSectionSlot(
     viewModel: RadarHudViewModel,
     onOpenNavigateTab: () -> Unit
@@ -654,71 +555,62 @@ private fun CockpitRouteAndTripSectionSlot(
     val activeTrip by viewModel.activeTrip.collectAsStateWithLifecycle()
     val tripHistory by viewModel.tripHistory.collectAsStateWithLifecycle()
 
-    val tripSubtitle = if (activeDest != null) {
-        "Routing to ${activeDest!!.name}"
-    } else if (activeTrip.isActive) {
-        String.format(Locale.US, "%.1f mi • Avg %d mph", activeTrip.distanceMiles, activeTrip.averageSpeedMph.toInt())
-    } else {
-        "Cruise Mode • No active route"
-    }
-
-    CollapsibleSectionCard(
-        title = "Route & Trip Summary",
-        subtitle = tripSubtitle,
-        icon = Icons.Default.Route,
-        initiallyExpanded = activeDest != null,
-        testTag = "cockpit_section_trip"
-    ) {
-        RouteAndTripCombinedCard(
-            destinationName = activeDest?.name,
-            instruction = navStep?.instruction,
-            roadName = navStep?.roadName,
-            distanceMeters = navStep?.distanceMeters,
-            trip = activeTrip,
-            latestSavedTrip = tripHistory.firstOrNull(),
-            onOpenRoute = onOpenNavigateTab,
-            onStopGuidance = { viewModel.stopNavigation() },
-            onSaveTrip = { viewModel.saveCurrentTrip() }
-        )
-    }
+    RouteAndTripCombinedCard(
+        destinationName = activeDest?.name,
+        instruction = navStep?.instruction,
+        roadName = navStep?.roadName,
+        distanceMeters = navStep?.distanceMeters,
+        trip = activeTrip,
+        latestSavedTrip = tripHistory.firstOrNull(),
+        onOpenRoute = onOpenNavigateTab,
+        onStopGuidance = { viewModel.stopNavigation() },
+        onSaveTrip = { viewModel.saveCurrentTrip() }
+    )
 }
 
 @Composable
-private fun CockpitAiCopilotSectionSlot(
+private fun CockpitActiveBandBogeySlot(
     viewModel: RadarHudViewModel,
-    onOpenCopilot: () -> Unit
+    onOpenDevicesTab: () -> Unit,
+    onOpenDiagnostics: () -> Unit
 ) {
+    val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorSessionMode by viewModel.detectorSessionMode.collectAsStateWithLifecycle()
+    val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
+    val trackedBogeys by viewModel.activeTrackedBogeys.collectAsStateWithLifecycle()
     val recentR8Telemetry by viewModel.recentR8Telemetry.collectAsStateWithLifecycle()
-    val r8ThreatSummaryState by viewModel.r8ThreatSummaryState.collectAsStateWithLifecycle()
-    val aiBriefState by viewModel.aiBriefState.collectAsStateWithLifecycle()
+    val unidenAutomation by viewModel.unidenAutomation.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val speedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
+    val muteRemainingMap by viewModel.alertMuteRemainingSecMap.collectAsStateWithLifecycle()
 
-    CollapsibleSectionCard(
-        title = "AI Co-Pilot & Threat Brief",
-        subtitle = "Live R8 threat triage, drive brief & telemetry Q&A",
-        icon = Icons.Default.AutoAwesome,
-        initiallyExpanded = false,
-        testTag = "cockpit_section_copilot"
-    ) {
-        AiIntelligenceHubCard(
-            recentAlertsCount = recentR8Telemetry.size,
-            threatStatus = r8ThreatSummaryState,
-            briefState = aiBriefState,
-            onSummarizeR8 = { viewModel.requestR8ThreatSummary(speakResult = true) },
-            onGenerateBrief = { viewModel.generateAiDriveBrief() },
-            onSpeak = { text -> viewModel.speakAiBrief(text) }
-        )
-        OutlinedButton(
-            onClick = onOpenCopilot,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .testTag("cockpit_open_copilot_button")
-        ) {
-            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Open Full AI Co-Pilot Chat")
-        }
-    }
+    val activeAlert by viewModel.activeRadarAlert.collectAsStateWithLifecycle()
+    val radarMuteKey = activeAlert?.let { "radar_${it.band.name}" }
+    val activeRadarMuteSec = maxOf(
+        instantMuteRemainingSec,
+        radarMuteKey?.let { muteRemainingMap[it] } ?: 0
+    )
+
+    ActiveBandBogeyTelemetryCard(
+        connectionState = unidenState,
+        detectorSessionMode = detectorSessionMode,
+        isMuted = r8Muted,
+        trackedBogeys = trackedBogeys,
+        lastHitRecord = recentR8Telemetry.lastOrNull(),
+        automationState = unidenAutomation,
+        settings = settings,
+        currentSpeedMph = speedMph,
+        activeMuteRemainingSec = activeRadarMuteSec,
+        onPruneStaleBogeys = { viewModel.pruneTrackedBogeys() },
+        onMuteBogey = { bogey ->
+            viewModel.muteAlertOnTap("radar_${bogey.band.name}", isRadar = true)
+        },
+        onLockoutActive = { viewModel.lockoutActiveAlert() },
+        onCycleR8Mode = { next -> viewModel.setManualR8SensitivityMode(next) },
+        onOpenDevices = onOpenDevicesTab,
+        onOpenDiagnostics = onOpenDiagnostics
+    )
 }
 
 fun formatMetersShort(meters: Int): String {

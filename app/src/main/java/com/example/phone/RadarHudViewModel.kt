@@ -47,9 +47,12 @@ import com.example.state.RoutePoi
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
+import com.example.state.DetectorSessionMode
 import com.example.state.SettingsStore
 import com.example.state.TripSummary
 import com.example.state.UnidenSensitivityMode
+import com.example.state.VehicleProfile
+import com.example.state.VehicleStripeStyle
 import com.example.trip.TripSummaryStore
 import com.example.uniden.BlePacketLogger
 import com.example.uniden.UnidenR8BleManager
@@ -140,6 +143,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val navSdkStatus = RadarAppState.navSdkStatus
     val navSdkMessage = RadarAppState.navSdkMessage
     val unidenConnectionState = RadarAppState.unidenConnectionState
+    val detectorSessionMode = RadarAppState.detectorSessionMode
+    val wasDetectorConnectedThisSession = RadarAppState.wasDetectorConnectedThisSession
+    val vehicleProfiles = RadarAppState.vehicleProfiles
+    val activeVehicleProfile = RadarAppState.activeVehicleProfile
+    val connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity
     val activeRadarAlert = RadarAppState.activeRadarAlert
     val r8Muted = RadarAppState.r8Muted
     val pairedDevices = RadarAppState.pairedDevices
@@ -150,6 +158,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val sabrePluginPackage = RadarAppState.sabrePluginPackage
     val sabreDiagnostic = RadarAppState.sabreDiagnostic
     val sabreIpcDiagnostics = RadarAppState.sabreIpcDiagnostics
+    val lastSabrePollMs = RadarAppState.lastSabrePollMs
+    val tomTomApiHealth = RadarAppState.tomTomApiHealth
+    val aiTriageHealth = RadarAppState.aiTriageHealth
     val filteredSabreAlerts = RadarAppState.filteredSabreAlerts
     val rawSabreAlerts = RadarAppState.rawSabreAlerts
     val filterMode = RadarAppState.filterMode
@@ -183,6 +194,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val visibleHeatmapBands = RadarAppState.visibleHeatmapBands
     val instantMuteUntilMs = RadarAppState.instantMuteUntilMs
     val activeBogeyCount = RadarAppState.activeBogeyCount
+    val activeTrackedBogeys = RadarAppState.activeTrackedBogeys
     val activeInstantOn = RadarAppState.activeInstantOn
     val activeAlertSuppressionReason = RadarAppState.activeAlertSuppressionReason
     val aircraftTargets = RadarAppState.aircraftTargets
@@ -340,8 +352,36 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         VoiceCommandCoordinator.onAiBriefUiRequested = { generateAiDriveBrief() }
         VoiceCommandCoordinator.onCopilotUiRequested = { question -> askCopilot(question) }
         viewModelScope.launch {
+            settingsStore.vehicleProfilesFlow.collect { savedProfiles ->
+                RadarAppState.updateVehicleProfiles(savedProfiles)
+            }
+        }
+        viewModelScope.launch {
             settingsStore.settingsFlow.collect { saved ->
-                RadarAppState.updateSettings(saved)
+                val activeProfile = RadarAppState.activeVehicleProfile.value
+                val merged = if (RadarAppState.connectedVehicleIdentity.value != null ||
+                    !activeProfile.isStandaloneDefault
+                ) {
+                    saved.copy(
+                        vehicleAvatarModel = activeProfile.avatarModel,
+                        vehiclePaintColor = activeProfile.paintColor,
+                        vehicleStripeStyle = activeProfile.effectiveStripeStyle,
+                        clusterTelemetryMode = activeProfile.clusterTelemetryMode
+                    )
+                } else {
+                    val standalone = RadarAppState.vehicleProfiles.value[VehicleProfile.DEFAULT_STANDALONE_ID]
+                    if (standalone != null) {
+                        saved.copy(
+                            vehicleAvatarModel = standalone.avatarModel,
+                            vehiclePaintColor = standalone.paintColor,
+                            vehicleStripeStyle = standalone.effectiveStripeStyle,
+                            clusterTelemetryMode = standalone.clusterTelemetryMode
+                        )
+                    } else {
+                        saved
+                    }
+                }
+                RadarAppState.updateSettings(merged)
             }
         }
         viewModelScope.launch {
@@ -425,6 +465,24 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Context-aware Cockpit Mark action:
+     * - When an active K-band or X-band bogey is present, drops a manual GPS + frequency lockout pin.
+     * - Otherwise sends the Uniden R8 BLE User Mark command.
+     */
+    fun markActiveOrSendR8Mark() {
+        val active = activeRadarAlert.value
+        if (active != null && (active.band == RadarBand.K || active.band == RadarBand.X)) {
+            lockoutActiveAlert()
+        } else {
+            sendUserMarkR8()
+        }
+    }
+
+    fun pruneTrackedBogeys() {
+        RadarAppState.pruneTrackedBogeys()
+    }
+
     fun clearR8CommandFeedback() = RadarAppState.clearR8CommandFeedback()
     fun toggleBleHexPause() = BlePacketLogger.togglePaused()
     fun clearBleHexPackets() = BlePacketLogger.clear()
@@ -458,6 +516,33 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopBleScan() = RadarAppState.stopBleScan()
+
+    /**
+     * Manual 6-second bounded BLE detector discovery triggered from the Cockpit Standalone GPS
+     * "Scan for Detector" chip. Transitions silently back to Standalone GPS if nothing is found.
+     */
+    fun startSessionDetectorScan() {
+        val snap = readPermissionsSnapshot()
+        _permissions.value = snap
+        if (!UnidenR8BleManager.hasBluetoothPermissions(getApplication())) {
+            RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Bluetooth permission required to scan for Uniden R8; remaining in Standalone GPS mode"
+            )
+            return
+        }
+        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.SCANNING)
+        if (!serviceRunning.value) {
+            startHudService()
+            viewModelScope.launch {
+                delay(250L)
+                RadarAppState.startSessionDetectorScan()
+            }
+        } else {
+            RadarAppState.startSessionDetectorScan()
+        }
+    }
 
     fun connectR8ByAddress(address: String) {
         if (address.isBlank()) return
@@ -705,6 +790,26 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { settingsStore.saveSettings(updated) }
     }
 
+    /**
+     * Persists vehicle-specific settings (avatar model/color/stripes and cluster telemetry mode)
+     * into the per-vehicle profile map. Never stores radar detector MAC addresses or state.
+     */
+    fun saveVehicleProfile(profile: VehicleProfile) {
+        val normalized = profile.copy(
+            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle)
+        )
+        val updatedMap = LinkedHashMap(RadarAppState.vehicleProfiles.value).apply {
+            put(normalized.id, normalized)
+        }
+        RadarAppState.updateVehicleProfiles(updatedMap)
+        if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
+            RadarAppState.applyActiveVehicleProfile(normalized)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveVehicleProfile(normalized)
+        }
+    }
+
     // Delegated Navigation & Search API
     fun updateSearchQuery(query: String) = navSearchDelegate.updateSearchQuery(query)
     fun submitSearchNow() = navSearchDelegate.submitSearchNow()
@@ -883,7 +988,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun submitCrowdVote(alertId: String, vote: CrowdVoteType) = RadarAppState.submitCrowdVote(alertId, vote)
-    fun reportPoliceTrap() = RadarAppState.reportCrowdTrap(SabreAlertType.POLICE)
+    fun reportPoliceTrap() {
+        if (!serviceRunning.value && _permissions.value.canStartForegroundService) {
+            startHudService()
+            viewModelScope.launch {
+                delay(220L)
+                RadarAppState.reportCrowdTrap(SabreAlertType.POLICE)
+            }
+        } else {
+            RadarAppState.reportCrowdTrap(SabreAlertType.POLICE)
+        }
+    }
 
     fun refreshAircraftOverlay() {
         if (serviceRunning.value) {

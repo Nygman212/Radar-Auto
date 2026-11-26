@@ -387,7 +387,10 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
      * edge of the card. When [AUTO_DISMISS_DURATION_MS] elapses without user interruption, invokes
      * [onAutoDismiss].
      */
-    fun startAutoDismissCountdown(onAutoDismiss: () -> Unit) {
+    fun startAutoDismissCountdown(
+        durationMs: Long = AUTO_DISMISS_DURATION_MS,
+        onAutoDismiss: () -> Unit
+    ) {
         cancelAutoDismiss()
         isAutoDismissPaused = false
         autoDismissRunning = true
@@ -397,7 +400,7 @@ class TripSummaryOverlayView(context: Context) : LinearLayout(context) {
         dismissHintView.text = HINT_TAP_TO_DISMISS
 
         val animator = ValueAnimator.ofFloat(1f, 0f).apply {
-            duration = AUTO_DISMISS_DURATION_MS
+            duration = durationMs.coerceAtLeast(1_000L)
             interpolator = LinearInterpolator()
             addUpdateListener { anim ->
                 val frac = (anim.animatedValue as? Float ?: 0f).coerceIn(0f, 1f)

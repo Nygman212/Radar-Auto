@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.AverageSpeedZoneState
+import com.example.state.DetectorSessionMode
 import com.example.state.EnforcementRiskState
 import com.example.state.NavSdkStatus
 import com.example.state.RadarBand
@@ -113,7 +114,9 @@ internal fun HeroTelemetryBanner(
     sabreStatus: SabreStatus,
     serviceRunning: Boolean,
     drivingMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
-    onToggleService: () -> Unit
+    detectorSessionMode: DetectorSessionMode = DetectorSessionMode.STANDALONE_GPS,
+    onToggleService: () -> Unit,
+    onScanForDetector: () -> Unit = {}
 ) {
     val pulseAlpha = if (serviceRunning) {
         val pulseTransition = rememberInfiniteTransition(label = "hudServicePulse")
@@ -146,121 +149,221 @@ internal fun HeroTelemetryBanner(
             painter = painterResource(id = R.drawable.img_radar_cockpit_banner_1794623437717),
             contentDescription = "RadarHUD telemetry cockpit horizon",
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(148.dp)
+            modifier = Modifier.matchParentSize()
         )
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(148.dp)
+                .matchParentSize()
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            CockpitObsidian.copy(alpha = 0.50f),
-                            CockpitObsidian.copy(alpha = 0.90f)
+                            CockpitObsidian.copy(alpha = 0.52f),
+                            CockpitObsidian.copy(alpha = 0.92f)
                         )
                     )
                 )
-                .padding(16.dp)
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.SpaceBetween
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = "RADAR HUD",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = Color.White
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (serviceRunning) SignalEmerald.copy(alpha = pulseAlpha)
-                                        else TextMuted
-                                    )
-                            )
-                            Text(
-                                text = if (serviceRunning) "Telemetry Active" else "Service Standby",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (serviceRunning) SignalEmerald else TextSecondary
-                            )
-                        }
-                    }
-                    val themeColors = RadarTheme.colors
-                    FilledTonalButton(
-                        onClick = onToggleService,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("toggle_service_button"),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (serviceRunning) themeColors.dangerBg else themeColors.accentContainer,
-                            contentColor = if (serviceRunning) themeColors.onDanger else themeColors.onAccentContainer
-                        )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "RADAR HUD",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = if (serviceRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (serviceRunning) "Stop HUD" else "Start HUD")
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (destinationName != null) "ACTIVE ROUTE" else "MODE",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextMuted
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (serviceRunning) SignalEmerald.copy(alpha = pulseAlpha)
+                                    else TextMuted
+                                )
                         )
                         Text(
-                            text = destinationName ?: "Cruise Protection",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = ElectricCyan,
+                            text = if (serviceRunning) "Telemetry Active" else "Service Standby",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (serviceRunning) SignalEmerald else TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        StatusDotPill(
-                            label = drivingMode.shortCode,
-                            active = true,
-                            activeColor = if (drivingMode == DrivingEnvironmentMode.HIGHWAY) ElectricCyan else SignalEmerald
-                        )
-                        StatusDotPill(
-                            label = "NAV",
-                            active = navStatus == NavSdkStatus.READY || navStatus == NavSdkStatus.NAVIGATING,
-                            activeColor = ElectricCyan
-                        )
-                        StatusDotPill(
-                            label = "R8",
-                            active = unidenState is UnidenConnectionState.Connected,
-                            activeColor = SignalEmerald
-                        )
-                        StatusDotPill(
-                            label = "SABRE",
-                            active = sabreStatus != SabreStatus.IDLE && sabreStatus != SabreStatus.ERROR,
-                            activeColor = RadarAmber
-                        )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                val themeColors = RadarTheme.colors
+                FilledTonalButton(
+                    onClick = onToggleService,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("toggle_service_button"),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (serviceRunning) themeColors.dangerBg else themeColors.accentContainer,
+                        contentColor = if (serviceRunning) themeColors.onDanger else themeColors.onAccentContainer
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (serviceRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (serviceRunning) "Stop HUD" else "Start HUD",
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = if (destinationName != null) "ACTIVE ROUTE" else "MODE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Text(
+                    text = destinationName ?: "Cruise Protection",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ElectricCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cockpit_header_status_pills_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusDotPill(
+                    label = drivingMode.shortCode,
+                    active = true,
+                    activeColor = if (drivingMode == DrivingEnvironmentMode.HIGHWAY) ElectricCyan else SignalEmerald
+                )
+                StatusDotPill(
+                    label = "NAV",
+                    active = navStatus == NavSdkStatus.READY || navStatus == NavSdkStatus.NAVIGATING,
+                    activeColor = ElectricCyan
+                )
+                val isR8Active = unidenState is UnidenConnectionState.Connected ||
+                    detectorSessionMode == DetectorSessionMode.R8_ACTIVE
+                val isScanningDetector = unidenState is UnidenConnectionState.Scanning ||
+                    detectorSessionMode == DetectorSessionMode.SCANNING
+                val detectorPillLabel = when {
+                    isR8Active -> "R8"
+                    isScanningDetector -> stringResource(R.string.detector_scanning_pill)
+                    else -> stringResource(R.string.detector_standalone_gps_pill)
+                }
+                StatusDotPill(
+                    label = detectorPillLabel,
+                    active = isR8Active || isScanningDetector,
+                    activeColor = when {
+                        isR8Active -> SignalEmerald
+                        isScanningDetector -> ElectricCyan
+                        else -> ElectricCyan
+                    },
+                    modifier = Modifier.testTag("cockpit_detector_status_pill")
+                )
+                StatusDotPill(
+                    label = "SABRE",
+                    active = sabreStatus != SabreStatus.IDLE && sabreStatus != SabreStatus.ERROR,
+                    activeColor = RadarAmber
+                )
+            }
+
+            // Calm Standalone GPS status bar + manual "Scan for Detector" tap chip
+            val showScanForDetectorChip = unidenState !is UnidenConnectionState.Connected &&
+                unidenState !is UnidenConnectionState.Connecting &&
+                detectorSessionMode == DetectorSessionMode.STANDALONE_GPS
+            AnimatedVisibility(visible = showScanForDetectorChip) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = CockpitCardElevated.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.32f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onScanForDetector)
+                        .testTag("cockpit_scan_detector_chip")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.GpsFixed,
+                                contentDescription = stringResource(R.string.detector_scan_chip_cd),
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.detector_standalone_gps_label),
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFE2E8F0),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = ElectricCyan.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Radar,
+                                    contentDescription = null,
+                                    tint = ElectricCyan,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.detector_scan_chip_action),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ElectricCyan,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -269,14 +372,20 @@ internal fun HeroTelemetryBanner(
 }
 
 @Composable
-private fun StatusDotPill(label: String, active: Boolean, activeColor: Color) {
+private fun StatusDotPill(
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    modifier: Modifier = Modifier
+) {
     Surface(
         shape = RoundedCornerShape(50),
         color = if (active) activeColor.copy(alpha = 0.18f) else CockpitCardElevated.copy(alpha = 0.85f),
         border = BorderStroke(
             1.dp,
             if (active) activeColor.copy(alpha = 0.6f) else CockpitOutline
-        )
+        ),
+        modifier = modifier
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -292,7 +401,10 @@ private fun StatusDotPill(label: String, active: Boolean, activeColor: Color) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (active) activeColor else TextSecondary
+                fontWeight = FontWeight.Bold,
+                color = if (active) activeColor else TextSecondary,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -301,50 +413,38 @@ private fun StatusDotPill(label: String, active: Boolean, activeColor: Color) {
 @Composable
 internal fun CockpitQuickActionDock(
     isR8Connected: Boolean,
-    isMuted: Boolean,
+    hasActiveLockoutCandidate: Boolean,
     voiceState: VoiceListeningState,
-    isAnalyzingR8: Boolean,
-    onToggleMute: () -> Unit,
-    onUserMark: () -> Unit,
+    onMarkClick: () -> Unit,
     onReportTrap: () -> Unit,
-    onVoiceClick: () -> Unit,
-    onSummarizeR8: () -> Unit
+    onVoiceClick: () -> Unit
 ) {
     val isListening = voiceState is VoiceListeningState.Listening
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("cockpit_quick_action_dock"),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             DockActionTile(
-                label = if (isMuted) "Unmute" else "Mute",
-                icon = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                tint = when {
-                    isMuted -> RadarAmber
-                    isR8Connected -> ElectricCyan
-                    else -> RadarAmber.copy(alpha = 0.85f)
-                },
-                highlighted = isMuted,
-                enabled = true,
-                onClick = onToggleMute,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("mute_r8_button")
-            )
-            DockActionTile(
-                label = "Mark",
+                label = stringResource(R.string.cockpit_quick_mark),
                 icon = Icons.Default.BookmarkAdd,
-                tint = if (isR8Connected) SignalEmerald else SignalEmerald.copy(alpha = 0.8f),
-                highlighted = false,
+                tint = when {
+                    hasActiveLockoutCandidate -> RadarAmber
+                    isR8Connected -> SignalEmerald
+                    else -> SignalEmerald.copy(alpha = 0.85f)
+                },
+                highlighted = hasActiveLockoutCandidate,
                 enabled = true,
-                onClick = onUserMark,
+                onClick = onMarkClick,
                 modifier = Modifier
                     .weight(1f)
                     .testTag("cockpit_mark_button")
             )
             DockActionTile(
-                label = "Trap",
+                label = stringResource(R.string.cockpit_quick_trap),
                 icon = Icons.Default.ReportProblem,
                 tint = ElectricCyan,
                 highlighted = false,
@@ -355,7 +455,11 @@ internal fun CockpitQuickActionDock(
                     .testTag("report_trap_button")
             )
             DockActionTile(
-                label = if (isListening) "Stop" else "Voice",
+                label = if (isListening) {
+                    stringResource(R.string.cockpit_quick_voice_stop)
+                } else {
+                    stringResource(R.string.cockpit_quick_voice)
+                },
                 icon = if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
                 tint = if (isListening) LaserCrimson else SignalEmerald,
                 highlighted = isListening,
@@ -364,17 +468,6 @@ internal fun CockpitQuickActionDock(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("voice_command_button")
-            )
-            DockActionTile(
-                label = if (isAnalyzingR8) "Busy..." else "Triage",
-                icon = Icons.Default.AutoAwesome,
-                tint = RadarAmber,
-                highlighted = isAnalyzingR8,
-                enabled = !isAnalyzingR8,
-                onClick = onSummarizeR8,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("cockpit_triage_quick_button")
             )
         }
 
@@ -469,10 +562,11 @@ private fun DockActionTile(
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = if (enabled) MaterialTheme.colorScheme.onSurface else colors.textMuted,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                softWrap = false
             )
         }
     }
@@ -504,12 +598,13 @@ internal fun EnforcementRiskGaugeCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Shield,
@@ -520,7 +615,9 @@ internal fun EnforcementRiskGaugeCard(
                     Text(
                         text = "ENFORCEMENT RISK",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tc.textSecondary
+                        color = tc.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Row(
@@ -531,8 +628,10 @@ internal fun EnforcementRiskGaugeCard(
                         text = "${risk.score}/100",
                         fontFamily = MonoFontFamily,
                         fontWeight = FontWeight.ExtraBold,
-                        fontSize = 18.sp,
-                        color = tierColor
+                        fontSize = 17.sp,
+                        color = tierColor,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     SolidStatusBadge(
                         text = risk.tier.label,

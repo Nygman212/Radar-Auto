@@ -61,6 +61,7 @@ internal fun SettingsAutoLockoutsSection(
     val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
     val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
     val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
+    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val quietLabel = if (settings.lowSpeedQuietMph > 0) "<${settings.lowSpeedQuietMph} mph" else "Off"
 
     CollapsibleSectionCard(
@@ -79,6 +80,24 @@ internal fun SettingsAutoLockoutsSection(
             checked = settings.autoLockoutsEnabled,
             onCheckedChange = { viewModel.saveSettings(settings.copy(autoLockoutsEnabled = it)) }
         )
+        SliderSettingRow(
+            title = stringResource(R.string.auto_lockout_pass_count_title),
+            value = settings.autoLockoutPassCount.coerceIn(2, 8).toFloat(),
+            valueRange = 2f..8f,
+            steps = 5,
+            valueFormatter = { "${it.roundToInt()} passes" },
+            onValueCommitted = {
+                viewModel.saveSettings(
+                    settings.copy(autoLockoutPassCount = it.roundToInt().coerceIn(2, 8))
+                )
+            },
+            testTag = "slider_auto_lockout_pass_count"
+        )
+        Text(
+            text = stringResource(R.string.auto_lockout_pass_count_caption),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         SliderSettingRow(
             title = "Low-Speed Quiet Ride (K/X)",
@@ -96,18 +115,15 @@ internal fun SettingsAutoLockoutsSection(
         ToggleSettingRow(
             icon = Icons.Default.Speed,
             title = "Quiet Below Speed Limit (K/X)",
-            subtitle = "Suppress K/X chimes at or below the posted speed limit",
+            subtitle = "Suppress K/X at/under limit; exceeding limit overrides Low-Speed Quiet Ride",
             checked = settings.quietBelowSpeedLimit,
             onCheckedChange = { viewModel.saveSettings(settings.copy(quietBelowSpeedLimit = it)) }
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        ToggleSettingRow(
-            icon = Icons.Default.GpsFixed,
-            title = stringResource(R.string.bsm_filter_title),
-            subtitle = "Suppress persistent moving 24.05–24.25 GHz BSM hits (never Ka/Laser)",
-            checked = settings.bsmFilterEnabled,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(bsmFilterEnabled = it)) },
-            testTag = "toggle_bsm_filter"
+        SettingsBsmFilterDrawer(
+            settings = settings,
+            currentSpeedMph = currentSpeedMph,
+            onSaveSettings = { viewModel.saveSettings(it) }
         )
         ToggleSettingRow(
             icon = Icons.Default.CameraAlt,
@@ -129,7 +145,7 @@ internal fun SettingsAutoLockoutsSection(
         ToggleSettingRow(
             icon = Icons.Default.Tune,
             title = stringResource(R.string.auto_r8_mode_title),
-            subtitle = "Auto-switch Uniden City / Auto / Highway mode by vehicle speed",
+            subtitle = "City <= ${settings.cityMaxMph} mph • Hold ${settings.cityMaxMph + 1}–${settings.highwayMinMph - 1} mph • Highway >= ${settings.highwayMinMph} mph",
             checked = settings.autoR8ModeEnabled,
             onCheckedChange = { viewModel.saveSettings(settings.copy(autoR8ModeEnabled = it)) },
             testTag = "toggle_auto_r8_mode"

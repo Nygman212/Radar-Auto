@@ -1,6 +1,8 @@
 package com.example.service
 
 import android.location.Location
+import android.os.SystemClock
+import com.example.state.RadarAppState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -91,7 +93,10 @@ class SpeedLimitProvider(
         }
 
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
-            ?: return@withContext Result.success(ResolvedRoadLimit(null, null, "NO_TOMTOM_KEY"))
+        if (apiKey == null) {
+            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "SpeedLimit")
+            return@withContext Result.success(ResolvedRoadLimit(null, null, "NO_TOMTOM_KEY"))
+        }
 
         val url = buildReverseGeocodeUrl(location.latitude, location.longitude, apiKey)
         val request = Request.Builder()
@@ -101,8 +106,17 @@ class SpeedLimitProvider(
             .get()
             .build()
 
+        val startMs = SystemClock.elapsedRealtime()
+        var recordedHttpStatus = false
         val attempt = runCatching {
             client.newCall(request).execute().use { response ->
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                recordedHttpStatus = true
+                RadarAppState.recordTomTomApiResult(
+                    httpCode = response.code,
+                    latencyMs = elapsedMs,
+                    endpoint = "SpeedLimit"
+                )
                 if (!response.isSuccessful) {
                     error("TomTom Reverse Geocode HTTP ${response.code}")
                 }
@@ -142,6 +156,13 @@ class SpeedLimitProvider(
         }
         if (attempt.isFailure) {
             lastFailureTimeMs = nowMs
+            if (!recordedHttpStatus) {
+                RadarAppState.recordTomTomApiResult(
+                    latencyMs = SystemClock.elapsedRealtime() - startMs,
+                    networkError = true,
+                    endpoint = "SpeedLimit"
+                )
+            }
         }
         attempt
     }

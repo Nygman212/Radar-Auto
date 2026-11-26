@@ -2,11 +2,13 @@ package com.example.service
 
 import android.location.Location
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import com.example.sabre.AheadFilter
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteEtaSummary
 import com.example.state.LatLngPoint
+import com.example.state.RadarAppState
 import com.example.state.TrafficIncident
 import com.example.state.TrafficIncidentCategory
 import okhttp3.MediaType.Companion.toMediaType
@@ -64,7 +66,11 @@ object TomTomTrafficAndRoadRepository {
         apiKeyOverride: String? = null
     ): Map<String, FavoriteEtaSummary> {
         if (favorites.isEmpty()) return emptyMap()
-        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyMap()
+        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
+        if (apiKey == null) {
+            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Matrix")
+            return emptyMap()
+        }
         val cappedFavs = favorites.take(10)
         val payload = buildMatrixRequestBody(
             origin = origin,
@@ -80,15 +86,32 @@ object TomTomTrafficAndRoadRepository {
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
+        val startMs = SystemClock.elapsedRealtime()
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
+                    RadarAppState.recordTomTomApiResult(
+                        httpCode = resp.code,
+                        latencyMs = elapsedMs,
+                        endpoint = "Matrix"
+                    )
                     Log.w(TAG, "TomTom Matrix v2 HTTP ${resp.code}")
                     return emptyMap()
                 }
+                RadarAppState.recordTomTomApiResult(
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    endpoint = "Matrix"
+                )
                 parseMatrixRoutingResponse(resp.body?.string().orEmpty(), cappedFavs)
             }
         }.onFailure { err ->
+            RadarAppState.recordTomTomApiResult(
+                latencyMs = SystemClock.elapsedRealtime() - startMs,
+                networkError = true,
+                endpoint = "Matrix"
+            )
             Log.w(TAG, "TomTom Matrix v2 request failed", err)
         }.getOrDefault(emptyMap())
     }
@@ -179,7 +202,11 @@ object TomTomTrafficAndRoadRepository {
         routePoints: List<LatLngPoint>,
         apiKeyOverride: String? = null
     ): List<TrafficIncident> {
-        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyList()
+        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
+        if (apiKey == null) {
+            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Traffic")
+            return emptyList()
+        }
         val origin = LatLngPoint(location.latitude, location.longitude)
         val bbox = computeQueryBbox(origin, routePoints)
         val url = Uri.parse(MapsConfig.TOMTOM_TRAFFIC_INCIDENTS_V5_URL).buildUpon()
@@ -198,12 +225,24 @@ object TomTomTrafficAndRoadRepository {
             .get()
             .build()
 
+        val startMs = SystemClock.elapsedRealtime()
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
+                    RadarAppState.recordTomTomApiResult(
+                        httpCode = resp.code,
+                        latencyMs = elapsedMs,
+                        endpoint = "Traffic"
+                    )
                     Log.w(TAG, "TomTom Traffic Incidents v5 HTTP ${resp.code}")
                     return emptyList()
                 }
+                RadarAppState.recordTomTomApiResult(
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    endpoint = "Traffic"
+                )
                 parseTrafficIncidentsJson(
                     rawJson = resp.body?.string().orEmpty(),
                     origin = origin,
@@ -211,6 +250,11 @@ object TomTomTrafficAndRoadRepository {
                 )
             }
         }.onFailure { err ->
+            RadarAppState.recordTomTomApiResult(
+                latencyMs = SystemClock.elapsedRealtime() - startMs,
+                networkError = true,
+                endpoint = "Traffic"
+            )
             Log.w(TAG, "TomTom Traffic Incidents v5 failed", err)
         }.getOrDefault(emptyList())
     }

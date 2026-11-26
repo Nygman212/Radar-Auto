@@ -56,18 +56,30 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
 
         fun shouldShowForActiveRoute(step: NavStepPreview?): Boolean = step != null
 
-        fun laneGuidanceThresholdMeters(isHighwayRoad: Boolean): Int {
+        fun laneGuidanceThresholdMeters(
+            isHighwayRoad: Boolean,
+            highwayAdvanceMiles: Float = 1.5f,
+            surfaceAdvanceFeet: Int = 750
+        ): Int {
             return if (isHighwayRoad) {
-                HIGHWAY_LANE_GUIDANCE_MAX_METERS
+                (highwayAdvanceMiles.coerceIn(0.5f, 3.0f) * METERS_PER_MILE).roundToInt()
             } else {
-                SURFACE_LANE_GUIDANCE_MAX_METERS
+                (surfaceAdvanceFeet.coerceIn(300, 1500) / FEET_PER_METER).roundToInt()
             }
         }
 
-        fun shouldShowLaneGuidance(step: NavStepPreview?): Boolean {
+        fun shouldShowLaneGuidance(
+            step: NavStepPreview?,
+            highwayAdvanceMiles: Float = 1.5f,
+            surfaceAdvanceFeet: Int = 750
+        ): Boolean {
             if (step == null || step.isRecalculating) return false
             if (step.laneGuidance.isEmpty()) return false
-            val maxMeters = laneGuidanceThresholdMeters(step.isHighwayRoad)
+            val maxMeters = laneGuidanceThresholdMeters(
+                isHighwayRoad = step.isHighwayRoad,
+                highwayAdvanceMiles = highwayAdvanceMiles,
+                surfaceAdvanceFeet = surfaceAdvanceFeet
+            )
             return step.distanceMeters in 0..maxMeters
         }
 
@@ -630,13 +642,19 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         step: NavStepPreview,
         isNight: Boolean,
         bearingDeg: Double? = null,
-        currentRoadName: String? = null
+        currentRoadName: String? = null,
+        highwayAdvanceMiles: Float = 1.5f,
+        surfaceAdvanceFeet: Int = 750
     ) {
         val imminent = !step.isRecalculating && isImminent(step.distanceMeters)
         lastDirection = step.maneuverDirection
         arrowView.setDirection(step.maneuverDirection)
 
-        val showLanes = shouldShowLaneGuidance(step)
+        val showLanes = shouldShowLaneGuidance(
+            step = step,
+            highwayAdvanceMiles = highwayAdvanceMiles,
+            surfaceAdvanceFeet = surfaceAdvanceFeet
+        )
         if (showLanes) {
             laneGuidanceStripView.updateLanes(
                 lanes = step.laneGuidance,

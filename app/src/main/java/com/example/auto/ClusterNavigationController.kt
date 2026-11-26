@@ -13,6 +13,8 @@ import androidx.car.app.model.Distance
 import androidx.car.app.navigation.NavigationManager
 import androidx.car.app.navigation.NavigationManagerCallback
 import androidx.car.app.navigation.model.Destination
+import androidx.car.app.navigation.model.Lane
+import androidx.car.app.navigation.model.LaneDirection as CarLaneDirection
 import androidx.car.app.navigation.model.Maneuver
 import androidx.car.app.navigation.model.Step
 import androidx.car.app.navigation.model.TravelEstimate
@@ -20,9 +22,17 @@ import androidx.car.app.navigation.model.Trip
 import androidx.core.graphics.drawable.IconCompat
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ClusterTbtMode
+import com.example.state.ClusterTelemetryMode
+import com.example.state.EffectiveClusterEmissionMode
+import com.example.state.LaneDirection
+import com.example.state.LaneGuidanceOption
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
+import com.example.state.NextNavStepPreview
 import com.example.state.RouteDestination
+import com.example.state.VehicleIdentity
+import com.example.state.VehicleProfile
+import com.example.state.VehicleProfileClassifier
 import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.max
@@ -38,7 +48,9 @@ data class ClusterGatingInput(
     val isTripCompleted: Boolean,
     val step: NavStepPreview?,
     val currentSpeedMps: Double,
-    val drivingEnvironmentMode: DrivingEnvironmentMode
+    val drivingEnvironmentMode: DrivingEnvironmentMode,
+    val highwayTriggerMeters: Double = ClusterGatingStateMachine.HIGHWAY_TRIGGER_METERS,
+    val surfaceTriggerMeters: Double = ClusterGatingStateMachine.SURFACE_TRIGGER_METERS
 )
 
 /**
@@ -67,7 +79,7 @@ data class ClusterGatingDecision(
 class ClusterGatingStateMachine {
 
     companion object {
-        const val HIGHWAY_TRIGGER_METERS: Double = 4828.032 // 3.0 miles (15,840 ft)
+        const val HIGHWAY_TRIGGER_METERS: Double = 2414.016 // 1.5 miles (7,920 ft)
         const val HIGHWAY_TRIGGER_SECONDS: Double = 120.0   // 2 minutes at highway pacing
         const val SURFACE_TRIGGER_METERS: Double = 228.6    // 750 feet
         const val SURFACE_TRIGGER_SECONDS: Double = 25.0
@@ -161,18 +173,20 @@ class ClusterGatingStateMachine {
             Double.POSITIVE_INFINITY
         }
         val triggeredReason: String? = if (isHighway) {
-            val withinHighwayDistance = distanceMeters.toDouble() <= HIGHWAY_TRIGGER_METERS
+            val hwyMeters = input.highwayTriggerMeters.coerceAtLeast(100.0)
+            val withinHighwayDistance = distanceMeters.toDouble() <= hwyMeters
             val withinHighwayTime = timeSeconds <= HIGHWAY_TRIGGER_SECONDS
             when {
-                withinHighwayDistance -> "highway_distance_3_0mi"
+                withinHighwayDistance -> "highway_distance"
                 withinHighwayTime -> "highway_time_120s"
                 else -> null
             }
         } else {
-            val withinSurfaceDistance = distanceMeters.toDouble() <= SURFACE_TRIGGER_METERS
+            val surfaceMeters = input.surfaceTriggerMeters.coerceAtLeast(50.0)
+            val withinSurfaceDistance = distanceMeters.toDouble() <= surfaceMeters
             val withinSurfaceTime = timeSeconds <= SURFACE_TRIGGER_SECONDS
             when {
-                withinSurfaceDistance -> "surface_distance_750ft"
+                withinSurfaceDistance -> "surface_distance"
                 withinSurfaceTime -> "surface_time_25s"
                 else -> null
             }
@@ -222,6 +236,7 @@ class ClusterGatingStateMachine {
 class ClusterNavigationController(
     private val carContext: CarContext,
     navigationManagerOverride: NavigationManager? = null,
+    private val tripSinkOverride: ((Trip) -> Unit)? = null,
     private val onStopNavigationFromCar: () -> Unit
 ) {
 
@@ -234,6 +249,75 @@ class ClusterNavigationController(
         private const val SHORT_DISTANCE_FEET_THRESHOLD_METERS = 322.0 // ~0.2 miles
 
         private val maneuverIconCache = HashMap<ManeuverDirection, CarIcon>()
+        private val laneGuidanceIconCache = LinkedHashMap<String, CarIcon>(32, 0.75f, true)
+        private const val MAX_LANE_ICON_CACHE_ENTRIES = 24
+
+        /**
+         * Maps RadarHUD's [LaneDirection] to Android Auto's native [CarLaneDirection] shape constant.
+         */
+        fun mapLaneDirectionShape(direction: LaneDirection): Int {
+            return when (direction) {
+                LaneDirection.LEFT -> CarLaneDirection.SHAPE_NORMAL_LEFT
+                LaneDirection.SLIGHT_LEFT -> CarLaneDirection.SHAPE_SLIGHT_LEFT
+                LaneDirection.SHARP_LEFT -> CarLaneDirection.SHAPE_SHARP_LEFT
+                LaneDirection.STRAIGHT -> CarLaneDirection.SHAPE_STRAIGHT
+                LaneDirection.SLIGHT_RIGHT -> CarLaneDirection.SHAPE_SLIGHT_RIGHT
+                LaneDirection.RIGHT -> CarLaneDirection.SHAPE_NORMAL_RIGHT
+                LaneDirection.SHARP_RIGHT -> CarLaneDirection.SHAPE_SHARP_RIGHT
+                LaneDirection.LEFT_U_TURN -> CarLaneDirection.SHAPE_U_TURN_LEFT
+                LaneDirection.RIGHT_U_TURN -> CarLaneDirection.SHAPE_U_TURN_RIGHT
+            }
+        }
+
+        /**
+         * Converts RadarHUD [LaneGuidanceOption]s into Android Auto [Lane] objects for [Step.Builder.addLane].
+         */
+        fun buildCarLanes(lanes: List<LaneGuidanceOption>): List<Lane> {
+            return lanes.take(6).mapNotNull { option ->
+                val dirs = option.directions.ifEmpty { listOf(LaneDirection.STRAIGHT) }
+                val laneBuilder = Lane.Builder()
+                dirs.forEach { dir ->
+                    laneBuilder.addDirection(
+                        CarLaneDirection.create(
+                            mapLaneDirectionShape(dir),
+                            option.isRecommended
+                        )
+                    )
+                }
+                runCatching { laneBuilder.build() }.getOrNull()
+            }
+        }
+
+        /**
+         * Formats a concise, cluster-safe maneuver cue with optional highway exit number.
+         */
+        private fun buildStepCueText(
+            instruction: String,
+            roadName: String,
+            direction: ManeuverDirection,
+            exitNumber: String?
+        ): String {
+            val cleanRoad = roadName.trim()
+            val cleanExit = exitNumber?.trim()?.takeIf { it.isNotEmpty() }
+            val baseCue = instruction.trim().ifBlank {
+                if (cleanRoad.isNotEmpty()) {
+                    "${direction.shortLabel} onto $cleanRoad"
+                } else {
+                    direction.shortLabel
+                }
+            }
+            return if (cleanExit != null &&
+                !baseCue.contains("exit", ignoreCase = true) &&
+                (direction == ManeuverDirection.RAMP_LEFT ||
+                    direction == ManeuverDirection.RAMP_RIGHT ||
+                    direction == ManeuverDirection.FORK_LEFT ||
+                    direction == ManeuverDirection.FORK_RIGHT)
+            ) {
+                "Exit $cleanExit • $baseCue"
+            } else {
+                baseCue
+            }
+        }
 
         /**
          * Maps RadarHUD's [ManeuverDirection] to Android Auto's native [Maneuver] type constant.
@@ -345,31 +429,25 @@ class ClusterNavigationController(
                     }
                 }
 
-                val cleanExit = step.exitNumber?.trim()?.takeIf { it.isNotEmpty() }
-                val baseCue = step.instruction.trim().ifBlank {
-                    if (stepRoad.isNotEmpty()) {
-                        "${step.maneuverDirection.shortLabel} onto $stepRoad"
-                    } else {
-                        step.maneuverDirection.shortLabel
-                    }
-                }
-                val cueText = if (cleanExit != null &&
-                    !baseCue.contains("exit", ignoreCase = true) &&
-                    (step.maneuverDirection == ManeuverDirection.RAMP_LEFT ||
-                        step.maneuverDirection == ManeuverDirection.RAMP_RIGHT ||
-                        step.maneuverDirection == ManeuverDirection.FORK_LEFT ||
-                        step.maneuverDirection == ManeuverDirection.FORK_RIGHT)
-                ) {
-                    "Exit $cleanExit • $baseCue"
-                } else {
-                    baseCue
-                }
+                val cueText = buildStepCueText(
+                    instruction = step.instruction,
+                    roadName = stepRoad,
+                    direction = step.maneuverDirection,
+                    exitNumber = step.exitNumber
+                )
 
                 val stepBuilder = Step.Builder(cueText)
                     .setManeuver(maneuverBuilder.build())
 
                 if (stepRoad.isNotEmpty()) {
                     stepBuilder.setRoad(stepRoad)
+                }
+
+                // Attach lane guidance metadata + mandatory lanesImage when available
+                val carLanes = buildCarLanes(step.laneGuidance)
+                if (carLanes.isNotEmpty()) {
+                    carLanes.forEach { lane -> stepBuilder.addLane(lane) }
+                    stepBuilder.setLanesImage(getOrCreateLanesCarIcon(step.laneGuidance))
                 }
 
                 val stepEstimate = TravelEstimate.Builder(
@@ -380,6 +458,49 @@ class ClusterNavigationController(
                     .build()
 
                 tripBuilder.addStep(stepBuilder.build(), stepEstimate)
+
+                // Attach secondary preview Step when available (SYNC 3 & SYNC 4A upcoming turn preview)
+                val preview = step.nextStep
+                if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
+                    val previewDistMeters = preview.distanceMeters.coerceAtLeast(0)
+                    val previewRoad = preview.roadName.trim()
+                    val previewCue = buildStepCueText(
+                        instruction = preview.instruction,
+                        roadName = previewRoad,
+                        direction = preview.maneuverDirection,
+                        exitNumber = preview.exitNumber
+                    )
+                    val previewManeuverType = mapManeuverType(preview.maneuverDirection, preview.exitNumber)
+                    val previewManeuverBuilder = Maneuver.Builder(previewManeuverType)
+                        .setIcon(getOrCreateManeuverCarIcon(preview.maneuverDirection))
+                    if (previewManeuverType == Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CCW) {
+                        val parsedExit = preview.exitNumber?.filter { it.isDigit() }?.toIntOrNull()
+                        if (parsedExit != null && parsedExit > 0) {
+                            previewManeuverBuilder.setRoundaboutExitNumber(parsedExit)
+                        }
+                    }
+                    val previewStepBuilder = Step.Builder(previewCue)
+                        .setManeuver(previewManeuverBuilder.build())
+                    if (previewRoad.isNotEmpty()) {
+                        previewStepBuilder.setRoad(previewRoad)
+                    }
+                    val previewEtaSec = if (currentSpeedMps > 1.0) {
+                        (previewDistMeters / currentSpeedMps).roundToInt().coerceAtLeast(1).toLong()
+                    } else {
+                        (previewDistMeters / 13.4).roundToInt().coerceAtLeast(1).toLong()
+                    }
+                    val previewArrival = DateTimeWithZone.create(
+                        nowEpochMs + (stepEtaSec + previewEtaSec) * 1000L,
+                        timeZone
+                    )
+                    val previewEstimate = TravelEstimate.Builder(
+                        buildCarDistance(previewDistMeters),
+                        previewArrival
+                    )
+                        .setRemainingTimeSeconds(previewEtaSec)
+                        .build()
+                    tripBuilder.addStep(previewStepBuilder.build(), previewEstimate)
+                }
             }
 
             val activeRoad = currentRoadName?.trim()?.takeIf { it.isNotEmpty() }
@@ -389,6 +510,124 @@ class ClusterNavigationController(
             }
 
             return tripBuilder.build()
+        }
+
+        private fun getOrCreateLanesCarIcon(lanes: List<LaneGuidanceOption>): CarIcon {
+            val capped = lanes.take(6)
+            val cacheKey = capped.joinToString("|") { opt ->
+                val rec = if (opt.isRecommended) "1" else "0"
+                val dirs = opt.directions.joinToString(",") { it.name }
+                "$rec:$dirs"
+            }
+            synchronized(laneGuidanceIconCache) {
+                laneGuidanceIconCache[cacheKey]?.let { return it }
+            }
+            val bitmap = renderLanesBitmap(capped)
+            val icon = CarIcon.Builder(IconCompat.createWithBitmap(bitmap)).build()
+            synchronized(laneGuidanceIconCache) {
+                if (laneGuidanceIconCache.size >= MAX_LANE_ICON_CACHE_ENTRIES) {
+                    val oldest = laneGuidanceIconCache.entries.firstOrNull()?.key
+                    if (oldest != null) laneGuidanceIconCache.remove(oldest)
+                }
+                laneGuidanceIconCache[cacheKey] = icon
+            }
+            return icon
+        }
+
+        private fun renderLanesBitmap(lanes: List<LaneGuidanceOption>): Bitmap {
+            val laneCount = lanes.size.coerceIn(1, 6)
+            val laneWidth = 56
+            val height = 72
+            val width = (laneCount * laneWidth).coerceAtLeast(64)
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+
+            val activeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = 6f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            val activeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.FILL
+            }
+            val dimStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(115, 203, 213, 225)
+                style = Paint.Style.STROKE
+                strokeWidth = 4.5f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            val dimFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(115, 203, 213, 225)
+                style = Paint.Style.FILL
+            }
+            val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(70, 148, 163, 184)
+                style = Paint.Style.STROKE
+                strokeWidth = 2f
+            }
+
+            lanes.forEachIndexed { index, option ->
+                val cx = index * laneWidth + laneWidth * 0.5f
+                if (index > 0) {
+                    val x = index * laneWidth.toFloat()
+                    canvas.drawLine(x, 14f, x, height - 10f, dividerPaint)
+                }
+                val stroke = if (option.isRecommended) activeStroke else dimStroke
+                val fill = if (option.isRecommended) activeFill else dimFill
+                val dirs = option.directions.ifEmpty { listOf(LaneDirection.STRAIGHT) }
+
+                // Base stem
+                canvas.drawLine(cx, height - 10f, cx, 36f, stroke)
+                dirs.forEach { dir ->
+                    when (dir) {
+                        LaneDirection.STRAIGHT -> {
+                            canvas.drawLine(cx, 38f, cx, 18f, stroke)
+                            drawArrowHead(canvas, fill, cx, 10f, cx - 8f, 22f, cx + 8f, 22f)
+                        }
+                        LaneDirection.LEFT, LaneDirection.SHARP_LEFT -> {
+                            canvas.drawLine(cx, 36f, cx - 14f, 36f, stroke)
+                            drawArrowHead(canvas, fill, cx - 20f, 36f, cx - 10f, 28f, cx - 10f, 44f)
+                        }
+                        LaneDirection.SLIGHT_LEFT -> {
+                            canvas.drawLine(cx, 38f, cx - 12f, 22f, stroke)
+                            drawArrowHead(canvas, fill, cx - 16f, 16f, cx - 4f, 20f, cx - 14f, 30f)
+                        }
+                        LaneDirection.RIGHT, LaneDirection.SHARP_RIGHT -> {
+                            canvas.drawLine(cx, 36f, cx + 14f, 36f, stroke)
+                            drawArrowHead(canvas, fill, cx + 20f, 36f, cx + 10f, 28f, cx + 10f, 44f)
+                        }
+                        LaneDirection.SLIGHT_RIGHT -> {
+                            canvas.drawLine(cx, 38f, cx + 12f, 22f, stroke)
+                            drawArrowHead(canvas, fill, cx + 16f, 16f, cx + 4f, 20f, cx + 14f, 30f)
+                        }
+                        LaneDirection.LEFT_U_TURN -> {
+                            val p = Path().apply {
+                                moveTo(cx + 4f, 44f)
+                                lineTo(cx + 4f, 24f)
+                                cubicTo(cx + 4f, 14f, cx - 10f, 14f, cx - 10f, 24f)
+                                lineTo(cx - 10f, 38f)
+                            }
+                            canvas.drawPath(p, stroke)
+                            drawArrowHead(canvas, fill, cx - 10f, 44f, cx - 17f, 34f, cx - 3f, 34f)
+                        }
+                        LaneDirection.RIGHT_U_TURN -> {
+                            val p = Path().apply {
+                                moveTo(cx - 4f, 44f)
+                                lineTo(cx - 4f, 24f)
+                                cubicTo(cx - 4f, 14f, cx + 10f, 14f, cx + 10f, 24f)
+                                lineTo(cx + 10f, 38f)
+                            }
+                            canvas.drawPath(p, stroke)
+                            drawArrowHead(canvas, fill, cx + 10f, 44f, cx + 3f, 34f, cx + 17f, 34f)
+                        }
+                    }
+                }
+            }
+            return bmp
         }
 
         private fun getOrCreateManeuverCarIcon(direction: ManeuverDirection): CarIcon {
@@ -504,11 +743,15 @@ class ClusterNavigationController(
     }
 
     private val gatingStateMachine = ClusterGatingStateMachine()
-    private val navigationManager: NavigationManager? = navigationManagerOverride ?: runCatching {
-        carContext.getCarService(NavigationManager::class.java)
-    }.onFailure { err ->
-        Log.w(TAG, "NavigationManager unavailable in CarContext: ${err.message}")
-    }.getOrNull()
+    private val navigationManager: NavigationManager? = when {
+        navigationManagerOverride != null -> navigationManagerOverride
+        tripSinkOverride != null -> null
+        else -> runCatching {
+            carContext.getCarService(NavigationManager::class.java)
+        }.onFailure { err ->
+            Log.w(TAG, "NavigationManager unavailable in CarContext: ${err.message}")
+        }.getOrNull()
+    }
 
     internal var isClusterNavigationActive: Boolean = false
         private set
@@ -517,6 +760,7 @@ class ClusterNavigationController(
     private var lastPushedDistanceMeters: Int? = null
     private var lastPushedRemainingMeters: Int? = null
     private var lastPushedStepIncluded: Boolean? = null
+    private var lastEffectiveEmissionMode: EffectiveClusterEmissionMode? = null
     private var isReleased: Boolean = false
 
     private val callback = object : NavigationManagerCallback {
@@ -528,6 +772,7 @@ class ClusterNavigationController(
             lastPushedDistanceMeters = null
             lastPushedRemainingMeters = null
             lastPushedStepIncluded = null
+            lastEffectiveEmissionMode = null
             gatingStateMachine.reset()
             onStopNavigationFromCar()
         }
@@ -546,13 +791,10 @@ class ClusterNavigationController(
     }
 
     /**
-     * Evaluates the gating state machine and drives [NavigationManager.navigationStarted],
-     * throttled [NavigationManager.updateTrip], and [NavigationManager.navigationEnded].
-     *
-     * Keeps the cluster navigation session active throughout an active trip (unless handed off
-     * to an external navigation app such as Google Maps EV preconditioning) so remaining miles
-     * and ETA to the destination continuously count down on the instrument cluster even while
-     * Smart Hybrid Gated suppresses intermediate turn cards between thresholds.
+     * Evaluates the active cluster projection mode (Smart Hybrid Gated for SYNC 4A / Mach-E vs
+     * Continuous Full-Trip at 1 Hz for SYNC 3 / Ford Flex & default vehicles) and drives
+     * [NavigationManager.navigationStarted], [NavigationManager.updateTrip], and
+     * [NavigationManager.navigationEnded].
      */
     fun syncState(
         mode: ClusterTbtMode,
@@ -563,8 +805,13 @@ class ClusterNavigationController(
         drivingEnvironmentMode: DrivingEnvironmentMode,
         isTripCompleted: Boolean,
         isHandedOffToExternalNav: Boolean = false,
+        highwayAdvanceMiles: Float = 1.5f,
+        surfaceAdvanceFeet: Int = 750,
         forceUpdate: Boolean = false,
-        nowEpochMs: Long = System.currentTimeMillis()
+        nowEpochMs: Long = System.currentTimeMillis(),
+        telemetryMode: ClusterTelemetryMode? = null,
+        activeVehicleProfile: VehicleProfile? = null,
+        connectedVehicleIdentity: VehicleIdentity? = null
     ) {
         if (isReleased) return
 
@@ -576,14 +823,35 @@ class ClusterNavigationController(
             return
         }
 
+        val effectiveEmissionMode = if (telemetryMode != null) {
+            VehicleProfileClassifier.resolveEffectiveClusterMode(
+                telemetryMode = telemetryMode,
+                profile = activeVehicleProfile,
+                identity = connectedVehicleIdentity
+            )
+        } else {
+            if (mode == ClusterTbtMode.ALWAYS_ON) {
+                EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
+            } else {
+                EffectiveClusterEmissionMode.GATED
+            }
+        }
+
+        val gatingMode = when (effectiveEmissionMode) {
+            EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> ClusterTbtMode.ALWAYS_ON
+            EffectiveClusterEmissionMode.GATED -> ClusterTbtMode.SMART_HYBRID_GATED
+        }
+
         val decision = gatingStateMachine.evaluate(
             ClusterGatingInput(
-                mode = mode,
+                mode = gatingMode,
                 hasActiveDestination = destination != null,
                 isTripCompleted = isTripCompleted,
                 step = step,
                 currentSpeedMps = currentSpeedMps,
-                drivingEnvironmentMode = drivingEnvironmentMode
+                drivingEnvironmentMode = drivingEnvironmentMode,
+                highwayTriggerMeters = highwayAdvanceMiles.coerceIn(0.5f, 3.0f).toDouble() * 1609.344,
+                surfaceTriggerMeters = surfaceAdvanceFeet.coerceIn(300, 1500).toDouble() * 0.3048
             )
         )
 
@@ -595,7 +863,10 @@ class ClusterNavigationController(
             return
         }
 
-        val includeManeuverStep = decision.shouldBeActive && !step.isRecalculating
+        val includeManeuverStep = when (effectiveEmissionMode) {
+            EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> !step.isRecalculating
+            EffectiveClusterEmissionMode.GATED -> decision.shouldBeActive && !step.isRecalculating
+        }
 
         // Transition: OFF -> ON for the active trip's cluster session
         var justStarted = false
@@ -611,7 +882,7 @@ class ClusterNavigationController(
                 justStarted = true
                 Log.d(
                     TAG,
-                    "Cluster navigationStarted (stepActive=$includeManeuverStep, reason=${decision.triggerReason}, hwy=${decision.isHighwayContext})"
+                    "Cluster navigationStarted (mode=$effectiveEmissionMode, stepActive=$includeManeuverStep, reason=${decision.triggerReason}, hwy=${decision.isHighwayContext})"
                 )
             } else {
                 return
@@ -620,15 +891,17 @@ class ClusterNavigationController(
 
         val safeRemainingMeters = max(step.remainingMeters, step.distanceMeters).coerceAtLeast(0)
 
-        // Throttle updateTrip() to ~1 Hz unless just started, step visibility switched, maneuver changed,
-        // or remaining/step distance shifted noticeably
+        // Stream full-trip updates continuously at 1 Hz (or immediately on start, mode switch,
+        // step visibility toggle, maneuver change, or noticeable distance shift)
         val elapsedMs = nowEpochMs - lastTripPushAtMs
+        val emissionModeChanged = lastEffectiveEmissionMode != effectiveEmissionMode
         val stepVisibilityChanged = lastPushedStepIncluded != includeManeuverStep
         val maneuverChanged = includeManeuverStep && decision.maneuverKey != lastPushedManeuverKey
         val stepDistanceDelta = lastPushedDistanceMeters?.let { abs(it - step.distanceMeters) } ?: Int.MAX_VALUE
         val remainingDistanceDelta = lastPushedRemainingMeters?.let { abs(it - safeRemainingMeters) } ?: Int.MAX_VALUE
         val shouldPushTrip = justStarted ||
             forceUpdate ||
+            emissionModeChanged ||
             stepVisibilityChanged ||
             maneuverChanged ||
             elapsedMs >= MIN_UPDATE_INTERVAL_MS ||
@@ -647,12 +920,17 @@ class ClusterNavigationController(
         )
 
         try {
-            navigationManager?.updateTrip(trip)
+            if (tripSinkOverride != null) {
+                tripSinkOverride.invoke(trip)
+            } else {
+                navigationManager?.updateTrip(trip)
+            }
             lastTripPushAtMs = nowEpochMs
             lastPushedManeuverKey = if (includeManeuverStep) decision.maneuverKey else null
             lastPushedDistanceMeters = step.distanceMeters
             lastPushedRemainingMeters = safeRemainingMeters
             lastPushedStepIncluded = includeManeuverStep
+            lastEffectiveEmissionMode = effectiveEmissionMode
         } catch (ise: IllegalStateException) {
             // Host externally ended navigation or EV handoff cleared ownership without notifying this controller.
             isClusterNavigationActive = false
@@ -668,6 +946,7 @@ class ClusterNavigationController(
                     lastPushedDistanceMeters = step.distanceMeters
                     lastPushedRemainingMeters = safeRemainingMeters
                     lastPushedStepIncluded = includeManeuverStep
+                    lastEffectiveEmissionMode = effectiveEmissionMode
                 }.onFailure { retryErr ->
                     isClusterNavigationActive = false
                     Log.w(TAG, "Cluster navigationStarted/updateTrip recovery failed: ${retryErr.message}")
@@ -719,6 +998,7 @@ class ClusterNavigationController(
         lastPushedDistanceMeters = null
         lastPushedRemainingMeters = null
         lastPushedStepIncluded = null
+        lastEffectiveEmissionMode = null
         runCatching {
             navigationManager?.navigationEnded()
             Log.d(TAG, "Cluster navigationEnded ($reason)")

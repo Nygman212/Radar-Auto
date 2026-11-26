@@ -19,6 +19,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.state.DetectorSessionMode
 import com.example.state.PairedBtDevice
 import com.example.state.RadarAppState
 import com.example.state.ScannedBleDevice
@@ -45,6 +46,7 @@ class UnidenR8BleManager(
 
     companion object {
         private const val TAG = "UnidenR8BleManager"
+        const val SESSION_DISCOVERY_SCAN_MS = 6_000L
         private const val DEFAULT_SCAN_DURATION_MS = 12_000L
         private const val RECONNECT_BASE_DELAY_MS = 4_000L
         private const val RECONNECT_MAX_DELAY_MS = 30_000L
@@ -122,6 +124,10 @@ class UnidenR8BleManager(
     private var reconnectAttempt: Int = 0
     private var manualDisconnect = false
     private var isScanning = false
+    private var isPassiveSessionDiscovery = false
+    private var sessionDiscoveryDeadlineJob: Job? = null
+    @Volatile
+    private var wasDetectorConnectedThisSession = false
     private var packetCounter = 0L
 
     private val discoveredDevices = ConcurrentHashMap<String, BluetoothDevice>()
@@ -149,8 +155,140 @@ class UnidenR8BleManager(
 
     fun isCommandChannelReady(): Boolean = gatt != null && commandCharacteristic != null
 
+    fun wasDetectorConnectedThisSession(): Boolean = wasDetectorConnectedThisSession
+
+    /**
+     * Runs a bounded 6-second passive BLE discovery window at drive/session startup or when the
+     * user taps the manual "Scan for Detector" chip.
+     *
+     * - If an Uniden R8 connects via BLE GATT, transitions cleanly to [DetectorSessionMode.R8_ACTIVE].
+     * - If no detector is found within [durationMs] (or if Bluetooth is off / unpermitted), stops
+     *   scanning and transitions silently to [DetectorSessionMode.STANDALONE_GPS] ("NO DETECTOR /
+     *   GPS ONLY") with zero error states, zero warning banners, and zero background reconnect loops.
+     */
+    @SuppressLint("MissingPermission")
+    fun startSessionDiscoveryScan(
+        preferredAddress: String = "",
+        durationMs: Long = SESSION_DISCOVERY_SCAN_MS,
+        resetSessionConnectedFlag: Boolean = false
+    ) {
+        if (resetSessionConnectedFlag) {
+            wasDetectorConnectedThisSession = false
+            RadarAppState.setWasDetectorConnectedThisSession(false)
+        }
+        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+            RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+            return
+        }
+
+        reconnectJob?.cancel()
+        reconnectJob = null
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = null
+        manualDisconnect = false
+
+        if (!hasBluetoothPermissions()) {
+            transitionToStandaloneGps(logReason = "Bluetooth permission not granted; running Standalone GPS mode")
+            return
+        }
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
+            transitionToStandaloneGps(logReason = "Bluetooth off; running Standalone GPS mode")
+            return
+        }
+
+        isPassiveSessionDiscovery = true
+        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.SCANNING)
+
+        // Check OS-level already-GATT-connected R8 peripheral first (instant attach without waiting)
+        val connectedGattDevices = runCatching {
+            bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty()
+        }.getOrElse { emptyList() }
+        val activeGattMatch = connectedGattDevices.firstOrNull { device ->
+            val addr = device.address.orEmpty()
+            val name = runCatching { device.name }.getOrNull().orEmpty()
+            (preferredAddress.isNotBlank() && addr.equals(preferredAddress, ignoreCase = true)) ||
+                isLikelyUnidenName(name)
+        }
+        if (activeGattMatch != null) {
+            armSessionDiscoveryDeadline(durationMs)
+            connectDevice(activeGattMatch, passiveDiscovery = true)
+            return
+        }
+
+        val scanner = bleScanner
+        if (scanner == null) {
+            transitionToStandaloneGps(logReason = "BLE scanner unavailable; running Standalone GPS mode")
+            return
+        }
+
+        if (isScanning) {
+            stopBleScanInternal(updateStandaloneIfIdle = false)
+        }
+
+        scannedEntries.clear()
+        RadarAppState.updateScannedBleDevices(emptyList())
+
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+
+        runCatching {
+            scanner.startScan(null, settings, leScanCallback)
+            isScanning = true
+            RadarAppState.updateScanningBle(true)
+            RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Scanning)
+            RadarAppState.appendLog("R8 BLE", "Passive detector discovery started (${durationMs / 1000}s window)")
+            armSessionDiscoveryDeadline(durationMs)
+        }.onFailure { err ->
+            Log.w(TAG, "Passive session BLE scan unavailable: ${err.message}")
+            transitionToStandaloneGps(logReason = "Passive BLE scan unavailable; running Standalone GPS mode")
+        }
+    }
+
+    private fun armSessionDiscoveryDeadline(durationMs: Long) {
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = scope.launch {
+            delay(durationMs)
+            completeSessionDiscoveryTimeout()
+        }
+    }
+
+    internal fun completeSessionDiscoveryTimeout() {
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = null
+        if (!isPassiveSessionDiscovery) return
+        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+            isPassiveSessionDiscovery = false
+            return
+        }
+        stopBleScanInternal(updateStandaloneIfIdle = false)
+        // Cleanly tear down any unfinished passive GATT handshake without firing disconnect errors
+        if (gatt != null && RadarAppState.unidenConnectionState.value !is UnidenConnectionState.Connected) {
+            closeGattOnly()
+        }
+        targetDevice = null
+        transitionToStandaloneGps(logReason = "No Uniden R8 found within 6s — Standalone GPS mode active")
+    }
+
+    private fun transitionToStandaloneGps(logReason: String) {
+        isPassiveSessionDiscovery = false
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        isScanning = false
+        RadarAppState.updateScanningBle(false)
+        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
+        RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
+        RadarAppState.appendLog("R8 BLE", logReason)
+    }
+
     @SuppressLint("MissingPermission")
     fun startBleScan(durationMs: Long = DEFAULT_SCAN_DURATION_MS) {
+        isPassiveSessionDiscovery = false
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = null
         if (!hasBluetoothPermissions()) {
             RadarAppState.updateUnidenConnectionState(
                 UnidenConnectionState.PairingRequired("Grant Bluetooth Scan & Connect permissions first.")
@@ -208,6 +346,11 @@ class UnidenR8BleManager(
 
     @SuppressLint("MissingPermission")
     fun stopBleScan() {
+        stopBleScanInternal(updateStandaloneIfIdle = true)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopBleScanInternal(updateStandaloneIfIdle: Boolean) {
         scanTimeoutJob?.cancel()
         scanTimeoutJob = null
         if (!isScanning) {
@@ -219,7 +362,8 @@ class UnidenR8BleManager(
         }
         isScanning = false
         RadarAppState.updateScanningBle(false)
-        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Scanning) {
+        if (updateStandaloneIfIdle && RadarAppState.unidenConnectionState.value is UnidenConnectionState.Scanning) {
+            RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
         }
         RadarAppState.appendLog("R8 BLE", "Stopped BLE scan (${scannedEntries.size} devices found)")
@@ -238,9 +382,13 @@ class UnidenR8BleManager(
             Log.w(TAG, "BLE scan failed with code=$errorCode")
             isScanning = false
             RadarAppState.updateScanningBle(false)
-            RadarAppState.updateUnidenConnectionState(
-                UnidenConnectionState.Error("BLE scan failed (code $errorCode)")
-            )
+            if (isPassiveSessionDiscovery && !wasDetectorConnectedThisSession) {
+                transitionToStandaloneGps(logReason = "Passive BLE scan failed (code $errorCode) — Standalone GPS mode")
+            } else {
+                RadarAppState.updateUnidenConnectionState(
+                    UnidenConnectionState.Error("BLE scan failed (code $errorCode)")
+                )
+            }
         }
     }
 
@@ -289,7 +437,7 @@ class UnidenR8BleManager(
             (matchesPreferred || likelyR8)
         ) {
             RadarAppState.appendLog("R8 BLE", "Auto-attaching discovered detector: $displayName ($address)")
-            connectDevice(device)
+            connectDevice(device, passiveDiscovery = isPassiveSessionDiscovery)
         }
     }
 
@@ -375,15 +523,24 @@ class UnidenR8BleManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun connectDevice(device: BluetoothDevice) {
+    fun connectDevice(device: BluetoothDevice, passiveDiscovery: Boolean = false) {
         if (!hasBluetoothPermissions()) {
-            RadarAppState.updateUnidenConnectionState(
-                UnidenConnectionState.PairingRequired("Bluetooth permissions required.")
-            )
+            if (passiveDiscovery) {
+                transitionToStandaloneGps("Bluetooth permission not granted; Standalone GPS mode")
+            } else {
+                RadarAppState.updateUnidenConnectionState(
+                    UnidenConnectionState.PairingRequired("Bluetooth permissions required.")
+                )
+            }
             return
         }
 
-        stopBleScan()
+        isPassiveSessionDiscovery = passiveDiscovery
+        if (!passiveDiscovery) {
+            sessionDiscoveryDeadlineJob?.cancel()
+            sessionDiscoveryDeadlineJob = null
+        }
+        stopBleScanInternal(updateStandaloneIfIdle = false)
         manualDisconnect = false
         reconnectJob?.cancel()
         reconnectAttempt = 0
@@ -403,11 +560,15 @@ class UnidenR8BleManager(
     @SuppressLint("MissingPermission")
     fun disconnect() {
         manualDisconnect = true
-        stopBleScan()
+        isPassiveSessionDiscovery = false
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = null
+        stopBleScanInternal(updateStandaloneIfIdle = false)
         reconnectJob?.cancel()
         targetDevice = null
         closeGattOnly()
         onAlertReceived(null)
+        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
         RadarAppState.appendLog("R8 BLE", "Disconnected from Uniden R8")
     }
@@ -438,12 +599,15 @@ class UnidenR8BleManager(
         }
         val currentGatt = gatt
         if (currentGatt == null) {
-            RadarAppState.appendLog(
-                "R8 CMD",
-                "$label failed: BLE GATT session not open (tap Connect in Devices)",
-                isWarning = true
-            )
-            autoConnectPreferredOrR8(RadarAppState.settings.value.preferredR8Address, scanIfUnpaired = true)
+            if (RadarAppState.detectorSessionMode.value == DetectorSessionMode.STANDALONE_GPS) {
+                RadarAppState.appendLog("R8 CMD", "$label skipped: Standalone GPS mode (no detector connected)")
+            } else {
+                RadarAppState.appendLog(
+                    "R8 CMD",
+                    "$label skipped: BLE GATT session not open",
+                    isWarning = false
+                )
+            }
             return false
         }
         val targets = allWritableVendorCharacteristics.ifEmpty {
@@ -644,13 +808,47 @@ class UnidenR8BleManager(
         notifyCharacteristic = null
     }
 
+    internal fun markSessionConnectedForTest(connected: Boolean) {
+        wasDetectorConnectedThisSession = connected
+        RadarAppState.setWasDetectorConnectedThisSession(connected)
+        if (connected) {
+            isPassiveSessionDiscovery = false
+        }
+    }
+
+    internal fun handleUnexpectedDisconnectPolicy(status: Int): Boolean {
+        if (manualDisconnect) {
+            RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
+            RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
+            return false
+        }
+        // Mid-Drive Disconnect Guard: ONLY emit warnings and reconnect loops if a detector
+        // actually established a GATT connection earlier in this driving session.
+        if (!wasDetectorConnectedThisSession) {
+            transitionToStandaloneGps(
+                logReason = "No detector connected this session (status=$status) — Standalone GPS mode"
+            )
+            return false
+        }
+        val hint = if (status == 133 || status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION) {
+            "Detector Disconnected (status $status). Check R8 power or BLE link."
+        } else {
+            "Detector Disconnected (status $status). Reconnecting..."
+        }
+        RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Error(hint))
+        scheduleReconnect()
+        return true
+    }
+
+    internal fun isReconnectScheduledForTest(): Boolean = reconnectJob?.isActive == true
+
     private fun scheduleReconnect() {
         val device = targetDevice ?: return
-        if (manualDisconnect) return
+        if (manualDisconnect || !wasDetectorConnectedThisSession) return
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
             RadarAppState.updateUnidenConnectionState(
-                UnidenConnectionState.Error("Bluetooth is off — enable Bluetooth to reconnect R8.")
+                UnidenConnectionState.Error("Detector Disconnected — enable Bluetooth to reconnect R8.")
             )
             return
         }
@@ -659,7 +857,7 @@ class UnidenR8BleManager(
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(delayMs)
-            if (!manualDisconnect && bluetoothAdapter?.isEnabled == true) {
+            if (!manualDisconnect && wasDetectorConnectedThisSession && bluetoothAdapter?.isEnabled == true) {
                 connectDeviceInternal(device, resetBackoff = false)
             }
         }
@@ -721,20 +919,10 @@ class UnidenR8BleManager(
                 notifyCharacteristic = null
                 onAlertReceived(null)
                 BlePacketLogger.logEvent(
-                    summary = "GATT disconnected (status=$status, manual=$manualDisconnect)",
+                    summary = "GATT disconnected (status=$status, manual=$manualDisconnect, wasConnected=$wasDetectorConnectedThisSession)",
                     characteristicLabel = "DISC"
                 )
-                if (manualDisconnect) {
-                    RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
-                } else {
-                    val hint = if (status == 133 || status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION) {
-                        "Pairing/GATT status $status. Pair R8 in Bluetooth settings or ensure no other app holds BLE."
-                    } else {
-                        "Connection dropped (status $status). Reconnecting..."
-                    }
-                    RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Error(hint))
-                    scheduleReconnect()
-                }
+                handleUnexpectedDisconnectPolicy(status)
             }
         }
 
@@ -745,9 +933,14 @@ class UnidenR8BleManager(
                     summary = "Service discovery failed (status=$status)",
                     characteristicLabel = "SVC"
                 )
-                RadarAppState.updateUnidenConnectionState(
-                    UnidenConnectionState.Error("Service discovery failed (status $status)")
-                )
+                if (wasDetectorConnectedThisSession) {
+                    RadarAppState.updateUnidenConnectionState(
+                        UnidenConnectionState.Error("Service discovery failed (status $status)")
+                    )
+                } else {
+                    closeGattOnly()
+                    transitionToStandaloneGps("Passive service discovery failed (status $status) — Standalone GPS mode")
+                }
                 return
             }
 
@@ -800,11 +993,16 @@ class UnidenR8BleManager(
             }
 
             if (foundNotify == null && foundCmd == null) {
-                RadarAppState.updateUnidenConnectionState(
-                    UnidenConnectionState.Error(
-                        "No Uniden R8 telemetry/command GATT characteristics found. Ensure Highway Radar / R/Tach isn't holding the BLE slot."
+                if (wasDetectorConnectedThisSession) {
+                    RadarAppState.updateUnidenConnectionState(
+                        UnidenConnectionState.Error(
+                            "No Uniden R8 telemetry/command GATT characteristics found. Ensure Highway Radar / R/Tach isn't holding the BLE slot."
+                        )
                     )
-                )
+                } else {
+                    closeGattOnly()
+                    transitionToStandaloneGps("No Uniden R8 GATT characteristics found — Standalone GPS mode")
+                }
                 return
             }
 
@@ -839,6 +1037,12 @@ class UnidenR8BleManager(
             runCatching { g.readRemoteRssi() }
             val deviceName = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Uniden R8"
             val addr = g.device?.address ?: ""
+            isPassiveSessionDiscovery = false
+            sessionDiscoveryDeadlineJob?.cancel()
+            sessionDiscoveryDeadlineJob = null
+            wasDetectorConnectedThisSession = true
+            RadarAppState.setWasDetectorConnectedThisSession(true)
+            RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
             RadarAppState.updateUnidenConnectionState(
                 UnidenConnectionState.Connected(
                     deviceName = deviceName,

@@ -2,6 +2,7 @@ package com.example.lockout
 
 import android.location.Location
 import com.example.sabre.AheadFilter
+import com.example.service.VoiceAlertPolicy
 import com.example.state.GeoLockoutRule
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
@@ -20,7 +21,9 @@ import kotlin.math.abs
  */
 object LockoutEngine {
 
-    private const val AUTO_LEARN_PASS_THRESHOLD = 3
+    const val MIN_AUTO_LEARN_PASSES = 2
+    const val DEFAULT_AUTO_LEARN_PASSES = 3
+    const val MAX_AUTO_LEARN_PASSES = 8
     private const val CANDIDATE_RADIUS_METERS = 120.0
 
     data class LockoutCandidate(
@@ -80,6 +83,12 @@ object LockoutEngine {
             return AudioSuppressionDecision(shouldMuteAudio = false)
         }
 
+        // Strict Speed-Limit Override: when exceeding (postedSpeedLimit + margin) with Quiet Over/Below
+        // Speed Limit active, NEVER silence radar audio via Low-Speed Quiet Ride (e.g. 38 in a 25 zone).
+        if (VoiceAlertPolicy.isOverSpeedLimitThreshold(speedMph, speedLimitMph, settings)) {
+            return AudioSuppressionDecision(shouldMuteAudio = false)
+        }
+
         if (settings.lowSpeedQuietMph > 0 && speedMph < settings.lowSpeedQuietMph) {
             return AudioSuppressionDecision(
                 shouldMuteAudio = true,
@@ -126,7 +135,8 @@ object LockoutEngine {
 
     /**
      * Tracks a completed K/X pass and returns a newly auto-learned GeoLockoutRule once
-     * the same stationary spot + frequency has been passed on 3 separate passes.
+     * the same stationary spot + frequency has been passed on [requiredPassCount] separate passes
+     * (default 3, configurable range 2–8).
      */
     fun recordCandidatePass(
         candidates: MutableList<LockoutCandidate>,
@@ -138,6 +148,7 @@ object LockoutEngine {
         roadName: String,
         sabreCorroborated: Boolean,
         existingRules: List<GeoLockoutRule>,
+        requiredPassCount: Int = DEFAULT_AUTO_LEARN_PASSES,
         nowMs: Long = System.currentTimeMillis()
     ): GeoLockoutRule? {
         if (!isEligibleForAutoLockout(band) || sabreCorroborated) return null
@@ -181,7 +192,8 @@ object LockoutEngine {
             match.lastPassMs = nowMs
         }
 
-        if (match.passCount >= AUTO_LEARN_PASS_THRESHOLD) {
+        val targetPasses = requiredPassCount.coerceIn(MIN_AUTO_LEARN_PASSES, MAX_AUTO_LEARN_PASSES)
+        if (match.passCount >= targetPasses) {
             candidates.remove(match)
             return GeoLockoutRule(
                 id = UUID.randomUUID().toString(),

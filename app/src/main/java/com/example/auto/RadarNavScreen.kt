@@ -1993,10 +1993,25 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         if (carSpeedListenerRegistered) return
         runCatching {
             val hardwareManager = carContext.getCarService(CarHardwareManager::class.java)
+            val mainExecutor = ContextCompat.getMainExecutor(carContext)
             hardwareManager.carInfo.addSpeedListener(
-                ContextCompat.getMainExecutor(carContext),
+                mainExecutor,
                 carHardwareSpeedListener
             )
+            if (carContext.carAppApiLevel >= 3) {
+                runCatching {
+                    hardwareManager.carInfo.fetchModel(mainExecutor) { model ->
+                        val make = model.manufacturer.value
+                        val modelName = model.name.value
+                        val year = model.year.value
+                        RadarAppState.updateCarHardwareModelInfo(
+                            make = make,
+                            model = modelName,
+                            year = year
+                        )
+                    }
+                }
+            }
             carSpeedListenerRegistered = true
         }
     }
@@ -2009,6 +2024,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             hardwareManager.carInfo.removeSpeedListener(carHardwareSpeedListener)
         }
         RadarAppState.updateCarHardwareSpeedMps(null)
+        RadarAppState.updateCarHardwareModelInfo(make = null, model = null, year = null)
     }
 
     private fun syncClusterNavigation(
@@ -2021,8 +2037,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             speedMph > 0.0 -> speedMph / 2.23693629
             else -> 0.0
         }
+        val currentSettings = RadarAppState.settings.value
         clusterNavController.syncState(
-            mode = RadarAppState.settings.value.clusterTbtMode,
+            mode = currentSettings.clusterTbtMode,
             destination = if (isRouteOverviewMode) null else RadarAppState.activeDestination.value,
             step = if (isRouteOverviewMode) null else navStepPreview,
             currentRoadName = currentRoadName,
@@ -2030,7 +2047,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             drivingEnvironmentMode = drivingEnvironmentMode,
             isTripCompleted = completedTripSummary != null || RadarAppState.tripCompleted.value,
             isHandedOffToExternalNav = RadarAppState.clusterHandedOffToExternalNav.value,
-            forceUpdate = forceUpdate
+            highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
+            surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
+            forceUpdate = forceUpdate,
+            telemetryMode = currentSettings.clusterTelemetryMode,
+            activeVehicleProfile = RadarAppState.activeVehicleProfile.value,
+            connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity.value
         )
     }
 
@@ -2426,11 +2448,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             card.visibility = View.GONE
             return
         }
+        val currentSettings = RadarAppState.settings.value
         card.updateManeuver(
             step = step!!,
             isNight = resolveOverlayIsNight(),
             bearingDeg = smoothedHeadingDeg?.toDouble(),
-            currentRoadName = currentRoadName
+            currentRoadName = currentRoadName,
+            highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
+            surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
         )
         card.visibility = View.VISIBLE
     }
@@ -2602,7 +2627,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             overlay?.visibility = View.VISIBLE
             if (overlay != null && lastStartedCountdownSummaryId != summary.id) {
                 lastStartedCountdownSummaryId = summary.id
-                overlay.startAutoDismissCountdown {
+                val debriefDurationSec = RadarAppState.settings.value.arrivalDebriefDurationSec.coerceIn(1, 60)
+                overlay.startAutoDismissCountdown(durationMs = debriefDurationSec * 1_000L) {
                     handleDismissTripSummary()
                 }
             }
