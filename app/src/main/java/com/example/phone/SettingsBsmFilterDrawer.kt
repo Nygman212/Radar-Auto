@@ -123,8 +123,7 @@ internal fun SettingsBsmFilterDrawer(
                         text = stringResource(R.string.bsm_filter_drawer_title),
                         style = MaterialTheme.typography.titleSmall,
                         color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 2
                     )
                     Text(
                         text = headerSubtitle,

@@ -1,5 +1,10 @@
 package com.example.phone
 
+import androidx.compose.animation.animateColor
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,7 +62,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +83,7 @@ import com.example.state.ActiveTripTelemetry
 import com.example.state.CrowdVoteType
 import com.example.state.FilterMode
 import com.example.state.HeatMapCluster
+import com.example.state.RadarDirection
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.ThreatDistanceFormatter
@@ -846,7 +858,26 @@ internal fun UnifiedPriorityThreatCard(
 ) {
     val primary = state.primaryThreat ?: return
     val tc = RadarTheme.colors
+    val isGhostTail = primary.isGhostTail
+
+    val ghostPulseColor = if (isGhostTail) {
+        val transition = rememberInfiniteTransition(label = "io_ghost_tail_pulse")
+        val animated by transition.animateColor(
+            initialValue = Color(0xFFEF4444),
+            targetValue = Color(0xFFF59E0B),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "io_ghost_border_color"
+        )
+        animated
+    } else {
+        Color(0xFFEF4444)
+    }
+
     val accentColor = when {
+        isGhostTail -> ghostPulseColor
         primary.isSilent && primary.category != ActiveThreatCategory.HOTSPOT -> Color(0xFF64748B)
         primary.category == ActiveThreatCategory.RADAR || primary.category == ActiveThreatCategory.POLICE ->
             Color(0xFFEF4444)
@@ -854,21 +885,63 @@ internal fun UnifiedPriorityThreatCard(
             Color(0xFFF59E0B)
         else -> tc.accent
     }
-    val badgeBg = when (primary.category) {
-        ActiveThreatCategory.RADAR, ActiveThreatCategory.POLICE ->
+    val badgeBg = when {
+        isGhostTail -> Color(0xFFB91C1C)
+        primary.category == ActiveThreatCategory.RADAR || primary.category == ActiveThreatCategory.POLICE ->
             if (primary.isSilent) Color(0xFF475569) else Color(0xFFDC2626)
-        ActiveThreatCategory.HAZARD ->
+        primary.category == ActiveThreatCategory.HAZARD ->
             if (primary.isSilent) Color(0xFF475569) else Color(0xFFD97706)
-        ActiveThreatCategory.HOTSPOT -> Color(0xFFB45309)
+        else -> Color(0xFFB45309)
+    }
+    val primaryBadgeText = if (isGhostTail) "IO HIT" else primary.badgeLabel
+    val directionPillText = if (primary.isRadar) {
+        when (primary.radarDirection) {
+            RadarDirection.FRONT -> "▲ FRONT"
+            RadarDirection.REAR -> "▼ REAR"
+            RadarDirection.SIDE -> "◀▶ SIDE"
+            else -> null
+        }
+    } else {
+        null
+    }
+    val showRadarBars = primary.isRadar && (primary.radarSignalBars > 0 || primary.radarBand != null)
+    val cardBorderModifier = if (isGhostTail) {
+        Modifier.drawWithContent {
+            drawContent()
+            val strokePx = 2.dp.toPx()
+            val inset = strokePx / 2f
+            drawRoundRect(
+                color = ghostPulseColor,
+                topLeft = Offset(inset, inset),
+                size = Size(size.width - strokePx, size.height - strokePx),
+                cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
+                style = Stroke(
+                    width = strokePx,
+                    pathEffect = PathEffect.dashPathEffect(
+                        intervals = floatArrayOf(18f, 10f),
+                        phase = 0f
+                    )
+                )
+            )
+        }
+    } else {
+        Modifier
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.5.dp, accentColor),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isGhostTail) {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            } else {
+                MaterialTheme.colorScheme.surfaceContainer
+            }
+        ),
+        border = if (isGhostTail) null else BorderStroke(1.5.dp, accentColor),
         shape = RoundedCornerShape(14.dp),
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(max = 84.dp)
+            .heightIn(max = if (showRadarBars) 96.dp else 84.dp)
+            .then(cardBorderModifier)
             .clickable(onClick = onTapPrimaryThreat)
             .testTag("unified_priority_threat_card")
     ) {
@@ -876,7 +949,7 @@ internal fun UnifiedPriorityThreatCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -885,16 +958,69 @@ internal fun UnifiedPriorityThreatCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = badgeBg
+                    color = badgeBg,
+                    modifier = Modifier.testTag("priority_threat_category_badge")
                 ) {
                     Text(
-                        text = primary.badgeLabel,
+                        text = primaryBadgeText,
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                     )
+                }
+                if (isGhostTail) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF9A3412),
+                        border = BorderStroke(1.dp, Color(0xFFFBBF24)),
+                        modifier = Modifier.testTag("io_ghost_tail_badge")
+                    ) {
+                        Text(
+                            text = "IO • ${primary.ghostTailRemainingSec.coerceIn(1, 6)}s",
+                            color = Color(0xFFFEF3C7),
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (primary.isInstantOnHit && primary.isRadar) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF991B1B),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                        modifier = Modifier.testTag("io_active_hit_badge")
+                    ) {
+                        Text(
+                            text = "IO HIT",
+                            color = Color(0xFFFEF3C7),
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (directionPillText != null) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF1E293B),
+                        modifier = Modifier.testTag("priority_threat_direction_pill")
+                    ) {
+                        Text(
+                            text = directionPillText,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                 }
                 if (primary.isCorrelatedThreat) {
                     Surface(
@@ -964,6 +1090,37 @@ internal fun UnifiedPriorityThreatCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+
+            if (showRadarBars) {
+                val maxBars = primary.radarMaxBars.coerceAtLeast(1)
+                val litBars = primary.radarSignalBars.coerceIn(0, maxBars)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .testTag("priority_threat_signal_bars"),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    for (idx in 0 until maxBars) {
+                        val lit = idx < litBars
+                        val barColor = when {
+                            !lit -> Color(0xFF475569).copy(alpha = 0.35f)
+                            isGhostTail -> if (idx >= maxBars / 2) Color(0xFFEF4444) else Color(0xFFF59E0B)
+                            primary.isSilent -> Color(0xFF94A3B8)
+                            idx >= 5 || primary.isCritical -> Color(0xFFEF4444)
+                            idx >= 3 -> Color(0xFFF59E0B)
+                            else -> Color(0xFF10B981)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(barColor)
+                        )
+                    }
+                }
+            }
         }
     }
 }

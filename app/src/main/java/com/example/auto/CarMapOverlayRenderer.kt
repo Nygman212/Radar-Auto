@@ -3,6 +3,7 @@ package com.example.auto
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
+import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.overlays.TomTomVectorLabelOverlay
 import com.example.service.TomTomRoadSnapper
 import com.example.state.AircraftTarget
@@ -15,7 +16,10 @@ import com.example.state.TrafficCameraType
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Overlay
+import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
+import org.osmdroid.views.overlay.TilesOverlay
 import java.util.Locale
 
 /**
@@ -27,6 +31,8 @@ import java.util.Locale
  * - Active Navigation Route Corridor & Risk Segments
  * - Speed & Red-Light Traffic Camera Markers
  * - ADS-B Aircraft Markers
+ * - Deterministic persistent layer z-ordering keeping RF & WzSabre heatmaps above base/satellite/traffic
+ *   and below active routes, vehicle avatar, and route-overview delta pills.
  */
 class CarMapOverlayRenderer {
 
@@ -38,6 +44,10 @@ class CarMapOverlayRenderer {
     private var lastRouteSig: Int? = null
     private var lastCameraSig: Int? = null
     private var lastAircraftSig: Int? = null
+
+    fun routeOverlayList(): List<Overlay> = routePolylines.toList()
+
+    fun breadcrumbOverlayList(): List<Overlay> = breadcrumbPolylines.toList()
 
     fun renderBreadcrumbs7Day(
         map: MapView,
@@ -65,7 +75,9 @@ class CarMapOverlayRenderer {
             // OSMDroid overlay count and boost Android Auto map FPS. Draw lighter tiers first so
             // frequent Warm Amber corridors render cleanly on top.
             val chains = batchSegmentsIntoChains(visibleSegments)
-            val minInsertIndex = if (map.overlays.firstOrNull() is TomTomVectorLabelOverlay) 1 else 0
+            val minInsertIndex = (map.overlays.indexOfLast {
+                it is TomTomVectorLabelOverlay || it is TilesOverlay || it is HeatmapOsmdroidOverlay
+            } + 1).coerceIn(0, map.overlays.size)
             val insertIndex = routePolylines.firstOrNull()?.let { firstRoute ->
                 map.overlays.indexOf(firstRoute).takeIf { it >= minInsertIndex }
             } ?: map.overlays.size.coerceAtLeast(minInsertIndex)
@@ -96,6 +108,8 @@ class CarMapOverlayRenderer {
         if (lastRouteSig == nextSig) return false
         lastRouteSig = nextSig
 
+        // Strictly mutate only routePolylines so custom overlays (RF/SABRE heatmaps, traffic, etc.)
+        // are never wiped during Active Navigation transitions or >5 mph auto-start.
         if (routePolylines.isNotEmpty()) {
             map.overlays.removeAll(routePolylines)
             routePolylines.clear()
@@ -506,6 +520,116 @@ class CarMapOverlayRenderer {
                 hash = 31 * hash + (if (t.orbitDetected) 2 else 0)
             }
             return hash
+        }
+
+        /**
+         * Deterministically enforces the Android Auto map overlay stack order without removing any
+         * existing overlays:
+         * 0. Base upright vector labels & label tiles
+         * 1. Weather radar tiles
+         * 2. Live traffic flow & traffic incident tiles
+         * 3. Persistent RF & WzSabre heatmaps (strictly ABOVE base/satellite/traffic, BELOW routes & avatar)
+         * 4. Dashed geofence/hotspot polygons & 7-day breadcrumb trails
+         * 5. Active route corridor & route-overview polylines
+         * 6. Point markers (cameras, POIs, aircraft, incidents, SABRE, overview pins) & other custom layers
+         * 7. Zone center pill badges
+         * 8. Vehicle avatar
+         * 9. Route-overview delta/ETA pills (3:40 PM baseline preserved strictly on top)
+         */
+        fun enforcePersistentLayerOrder(
+            overlays: MutableList<Overlay>,
+            vectorLabelOverlay: Overlay? = null,
+            labelTileOverlay: Overlay? = null,
+            weatherTileOverlay: Overlay? = null,
+            trafficTileOverlay: Overlay? = null,
+            incidentsTileOverlay: Overlay? = null,
+            rfHeatmapOverlay: HeatmapOsmdroidOverlay? = null,
+            sabreHeatmapOverlay: HeatmapOsmdroidOverlay? = null,
+            routeOverlays: Collection<Overlay> = emptyList(),
+            zoneBadgeOverlay: Overlay? = null,
+            vehicleMarker: Overlay? = null,
+            routeOverviewPillMarkers: Collection<Overlay> = emptyList()
+        ) {
+            if (overlays.size <= 1) return
+
+            val routeSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
+            routeOverlays.forEach { routeSet.add(it) }
+            val pillSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
+            routeOverviewPillMarkers.forEach { pillSet.add(it) }
+
+            val tier0Labels = ArrayList<Overlay>(2)
+            val tier1Weather = ArrayList<Overlay>(1)
+            val tier2Traffic = ArrayList<Overlay>(2)
+            val tier3Heatmaps = ArrayList<Overlay>(2)
+            val tier4MidLinesAndRings = ArrayList<Overlay>()
+            val tier5Routes = ArrayList<Overlay>()
+            val tier6MarkersAndOther = ArrayList<Overlay>()
+            val tier7ZoneBadges = ArrayList<Overlay>(1)
+            val tier8Vehicle = ArrayList<Overlay>(1)
+            val tier9RoutePills = ArrayList<Overlay>()
+
+            for (i in overlays.indices) {
+                val ov = overlays[i]
+                when {
+                    ov === vectorLabelOverlay || ov === labelTileOverlay -> tier0Labels.add(ov)
+                    ov === weatherTileOverlay -> tier1Weather.add(ov)
+                    ov === trafficTileOverlay || ov === incidentsTileOverlay -> tier2Traffic.add(ov)
+                    ov === rfHeatmapOverlay || ov === sabreHeatmapOverlay || ov is HeatmapOsmdroidOverlay -> tier3Heatmaps.add(ov)
+                    ov in pillSet -> tier9RoutePills.add(ov)
+                    ov === vehicleMarker -> tier8Vehicle.add(ov)
+                    ov === zoneBadgeOverlay -> tier7ZoneBadges.add(ov)
+                    ov in routeSet -> tier5Routes.add(ov)
+                    ov is Polygon || ov is Polyline -> tier4MidLinesAndRings.add(ov)
+                    else -> tier6MarkersAndOther.add(ov)
+                }
+            }
+
+            // Guarantee deterministic internal order within pinned tiers
+            if (tier0Labels.size == 2 && vectorLabelOverlay != null && tier0Labels[0] !== vectorLabelOverlay) {
+                tier0Labels.reverse()
+            }
+            if (tier2Traffic.size == 2 && trafficTileOverlay != null && tier2Traffic[0] !== trafficTileOverlay) {
+                tier2Traffic.reverse()
+            }
+            if (tier3Heatmaps.size > 1) {
+                tier3Heatmaps.sortBy { ov ->
+                    when {
+                        ov === rfHeatmapOverlay -> 0
+                        ov === sabreHeatmapOverlay -> 1
+                        ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_RADAR_RF -> 0
+                        ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_SABRE_TRAP -> 1
+                        else -> 2
+                    }
+                }
+            }
+
+            val ordered = ArrayList<Overlay>(overlays.size).apply {
+                addAll(tier0Labels)
+                addAll(tier1Weather)
+                addAll(tier2Traffic)
+                addAll(tier3Heatmaps)
+                addAll(tier4MidLinesAndRings)
+                addAll(tier5Routes)
+                addAll(tier6MarkersAndOther)
+                addAll(tier7ZoneBadges)
+                addAll(tier8Vehicle)
+                addAll(tier9RoutePills)
+            }
+
+            // Skip mutating OSMDroid's list when already strictly ordered
+            var identical = ordered.size == overlays.size
+            if (identical) {
+                for (i in ordered.indices) {
+                    if (ordered[i] !== overlays[i]) {
+                        identical = false
+                        break
+                    }
+                }
+            }
+            if (!identical) {
+                overlays.clear()
+                overlays.addAll(ordered)
+            }
         }
     }
 }

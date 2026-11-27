@@ -211,7 +211,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     private val currentRoadNameView: TextView
     private val endTripButtonView: TextView
     private var compactTopBarMode: Boolean = false
+    private var isCompactLowDpiMode: Boolean = false
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
 
     private val cardBackgroundDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -549,6 +551,16 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     }
 
     /**
+     * Enables compact/low-DPI 1.2x text enlargement with tightened 5-6dp card padding and
+     * single-line auto-fit sizing so turn telemetry never clips on 800x480 SYNC 3 displays.
+     */
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        applyDensityTypographyAndPadding()
+    }
+
+    /**
      * Switches between the standalone vertical card layout and the slim side-by-side horizontal
      * top bar layout so Navigation and Driving Session share one compact top row without
      * obstructing the center of the portrait map.
@@ -556,9 +568,19 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     fun setCompactTopBarMode(compact: Boolean) {
         if (compactTopBarMode == compact) return
         compactTopBarMode = compact
+        applyDensityTypographyAndPadding()
+    }
+
+    private fun applyDensityTypographyAndPadding() {
+        val compact = compactTopBarMode
+        val lowDpi = isCompactLowDpiMode
         if (compact) {
-            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
-            (arrowColumn.layoutParams as? LayoutParams)?.marginEnd = dp(7f)
+            if (lowDpi) {
+                setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+            } else {
+                setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            }
+            (arrowColumn.layoutParams as? LayoutParams)?.marginEnd = dp(if (lowDpi) 5f else 7f)
             (arrowView.layoutParams as? LayoutParams)?.apply {
                 width = dp(36f)
                 height = dp(36f)
@@ -567,20 +589,20 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 height = dp(20f)
                 bottomMargin = dp(2f)
             }
-            distanceView.textSize = 17.5f
-            exitBadgeView.textSize = 11f
+            AutoHudTextFit.applyScaledSingleLineText(distanceView, 17.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(exitBadgeView, 11f, lowDpi)
             exitBadgeView.setPadding(dp(5f), dp(2f), dp(5f), dp(2f))
-            actionView.textSize = 10.5f
+            AutoHudTextFit.applyScaledSingleLineText(actionView, 10.5f, lowDpi)
             actionView.setPadding(dp(5f), dp(2f), dp(5f), dp(2f))
             (etaDividerView.layoutParams as? LayoutParams)?.apply {
                 height = dp(28f)
                 marginStart = dp(5f)
                 marginEnd = dp(5f)
             }
-            etaContainer.setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
-            etaView.textSize = 15f
-            etaRemainingDistanceView.textSize = 10.5f
-            roadView.textSize = 13.5f
+            etaContainer.setPadding(dp(if (lowDpi) 5f else 6f), dp(3f), dp(if (lowDpi) 5f else 6f), dp(3f))
+            AutoHudTextFit.applyScaledSingleLineText(etaView, 15f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(etaRemainingDistanceView, 10.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(roadView, 13.5f, lowDpi)
             (directionProgressBar.layoutParams as? LayoutParams)?.apply {
                 height = dp(4f)
                 topMargin = 0
@@ -588,16 +610,20 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 marginEnd = dp(4f)
             }
             (footerRow.layoutParams as? LayoutParams)?.topMargin = dp(4f)
-            (footerLeftColumn.layoutParams as? LayoutParams)?.marginEnd = dp(8f)
+            (footerLeftColumn.layoutParams as? LayoutParams)?.marginEnd = dp(if (lowDpi) 6f else 8f)
             (currentRoadNameView.layoutParams as? LayoutParams)?.topMargin = dp(3f)
-            currentRoadNameView.textSize = 14.5f
-            endTripButtonView.textSize = 11.5f
+            AutoHudTextFit.applyScaledSingleLineText(currentRoadNameView, 14.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(endTripButtonView, 11.5f, lowDpi)
             endTripButtonView.minHeight = dp(48f)
             endTripButtonView.minWidth = dp(74f)
-            endTripButtonView.setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            endTripButtonView.setPadding(dp(if (lowDpi) 7f else 9f), dp(5f), dp(if (lowDpi) 7f else 9f), dp(5f))
         } else {
-            setPadding(dp(13f), dp(10f), dp(14f), dp(10f))
-            (arrowColumn.layoutParams as? LayoutParams)?.marginEnd = dp(10f)
+            if (lowDpi) {
+                setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+            } else {
+                setPadding(dp(13f), dp(10f), dp(14f), dp(10f))
+            }
+            (arrowColumn.layoutParams as? LayoutParams)?.marginEnd = dp(if (lowDpi) 6f else 10f)
             (arrowView.layoutParams as? LayoutParams)?.apply {
                 width = dp(46f)
                 height = dp(46f)
@@ -606,34 +632,34 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 height = dp(26f)
                 bottomMargin = dp(4f)
             }
-            distanceView.textSize = 22f
-            exitBadgeView.textSize = 12.5f
-            exitBadgeView.setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
-            actionView.textSize = 11.5f
-            actionView.setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
+            AutoHudTextFit.applyScaledSingleLineText(distanceView, 22f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(exitBadgeView, 12.5f, lowDpi)
+            exitBadgeView.setPadding(dp(if (lowDpi) 5f else 7f), dp(2.5f), dp(if (lowDpi) 5f else 7f), dp(2.5f))
+            AutoHudTextFit.applyScaledSingleLineText(actionView, 11.5f, lowDpi)
+            actionView.setPadding(dp(if (lowDpi) 5f else 7f), dp(2.5f), dp(if (lowDpi) 5f else 7f), dp(2.5f))
             (etaDividerView.layoutParams as? LayoutParams)?.apply {
                 height = dp(40f)
-                marginStart = dp(8f)
-                marginEnd = dp(8f)
+                marginStart = dp(if (lowDpi) 5f else 8f)
+                marginEnd = dp(if (lowDpi) 5f else 8f)
             }
-            etaContainer.setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
-            etaView.textSize = 19.5f
-            etaRemainingDistanceView.textSize = 12.5f
-            roadView.textSize = 15f
+            etaContainer.setPadding(dp(if (lowDpi) 6f else 9f), dp(4f), dp(if (lowDpi) 6f else 9f), dp(4f))
+            AutoHudTextFit.applyScaledSingleLineText(etaView, 19.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(etaRemainingDistanceView, 12.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(roadView, 15f, lowDpi)
             (directionProgressBar.layoutParams as? LayoutParams)?.apply {
                 height = dp(4f)
                 topMargin = 0
                 marginStart = dp(4f)
                 marginEnd = dp(4f)
             }
-            (footerRow.layoutParams as? LayoutParams)?.topMargin = dp(6f)
-            (footerLeftColumn.layoutParams as? LayoutParams)?.marginEnd = dp(10f)
-            (currentRoadNameView.layoutParams as? LayoutParams)?.topMargin = dp(5f)
-            currentRoadNameView.textSize = 18.5f
-            endTripButtonView.textSize = 13f
+            (footerRow.layoutParams as? LayoutParams)?.topMargin = dp(if (lowDpi) 4f else 6f)
+            (footerLeftColumn.layoutParams as? LayoutParams)?.marginEnd = dp(if (lowDpi) 6f else 10f)
+            (currentRoadNameView.layoutParams as? LayoutParams)?.topMargin = dp(if (lowDpi) 3f else 5f)
+            AutoHudTextFit.applyScaledSingleLineText(currentRoadNameView, 18.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(endTripButtonView, 13f, lowDpi)
             endTripButtonView.minHeight = dp(48f)
             endTripButtonView.minWidth = dp(88f)
-            endTripButtonView.setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            endTripButtonView.setPadding(dp(if (lowDpi) 8f else 12f), dp(6f), dp(if (lowDpi) 8f else 12f), dp(6f))
         }
         requestLayout()
     }

@@ -1,0 +1,405 @@
+package com.example.auto
+
+import android.graphics.Rect
+import kotlin.math.roundToInt
+
+/**
+ * Display form-factor class derived strictly from the Android Auto surface's active
+ * [visibleArea] dimensions (not fixed hardcoded aspect ratios).
+ */
+enum class AutoViewportClass {
+    /** Ultrawide displays (aspect >= 2.0:1, e.g., BMW E93 10.33" Android 13 CIC, Lucid Air UX 3.0). */
+    ULTRAWIDE,
+    /** Standard landscape / 16:9 / 8" head units (e.g., Ford Flex 8" SYNC 3, rental units). */
+    STANDARD_LANDSCAPE,
+    /** Tall portrait displays (aspect <= 0.85:1, e.g., Mustang Mach-E 15.5" SYNC 4A). */
+    PORTRAIT
+}
+
+/**
+ * 2D map camera focal offset in surface pixels to keep the vehicle avatar centered within
+ * the unobstructed visible corridor on ultrawide, portrait, and standard Android Auto screens.
+ */
+data class CameraFocalOffsetPx(
+    val offsetX: Int,
+    val offsetY: Int
+)
+
+/**
+ * Pure, deterministic multi-display viewport & aspect-ratio scaling calculator for the
+ * Android Auto navigation surface.
+ *
+ * Driven directly by `SurfaceContainer` (`width`, `height`, `dpi`) and `SurfaceCallback`
+ * (`onVisibleAreaChanged(Rect)` / `onStableAreaChanged(Rect)`):
+ * - Prevents horizontal stretching on ultrawide screens (BMW E93 10.33" CIC, Lucid Air UX 3.0)
+ *   by capping top navigation/session bar and threat banner widths inside `visibleArea`.
+ * - Guarantees zero clipping on tall portrait (Mach-E 15.5" SYNC 4A) and compact 16:9 / 8"
+ *   screens (Ford Flex SYNC 3 & rentals) by clamping every overlay strictly inside safe insets.
+ * - Scales the top-down vehicle map avatar proportionally from visible dimensions & `densityDpi`.
+ * - Computes 2D camera focal padding `(offsetX, offsetY)` accounting for asymmetric docks,
+ *   side rails, top bars, and bottom telemetry clusters.
+ */
+data class AutoViewportMetrics(
+    val surfaceWidthPx: Int,
+    val surfaceHeightPx: Int,
+    val surfaceDpi: Int,
+    val surfaceDensity: Float,
+    val visibleRect: Rect,
+    val stableRect: Rect,
+    val viewportClass: AutoViewportClass,
+    val visibleAspectRatio: Float,
+    val isCompactLowDpi: Boolean,
+    val hudTextScaleMultiplier: Float,
+    val zoomOffset: Double,
+    val visibleLeftInsetPx: Int,
+    val visibleTopInsetPx: Int,
+    val visibleRightInsetPx: Int,
+    val visibleBottomInsetPx: Int,
+    val safeLeftInsetPx: Int,
+    val safeRightInsetPx: Int,
+    val safeBottomInsetPx: Int,
+    val topContainerLeftMarginPx: Int,
+    val topContainerTopMarginPx: Int,
+    val topContainerRightMarginPx: Int,
+    val topContainerWidthPx: Int,
+    val topMergedBarMaxWidthPx: Int,
+    val topActionStripClearancePx: Int,
+    val rightRailTopOffsetPx: Int,
+    val rightRailRightMarginPx: Int,
+    val transientBannerTopMarginPx: Int,
+    val threatBannerWidthPx: Int,
+    val bottomLeftMarginPx: Int,
+    val bottomRightMarginPx: Int,
+    val bottomSafeMarginPx: Int,
+    val fasterRoutePromptWidthPx: Int,
+    val incidentOverlayWidthPx: Int,
+    val tripSummaryWidthPx: Int,
+    val routeOverviewWidthPx: Int,
+    val routeOverviewLeftMarginPx: Int,
+    val routeOverviewRightMarginPx: Int,
+    val routeOverviewHorizontalEdgeMarginPx: Int,
+    val vehicleAvatarSizeDp: Float,
+    val vehicleAvatarSizePx: Int
+) {
+    /**
+     * Computes 2D `(offsetX, offsetY)` focal padding in pixels for OSMDroid's `setMapCenterOffset`
+     * so the vehicle avatar stays centered within the unobstructed region of [visibleRect] /
+     * [stableRect]. When [isStationary] is true (`< 3 mph`), centers strictly within [stableRect]
+     * below the top HUD card so it never crowds the top banner on short landscape displays.
+     */
+    fun computeCameraFocalOffset(
+        topOccupiedPx: Int,
+        bottomOccupiedPx: Int,
+        leftOccupiedPx: Int = 0,
+        rightOccupiedPx: Int = 0,
+        isOverviewOrSummary: Boolean = false,
+        isStationary: Boolean = false
+    ): CameraFocalOffsetPx {
+        if (isOverviewOrSummary || surfaceWidthPx <= 0 || surfaceHeightPx <= 0) {
+            return CameraFocalOffsetPx(offsetX = 0, offsetY = 0)
+        }
+
+        if (isStationary) {
+            val effLeft = maxOf(stableRect.left, leftOccupiedPx.coerceAtLeast(0))
+                .coerceAtMost((surfaceWidthPx * 0.42f).roundToInt())
+            val effRight = maxOf(surfaceWidthPx - stableRect.right, rightOccupiedPx.coerceAtLeast(0))
+                .coerceAtMost((surfaceWidthPx * 0.42f).roundToInt())
+            val stableCenterX = (effLeft + (surfaceWidthPx - effRight)) / 2f
+            val maxShiftX = (surfaceWidthPx / 6).coerceAtLeast(0)
+            val offsetX = (stableCenterX - surfaceWidthPx / 2f)
+                .roundToInt()
+                .coerceIn(-maxShiftX, maxShiftX)
+
+            val stableTop = maxOf(stableRect.top, topOccupiedPx.coerceAtLeast(0))
+                .coerceAtMost((surfaceHeightPx * 0.55f).roundToInt())
+            val stableBottom = minOf(
+                stableRect.bottom,
+                surfaceHeightPx - bottomOccupiedPx.coerceAtLeast(0)
+            ).coerceAtLeast(stableTop)
+            val stableCenterY = (stableTop + stableBottom) / 2f
+            val maxShiftY = (surfaceHeightPx / 4).coerceAtLeast(0)
+            val offsetY = (stableCenterY - surfaceHeightPx / 2f)
+                .roundToInt()
+                .coerceIn(-maxShiftY, maxShiftY)
+
+            return CameraFocalOffsetPx(offsetX = offsetX, offsetY = offsetY)
+        }
+
+        val effLeft = maxOf(visibleLeftInsetPx, leftOccupiedPx.coerceAtLeast(0))
+            .coerceAtMost((surfaceWidthPx * 0.40f).roundToInt())
+        val effRight = maxOf(visibleRightInsetPx, rightOccupiedPx.coerceAtLeast(0))
+            .coerceAtMost((surfaceWidthPx * 0.40f).roundToInt())
+        val unobstructedCenterX = (effLeft + (surfaceWidthPx - effRight)) / 2f
+        val maxShiftX = (surfaceWidthPx / 6).coerceAtLeast(0)
+        val offsetX = (unobstructedCenterX - surfaceWidthPx / 2f)
+            .roundToInt()
+            .coerceIn(-maxShiftX, maxShiftX)
+
+        val effTop = maxOf(visibleTopInsetPx, topOccupiedPx.coerceAtLeast(0))
+            .coerceAtMost((surfaceHeightPx * 0.42f).roundToInt())
+        val effBottom = maxOf(visibleBottomInsetPx, bottomOccupiedPx.coerceAtLeast(0))
+            .coerceAtMost((surfaceHeightPx * 0.42f).roundToInt())
+        val openBandTop = effTop.toFloat()
+        val openBandBottom = (surfaceHeightPx - effBottom).toFloat().coerceAtLeast(openBandTop)
+        val openBandHeight = (openBandBottom - openBandTop).coerceAtLeast(0f)
+
+        // Forward-biased focal ratio inside the unobstructed vertical band:
+        // Portrait gets more road preview ahead (57%); standard & ultrawide keep balanced sightline.
+        val focalFraction = when (viewportClass) {
+            AutoViewportClass.PORTRAIT -> 0.57f
+            AutoViewportClass.STANDARD_LANDSCAPE -> 0.54f
+            AutoViewportClass.ULTRAWIDE -> 0.52f
+        }
+        val focalY = openBandTop + (openBandHeight * focalFraction)
+        val maxShiftY = (surfaceHeightPx / 4).coerceAtLeast(0)
+        val offsetY = (focalY - surfaceHeightPx / 2f)
+            .roundToInt()
+            .coerceIn(-maxShiftY, maxShiftY)
+
+        return CameraFocalOffsetPx(offsetX = offsetX, offsetY = offsetY)
+    }
+
+    companion object {
+        private const val ULTRAWIDE_ASPECT_THRESHOLD = 2.0f
+        private const val PORTRAIT_ASPECT_THRESHOLD = 0.85f
+        const val COMPACT_LOW_DPI_SHORT_EDGE_PX: Int = 520
+        const val COMPACT_LOW_DPI_MAX_DPI: Int = 160
+        const val AVATAR_STABLE_HEIGHT_FRACTION: Float = 0.14f
+        const val AVATAR_MIN_SIZE_PX: Int = 72
+        const val AVATAR_MAX_SIZE_PX: Int = 140
+        private const val BEZEL_PAD_DP = 8f
+        private const val ROUTE_OVERVIEW_SIDE_PAD_DP = 16f
+        private const val ACTION_STRIP_CLEARANCE_DP = 68f
+        private const val ULTRAWIDE_TOP_BAR_MAX_DP = 720f
+        private const val THREAT_BANNER_MAX_DP = 328f
+        private const val THREAT_BANNER_MIN_DP = 200f
+        private const val RIGHT_RAIL_AND_GAP_DP = 64f
+        private const val FIXED_TOP_ROW_CLEARANCE_DP = 96f
+        private const val COMPACT_TOP_ROW_CLEARANCE_DP = 84f
+        private const val STANDARD_BOTTOM_FLOAT_DP = 14f
+        private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 10f
+
+        fun compute(
+            surfaceWidthPx: Int,
+            surfaceHeightPx: Int,
+            surfaceDpi: Int,
+            visibleArea: Rect?,
+            stableArea: Rect?,
+            fallbackDensity: Float = 1.5f
+        ): AutoViewportMetrics {
+            val safeW = surfaceWidthPx.coerceAtLeast(0)
+            val safeH = surfaceHeightPx.coerceAtLeast(0)
+            val density = if (surfaceDpi > 0) {
+                (surfaceDpi / 160f).coerceIn(0.75f, 4.0f)
+            } else {
+                fallbackDensity.coerceIn(0.75f, 4.0f)
+            }
+            val effectiveDpi = if (surfaceDpi > 0) surfaceDpi else (density * 160f).roundToInt()
+            fun dp(value: Float): Int = (value * density).roundToInt()
+
+            val fullRect = Rect(0, 0, safeW, safeH)
+            val effectiveVisible = sanitizeAreaRect(visibleArea, fullRect)
+            val effectiveStable = sanitizeAreaRect(stableArea, effectiveVisible)
+
+            val visW = effectiveVisible.width().coerceAtLeast(1)
+            val visH = effectiveVisible.height().coerceAtLeast(1)
+            val aspectRatio = visW.toFloat() / visH.toFloat()
+            val viewportClass = when {
+                aspectRatio >= ULTRAWIDE_ASPECT_THRESHOLD -> AutoViewportClass.ULTRAWIDE
+                aspectRatio <= PORTRAIT_ASPECT_THRESHOLD -> AutoViewportClass.PORTRAIT
+                else -> AutoViewportClass.STANDARD_LANDSCAPE
+            }
+
+            // Compact/Low-DPI trigger (Ford Flex 800x480 SYNC 3 and similar displays)
+            val isCompactLowDpi = (safeW > 0 && safeH > 0) &&
+                (minOf(visW, visH) <= COMPACT_LOW_DPI_SHORT_EDGE_PX || effectiveDpi <= COMPACT_LOW_DPI_MAX_DPI)
+            val hudTextScaleMultiplier = if (isCompactLowDpi) {
+                AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
+            } else {
+                AutoHudTextFit.STANDARD_TEXT_SCALE
+            }
+            val zoomOffset = if (isCompactLowDpi) {
+                com.example.service.SpeedAutoZoomController.COMPACT_LOW_DPI_ZOOM_OFFSET
+            } else {
+                0.0
+            }
+
+            val visLeftInset = effectiveVisible.left.coerceAtLeast(0)
+            val visTopInset = effectiveVisible.top.coerceAtLeast(0)
+            val visRightInset = (safeW - effectiveVisible.right).coerceAtLeast(0)
+            val visBottomInset = (safeH - effectiveVisible.bottom).coerceAtLeast(0)
+
+            val stableLeftInset = effectiveStable.left.coerceAtLeast(0)
+            val stableTopInset = effectiveStable.top.coerceAtLeast(0)
+            val stableRightInset = (safeW - effectiveStable.right).coerceAtLeast(0)
+            val stableBottomInset = (safeH - effectiveStable.bottom).coerceAtLeast(0)
+
+            val safeLeftInset = maxOf(visLeftInset, stableLeftInset)
+            val safeTopInset = maxOf(visTopInset, stableTopInset)
+            val safeRightInset = maxOf(visRightInset, stableRightInset)
+            val safeBottomInset = maxOf(visBottomInset, stableBottomInset)
+
+            val bezelPad = dp(BEZEL_PAD_DP)
+            val topContainerLeftMargin = safeLeftInset + bezelPad
+            val topContainerTopMargin = safeTopInset + bezelPad
+            val topContainerRightMargin = visRightInset + bezelPad
+            val topContainerWidth = (safeW - topContainerLeftMargin - topContainerRightMargin)
+                .coerceAtLeast(dp(220f))
+
+            val actionStripClearance = dp(ACTION_STRIP_CLEARANCE_DP)
+            val usableTopBarWidth = (topContainerWidth - actionStripClearance).coerceAtLeast(dp(180f))
+
+            // Cap max top HUD bar width inside stableArea on ultrawide screens so banners never stretch
+            val topMergedBarMaxWidth = when (viewportClass) {
+                AutoViewportClass.ULTRAWIDE -> {
+                    val proportionalCap = (visW * 0.68f).roundToInt()
+                    val hardMaxPx = dp(ULTRAWIDE_TOP_BAR_MAX_DP)
+                    val desiredCap = minOf(hardMaxPx, maxOf(dp(500f), proportionalCap))
+                    minOf(usableTopBarWidth, desiredCap)
+                }
+                AutoViewportClass.STANDARD_LANDSCAPE,
+                AutoViewportClass.PORTRAIT -> usableTopBarWidth
+            }
+
+            // Explicit fixed top offset & right margin for the decoupled 3-button vertical action pill
+            val fixedTopRowClearance = dp(
+                if (isCompactLowDpi) COMPACT_TOP_ROW_CLEARANCE_DP else FIXED_TOP_ROW_CLEARANCE_DP
+            )
+            val rightRailTopOffsetPx = topContainerTopMargin + fixedTopRowClearance
+            val rightRailRightMarginPx = maxOf(bezelPad, safeRightInset + bezelPad)
+            val transientBannerTopMarginPx = rightRailTopOffsetPx
+
+            // Threat / priority alert banner strictly clamped inside stableArea & beside action rail
+            val railAndGap = dp(RIGHT_RAIL_AND_GAP_DP)
+            val usableAlertWidth = (topContainerWidth - railAndGap - dp(12f))
+                .coerceAtLeast(dp(THREAT_BANNER_MIN_DP))
+            val maxThreatRatio = when (viewportClass) {
+                AutoViewportClass.ULTRAWIDE -> 0.36f
+                AutoViewportClass.STANDARD_LANDSCAPE -> 0.56f
+                AutoViewportClass.PORTRAIT -> 0.78f
+            }
+            val threatBannerWidth = minOf(
+                usableAlertWidth,
+                minOf(
+                    dp(THREAT_BANNER_MAX_DP),
+                    (topContainerWidth * maxThreatRatio).roundToInt().coerceAtLeast(dp(THREAT_BANNER_MIN_DP))
+                )
+            ).coerceAtMost(usableAlertWidth)
+
+            // Bottom float margin tightens gently on vertically compact displays (< 440dp tall)
+            val visibleHeightDp = visH / density
+            val bottomFloatDp = if (visibleHeightDp < 440f) {
+                COMPACT_VERTICAL_BOTTOM_FLOAT_DP
+            } else {
+                STANDARD_BOTTOM_FLOAT_DP
+            }
+            val bottomSafeMargin = safeBottomInset + dp(bottomFloatDp)
+
+            val bottomLeftMargin = maxOf(dp(14f), safeLeftInset + dp(10f))
+            val bottomRightMargin = maxOf(dp(16f), safeRightInset + dp(12f))
+
+            val innerBottomUsableWidth = (safeW - bottomLeftMargin - bottomRightMargin)
+                .coerceAtLeast(dp(220f))
+
+            val fasterRoutePromptWidth = minOf(
+                dp(332f),
+                when (viewportClass) {
+                    AutoViewportClass.PORTRAIT -> (innerBottomUsableWidth * 0.86f).roundToInt()
+                    AutoViewportClass.ULTRAWIDE -> minOf(dp(332f), (innerBottomUsableWidth * 0.42f).roundToInt())
+                    AutoViewportClass.STANDARD_LANDSCAPE -> (innerBottomUsableWidth * 0.58f).roundToInt()
+                }.coerceAtLeast(dp(200f))
+            ).coerceAtMost(innerBottomUsableWidth)
+
+            val incidentOverlayWidth = minOf(dp(430f), innerBottomUsableWidth)
+
+            val tripSummarySideMargin = maxOf(dp(16f), safeLeftInset + dp(16f), actionStripClearance)
+            val tripSummaryRightMargin = maxOf(dp(16f), safeRightInset + dp(16f), actionStripClearance)
+            val tripSummaryAvailable = (safeW - tripSummarySideMargin - tripSummaryRightMargin)
+                .coerceAtLeast(dp(260f))
+            val tripSummaryWidth = minOf(
+                tripSummaryAvailable,
+                dp(740f)
+            )
+
+            // Symmetric horizontal margins strictly inside stableArea so the bottom route-selection
+            // card never clips on the left edge (even with asymmetric Coolwalk left docks)
+            val stableW = effectiveStable.width().coerceAtLeast(0)
+            val desiredEdgeMargin = dp(ROUTE_OVERVIEW_SIDE_PAD_DP)
+            val maxEdgeMargin = ((stableW - dp(240f)) / 2).coerceAtLeast(0)
+            val edgeMarginInsideStable = minOf(desiredEdgeMargin, maxEdgeMargin)
+            val maxCardWidthInStable = (stableW - edgeMarginInsideStable * 2)
+                .coerceAtLeast(minOf(stableW, dp(240f)))
+            val routeOverviewWidth = when (viewportClass) {
+                AutoViewportClass.ULTRAWIDE -> minOf(maxCardWidthInStable, dp(760f))
+                else -> maxCardWidthInStable
+            }
+            val extraSlack = (stableW - routeOverviewWidth).coerceAtLeast(0)
+            val symmetricSlackEachSide = extraSlack / 2
+            val routeOverviewLeftMargin = effectiveStable.left + symmetricSlackEachSide
+            val routeOverviewRightMargin = (safeW - effectiveStable.right).coerceAtLeast(0) + symmetricSlackEachSide
+
+            // Viewport-proportional vehicle avatar sizing: 14% of stableArea.height clamped [72px, 140px]
+            val stableH = effectiveStable.height().coerceAtLeast(0)
+            val avatarSizePx = if (stableH > 0) {
+                (stableH * AVATAR_STABLE_HEIGHT_FRACTION).roundToInt().coerceIn(AVATAR_MIN_SIZE_PX, AVATAR_MAX_SIZE_PX)
+            } else {
+                AVATAR_MIN_SIZE_PX
+            }
+            val avatarSizeDp = avatarSizePx / density
+
+            return AutoViewportMetrics(
+                surfaceWidthPx = safeW,
+                surfaceHeightPx = safeH,
+                surfaceDpi = effectiveDpi,
+                surfaceDensity = density,
+                visibleRect = effectiveVisible,
+                stableRect = effectiveStable,
+                viewportClass = viewportClass,
+                visibleAspectRatio = aspectRatio,
+                isCompactLowDpi = isCompactLowDpi,
+                hudTextScaleMultiplier = hudTextScaleMultiplier,
+                zoomOffset = zoomOffset,
+                visibleLeftInsetPx = visLeftInset,
+                visibleTopInsetPx = visTopInset,
+                visibleRightInsetPx = visRightInset,
+                visibleBottomInsetPx = visBottomInset,
+                safeLeftInsetPx = safeLeftInset,
+                safeRightInsetPx = safeRightInset,
+                safeBottomInsetPx = safeBottomInset,
+                topContainerLeftMarginPx = topContainerLeftMargin,
+                topContainerTopMarginPx = topContainerTopMargin,
+                topContainerRightMarginPx = topContainerRightMargin,
+                topContainerWidthPx = topContainerWidth,
+                topMergedBarMaxWidthPx = topMergedBarMaxWidth,
+                topActionStripClearancePx = actionStripClearance,
+                rightRailTopOffsetPx = rightRailTopOffsetPx,
+                rightRailRightMarginPx = rightRailRightMarginPx,
+                transientBannerTopMarginPx = transientBannerTopMarginPx,
+                threatBannerWidthPx = threatBannerWidth,
+                bottomLeftMarginPx = bottomLeftMargin,
+                bottomRightMarginPx = bottomRightMargin,
+                bottomSafeMarginPx = bottomSafeMargin,
+                fasterRoutePromptWidthPx = fasterRoutePromptWidth,
+                incidentOverlayWidthPx = incidentOverlayWidth,
+                tripSummaryWidthPx = tripSummaryWidth,
+                routeOverviewWidthPx = routeOverviewWidth,
+                routeOverviewLeftMarginPx = routeOverviewLeftMargin,
+                routeOverviewRightMarginPx = routeOverviewRightMargin,
+                routeOverviewHorizontalEdgeMarginPx = symmetricSlackEachSide,
+                vehicleAvatarSizeDp = avatarSizeDp,
+                vehicleAvatarSizePx = avatarSizePx
+            )
+        }
+
+        private fun sanitizeAreaRect(candidate: Rect?, bounds: Rect): Rect {
+            if (bounds.width() <= 0 || bounds.height() <= 0) return Rect(0, 0, 0, 0)
+            if (candidate == null || candidate.isEmpty) return Rect(bounds)
+            val left = candidate.left.coerceIn(bounds.left, bounds.right)
+            val top = candidate.top.coerceIn(bounds.top, bounds.bottom)
+            val right = candidate.right.coerceIn(left, bounds.right)
+            val bottom = candidate.bottom.coerceIn(top, bounds.bottom)
+            val clamped = Rect(left, top, right, bottom)
+            return if (clamped.width() >= 120 && clamped.height() >= 120) clamped else Rect(bounds)
+        }
+    }
+}

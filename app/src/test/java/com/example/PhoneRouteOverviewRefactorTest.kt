@@ -112,7 +112,8 @@ class PhoneRouteOverviewRefactorTest {
             altDurationSeconds = 32 * 60,
             activeDurationSeconds = 28 * 60
         )
-        assertEquals("+4 min (32 min)", slower.text)
+        assertEquals("+4 min", slower.text)
+        assertFalse(slower.text.contains("("))
         assertFalse(slower.isFaster)
         assertFalse(slower.isSameEta)
 
@@ -120,7 +121,8 @@ class PhoneRouteOverviewRefactorTest {
             altDurationSeconds = 28 * 60,
             activeDurationSeconds = 28 * 60
         )
-        assertEquals("Same ETA (28 min)", same.text)
+        assertEquals("Same", same.text)
+        assertFalse(same.text.contains("("))
         assertTrue(same.isSameEta)
         assertFalse(same.isFaster)
 
@@ -128,7 +130,8 @@ class PhoneRouteOverviewRefactorTest {
             altDurationSeconds = 25 * 60,
             activeDurationSeconds = 28 * 60
         )
-        assertEquals("-3 min faster (25 min)", faster.text)
+        assertEquals("-3 min", faster.text)
+        assertFalse(faster.text.contains("("))
         assertTrue(faster.isFaster)
         assertFalse(faster.isSameEta)
     }

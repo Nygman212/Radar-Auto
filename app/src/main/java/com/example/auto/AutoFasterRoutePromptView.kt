@@ -38,7 +38,9 @@ class AutoFasterRoutePromptView(context: Context) : LinearLayout(context) {
     private val titleView: TextView
     private val savingsPillView: TextView
     private var lastIsNight: Boolean? = null
+    private var isCompactLowDpiMode: Boolean = false
 
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
     val promptText: String get() = titleView.text.toString()
     val savingsText: String get() = savingsPillView.text.toString()
 
@@ -78,6 +80,26 @@ class AutoFasterRoutePromptView(context: Context) : LinearLayout(context) {
         addView(titleView)
         addView(savingsPillView)
         applyTheme(isNight = true)
+    }
+
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        if (enabled) {
+            setPadding(
+                dp(AutoHudTextFit.COMPACT_CARD_PADDING_DP),
+                dp(AutoHudTextFit.COMPACT_CARD_VERTICAL_PADDING_DP),
+                dp(AutoHudTextFit.COMPACT_CARD_PADDING_DP),
+                dp(AutoHudTextFit.COMPACT_CARD_VERTICAL_PADDING_DP)
+            )
+            savingsPillView.setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+        } else {
+            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+            savingsPillView.setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+        }
+        AutoHudTextFit.applyScaledSingleLineText(titleView, 14.5f, isCompactLowDpi = enabled)
+        AutoHudTextFit.applyScaledSingleLineText(savingsPillView, 14f, isCompactLowDpi = enabled)
+        requestLayout()
     }
 
     fun updateOffer(offer: FasterRouteOffer, isNight: Boolean) {

@@ -104,10 +104,10 @@ class Phase1ResponsiveUiAndAvatarAuditTest {
         composeRule.onNodeWithTag("vehicle_avatar_preview_stage").assertIsDisplayed()
         composeRule.onNodeWithText("Daytime DRL").assertIsDisplayed()
 
-        // All 4 vehicle model pills fit cleanly within 360dp width
+        // All 9 primary vehicle model pills fit cleanly within 360dp width
         val stageBounds = composeRule.onNodeWithTag("vehicle_avatar_preview_stage").getUnclippedBoundsInRoot()
         assertTrue("Preview stage right (${stageBounds.right}) must fit within 360dp", stageBounds.right <= 360.dp)
-        for (model in VehicleAvatarModel.entries) {
+        for (model in VehicleAvatarModel.primarySelectorEntries) {
             val pillBounds = composeRule
                 .onNodeWithTag("avatar_model_${model.name.lowercase()}")
                 .assertIsDisplayed()
@@ -419,7 +419,12 @@ class Phase1ResponsiveUiAndAvatarAuditTest {
         composeRule.onNodeWithTag("settings_screen_list").assertIsDisplayed()
         val leftCol = composeRule.onNodeWithTag("settings_expanded_left_pane").assertIsDisplayed().getUnclippedBoundsInRoot()
         val rightCol = composeRule.onNodeWithTag("settings_expanded_right_pane").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue("Settings expanded 2-col grid must use 1.15fr / 0.85fr split", (leftCol.right - leftCol.left) > (rightCol.right - rightCol.left))
+        val leftWidth = leftCol.right - leftCol.left
+        val rightWidth = rightCol.right - rightCol.left
+        assertTrue(
+            "Settings expanded 2-col grid must use balanced 50/50 split (left=$leftWidth, right=$rightWidth)",
+            kotlin.math.abs(leftWidth.value - rightWidth.value) <= 2f
+        )
     }
 
     @Test

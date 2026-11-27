@@ -277,6 +277,15 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         return lastSeen == null || (nowMs - lastSeen) >= RADAR_CLEAR_REARM_MS
     }
 
+    /**
+     * Refreshes the announcement cooldown timestamp for an active radar frequency without firing
+     * duplicate TTS speech (used when an IO Ghost Tail re-triggers back to live ACTIVE status).
+     */
+    fun refreshRadarAnnouncementWindow(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()) {
+        val key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz)
+        announcedRadarKeys[key] = nowMs
+    }
+
     fun shouldAnnounceSabre(alert: RoadAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (LowLevelAlertPolicy.isTrafficJamAlert(alert)) return false
         if (isGlobalAudioMuted(nowMs) ||

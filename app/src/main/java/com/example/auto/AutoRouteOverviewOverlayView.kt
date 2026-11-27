@@ -8,9 +8,11 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.phone.RouteOverviewGeometry
+import com.example.phone.RouteOverviewSnapshot
 import com.example.state.OpenRoutePlan
 import com.example.state.RouteDestination
 import java.util.Locale
@@ -30,11 +32,12 @@ sealed class RouteOverviewOverlayHit {
  * after choosing a destination from Search / Voice / Favorites / Recents.
  *
  * Displays:
- * - Destination header + selected route ETA & distance (e.g. `18 min • 11.4 mi`)
- * - Interactive alternative route chips showing relative `+` / `-` time deltas (synchronized with
- *   map callout pills)
- * - Clean `Cancel` button (≥ 48dp touch target)
- * - Bottom-right Emerald `"Go"` CTA displaying live motion auto-start countdown (`"Go (24s)"`)
+ * - Destination header + canonical selected route ETA & distance (bound to the exact same
+ *   [RouteOverviewSnapshot] calculation as the on-map route pills)
+ * - Horizontally scrollable row of compact numbered buttons (`1`, `2`, `3`, `4`...) covering
+ *   ALL available route alternatives without truncating at three
+ * - Symmetric rounded corners clipped cleanly to outline inside `stableArea`
+ * - Clean `Cancel` button (≥ 48dp touch target) & Emerald `"Go"` CTA with auto-start countdown
  */
 class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
@@ -56,30 +59,42 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
     private val destinationTitleView: TextView
     private val summarySubtitleView: TextView
+    private val routeChipsScrollView: HorizontalScrollView
     private val routeChipsRow: LinearLayout
     private val cancelButtonView: TextView
     private val goButtonView: TextView
 
     private val routeChipViews = mutableListOf<Pair<Int, TextView>>()
     private var lastIsNight: Boolean = true
+    private var isCompactLowDpiMode: Boolean = false
+    private var lastSelectedIndex: Int = 0
+    private var lastSelectedDurationMinutes: Int? = null
+    private var lastSnapshot: RouteOverviewSnapshot? = null
 
     val goButtonText: String get() = goButtonView.text.toString()
     val destinationText: String get() = destinationTitleView.text.toString()
     val subtitleText: String get() = summarySubtitleView.text.toString()
     val routeChipCount: Int get() = routeChipViews.size
+    val routeButtonLabels: List<String> get() = routeChipViews.map { it.second.text.toString() }
+    val selectedRouteIndex: Int get() = lastSelectedIndex
+    val displayedDurationMinutes: Int? get() = lastSelectedDurationMinutes
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
+    val isRouteRowScrollable: Boolean get() = routeChipsScrollView.parent != null
+    val cardCornerRadiusPx: Float get() = cardBg.cornerRadius
 
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+        setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
         elevation = dp(8f).toFloat()
         background = cardBg
+        clipToOutline = true
 
-        // Left info & alternative-route selector column
+        // Left info & compact scrollable numbered route selector column
         val leftColumn = LinearLayout(context).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(12f)
+                marginEnd = dp(10f)
             }
         }
 
@@ -93,7 +108,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
         summarySubtitleView = TextView(context).apply {
             text = "Calculating routes..."
-            textSize = 13f
+            textSize = 13.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -108,17 +123,28 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         routeChipsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        routeChipsScrollView = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = false
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(8f)
+                topMargin = dp(6f)
             }
+            addView(routeChipsRow)
         }
 
         leftColumn.addView(destinationTitleView)
         leftColumn.addView(summarySubtitleView)
-        leftColumn.addView(routeChipsRow)
+        leftColumn.addView(routeChipsScrollView)
 
         // Right action cluster: Cancel + Bottom-Corner Emerald "Go" / "Go (Xs)" button
         val actionRow = LinearLayout(context).apply {
@@ -135,16 +161,18 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             textSize = 14f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minWidth = dp(76f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = dp(74f)
             minHeight = dp(48f)
-            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
             background = cancelBg
             contentDescription = "Cancel route preview"
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(50f)
+                dp(48f)
             ).apply {
-                marginEnd = dp(10f)
+                marginEnd = dp(8f)
             }
         }
 
@@ -153,15 +181,17 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             textSize = 16f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minWidth = dp(108f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = dp(96f)
             minHeight = dp(48f)
-            setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
             background = goBg
             setTextColor(Color.WHITE)
             contentDescription = "Start navigation"
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(50f)
+                dp(48f)
             )
         }
 
@@ -174,28 +204,70 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         applyTheme(isNight = true)
     }
 
+    /**
+     * Enables compact/low-DPI 1.2x text enlargement with tightened internal card padding (5-6dp)
+     * and single-line auto-fit step-down so labels never clip on 800x480 SYNC 3 displays.
+     */
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        applyDensityTypographyAndPadding()
+        lastSnapshot?.let { rebuildRouteChips(it, lastIsNight) }
+        requestLayout()
+    }
+
+    private fun applyDensityTypographyAndPadding() {
+        if (isCompactLowDpiMode) {
+            setPadding(
+                dp(AutoHudTextFit.COMPACT_CARD_PADDING_DP),
+                dp(AutoHudTextFit.COMPACT_CARD_VERTICAL_PADDING_DP),
+                dp(AutoHudTextFit.COMPACT_CARD_PADDING_DP),
+                dp(AutoHudTextFit.COMPACT_CARD_VERTICAL_PADDING_DP)
+            )
+            cancelButtonView.setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            goButtonView.setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            AutoHudTextFit.applyScaledSingleLineText(destinationTitleView, 16.5f, isCompactLowDpi = true)
+            AutoHudTextFit.applyScaledSingleLineText(summarySubtitleView, 13.5f, isCompactLowDpi = true)
+            AutoHudTextFit.applyScaledSingleLineText(cancelButtonView, 14f, isCompactLowDpi = true)
+            AutoHudTextFit.applyScaledSingleLineText(goButtonView, 16f, isCompactLowDpi = true)
+        } else {
+            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
+            cancelButtonView.setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            goButtonView.setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            AutoHudTextFit.applyScaledSingleLineText(destinationTitleView, 16.5f, isCompactLowDpi = false)
+            AutoHudTextFit.applyScaledSingleLineText(summarySubtitleView, 13.5f, isCompactLowDpi = false)
+            AutoHudTextFit.applyScaledSingleLineText(cancelButtonView, 14f, isCompactLowDpi = false)
+            AutoHudTextFit.applyScaledSingleLineText(goButtonView, 16f, isCompactLowDpi = false)
+        }
+    }
+
     fun updateState(
         destination: RouteDestination,
         alternatives: List<OpenRoutePlan>,
         selectedIndex: Int,
         autoStartSnapshot: RouteOverviewAutoStartController.Snapshot,
-        isNight: Boolean
+        isNight: Boolean,
+        precomputedSnapshot: RouteOverviewSnapshot? = null
     ) {
         lastIsNight = isNight
         destinationTitleView.text = destination.name.ifBlank { destination.address.ifBlank { "Selected Destination" } }
 
-        val clampedIdx = if (alternatives.isNotEmpty()) {
-            selectedIndex.coerceIn(0, alternatives.lastIndex)
-        } else {
-            0
-        }
-        val selectedPlan = alternatives.getOrNull(clampedIdx)
-        summarySubtitleView.text = if (selectedPlan != null) {
-            val mins = (selectedPlan.totalDurationSeconds / 60.0).roundToInt().coerceAtLeast(1)
-            val miles = selectedPlan.totalDistanceMeters / 1_609.344
-            val distStr = String.format(Locale.US, "%.1f mi", miles.coerceAtLeast(0.1))
-            val altPart = if (alternatives.size > 1) " • Tap route or tag to switch" else ""
-            "$mins min • $distStr$altPart"
+        val snapshot = precomputedSnapshot
+            ?: RouteOverviewGeometry.computeRouteOverviewSnapshot(alternatives, selectedIndex)
+        lastSnapshot = snapshot
+        lastSelectedIndex = snapshot.selectedIndex
+
+        val selectedEntry = snapshot.selectedEntry
+        lastSelectedDurationMinutes = selectedEntry?.canonicalMinutes
+        summarySubtitleView.text = if (selectedEntry != null) {
+            val distMiles = selectedEntry.distanceMeters.coerceAtLeast(0) / 1609.344
+            val distStr = String.format(Locale.US, "%.1f mi", distMiles)
+            val routeCountTag = if (snapshot.entries.size > 1) {
+                " • Route ${selectedEntry.routeNumber}/${snapshot.entries.size}"
+            } else {
+                ""
+            }
+            "${selectedEntry.canonicalMinutes} min • $distStr$routeCountTag"
         } else {
             "Calculating route alternatives..."
         }
@@ -207,71 +279,77 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             "Start navigation"
         }
 
-        rebuildRouteChips(alternatives, clampedIdx, isNight)
+        rebuildRouteChips(snapshot, isNight)
         applyTheme(isNight)
     }
 
     private fun rebuildRouteChips(
-        alternatives: List<OpenRoutePlan>,
-        selectedIdx: Int,
+        snapshot: RouteOverviewSnapshot,
         isNight: Boolean
     ) {
         routeChipsRow.removeAllViews()
         routeChipViews.clear()
 
-        if (alternatives.isEmpty()) {
-            routeChipsRow.visibility = View.GONE
+        if (snapshot.entries.isEmpty()) {
+            routeChipsScrollView.visibility = View.GONE
             return
         }
-        routeChipsRow.visibility = View.VISIBLE
-        val activePlan = alternatives[selectedIdx]
+        routeChipsScrollView.visibility = View.VISIBLE
 
-        alternatives.take(3).forEachIndexed { idx, plan ->
-            val isSelected = idx == selectedIdx
-            val mins = (plan.totalDurationSeconds / 60.0).roundToInt().coerceAtLeast(1)
-            val label = if (isSelected) {
-                "Route ${idx + 1} • ${mins}m"
-            } else {
-                val pill = RouteOverviewGeometry.formatAlternativeDeltaPill(
-                    altDurationSeconds = plan.totalDurationSeconds,
-                    activeDurationSeconds = activePlan.totalDurationSeconds
-                )
-                "Alt ${idx + 1} • ${pill.text}"
-            }
+        val buttonSizePx = dp(48f)
+        val buttonGapPx = dp(if (isCompactLowDpiMode) 6f else 8f)
+
+        snapshot.entries.forEach { entry ->
+            val idx = entry.routeIndex
+            val isSelected = entry.isSelected
+            val numberLabel = entry.routeNumber.toString()
 
             val chipBg = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12f).toFloat()
                 if (isSelected) {
                     setColor(if (isNight) Color.rgb(2, 132, 199) else Color.rgb(3, 105, 161))
-                    setStroke(dp(1.8f).coerceAtLeast(2), Color.rgb(0, 229, 255))
+                    setStroke(dp(2.0f).coerceAtLeast(2), Color.rgb(0, 229, 255))
                 } else {
-                    setColor(Color.argb(235, 15, 23, 42))
-                    setStroke(dp(1.5f).coerceAtLeast(2), Color.argb(225, 148, 163, 184))
+                    if (isNight) {
+                        setColor(Color.argb(235, 15, 23, 42))
+                        setStroke(dp(1.5f).coerceAtLeast(2), Color.argb(225, 148, 163, 184))
+                    } else {
+                        setColor(Color.rgb(226, 232, 240))
+                        setStroke(dp(1.5f).coerceAtLeast(2), Color.rgb(100, 116, 139))
+                    }
                 }
             }
 
             val chip = TextView(context).apply {
-                text = label
-                textSize = 14f
+                text = numberLabel
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                minHeight = dp(48f)
-                setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
+                includeFontPadding = false
+                minWidth = buttonSizePx
+                minHeight = buttonSizePx
+                setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
                 background = chipBg
-                setTextColor(Color.WHITE)
-                contentDescription = "Select $label"
-                layoutParams = LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(48f)
-                ).apply {
-                    if (idx > 0) marginStart = dp(8f)
+                setTextColor(if (isSelected || isNight) Color.WHITE else Color.rgb(15, 23, 42))
+                contentDescription = if (isSelected) {
+                    "Route $numberLabel selected, ${entry.canonicalMinutes} minutes"
+                } else {
+                    "Select route $numberLabel, ${entry.mapPill.text}"
+                }
+                layoutParams = LayoutParams(buttonSizePx, buttonSizePx).apply {
+                    if (idx > 0) marginStart = buttonGapPx
                 }
             }
+            AutoHudTextFit.applyScaledSingleLineText(chip, 16f, isCompactLowDpi = isCompactLowDpiMode)
             routeChipViews.add(idx to chip)
             routeChipsRow.addView(chip)
+        }
+    }
+
+    fun scrollRouteChipsBy(dxPx: Int) {
+        if (routeChipsScrollView.visibility == View.VISIBLE) {
+            routeChipsScrollView.scrollBy(dxPx, 0)
         }
     }
 
@@ -310,9 +388,13 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         if (hitView(cancelButtonView, screenX, screenY, pad)) {
             return RouteOverviewOverlayHit.Cancel
         }
-        for ((idx, chip) in routeChipViews) {
-            if (chip.visibility == View.VISIBLE && hitView(chip, screenX, screenY, pad)) {
-                return RouteOverviewOverlayHit.SelectRoute(idx)
+        if (routeChipsScrollView.visibility == View.VISIBLE &&
+            hitView(routeChipsScrollView, screenX, screenY, pad)
+        ) {
+            for ((idx, chip) in routeChipViews) {
+                if (chip.visibility == View.VISIBLE && hitView(chip, screenX, screenY, pad)) {
+                    return RouteOverviewOverlayHit.SelectRoute(idx)
+                }
             }
         }
         return null

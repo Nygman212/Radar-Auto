@@ -58,7 +58,8 @@ class Pass3CockpitHudUiTest {
             altDurationSeconds = 240,
             activeDurationSeconds = 180
         )
-        assertEquals("+1 min (4 min)", pill.text)
+        assertEquals("+1 min", pill.text)
+        assertFalse("Route pill must not contain duplicate parenthetical duration", pill.text.contains("("))
 
         val darkBmp = RouteOverviewMarkerDrawables.createDeltaCalloutPillBitmap(
             pill = pill,
@@ -70,8 +71,8 @@ class Pass3CockpitHudUiTest {
             isDarkMap = false,
             density = 2f
         )
-        assertTrue("Pill bitmap height must preserve >=48dp tap target", darkBmp.height >= 96)
-        assertTrue("Pill bitmap width must accommodate generous horizontal padding", darkBmp.width >= 176)
+        assertTrue("Pill bitmap height must preserve >=52dp tap target", darkBmp.height >= 104)
+        assertTrue("Pill bitmap width must accommodate generous horizontal padding", darkBmp.width >= 150)
         assertEquals("Dark and daylight maps must both render identical dark-slate pill dimensions", darkBmp.width, lightBmp.width)
         assertEquals(darkBmp.height, lightBmp.height)
     }

@@ -57,6 +57,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.HeadingSmoother
 import com.example.auto.MapThemeResolver
@@ -72,10 +73,13 @@ import com.example.service.WzSabreBannerManager
 import com.example.state.DeadReckoningState
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
+import com.example.state.MysteryAnimationFrame
 import com.example.state.OpenRoutePlan
+import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RoadAlert
 import com.example.state.RouteDestination
+import kotlinx.coroutines.delay
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
 import com.example.ui.theme.ElectricCyan
@@ -314,16 +318,86 @@ internal fun RouteOverviewMapCanvas(
         )
     }
 
+    val ambientWeather by RadarAppState.ambientWeather.collectAsStateWithLifecycle()
+    val liveSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
+    val activeRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
+    val activeThreatUiState by RadarAppState.activeThreatUiState.collectAsStateWithLifecycle()
+    val bandDashboard by RadarAppState.bandDashboardState.collectAsStateWithLifecycle()
+    val liveSabreAlerts by RadarAppState.filteredSabreAlerts.collectAsStateWithLifecycle()
+
+    val avatarAppearance = remember(settings) { settings.toVehicleAvatarAppearance() }
+    val convertibleTopDown = remember(avatarAppearance, ambientWeather) {
+        avatarAppearance.isConvertibleTopDown(ambientWeather)
+    }
+    val effectiveLiveSpeedMph = remember(liveSpeedMph, currentLocation?.speed) {
+        when {
+            liveSpeedMph > 0.0 -> liveSpeedMph
+            currentLocation != null && currentLocation.hasSpeed() && currentLocation.speed > 0f ->
+                currentLocation.speed * 2.23693629
+            else -> 0.0
+        }
+    }
+    val hasLiveBogeyOrPoliceAlert = remember(activeRadarAlert, activeThreatUiState, bandDashboard, liveSabreAlerts, sabreAlerts) {
+        MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
+            activeRadarAlert = activeRadarAlert,
+            bandDashboard = bandDashboard,
+            sabreAlerts = if (liveSabreAlerts.isNotEmpty()) liveSabreAlerts else sabreAlerts,
+            activeThreatUiState = activeThreatUiState
+        )
+    }
+    val needsLiveMysteryTicker = remember(
+        avatarAppearance,
+        effectiveLiveSpeedMph,
+        hasLiveBogeyOrPoliceAlert,
+        vehicleHeadlightsOn,
+        isMapPaused
+    ) {
+        !isMapPaused && MysteryAnimationFrame.needsAnimationTicker(
+            appearance = avatarAppearance,
+            speedMph = effectiveLiveSpeedMph,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            headlightsOn = vehicleHeadlightsOn,
+            isPreviewCard = false
+        )
+    }
+    var mysteryPhaseTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(needsLiveMysteryTicker) {
+        if (!needsLiveMysteryTicker) {
+            mysteryPhaseTick = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(MysteryAnimationFrame.TICK_INTERVAL_MS)
+            mysteryPhaseTick = (mysteryPhaseTick + 1) % MysteryAnimationFrame.PHASE_STEP_COUNT
+        }
+    }
+    val liveMysteryFrame = remember(
+        avatarAppearance,
+        effectiveLiveSpeedMph,
+        hasLiveBogeyOrPoliceAlert,
+        vehicleHeadlightsOn,
+        mysteryPhaseTick
+    ) {
+        MysteryAnimationFrame.resolve(
+            appearance = avatarAppearance,
+            speedMph = effectiveLiveSpeedMph,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            headlightsOn = vehicleHeadlightsOn,
+            rawPhaseTick = mysteryPhaseTick,
+            isPreviewCard = false
+        )
+    }
+
     LaunchedEffect(
         mapView,
         labelsTileOverlay,
         currentLocation?.latitude,
         currentLocation?.longitude,
         currentLocation?.bearing,
-        settings.vehicleAvatarModel,
-        settings.vehiclePaintColor,
-        settings.effectiveVehicleStripeStyle,
+        avatarAppearance,
+        convertibleTopDown,
         vehicleHeadlightsOn,
+        liveMysteryFrame,
         deadReckoningState.isActive,
         isMapPaused
     ) {
@@ -339,10 +413,13 @@ internal fun RouteOverviewMapCanvas(
             context = context,
             sizeDp = MachEVehicleDrawable.PHONE_MAP_SIZE_DP,
             headlightsOn = vehicleHeadlightsOn,
-            model = settings.vehicleAvatarModel,
-            paintColor = settings.vehiclePaintColor,
-            stripeStyle = settings.effectiveVehicleStripeStyle,
-            isDeadReckoning = deadReckoningState.isActive
+            model = avatarAppearance.model,
+            paintColor = avatarAppearance.effectivePaintColor,
+            stripeStyle = avatarAppearance.effectiveStripeStyle,
+            isDeadReckoning = deadReckoningState.isActive,
+            appearance = avatarAppearance,
+            convertibleTopDown = convertibleTopDown,
+            mysteryAnimationFrame = liveMysteryFrame
         )
         val marker = carMarker ?: Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)

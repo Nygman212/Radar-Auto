@@ -199,11 +199,16 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
 
                         val poi = item.optJSONObject("poi")
                         val addr = item.optJSONObject("address")
-                        val freeform = addr?.optString("freeformAddress", "")?.trim().orEmpty()
+                        val freeform = AddressDisplayFormatter.formatFreeformAddressHouseNumberFirst(addr)
                         val poiName = poi?.optString("name", "")?.trim().orEmpty()
-                        val streetName = addr?.optString("streetNameAndNumber", "")?.trim()
-                            .orEmpty()
-                            .ifBlank { addr?.optString("streetName", "")?.trim().orEmpty() }
+                        val streetNumber = addr?.optString("streetNumber", "")?.trim()
+                        val rawStreetName = addr?.optString("streetName", "")?.trim()
+                        val rawStreetNameAndNumber = addr?.optString("streetNameAndNumber", "")?.trim()
+                        val streetName = AddressDisplayFormatter.formatStreetAddressHouseNumberFirst(
+                            streetNumber = streetNumber,
+                            streetName = rawStreetName,
+                            streetNameAndNumber = rawStreetNameAndNumber
+                        ).orEmpty()
                         val primary = poiName
                             .ifBlank { streetName }
                             .ifBlank { freeform.substringBefore(",").trim() }

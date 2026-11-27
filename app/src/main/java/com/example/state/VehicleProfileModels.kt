@@ -151,19 +151,83 @@ data class VehicleProfile(
     val carMake: String? = null,
     val carModel: String? = null,
     val carYear: Int? = null,
-    val isBuiltInPreset: Boolean = false
+    val isBuiltInPreset: Boolean = false,
+    val mustangBodyStyle: MustangBodyStyle = MustangBodyStyle.FASTBACK,
+    val convertibleSoftTopColor: ConvertibleSoftTopColor = ConvertibleSoftTopColor.BLACK,
+    val convertibleInteriorColor: ConvertibleInteriorColor = ConvertibleInteriorColor.defaultForModel(avatarModel),
+    val convertibleRoofMode: ConvertibleRoofMode = ConvertibleRoofMode.AUTO_WEATHER,
+    val convertibleMinTempF: Int = VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F,
+    val flexRoofFinish: FlexRoofFinish = FlexRoofFinish.BODY_COLOR_VISTA,
+    val flexRoofRails: FlexRoofRails = FlexRoofRails.NONE,
+    val lucidRoofStyle: LucidRoofStyle = LucidRoofStyle.GLASS_CANOPY,
+    val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
+    val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
+    val mysteryTestAnimationsEnabled: Boolean = false,
+    val isRentalGuest: Boolean = false
 ) {
     val effectiveStripeStyle: VehicleStripeStyle
         get() = VehicleStripeStyle.normalizeForModel(avatarModel, stripeStyle)
 
+    val effectivePaintColor: VehiclePaintColor
+        get() = ModelPaintCatalog.normalizePaintForModel(avatarModel, paintColor)
+
     val isStandaloneDefault: Boolean
         get() = id == DEFAULT_STANDALONE_ID
+
+    fun toAvatarAppearance(): VehicleAvatarAppearance = VehicleAvatarAppearance(
+        model = avatarModel,
+        paintColor = paintColor,
+        stripeStyle = stripeStyle,
+        mustangBodyStyle = mustangBodyStyle,
+        convertibleSoftTopColor = convertibleSoftTopColor,
+        convertibleInteriorColor = convertibleInteriorColor,
+        convertibleRoofMode = convertibleRoofMode,
+        convertibleMinTempF = convertibleMinTempF,
+        flexRoofFinish = flexRoofFinish,
+        flexRoofRails = flexRoofRails,
+        lucidRoofStyle = lucidRoofStyle,
+        lucidRoofArchTrim = lucidRoofArchTrim,
+        mysteryVehicleVariant = mysteryVehicleVariant,
+        mysteryTestAnimationsEnabled = mysteryTestAnimationsEnabled
+    ).normalized()
+
+    fun withAvatarAppearance(appearance: VehicleAvatarAppearance): VehicleProfile {
+        val norm = appearance.normalized()
+        return copy(
+            avatarModel = norm.model,
+            paintColor = norm.paintColor,
+            stripeStyle = norm.stripeStyle,
+            mustangBodyStyle = norm.mustangBodyStyle,
+            convertibleSoftTopColor = norm.convertibleSoftTopColor,
+            convertibleInteriorColor = norm.convertibleInteriorColor,
+            convertibleRoofMode = norm.convertibleRoofMode,
+            convertibleMinTempF = norm.convertibleMinTempF,
+            flexRoofFinish = norm.flexRoofFinish,
+            flexRoofRails = norm.flexRoofRails,
+            lucidRoofStyle = norm.lucidRoofStyle,
+            lucidRoofArchTrim = norm.lucidRoofArchTrim,
+            mysteryVehicleVariant = norm.mysteryVehicleVariant,
+            mysteryTestAnimationsEnabled = norm.mysteryTestAnimationsEnabled
+        )
+    }
 
     companion object {
         const val DEFAULT_STANDALONE_ID = "default_standalone"
         const val DEFAULT_STANDALONE_LABEL = "Default / Standalone"
         const val PRESET_MACH_E_ID = "preset_mustang_mach_e"
+        const val PRESET_MUSTANG_ID = "preset_ford_mustang"
         const val PRESET_FORD_FLEX_ID = "preset_2018_ford_flex"
+        const val PRESET_BMW_E93_ID = "preset_bmw_e93"
+        const val PRESET_LUCID_AIR_ID = "preset_lucid_air"
+
+        val BUILT_IN_PRESET_IDS: Set<String> = setOf(
+            DEFAULT_STANDALONE_ID,
+            PRESET_MACH_E_ID,
+            PRESET_MUSTANG_ID,
+            PRESET_FORD_FLEX_ID,
+            PRESET_BMW_E93_ID,
+            PRESET_LUCID_AIR_ID
+        )
 
         fun defaultStandalone(
             avatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
@@ -195,6 +259,21 @@ data class VehicleProfile(
             isBuiltInPreset = true
         )
 
+        fun presetMustang(
+            paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
+            stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE
+        ): VehicleProfile = VehicleProfile(
+            id = PRESET_MUSTANG_ID,
+            displayName = "Ford Mustang",
+            avatarModel = VehicleAvatarModel.MUSTANG,
+            paintColor = paintColor,
+            stripeStyle = VehicleStripeStyle.normalizeForModel(VehicleAvatarModel.MUSTANG, stripeStyle),
+            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            carMake = "Ford",
+            carModel = "Mustang",
+            isBuiltInPreset = true
+        )
+
         fun presetFordFlex(
             paintColor: VehiclePaintColor = VehiclePaintColor.CARBONIZED_GRAY
         ): VehicleProfile = VehicleProfile(
@@ -207,6 +286,35 @@ data class VehicleProfile(
             carMake = "Ford",
             carModel = "Flex",
             carYear = 2018,
+            isBuiltInPreset = true
+        )
+
+        fun presetBmwE93(
+            paintColor: VehiclePaintColor = VehiclePaintColor.ICONIC_SILVER
+        ): VehicleProfile = VehicleProfile(
+            id = PRESET_BMW_E93_ID,
+            displayName = "BMW E93",
+            avatarModel = VehicleAvatarModel.BMW_E93,
+            paintColor = paintColor,
+            stripeStyle = VehicleStripeStyle.NONE,
+            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            carMake = "BMW",
+            carModel = "335i E93",
+            convertibleInteriorColor = ConvertibleInteriorColor.defaultForModel(VehicleAvatarModel.BMW_E93),
+            isBuiltInPreset = true
+        )
+
+        fun presetLucidAir(
+            paintColor: VehiclePaintColor = VehiclePaintColor.OXFORD_WHITE
+        ): VehicleProfile = VehicleProfile(
+            id = PRESET_LUCID_AIR_ID,
+            displayName = "Lucid Air",
+            avatarModel = VehicleAvatarModel.LUCID_AIR,
+            paintColor = ModelPaintCatalog.normalizePaintForModel(VehicleAvatarModel.LUCID_AIR, paintColor),
+            stripeStyle = VehicleStripeStyle.NONE,
+            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            carMake = "Lucid",
+            carModel = "Air",
             isBuiltInPreset = true
         )
     }
@@ -304,25 +412,40 @@ object VehicleProfileClassifier {
         }
     }
 
-    fun suggestAvatarModel(identity: VehicleIdentity): VehicleAvatarModel {
+    /**
+     * Recognizes the 5 family garage vehicles from Bluetooth HFP / Android Auto CarInfo tokens.
+     * Returns null for any unrecognized rental or guest vehicle so it is automatically isolated
+     * into a dedicated Rental/Guest profile without ever overwriting a family vehicle profile.
+     */
+    fun recognizeFamilyVehicleModel(identity: VehicleIdentity): VehicleAvatarModel? {
         val text = combinedTokens(profile = null, identity = identity)
+        if (text.isBlank()) return null
         return when {
-            text.contains("flex") -> VehicleAvatarModel.FLEX
-            text.contains("mach-e") || text.contains("mach e") || text.contains("mache") -> VehicleAvatarModel.MACH_E
-            text.contains("bronco") -> VehicleAvatarModel.BRONCO
-            text.contains("explorer") -> VehicleAvatarModel.EXPLORER
+            text.contains("mach-e") || text.contains("mach e") || text.contains("mache") ||
+                text.contains("sync 4") || text.contains("sync4") -> VehicleAvatarModel.MACH_E
+            text.contains("flex") || text.contains("sync 3") || text.contains("sync3") ->
+                VehicleAvatarModel.FLEX
             text.contains("mustang") -> VehicleAvatarModel.MUSTANG
-            else -> VehicleAvatarModel.MACH_E
+            text.contains("e93") || text.contains("bmw") -> VehicleAvatarModel.BMW_E93
+            text.contains("lucid") -> VehicleAvatarModel.LUCID_AIR
+            else -> null
         }
+    }
+
+    fun suggestAvatarModel(identity: VehicleIdentity): VehicleAvatarModel {
+        return recognizeFamilyVehicleModel(identity) ?: VehicleAvatarModel.GENERIC_SEDAN
     }
 
     /**
      * Resolves a connected [VehicleIdentity] against the saved [profiles] map:
      * 1. Exact key match (BT HFP MAC -> BT name -> CarInfo slug)
      * 2. Matching Bluetooth MAC on any saved profile (including bound built-in presets)
-     * 3. Matching pre-configured Flex or Mach-E preset so offline edits automatically apply
-     *    on the very first connection to that vehicle (binding its BT MAC / CarInfo metadata)
-     * 4. Otherwise creates a new profile keyed by [VehicleIdentity.toProfileKey].
+     * 3. Matching Bluetooth name on any non-standalone saved profile
+     * 4. Matching one of the 5 family vehicles (Mach-E, Mustang, Ford Flex, BMW E93, Lucid Air):
+     *    binds to an existing unbound family preset/profile or creates a dedicated family profile
+     * 5. Otherwise (unrecognized rental/guest vehicle): automatically creates a dedicated profile
+     *    keyed to that vehicle's CarInfo/Bluetooth ID defaulting to Generic Sedan + Continuous
+     *    Full-Trip cluster telemetry (`isRentalGuest = true`) without overwriting any family profile.
      */
     fun matchOrCreateProfile(
         identity: VehicleIdentity,
@@ -363,42 +486,78 @@ object VehicleProfileClassifier {
             }
         }
 
-        // Bind to pre-configured Flex / Mach-E preset when model matches and preset isn't bound to another MAC
-        if (isFordFlexOrSync3(identity = identity)) {
-            val preset = profiles[VehicleProfile.PRESET_FORD_FLEX_ID]
-            if (preset != null && (preset.bluetoothAddress.isNullOrBlank() || preset.bluetoothAddress.equals(cleanMac, ignoreCase = true))) {
-                val bound = enrichMetadata(preset, identity)
+        // Bind to recognized family vehicle preset / existing unbound family profile
+        val familyModel = recognizeFamilyVehicleModel(identity)
+        if (familyModel != null) {
+            val matchingPresetId = when (familyModel) {
+                VehicleAvatarModel.MACH_E -> VehicleProfile.PRESET_MACH_E_ID
+                VehicleAvatarModel.MUSTANG -> VehicleProfile.PRESET_MUSTANG_ID
+                VehicleAvatarModel.FLEX -> VehicleProfile.PRESET_FORD_FLEX_ID
+                VehicleAvatarModel.BMW_E93 -> VehicleProfile.PRESET_BMW_E93_ID
+                VehicleAvatarModel.LUCID_AIR -> VehicleProfile.PRESET_LUCID_AIR_ID
+                else -> null
+            }
+            if (matchingPresetId != null) {
+                val preset = profiles[matchingPresetId]
+                if (preset != null && (preset.bluetoothAddress.isNullOrBlank() || preset.bluetoothAddress.equals(cleanMac, ignoreCase = true))) {
+                    val bound = enrichMetadata(preset, identity)
+                    return bound to true
+                }
+            }
+            // Match any previously saved unbound non-rental family profile of the same model (Mustang, BMW E93, Lucid Air)
+            val savedUnboundFamily = profiles.values.firstOrNull { existing ->
+                !existing.isStandaloneDefault &&
+                    !existing.isRentalGuest &&
+                    existing.avatarModel == familyModel &&
+                    (existing.bluetoothAddress.isNullOrBlank() || existing.bluetoothAddress.equals(cleanMac, ignoreCase = true))
+            }
+            if (savedUnboundFamily != null) {
+                val bound = enrichMetadata(savedUnboundFamily, identity)
                 return bound to true
             }
-        }
-        if (isMustangMachEOrSync4(identity = identity)) {
-            val preset = profiles[VehicleProfile.PRESET_MACH_E_ID]
-            if (preset != null && (preset.bluetoothAddress.isNullOrBlank() || preset.bluetoothAddress.equals(cleanMac, ignoreCase = true))) {
-                val bound = enrichMetadata(preset, identity)
-                return bound to true
+
+            val defaultFamilyPaint = when (familyModel) {
+                VehicleAvatarModel.FLEX -> VehiclePaintColor.CARBONIZED_GRAY
+                VehicleAvatarModel.BMW_E93 -> VehiclePaintColor.ICONIC_SILVER
+                VehicleAvatarModel.LUCID_AIR -> VehiclePaintColor.OXFORD_WHITE
+                else -> VehiclePaintColor.VELOCITY_BLUE
             }
+            val createdFamily = VehicleProfile(
+                id = key,
+                displayName = identity.displayLabel(),
+                avatarModel = familyModel,
+                paintColor = ModelPaintCatalog.normalizePaintForModel(familyModel, defaultFamilyPaint),
+                stripeStyle = VehicleStripeStyle.NONE,
+                clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+                bluetoothAddress = cleanMac,
+                bluetoothName = cleanBtName,
+                carMake = identity.carMake?.trim()?.takeIf { it.isNotEmpty() },
+                carModel = identity.carModel?.trim()?.takeIf { it.isNotEmpty() },
+                carYear = identity.carYear?.takeIf { it > 1990 },
+                isBuiltInPreset = false,
+                isRentalGuest = false
+            )
+            return createdFamily to true
         }
 
-        val suggestedModel = suggestAvatarModel(identity)
-        val created = VehicleProfile(
+        // Unrecognized vehicle -> Auto-create dedicated Rental / Guest profile keyed to CarInfo/Bluetooth ID
+        // Defaults to Generic Sedan + Continuous Full-Trip without overwriting any saved family profile.
+        val createdRental = VehicleProfile(
             id = key,
             displayName = identity.displayLabel(),
-            avatarModel = suggestedModel,
-            paintColor = if (suggestedModel == VehicleAvatarModel.FLEX) {
-                VehiclePaintColor.CARBONIZED_GRAY
-            } else {
-                VehiclePaintColor.VELOCITY_BLUE
-            },
+            avatarModel = VehicleAvatarModel.GENERIC_SEDAN,
+            paintColor = VehiclePaintColor.ICONIC_SILVER,
             stripeStyle = VehicleStripeStyle.NONE,
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             bluetoothAddress = cleanMac,
             bluetoothName = cleanBtName,
             carMake = identity.carMake?.trim()?.takeIf { it.isNotEmpty() },
             carModel = identity.carModel?.trim()?.takeIf { it.isNotEmpty() },
             carYear = identity.carYear?.takeIf { it > 1990 },
-            isBuiltInPreset = false
+            isBuiltInPreset = false,
+            isRentalGuest = true
         )
-        return created to true
+        return createdRental to true
     }
 
     private fun enrichMetadata(profile: VehicleProfile, identity: VehicleIdentity): VehicleProfile {
@@ -436,8 +595,14 @@ object VehicleProfileClassifier {
                 paintColor = if (legacyModel == VehicleAvatarModel.MACH_E) legacyColor else VehiclePaintColor.VELOCITY_BLUE,
                 stripeStyle = if (legacyModel == VehicleAvatarModel.MACH_E) legacyStripe else VehicleStripeStyle.NONE
             )
+        out[VehicleProfile.PRESET_MUSTANG_ID] = stored[VehicleProfile.PRESET_MUSTANG_ID]
+            ?: VehicleProfile.presetMustang()
         out[VehicleProfile.PRESET_FORD_FLEX_ID] = stored[VehicleProfile.PRESET_FORD_FLEX_ID]
             ?: VehicleProfile.presetFordFlex()
+        out[VehicleProfile.PRESET_BMW_E93_ID] = stored[VehicleProfile.PRESET_BMW_E93_ID]
+            ?: VehicleProfile.presetBmwE93()
+        out[VehicleProfile.PRESET_LUCID_AIR_ID] = stored[VehicleProfile.PRESET_LUCID_AIR_ID]
+            ?: VehicleProfile.presetLucidAir()
         stored.forEach { (id, profile) ->
             if (!out.containsKey(id)) {
                 out[id] = profile
@@ -461,7 +626,7 @@ object VehicleProfileJsonCodec {
             obj.put("id", p.id)
             obj.put("displayName", p.displayName)
             obj.put("avatarModel", p.avatarModel.name)
-            obj.put("paintColor", p.paintColor.name)
+            obj.put("paintColor", p.effectivePaintColor.name)
             obj.put("stripeStyle", p.effectiveStripeStyle.name)
             obj.put("clusterTelemetryMode", p.clusterTelemetryMode.name)
             p.bluetoothAddress?.let { obj.put("bluetoothAddress", it) }
@@ -470,6 +635,24 @@ object VehicleProfileJsonCodec {
             p.carModel?.let { obj.put("carModel", it) }
             p.carYear?.let { obj.put("carYear", it) }
             obj.put("isBuiltInPreset", p.isBuiltInPreset)
+            obj.put("mustangBodyStyle", p.mustangBodyStyle.name)
+            obj.put("convertibleSoftTopColor", p.convertibleSoftTopColor.name)
+            obj.put("convertibleInteriorColor", p.convertibleInteriorColor.name)
+            obj.put("convertibleRoofMode", p.convertibleRoofMode.name)
+            obj.put(
+                "convertibleMinTempF",
+                p.convertibleMinTempF.coerceIn(
+                    VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
+                    VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
+                )
+            )
+            obj.put("flexRoofFinish", p.flexRoofFinish.name)
+            obj.put("flexRoofRails", p.flexRoofRails.name)
+            obj.put("lucidRoofStyle", p.lucidRoofStyle.name)
+            obj.put("lucidRoofArchTrim", p.lucidRoofArchTrim.name)
+            obj.put("mysteryVehicleVariant", p.mysteryVehicleVariant.name)
+            obj.put("mysteryTestAnimationsEnabled", p.mysteryTestAnimationsEnabled)
+            obj.put("isRentalGuest", p.isRentalGuest)
             arr.put(obj)
         }
         return arr.toString()
@@ -485,7 +668,10 @@ object VehicleProfileJsonCodec {
                 val id = obj.optString("id").trim()
                 if (id.isEmpty()) continue
                 val model = VehicleAvatarModel.fromStorageName(obj.optString("avatarModel"))
-                val color = VehiclePaintColor.fromStorageName(obj.optString("paintColor"))
+                val color = ModelPaintCatalog.normalizePaintForModel(
+                    model = model,
+                    paintColor = VehiclePaintColor.fromStorageName(obj.optString("paintColor"))
+                )
                 val stripe = VehicleStripeStyle.normalizeForModel(
                     model = model,
                     stripe = VehicleStripeStyle.fromStorageName(obj.optString("stripeStyle"))
@@ -497,6 +683,16 @@ object VehicleProfileJsonCodec {
                 } else {
                     null
                 }
+                val interiorColor = ConvertibleInteriorColor.fromStorageName(
+                    obj.optString("convertibleInteriorColor").takeIf { it.isNotBlank() }
+                ) ?: ConvertibleInteriorColor.defaultForModel(model)
+                val minTemp = obj.optInt(
+                    "convertibleMinTempF",
+                    VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F
+                ).coerceIn(
+                    VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
+                    VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
+                )
                 result[id] = VehicleProfile(
                     id = id,
                     displayName = displayName,
@@ -509,7 +705,19 @@ object VehicleProfileJsonCodec {
                     carMake = obj.optString("carMake").trim().ifEmpty { null },
                     carModel = obj.optString("carModel").trim().ifEmpty { null },
                     carYear = year,
-                    isBuiltInPreset = obj.optBoolean("isBuiltInPreset", false)
+                    isBuiltInPreset = obj.optBoolean("isBuiltInPreset", false),
+                    mustangBodyStyle = MustangBodyStyle.fromStorageName(obj.optString("mustangBodyStyle")),
+                    convertibleSoftTopColor = ConvertibleSoftTopColor.fromStorageName(obj.optString("convertibleSoftTopColor")),
+                    convertibleInteriorColor = interiorColor,
+                    convertibleRoofMode = ConvertibleRoofMode.fromStorageName(obj.optString("convertibleRoofMode")),
+                    convertibleMinTempF = minTemp,
+                    flexRoofFinish = FlexRoofFinish.fromStorageName(obj.optString("flexRoofFinish")),
+                    flexRoofRails = FlexRoofRails.fromStorageName(obj.optString("flexRoofRails")),
+                    lucidRoofStyle = LucidRoofStyle.fromStorageName(obj.optString("lucidRoofStyle")),
+                    lucidRoofArchTrim = LucidRoofArchTrim.fromStorageName(obj.optString("lucidRoofArchTrim")),
+                    mysteryVehicleVariant = MysteryVehicleVariant.fromStorageName(obj.optString("mysteryVehicleVariant")),
+                    mysteryTestAnimationsEnabled = obj.optBoolean("mysteryTestAnimationsEnabled", false),
+                    isRentalGuest = obj.optBoolean("isRentalGuest", false)
                 )
             }
             result

@@ -317,11 +317,11 @@ object TomTomPoiRepository {
                     if (!lat.isFinite() || !lon.isFinite()) continue
 
                     val poiObj = item.optJSONObject("poi")
+                    val addrObj = item.optJSONObject("address")
+                    val address = AddressDisplayFormatter.formatFreeformAddressHouseNumberFirst(addrObj)
                     val name = poiObj?.optString("name")?.trim().orEmpty()
-                        .ifBlank { item.optJSONObject("address")?.optString("freeformAddress")?.trim().orEmpty() }
+                        .ifBlank { address }
                     if (name.isBlank()) continue
-
-                    val address = item.optJSONObject("address")?.optString("freeformAddress")?.trim().orEmpty()
                     val matchedCategory = resolveCategory(poiObj, requestedCategories)
                     val distanceMeters = if (item.has("dist") && !item.isNull("dist")) {
                         item.optDouble("dist", 0.0).roundToInt().coerceAtLeast(0)

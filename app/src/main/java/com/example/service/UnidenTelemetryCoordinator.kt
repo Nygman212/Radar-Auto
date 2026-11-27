@@ -22,11 +22,15 @@ import com.example.state.UnidenAutomationState
 import com.example.state.UnidenSensitivityMode
 import com.example.trip.TripSessionTracker
 import com.example.uniden.BsmFilterAndModeController
+import com.example.uniden.RadarSessionState
 import com.example.uniden.RadarSignalIntelligence
+import com.example.uniden.SessionManager
+import com.example.uniden.SessionUpdate
 import com.example.uniden.UnidenR8BleManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -106,7 +110,9 @@ class UnidenTelemetryCoordinator(
     private val scope: CoroutineScope,
     private val bleManager: UnidenR8BleManager,
     private val audioManager: AlertAudioManager,
-    private val tripTracker: TripSessionTracker
+    private val tripTracker: TripSessionTracker,
+    val sessionManager: SessionManager = SessionManager(),
+    private val onActiveRadarVisualChanged: () -> Unit = {}
 ) {
     private val controller = BsmFilterAndModeController().apply {
         val existingMode = RadarAppState.unidenAutomation.value.activeMode
@@ -122,6 +128,12 @@ class UnidenTelemetryCoordinator(
     private var lastAutoThreatSummaryMs: Long = 0L
     private var lastLoggedBsmCount: Int = 0
     private var encounterFlushJob: Job? = null
+    private var ghostTailTickerJob: Job? = null
+    private var lastGhostTickBaseNowMs: Long = 0L
+    private var lastGhostTickWallMs: Long = 0L
+
+    val currentSessionState: RadarSessionState
+        get() = sessionManager.currentState
 
     fun handleAlert(
         alert: UnidenAlert?,
@@ -280,7 +292,82 @@ class UnidenTelemetryCoordinator(
             weakSignalThresholdTen = weakThreshold
         )?.let(onCompletedEncounter)
 
-        if (effectiveAlert == null) {
+        // Evaluate saved GPS lockouts early for non-protected K/X packets so locked-out door
+        // openers immediately reflect suppression without waiting on persistence debounce.
+        if (effectiveAlert != null &&
+            !isCorrelatedThreat &&
+            !AutoMuteIntelligenceEngine.isRadarBandProtected(effectiveAlert.band) &&
+            cachedLockoutRules.isNotEmpty()
+        ) {
+            val earlyLockout = LockoutEngine.evaluateSuppression(
+                alert = effectiveAlert,
+                location = loc,
+                speedMph = speedMph,
+                speedLimitMph = speedLimit,
+                settings = settings,
+                lockouts = cachedLockoutRules
+            )
+            if (earlyLockout.matchedLockout != null) {
+                RadarAppState.updateRfIntelligence(
+                    bogeys = maxOf(RadarAppState.activeBogeyCount.value, 1),
+                    instantOn = false,
+                    suppressionReason = earlyLockout.reason
+                )
+                RadarAppState.upsertTrackedBogey(
+                    bogey = TrackedBogey(
+                        key = RadarSignalIntelligence.frequencyKey(effectiveAlert.band, effectiveAlert.frequencyGhz),
+                        alertId = effectiveAlert.id,
+                        band = effectiveAlert.band,
+                        frequencyGhz = effectiveAlert.frequencyGhz,
+                        direction = effectiveAlert.direction,
+                        signalBars = effectiveAlert.signalBars,
+                        maxBars = effectiveAlert.maxBars,
+                        status = BogeyTelemetryStatus.LOCKED_OUT,
+                        detailLabel = earlyLockout.reason ?: "GPS Lockout",
+                        lastSeenMs = nowMs
+                    ),
+                    nowMs = nowMs
+                )
+                if (!effectiveAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+                    lastAutoLockoutMuteAtMs = nowMs
+                    RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
+                    bleManager.sendMuteCommand()
+                    RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${earlyLockout.reason} (max 30s)")
+                }
+                return
+            }
+        }
+
+        // 4. SessionManager: 0ms IO Ka fast-path vs. 1,500ms persistence debounce vs. 6s GHOST_TAIL
+        val sessionUpdate = sessionManager.onPacket(effectiveAlert, nowMs)
+
+        if (sessionUpdate.state == RadarSessionState.DEBOUNCING) {
+            encounterFlushJob?.cancel()
+            encounterFlushJob = null
+            return
+        }
+
+        if (sessionUpdate.state == RadarSessionState.GHOST_TAIL && sessionUpdate.displayAlert != null) {
+            if (effectiveAlert == null) {
+                splitAutoMuteTracker.pruneExpired(nowMs)
+                if (encounterFlushJob?.isActive != true) {
+                    encounterFlushJob = scope.launch {
+                        delay(2_500L)
+                        encounterTracker.flushIfIdle(
+                            weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+                        )?.let(onCompletedEncounter)
+                    }
+                }
+            }
+            publishGhostTailVisualState(sessionUpdate, nowMs)
+            startGhostTailTicker(nowMs)
+            return
+        }
+
+        cancelGhostTailTicker()
+
+        val promotedAlert = sessionUpdate.displayAlert
+        if (promotedAlert == null) {
             splitAutoMuteTracker.pruneExpired(nowMs)
             RadarAppState.pruneTrackedBogeys(nowMs)
             if (encounterFlushJob?.isActive != true) {
@@ -292,6 +379,7 @@ class UnidenTelemetryCoordinator(
                 }
             }
             RadarAppState.updateActiveRadarAlert(null)
+            onActiveRadarVisualChanged()
             return
         } else {
             encounterFlushJob?.cancel()
@@ -300,20 +388,22 @@ class UnidenTelemetryCoordinator(
 
         val instantMuteActive = RadarAppState.isInstantMuteActive(nowMs)
         val manualMuted = RadarAppState.isManualMuteActive(nowMs)
-        val tapMuted = RadarAppState.isAlertMuted(effectiveAlert.id, nowMs)
-        val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(effectiveAlert.band) || isCorrelatedThreat
-        if ((effectiveAlert.isMuted || manualMuted || instantMuteActive || tapMuted) && !isProtectedBand) {
+        val tapMuted = RadarAppState.isAlertMuted(promotedAlert.id, nowMs)
+        val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(promotedAlert.band) || isCorrelatedThreat
+        if ((promotedAlert.isMuted || manualMuted || instantMuteActive || tapMuted) && !isProtectedBand) {
             RadarAppState.updateActiveRadarAlert(null)
+            onActiveRadarVisualChanged()
             return
         }
 
-        RadarAppState.updateActiveRadarAlert(effectiveAlert)
+        RadarAppState.updateActiveRadarAlert(promotedAlert)
+        onActiveRadarVisualChanged()
 
         val prevAlert = recentBogeyWindow.lastOrNull()
         val isIoJump = prevAlert != null &&
-            prevAlert.band == effectiveAlert.band &&
-            RadarSignalIntelligence.isInstantOnJump(prevAlert.signalBars, effectiveAlert.signalBars, nowMs - prevAlert.timestampMs)
-        recentBogeyWindow.addLast(effectiveAlert)
+            prevAlert.band == promotedAlert.band &&
+            RadarSignalIntelligence.isInstantOnJump(prevAlert.signalBars, promotedAlert.signalBars, nowMs - prevAlert.timestampMs)
+        recentBogeyWindow.addLast(promotedAlert)
         while (recentBogeyWindow.size > 24 || (recentBogeyWindow.isNotEmpty() && nowMs - recentBogeyWindow.first().timestampMs > 8_000L)) {
             recentBogeyWindow.removeFirst()
         }
@@ -328,7 +418,7 @@ class UnidenTelemetryCoordinator(
             LockoutEngine.AudioSuppressionDecision(shouldMuteAudio = false, matchedLockout = null, reason = null)
         } else {
             LockoutEngine.evaluateSuppression(
-                alert = effectiveAlert,
+                alert = promotedAlert,
                 location = loc,
                 speedMph = speedMph,
                 speedLimitMph = speedLimit,
@@ -336,18 +426,21 @@ class UnidenTelemetryCoordinator(
                 lockouts = cachedLockoutRules
             )
         }
-        val isInstantOn = isIoJump || effectiveAlert.band == RadarBand.POP
+        val isInstantOn = isIoJump ||
+            promotedAlert.band == RadarBand.POP ||
+            promotedAlert.isInstantOnHit ||
+            sessionUpdate.isInstantOnHit
         val lowLevelSilentReason = if (isCorrelatedThreat || overSpeedLimitOverride) {
             null
         } else {
             LowLevelAlertPolicy.silentReasonForRadar(
-                alert = effectiveAlert,
+                alert = promotedAlert,
                 settings = settings,
                 isInstantOn = isInstantOn
             )
         }
         // Keep Rear Ka/Laser/MRCD/POP and correlated threats active; suppress Rear K/X chatter
-        val rearChatterMuted = if (isCorrelatedThreat || overSpeedLimitOverride) false else VoiceAlertPolicy.shouldSuppressRearRadarVoice(effectiveAlert)
+        val rearChatterMuted = if (isCorrelatedThreat || overSpeedLimitOverride) false else VoiceAlertPolicy.shouldSuppressRearRadarVoice(promotedAlert)
         val speedThresholdMuted = if (isCorrelatedThreat || overSpeedLimitOverride) {
             false
         } else {
@@ -375,12 +468,12 @@ class UnidenTelemetryCoordinator(
             speedThresholdMuted ||
             lowLevelSilentReason != null
         val timedAutoMute = if (!preTimerMuted) {
-            splitAutoMuteTracker.evaluate(effectiveAlert, settings, nowMs)
+            splitAutoMuteTracker.evaluate(promotedAlert, settings, nowMs)
         } else {
             SplitBandAutoMuteTracker.Decision(isMutedByTimer = false, shouldSendBleMute = false, delaySec = 0)
         }
         val effectiveSuppressionReason = when {
-            tapMuted -> "Muted (${RadarAppState.remainingAlertMuteSeconds(effectiveAlert.id, nowMs)}s)"
+            tapMuted -> "Muted (${RadarAppState.remainingAlertMuteSeconds(promotedAlert.id, nowMs)}s)"
             manualMuted -> {
                 val rem = RadarAppState.remainingManualMuteSeconds(nowMs)
                 if (rem > 0) "Muted (${rem}s)" else "Muted"
@@ -388,7 +481,7 @@ class UnidenTelemetryCoordinator(
             instantMuteActive -> "Instant Mute (${RadarAppState.remainingInstantMuteSeconds(nowMs)}s)"
             underSpeedLimitMuted -> "Muted (<= ${speedLimit ?: 0} mph)"
             suppression.reason != null -> suppression.reason
-            rearChatterMuted -> "Rear ${effectiveAlert.band.displayName} Filtered"
+            rearChatterMuted -> "Rear ${promotedAlert.band.displayName} Filtered"
             speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(speedLimit, settings.speedThresholdMarginPercent)
             lowLevelSilentReason != null -> lowLevelSilentReason
             timedAutoMute.isMutedByTimer -> "Auto-Muted (${timedAutoMute.delaySec}s)"
@@ -408,18 +501,18 @@ class UnidenTelemetryCoordinator(
             BogeyTelemetryStatus.LIVE_THREAT
         }
         val bogeyGunHint = RadarSignalIntelligence.identifyGunFamilyHint(
-            effectiveAlert.band,
-            effectiveAlert.frequencyGhz
+            promotedAlert.band,
+            promotedAlert.frequencyGhz
         )
         RadarAppState.upsertTrackedBogey(
             bogey = TrackedBogey(
-                key = RadarSignalIntelligence.frequencyKey(effectiveAlert.band, effectiveAlert.frequencyGhz),
-                alertId = effectiveAlert.id,
-                band = effectiveAlert.band,
-                frequencyGhz = effectiveAlert.frequencyGhz,
-                direction = effectiveAlert.direction,
-                signalBars = effectiveAlert.signalBars,
-                maxBars = effectiveAlert.maxBars,
+                key = RadarSignalIntelligence.frequencyKey(promotedAlert.band, promotedAlert.frequencyGhz),
+                alertId = promotedAlert.id,
+                band = promotedAlert.band,
+                frequencyGhz = promotedAlert.frequencyGhz,
+                direction = promotedAlert.direction,
+                signalBars = promotedAlert.signalBars,
+                maxBars = promotedAlert.maxBars,
                 status = bogeyStatus,
                 detailLabel = when {
                     suppression.matchedLockout != null -> suppression.reason ?: "GPS Lockout"
@@ -427,7 +520,7 @@ class UnidenTelemetryCoordinator(
                     else -> bogeyGunHint
                 },
                 isInstantOn = isInstantOn,
-                isCorrelatedThreat = effectiveAlert.isCorrelatedThreat,
+                isCorrelatedThreat = promotedAlert.isCorrelatedThreat,
                 lastSeenMs = nowMs
             ),
             nowMs = nowMs
@@ -440,34 +533,34 @@ class UnidenTelemetryCoordinator(
         )
         publishAutomationState()
 
-        if (suppression.matchedLockout != null && !effectiveAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+        if (suppression.matchedLockout != null && !promotedAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
             lastAutoLockoutMuteAtMs = nowMs
             RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
             bleManager.sendMuteCommand()
             RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${suppression.reason} (max 30s)")
-        } else if (timedAutoMute.shouldSendBleMute && !effectiveAlert.isMuted) {
+        } else if (timedAutoMute.shouldSendBleMute && !promotedAlert.isMuted) {
             bleManager.sendMuteCommand()
             RadarAppState.appendLog(
                 "AUTO-MUTE",
-                "${effectiveAlert.band.displayName} auto-muted after ${timedAutoMute.delaySec}s (BLE TX)"
+                "${promotedAlert.band.displayName} auto-muted after ${timedAutoMute.delaySec}s (BLE TX)"
             )
         }
 
         val radarLoc = RadarAppState.currentLocation.value
-        val radarPinLabel = "${effectiveAlert.band.displayName} ${effectiveAlert.formattedFrequency()}".trim()
+        val radarPinLabel = "${promotedAlert.band.displayName} ${promotedAlert.formattedFrequency()}".trim()
         RadarAppState.updateActiveTrip(
             tripTracker.onRadarAlert(
-                alertKey = effectiveAlert.id,
-                band = effectiveAlert.band,
+                alertKey = promotedAlert.id,
+                band = promotedAlert.band,
                 lat = radarLoc?.latitude,
                 lng = radarLoc?.longitude,
                 label = radarPinLabel
             )
         )
 
-        val barsText = "${effectiveAlert.signalBars}/${effectiveAlert.maxBars}"
-        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(effectiveAlert.band, effectiveAlert.frequencyGhz)
-        val title = "${effectiveAlert.band.displayName} ${effectiveAlert.formattedFrequency()} • ${effectiveAlert.direction.displayName}"
+        val barsText = "${promotedAlert.signalBars}/${promotedAlert.maxBars}"
+        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(promotedAlert.band, promotedAlert.frequencyGhz)
+        val title = "${promotedAlert.band.displayName} ${promotedAlert.formattedFrequency()} • ${promotedAlert.direction.displayName}"
         val subtitle = buildString {
             append("Signal $barsText")
             if (gunHint != null) append(" • $gunHint")
@@ -477,35 +570,43 @@ class UnidenTelemetryCoordinator(
             } else if (effectiveSuppressionReason != null) {
                 append(" • $effectiveSuppressionReason")
             } else {
-                append(if (effectiveAlert.isMuted) " • Muted" else " • Active Threat")
+                append(if (promotedAlert.isMuted) " • Muted" else " • Active Threat")
             }
         }
 
         val threatBanner = ThreatBanner(
-            id = effectiveAlert.id,
+            id = promotedAlert.id,
             title = title,
             subtitle = subtitle,
             isRadar = true,
-            isCritical = !muteAudio && (isCorrelatedThreat || effectiveAlert.signalBars >= 5 || effectiveAlert.band == RadarBand.LASER || isInstantOn),
+            isCritical = !muteAudio && (isCorrelatedThreat || promotedAlert.signalBars >= 5 || promotedAlert.band == RadarBand.LASER || isInstantOn),
             isSilent = muteAudio,
-            radarBand = effectiveAlert.band,
-            radarFrequencyGhz = effectiveAlert.frequencyGhz,
-            radarSignalBars = effectiveAlert.signalBars,
-            radarMaxBars = effectiveAlert.maxBars,
-            radarDirection = effectiveAlert.direction,
+            radarBand = promotedAlert.band,
+            radarFrequencyGhz = promotedAlert.frequencyGhz,
+            radarSignalBars = promotedAlert.signalBars,
+            radarMaxBars = promotedAlert.maxBars,
+            radarDirection = promotedAlert.direction,
             radarGunFamily = gunHint,
-            isCorrelatedThreat = isCorrelatedThreat
+            isCorrelatedThreat = isCorrelatedThreat,
+            isInstantOnHit = isInstantOn,
+            isGhostTail = false,
+            ghostTailRemainingSec = 0
         )
 
         if (!muteAudio) {
             RadarAppState.postThreatBanner(threatBanner)
-            if (audioManager.shouldAnnounceRadar(effectiveAlert, nowMs)) {
+            if (sessionUpdate.suppressDuplicateTts) {
+                // Re-trigger during the 6-second Ghost Tail window: promote back to ACTIVE
+                // without re-firing duplicate TTS voice alerts.
+                audioManager.refreshRadarAnnouncementWindow(promotedAlert, nowMs)
+                audioManager.maybePlayGeigerTick(promotedAlert, nowMs)
+            } else if (audioManager.shouldAnnounceRadar(promotedAlert, nowMs)) {
                 // Uses existing band tone (no extra TTS phrase for correlated threats)
-                audioManager.speakRadarAlert(effectiveAlert, isInstantOn = isInstantOn)
+                audioManager.speakRadarAlert(promotedAlert, isInstantOn = isInstantOn)
                 val tag = if (isCorrelatedThreat) "CORRELATED" else "R8 HIT"
                 RadarAppState.appendLog(tag, "$title ($barsText)", isWarning = true)
             } else {
-                audioManager.maybePlayGeigerTick(effectiveAlert, nowMs)
+                audioManager.maybePlayGeigerTick(promotedAlert, nowMs)
             }
         } else if (isSilentLowLevel || isProtectedBand || speedThresholdMuted || underSpeedLimitMuted || rearChatterMuted || tapMuted || timedAutoMute.isMutedByTimer) {
             RadarAppState.postThreatBanner(threatBanner)
@@ -513,7 +614,7 @@ class UnidenTelemetryCoordinator(
 
         if (!muteAudio &&
             UnidenThreatSummaryService.shouldAutoTrigger(
-                alert = effectiveAlert,
+                alert = promotedAlert,
                 nowMs = nowMs,
                 lastAutoTriggerMs = lastAutoThreatSummaryMs,
                 settings = settings
@@ -593,9 +694,108 @@ class UnidenTelemetryCoordinator(
         weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
     )
 
+    fun tickGhostTail(nowMs: Long = System.currentTimeMillis()): SessionUpdate {
+        val update = sessionManager.tick(nowMs)
+        if (update.state == RadarSessionState.GHOST_TAIL && update.displayAlert != null) {
+            publishGhostTailVisualState(update, nowMs)
+        } else if (update.expiredGhostTail) {
+            cancelGhostTailTicker()
+            RadarAppState.pruneTrackedBogeys(nowMs)
+            RadarAppState.updateActiveRadarAlert(null)
+            onActiveRadarVisualChanged()
+        }
+        return update
+    }
+
+    private fun publishGhostTailVisualState(update: SessionUpdate, nowMs: Long) {
+        val ghostAlert = update.displayAlert ?: return
+        val remainingSec = update.ghostTailRemainingSec.coerceIn(1, 6)
+        RadarAppState.updateActiveRadarAlert(ghostAlert)
+
+        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(
+            ghostAlert.band,
+            ghostAlert.frequencyGhz
+        )
+        RadarAppState.upsertTrackedBogey(
+            bogey = TrackedBogey(
+                key = RadarSignalIntelligence.frequencyKey(ghostAlert.band, ghostAlert.frequencyGhz),
+                alertId = ghostAlert.id,
+                band = ghostAlert.band,
+                frequencyGhz = ghostAlert.frequencyGhz,
+                direction = ghostAlert.direction,
+                signalBars = ghostAlert.signalBars,
+                maxBars = ghostAlert.maxBars,
+                status = BogeyTelemetryStatus.LIVE_THREAT,
+                detailLabel = listOfNotNull("IO • ${remainingSec}s", gunHint).joinToString(" • "),
+                isInstantOn = true,
+                isCorrelatedThreat = ghostAlert.isCorrelatedThreat,
+                lastSeenMs = nowMs
+            ),
+            nowMs = nowMs,
+            ttlMs = SessionManager.GHOST_TAIL_DURATION_MS + 1_000L
+        )
+        RadarAppState.updateRfIntelligence(
+            bogeys = maxOf(RadarAppState.activeBogeyCount.value, 1),
+            instantOn = true,
+            suppressionReason = null
+        )
+
+        val barsText = "${ghostAlert.signalBars}/${ghostAlert.maxBars}"
+        val title = "${ghostAlert.band.displayName} ${ghostAlert.formattedFrequency()} • ${ghostAlert.direction.displayName}"
+        val subtitle = buildString {
+            append("IO Hold • Peak $barsText")
+            if (gunHint != null) append(" • $gunHint")
+        }
+        // Visual hold only — audio and Geiger ticks remain strictly silent during GHOST_TAIL
+        RadarAppState.postThreatBanner(
+            ThreatBanner(
+                id = ghostAlert.id,
+                title = title,
+                subtitle = subtitle,
+                isRadar = true,
+                isCritical = true,
+                isSilent = true,
+                radarBand = ghostAlert.band,
+                radarFrequencyGhz = ghostAlert.frequencyGhz,
+                radarSignalBars = ghostAlert.signalBars,
+                radarMaxBars = ghostAlert.maxBars,
+                radarDirection = ghostAlert.direction,
+                radarGunFamily = gunHint,
+                isCorrelatedThreat = ghostAlert.isCorrelatedThreat,
+                isInstantOnHit = true,
+                isGhostTail = true,
+                ghostTailRemainingSec = remainingSec
+            )
+        )
+        onActiveRadarVisualChanged()
+    }
+
+    private fun startGhostTailTicker(baseNowMs: Long) {
+        lastGhostTickBaseNowMs = baseNowMs
+        lastGhostTickWallMs = System.currentTimeMillis()
+        if (ghostTailTickerJob?.isActive == true) return
+        ghostTailTickerJob = scope.launch {
+            while (isActive && sessionManager.isGhostTailActive) {
+                delay(1_000L)
+                val wallDelta = (System.currentTimeMillis() - lastGhostTickWallMs).coerceAtLeast(1_000L)
+                val syntheticNowMs = lastGhostTickBaseNowMs + wallDelta
+                val update = tickGhostTail(syntheticNowMs)
+                if (update.state != RadarSessionState.GHOST_TAIL) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun cancelGhostTailTicker() {
+        ghostTailTickerJob?.cancel()
+        ghostTailTickerJob = null
+    }
+
     fun cancelJobs() {
         encounterFlushJob?.cancel()
         encounterFlushJob = null
+        cancelGhostTailTicker()
     }
 
     private fun publishAutomationState() {

@@ -53,40 +53,57 @@ object DirectionProgressFormatter {
 class SpeedAutoZoomController {
 
     companion object {
-        const val MIN_ZOOM: Double = 12.4
+        const val MIN_ZOOM: Double = 12.0
         const val MAX_ZOOM: Double = 17.6
+        const val STATIONARY_SPEED_THRESHOLD_MPH: Double = 3.0
+        const val STATIONARY_DEFAULT_ZOOM: Double = 17.0
+        const val SATELLITE_MAX_ZOOM: Double = 17.5
+        const val COMPACT_LOW_DPI_ZOOM_OFFSET: Double = -0.6
         const val TURN_ANTICIPATION_METERS: Int = 563 // ~0.35 mi
         const val MIN_ZOOM_DELTA: Double = 0.12
         const val MIN_UPDATE_INTERVAL_MS: Long = 900L
 
         /**
-         * Piecewise-linear speed-to-zoom curve:
-         *  0–12 mph  -> 17.2 (tight neighborhood/parking detail)
-         *  30 mph    -> 16.0 (urban street)
-         *  50 mph    -> 14.8 (arterial)
-         *  70 mph    -> 13.6 (highway)
-         *  90+ mph   -> 12.6 (fast interstate horizon)
+         * Piecewise-linear speed-to-zoom curve with stationary cap, Satellite ceiling, and
+         * screen-aware compact/low-DPI offset:
+         *  < 3 mph (stationary) -> 17.0 (default idle cap; 16.4 on compact/low-DPI)
+         *  3–12 mph             -> 17.0..17.2
+         *  30 mph               -> 16.0 (urban street)
+         *  50 mph               -> 14.8 (arterial)
+         *  70 mph               -> 13.6 (highway)
+         *  90+ mph              -> 12.6 (fast interstate horizon)
          */
         fun targetZoomForSpeed(
             speedMph: Double,
-            distanceToNextTurnMeters: Int? = null
+            distanceToNextTurnMeters: Int? = null,
+            isSatelliteMode: Boolean = false,
+            zoomOffset: Double = 0.0
         ): Double {
             val clampedSpeed = speedMph.coerceIn(0.0, 120.0)
+            val isStationary = clampedSpeed < STATIONARY_SPEED_THRESHOLD_MPH
             val baseZoom = when {
-                clampedSpeed <= 12.0 -> 17.2
+                isStationary -> STATIONARY_DEFAULT_ZOOM
+                clampedSpeed <= 12.0 -> lerp(STATIONARY_DEFAULT_ZOOM, 17.2, (clampedSpeed - STATIONARY_SPEED_THRESHOLD_MPH) / (12.0 - STATIONARY_SPEED_THRESHOLD_MPH))
                 clampedSpeed <= 30.0 -> lerp(17.2, 16.0, (clampedSpeed - 12.0) / 18.0)
                 clampedSpeed <= 50.0 -> lerp(16.0, 14.8, (clampedSpeed - 30.0) / 20.0)
                 clampedSpeed <= 70.0 -> lerp(14.8, 13.6, (clampedSpeed - 50.0) / 20.0)
                 clampedSpeed <= 90.0 -> lerp(13.6, 12.6, (clampedSpeed - 70.0) / 20.0)
                 else -> 12.6
             }
-            val turnBoost = if (distanceToNextTurnMeters != null && distanceToNextTurnMeters in 1..TURN_ANTICIPATION_METERS) {
+            val turnBoost = if (!isStationary && distanceToNextTurnMeters != null && distanceToNextTurnMeters in 1..TURN_ANTICIPATION_METERS) {
                 val closeness = 1.0 - (distanceToNextTurnMeters.toDouble() / TURN_ANTICIPATION_METERS.toDouble())
                 (0.95 * closeness).coerceIn(0.0, 0.95)
             } else {
                 0.0
             }
-            return (baseZoom + turnBoost).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            val modeCeiling = if (isSatelliteMode) minOf(MAX_ZOOM, SATELLITE_MAX_ZOOM) else MAX_ZOOM
+            val rawTarget = (baseZoom + turnBoost + zoomOffset)
+            val effectiveCeiling = if (isStationary) {
+                minOf(modeCeiling, STATIONARY_DEFAULT_ZOOM + zoomOffset.coerceAtMost(0.0))
+            } else {
+                modeCeiling
+            }
+            return rawTarget.coerceIn(MIN_ZOOM, effectiveCeiling)
         }
 
         private fun lerp(start: Double, end: Double, t: Double): Double {
@@ -126,7 +143,9 @@ class SpeedAutoZoomController {
         enabled: Boolean,
         distanceToNextTurnMeters: Int? = null,
         nowMs: Long = System.currentTimeMillis(),
-        force: Boolean = false
+        force: Boolean = false,
+        isSatelliteMode: Boolean = false,
+        zoomOffset: Double = 0.0
     ): Double? {
         if (!enabled) return null
         if (isPausedByUser && !force) return null
@@ -140,7 +159,12 @@ class SpeedAutoZoomController {
         }
         smoothedSpeedMph = nextSmoothed
 
-        val target = targetZoomForSpeed(nextSmoothed, distanceToNextTurnMeters)
+        val target = targetZoomForSpeed(
+            speedMph = nextSmoothed,
+            distanceToNextTurnMeters = distanceToNextTurnMeters,
+            isSatelliteMode = isSatelliteMode,
+            zoomOffset = zoomOffset
+        )
         val prevZoom = lastAppliedZoom
         if (!force && prevZoom != null) {
             if (abs(target - prevZoom) < MIN_ZOOM_DELTA) return null

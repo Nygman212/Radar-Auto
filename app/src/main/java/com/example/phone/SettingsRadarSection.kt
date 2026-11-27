@@ -190,7 +190,10 @@ internal fun SettingsAutoLockoutsSection(
                 Text(
                     text = "Saved GPS Lockouts (${lockoutRules.size})",
                     style = MaterialTheme.typography.labelMedium,
-                    color = colors.accent
+                    color = colors.accent,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 )
                 TextButton(
                     onClick = { viewModel.clearAllLockoutRules() },
@@ -198,7 +201,12 @@ internal fun SettingsAutoLockoutsSection(
                         .heightIn(min = 48.dp)
                         .testTag("clear_lockouts_button")
                 ) {
-                    Text("Clear All", style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        text = "Clear All",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
             lockoutRules.take(8).forEach { rule ->
@@ -402,7 +410,10 @@ internal fun SettingsHistoryAndLogsSection(viewModel: RadarHudViewModel) {
             Text(
                 text = "Saved Trips (${trips.size})",
                 style = MaterialTheme.typography.titleSmall,
-                color = colors.textPrimary
+                color = colors.textPrimary,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             )
             if (trips.isNotEmpty()) {
                 TextButton(
@@ -411,7 +422,11 @@ internal fun SettingsHistoryAndLogsSection(viewModel: RadarHudViewModel) {
                         .heightIn(min = 48.dp)
                         .testTag("clear_trips_button")
                 ) {
-                    Text("Clear Trips")
+                    Text(
+                        text = "Clear Trips",
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }

@@ -13,35 +13,45 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import com.example.state.ModelPaintCatalog
+import com.example.state.ModelPaintSwatch
+import com.example.state.MustangBodyStyle
+import com.example.state.MysteryAnimationFrame
+import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
 import com.example.state.VehiclePaintColor
 import com.example.state.VehicleStripeStyle
 import kotlin.math.roundToInt
 
 /**
- * Renders a high-visibility top-down Ford vehicle map avatar (pointing strictly to 12 o'clock)
- * shared across both Android Auto (`DEFAULT_SIZE_DP = 156f`, 150% scale) and the phone map screen.
+ * Renders a high-visibility top-down vehicle map avatar (pointing strictly to 12 o'clock)
+ * shared across Android Auto (`DEFAULT_SIZE_DP = 156f`), phone map (`PHONE_MAP_SIZE_DP = 76f`),
+ * and the phone Settings preview studio.
  *
- * Supports:
- * - Four distinct top-down Ford silhouettes: Mustang Mach-E, Mustang, Explorer, and Bronco
- * - Ten standard Ford factory paint colors (defaulting to Velocity Blue)
- * - Dual over-the-top racing stripes (strictly restricted to Mustang Mach-E and Mustang)
- * - Daytime (subtle DRL accents) and nighttime (twin forward LED headlight cones + glow) rendering
- * - Subtle dead-reckoning signifier (`isDeadReckoning = true`): dimmed halo + compact `DR` badge
- * - Bounded LRU bitmap cache so map refreshes allocate zero redundant bitmaps
+ * Enforces:
+ * - 5 family models (Mach-E, Mustang Fastback/Convertible, Ford Flex, BMW E93, Lucid Air),
+ *   3 generic rental styles (Generic Sedan, Generic SUV, Generic Pickup Truck), plus static `?` slot
+ * - Model-aware paint palettes (Lucid Air 8 colors, BMW E93 10 labels, Standard 10 colors)
+ * - Strictly panel-clipped racing stripes (Mach-E & Mustang only — never on glass or soft top)
+ * - Day/Night headlight rules: Daytime DRL turns OFF front headlight beams while keeping
+ *   rear crimson taillights illuminated; Night mode turns ON front LED headlight cones + taillights
+ * - Bounded LRU bitmap cache keyed by full [VehicleAvatarAppearance] + lighting + convertible state
  */
 object MachEVehicleDrawable {
 
     private data class CacheKey(
         val sizePx: Int,
         val headlightsOn: Boolean,
-        val model: VehicleAvatarModel,
-        val paintColor: VehiclePaintColor,
-        val stripeStyle: VehicleStripeStyle,
-        val isDeadReckoning: Boolean
+        val appearance: VehicleAvatarAppearance,
+        val convertibleTopDown: Boolean,
+        val isDeadReckoning: Boolean,
+        val mysteryAnimationFrame: MysteryAnimationFrame,
+        val normalizePadding: Boolean
     )
 
-    private const val MAX_CACHE_ENTRIES = 32
+    private const val MAX_CACHE_ENTRIES = 64
+    private const val NORMALIZED_CONTENT_FILL_FRACTION = 0.90f
+    private const val NORMALIZED_ALPHA_THRESHOLD = 12
     private val bitmapCache = LinkedHashMap<CacheKey, Bitmap>(MAX_CACHE_ENTRIES, 0.75f, true)
 
     const val DEFAULT_SIZE_DP: Float = 156f // 150% of original 104dp Android Auto scale
@@ -53,29 +63,49 @@ object MachEVehicleDrawable {
         model: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
         paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
         stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
-        isDeadReckoning: Boolean = false
+        isDeadReckoning: Boolean = false,
+        appearance: VehicleAvatarAppearance? = null,
+        convertibleTopDown: Boolean = false,
+        mysteryAnimationFrame: MysteryAnimationFrame = MysteryAnimationFrame.STATIC,
+        normalizePadding: Boolean = false
     ): Bitmap {
         val safeSize = sizePx.coerceIn(48, 720)
-        val normalizedStripe = VehicleStripeStyle.normalizeForModel(model, stripeStyle)
+        val resolvedAppearance = (appearance ?: VehicleAvatarAppearance(
+            model = model,
+            paintColor = paintColor,
+            stripeStyle = stripeStyle
+        )).normalized()
+        val effectiveTopDown = resolvedAppearance.isConvertibleActive && convertibleTopDown
+        val effectiveMysteryFrame = if (resolvedAppearance.model == VehicleAvatarModel.MYSTERY) {
+            mysteryAnimationFrame
+        } else {
+            MysteryAnimationFrame.STATIC
+        }
         val key = CacheKey(
             sizePx = safeSize,
             headlightsOn = headlightsOn,
-            model = model,
-            paintColor = paintColor,
-            stripeStyle = normalizedStripe,
-            isDeadReckoning = isDeadReckoning
+            appearance = resolvedAppearance,
+            convertibleTopDown = effectiveTopDown,
+            isDeadReckoning = isDeadReckoning,
+            mysteryAnimationFrame = effectiveMysteryFrame,
+            normalizePadding = normalizePadding
         )
         synchronized(bitmapCache) {
             bitmapCache[key]?.takeIf { !it.isRecycled }?.let { return it }
         }
-        val rendered = renderVehicleBitmap(
+        val rawRendered = renderVehicleBitmap(
             size = safeSize,
             headlightsOn = headlightsOn,
-            model = model,
-            paintColor = paintColor,
-            stripeStyle = normalizedStripe,
-            isDeadReckoning = isDeadReckoning
+            appearance = resolvedAppearance,
+            convertibleTopDown = effectiveTopDown,
+            isDeadReckoning = isDeadReckoning,
+            mysteryAnimationFrame = effectiveMysteryFrame
         )
+        val rendered = if (normalizePadding) {
+            normalizeTransparentCanvasPadding(rawRendered, targetSizePx = safeSize)
+        } else {
+            rawRendered
+        }
         synchronized(bitmapCache) {
             bitmapCache[key] = rendered
             while (bitmapCache.size > MAX_CACHE_ENTRIES) {
@@ -86,6 +116,107 @@ object MachEVehicleDrawable {
         return rendered
     }
 
+    /**
+     * Trims excessive transparent outer margins from a rendered vehicle bitmap and scales/centers
+     * the visible silhouette uniformly into [targetSizePx] so every vehicle model has consistent
+     * visual weight on Android Auto maps.
+     */
+    fun normalizeTransparentCanvasPadding(
+        source: Bitmap,
+        targetSizePx: Int = source.width,
+        fillFraction: Float = NORMALIZED_CONTENT_FILL_FRACTION
+    ): Bitmap {
+        val srcW = source.width
+        val srcH = source.height
+        val dstSize = targetSizePx.coerceIn(48, 720)
+        if (srcW <= 0 || srcH <= 0) return source
+
+        val pixels = IntArray(srcW * srcH)
+        source.getPixels(pixels, 0, srcW, 0, 0, srcW, srcH)
+
+        var minX = srcW
+        var minY = srcH
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until srcH) {
+            val rowOffset = y * srcW
+            for (x in 0 until srcW) {
+                val alpha = (pixels[rowOffset + x] ushr 24) and 0xFF
+                if (alpha > NORMALIZED_ALPHA_THRESHOLD) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+
+        if (maxX < minX || maxY < minY) {
+            return source
+        }
+
+        val contentW = (maxX - minX + 1).toFloat()
+        val contentH = (maxY - minY + 1).toFloat()
+        val maxContentDim = maxOf(contentW, contentH).coerceAtLeast(1f)
+        val clampedFill = fillFraction.coerceIn(0.75f, 0.96f)
+        val targetExtent = dstSize * clampedFill
+        val scale = targetExtent / maxContentDim
+
+        val scaledW = contentW * scale
+        val scaledH = contentH * scale
+        val dstLeft = (dstSize - scaledW) * 0.5f
+        val dstTop = (dstSize - scaledH) * 0.5f
+
+        val out = Bitmap.createBitmap(dstSize, dstSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        val srcRect = android.graphics.Rect(minX, minY, maxX + 1, maxY + 1)
+        val dstRect = RectF(dstLeft, dstTop, dstLeft + scaledW, dstTop + scaledH)
+        canvas.drawBitmap(source, srcRect, dstRect, paint)
+        return out
+    }
+
+    /**
+     * Viewport-proportional Android Auto marker builder sized directly in surface pixels
+     * (e.g., 14% of `stableArea.height`, clamped to `72..140 px`), with normalized transparent
+     * canvas padding and bilinear bitmap filtering enabled.
+     */
+    fun createWithPixelSize(
+        context: Context,
+        sizePx: Int,
+        headlightsOn: Boolean = true,
+        model: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
+        paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
+        stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
+        isDeadReckoning: Boolean = false,
+        appearance: VehicleAvatarAppearance? = null,
+        convertibleTopDown: Boolean = false,
+        mysteryAnimationFrame: MysteryAnimationFrame = MysteryAnimationFrame.STATIC,
+        normalizePadding: Boolean = true
+    ): Drawable {
+        val safePx = sizePx.coerceIn(48, 720)
+        return BitmapDrawable(
+            context.resources,
+            createBitmap(
+                sizePx = safePx,
+                headlightsOn = headlightsOn,
+                model = model,
+                paintColor = paintColor,
+                stripeStyle = stripeStyle,
+                isDeadReckoning = isDeadReckoning,
+                appearance = appearance,
+                convertibleTopDown = convertibleTopDown,
+                mysteryAnimationFrame = mysteryAnimationFrame,
+                normalizePadding = normalizePadding
+            )
+        ).apply {
+            isFilterBitmap = true
+            paint.isFilterBitmap = true
+            paint.isAntiAlias = true
+            paint.isDither = true
+        }
+    }
+
     fun create(
         context: Context,
         sizeDp: Float = DEFAULT_SIZE_DP,
@@ -93,20 +224,27 @@ object MachEVehicleDrawable {
         model: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
         paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
         stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
-        isDeadReckoning: Boolean = false
+        isDeadReckoning: Boolean = false,
+        appearance: VehicleAvatarAppearance? = null,
+        convertibleTopDown: Boolean = false,
+        mysteryAnimationFrame: MysteryAnimationFrame = MysteryAnimationFrame.STATIC,
+        densityOverride: Float? = null,
+        normalizePadding: Boolean = false
     ): Drawable {
-        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val density = (densityOverride ?: context.resources.displayMetrics.density).coerceAtLeast(0.75f)
         val px = (sizeDp * density).roundToInt().coerceAtLeast(64)
-        return BitmapDrawable(
-            context.resources,
-            createBitmap(
-                sizePx = px,
-                headlightsOn = headlightsOn,
-                model = model,
-                paintColor = paintColor,
-                stripeStyle = stripeStyle,
-                isDeadReckoning = isDeadReckoning
-            )
+        return createWithPixelSize(
+            context = context,
+            sizePx = px,
+            headlightsOn = headlightsOn,
+            model = model,
+            paintColor = paintColor,
+            stripeStyle = stripeStyle,
+            isDeadReckoning = isDeadReckoning,
+            appearance = appearance,
+            convertibleTopDown = convertibleTopDown,
+            mysteryAnimationFrame = mysteryAnimationFrame,
+            normalizePadding = normalizePadding
         )
     }
 
@@ -121,10 +259,10 @@ object MachEVehicleDrawable {
     private fun renderVehicleBitmap(
         size: Int,
         headlightsOn: Boolean,
-        model: VehicleAvatarModel,
-        paintColor: VehiclePaintColor,
-        stripeStyle: VehicleStripeStyle,
-        isDeadReckoning: Boolean
+        appearance: VehicleAvatarAppearance,
+        convertibleTopDown: Boolean,
+        isDeadReckoning: Boolean,
+        mysteryAnimationFrame: MysteryAnimationFrame
     ): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -132,19 +270,56 @@ object MachEVehicleDrawable {
         val w = size.toFloat()
         val h = size.toFloat()
         val cx = w * 0.5f
+        val model = appearance.model
 
-        // 1. Bright forward LED headlight projection cones (Nighttime mode only)
+        // Phase 3B2 Mystery (?) novelty avatars have fully bespoke silhouettes, lighting & FX
+        if (model == VehicleAvatarModel.MYSTERY) {
+            MysteryVehicleAvatarRenderer.drawMysteryVehicle(
+                canvas = canvas,
+                w = w,
+                h = h,
+                cx = cx,
+                size = size,
+                variant = appearance.mysteryVehicleVariant,
+                headlightsOn = headlightsOn,
+                animationFrame = mysteryAnimationFrame,
+                isDeadReckoning = isDeadReckoning,
+                drawGlass = { path, startY, endY, glare ->
+                    drawTintedGlassCanopy(canvas, path, w, h, cx, size, startY, endY, glare)
+                },
+                drawHeadlights = { x1, x2, y1, y2 ->
+                    drawNoseHeadlights(canvas, w, h, size, headlightsOn, x1, x2, y1, y2)
+                },
+                drawTaillights = { x1, x2, y1, y2 ->
+                    drawCrimsonTaillights(canvas, w, h, size, x1, x2, y1, y2)
+                }
+            )
+            if (isDeadReckoning) {
+                drawDeadReckoningBadge(canvas, w, h, cx, size)
+            }
+            return bmp
+        }
+
+        val swatch: ModelPaintSwatch = ModelPaintCatalog.resolveSwatch(model, appearance.effectivePaintColor)
+
+        // 1. Bright forward LED headlight projection cones (Night mode ONLY; OFF in Daytime DRL)
         if (headlightsOn) {
             drawHeadlightBeams(canvas, w, h, cx, model, isDeadReckoning)
         }
 
         // 2. Model-specific top-down silhouette
         val bodyPath = when (model) {
-            VehicleAvatarModel.MACH_E -> buildMachEBodyPath(w, h)
+            VehicleAvatarModel.MACH_E,
+            VehicleAvatarModel.MYSTERY -> buildMachEBodyPath(w, h)
             VehicleAvatarModel.MUSTANG -> buildMustangCoupeBodyPath(w, h)
+            VehicleAvatarModel.FLEX -> buildFlexBodyPath(w, h)
+            VehicleAvatarModel.BMW_E93 -> VehicleAvatarSilhouetteRenderer.buildBmwE93BodyPath(w, h)
+            VehicleAvatarModel.LUCID_AIR -> VehicleAvatarSilhouetteRenderer.buildLucidAirBodyPath(w, h)
+            VehicleAvatarModel.GENERIC_SEDAN -> VehicleAvatarSilhouetteRenderer.buildGenericSedanBodyPath(w, h)
+            VehicleAvatarModel.GENERIC_SUV -> VehicleAvatarSilhouetteRenderer.buildGenericSuvBodyPath(w, h)
+            VehicleAvatarModel.GENERIC_PICKUP -> VehicleAvatarSilhouetteRenderer.buildGenericPickupBodyPath(w, h)
             VehicleAvatarModel.EXPLORER -> buildExplorerBodyPath(w, h)
             VehicleAvatarModel.BRONCO -> buildBroncoBodyPath(w, h)
-            VehicleAvatarModel.FLEX -> buildFlexBodyPath(w, h)
         }
 
         // 3. Outer aura / halo (dimmed slate-amber aura while dead reckoning is active)
@@ -179,7 +354,7 @@ object MachEVehicleDrawable {
             auraPaint
         )
 
-        // Subtle dark drop anchor beneath the rim halo for crisp daylight contrast
+        // Subtle dark drop anchor beneath rim halo for crisp daylight map legibility
         val darkShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(if (isDeadReckoning) 135 else 175, 4, 10, 24)
             style = Paint.Style.STROKE
@@ -189,11 +364,11 @@ object MachEVehicleDrawable {
         }
         canvas.drawPath(bodyPath, darkShadowPaint)
 
-        // Crisp silhouette rim halo (dimmed when dead reckoning is active)
+        // Crisp silhouette rim halo
         val rimHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = when {
                 isDeadReckoning -> Color.argb(140, 203, 213, 225)
-                paintColor.isLightPaint -> Color.rgb(30, 41, 59)
+                swatch.isLightPaint -> Color.rgb(30, 41, 59)
                 else -> Color.rgb(240, 249, 255)
             }
             style = Paint.Style.STROKE
@@ -203,10 +378,10 @@ object MachEVehicleDrawable {
         }
         canvas.drawPath(bodyPath, rimHaloPaint)
 
-        // Side mirrors (scaled/styled per model)
-        drawSideMirrors(canvas, w, h, size, model, paintColor, isDeadReckoning)
+        // Side mirrors
+        drawSideMirrors(canvas, w, h, size, model, swatch, isDeadReckoning)
 
-        // Bronco tailgate-mounted rear spare tire (signature boxy 4x4 cue)
+        // Legacy Bronco tailgate spare tire
         if (model == VehicleAvatarModel.BRONCO) {
             val spareRect = RectF(w * 0.37f, h * 0.865f, w * 0.63f, h * 0.945f)
             val tirePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -224,17 +399,17 @@ object MachEVehicleDrawable {
 
         // 4. Metallic Factory Paint Body Fill
         val bodyFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = paintColor.baseArgb
+            color = swatch.baseArgb
             style = Paint.Style.FILL
             shader = LinearGradient(
                 w * 0.22f, h * 0.50f,
                 w * 0.78f, h * 0.50f,
                 intArrayOf(
-                    paintColor.shadowArgb,
-                    paintColor.midtoneArgb,
-                    paintColor.highlightArgb,
-                    paintColor.baseArgb,
-                    paintColor.shadowArgb
+                    swatch.shadowArgb,
+                    swatch.midtoneArgb,
+                    swatch.highlightArgb,
+                    swatch.baseArgb,
+                    swatch.shadowArgb
                 ),
                 floatArrayOf(0f, 0.26f, 0.50f, 0.74f, 1f),
                 Shader.TileMode.CLAMP
@@ -242,55 +417,106 @@ object MachEVehicleDrawable {
         }
         canvas.drawPath(bodyPath, bodyFillPaint)
 
-        // 5. Dual Racing Stripes (strictly restricted to Mach-E and Mustang)
-        // Mach-E renders stripes ONLY on the front hood/fascia and rear liftgate/decklid (no roof stripes);
-        // Mustang coupe retains full over-the-top stripes across hood, painted roof, and rear deck.
+        // 5. Dual Racing Stripes (STRICTLY Mach-E and Mustang only; clipped strictly to painted panels)
+        val stripeStyle = appearance.effectiveStripeStyle
         val stripeArgb = stripeStyle.stripeArgb
         if (model.supportsStripes && stripeArgb != null) {
-            canvas.save()
-            canvas.clipPath(bodyPath)
-            val stripePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = stripeArgb
-                style = Paint.Style.FILL
-            }
-            val stripeEdgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (stripeStyle == VehicleStripeStyle.WHITE || stripeStyle == VehicleStripeStyle.GOLD) {
-                    Color.argb(90, 15, 23, 42)
-                } else {
-                    Color.argb(90, 241, 245, 249)
-                }
-                style = Paint.Style.STROKE
-                strokeWidth = (size * 0.008f).coerceAtLeast(0.8f)
-            }
-            if (model == VehicleAvatarModel.MACH_E) {
-                // Front hood / fascia segment (terminates cleanly at windshield cowl)
-                val frontLeftStripe = RectF(w * 0.425f, h * 0.14f, w * 0.482f, h * 0.375f)
-                val frontRightStripe = RectF(w * 0.518f, h * 0.14f, w * 0.575f, h * 0.375f)
-                // Rear liftgate / decklid segment (starts cleanly behind rear glass edge)
-                val rearLeftStripe = RectF(w * 0.425f, h * 0.80f, w * 0.482f, h * 0.93f)
-                val rearRightStripe = RectF(w * 0.518f, h * 0.80f, w * 0.575f, h * 0.93f)
-                listOf(frontLeftStripe, frontRightStripe, rearLeftStripe, rearRightStripe).forEach { seg ->
-                    canvas.drawRect(seg, stripePaint)
-                    canvas.drawRect(seg, stripeEdgePaint)
-                }
-            } else {
-                val leftStripe = RectF(w * 0.425f, h * 0.14f, w * 0.482f, h * 0.93f)
-                val rightStripe = RectF(w * 0.518f, h * 0.14f, w * 0.575f, h * 0.93f)
-                canvas.drawRect(leftStripe, stripePaint)
-                canvas.drawRect(rightStripe, stripePaint)
-                canvas.drawRect(leftStripe, stripeEdgePaint)
-                canvas.drawRect(rightStripe, stripeEdgePaint)
-            }
-            canvas.restore()
+            drawPanelClippedRacingStripes(
+                canvas = canvas,
+                bodyPath = bodyPath,
+                w = w,
+                h = h,
+                size = size,
+                model = model,
+                mustangBodyStyle = appearance.mustangBodyStyle,
+                stripeStyle = stripeStyle,
+                stripeArgb = stripeArgb
+            )
         }
 
-        // 6. Model-specific body creases, glass canopy, roof accents, headlights & taillights
+        val drawGlassHelper: (Path, Float, Float, Boolean) -> Unit = { path, startY, endY, glare ->
+            drawTintedGlassCanopy(canvas, path, w, h, cx, size, startY, endY, glare)
+        }
+        val drawHeadlightsHelper: (Float, Float, Float, Float) -> Unit = { x1, x2, y1, y2 ->
+            drawNoseHeadlights(canvas, w, h, size, headlightsOn, x1, x2, y1, y2)
+        }
+        val drawTaillightsHelper: (Float, Float, Float, Float) -> Unit = { x1, x2, y1, y2 ->
+            drawCrimsonTaillights(canvas, w, h, size, x1, x2, y1, y2)
+        }
+
+        // 6. Model-specific body creases, glass canopy, roof/trim/convertible, headlights & taillights
         when (model) {
-            VehicleAvatarModel.MACH_E -> drawMachEDetails(canvas, w, h, cx, size, paintColor, stripeStyle, headlightsOn)
-            VehicleAvatarModel.MUSTANG -> drawMustangCoupeDetails(canvas, w, h, cx, size, paintColor, stripeStyle, headlightsOn)
-            VehicleAvatarModel.EXPLORER -> drawExplorerDetails(canvas, w, h, cx, size, paintColor, headlightsOn)
-            VehicleAvatarModel.BRONCO -> drawBroncoDetails(canvas, w, h, cx, size, paintColor, headlightsOn)
-            VehicleAvatarModel.FLEX -> drawFlexDetails(canvas, w, h, cx, size, paintColor, headlightsOn)
+            VehicleAvatarModel.MACH_E -> drawMachEDetails(
+                canvas, w, h, cx, size, swatch, headlightsOn
+            )
+            VehicleAvatarModel.MUSTANG -> if (appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE) {
+                VehicleAvatarSilhouetteRenderer.drawMustangConvertibleDetails(
+                    canvas = canvas,
+                    w = w,
+                    h = h,
+                    cx = cx,
+                    size = size,
+                    swatch = swatch,
+                    appearance = appearance,
+                    topDown = convertibleTopDown,
+                    headlightsOn = headlightsOn,
+                    drawGlass = drawGlassHelper,
+                    drawHeadlights = drawHeadlightsHelper,
+                    drawTaillights = drawTaillightsHelper
+                )
+            } else {
+                drawMustangFastbackDetails(canvas, w, h, cx, size, swatch, headlightsOn)
+            }
+            VehicleAvatarModel.FLEX -> VehicleAvatarSilhouetteRenderer.drawFlexDetails(
+                canvas = canvas,
+                w = w,
+                h = h,
+                cx = cx,
+                size = size,
+                swatch = swatch,
+                appearance = appearance,
+                drawGlass = drawGlassHelper,
+                drawHeadlights = drawHeadlightsHelper,
+                drawTaillights = drawTaillightsHelper
+            )
+            VehicleAvatarModel.BMW_E93 -> VehicleAvatarSilhouetteRenderer.drawBmwE93Details(
+                canvas = canvas,
+                w = w,
+                h = h,
+                cx = cx,
+                size = size,
+                swatch = swatch,
+                appearance = appearance,
+                topDown = convertibleTopDown,
+                drawGlass = drawGlassHelper,
+                drawHeadlights = drawHeadlightsHelper,
+                drawTaillights = drawTaillightsHelper
+            )
+            VehicleAvatarModel.LUCID_AIR -> VehicleAvatarSilhouetteRenderer.drawLucidAirDetails(
+                canvas = canvas,
+                w = w,
+                h = h,
+                cx = cx,
+                size = size,
+                swatch = swatch,
+                appearance = appearance,
+                headlightsOn = headlightsOn,
+                drawGlass = drawGlassHelper
+            )
+            VehicleAvatarModel.GENERIC_SEDAN -> VehicleAvatarSilhouetteRenderer.drawGenericSedanDetails(
+                canvas, w, h, cx, size, swatch, drawGlassHelper, drawHeadlightsHelper, drawTaillightsHelper
+            )
+            VehicleAvatarModel.GENERIC_SUV -> VehicleAvatarSilhouetteRenderer.drawGenericSuvDetails(
+                canvas, w, h, cx, size, swatch, drawGlassHelper, drawHeadlightsHelper, drawTaillightsHelper
+            )
+            VehicleAvatarModel.GENERIC_PICKUP -> VehicleAvatarSilhouetteRenderer.drawGenericPickupDetails(
+                canvas, w, h, cx, size, swatch, drawGlassHelper, drawHeadlightsHelper, drawTaillightsHelper
+            )
+            VehicleAvatarModel.MYSTERY -> VehicleAvatarSilhouetteRenderer.drawMysteryStaticOverlay(
+                canvas, w, h, cx, size, drawHeadlightsHelper, drawTaillightsHelper
+            )
+            VehicleAvatarModel.EXPLORER -> drawExplorerDetails(canvas, w, h, cx, size, swatch, headlightsOn)
+            VehicleAvatarModel.BRONCO -> drawBroncoDetails(canvas, w, h, cx, size, headlightsOn)
         }
 
         // 7. Subtle Dead-Reckoning ("DR") badge anchored neatly at bottom center when DR is active
@@ -299,6 +525,65 @@ object MachEVehicleDrawable {
         }
 
         return bmp
+    }
+
+    /**
+     * Clips dual racing stripes strictly to painted bodywork panels:
+     * - Mach-E: Front hood + rear liftgate ONLY (never across windshield or panoramic glass roof)
+     * - Mustang Fastback: Front hood + painted roof panel + rear decklid (never across windshields)
+     * - Mustang Convertible: Front hood + rear trunk decklid ONLY (never across soft top or open cabin)
+     */
+    private fun drawPanelClippedRacingStripes(
+        canvas: Canvas,
+        bodyPath: Path,
+        w: Float,
+        h: Float,
+        size: Int,
+        model: VehicleAvatarModel,
+        mustangBodyStyle: MustangBodyStyle,
+        stripeStyle: VehicleStripeStyle,
+        stripeArgb: Int
+    ) {
+        canvas.save()
+        canvas.clipPath(bodyPath)
+        val stripePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = stripeArgb
+            style = Paint.Style.FILL
+        }
+        val isLightStripe = stripeStyle == VehicleStripeStyle.WHITE ||
+            stripeStyle == VehicleStripeStyle.GOLD ||
+            stripeStyle == VehicleStripeStyle.SILVER
+        val stripeEdgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (isLightStripe) Color.argb(95, 15, 23, 42) else Color.argb(95, 241, 245, 249)
+            style = Paint.Style.STROKE
+            strokeWidth = (size * 0.008f).coerceAtLeast(0.8f)
+        }
+
+        val ySegments: List<Pair<Float, Float>> = when {
+            model == VehicleAvatarModel.MACH_E -> listOf(
+                0.155f to 0.362f, // Front hood/fascia (stops cleanly before windshield cowl)
+                0.818f to 0.922f  // Rear liftgate/decklid (starts cleanly behind rear glass)
+            )
+            model == VehicleAvatarModel.MUSTANG && mustangBodyStyle == MustangBodyStyle.CONVERTIBLE -> listOf(
+                0.145f to 0.388f, // Front hood (stops cleanly before windshield cowl)
+                0.798f to 0.928f  // Rear trunk decklid (never across soft top or open cabin)
+            )
+            else -> listOf(
+                0.145f to 0.388f, // Mustang Fastback front hood
+                0.518f to 0.672f, // Mustang Fastback painted hard roof (strictly between front & rear glass)
+                0.822f to 0.928f  // Mustang Fastback rear decklid
+            )
+        }
+
+        ySegments.forEach { (startY, endY) ->
+            val leftSeg = RectF(w * 0.425f, h * startY, w * 0.482f, h * endY)
+            val rightSeg = RectF(w * 0.518f, h * startY, w * 0.575f, h * endY)
+            canvas.drawRect(leftSeg, stripePaint)
+            canvas.drawRect(rightSeg, stripePaint)
+            canvas.drawRect(leftSeg, stripeEdgePaint)
+            canvas.drawRect(rightSeg, stripeEdgePaint)
+        }
+        canvas.restore()
     }
 
     private fun drawHeadlightBeams(
@@ -312,10 +597,16 @@ object MachEVehicleDrawable {
         val beamTopY = h * 0.02f
         val beamOriginY = when (model) {
             VehicleAvatarModel.MUSTANG -> h * 0.19f
+            VehicleAvatarModel.LUCID_AIR -> h * 0.185f
+            VehicleAvatarModel.BMW_E93 -> h * 0.19f
+            VehicleAvatarModel.GENERIC_SEDAN -> h * 0.192f
+            VehicleAvatarModel.GENERIC_SUV,
             VehicleAvatarModel.EXPLORER -> h * 0.185f
-            VehicleAvatarModel.BRONCO -> h * 0.21f
-            VehicleAvatarModel.FLEX -> h * 0.175f
-            VehicleAvatarModel.MACH_E -> h * 0.21f
+            VehicleAvatarModel.GENERIC_PICKUP,
+            VehicleAvatarModel.FLEX -> h * 0.172f
+            VehicleAvatarModel.BRONCO,
+            VehicleAvatarModel.MACH_E,
+            VehicleAvatarModel.MYSTERY -> h * 0.21f
         }
         val leftBeam = Path().apply {
             moveTo(w * 0.34f, beamOriginY)
@@ -356,30 +647,44 @@ object MachEVehicleDrawable {
         h: Float,
         size: Int,
         model: VehicleAvatarModel,
-        paintColor: VehiclePaintColor,
+        swatch: ModelPaintSwatch,
         isDeadReckoning: Boolean
     ) {
         val mirrorY = when (model) {
             VehicleAvatarModel.MUSTANG -> h * 0.41f
+            VehicleAvatarModel.BMW_E93 -> h * 0.405f
+            VehicleAvatarModel.LUCID_AIR -> h * 0.37f
+            VehicleAvatarModel.GENERIC_SEDAN -> h * 0.375f
+            VehicleAvatarModel.GENERIC_SUV,
             VehicleAvatarModel.EXPLORER -> h * 0.35f
-            VehicleAvatarModel.BRONCO -> h * 0.38f
+            VehicleAvatarModel.GENERIC_PICKUP,
             VehicleAvatarModel.FLEX -> h * 0.34f
-            VehicleAvatarModel.MACH_E -> h * 0.39f
+            VehicleAvatarModel.BRONCO -> h * 0.38f
+            VehicleAvatarModel.MACH_E,
+            VehicleAvatarModel.MYSTERY -> h * 0.39f
         }
         val innerX = when (model) {
-            VehicleAvatarModel.EXPLORER, VehicleAvatarModel.BRONCO, VehicleAvatarModel.FLEX -> 0.245f
-            VehicleAvatarModel.MUSTANG -> 0.285f
-            VehicleAvatarModel.MACH_E -> 0.275f
+            VehicleAvatarModel.EXPLORER,
+            VehicleAvatarModel.BRONCO,
+            VehicleAvatarModel.FLEX,
+            VehicleAvatarModel.GENERIC_SUV,
+            VehicleAvatarModel.GENERIC_PICKUP -> 0.245f
+            VehicleAvatarModel.MUSTANG,
+            VehicleAvatarModel.BMW_E93 -> 0.282f
+            VehicleAvatarModel.LUCID_AIR,
+            VehicleAvatarModel.GENERIC_SEDAN -> 0.275f
+            VehicleAvatarModel.MACH_E,
+            VehicleAvatarModel.MYSTERY -> 0.275f
         }
         val outerX = innerX - 0.075f
         val mirrorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (model == VehicleAvatarModel.BRONCO) Color.rgb(30, 36, 46) else paintColor.shadowArgb
+            color = if (model == VehicleAvatarModel.BRONCO) Color.rgb(30, 36, 46) else swatch.shadowArgb
             style = Paint.Style.FILL
         }
         val mirrorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = when {
                 isDeadReckoning -> Color.argb(150, 203, 213, 225)
-                paintColor.isLightPaint -> Color.rgb(51, 65, 85)
+                swatch.isLightPaint -> Color.rgb(51, 65, 85)
                 else -> Color.rgb(225, 243, 255)
             }
             style = Paint.Style.STROKE
@@ -411,12 +716,11 @@ object MachEVehicleDrawable {
         h: Float,
         cx: Float,
         size: Int,
-        paintColor: VehiclePaintColor,
-        stripeStyle: VehicleStripeStyle,
+        swatch: ModelPaintSwatch,
         headlightsOn: Boolean
     ) {
-        val accentAlpha = if (paintColor.isLightPaint) 95 else 120
-        val accentColor = if (paintColor.isLightPaint) Color.argb(accentAlpha, 51, 65, 85) else Color.argb(accentAlpha, 147, 197, 253)
+        val accentAlpha = if (swatch.isLightPaint) 95 else 120
+        val accentColor = if (swatch.isLightPaint) Color.argb(accentAlpha, 51, 65, 85) else Color.argb(accentAlpha, 147, 197, 253)
 
         val creasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = accentColor
@@ -438,7 +742,7 @@ object MachEVehicleDrawable {
         canvas.drawPath(leftHaunch, creasePaint)
         canvas.drawPath(rightHaunch, creasePaint)
 
-        // Panoramic Glass Canopy (kept completely clear of racing stripes on Mach-E)
+        // Panoramic Glass Canopy (completely clear of racing stripes on Mach-E)
         val glassCanopy = Path().apply {
             moveTo(w * 0.34f, h * 0.38f)
             quadTo(cx, h * 0.345f, w * 0.66f, h * 0.38f)
@@ -454,25 +758,22 @@ object MachEVehicleDrawable {
         drawCrimsonTaillights(canvas, w, h, size, leftX1 = 0.325f, leftX2 = 0.425f, y1 = 0.885f, y2 = 0.892f)
     }
 
-    private fun drawMustangCoupeDetails(
+    private fun drawMustangFastbackDetails(
         canvas: Canvas,
         w: Float,
         h: Float,
         cx: Float,
         size: Int,
-        paintColor: VehiclePaintColor,
-        stripeStyle: VehicleStripeStyle,
+        swatch: ModelPaintSwatch,
         headlightsOn: Boolean
     ) {
-        // Long sculpted coupe hood vents & power dome creases
         val ventPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (paintColor.isLightPaint) Color.argb(135, 30, 41, 59) else Color.argb(165, 8, 13, 24)
+            color = if (swatch.isLightPaint) Color.argb(135, 30, 41, 59) else Color.argb(165, 8, 13, 24)
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(RectF(w * 0.355f, h * 0.265f, w * 0.405f, h * 0.335f), size * 0.01f, size * 0.01f, ventPaint)
         canvas.drawRoundRect(RectF(w * 0.595f, h * 0.265f, w * 0.645f, h * 0.335f), size * 0.01f, size * 0.01f, ventPaint)
 
-        // Swept fastback windshield + painted roof panel + rear fastback glass
         val windshield = Path().apply {
             moveTo(w * 0.345f, h * 0.415f)
             quadTo(cx, h * 0.375f, w * 0.655f, h * 0.415f)
@@ -490,7 +791,6 @@ object MachEVehicleDrawable {
         drawTintedGlassCanopy(canvas, windshield, w, h, cx, size, h * 0.38f, h * 0.53f, drawGlare = true)
         drawTintedGlassCanopy(canvas, rearGlass, w, h, cx, size, h * 0.66f, h * 0.83f, drawGlare = false)
 
-        // Subtle rear deck spoiler lip
         val spoilerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(180, 15, 23, 42)
             style = Paint.Style.STROKE
@@ -498,11 +798,6 @@ object MachEVehicleDrawable {
             strokeCap = Paint.Cap.ROUND
         }
         canvas.drawLine(w * 0.31f, h * 0.865f, w * 0.69f, h * 0.865f, spoilerPaint)
-
-        if (stripeStyle.stripeArgb != null) {
-            // Stripes naturally show clearly across the painted roof between windshield & rear glass
-            drawRoofStripeAccents(canvas, w, h, stripeStyle.stripeArgb, roofStartY = 0.525f, roofEndY = 0.672f, alpha = 255)
-        }
 
         drawNoseHeadlights(canvas, w, h, size, headlightsOn, leftX1 = 0.315f, leftX2 = 0.405f, y1 = 0.195f, y2 = 0.18f)
         drawCrimsonTaillights(canvas, w, h, size, leftX1 = 0.32f, leftX2 = 0.43f, y1 = 0.902f, y2 = 0.905f)
@@ -514,10 +809,9 @@ object MachEVehicleDrawable {
         h: Float,
         cx: Float,
         size: Int,
-        paintColor: VehiclePaintColor,
+        swatch: ModelPaintSwatch,
         headlightsOn: Boolean
     ) {
-        // Large 3-row SUV windshield + rear glass + metallic roof rails
         val windshield = Path().apply {
             moveTo(w * 0.305f, h * 0.335f)
             quadTo(cx, h * 0.305f, w * 0.695f, h * 0.335f)
@@ -535,21 +829,14 @@ object MachEVehicleDrawable {
         drawTintedGlassCanopy(canvas, windshield, w, h, cx, size, h * 0.31f, h * 0.45f, drawGlare = true)
         drawTintedGlassCanopy(canvas, rearGlass, w, h, cx, size, h * 0.78f, h * 0.89f, drawGlare = false)
 
-        // Panoramic twin-panel sunroof outline in roof center
         val sunroofPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(215, 16, 26, 44)
             style = Paint.Style.FILL
         }
-        canvas.drawRoundRect(
-            RectF(w * 0.365f, h * 0.475f, w * 0.635f, h * 0.745f),
-            size * 0.025f,
-            size * 0.025f,
-            sunroofPaint
-        )
+        canvas.drawRoundRect(RectF(w * 0.365f, h * 0.475f, w * 0.635f, h * 0.745f), size * 0.025f, size * 0.025f, sunroofPaint)
 
-        // Dual Explorer satin-silver roof rails
         val railPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (paintColor.isLightPaint) Color.rgb(71, 85, 105) else Color.rgb(203, 213, 225)
+            color = if (swatch.isLightPaint) Color.rgb(71, 85, 105) else Color.rgb(203, 213, 225)
             style = Paint.Style.STROKE
             strokeWidth = (size * 0.022f).coerceAtLeast(1.5f)
             strokeCap = Paint.Cap.ROUND
@@ -567,10 +854,8 @@ object MachEVehicleDrawable {
         h: Float,
         cx: Float,
         size: Int,
-        paintColor: VehiclePaintColor,
         headlightsOn: Boolean
     ) {
-        // Bronco trail-sight hood handles near front corners
         val trailSightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(30, 36, 46)
             style = Paint.Style.STROKE
@@ -580,7 +865,6 @@ object MachEVehicleDrawable {
         canvas.drawLine(w * 0.29f, h * 0.235f, w * 0.29f, h * 0.295f, trailSightPaint)
         canvas.drawLine(w * 0.71f, h * 0.235f, w * 0.71f, h * 0.295f, trailSightPaint)
 
-        // Upright boxy windshield
         val windshield = Path().apply {
             moveTo(w * 0.30f, h * 0.37f)
             lineTo(w * 0.70f, h * 0.37f)
@@ -590,7 +874,6 @@ object MachEVehicleDrawable {
         }
         drawTintedGlassCanopy(canvas, windshield, w, h, cx, size, h * 0.37f, h * 0.46f, drawGlare = true)
 
-        // Molded-in-color charcoal modular hardtop roof panels
         val hardtopPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(34, 41, 52)
             style = Paint.Style.FILL
@@ -598,7 +881,6 @@ object MachEVehicleDrawable {
         val hardtopRect = RectF(w * 0.305f, h * 0.47f, w * 0.695f, h * 0.855f)
         canvas.drawRoundRect(hardtopRect, size * 0.025f, size * 0.025f, hardtopPaint)
 
-        // Modular roof panel seam lines
         val seamPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(145, 148, 163, 184)
             style = Paint.Style.STROKE
@@ -608,90 +890,8 @@ object MachEVehicleDrawable {
         canvas.drawLine(cx, h * 0.475f, cx, h * 0.61f, seamPaint)
         canvas.drawRoundRect(hardtopRect, size * 0.025f, size * 0.025f, seamPaint)
 
-        // Signature Bronco round + horizontal bar LED headlights
         drawNoseHeadlights(canvas, w, h, size, headlightsOn, leftX1 = 0.295f, leftX2 = 0.39f, y1 = 0.21f, y2 = 0.21f)
         drawCrimsonTaillights(canvas, w, h, size, leftX1 = 0.275f, leftX2 = 0.34f, y1 = 0.875f, y2 = 0.875f)
-    }
-
-    private fun drawFlexDetails(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        cx: Float,
-        size: Int,
-        paintColor: VehiclePaintColor,
-        headlightsOn: Boolean
-    ) {
-        // Signature Ford Flex upright wide windshield
-        val windshield = Path().apply {
-            moveTo(w * 0.29f, h * 0.31f)
-            quadTo(cx, h * 0.295f, w * 0.71f, h * 0.31f)
-            lineTo(w * 0.70f, h * 0.415f)
-            quadTo(cx, h * 0.405f, w * 0.30f, h * 0.415f)
-            close()
-        }
-        // Steep squared-off rear liftgate glass
-        val rearGlass = Path().apply {
-            moveTo(w * 0.305f, h * 0.845f)
-            lineTo(w * 0.695f, h * 0.845f)
-            lineTo(w * 0.705f, h * 0.90f)
-            lineTo(w * 0.295f, h * 0.90f)
-            close()
-        }
-        drawTintedGlassCanopy(canvas, windshield, w, h, cx, size, h * 0.295f, h * 0.415f, drawGlare = true)
-        drawTintedGlassCanopy(canvas, rearGlass, w, h, cx, size, h * 0.845f, h * 0.90f, drawGlare = false)
-
-        // Ford Flex signature flat contrasting roof panel with multi-panel Vista Roof glass
-        val roofRect = RectF(w * 0.305f, h * 0.425f, w * 0.695f, h * 0.835f)
-        val roofBasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (paintColor.isLightPaint) Color.rgb(30, 41, 59) else Color.argb(190, 226, 232, 240)
-            style = Paint.Style.STROKE
-            strokeWidth = (size * 0.014f).coerceAtLeast(1.1f)
-        }
-        canvas.drawRoundRect(roofRect, size * 0.018f, size * 0.018f, roofBasePaint)
-
-        // Multi-panel Vista Roof skylights (front moonroof + dual middle + rear skylight)
-        val vistaGlassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(225, 15, 25, 44)
-            style = Paint.Style.FILL
-        }
-        val vistaTrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(115, 148, 163, 184)
-            style = Paint.Style.STROKE
-            strokeWidth = (size * 0.010f).coerceAtLeast(0.9f)
-        }
-        val frontSkylight = RectF(w * 0.355f, h * 0.448f, w * 0.645f, h * 0.56f)
-        val midLeftSkylight = RectF(w * 0.355f, h * 0.585f, w * 0.485f, h * 0.705f)
-        val midRightSkylight = RectF(w * 0.515f, h * 0.585f, w * 0.645f, h * 0.705f)
-        val rearSkylight = RectF(w * 0.355f, h * 0.73f, w * 0.645f, h * 0.812f)
-        listOf(frontSkylight, midLeftSkylight, midRightSkylight, rearSkylight).forEach { pane ->
-            canvas.drawRoundRect(pane, size * 0.014f, size * 0.014f, vistaGlassPaint)
-            canvas.drawRoundRect(pane, size * 0.014f, size * 0.014f, vistaTrimPaint)
-        }
-
-        // Signature Flex longitudinal roof rails & subtle side flank character grooves
-        val railPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (paintColor.isLightPaint) Color.rgb(71, 85, 105) else Color.rgb(203, 213, 225)
-            style = Paint.Style.STROKE
-            strokeWidth = (size * 0.020f).coerceAtLeast(1.4f)
-            strokeCap = Paint.Cap.ROUND
-        }
-        canvas.drawLine(w * 0.315f, h * 0.435f, w * 0.315f, h * 0.825f, railPaint)
-        canvas.drawLine(w * 0.685f, h * 0.435f, w * 0.685f, h * 0.825f, railPaint)
-
-        // Subtle hood character ribs + horizontal bar grille cue
-        val groovePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (paintColor.isLightPaint) Color.argb(95, 51, 65, 85) else Color.argb(120, 148, 197, 253)
-            style = Paint.Style.STROKE
-            strokeWidth = (size * 0.012f).coerceAtLeast(1f)
-            strokeCap = Paint.Cap.ROUND
-        }
-        canvas.drawLine(w * 0.34f, h * 0.195f, w * 0.33f, h * 0.30f, groovePaint)
-        canvas.drawLine(w * 0.66f, h * 0.195f, w * 0.67f, h * 0.30f, groovePaint)
-
-        // Distinctive wide rectangular Flex nose headlights & squared rear taillights
-        drawNoseHeadlights(canvas, w, h, size, headlightsOn, leftX1 = 0.275f, leftX2 = 0.395f, y1 = 0.168f, y2 = 0.168f)
-        drawCrimsonTaillights(canvas, w, h, size, leftX1 = 0.275f, leftX2 = 0.385f, y1 = 0.916f, y2 = 0.916f)
     }
 
     private fun drawTintedGlassCanopy(
@@ -730,7 +930,12 @@ object MachEVehicleDrawable {
                 style = Paint.Style.FILL
             }
             canvas.drawRect(
-                RectF(w * 0.30f, gradStartY + (gradEndY - gradStartY) * 0.08f, w * 0.70f, gradStartY + (gradEndY - gradStartY) * 0.24f),
+                RectF(
+                    w * 0.30f,
+                    gradStartY + (gradEndY - gradStartY) * 0.08f,
+                    w * 0.70f,
+                    gradStartY + (gradEndY - gradStartY) * 0.24f
+                ),
                 glarePaint
             )
             canvas.restore()
@@ -742,28 +947,6 @@ object MachEVehicleDrawable {
             strokeWidth = (size * 0.012f).coerceAtLeast(1f)
         }
         canvas.drawPath(glassPath, glassTrimPaint)
-    }
-
-    private fun drawRoofStripeAccents(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        stripeArgb: Int,
-        roofStartY: Float,
-        roofEndY: Float,
-        alpha: Int
-    ) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(
-                alpha.coerceIn(0, 255),
-                Color.red(stripeArgb),
-                Color.green(stripeArgb),
-                Color.blue(stripeArgb)
-            )
-            style = Paint.Style.FILL
-        }
-        canvas.drawRect(RectF(w * 0.425f, h * roofStartY, w * 0.482f, h * roofEndY), paint)
-        canvas.drawRect(RectF(w * 0.518f, h * roofStartY, w * 0.575f, h * roofEndY), paint)
     }
 
     private fun drawNoseHeadlights(
@@ -817,7 +1000,6 @@ object MachEVehicleDrawable {
         y2: Float
     ) {
         // Rear taillights remain illuminated in both Night and Daytime DRL modes
-        // (matching real-world Ford Mustang Mach-E DRL signature)
         val tailGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(175, 239, 68, 68)
             style = Paint.Style.STROKE
@@ -862,7 +1044,7 @@ object MachEVehicleDrawable {
             style = Paint.Style.FILL
         }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(245, 158, 11) // Subtle high-contrast amber border
+            color = Color.rgb(245, 158, 11)
             style = Paint.Style.STROKE
             strokeWidth = (size * 0.016f).coerceAtLeast(1.4f)
         }
@@ -898,7 +1080,6 @@ object MachEVehicleDrawable {
     private fun buildMustangCoupeBodyPath(w: Float, h: Float): Path {
         val cx = w * 0.5f
         return Path().apply {
-            // Sleeker, slightly longer hood & sharper coupe shoulders
             moveTo(cx, h * 0.15f)
             cubicTo(w * 0.60f, h * 0.15f, w * 0.685f, h * 0.175f, w * 0.71f, h * 0.255f)
             cubicTo(w * 0.722f, h * 0.41f, w * 0.715f, h * 0.57f, w * 0.732f, h * 0.70f)
@@ -914,7 +1095,6 @@ object MachEVehicleDrawable {
     private fun buildExplorerBodyPath(w: Float, h: Float): Path {
         val cx = w * 0.5f
         return Path().apply {
-            // Full-size 3-row SUV: broader squared shoulders, longer straight flanks
             moveTo(cx, h * 0.155f)
             cubicTo(w * 0.635f, h * 0.155f, w * 0.735f, h * 0.18f, w * 0.755f, h * 0.25f)
             lineTo(w * 0.76f, h * 0.825f)
@@ -928,7 +1108,6 @@ object MachEVehicleDrawable {
     }
 
     private fun buildBroncoBodyPath(w: Float, h: Float): Path {
-        // Boxy off-road 4x4 silhouette with flared squared fenders
         val rect = RectF(w * 0.245f, h * 0.185f, w * 0.755f, h * 0.895f)
         return Path().apply {
             addRoundRect(rect, w * 0.085f, h * 0.055f, Path.Direction.CW)
@@ -936,7 +1115,6 @@ object MachEVehicleDrawable {
     }
 
     private fun buildFlexBodyPath(w: Float, h: Float): Path {
-        // Distinctive elongated, flat-roof squared-off full-size wagon/crossover silhouette
         val rect = RectF(w * 0.238f, h * 0.145f, w * 0.762f, h * 0.932f)
         return Path().apply {
             addRoundRect(rect, w * 0.068f, h * 0.042f, Path.Direction.CW)

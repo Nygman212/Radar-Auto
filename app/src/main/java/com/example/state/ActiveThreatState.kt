@@ -126,7 +126,10 @@ data class ActiveThreatItem(
     val radarMaxBars: Int = 8,
     val radarDirection: RadarDirection? = null,
     val radarGunFamily: String? = null,
-    val mutedRemainingSeconds: Int = 0
+    val mutedRemainingSeconds: Int = 0,
+    val isInstantOnHit: Boolean = false,
+    val isGhostTail: Boolean = false,
+    val ghostTailRemainingSec: Int = 0
 )
 
 /**
@@ -231,12 +234,21 @@ object ActiveThreatResolver {
                 RadarDirection.UNKNOWN -> null
             }
             val mutedSec = mutedRemainingProvider(activeRadar.id, true)
-            val isRadarSilent = activeRadar.isMuted || mutedSec > 0 ||
-                LowLevelAlertPolicy.isSilentRadarAlert(activeRadar, settings)
+            val isRadarSilent = activeRadar.isGhostTail || activeRadar.isMuted || mutedSec > 0 ||
+                LowLevelAlertPolicy.isSilentRadarAlert(
+                    alert = activeRadar,
+                    settings = settings,
+                    isInstantOn = activeRadar.isInstantOnHit
+                )
+            val maxBars = activeRadar.maxBars.coerceAtLeast(1)
             val contextSubtitle = buildList {
+                if (activeRadar.isGhostTail) add("IO Hold")
                 if (dirLabel != null) add(dirLabel)
                 if (!gunFamily.isNullOrBlank()) add(gunFamily)
-                if (activeRadar.signalBars > 0) add("Signal ${activeRadar.signalBars}/8")
+                if (activeRadar.signalBars > 0) {
+                    val label = if (activeRadar.isGhostTail) "Peak" else "Signal"
+                    add("$label ${activeRadar.signalBars}/$maxBars")
+                }
                 if (activeRadar.isCorrelatedThreat) add("Confirmed Threat")
             }.joinToString(" • ").ifBlank { "Uniden R8 Active" }
 
@@ -262,7 +274,9 @@ object ActiveThreatResolver {
                     formattedDistance = null,
                     isRadar = true,
                     isSilent = isRadarSilent,
-                    isCritical = activeRadar.isCorrelatedThreat ||
+                    isCritical = activeRadar.isGhostTail ||
+                        activeRadar.isInstantOnHit ||
+                        activeRadar.isCorrelatedThreat ||
                         activeRadar.band == RadarBand.LASER ||
                         activeRadar.band == RadarBand.KA ||
                         activeRadar.signalBars >= 5,
@@ -270,10 +284,13 @@ object ActiveThreatResolver {
                     radarBand = activeRadar.band,
                     radarFrequencyGhz = activeRadar.frequencyGhz,
                     radarSignalBars = activeRadar.signalBars,
-                    radarMaxBars = 8,
+                    radarMaxBars = maxBars,
                     radarDirection = activeRadar.direction,
                     radarGunFamily = gunFamily,
-                    mutedRemainingSeconds = mutedSec
+                    mutedRemainingSeconds = mutedSec,
+                    isInstantOnHit = activeRadar.isInstantOnHit,
+                    isGhostTail = activeRadar.isGhostTail,
+                    ghostTailRemainingSec = activeRadar.ghostTailRemainingSec
                 )
             )
         }

@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.SystemClock
 import android.util.LruCache
 import com.example.state.AlertEncounter
 import com.example.state.SabreHistoricalAlert
@@ -12,7 +13,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Overlay
@@ -47,12 +50,13 @@ enum class HeatmapColorScheme {
  * High-performance OpenMaps/osmdroid Gaussian density heatmap renderer generating
  * 256x256 PNG/ARGB tiles in memory without any external API keys or disk storage permissions.
  *
- * Optimizations:
+ * Persistence & Performance guarantees:
  * 1. Encounters / historical SABRE alerts are pre-projected to Web Mercator world fractions
  *    and sorted by `wx` once per dataset update, allowing `O(log N + K)` binary-search spatial slicing.
- * 2. Symmetric 2D Gaussian kernels are precomputed per discrete tile zoom radius (18, 24, 30 px).
- * 3. Direct 1024-entry raw-density-to-ARGB LUT eliminates inner-loop `exp()`/`pow()`.
- * 4. [ThreadLocal] scratch buffers reuse `FloatArray`, `IntArray`, and [ByteArrayOutputStream].
+ * 2. Zero minZoom/maxZoom drop-off or zoom-based opacity/radius fade-out: uses a consistent
+ *    30px Gaussian kernel across all valid Mercator zoom levels (`0..22`).
+ * 3. Last-known-good state preservation: transient empty refreshes never wipe active heatmap data.
+ * 4. Live telemetry ticks append to retained historical datasets rather than overwriting history.
  */
 class RadarHeatmapTileProvider(
     initialEncounters: List<AlertEncounter> = emptyList(),
@@ -79,6 +83,12 @@ class RadarHeatmapTileProvider(
         }
     }
 
+    private val dataLock = Any()
+    private val historicalEncounters = LinkedHashMap<String, AlertEncounter>()
+    private val liveAppendedEncounters = LinkedHashMap<String, AlertEncounter>()
+    private val historicalSabreAlerts = LinkedHashMap<String, SabreHistoricalAlert>()
+    private val liveAppendedSabreAlerts = LinkedHashMap<String, SabreHistoricalAlert>()
+
     @Volatile
     private var projectedPoints: Array<ProjectedHeatPoint> = projectAndSort(initialEncounters)
 
@@ -87,6 +97,19 @@ class RadarHeatmapTileProvider(
 
     @Volatile
     private var lastInputCount: Int = initialEncounters.size
+
+    init {
+        initialEncounters.forEach { enc ->
+            if (!enc.isBsmFlagged && !enc.isMovingFollowSource) {
+                historicalEncounters[enc.id] = enc
+            }
+        }
+    }
+
+    val pointCount: Int
+        get() = projectedPoints.size
+
+    fun hasData(): Boolean = projectedPoints.isNotEmpty()
 
     companion object {
         val NO_TILE: HeatmapTileData? = null
@@ -97,8 +120,11 @@ class RadarHeatmapTileProvider(
         private const val MAX_TRACKED_RAW_DENSITY = 5.0f
         private const val RAW_TO_LUT_SCALE = (RAW_LUT_SIZE - 1).toFloat() / MAX_TRACKED_RAW_DENSITY
         private const val REFERENCE_PEAK_DENSITY = 2.8f
+        private const val MIN_TILE_ZOOM = 0
+        private const val MAX_TILE_ZOOM = 22
+        internal const val PERSISTENT_KERNEL_RADIUS_PX = 30
 
-        private val DISCRETE_RADII = intArrayOf(18, 24, 30)
+        private val DISCRETE_RADII = intArrayOf(PERSISTENT_KERNEL_RADIUS_PX)
 
         private val KERNELS_BY_RADIUS: Map<Int, FloatArray> = DISCRETE_RADII.associateWith { radius ->
             val diameter = radius * 2 + 1
@@ -247,9 +273,11 @@ class RadarHeatmapTileProvider(
 
         private fun projectSabreAndSort(alerts: List<SabreHistoricalAlert>): Array<ProjectedHeatPoint> {
             if (alerts.isEmpty()) return emptyArray()
+            val seenIds = HashSet<String>(alerts.size)
             val projected = ArrayList<ProjectedHeatPoint>(alerts.size)
             for (i in alerts.indices) {
                 val alert = alerts[i]
+                if (!seenIds.add(alert.id)) continue
                 if (!alert.lat.isFinite() || !alert.lng.isFinite() ||
                     alert.lat !in -90.0..90.0 || alert.lng !in -180.0..180.0
                 ) {
@@ -333,26 +361,190 @@ class RadarHeatmapTileProvider(
         }
     }
 
-    fun updateEncounters(updated: List<AlertEncounter>): Boolean {
-        val newSig = computeSignature(updated)
-        if (newSig == lastDatasetSignature && updated.size == lastInputCount) {
-            return false
+    /**
+     * Updates the historical radar encounter dataset while preserving last-known-good state
+     * when [updated] is empty (unless [allowClear] is explicitly true) and merging any live
+     * telemetry encounters that were appended prior to Room persistence.
+     */
+    fun updateEncounters(updated: List<AlertEncounter>, allowClear: Boolean = false): Boolean =
+        synchronized(dataLock) {
+            if (updated.isEmpty()) {
+                if (!allowClear && (projectedPoints.isNotEmpty() || historicalEncounters.isNotEmpty() || liveAppendedEncounters.isNotEmpty())) {
+                    return false
+                }
+                val hadData = projectedPoints.isNotEmpty()
+                historicalEncounters.clear()
+                liveAppendedEncounters.clear()
+                projectedPoints = emptyArray()
+                lastDatasetSignature = 0
+                lastInputCount = 0
+                return hadData
+            }
+
+            historicalEncounters.clear()
+            for (i in updated.indices) {
+                val enc = updated[i]
+                historicalEncounters[enc.id] = enc
+                liveAppendedEncounters.remove(enc.id)
+            }
+            val merged = buildMergedEncountersLocked()
+            val newSig = computeSignature(merged)
+            if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
+                return false
+            }
+            val nextProjected = projectAndSort(merged)
+            if (nextProjected.isEmpty() && !allowClear && projectedPoints.isNotEmpty()) {
+                return false
+            }
+            projectedPoints = nextProjected
+            lastDatasetSignature = newSig
+            lastInputCount = merged.size
+            true
         }
-        projectedPoints = projectAndSort(updated)
-        lastDatasetSignature = newSig
-        lastInputCount = updated.size
-        return true
+
+    /**
+     * Appends live Uniden R8 telemetry encounters onto the retained historical dataset without
+     * overwriting or dropping previously loaded Room history.
+     */
+    fun appendLiveEncounters(live: List<AlertEncounter>): Boolean =
+        synchronized(dataLock) {
+            if (live.isEmpty()) return false
+            var anyAdded = false
+            for (i in live.indices) {
+                val enc = live[i]
+                if (enc.isBsmFlagged || enc.isMovingFollowSource) continue
+                if (!enc.lat.isFinite() || !enc.lng.isFinite() ||
+                    enc.lat !in -90.0..90.0 || enc.lng !in -180.0..180.0
+                ) {
+                    continue
+                }
+                val prev = liveAppendedEncounters[enc.id] ?: historicalEncounters[enc.id]
+                if (prev != enc) {
+                    liveAppendedEncounters[enc.id] = enc
+                    anyAdded = true
+                }
+            }
+            if (!anyAdded) return false
+            // Cap in-memory live delta buffer so long drives stay bounded
+            while (liveAppendedEncounters.size > 256) {
+                val oldestKey = liveAppendedEncounters.keys.firstOrNull() ?: break
+                liveAppendedEncounters.remove(oldestKey)
+            }
+            val merged = buildMergedEncountersLocked()
+            val newSig = computeSignature(merged)
+            if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
+                return false
+            }
+            projectedPoints = projectAndSort(merged)
+            lastDatasetSignature = newSig
+            lastInputCount = merged.size
+            true
+        }
+
+    /**
+     * Updates the historical WzSabre alert dataset while preserving last-known-good state
+     * when [updated] is empty (unless [allowClear] is explicitly true) and merging any live
+     * SABRE alerts appended prior to Room persistence.
+     */
+    fun updateSabreAlerts(updated: List<SabreHistoricalAlert>, allowClear: Boolean = false): Boolean =
+        synchronized(dataLock) {
+            if (updated.isEmpty()) {
+                if (!allowClear && (projectedPoints.isNotEmpty() || historicalSabreAlerts.isNotEmpty() || liveAppendedSabreAlerts.isNotEmpty())) {
+                    return false
+                }
+                val hadData = projectedPoints.isNotEmpty()
+                historicalSabreAlerts.clear()
+                liveAppendedSabreAlerts.clear()
+                projectedPoints = emptyArray()
+                lastDatasetSignature = 0
+                lastInputCount = 0
+                return hadData
+            }
+
+            historicalSabreAlerts.clear()
+            for (i in updated.indices) {
+                val alert = updated[i]
+                historicalSabreAlerts[alert.id] = alert
+                liveAppendedSabreAlerts.remove(alert.id)
+            }
+            val merged = buildMergedSabreLocked()
+            val newSig = computeSabreSignature(merged)
+            if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
+                return false
+            }
+            val nextProjected = projectSabreAndSort(merged)
+            if (nextProjected.isEmpty() && !allowClear && projectedPoints.isNotEmpty()) {
+                return false
+            }
+            projectedPoints = nextProjected
+            lastDatasetSignature = newSig
+            lastInputCount = merged.size
+            true
+        }
+
+    /**
+     * Appends live WzSabre trap alerts onto the retained historical dataset without overwriting
+     * or wiping previously loaded historical trap zones.
+     */
+    fun appendLiveSabreAlerts(live: List<SabreHistoricalAlert>): Boolean =
+        synchronized(dataLock) {
+            if (live.isEmpty()) return false
+            var anyAdded = false
+            for (i in live.indices) {
+                val alert = live[i]
+                if (!alert.lat.isFinite() || !alert.lng.isFinite() ||
+                    alert.lat !in -90.0..90.0 || alert.lng !in -180.0..180.0
+                ) {
+                    continue
+                }
+                val prev = liveAppendedSabreAlerts[alert.id] ?: historicalSabreAlerts[alert.id]
+                if (prev != alert) {
+                    liveAppendedSabreAlerts[alert.id] = alert
+                    anyAdded = true
+                }
+            }
+            if (!anyAdded) return false
+            while (liveAppendedSabreAlerts.size > 256) {
+                val oldestKey = liveAppendedSabreAlerts.keys.firstOrNull() ?: break
+                liveAppendedSabreAlerts.remove(oldestKey)
+            }
+            val merged = buildMergedSabreLocked()
+            val newSig = computeSabreSignature(merged)
+            if (newSig == lastDatasetSignature && merged.size == lastInputCount) {
+                return false
+            }
+            projectedPoints = projectSabreAndSort(merged)
+            lastDatasetSignature = newSig
+            lastInputCount = merged.size
+            true
+        }
+
+    fun clearData(): Boolean = synchronized(dataLock) {
+        val hadData = projectedPoints.isNotEmpty()
+        historicalEncounters.clear()
+        liveAppendedEncounters.clear()
+        historicalSabreAlerts.clear()
+        liveAppendedSabreAlerts.clear()
+        projectedPoints = emptyArray()
+        lastDatasetSignature = 0
+        lastInputCount = 0
+        hadData
     }
 
-    fun updateSabreAlerts(updated: List<SabreHistoricalAlert>): Boolean {
-        val newSig = computeSabreSignature(updated)
-        if (newSig == lastDatasetSignature && updated.size == lastInputCount) {
-            return false
-        }
-        projectedPoints = projectSabreAndSort(updated)
-        lastDatasetSignature = newSig
-        lastInputCount = updated.size
-        return true
+    private fun buildMergedEncountersLocked(): List<AlertEncounter> {
+        if (liveAppendedEncounters.isEmpty()) return ArrayList(historicalEncounters.values)
+        val combined = LinkedHashMap<String, AlertEncounter>(historicalEncounters.size + liveAppendedEncounters.size)
+        combined.putAll(historicalEncounters)
+        combined.putAll(liveAppendedEncounters)
+        return ArrayList(combined.values)
+    }
+
+    private fun buildMergedSabreLocked(): List<SabreHistoricalAlert> {
+        if (liveAppendedSabreAlerts.isEmpty()) return ArrayList(historicalSabreAlerts.values)
+        val combined = LinkedHashMap<String, SabreHistoricalAlert>(historicalSabreAlerts.size + liveAppendedSabreAlerts.size)
+        combined.putAll(historicalSabreAlerts)
+        combined.putAll(liveAppendedSabreAlerts)
+        return ArrayList(combined.values)
     }
 
     /**
@@ -379,7 +571,7 @@ class RadarHeatmapTileProvider(
 
     private fun rasterizeTileBitmap(x: Int, y: Int, zoom: Int): Bitmap? {
         val snapshot = projectedPoints
-        if (snapshot.isEmpty() || zoom < 3 || zoom > 20) {
+        if (snapshot.isEmpty() || zoom < MIN_TILE_ZOOM || zoom > MAX_TILE_ZOOM) {
             return null
         }
 
@@ -388,11 +580,8 @@ class RadarHeatmapTileProvider(
         val wrappedX = ((x % nInt) + nInt) % nInt
         val n = nInt.toDouble()
 
-        val radiusPx = when {
-            zoom <= 8 -> 18
-            zoom <= 12 -> 24
-            else -> 30
-        }
+        // Zero zoom-based fade-out or radius shrink: use full 30px Gaussian kernel at every zoom
+        val radiusPx = PERSISTENT_KERNEL_RADIUS_PX
         val kernel = KERNELS_BY_RADIUS.getValue(radiusPx)
         val diameter = radiusPx * 2 + 1
         val marginFrac = (radiusPx.toDouble() / TILE_SIZE.toDouble()) / n
@@ -484,22 +673,109 @@ class RadarHeatmapTileProvider(
 }
 
 /**
- * Custom hardware-friendly [Overlay] rendering in-memory heatmap PNG tiles directly onto an
- * osmdroid [MapView] canvas with LRU bitmap caching and background rasterization.
+ * Custom hardware-friendly [Overlay] rendering in-memory heatmap ARGB tiles directly onto an
+ * osmdroid [MapView] canvas with LRU bitmap caching, adaptive zoom step-down (never blanking
+ * above 48 tiles during >33 mph auto-zoom or rotated heading-up viewports), lifecycle-safe
+ * coroutine scope recovery across surface redraws, and throttled movement refreshes.
  */
 class HeatmapOsmdroidOverlay(
-    private val tileProvider: RadarHeatmapTileProvider
+    private val tileProvider: RadarHeatmapTileProvider,
+    val layerId: String = LAYER_ID_RADAR_RF
 ) : Overlay() {
 
-    private val renderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    companion object {
+        const val LAYER_ID_RADAR_RF = "radar_rf_heatmap_layer"
+        const val LAYER_ID_SABRE_TRAP = "sabre_trap_heatmap_layer"
+        const val MAX_TILES_PER_FRAME = 96
+        const val VIEWPORT_REFRESH_THROTTLE_MS = 350L
+
+        internal data class TileGridBounds(
+            val zoom: Int,
+            val minTx: Int,
+            val maxTx: Int,
+            val minTy: Int,
+            val maxTy: Int
+        ) {
+            val tileCount: Int get() = (maxTx - minTx + 1).coerceAtLeast(0) * (maxTy - minTy + 1).coerceAtLeast(0)
+        }
+
+        /**
+         * Resolves a bounded tile grid for any zoom level and viewport without ever aborting blank.
+         * When a rotated heading-up or zoomed-out highway (>33 mph) viewport spans more than
+         * [MAX_TILES_PER_FRAME] tiles at the raw zoom, steps `tileZoom` down until bounded.
+         */
+        internal fun resolveEffectiveTileGrid(rawZoom: Double, bbox: BoundingBox): TileGridBounds {
+            var zoom = rawZoom.roundToInt().coerceIn(0, 22)
+            while (true) {
+                val n = 1 shl zoom
+                val west = bbox.lonWest.coerceIn(-180.0, 180.0)
+                val east = bbox.lonEast.coerceIn(-180.0, 180.0)
+                val minTx: Int
+                val maxTx: Int
+                if (west <= east) {
+                    minTx = floor(((west + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+                    maxTx = floor(((east + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+                } else {
+                    // Viewport crosses antimeridian; draw full horizontal span at reduced zoom
+                    minTx = 0
+                    maxTx = n - 1
+                }
+                val minTy = latToTileYStatic(bbox.latNorth, n)
+                val maxTy = latToTileYStatic(bbox.latSouth, n)
+                val count = (maxTx - minTx + 1).coerceAtLeast(0) * (maxTy - minTy + 1).coerceAtLeast(0)
+                if (count <= MAX_TILES_PER_FRAME || zoom == 0) {
+                    return TileGridBounds(
+                        zoom = zoom,
+                        minTx = minTx,
+                        maxTx = maxTx,
+                        minTy = minTy,
+                        maxTy = maxTy
+                    )
+                }
+                zoom--
+            }
+        }
+
+        private fun latToTileYStatic(latDeg: Double, n: Int): Int {
+            val safeLat = latDeg.coerceIn(-85.0511, 85.0511)
+            val latRad = Math.toRadians(safeLat)
+            val raw = floor((1.0 - ln(kotlin.math.tan(latRad) + 1.0 / kotlin.math.cos(latRad)) / PI) / 2.0 * n).toInt()
+            return raw.coerceIn(0, n - 1)
+        }
+    }
+
+    private val scopeLock = Any()
+    @Volatile
+    private var renderScope: CoroutineScope = createRenderScope()
     private val generation = AtomicInteger(0)
-    private val bitmapCache = LruCache<String, Bitmap>(64)
+    private val bitmapCache = LruCache<String, Bitmap>(160)
     private val emptyKeys = Collections.synchronizedSet(HashSet<String>())
     private val inFlightKeys = Collections.synchronizedSet(HashSet<String>())
-    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 255 }
     private val nwPoint = android.graphics.Point()
     private val sePoint = android.graphics.Point()
+    private val srcRect = Rect()
     private val destRect = Rect()
+    @Volatile
+    private var lastThrottleRefreshAtMs: Long = Long.MIN_VALUE
+
+    private fun createRenderScope(): CoroutineScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    internal fun ensureRenderScope(): CoroutineScope {
+        val current = renderScope
+        if (current.isActive) return current
+        return synchronized(scopeLock) {
+            val recheck = renderScope
+            if (recheck.isActive) {
+                recheck
+            } else {
+                createRenderScope().also { renderScope = it }
+            }
+        }
+    }
+
+    fun hasDataset(): Boolean = tileProvider.hasData()
 
     fun invalidateTiles(mapView: MapView?) {
         generation.incrementAndGet()
@@ -509,66 +785,73 @@ class HeatmapOsmdroidOverlay(
         mapView?.postInvalidate()
     }
 
+    /**
+     * Throttles (never debounces or cancels) heatmap viewport/location redraws during continuous
+     * GPS movement so tile rasterization continues smoothly while moving without resetting timers.
+     */
+    fun notifyViewportOrLocationMoved(
+        mapView: MapView?,
+        nowMs: Long = SystemClock.elapsedRealtime()
+    ): Boolean {
+        if (!isEnabled || !tileProvider.hasData()) return false
+        val prev = lastThrottleRefreshAtMs
+        if (prev != Long.MIN_VALUE && nowMs - prev in 0 until VIEWPORT_REFRESH_THROTTLE_MS) {
+            return false
+        }
+        lastThrottleRefreshAtMs = nowMs
+        mapView?.postInvalidate()
+        return true
+    }
+
     override fun onDetach(mapView: MapView?) {
         bitmapCache.evictAll()
         emptyKeys.clear()
         inFlightKeys.clear()
-        renderScope.cancel()
+        synchronized(scopeLock) {
+            renderScope.cancel()
+        }
         super.onDetach(mapView)
     }
 
     override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
-        if (shadow || !isEnabled) return
-        val zoom = mapView.zoomLevelDouble.roundToInt().coerceIn(3, 19)
-        val n = 1 shl zoom
+        if (shadow || !isEnabled || !tileProvider.hasData()) return
         val bbox = mapView.boundingBox ?: return
-        val minTx = floor(((bbox.lonWest + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
-        val maxTx = floor(((bbox.lonEast + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
-        val minTy = latToTileY(bbox.latNorth, zoom, n)
-        val maxTy = latToTileY(bbox.latSouth, zoom, n)
-
-        // Guard against extreme low-zoom tile explosion
-        if ((maxTx - minTx + 1) * (maxTy - minTy + 1) > 48) return
-
+        val grid = resolveEffectiveTileGrid(mapView.zoomLevelDouble, bbox)
+        val zoom = grid.zoom
+        val n = 1 shl zoom
         val gen = generation.get()
         val projection = mapView.projection
+        val activeScope = ensureRenderScope()
 
-        for (ty in minTy..maxTy) {
+        for (ty in grid.minTy..grid.maxTy) {
             val latN = tileYToLat(ty, n)
             val latS = tileYToLat(ty + 1, n)
-            for (tx in minTx..maxTx) {
+            for (tx in grid.minTx..grid.maxTx) {
                 val key = "$gen:$zoom:$tx:$ty"
                 val cached = bitmapCache.get(key)
-                if (cached != null) {
-                    val lonW = tileXToLon(tx, n)
-                    val lonE = tileXToLon(tx + 1, n)
-                    projection.toPixels(GeoPoint(latN, lonW), nwPoint)
-                    projection.toPixels(GeoPoint(latS, lonE), sePoint)
-                    destRect.set(
-                        min(nwPoint.x, sePoint.x),
-                        min(nwPoint.y, sePoint.y),
-                        max(nwPoint.x, sePoint.x),
-                        max(nwPoint.y, sePoint.y)
-                    )
-                    if (!destRect.isEmpty) {
-                        canvas.drawBitmap(cached, null, destRect, bitmapPaint)
-                    }
-                } else if (!emptyKeys.contains(key) && inFlightKeys.add(key)) {
-                    renderScope.launch {
-                        try {
-                            val bmp = tileProvider.getTileBitmap(tx, ty, zoom)
-                            if (gen != generation.get()) {
-                                bmp?.recycle()
-                                return@launch
+                if (cached != null && !cached.isRecycled) {
+                    drawTileBitmap(canvas, projection, cached, null, latN, latS, tx, n)
+                } else {
+                    // Draw scaled parent tile seamlessly while exact zoom tile rasterizes in background
+                    drawParentFallbackIfCached(canvas, projection, gen, zoom, tx, ty, latN, latS, n)
+
+                    if (!emptyKeys.contains(key) && inFlightKeys.add(key)) {
+                        activeScope.launch {
+                            try {
+                                val bmp = tileProvider.getTileBitmap(tx, ty, zoom)
+                                if (gen != generation.get()) {
+                                    bmp?.recycle()
+                                    return@launch
+                                }
+                                if (bmp == null) {
+                                    emptyKeys.add(key)
+                                } else {
+                                    bitmapCache.put(key, bmp)
+                                    mapView.postInvalidate()
+                                }
+                            } finally {
+                                inFlightKeys.remove(key)
                             }
-                            if (bmp == null) {
-                                emptyKeys.add(key)
-                            } else {
-                                bitmapCache.put(key, bmp)
-                                mapView.postInvalidate()
-                            }
-                        } finally {
-                            inFlightKeys.remove(key)
                         }
                     }
                 }
@@ -576,11 +859,58 @@ class HeatmapOsmdroidOverlay(
         }
     }
 
-    private fun latToTileY(latDeg: Double, zoom: Int, n: Int): Int {
-        val safeLat = latDeg.coerceIn(-85.0511, 85.0511)
-        val latRad = Math.toRadians(safeLat)
-        val raw = floor((1.0 - ln(kotlin.math.tan(latRad) + 1.0 / kotlin.math.cos(latRad)) / PI) / 2.0 * n).toInt()
-        return raw.coerceIn(0, n - 1)
+    private fun drawParentFallbackIfCached(
+        canvas: Canvas,
+        projection: org.osmdroid.views.Projection,
+        gen: Int,
+        zoom: Int,
+        tx: Int,
+        ty: Int,
+        latN: Double,
+        latS: Double,
+        n: Int
+    ) {
+        for (delta in 1..2) {
+            val parentZoom = zoom - delta
+            if (parentZoom < 0) break
+            val ptx = tx shr delta
+            val pty = ty shr delta
+            val parentBmp = bitmapCache.get("$gen:$parentZoom:$ptx:$pty") ?: continue
+            if (parentBmp.isRecycled) continue
+            val subDiv = 1 shl delta
+            val subW = parentBmp.width / subDiv
+            val subH = parentBmp.height / subDiv
+            val subX = (tx and (subDiv - 1)) * subW
+            val subY = (ty and (subDiv - 1)) * subH
+            srcRect.set(subX, subY, subX + subW, subY + subH)
+            drawTileBitmap(canvas, projection, parentBmp, srcRect, latN, latS, tx, n)
+            return
+        }
+    }
+
+    private fun drawTileBitmap(
+        canvas: Canvas,
+        projection: org.osmdroid.views.Projection,
+        bitmap: Bitmap,
+        sourceRect: Rect?,
+        latN: Double,
+        latS: Double,
+        tx: Int,
+        n: Int
+    ) {
+        val lonW = tileXToLon(tx, n)
+        val lonE = tileXToLon(tx + 1, n)
+        projection.toPixels(GeoPoint(latN, lonW), nwPoint)
+        projection.toPixels(GeoPoint(latS, lonE), sePoint)
+        destRect.set(
+            min(nwPoint.x, sePoint.x),
+            min(nwPoint.y, sePoint.y),
+            max(nwPoint.x, sePoint.x),
+            max(nwPoint.y, sePoint.y)
+        )
+        if (!destRect.isEmpty) {
+            canvas.drawBitmap(bitmap, sourceRect, destRect, bitmapPaint)
+        }
     }
 
     private fun tileXToLon(x: Int, n: Int): Double = (x.toDouble() / n.toDouble()) * 360.0 - 180.0

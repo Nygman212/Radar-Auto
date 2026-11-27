@@ -60,7 +60,7 @@ import com.example.ui.theme.RadarTheme
  * collection (activity logs, speed limits, polling stats, lockouts) to focused section composables
  * in [SettingsNavigationSection.kt], [SettingsAudioVoiceSection.kt], and [SettingsRadarSection.kt].
  *
- * Uses a balanced 1.15fr / 0.85fr 2-column grid on Expanded screens (>= 600dp) and reflows cleanly
+ * Uses an even 50/50 2-column grid on Expanded screens (>= 600dp) and reflows cleanly
  * into a single-column vertical stack on Compact screens (< 600dp).
  */
 @Composable
@@ -76,6 +76,7 @@ fun SettingsScreen(
     val vehicleProfilesMap by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
+    val ambientWeather by viewModel.ambientWeather.collectAsStateWithLifecycle()
 
     var editingProfileId by remember { mutableStateOf(activeVehicleProfile.id) }
     LaunchedEffect(activeVehicleProfile.id) {
@@ -165,8 +166,15 @@ fun SettingsScreen(
                 allProfiles = orderedProfiles,
                 activeProfileId = activeVehicleProfile.id,
                 connectedIdentity = connectedVehicleIdentity,
+                ambientWeather = ambientWeather,
                 onSelectProfileToEdit = { selectedId -> editingProfileId = selectedId },
-                onSaveVehicleProfile = { viewModel.saveVehicleProfile(it) }
+                onSaveVehicleProfile = { viewModel.saveVehicleProfile(it) },
+                onDeleteVehicleProfile = { deletedId ->
+                    viewModel.deleteVehicleProfile(deletedId)
+                    if (editingProfileId == deletedId) {
+                        editingProfileId = com.example.state.VehicleProfile.DEFAULT_STANDALONE_ID
+                    }
+                }
             )
         }
 
@@ -264,7 +272,7 @@ fun SettingsScreen(
         ) {
             LazyColumn(
                 modifier = Modifier
-                    .weight(1.15f)
+                    .weight(1f)
                     .fillMaxHeight()
                     .testTag("settings_expanded_left_pane"),
                 contentPadding = PaddingValues(bottom = 28.dp),
@@ -273,7 +281,7 @@ fun SettingsScreen(
             )
             LazyColumn(
                 modifier = Modifier
-                    .weight(0.85f)
+                    .weight(1f)
                     .fillMaxHeight()
                     .testTag("settings_expanded_right_pane"),
                 contentPadding = PaddingValues(bottom = 28.dp),
@@ -313,12 +321,25 @@ internal fun SliderSettingRow(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.textPrimary,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            )
             Text(
                 text = valueFormatter(localValue),
                 fontFamily = MonoFontFamily,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                color = colors.accent
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = colors.accent,
+                maxLines = 1,
+                softWrap = false,
+                modifier = if (testTag != null) Modifier.testTag("${testTag}_value") else Modifier
             )
         }
         Slider(

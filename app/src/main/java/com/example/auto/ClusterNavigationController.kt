@@ -29,6 +29,7 @@ import com.example.state.LaneGuidanceOption
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
 import com.example.state.NextNavStepPreview
+import com.example.state.OpenRoutePlan
 import com.example.state.RouteDestination
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
@@ -353,13 +354,14 @@ class ClusterNavigationController(
         }
 
         /**
-         * Formats a distance in meters to Android Auto's [Distance] (feet under 0.2 mi,
-         * tenths of a mile above 0.2 mi).
+         * Formats a distance in meters to Android Auto's [Distance] in Imperial units
+         * (`UNIT_FEET` under 0.2 mi, `UNIT_MILES_P1` at or above 0.2 mi).
          */
         fun buildCarDistance(meters: Int): Distance {
             val safeMeters = meters.coerceAtLeast(0).toDouble()
             return if (safeMeters < SHORT_DISTANCE_FEET_THRESHOLD_METERS) {
-                val feet = (safeMeters / METERS_PER_FOOT).roundToInt().coerceAtLeast(0)
+                val rawFeet = (safeMeters / METERS_PER_FOOT).roundToInt()
+                val feet = if (safeMeters > 0.0) max(10, rawFeet) else 0
                 Distance.create(feet.toDouble(), Distance.UNIT_FEET)
             } else {
                 val miles = safeMeters / METERS_PER_MILE
@@ -369,25 +371,124 @@ class ClusterNavigationController(
         }
 
         /**
+         * Resolves a complete [NavStepPreview] backed by [activeRoutePlan] when live step telemetry
+         * is momentarily empty or zero-initialized right after route start so Ford SYNC 3 / Flex
+         * instrument clusters receive real Imperial distances instead of `0.00 km`.
+         */
+        internal fun resolveEffectiveStep(
+            step: NavStepPreview?,
+            activeRoutePlan: OpenRoutePlan?,
+            destination: RouteDestination
+        ): NavStepPreview? {
+            if (step == null) {
+                val plan = activeRoutePlan ?: return null
+                val totalMeters = plan.totalDistanceMeters.coerceAtLeast(0)
+                val totalSeconds = plan.totalDurationSeconds.coerceAtLeast(0)
+                if (totalMeters <= 0 && totalSeconds <= 0) return null
+                val firstStep = plan.steps.firstOrNull {
+                    it.distanceMeters > 0 || it.instruction.isNotBlank() || it.roadName.isNotBlank()
+                }
+                val nextStep = plan.steps.drop(1).firstOrNull {
+                    it.instruction.isNotBlank() || it.roadName.isNotBlank()
+                }
+                val stepMeters = firstStep?.distanceMeters
+                    ?.takeIf { it > 0 }
+                    ?: firstStep?.routeOffsetMeters?.takeIf { it > 0 }
+                    ?: totalMeters
+                val road = firstStep?.roadName?.trim().orEmpty()
+                    .ifBlank { plan.routeSummary.trim() }
+                val cue = firstStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
+                    ?: if (road.isNotEmpty()) "Continue on $road" else "Continue to ${destination.name.ifBlank { "Destination" }}"
+                val nextPreview = nextStep?.let { ns ->
+                    NextNavStepPreview(
+                        instruction = ns.instruction.ifBlank { ns.maneuverDirection.shortLabel },
+                        roadName = ns.roadName,
+                        distanceMeters = ns.distanceMeters.coerceAtLeast(100),
+                        maneuverDirection = ns.maneuverDirection,
+                        exitNumber = ns.exitNumber
+                    )
+                }
+                return NavStepPreview(
+                    instruction = cue,
+                    roadName = road,
+                    distanceMeters = stepMeters,
+                    remainingMeters = max(totalMeters, stepMeters),
+                    remainingSeconds = totalSeconds.coerceAtLeast(1),
+                    maneuverDirection = firstStep?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
+                    exitNumber = firstStep?.exitNumber,
+                    isHighwayRoad = firstStep?.isHighwayApproach ?: false,
+                    nextStep = nextPreview
+                )
+            }
+
+            if (activeRoutePlan == null || step.isRecalculating) return step
+
+            val fallbackTotalMeters = activeRoutePlan.totalDistanceMeters.coerceAtLeast(0)
+            val fallbackTotalSeconds = activeRoutePlan.totalDurationSeconds.coerceAtLeast(0)
+            val resolvedRemainingMeters = when {
+                step.remainingMeters > 0 -> max(step.remainingMeters, step.distanceMeters)
+                fallbackTotalMeters > 0 -> max(fallbackTotalMeters, step.distanceMeters)
+                else -> step.distanceMeters.coerceAtLeast(0)
+            }
+            val resolvedStepMeters = when {
+                step.distanceMeters > 0 -> step.distanceMeters
+                step.maneuverDirection == ManeuverDirection.ARRIVE -> resolvedRemainingMeters
+                else -> activeRoutePlan.steps.firstOrNull { it.distanceMeters > 0 }
+                    ?.distanceMeters
+                    ?.coerceAtMost(max(1, resolvedRemainingMeters))
+                    ?: resolvedRemainingMeters
+            }
+            val resolvedRemainingSeconds = when {
+                step.remainingSeconds > 0 -> step.remainingSeconds
+                fallbackTotalSeconds > 0 -> fallbackTotalSeconds
+                resolvedRemainingMeters > 0 -> (resolvedRemainingMeters / 13.4).roundToInt().coerceAtLeast(1)
+                else -> 0
+            }
+            val resolvedRoadName = step.roadName.trim().ifBlank {
+                activeRoutePlan.steps.firstOrNull { it.roadName.isNotBlank() }?.roadName?.trim().orEmpty()
+                    .ifBlank { activeRoutePlan.routeSummary.trim() }
+            }
+            val resolvedInstruction = step.instruction.trim().ifBlank {
+                activeRoutePlan.steps.firstOrNull { it.instruction.isNotBlank() }?.instruction?.trim()
+                    ?: if (resolvedRoadName.isNotEmpty()) "Continue on $resolvedRoadName" else step.maneuverDirection.shortLabel
+            }
+            return step.copy(
+                instruction = resolvedInstruction,
+                roadName = resolvedRoadName,
+                distanceMeters = resolvedStepMeters,
+                remainingMeters = max(resolvedRemainingMeters, resolvedStepMeters),
+                remainingSeconds = resolvedRemainingSeconds
+            )
+        }
+
+        /**
          * Builds a native Android Auto [Trip] payload containing destination + live destination
-         * [TravelEstimate] (remaining miles and ETA) and current road. When [includeManeuverStep]
-         * is true, also includes the upcoming maneuver [Step] and step [TravelEstimate]; when
-         * false (Smart Hybrid Gated between maneuver thresholds), omits the intermediate step so
-         * the cluster continues displaying and decrementing remaining distance to destination
-         * without cluttering the driver display with distant turn cards.
+         * [TravelEstimate] (remaining Imperial distance, remaining seconds, and arrival time) and
+         * current road. When [includeManeuverStep] is true, also includes the upcoming maneuver
+         * [Step] cue text and live Imperial step [TravelEstimate].
          */
         fun buildNativeTrip(
             destination: RouteDestination,
-            step: NavStepPreview,
+            step: NavStepPreview?,
             currentRoadName: String?,
             currentSpeedMps: Double,
             nowEpochMs: Long = System.currentTimeMillis(),
             timeZone: TimeZone = TimeZone.getDefault(),
-            includeManeuverStep: Boolean = true
+            includeManeuverStep: Boolean = true,
+            activeRoutePlan: OpenRoutePlan? = null
         ): Trip {
-            val safeStepMeters = step.distanceMeters.coerceAtLeast(0)
-            val safeRemainingMeters = max(step.remainingMeters, safeStepMeters).coerceAtLeast(0)
-            val safeRemainingSec = step.remainingSeconds.coerceAtLeast(0).toLong()
+            val effectiveStep = resolveEffectiveStep(step, activeRoutePlan, destination)
+                ?: NavStepPreview(
+                    instruction = "Continue to ${destination.name.ifBlank { "Destination" }}",
+                    roadName = currentRoadName.orEmpty(),
+                    distanceMeters = 0,
+                    remainingMeters = 0,
+                    remainingSeconds = 0,
+                    isRecalculating = true
+                )
+            val safeStepMeters = effectiveStep.distanceMeters.coerceAtLeast(0)
+            val safeRemainingMeters = max(effectiveStep.remainingMeters, safeStepMeters).coerceAtLeast(0)
+            val safeRemainingSec = effectiveStep.remainingSeconds.coerceAtLeast(0).toLong()
 
             val destArrival = DateTimeWithZone.create(nowEpochMs + safeRemainingSec * 1000L, timeZone)
 
@@ -404,10 +505,10 @@ class ClusterNavigationController(
                 .setRemainingTimeSeconds(safeRemainingSec)
                 .build()
 
-            val stepRoad = step.roadName.trim()
+            val stepRoad = effectiveStep.roadName.trim()
             val tripBuilder = Trip.Builder()
                 .addDestination(destBuilder.build(), destEstimate)
-                .setLoading(step.isRecalculating)
+                .setLoading(effectiveStep.isRecalculating)
 
             if (includeManeuverStep) {
                 val stepEtaSec = if (currentSpeedMps > 1.0) {
@@ -418,22 +519,22 @@ class ClusterNavigationController(
 
                 val stepArrival = DateTimeWithZone.create(nowEpochMs + stepEtaSec * 1000L, timeZone)
 
-                val maneuverType = mapManeuverType(step.maneuverDirection, step.exitNumber)
+                val maneuverType = mapManeuverType(effectiveStep.maneuverDirection, effectiveStep.exitNumber)
                 val maneuverBuilder = Maneuver.Builder(maneuverType)
-                    .setIcon(getOrCreateManeuverCarIcon(step.maneuverDirection))
+                    .setIcon(getOrCreateManeuverCarIcon(effectiveStep.maneuverDirection))
 
                 if (maneuverType == Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CCW) {
-                    val parsedExit = step.exitNumber?.filter { it.isDigit() }?.toIntOrNull()
+                    val parsedExit = effectiveStep.exitNumber?.filter { it.isDigit() }?.toIntOrNull()
                     if (parsedExit != null && parsedExit > 0) {
                         maneuverBuilder.setRoundaboutExitNumber(parsedExit)
                     }
                 }
 
                 val cueText = buildStepCueText(
-                    instruction = step.instruction,
+                    instruction = effectiveStep.instruction,
                     roadName = stepRoad,
-                    direction = step.maneuverDirection,
-                    exitNumber = step.exitNumber
+                    direction = effectiveStep.maneuverDirection,
+                    exitNumber = effectiveStep.exitNumber
                 )
 
                 val stepBuilder = Step.Builder(cueText)
@@ -444,10 +545,10 @@ class ClusterNavigationController(
                 }
 
                 // Attach lane guidance metadata + mandatory lanesImage when available
-                val carLanes = buildCarLanes(step.laneGuidance)
+                val carLanes = buildCarLanes(effectiveStep.laneGuidance)
                 if (carLanes.isNotEmpty()) {
                     carLanes.forEach { lane -> stepBuilder.addLane(lane) }
-                    stepBuilder.setLanesImage(getOrCreateLanesCarIcon(step.laneGuidance))
+                    stepBuilder.setLanesImage(getOrCreateLanesCarIcon(effectiveStep.laneGuidance))
                 }
 
                 val stepEstimate = TravelEstimate.Builder(
@@ -460,7 +561,7 @@ class ClusterNavigationController(
                 tripBuilder.addStep(stepBuilder.build(), stepEstimate)
 
                 // Attach secondary preview Step when available (SYNC 3 & SYNC 4A upcoming turn preview)
-                val preview = step.nextStep
+                val preview = effectiveStep.nextStep
                 if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
                     val previewDistMeters = preview.distanceMeters.coerceAtLeast(0)
                     val previewRoad = preview.roadName.trim()
@@ -505,6 +606,9 @@ class ClusterNavigationController(
 
             val activeRoad = currentRoadName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: stepRoad.takeIf { it.isNotEmpty() }
+                ?: activeRoutePlan?.steps?.firstOrNull { it.roadName.isNotBlank() }?.roadName?.trim()
+                ?: activeRoutePlan?.routeSummary?.trim()?.takeIf { it.isNotEmpty() }
+                ?: destination.name.trim().takeIf { it.isNotEmpty() }
             if (activeRoad != null) {
                 tripBuilder.setCurrentRoad(activeRoad)
             }
@@ -811,7 +915,8 @@ class ClusterNavigationController(
         nowEpochMs: Long = System.currentTimeMillis(),
         telemetryMode: ClusterTelemetryMode? = null,
         activeVehicleProfile: VehicleProfile? = null,
-        connectedVehicleIdentity: VehicleIdentity? = null
+        connectedVehicleIdentity: VehicleIdentity? = null,
+        activeRoutePlan: OpenRoutePlan? = null
     ) {
         if (isReleased) return
 
@@ -821,6 +926,12 @@ class ClusterNavigationController(
                 endClusterSessionInternal(reason = "external_nav_handoff")
             }
             return
+        }
+
+        val effectiveStep = if (destination != null && !isTripCompleted) {
+            resolveEffectiveStep(step, activeRoutePlan, destination)
+        } else {
+            step
         }
 
         val effectiveEmissionMode = if (telemetryMode != null) {
@@ -847,7 +958,7 @@ class ClusterNavigationController(
                 mode = gatingMode,
                 hasActiveDestination = destination != null,
                 isTripCompleted = isTripCompleted,
-                step = step,
+                step = effectiveStep,
                 currentSpeedMps = currentSpeedMps,
                 drivingEnvironmentMode = drivingEnvironmentMode,
                 highwayTriggerMeters = highwayAdvanceMiles.coerceIn(0.5f, 3.0f).toDouble() * 1609.344,
@@ -855,7 +966,7 @@ class ClusterNavigationController(
             )
         )
 
-        if (destination == null || step == null || isTripCompleted) {
+        if (destination == null || effectiveStep == null || isTripCompleted) {
             // Immediately clear any stale instrument-cluster / in-dash turn signal when no active maneuver exists
             if (isClusterNavigationActive || lastPushedStepIncluded == true) {
                 endClusterSessionInternal(reason = decision.triggerReason)
@@ -864,8 +975,8 @@ class ClusterNavigationController(
         }
 
         val includeManeuverStep = when (effectiveEmissionMode) {
-            EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> !step.isRecalculating
-            EffectiveClusterEmissionMode.GATED -> decision.shouldBeActive && !step.isRecalculating
+            EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> !effectiveStep.isRecalculating
+            EffectiveClusterEmissionMode.GATED -> decision.shouldBeActive && !effectiveStep.isRecalculating
         }
 
         // Transition: OFF -> ON for the active trip's cluster session
@@ -889,7 +1000,7 @@ class ClusterNavigationController(
             }
         }
 
-        val safeRemainingMeters = max(step.remainingMeters, step.distanceMeters).coerceAtLeast(0)
+        val safeRemainingMeters = max(effectiveStep.remainingMeters, effectiveStep.distanceMeters).coerceAtLeast(0)
 
         // Stream full-trip updates continuously at 1 Hz (or immediately on start, mode switch,
         // step visibility toggle, maneuver change, or noticeable distance shift)
@@ -897,7 +1008,7 @@ class ClusterNavigationController(
         val emissionModeChanged = lastEffectiveEmissionMode != effectiveEmissionMode
         val stepVisibilityChanged = lastPushedStepIncluded != includeManeuverStep
         val maneuverChanged = includeManeuverStep && decision.maneuverKey != lastPushedManeuverKey
-        val stepDistanceDelta = lastPushedDistanceMeters?.let { abs(it - step.distanceMeters) } ?: Int.MAX_VALUE
+        val stepDistanceDelta = lastPushedDistanceMeters?.let { abs(it - effectiveStep.distanceMeters) } ?: Int.MAX_VALUE
         val remainingDistanceDelta = lastPushedRemainingMeters?.let { abs(it - safeRemainingMeters) } ?: Int.MAX_VALUE
         val shouldPushTrip = justStarted ||
             forceUpdate ||
@@ -912,11 +1023,12 @@ class ClusterNavigationController(
 
         val trip = buildNativeTrip(
             destination = destination,
-            step = step,
+            step = effectiveStep,
             currentRoadName = currentRoadName,
             currentSpeedMps = currentSpeedMps,
             nowEpochMs = nowEpochMs,
-            includeManeuverStep = includeManeuverStep
+            includeManeuverStep = includeManeuverStep,
+            activeRoutePlan = activeRoutePlan
         )
 
         try {
@@ -927,7 +1039,7 @@ class ClusterNavigationController(
             }
             lastTripPushAtMs = nowEpochMs
             lastPushedManeuverKey = if (includeManeuverStep) decision.maneuverKey else null
-            lastPushedDistanceMeters = step.distanceMeters
+            lastPushedDistanceMeters = effectiveStep.distanceMeters
             lastPushedRemainingMeters = safeRemainingMeters
             lastPushedStepIncluded = includeManeuverStep
             lastEffectiveEmissionMode = effectiveEmissionMode
@@ -943,7 +1055,7 @@ class ClusterNavigationController(
                     navMgr.updateTrip(trip)
                     lastTripPushAtMs = nowEpochMs
                     lastPushedManeuverKey = if (includeManeuverStep) decision.maneuverKey else null
-                    lastPushedDistanceMeters = step.distanceMeters
+                    lastPushedDistanceMeters = effectiveStep.distanceMeters
                     lastPushedRemainingMeters = safeRemainingMeters
                     lastPushedStepIncluded = includeManeuverStep
                     lastEffectiveEmissionMode = effectiveEmissionMode

@@ -11,6 +11,7 @@ import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
+import com.example.uniden.SessionManager
 import java.util.UUID
 
 /**
@@ -99,6 +100,16 @@ class AlertEncounterTracker(
             return null
         }
 
+        // Synthetic GHOST_TAIL visual hold frames are not live RF reception; do not extend active RF duration.
+        if (alert.isGhostTail) {
+            active?.let { current ->
+                if (current.band == RadarBand.KA) {
+                    current.isInstantOn = true
+                }
+            }
+            return null
+        }
+
         lastActivityMs = nowMs
         val current = active
         val corroborated = hasNearbyPoliceSabre(location, sabreAlerts)
@@ -109,7 +120,9 @@ class AlertEncounterTracker(
             (nowMs - current.lastSeenAtMs) <= 6_000L
         ) {
             val dt = (nowMs - current.lastSeenAtMs).coerceAtLeast(1L)
-            if (RadarSignalIntelligence.isInstantOnJump(current.peakBars, alert.signalBars, dt)) {
+            if (alert.isInstantOnHit ||
+                RadarSignalIntelligence.isInstantOnJump(current.peakBars, alert.signalBars, dt)
+            ) {
                 current.isInstantOn = true
             }
             current.telemetryTickCount += 1
@@ -175,7 +188,7 @@ class AlertEncounterTracker(
             maxBars = alert.maxBars.coerceAtLeast(1),
             telemetryTickCount = 1,
             wasBsmFlagged = false,
-            isInstantOn = alert.signalBars >= 5 || alert.band == RadarBand.POP,
+            isInstantOn = alert.isInstantOnHit || alert.signalBars >= 5 || alert.band == RadarBand.POP,
             startDirection = alert.direction,
             endDirection = alert.direction,
             hadDirectionPassBy = false,
@@ -215,7 +228,11 @@ class AlertEncounterTracker(
         // Tier 1 BSM exclusion: never emit BSM-flagged sessions
         if (p.wasBsmFlagged) return null
 
-        val durationMs = (p.lastSeenAtMs - p.startedAtMs).coerceAtLeast(500L)
+        val rawActiveRfDurationMs = (p.lastSeenAtMs - p.startedAtMs).coerceAtLeast(0L)
+        val durationMs = rawActiveRfDurationMs.coerceAtLeast(500L)
+        if (p.band == RadarBand.KA && rawActiveRfDurationMs < SessionManager.IO_HIT_MAX_ACTIVE_RF_MS) {
+            p.isInstantOn = true
+        }
         val straightLineSpanMeters = AheadFilter.haversineMeters(
             LatLngPoint(p.startLat, p.startLng),
             LatLngPoint(p.endLat, p.endLng)

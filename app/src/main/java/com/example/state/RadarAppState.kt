@@ -64,6 +64,9 @@ object RadarAppState {
     private val _carHardwareModelInfo = MutableStateFlow<VehicleIdentity?>(null)
     val carHardwareModelInfo: StateFlow<VehicleIdentity?> = _carHardwareModelInfo.asStateFlow()
 
+    private val _ambientWeather = MutableStateFlow<AmbientWeatherSnapshot?>(null)
+    val ambientWeather: StateFlow<AmbientWeatherSnapshot?> = _ambientWeather.asStateFlow()
+
     private val _activeRadarAlert = MutableStateFlow<UnidenAlert?>(null)
     val activeRadarAlert: StateFlow<UnidenAlert?> = _activeRadarAlert.asStateFlow()
 
@@ -889,16 +892,30 @@ object RadarAppState {
         }
     }
 
+    fun updateAmbientWeather(snapshot: AmbientWeatherSnapshot?) {
+        _ambientWeather.value = snapshot
+    }
+
     fun applyActiveVehicleProfile(profile: VehicleProfile) {
-        val normalized = profile.copy(
-            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle)
-        )
+        val appearance = profile.toAvatarAppearance()
+        val normalized = profile.withAvatarAppearance(appearance)
         _activeVehicleProfile.value = normalized
         val cur = _settings.value
         val projected = cur.copy(
-            vehicleAvatarModel = normalized.avatarModel,
-            vehiclePaintColor = normalized.paintColor,
-            vehicleStripeStyle = normalized.effectiveStripeStyle,
+            vehicleAvatarModel = appearance.model,
+            vehiclePaintColor = appearance.paintColor,
+            vehicleStripeStyle = appearance.effectiveStripeStyle,
+            mustangBodyStyle = appearance.mustangBodyStyle,
+            convertibleSoftTopColor = appearance.convertibleSoftTopColor,
+            convertibleInteriorColor = appearance.convertibleInteriorColor,
+            convertibleRoofMode = appearance.convertibleRoofMode,
+            convertibleMinTempF = appearance.clampedConvertibleMinTempF,
+            flexRoofFinish = appearance.flexRoofFinish,
+            flexRoofRails = appearance.flexRoofRails,
+            lucidRoofStyle = appearance.lucidRoofStyle,
+            lucidRoofArchTrim = appearance.lucidRoofArchTrim,
+            mysteryVehicleVariant = appearance.mysteryVehicleVariant,
+            mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
             clusterTelemetryMode = normalized.clusterTelemetryMode
         )
         if (projected != cur) {
@@ -911,7 +928,12 @@ object RadarAppState {
         _activeRadarAlertLiveData.setOrPost(alert)
         if (alert != null) {
             syncHardwareMuteState(alert.isMuted, nowMs = alert.timestampMs)
-            recordRecentR8Telemetry(alert, _currentSpeedMph.value)
+            if (!alert.isGhostTail) {
+                recordRecentR8Telemetry(alert, _currentSpeedMph.value)
+            }
+            if (alert.isInstantOnHit || alert.isGhostTail) {
+                _activeInstantOn.value = true
+            }
             updateBandDashboardForAlert(alert)
         } else {
             _activeAlertSuppressionReason.value = null

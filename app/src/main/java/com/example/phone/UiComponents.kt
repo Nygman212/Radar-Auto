@@ -111,8 +111,7 @@ fun CollapsibleSectionCard(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 2
                     )
                     if (!subtitle.isNullOrBlank()) {
                         Text(

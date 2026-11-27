@@ -148,6 +148,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val vehicleProfiles = RadarAppState.vehicleProfiles
     val activeVehicleProfile = RadarAppState.activeVehicleProfile
     val connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity
+    val ambientWeather = RadarAppState.ambientWeather
     val activeRadarAlert = RadarAppState.activeRadarAlert
     val r8Muted = RadarAppState.r8Muted
     val pairedDevices = RadarAppState.pairedDevices
@@ -359,27 +360,34 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             settingsStore.settingsFlow.collect { saved ->
                 val activeProfile = RadarAppState.activeVehicleProfile.value
-                val merged = if (RadarAppState.connectedVehicleIdentity.value != null ||
+                val effectiveProfile = if (RadarAppState.connectedVehicleIdentity.value != null ||
                     !activeProfile.isStandaloneDefault
                 ) {
+                    activeProfile
+                } else {
+                    RadarAppState.vehicleProfiles.value[VehicleProfile.DEFAULT_STANDALONE_ID]
+                }
+                val merged = if (effectiveProfile != null) {
+                    val appearance = effectiveProfile.toAvatarAppearance()
                     saved.copy(
-                        vehicleAvatarModel = activeProfile.avatarModel,
-                        vehiclePaintColor = activeProfile.paintColor,
-                        vehicleStripeStyle = activeProfile.effectiveStripeStyle,
-                        clusterTelemetryMode = activeProfile.clusterTelemetryMode
+                        vehicleAvatarModel = appearance.model,
+                        vehiclePaintColor = appearance.paintColor,
+                        vehicleStripeStyle = appearance.effectiveStripeStyle,
+                        mustangBodyStyle = appearance.mustangBodyStyle,
+                        convertibleSoftTopColor = appearance.convertibleSoftTopColor,
+                        convertibleInteriorColor = appearance.convertibleInteriorColor,
+                        convertibleRoofMode = appearance.convertibleRoofMode,
+                        convertibleMinTempF = appearance.clampedConvertibleMinTempF,
+                        flexRoofFinish = appearance.flexRoofFinish,
+                        flexRoofRails = appearance.flexRoofRails,
+                        lucidRoofStyle = appearance.lucidRoofStyle,
+                        lucidRoofArchTrim = appearance.lucidRoofArchTrim,
+                        mysteryVehicleVariant = appearance.mysteryVehicleVariant,
+                        mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
+                        clusterTelemetryMode = effectiveProfile.clusterTelemetryMode
                     )
                 } else {
-                    val standalone = RadarAppState.vehicleProfiles.value[VehicleProfile.DEFAULT_STANDALONE_ID]
-                    if (standalone != null) {
-                        saved.copy(
-                            vehicleAvatarModel = standalone.avatarModel,
-                            vehiclePaintColor = standalone.paintColor,
-                            vehicleStripeStyle = standalone.effectiveStripeStyle,
-                            clusterTelemetryMode = standalone.clusterTelemetryMode
-                        )
-                    } else {
-                        saved
-                    }
+                    saved
                 }
                 RadarAppState.updateSettings(merged)
             }
@@ -795,9 +803,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
      * into the per-vehicle profile map. Never stores radar detector MAC addresses or state.
      */
     fun saveVehicleProfile(profile: VehicleProfile) {
-        val normalized = profile.copy(
-            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle)
-        )
+        val normalized = profile.withAvatarAppearance(profile.toAvatarAppearance())
         val updatedMap = LinkedHashMap(RadarAppState.vehicleProfiles.value).apply {
             put(normalized.id, normalized)
         }
@@ -807,6 +813,32 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveVehicleProfile(normalized)
+        }
+    }
+
+    /**
+     * Deletes a non-preset Rental/Guest vehicle profile from the per-vehicle profile map.
+     * Built-in presets and the standalone default are protected from deletion.
+     */
+    fun deleteVehicleProfile(profileId: String) {
+        if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
+            return
+        }
+        val currentMap = RadarAppState.vehicleProfiles.value
+        val target = currentMap[profileId] ?: return
+        if (target.isBuiltInPreset) return
+
+        val updatedMap = LinkedHashMap(currentMap).apply {
+            remove(profileId)
+        }
+        RadarAppState.updateVehicleProfiles(updatedMap)
+        if (RadarAppState.activeVehicleProfile.value.id == profileId) {
+            val fallback = updatedMap[VehicleProfile.DEFAULT_STANDALONE_ID]
+                ?: VehicleProfile.defaultStandalone()
+            RadarAppState.applyActiveVehicleProfile(fallback)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.deleteVehicleProfile(profileId)
         }
     }
 

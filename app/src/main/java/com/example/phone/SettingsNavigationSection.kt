@@ -93,7 +93,10 @@ internal fun SettingsAppearanceCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 ) {
                     Icon(
                         imageVector = when (settings.appThemeMode) {
@@ -104,7 +107,7 @@ internal fun SettingsAppearanceCard(
                         contentDescription = null,
                         tint = colors.accent
                     )
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Appearance",
                             style = MaterialTheme.typography.titleMedium,
@@ -118,9 +121,14 @@ internal fun SettingsAppearanceCard(
                     }
                 }
                 SolidStatusBadge(
-                    text = if (colors.isDark) "Night" else "Day",
+                    text = when (settings.appThemeMode) {
+                        AppThemeMode.SYSTEM -> "Auto"
+                        AppThemeMode.DAY -> "Day"
+                        AppThemeMode.NIGHT -> "Night"
+                    },
                     containerColor = colors.accentContainer,
-                    contentColor = colors.onAccentContainer
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("appearance_theme_status_pill")
                 )
             }
 
@@ -243,7 +251,9 @@ internal fun SettingsAppearanceCard(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Navigation,
@@ -251,7 +261,7 @@ internal fun SettingsAppearanceCard(
                         tint = colors.accent,
                         modifier = Modifier.size(18.dp)
                     )
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(R.string.cluster_telemetry_mode_title),
                             style = MaterialTheme.typography.labelLarge,
@@ -498,7 +508,10 @@ internal fun SettingsMapStyleSection(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.DirectionsCar,
@@ -568,7 +581,10 @@ internal fun SettingsMapStyleSection(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Navigation,

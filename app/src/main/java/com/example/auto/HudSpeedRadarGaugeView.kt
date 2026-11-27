@@ -41,6 +41,19 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     private var activeRadar: UnidenAlert? = null
     private var bogeyCount: Int = 0
     private var isNightTheme: Boolean = true
+    private var isCompactLowDpiMode: Boolean = false
+
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
+    val effectiveTextScale: Float
+        get() = if (isCompactLowDpiMode) {
+            AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
+        } else {
+            AutoHudTextFit.STANDARD_TEXT_SCALE
+        }
+    internal var lastFittedSpeedTextSizePx: Float = 0f
+        private set
+    internal var lastFittedLimitTextSizePx: Float = 0f
+        private set
 
     private val density = context.resources.displayMetrics.density
 
@@ -74,6 +87,13 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     private val arcBounds = RectF()
     private val boxRect = RectF()
 
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        requestLayout()
+        invalidate()
+    }
+
     fun updateTelemetry(
         speedMph: Double,
         speedLimitMph: Int?,
@@ -105,7 +125,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desiredW = (206 * density).toInt()
+        val desiredW = ((if (isCompactLowDpiMode) 212f else 206f) * density).toInt()
         val desiredH = (84 * density).toInt()
         setMeasuredDimension(
             resolveSize(desiredW, widthMeasureSpec),
@@ -120,9 +140,9 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         if (w <= 0f || h <= 0f) return
 
         val gaugeDiameter = minOf(h - 4f * density, 78f * density)
-        val gap = 8f * density
-        val boxWidth = 56f * density
-        val boxHeight = minOf(h - 8f * density, 72f * density)
+        val gap = (if (isCompactLowDpiMode) 5.5f else 8f) * density
+        val boxWidth = (if (isCompactLowDpiMode) 60f else 56f) * density
+        val boxHeight = minOf(h - (if (isCompactLowDpiMode) 5f else 8f) * density, 74f * density)
         val topGauge = (h - gaugeDiameter) / 2f
         val topBox = (h - boxHeight) / 2f
 
@@ -161,6 +181,9 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
 
     private fun drawSpeedBox(canvas: Canvas, left: Float, top: Float, width: Float, height: Float) {
         val corner = 9f * density
+        val scale = effectiveTextScale
+        val innerPad = (if (isCompactLowDpiMode) 5f else 6f) * density
+        val maxTextW = (width - innerPad * 2f).coerceAtLeast(12f * density)
         boxRect.set(left, top, left + width, top + height)
 
         // White Speed Box fill
@@ -177,26 +200,48 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         canvas.drawRoundRect(boxRect, corner, corner, borderPaint)
 
         val cx = left + width / 2f
-        labelPaint.textSize = 8f * density
         labelPaint.color = Color.rgb(71, 85, 105)
-        canvas.drawText("SPEED", cx, top + 13f * density, labelPaint)
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = labelPaint,
+            text = "SPEED",
+            desiredSizePx = 8f * density * scale,
+            minSizePx = 6.5f * density,
+            maxWidthPx = maxTextW
+        )
+        canvas.drawText("SPEED", cx, top + 13.5f * density, labelPaint)
 
-        monoBoldPaint.textSize = 23f * density
+        val speedStr = String.format(Locale.US, "%02d", snapshot.actualSpeedMph)
         monoBoldPaint.color = textColor
+        lastFittedSpeedTextSizePx = AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = monoBoldPaint,
+            text = speedStr,
+            desiredSizePx = 23f * density * scale,
+            minSizePx = 15f * density,
+            maxWidthPx = maxTextW
+        )
         canvas.drawText(
-            String.format(Locale.US, "%02d", snapshot.actualSpeedMph),
+            speedStr,
             cx,
-            top + height * 0.68f,
+            top + height * 0.69f,
             monoBoldPaint
         )
 
-        labelPaint.textSize = 7.5f * density
         labelPaint.color = Color.rgb(100, 116, 139)
-        canvas.drawText("MPH", cx, top + height - 6f * density, labelPaint)
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = labelPaint,
+            text = "MPH",
+            desiredSizePx = 7.5f * density * scale,
+            minSizePx = 6f * density,
+            maxWidthPx = maxTextW
+        )
+        canvas.drawText("MPH", cx, top + height - 5.5f * density, labelPaint)
     }
 
     private fun drawLimitBox(canvas: Canvas, left: Float, top: Float, width: Float, height: Float) {
         val corner = 9f * density
+        val scale = effectiveTextScale
+        val innerPad = (if (isCompactLowDpiMode) 5f else 6f) * density
+        val maxTextW = (width - innerPad * 2f).coerceAtLeast(12f * density)
         boxRect.set(left, top, left + width, top + height)
 
         // Black Speed Limit Box fill
@@ -208,30 +253,51 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         canvas.drawRoundRect(boxRect, corner, corner, borderPaint)
 
         val cx = left + width / 2f
-        labelPaint.textSize = 8f * density
         labelPaint.color = Color.rgb(203, 213, 225)
-        canvas.drawText("LIMIT", cx, top + 13f * density, labelPaint)
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = labelPaint,
+            text = "LIMIT",
+            desiredSizePx = 8f * density * scale,
+            minSizePx = 6.5f * density,
+            maxWidthPx = maxTextW
+        )
+        canvas.drawText("LIMIT", cx, top + 13.5f * density, labelPaint)
 
-        monoBoldPaint.textSize = 23f * density
+        val limitStr = snapshot.speedLimitMph?.toString() ?: "--"
         monoBoldPaint.color = Color.WHITE
+        lastFittedLimitTextSizePx = AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = monoBoldPaint,
+            text = limitStr,
+            desiredSizePx = 23f * density * scale,
+            minSizePx = 15f * density,
+            maxWidthPx = maxTextW
+        )
         canvas.drawText(
-            snapshot.speedLimitMph?.toString() ?: "--",
+            limitStr,
             cx,
-            top + height * 0.68f,
+            top + height * 0.69f,
             monoBoldPaint
         )
 
-        labelPaint.textSize = 7.5f * density
+        val unitStr = if (snapshot.speedLimitMph != null) "MPH" else "N/A"
         labelPaint.color = Color.rgb(148, 163, 184)
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = labelPaint,
+            text = unitStr,
+            desiredSizePx = 7.5f * density * scale,
+            minSizePx = 6f * density,
+            maxWidthPx = maxTextW
+        )
         canvas.drawText(
-            if (snapshot.speedLimitMph != null) "MPH" else "N/A",
+            unitStr,
             cx,
-            top + height - 6f * density,
+            top + height - 5.5f * density,
             labelPaint
         )
     }
 
     private fun drawRadarGauge(canvas: Canvas, left: Float, top: Float, diameter: Float) {
+        val scale = effectiveTextScale
         val strokeW = 6.5f * density
         val inset = strokeW / 2f + 2f * density
         arcBounds.set(left + inset, top + inset, left + diameter - inset, top + diameter - inset)
@@ -296,29 +362,42 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
                 RadarDirection.REAR -> "▼"
                 RadarDirection.UNKNOWN -> "•"
             }
-            monoBoldPaint.textSize = 9.5f * density
             monoBoldPaint.color = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = monoBoldPaint,
+                text = arrowGlyph,
+                desiredSizePx = 9.5f * density * scale,
+                minSizePx = 7.5f * density,
+                maxWidthPx = diameter * 0.45f
+            )
             canvas.drawText(arrowGlyph, cx, cy - 8f * density, monoBoldPaint)
 
             if (bogeyCount > 1) {
-                val badgeW = 19f * density
-                val badgeH = 11f * density
+                val badgeW = 21f * density
+                val badgeH = 12f * density
                 val badgeLeft = left + diameter - badgeW
                 val badgeTop = top + 1f * density
                 boxRect.set(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
                 fillPaint.color = Color.rgb(198, 40, 40)
                 canvas.drawRoundRect(boxRect, 4f * density, 4f * density, fillPaint)
-                monoBoldPaint.textSize = 7.5f * density
+                val bogeyStr = "${bogeyCount}x"
                 monoBoldPaint.color = Color.WHITE
-                canvas.drawText("${bogeyCount}x", badgeLeft + badgeW / 2f, badgeTop + 8.5f * density, monoBoldPaint)
+                AutoHudTextFit.fitSingleLinePaintTextSize(
+                    paint = monoBoldPaint,
+                    text = bogeyStr,
+                    desiredSizePx = 7.5f * density * scale,
+                    minSizePx = 6f * density,
+                    maxWidthPx = badgeW - 3f * density
+                )
+                canvas.drawText(bogeyStr, badgeLeft + badgeW / 2f, badgeTop + 9f * density, monoBoldPaint)
             }
         }
 
         if (snapshot.isRadarAlertActive) {
-            val pillW = 42f * density
-            val pillH = 13f * density
+            val pillW = (if (isCompactLowDpiMode) 48f else 42f) * density
+            val pillH = (if (isCompactLowDpiMode) 15f else 13f) * density
             val pillLeft = cx - pillW / 2f
-            val pillTop = top + diameter - 23f * density
+            val pillTop = top + diameter - 24f * density
             boxRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
             fillPaint.color = if (snapshot.isLaserAlert || snapshot.radarBars >= 6) {
                 Color.rgb(198, 40, 40)
@@ -326,15 +405,27 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
                 Color.rgb(194, 94, 0)
             }
             canvas.drawRoundRect(boxRect, 4.5f * density, 4.5f * density, fillPaint)
-            monoBoldPaint.textSize = 9f * density
             monoBoldPaint.color = Color.WHITE
-            canvas.drawText(snapshot.radarTitle, cx, pillTop + 9.5f * density, monoBoldPaint)
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = monoBoldPaint,
+                text = snapshot.radarTitle,
+                desiredSizePx = 9f * density * scale,
+                minSizePx = 6.5f * density,
+                maxWidthPx = pillW - 4f * density
+            )
+            canvas.drawText(snapshot.radarTitle, cx, pillTop + pillH * 0.76f, monoBoldPaint)
 
-            labelPaint.textSize = 8f * density
             labelPaint.color = if (isNightTheme) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59)
             val sub = activeRadar?.frequencyGhz?.takeIf { it > 0.0 }?.let {
                 String.format(Locale.US, "%.2fG", it)
             } ?: snapshot.radarSubtitle
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = labelPaint,
+                text = sub,
+                desiredSizePx = 8f * density * scale,
+                minSizePx = 6f * density,
+                maxWidthPx = diameter - 4f * density
+            )
             canvas.drawText(sub, cx, top + diameter - 2f * density, labelPaint)
         } else {
             // High-contrast hardware connection status badge (#EF4444 disconnected, #10B981 paired)
@@ -354,10 +445,10 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
                 else -> Color.rgb(209, 250, 229)
             }
             val badgeLabel = if (snapshot.isR8Connected) snapshot.radarTitle else "NO R8"
-            val badgeW = 54f * density
-            val badgeH = 15f * density
+            val badgeW = (if (isCompactLowDpiMode) 58f else 54f) * density
+            val badgeH = (if (isCompactLowDpiMode) 16.5f else 15f) * density
             val badgeLeft = cx - badgeW / 2f
-            val badgeTop = top + diameter - 25f * density
+            val badgeTop = top + diameter - 26f * density
             boxRect.set(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
             fillPaint.color = statusBg
             canvas.drawRoundRect(boxRect, 5f * density, 5f * density, fillPaint)
@@ -365,13 +456,25 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
             borderPaint.color = statusBorder
             canvas.drawRoundRect(boxRect, 5f * density, 5f * density, borderPaint)
 
-            monoBoldPaint.textSize = 8.5f * density
             monoBoldPaint.color = Color.WHITE
-            canvas.drawText(badgeLabel, cx, badgeTop + 10.6f * density, monoBoldPaint)
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = monoBoldPaint,
+                text = badgeLabel,
+                desiredSizePx = 8.5f * density * scale,
+                minSizePx = 6.5f * density,
+                maxWidthPx = badgeW - 5f * density
+            )
+            canvas.drawText(badgeLabel, cx, badgeTop + badgeH * 0.74f, monoBoldPaint)
 
-            labelPaint.textSize = 7.5f * density
             labelPaint.color = statusText
             val subText = if (snapshot.isR8Connected) snapshot.radarSubtitle else snapshot.radarTitle
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = labelPaint,
+                text = subText,
+                desiredSizePx = 7.5f * density * scale,
+                minSizePx = 6f * density,
+                maxWidthPx = diameter - 4f * density
+            )
             canvas.drawText(subText, cx, top + diameter - 2f * density, labelPaint)
         }
     }

@@ -487,7 +487,9 @@ private fun CockpitQuickActionDockSlot(
     }
 
     val hasActiveLockoutCandidate = activeAlert != null &&
-        (activeAlert?.band == RadarBand.K || activeAlert?.band == RadarBand.X)
+        (activeAlert?.band == RadarBand.K || activeAlert?.band == RadarBand.X) &&
+        activeAlert?.isInstantOnHit != true &&
+        activeAlert?.isGhostTail != true
 
     CockpitQuickActionDock(
         isR8Connected = unidenState is UnidenConnectionState.Connected,

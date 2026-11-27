@@ -323,10 +323,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun deleteVehicleProfile(profileId: String): Map<String, VehicleProfile> {
-        if (profileId == VehicleProfile.DEFAULT_STANDALONE_ID ||
-            profileId == VehicleProfile.PRESET_MACH_E_ID ||
-            profileId == VehicleProfile.PRESET_FORD_FLEX_ID
-        ) {
+        if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
             return getVehicleProfiles()
         }
         var updatedMap: Map<String, VehicleProfile> = emptyMap()

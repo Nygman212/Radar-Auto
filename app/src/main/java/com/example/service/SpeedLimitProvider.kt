@@ -17,7 +17,9 @@ data class ResolvedRoadLimit(
     val source: String = "NONE",
     val roadUseTags: List<String> = emptyList(),
     val city: String? = null,
-    val state: String? = null
+    val state: String? = null,
+    val streetNumber: String? = null,
+    val formattedAddress: String? = null
 )
 
 /**
@@ -48,6 +50,8 @@ class SpeedLimitProvider(
     private var lastResolvedRoadUseTags: List<String> = emptyList()
     private var lastResolvedCity: String? = null
     private var lastResolvedState: String? = null
+    private var lastResolvedStreetNumber: String? = null
+    private var lastResolvedFormattedAddress: String? = null
     private var consecutiveEmptyCount: Int = 0
 
     fun shouldQuery(
@@ -87,7 +91,9 @@ class SpeedLimitProvider(
                     source = "CACHE",
                     roadUseTags = lastResolvedRoadUseTags,
                     city = lastResolvedCity,
-                    state = lastResolvedState
+                    state = lastResolvedState,
+                    streetNumber = lastResolvedStreetNumber,
+                    formattedAddress = lastResolvedFormattedAddress
                 )
             )
         }
@@ -128,6 +134,14 @@ class SpeedLimitProvider(
 
                 if (resolved.roadName != null) {
                     lastResolvedRoadName = resolved.roadName
+                    lastResolvedStreetNumber = resolved.streetNumber
+                } else if (resolved.streetNumber != null) {
+                    lastResolvedStreetNumber = resolved.streetNumber
+                }
+                if (resolved.formattedAddress != null) {
+                    lastResolvedFormattedAddress = resolved.formattedAddress
+                } else if (resolved.roadName != null) {
+                    lastResolvedFormattedAddress = resolved.roadName
                 }
                 if (resolved.city != null) {
                     lastResolvedCity = resolved.city
@@ -197,13 +211,23 @@ class SpeedLimitProvider(
         } else {
             ""
         }
+        val streetNumber = addr.optString("streetNumber", "").trim().takeIf { it.isNotEmpty() }
         val street = addr.optString("streetName", "").trim()
             .ifBlank { addr.optString("street", "").trim() }
+        val streetNameAndNumber = addr.optString("streetNameAndNumber", "").trim()
+        val formattedStreet = AddressDisplayFormatter.formatStreetAddressHouseNumberFirst(
+            streetNumber = streetNumber,
+            streetName = street,
+            streetNameAndNumber = streetNameAndNumber
+        )
 
         val roadName = when {
+            routeNum.isNotBlank() && formattedStreet != null && !formattedStreet.contains(routeNum, ignoreCase = true) ->
+                "$routeNum • $formattedStreet"
             routeNum.isNotBlank() && street.isNotBlank() && !street.contains(routeNum, ignoreCase = true) ->
                 "$routeNum • $street"
             routeNum.isNotBlank() -> routeNum
+            formattedStreet != null -> formattedStreet
             street.isNotBlank() -> street
             else -> null
         }
@@ -233,7 +257,9 @@ class SpeedLimitProvider(
             source = if (parsedMph != null) "TOMTOM_SPEED_LIMIT" else "TOMTOM_ROAD_ONLY",
             roadUseTags = roadUseTags,
             city = city,
-            state = state
+            state = state,
+            streetNumber = streetNumber,
+            formattedAddress = formattedStreet ?: roadName
         )
     }
 

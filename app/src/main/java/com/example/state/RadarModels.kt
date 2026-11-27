@@ -28,7 +28,10 @@ data class UnidenAlert(
     val direction: RadarDirection,
     val isMuted: Boolean,
     val timestampMs: Long = System.currentTimeMillis(),
-    val isCorrelatedThreat: Boolean = false
+    val isCorrelatedThreat: Boolean = false,
+    val isInstantOnHit: Boolean = false,
+    val isGhostTail: Boolean = false,
+    val ghostTailRemainingSec: Int = 0
 ) {
     fun formattedFrequency(): String {
         return when {
@@ -97,7 +100,10 @@ data class ThreatBanner(
     val isSabreAlert: Boolean = false,
     val sabreAlertType: SabreAlertType? = null,
     val distanceFeet: Int? = null,
-    val queuedAlertsCount: Int = 0
+    val queuedAlertsCount: Int = 0,
+    val isInstantOnHit: Boolean = false,
+    val isGhostTail: Boolean = false,
+    val ghostTailRemainingSec: Int = 0
 )
 
 enum class NavSdkStatus(val label: String) {
@@ -646,10 +652,38 @@ data class RadarHudSettings(
     val lastValidGpsLng: Double? = null,
     val vehicleAvatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
     val vehiclePaintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
-    val vehicleStripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE
+    val vehicleStripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
+    val mustangBodyStyle: MustangBodyStyle = MustangBodyStyle.FASTBACK,
+    val convertibleSoftTopColor: ConvertibleSoftTopColor = ConvertibleSoftTopColor.BLACK,
+    val convertibleInteriorColor: ConvertibleInteriorColor = ConvertibleInteriorColor.BLACK,
+    val convertibleRoofMode: ConvertibleRoofMode = ConvertibleRoofMode.AUTO_WEATHER,
+    val convertibleMinTempF: Int = VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F,
+    val flexRoofFinish: FlexRoofFinish = FlexRoofFinish.BODY_COLOR_VISTA,
+    val flexRoofRails: FlexRoofRails = FlexRoofRails.NONE,
+    val lucidRoofStyle: LucidRoofStyle = LucidRoofStyle.GLASS_CANOPY,
+    val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
+    val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
+    val mysteryTestAnimationsEnabled: Boolean = false
 ) {
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
+
+    fun toVehicleAvatarAppearance(): VehicleAvatarAppearance = VehicleAvatarAppearance(
+        model = vehicleAvatarModel,
+        paintColor = vehiclePaintColor,
+        stripeStyle = vehicleStripeStyle,
+        mustangBodyStyle = mustangBodyStyle,
+        convertibleSoftTopColor = convertibleSoftTopColor,
+        convertibleInteriorColor = convertibleInteriorColor,
+        convertibleRoofMode = convertibleRoofMode,
+        convertibleMinTempF = convertibleMinTempF,
+        flexRoofFinish = flexRoofFinish,
+        flexRoofRails = flexRoofRails,
+        lucidRoofStyle = lucidRoofStyle,
+        lucidRoofArchTrim = lucidRoofArchTrim,
+        mysteryVehicleVariant = mysteryVehicleVariant,
+        mysteryTestAnimationsEnabled = mysteryTestAnimationsEnabled
+    ).normalized()
 
     fun autoMuteDelaySecondsForBand(band: RadarBand): Int = when (band) {
         RadarBand.X, RadarBand.K -> xKAutoMuteDelaySec.coerceIn(0, 20)
@@ -661,15 +695,26 @@ data class RadarHudSettings(
 enum class VehicleAvatarModel(
     val displayName: String,
     val shortName: String,
-    val supportsStripes: Boolean
+    val supportsStripes: Boolean,
+    val showInPrimarySelector: Boolean = true
 ) {
     MACH_E("Ford Mustang Mach-E", "Mach-E", supportsStripes = true),
     MUSTANG("Ford Mustang", "Mustang", supportsStripes = true),
-    EXPLORER("Ford Explorer", "Explorer", supportsStripes = false),
-    BRONCO("Ford Bronco", "Bronco", supportsStripes = false),
-    FLEX("Ford Flex", "Flex", supportsStripes = false);
+    FLEX("Ford Flex", "Ford Flex", supportsStripes = false),
+    BMW_E93("BMW E93", "BMW E93", supportsStripes = false),
+    LUCID_AIR("Lucid Air", "Lucid Air", supportsStripes = false),
+    GENERIC_SEDAN("Generic Sedan", "Generic Sedan", supportsStripes = false),
+    GENERIC_SUV("Generic SUV", "Generic SUV", supportsStripes = false),
+    GENERIC_PICKUP("Generic Pickup Truck", "Generic Pickup Truck", supportsStripes = false),
+    MYSTERY("Mystery (?)", "?", supportsStripes = false),
+    // Kept for backward compatibility with existing stored profiles and legacy unit tests
+    EXPLORER("Ford Explorer", "Explorer", supportsStripes = false, showInPrimarySelector = false),
+    BRONCO("Ford Bronco", "Bronco", supportsStripes = false, showInPrimarySelector = false);
 
     companion object {
+        val primarySelectorEntries: List<VehicleAvatarModel>
+            get() = entries.filter { it.showInPrimarySelector }
+
         fun fromStorageName(raw: String?): VehicleAvatarModel =
             entries.firstOrNull { it.name == raw } ?: MACH_E
     }
@@ -769,10 +814,12 @@ enum class VehicleStripeStyle(
     val stripeArgb: Int?
 ) {
     NONE("No Stripes", "None", null),
-    BLUE("Blue Stripes", "Blue", 0xFF1D4ED8.toInt()),
     GOLD("Gold Stripes", "Gold", 0xFFEAB308.toInt()),
+    BLUE("Blue Stripes", "Blue", 0xFF1D4ED8.toInt()),
     WHITE("White Stripes", "White", 0xFFF8FAFC.toInt()),
-    BLACK("Black Stripes", "Black", 0xFF0F172A.toInt());
+    BLACK("Black Stripes", "Black", 0xFF0F172A.toInt()),
+    RED("Red Stripes", "Red", 0xFFDC2626.toInt()),
+    SILVER("Silver Stripes", "Silver", 0xFFCBD5E1.toInt());
 
     companion object {
         fun fromStorageName(raw: String?): VehicleStripeStyle =

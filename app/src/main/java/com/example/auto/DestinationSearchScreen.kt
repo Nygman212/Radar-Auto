@@ -18,6 +18,7 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.example.R
+import com.example.service.AddressDisplayFormatter
 import com.example.service.DestinationSuggestion
 import com.example.service.PlacesAutocompleteRepository
 import com.example.state.FavoriteDestination
@@ -38,11 +39,20 @@ import kotlinx.coroutines.launch
  * Android Auto SearchTemplate screen backed by TomTom Search v2 geocoding,
  * TomTom Matrix Routing v2 live traffic ETAs on Home/Work/Favorite speed dials,
  * Recent Destinations, and hands-free voice dictation.
+ *
+ * Keyboard Stability Guarantees (Stationary Typing):
+ * - Suppresses `invalidate()` and `setLoading(true)` while typing fewer than 3 characters so
+ *   Android Auto / SYNC 4A never dismisses the IME keyboard or resets input focus.
+ * - Debounces live autocomplete queries by 350ms once 3+ characters are typed and updates the
+ *   `ItemList` silently (`isLoading = false`) so continuous street-number & address entry works.
+ * - Suppresses background LiveData refreshes (Favorite ETAs, Recents, idle Voice updates) while
+ *   actively typing so asynchronous network responses cannot collapse the open keyboard.
  */
 class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
 
     private val screenScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val placesRepo = PlacesAutocompleteRepository(carContext)
+    private val typingGuard = SearchTypingSessionGuard()
 
     private var currentQuery: String = ""
     private var suggestions: List<DestinationSuggestion> = emptyList()
@@ -50,11 +60,12 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     private var favoriteEtas: Map<String, FavoriteEtaSummary> = RadarAppState.favoriteEtas.value
     private var recentDestinations: List<RouteDestination> = RadarAppState.recentDestinations.value
     private var voiceState: VoiceListeningState = RadarAppState.voiceState.value
-    private var statusMessage: String = "Type when parked or tap Voice to speak a destination"
+    private var statusMessage: String = DEFAULT_STATUS_MESSAGE
     private var isLoading: Boolean = false
     private var searchDebounceJob: Job? = null
     private var searchRequestSeq: Long = 0L
     private var initialDestPlaceId: String? = RadarAppState.activeDestination.value?.placeId
+    private var latchedKeyboardRestricted: Boolean = isKeyboardRestrictedNow()
 
     init {
         placesRepo.startNewSession()
@@ -68,27 +79,31 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         })
 
         RadarAppState.favoriteDestinationsLiveData.observe(this) { favs ->
+            val changed = favs != favoriteDestinations
             favoriteDestinations = favs
-            if (currentQuery.trim().length < 2) {
+            if (changed && typingGuard.shouldAllowBackgroundInvalidation()) {
                 invalidate()
             }
         }
 
         RadarAppState.favoriteEtasLiveData.observe(this) { etas ->
+            val changed = etas != favoriteEtas
             favoriteEtas = etas
-            if (currentQuery.trim().length < 2) {
+            if (changed && typingGuard.shouldAllowBackgroundInvalidation()) {
                 invalidate()
             }
         }
 
         RadarAppState.recentDestinationsLiveData.observe(this) { recents ->
+            val changed = recents != recentDestinations
             recentDestinations = recents
-            if (currentQuery.trim().length < 2) {
+            if (changed && typingGuard.shouldAllowBackgroundInvalidation()) {
                 invalidate()
             }
         }
 
         RadarAppState.voiceStateLiveData.observe(this) { state ->
+            val prevState = voiceState
             voiceState = state
             when (state) {
                 is VoiceListeningState.Listening -> {
@@ -109,11 +124,16 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                                 screenManager.pop()
                             }
                         }
-                    } else {
+                    } else if (typingGuard.shouldAllowBackgroundInvalidation()) {
                         invalidate()
                     }
                 }
-                else -> invalidate()
+                else -> {
+                    // Never dismiss the stationary IME keyboard on redundant Idle voice callbacks
+                    if (prevState != state && typingGuard.shouldAllowBackgroundInvalidation()) {
+                        invalidate()
+                    }
+                }
             }
         }
     }
@@ -148,6 +168,110 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     companion object {
         private const val MAX_AUTO_LIST_ITEMS = 6
         private const val MIN_AUTO_LIST_ITEMS = 2
+        internal const val MIN_LIVE_AUTOCOMPLETE_CHARS = 3
+        internal const val MIN_SUBMIT_QUERY_CHARS = 2
+        internal const val AUTOCOMPLETE_DEBOUNCE_MS = 350L
+        private const val DEFAULT_STATUS_MESSAGE = "Type when parked or tap Voice to speak a destination"
+
+        internal data class TextChangeDecision(
+            val trimmedQuery: String,
+            val shouldScheduleAutocomplete: Boolean,
+            val debounceDelayMs: Long,
+            val shouldInvalidateNow: Boolean,
+            val shouldClearSuggestions: Boolean,
+            val shouldShowLoadingSpinner: Boolean = false
+        )
+
+        /**
+         * Pure state-machine guard governing Android Auto `SearchTemplate` invalidations during
+         * stationary keyboard entry so typing 1–2 characters or receiving background LiveData
+         * emissions never dismisses the IME keyboard or drops input focus.
+         */
+        internal class SearchTypingSessionGuard {
+            var currentQuery: String = ""
+                private set
+            var isActivelyTyping: Boolean = false
+                private set
+            var hasDisplayedSearchResults: Boolean = false
+                private set
+            private var lastResultsSignature: Int? = null
+
+            fun onSearchTextChanged(searchText: String): TextChangeDecision {
+                currentQuery = searchText
+                val trimmed = searchText.trim()
+                isActivelyTyping = trimmed.isNotEmpty()
+
+                if (trimmed.length < MIN_LIVE_AUTOCOMPLETE_CHARS) {
+                    val shouldRestoreSpeedDials = trimmed.isEmpty() && hasDisplayedSearchResults
+                    if (shouldRestoreSpeedDials) {
+                        hasDisplayedSearchResults = false
+                        lastResultsSignature = null
+                    }
+                    return TextChangeDecision(
+                        trimmedQuery = trimmed,
+                        shouldScheduleAutocomplete = false,
+                        debounceDelayMs = 0L,
+                        shouldInvalidateNow = shouldRestoreSpeedDials,
+                        shouldClearSuggestions = true,
+                        shouldShowLoadingSpinner = false
+                    )
+                }
+
+                return TextChangeDecision(
+                    trimmedQuery = trimmed,
+                    shouldScheduleAutocomplete = true,
+                    debounceDelayMs = AUTOCOMPLETE_DEBOUNCE_MS,
+                    shouldInvalidateNow = false,
+                    shouldClearSuggestions = false,
+                    shouldShowLoadingSpinner = false
+                )
+            }
+
+            fun onSearchSubmitted(searchText: String): Boolean {
+                currentQuery = searchText
+                val trimmed = searchText.trim()
+                isActivelyTyping = false
+                return trimmed.length >= MIN_SUBMIT_QUERY_CHARS
+            }
+
+            /**
+             * Evaluates whether silent autocomplete results actually changed visible list rows
+             * and should trigger a non-loading `invalidate()` (`isLoading = false`).
+             */
+            fun onAutocompleteResults(
+                results: List<DestinationSuggestion>,
+                statusMessage: String
+            ): Boolean {
+                val sig = computeResultsSignature(results, statusMessage)
+                hasDisplayedSearchResults = true
+                if (sig == lastResultsSignature) {
+                    return false
+                }
+                lastResultsSignature = sig
+                return true
+            }
+
+            fun shouldAllowBackgroundInvalidation(): Boolean {
+                return !isActivelyTyping && currentQuery.trim().isEmpty()
+            }
+
+            private fun computeResultsSignature(
+                results: List<DestinationSuggestion>,
+                statusMessage: String
+            ): Int {
+                var h = results.size
+                results.forEach { s ->
+                    h = 31 * h + s.placeId.hashCode()
+                    h = 31 * h + s.primaryText.hashCode()
+                    h = 31 * h + s.secondaryText.hashCode()
+                    h = 31 * h + (s.distanceMeters ?: -1)
+                }
+                if (results.isEmpty()) {
+                    h = 31 * h + statusMessage.hashCode()
+                }
+                return h
+            }
+        }
 
         /**
          * Queries Android Auto's [ConstraintManager] for the active head-unit list row limit
@@ -242,7 +366,8 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             // Car App Library throws IllegalStateException if setItemList() is called while isLoading == true.
             if (!isLoading) {
                 val listBuilder = ItemList.Builder()
-                val showingSpeedDials = currentQuery.trim().length < 2
+                val showingSpeedDials = currentQuery.trim().length < MIN_LIVE_AUTOCOMPLETE_CHARS &&
+                    suggestions.isEmpty()
 
                 if (showingSpeedDials) {
                     var addedCount = 0
@@ -262,9 +387,10 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                         } else {
                             baseTitle
                         }
-                        val addrText = fav.destination.address.trim()
-                            .ifBlank { fav.destination.name.trim() }
-                            .ifBlank { "Tap for 1-tap guidance" }
+                        val addrText = AddressDisplayFormatter.normalizeFreeformString(
+                            fav.destination.address.trim()
+                                .ifBlank { fav.destination.name.trim() }
+                        ).ifBlank { "Tap for 1-tap guidance" }
                         val delayPrefix = eta?.formattedDelayTag()?.let { "$it • " }.orEmpty()
                         val sub = when (fav.slotType) {
                             FavoriteSlotType.HOME, FavoriteSlotType.WORK -> "$delayPrefix$addrText"
@@ -292,8 +418,12 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                             }
                             .take(remainingSlots)
                             .forEach { dest ->
-                                val title = dest.name.trim().ifBlank { "Saved Destination" }
-                                val detail = dest.address.trim().ifBlank { "Recent destination" }
+                                val title = AddressDisplayFormatter.normalizeFreeformString(
+                                    dest.name.trim()
+                                ).ifBlank { "Saved Destination" }
+                                val detail = AddressDisplayFormatter.normalizeFreeformString(
+                                    dest.address.trim()
+                                ).ifBlank { "Recent destination" }
                                 listBuilder.addItem(
                                     Row.Builder()
                                         .setTitle(title)
@@ -312,8 +442,12 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                     listBuilder.setNoItemsMessage(statusMessage.ifBlank { "No matching places found" })
                 } else {
                     suggestions.take(safeMaxRows).forEach { suggestion ->
-                        val title = suggestion.primaryText.trim().ifBlank { "Destination" }
-                        val secondary = suggestion.formattedSecondaryLine().trim().ifBlank { "Tap to preview routes" }
+                        val title = AddressDisplayFormatter.normalizeFreeformString(
+                            suggestion.primaryText.trim()
+                        ).ifBlank { "Destination" }
+                        val secondary = AddressDisplayFormatter.normalizeFreeformString(
+                            suggestion.formattedSecondaryLine().trim()
+                        ).ifBlank { "Tap to preview routes" }
                         listBuilder.addItem(
                             Row.Builder()
                                 .setTitle(title)
@@ -331,6 +465,11 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     override fun onGetTemplate(): Template {
+        // Only update the keyboard motion restriction when NOT actively typing so minor parked GPS
+        // jitter can never toggle setShowKeyboardByDefault and dismiss the IME mid-entry.
+        if (!typingGuard.isActivelyTyping) {
+            latchedKeyboardRestricted = isKeyboardRestrictedNow()
+        }
         return buildSearchTemplate(
             context = carContext,
             currentQuery = currentQuery,
@@ -348,7 +487,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             onFavoriteClick = { openRouteOverviewAndClose(it.destination) },
             favoriteEtas = favoriteEtas,
             maxListItems = resolveListRowLimit(carContext),
-            isKeyboardRestricted = isKeyboardRestrictedNow()
+            isKeyboardRestricted = latchedKeyboardRestricted
         )
     }
 
@@ -357,18 +496,28 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         searchDebounceJob?.cancel()
         val reqSeq = ++searchRequestSeq
 
-        val trimmed = searchText.trim()
-        if (trimmed.length < 2) {
+        val decision = typingGuard.onSearchTextChanged(searchText)
+        if (decision.shouldClearSuggestions) {
             suggestions = emptyList()
             isLoading = false
-            statusMessage = "Type when parked or tap Voice to speak a destination"
+            statusMessage = DEFAULT_STATUS_MESSAGE
+        }
+        if (decision.shouldInvalidateNow) {
             invalidate()
+        }
+        if (!decision.shouldScheduleAutocomplete) {
             return
         }
 
+        // Silent 350ms debounced autocomplete after 3+ chars: NEVER toggle isLoading=true
+        // during live typing so Android Auto keeps the IME keyboard open and focused.
         searchDebounceJob = screenScope.launch {
-            delay(320L)
-            executeAutocompleteQuery(trimmed, reqSeq)
+            delay(decision.debounceDelayMs)
+            executeAutocompleteQuery(
+                query = decision.trimmedQuery,
+                requestSeq = reqSeq,
+                showLoadingSpinner = false
+            )
         }
     }
 
@@ -376,18 +525,28 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         currentQuery = searchText
         searchDebounceJob?.cancel()
         val reqSeq = ++searchRequestSeq
-        val trimmed = searchText.trim()
-        if (trimmed.length >= 2) {
+        if (typingGuard.onSearchSubmitted(searchText)) {
+            val trimmed = searchText.trim()
             searchDebounceJob = screenScope.launch {
-                executeAutocompleteQuery(trimmed, reqSeq)
+                executeAutocompleteQuery(
+                    query = trimmed,
+                    requestSeq = reqSeq,
+                    showLoadingSpinner = false
+                )
             }
         }
     }
 
-    private suspend fun executeAutocompleteQuery(query: String, requestSeq: Long) {
+    private suspend fun executeAutocompleteQuery(
+        query: String,
+        requestSeq: Long,
+        showLoadingSpinner: Boolean = false
+    ) {
         if (requestSeq != searchRequestSeq) return
-        isLoading = true
-        invalidate()
+        if (showLoadingSpinner) {
+            isLoading = true
+            invalidate()
+        }
 
         placesRepo.findAutocompleteSuggestions(
             query = query,
@@ -396,16 +555,22 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             if (requestSeq != searchRequestSeq) return@onSuccess
             isLoading = false
             suggestions = results
-            if (results.isEmpty()) {
-                statusMessage = "No matching places found for \"$query\""
+            statusMessage = if (results.isEmpty()) {
+                "No matching places found for \"$query\""
+            } else {
+                DEFAULT_STATUS_MESSAGE
             }
-            invalidate()
+            if (typingGuard.onAutocompleteResults(results, statusMessage) || showLoadingSpinner) {
+                invalidate()
+            }
         }.onFailure { err ->
             if (requestSeq != searchRequestSeq) return@onFailure
             isLoading = false
             suggestions = emptyList()
             statusMessage = err.localizedMessage ?: "Places lookup failed"
-            invalidate()
+            if (typingGuard.onAutocompleteResults(emptyList(), statusMessage) || showLoadingSpinner) {
+                invalidate()
+            }
         }
     }
 

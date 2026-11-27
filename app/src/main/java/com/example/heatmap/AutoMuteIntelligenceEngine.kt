@@ -6,6 +6,7 @@ import com.example.db.AutoMuteOrigin
 import com.example.db.AutoMuteZoneEntity
 import com.example.db.RejectedSuggestionEntity
 import com.example.sabre.AheadFilter
+import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
 import com.example.state.HeatmapTimeWindow
 import com.example.state.LatLngPoint
@@ -544,6 +545,25 @@ object AutoMuteIntelligenceEngine {
      * - Spots already covered by an active auto-mute zone
      * - Spots previously rejected by the user
      */
+    /**
+     * Explicit guard ensuring Instant-On (`isInstantOnHit`) and `GHOST_TAIL` sessions — along
+     * with protected bands (Ka, Laser, MRCD, POP), BSM, moving sources, and SABRE-corroborated
+     * enforcement traps — can NEVER become AutoMuteCandidates for GPS lockout.
+     */
+    fun isEligibleAutoMuteCandidate(
+        encounter: AlertEncounter,
+        isGhostTailSession: Boolean = false
+    ): Boolean {
+        if (isGhostTailSession) return false
+        if (encounter.isInstantOn) return false
+        if (AlertClassTag.INSTANT_ON_TRAP in encounter.tags) return false
+        if (!isRadarBandEligibleForAutoMuteSuggestion(encounter.band)) return false
+        if (encounter.sabreCorroborated || encounter.isBsmFlagged || encounter.isMovingFollowSource) {
+            return false
+        }
+        return true
+    }
+
     fun generateStaticLowValueSuggestions(
         radarEncounters: List<AlertEncounter>,
         activeZones: List<AutoMuteZoneEntity>,
@@ -556,11 +576,7 @@ object AutoMuteIntelligenceEngine {
         val activeRadarZones = activeZones.filter { it.enabled && it.source == AlertSource.RADAR.name }
         val maxCandidatePeakTen = maxOf(weakSignalThresholdTen.coerceIn(1, 4), 5)
         val candidates = radarEncounters.filter { enc ->
-            isRadarBandEligibleForAutoMuteSuggestion(enc.band) &&
-                !enc.isInstantOn &&
-                !enc.sabreCorroborated &&
-                !enc.isBsmFlagged &&
-                !enc.isMovingFollowSource &&
+            isEligibleAutoMuteCandidate(enc, isGhostTailSession = false) &&
                 (enc.excludedWeakSignal || enc.peakStrengthTen <= maxCandidatePeakTen || enc.peakBars <= MAX_STATIC_PEAK_BARS) &&
                 findMatchingRadarEncounterMuteZone(enc, activeRadarZones) == null
         }

@@ -1,0 +1,540 @@
+package com.example.uniden
+
+import com.example.state.RadarBand
+import com.example.state.RadarDirection
+import com.example.state.UnidenAlert
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+/**
+ * Lifecycle state for an active Uniden R8 radar encounter managed by [SessionManager].
+ */
+enum class RadarSessionState {
+    /** No active or pending radar signal. */
+    IDLE,
+    /** Low-priority / weak off-center signal awaiting 1,500 ms continuous persistence. */
+    DEBOUNCING,
+    /** Live RF threat currently being received. */
+    ACTIVE,
+    /**
+     * 6-second visual hold following RF drop on an Instant-On (IO) Ka-band encounter
+     * whose active RF duration lasted < 3,000 ms. Preserves peak strength, exact frequency,
+     * and last directional arrow without re-firing audio.
+     */
+    GHOST_TAIL
+}
+
+/**
+ * Deterministic state transition snapshot returned by [SessionManager].
+ */
+data class SessionUpdate(
+    val state: RadarSessionState,
+    val displayAlert: UnidenAlert? = null,
+    val isInstantOnHit: Boolean = false,
+    val isGhostTail: Boolean = false,
+    val ghostTailRemainingMs: Long = 0L,
+    val ghostTailRemainingSec: Int = 0,
+    val bypassDebounceTriggered: Boolean = false,
+    val promotedFromGhostTail: Boolean = false,
+    val suppressDuplicateTts: Boolean = false,
+    val enteredGhostTail: Boolean = false,
+    val expiredGhostTail: Boolean = false
+)
+
+/**
+ * Manages Uniden R8 radar encounter promotion, Instant-On (IO) Ka-band zero-debounce fast-path,
+ * and 6-second visual "IO Ghost Tail" holds:
+ *
+ * 1. Persistence Debounce (`1,500 ms`):
+ *    - Retains a `1,500 ms` continuous persistence debounce for K-band, X-band, and weak/off-center
+ *      Ka noise (such as `33.750 GHz` automotive interference at `< 3/10` strength).
+ * 2. IO Ka Fast-Path (`0 ms` delay):
+ *    - Bypasses the `1,500 ms` debounce immediately whenever a Ka-band packet matches EITHER:
+ *      * Frequency within `±0.050 GHz` (strictly `< 50 MHz`) of standard US police Ka centers
+ *        (`33.800 GHz`, `34.700 GHz`, or `35.500 GHz`), OR
+ *      * Normalized signal strength `>= 3` (out of 10) on any Ka frequency.
+ *    - Also bypasses debounce for Laser, POP, and WzSabre-correlated police threats.
+ * 3. Instant-On Classification (`< 3,000 ms` active RF) & 6-Second `GHOST_TAIL` Hold:
+ *    - When an active Ka session loses RF after `< 3,000 ms` of active reception, it is flagged
+ *      `isInstantOnHit = true` and transitions to `GHOST_TAIL` for `6,000 ms`, preserving peak
+ *      signal strength, exact frequency, and last directional arrow.
+ *    - If the same Ka frequency re-triggers during the 6-second ghost window, it promotes
+ *      seamlessly back to `ACTIVE` with `suppressDuplicateTts = true` so voice alerts do not repeat.
+ */
+class SessionManager {
+
+    companion object {
+        const val PERSISTENCE_DEBOUNCE_MS: Long = 1_500L
+        const val IO_HIT_MAX_ACTIVE_RF_MS: Long = 3_000L
+        const val GHOST_TAIL_DURATION_MS: Long = 6_000L
+        const val POLICE_KA_TOLERANCE_GHZ: Double = 0.050
+        const val IO_KA_MIN_STRENGTH_TEN: Int = 3
+        private const val POLICE_KA_TOLERANCE_MHZ: Int = 50
+        private const val RETRIGGER_FREQ_TOLERANCE_GHZ: Double = 0.015
+        private const val DEBOUNCE_GAP_RESET_MS: Long = 2_000L
+
+        val POLICE_KA_CENTERS_GHZ: List<Double> = listOf(33.800, 34.700, 35.500)
+        private val POLICE_KA_CENTERS_MHZ: IntArray = intArrayOf(33_800, 34_700, 35_500)
+
+        /**
+         * Normalizes Uniden R8 bar counts (typically 1..8, or 1..10) to a 0..10 scale.
+         * Uses round-half-to-even so 1/8 -> 1, 2/8 -> 2, 3/8 -> 4, 2/10 -> 2, 3/10 -> 3.
+         */
+        fun normalizedStrengthTen(signalBars: Int, maxBars: Int = 8): Int {
+            if (signalBars <= 0) return 0
+            val safeMax = maxBars.coerceAtLeast(1)
+            val safeBars = signalBars.coerceIn(1, safeMax)
+            return kotlin.math.round(safeBars * 10.0 / safeMax.toDouble()).toInt().coerceIn(1, 10)
+        }
+
+        /**
+         * Returns true when [frequencyGhz] lies inside `±0.050 GHz` (strictly `< 50 MHz`) of a
+         * standard US police Ka center (`33.800`, `34.700`, or `35.500 GHz`).
+         * Off-center automotive interference at `33.750 GHz` (`delta == 50 MHz`) returns false.
+         */
+        fun isNearStandardPoliceKa(frequencyGhz: Double?): Boolean {
+            if (frequencyGhz == null || !frequencyGhz.isFinite() || frequencyGhz <= 0.0) return false
+            val freqMhz = (frequencyGhz * 1_000.0).roundToInt()
+            return POLICE_KA_CENTERS_MHZ.any { centerMhz ->
+                abs(freqMhz - centerMhz) < POLICE_KA_TOLERANCE_MHZ
+            }
+        }
+
+        /**
+         * Returns true when a Ka-band packet qualifies for the zero-debounce IO Ka fast-path.
+         */
+        fun isInstantOnKaFastPath(alert: UnidenAlert): Boolean {
+            if (alert.band != RadarBand.KA) return false
+            if (isNearStandardPoliceKa(alert.frequencyGhz)) return true
+            return normalizedStrengthTen(alert.signalBars, alert.maxBars) >= IO_KA_MIN_STRENGTH_TEN
+        }
+
+        /**
+         * Returns true when [alert] should bypass the 1,500 ms persistence debounce and promote
+         * immediately (`0 ms` delay) to `ACTIVE`.
+         */
+        fun shouldBypassDebounce(alert: UnidenAlert): Boolean {
+            if (isInstantOnKaFastPath(alert)) return true
+            return alert.band == RadarBand.LASER ||
+                alert.band == RadarBand.POP ||
+                alert.isCorrelatedThreat
+        }
+
+        /**
+         * Matches two radar signals by band and frequency within [RETRIGGER_FREQ_TOLERANCE_GHZ].
+         */
+        fun matchesSameSource(
+            bandA: RadarBand,
+            freqA: Double?,
+            bandB: RadarBand,
+            freqB: Double?
+        ): Boolean {
+            if (bandA != bandB) return false
+            if (freqA == null || freqB == null) return freqA == freqB
+            return RadarSignalIntelligence.frequenciesMatch(freqA, freqB, RETRIGGER_FREQ_TOLERANCE_GHZ)
+        }
+
+        /**
+         * Returns true when a Ka-band re-trigger packet matches the held Ghost Tail frequency.
+         */
+        fun isSameKaFrequency(ghostFreqGhz: Double?, incomingFreqGhz: Double?): Boolean {
+            if (ghostFreqGhz == null || incomingFreqGhz == null) return true
+            return RadarSignalIntelligence.frequenciesMatch(
+                ghostFreqGhz,
+                incomingFreqGhz,
+                RETRIGGER_FREQ_TOLERANCE_GHZ
+            )
+        }
+    }
+
+    private data class DebounceCandidate(
+        val band: RadarBand,
+        val frequencyGhz: Double?,
+        val startedAtMs: Long,
+        var lastSeenAtMs: Long,
+        var peakSignalBars: Int,
+        var maxBars: Int,
+        var lastDirection: RadarDirection,
+        var latestAlert: UnidenAlert
+    )
+
+    private data class ActiveSession(
+        val band: RadarBand,
+        var frequencyGhz: Double?,
+        var activeRfStartedAtMs: Long,
+        var lastRfSeenAtMs: Long,
+        var peakSignalBars: Int,
+        var maxBars: Int,
+        var lastDirection: RadarDirection,
+        var isInstantOnHit: Boolean,
+        var latestAlert: UnidenAlert
+    )
+
+    private data class GhostTailSession(
+        val templateAlert: UnidenAlert,
+        val band: RadarBand,
+        val frequencyGhz: Double?,
+        val peakSignalBars: Int,
+        val maxBars: Int,
+        val lastDirection: RadarDirection,
+        val startedAtMs: Long,
+        val expiresAtMs: Long
+    )
+
+    var currentState: RadarSessionState = RadarSessionState.IDLE
+        private set
+
+    private var debounceCandidate: DebounceCandidate? = null
+    private var activeSession: ActiveSession? = null
+    private var ghostSession: GhostTailSession? = null
+
+    val isGhostTailActive: Boolean
+        get() = currentState == RadarSessionState.GHOST_TAIL && ghostSession != null
+
+    val activeGhostRemainingMs: Long
+        get() {
+            val ghost = ghostSession ?: return 0L
+            return (ghost.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        }
+
+    fun reset() {
+        currentState = RadarSessionState.IDLE
+        debounceCandidate = null
+        activeSession = null
+        ghostSession = null
+    }
+
+    /**
+     * Advances any active `GHOST_TAIL` countdown timer at [nowMs] without an incoming RF packet.
+     */
+    fun tick(nowMs: Long = System.currentTimeMillis()): SessionUpdate {
+        val ghost = ghostSession
+        if (currentState == RadarSessionState.GHOST_TAIL && ghost != null) {
+            return buildGhostTailUpdate(ghost, nowMs, entered = false)
+        }
+        val active = activeSession
+        if (currentState == RadarSessionState.ACTIVE && active != null) {
+            return SessionUpdate(
+                state = RadarSessionState.ACTIVE,
+                displayAlert = active.latestAlert.copy(
+                    isInstantOnHit = active.isInstantOnHit,
+                    isGhostTail = false,
+                    ghostTailRemainingSec = 0
+                ),
+                isInstantOnHit = active.isInstantOnHit,
+                isGhostTail = false
+            )
+        }
+        return SessionUpdate(state = currentState, displayAlert = null)
+    }
+
+    /**
+     * Processes an incoming Uniden R8 packet (or `null` when RF signal clears) at [nowMs].
+     */
+    fun onPacket(alert: UnidenAlert?, nowMs: Long = System.currentTimeMillis()): SessionUpdate {
+        if (alert == null) {
+            return handleSignalLoss(nowMs)
+        }
+
+        // 1. Check active GHOST_TAIL first
+        val ghost = ghostSession
+        if (currentState == RadarSessionState.GHOST_TAIL && ghost != null) {
+            if (nowMs >= ghost.expiresAtMs) {
+                ghostSession = null
+                currentState = RadarSessionState.IDLE
+            } else {
+                // Same Ka frequency re-triggers seamlessly back to ACTIVE without duplicate TTS
+                if (alert.band == RadarBand.KA && isSameKaFrequency(ghost.frequencyGhz, alert.frequencyGhz)) {
+                    val effectiveDirection = if (alert.direction != RadarDirection.UNKNOWN) {
+                        alert.direction
+                    } else {
+                        ghost.lastDirection
+                    }
+                    val promotedPeak = maxOf(ghost.peakSignalBars, alert.signalBars)
+                    val promotedMax = maxOf(ghost.maxBars, alert.maxBars.coerceAtLeast(1))
+                    val liveAlert = alert.copy(
+                        direction = effectiveDirection,
+                        isInstantOnHit = true,
+                        isGhostTail = false,
+                        ghostTailRemainingSec = 0
+                    )
+                    ghostSession = null
+                    debounceCandidate = null
+                    activeSession = ActiveSession(
+                        band = RadarBand.KA,
+                        frequencyGhz = alert.frequencyGhz ?: ghost.frequencyGhz,
+                        activeRfStartedAtMs = nowMs,
+                        lastRfSeenAtMs = nowMs,
+                        peakSignalBars = promotedPeak,
+                        maxBars = promotedMax,
+                        lastDirection = effectiveDirection,
+                        isInstantOnHit = true,
+                        latestAlert = liveAlert
+                    )
+                    currentState = RadarSessionState.ACTIVE
+                    return SessionUpdate(
+                        state = RadarSessionState.ACTIVE,
+                        displayAlert = liveAlert,
+                        isInstantOnHit = true,
+                        isGhostTail = false,
+                        bypassDebounceTriggered = true,
+                        promotedFromGhostTail = true,
+                        suppressDuplicateTts = true
+                    )
+                }
+
+                // A distinct high-priority threat (e.g. Laser or a different police Ka source) supersedes Ghost Tail
+                if (shouldBypassDebounce(alert)) {
+                    ghostSession = null
+                    return promoteImmediatelyToActive(alert, nowMs, bypassTriggered = true)
+                }
+
+                // Weak/low-priority K/X/off-center Ka noise does NOT wipe an active police Ka Ghost Tail
+                return buildGhostTailUpdate(ghost, nowMs, entered = false)
+            }
+        }
+
+        // 2. Check existing ACTIVE session
+        val active = activeSession
+        if (currentState == RadarSessionState.ACTIVE && active != null) {
+            if (matchesSameSource(active.band, active.frequencyGhz, alert.band, alert.frequencyGhz)) {
+                active.lastRfSeenAtMs = nowMs
+                active.peakSignalBars = maxOf(active.peakSignalBars, alert.signalBars)
+                active.maxBars = maxOf(active.maxBars, alert.maxBars.coerceAtLeast(1))
+                if (alert.frequencyGhz != null && alert.frequencyGhz > 0.0) {
+                    active.frequencyGhz = alert.frequencyGhz
+                }
+                if (alert.direction != RadarDirection.UNKNOWN) {
+                    active.lastDirection = alert.direction
+                }
+                val liveAlert = alert.copy(
+                    direction = active.lastDirection,
+                    isInstantOnHit = active.isInstantOnHit,
+                    isGhostTail = false,
+                    ghostTailRemainingSec = 0
+                )
+                active.latestAlert = liveAlert
+                return SessionUpdate(
+                    state = RadarSessionState.ACTIVE,
+                    displayAlert = liveAlert,
+                    isInstantOnHit = active.isInstantOnHit,
+                    isGhostTail = false
+                )
+            }
+
+            // Different band/frequency arrived while ACTIVE
+            if (shouldBypassDebounce(alert)) {
+                return promoteImmediatelyToActive(alert, nowMs, bypassTriggered = true)
+            }
+
+            // If active session was a short Ka burst (< 3,000 ms), preserve it in GHOST_TAIL rather than letting K/X noise drop it
+            if (active.band == RadarBand.KA &&
+                (active.lastRfSeenAtMs - active.activeRfStartedAtMs).coerceAtLeast(0L) < IO_HIT_MAX_ACTIVE_RF_MS
+            ) {
+                return enterGhostTail(active, nowMs)
+            }
+
+            // Otherwise begin debouncing the new non-fast-path source
+            activeSession = null
+            return beginOrAdvanceDebounce(alert, nowMs)
+        }
+
+        // 3. IDLE or DEBOUNCING -> fast-path or 1,500 ms persistence debounce
+        if (shouldBypassDebounce(alert)) {
+            return promoteImmediatelyToActive(alert, nowMs, bypassTriggered = true)
+        }
+        return beginOrAdvanceDebounce(alert, nowMs)
+    }
+
+    private fun handleSignalLoss(nowMs: Long): SessionUpdate {
+        val ghost = ghostSession
+        if (currentState == RadarSessionState.GHOST_TAIL && ghost != null) {
+            return buildGhostTailUpdate(ghost, nowMs, entered = false)
+        }
+
+        val active = activeSession
+        if (currentState == RadarSessionState.ACTIVE && active != null) {
+            val activeRfDurationMs = (active.lastRfSeenAtMs - active.activeRfStartedAtMs).coerceAtLeast(0L)
+            if (active.band == RadarBand.KA && activeRfDurationMs < IO_HIT_MAX_ACTIVE_RF_MS) {
+                return enterGhostTail(active, nowMs)
+            }
+            activeSession = null
+            debounceCandidate = null
+            currentState = RadarSessionState.IDLE
+            return SessionUpdate(
+                state = RadarSessionState.IDLE,
+                displayAlert = null,
+                isInstantOnHit = active.isInstantOnHit
+            )
+        }
+
+        // Signal dropped during DEBOUNCING -> reject transient noise cleanly
+        debounceCandidate = null
+        currentState = RadarSessionState.IDLE
+        return SessionUpdate(state = RadarSessionState.IDLE, displayAlert = null)
+    }
+
+    private fun promoteImmediatelyToActive(
+        alert: UnidenAlert,
+        nowMs: Long,
+        bypassTriggered: Boolean
+    ): SessionUpdate {
+        debounceCandidate = null
+        ghostSession = null
+        val liveAlert = alert.copy(
+            isInstantOnHit = alert.isInstantOnHit,
+            isGhostTail = false,
+            ghostTailRemainingSec = 0
+        )
+        activeSession = ActiveSession(
+            band = alert.band,
+            frequencyGhz = alert.frequencyGhz,
+            activeRfStartedAtMs = nowMs,
+            lastRfSeenAtMs = nowMs,
+            peakSignalBars = alert.signalBars,
+            maxBars = alert.maxBars.coerceAtLeast(1),
+            lastDirection = alert.direction,
+            isInstantOnHit = alert.isInstantOnHit,
+            latestAlert = liveAlert
+        )
+        currentState = RadarSessionState.ACTIVE
+        return SessionUpdate(
+            state = RadarSessionState.ACTIVE,
+            displayAlert = liveAlert,
+            isInstantOnHit = alert.isInstantOnHit,
+            isGhostTail = false,
+            bypassDebounceTriggered = bypassTriggered
+        )
+    }
+
+    private fun beginOrAdvanceDebounce(alert: UnidenAlert, nowMs: Long): SessionUpdate {
+        val existing = debounceCandidate
+        val sameSource = existing != null &&
+            matchesSameSource(existing.band, existing.frequencyGhz, alert.band, alert.frequencyGhz) &&
+            (nowMs - existing.lastSeenAtMs) <= DEBOUNCE_GAP_RESET_MS
+
+        if (sameSource) {
+            existing.lastSeenAtMs = nowMs
+            existing.peakSignalBars = maxOf(existing.peakSignalBars, alert.signalBars)
+            existing.maxBars = maxOf(existing.maxBars, alert.maxBars.coerceAtLeast(1))
+            if (alert.direction != RadarDirection.UNKNOWN) {
+                existing.lastDirection = alert.direction
+            }
+            existing.latestAlert = alert
+            val elapsedMs = (nowMs - existing.startedAtMs).coerceAtLeast(0L)
+            if (elapsedMs >= PERSISTENCE_DEBOUNCE_MS) {
+                debounceCandidate = null
+                val liveAlert = alert.copy(
+                    direction = existing.lastDirection,
+                    isInstantOnHit = false,
+                    isGhostTail = false,
+                    ghostTailRemainingSec = 0
+                )
+                activeSession = ActiveSession(
+                    band = alert.band,
+                    frequencyGhz = alert.frequencyGhz ?: existing.frequencyGhz,
+                    activeRfStartedAtMs = existing.startedAtMs,
+                    lastRfSeenAtMs = nowMs,
+                    peakSignalBars = existing.peakSignalBars,
+                    maxBars = existing.maxBars,
+                    lastDirection = existing.lastDirection,
+                    isInstantOnHit = false,
+                    latestAlert = liveAlert
+                )
+                currentState = RadarSessionState.ACTIVE
+                return SessionUpdate(
+                    state = RadarSessionState.ACTIVE,
+                    displayAlert = liveAlert,
+                    isInstantOnHit = false,
+                    isGhostTail = false,
+                    bypassDebounceTriggered = false
+                )
+            }
+            currentState = RadarSessionState.DEBOUNCING
+            return SessionUpdate(state = RadarSessionState.DEBOUNCING, displayAlert = null)
+        }
+
+        debounceCandidate = DebounceCandidate(
+            band = alert.band,
+            frequencyGhz = alert.frequencyGhz,
+            startedAtMs = nowMs,
+            lastSeenAtMs = nowMs,
+            peakSignalBars = alert.signalBars,
+            maxBars = alert.maxBars.coerceAtLeast(1),
+            lastDirection = alert.direction,
+            latestAlert = alert
+        )
+        currentState = RadarSessionState.DEBOUNCING
+        return SessionUpdate(state = RadarSessionState.DEBOUNCING, displayAlert = null)
+    }
+
+    private fun enterGhostTail(active: ActiveSession, nowMs: Long): SessionUpdate {
+        activeSession = null
+        debounceCandidate = null
+        val ghost = GhostTailSession(
+            templateAlert = active.latestAlert.copy(
+                band = active.band,
+                frequencyGhz = active.frequencyGhz,
+                signalBars = active.peakSignalBars,
+                maxBars = active.maxBars,
+                direction = active.lastDirection,
+                isInstantOnHit = true,
+                isGhostTail = true,
+                ghostTailRemainingSec = (GHOST_TAIL_DURATION_MS / 1_000L).toInt(),
+                timestampMs = nowMs
+            ),
+            band = active.band,
+            frequencyGhz = active.frequencyGhz,
+            peakSignalBars = active.peakSignalBars,
+            maxBars = active.maxBars,
+            lastDirection = active.lastDirection,
+            startedAtMs = nowMs,
+            expiresAtMs = nowMs + GHOST_TAIL_DURATION_MS
+        )
+        ghostSession = ghost
+        currentState = RadarSessionState.GHOST_TAIL
+        return buildGhostTailUpdate(ghost, nowMs, entered = true)
+    }
+
+    private fun buildGhostTailUpdate(
+        ghost: GhostTailSession,
+        nowMs: Long,
+        entered: Boolean
+    ): SessionUpdate {
+        val remainingMs = (ghost.expiresAtMs - nowMs).coerceAtLeast(0L)
+        if (remainingMs <= 0L) {
+            ghostSession = null
+            currentState = RadarSessionState.IDLE
+            return SessionUpdate(
+                state = RadarSessionState.IDLE,
+                displayAlert = null,
+                isInstantOnHit = true,
+                isGhostTail = false,
+                ghostTailRemainingMs = 0L,
+                ghostTailRemainingSec = 0,
+                expiredGhostTail = true
+            )
+        }
+        val remainingSec = ceil(remainingMs / 1_000.0).toInt().coerceIn(1, 6)
+        val ghostAlert = ghost.templateAlert.copy(
+            signalBars = ghost.peakSignalBars,
+            maxBars = ghost.maxBars,
+            frequencyGhz = ghost.frequencyGhz,
+            direction = ghost.lastDirection,
+            isInstantOnHit = true,
+            isGhostTail = true,
+            ghostTailRemainingSec = remainingSec,
+            timestampMs = nowMs
+        )
+        return SessionUpdate(
+            state = RadarSessionState.GHOST_TAIL,
+            displayAlert = ghostAlert,
+            isInstantOnHit = true,
+            isGhostTail = true,
+            ghostTailRemainingMs = remainingMs,
+            ghostTailRemainingSec = remainingSec,
+            enteredGhostTail = entered
+        )
+    }
+}

@@ -235,6 +235,7 @@ class RadarForegroundService : Service() {
     private val speedSourceArbitrator = SpeedSourceArbitrator()
     private val imuMotionTracker = ImuMotionTracker()
     private val deadReckoningEngine = TunnelDeadReckoningEngine(imuMotionTracker)
+    private val ambientWeatherRepository = AmbientWeatherRepository()
     private val avgSpeedTracker: AverageSpeedZoneTracker get() = RadarAppState.averageSpeedZoneTracker
 
     @Volatile private var currentPollingState = PollingModeState()
@@ -409,7 +410,8 @@ class RadarForegroundService : Service() {
             scope = serviceScope,
             bleManager = bleManager,
             audioManager = audioManager,
-            tripTracker = tripTracker
+            tripTracker = tripTracker,
+            onActiveRadarVisualChanged = { refreshEnforcementRiskState() }
         )
 
         startCommandCollector()
@@ -914,6 +916,24 @@ class RadarForegroundService : Service() {
             }
         }
         RadarAppState.updateActiveTrip(tripTracker.onLocationSample(enrichedLocation))
+        if (!fromSimulation) {
+            val lat = enrichedLocation.latitude
+            val lng = enrichedLocation.longitude
+            val existingWeather = RadarAppState.ambientWeather.value
+            if (AmbientWeatherRepository.shouldRefresh(existingWeather, lat, lng, nowMs)) {
+                serviceScope.launch {
+                    val fetched = ambientWeatherRepository.fetchIfNeeded(
+                        currentSnapshot = RadarAppState.ambientWeather.value,
+                        latitude = lat,
+                        longitude = lng,
+                        nowMs = nowMs
+                    )
+                    if (fetched != null) {
+                        RadarAppState.updateAmbientWeather(fetched)
+                    }
+                }
+            }
+        }
 
         RadarAppState.enforceMuteExpirations(nowMs)
         val settings = RadarAppState.settings.value
@@ -1227,7 +1247,9 @@ class RadarForegroundService : Service() {
             speedLimitMph = arbitrated.speedLimitMph,
             snapshot = arbitrated.snapshot
         )
-        if (!resolved.roadName.isNullOrBlank()) lastKnownStreet = resolved.roadName
+        val preferredStreet = resolved.formattedAddress?.takeIf { it.isNotBlank() }
+            ?: resolved.roadName?.takeIf { it.isNotBlank() }
+        if (!preferredStreet.isNullOrBlank()) lastKnownStreet = preferredStreet
         if (!resolved.city.isNullOrBlank()) lastKnownCity = resolved.city
         if (!resolved.state.isNullOrBlank()) lastKnownState = resolved.state
         publishFreeDriveLocationInfo(nowMs)

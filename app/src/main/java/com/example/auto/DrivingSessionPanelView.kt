@@ -171,7 +171,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastGpsLossState: GpsLossMuteState = GpsLossMuteState()
     private var lastActiveRadarBand: RadarBand? = null
     private var compactTopBarMode: Boolean = false
+    private var isCompactLowDpiMode: Boolean = false
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
 
     val durationText: String get() = timeValueView.text.toString()
     val avgSpeedText: String get() = avgValueView.text.toString()
@@ -482,6 +484,16 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     }
 
     /**
+     * Enables compact/low-DPI 1.2x text enlargement with tightened 5-6dp card padding and
+     * single-line auto-fit sizing so telemetry readouts stay crisp and never clip on 800x480 SYNC 3.
+     */
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        applyDensityTypographyAndPadding()
+    }
+
+    /**
      * Switches the Driving Session card into a slim horizontal top-bar layout so it sits cleanly
      * side-by-side next to [TurnManeuverHudView] across the full width of the portrait display
      * without extending down into the center of the map.
@@ -489,75 +501,97 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     fun setCompactTopBarMode(compact: Boolean) {
         if (compactTopBarMode == compact) return
         compactTopBarMode = compact
+        applyDensityTypographyAndPadding()
+    }
+
+    private fun applyDensityTypographyAndPadding() {
+        val compact = compactTopBarMode
+        val lowDpi = isCompactLowDpiMode
         if (compact) {
-            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
-            freeDriveLocationBox.setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            if (lowDpi) {
+                setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+                freeDriveLocationBox.setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            } else {
+                setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+                freeDriveLocationBox.setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            }
             (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(4f)
-            freeDriveStreetView.textSize = 14.5f
-            freeDriveCityStateView.textSize = 11.5f
-            freeDriveAltitudeView.textSize = 11.5f
+            AutoHudTextFit.applyScaledSingleLineText(freeDriveStreetView, 14.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(freeDriveCityStateView, 11.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(freeDriveAltitudeView, 11.5f, lowDpi)
 
             headerTitleView.text = "SESSION"
-            headerTitleView.textSize = 10.5f
-            drivingModeBadgeView.textSize = 10f
+            AutoHudTextFit.applyScaledSingleLineText(headerTitleView, 10.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(drivingModeBadgeView, 10f, lowDpi)
             drivingModeBadgeView.setPadding(dp(5f), dp(2f), dp(5f), dp(2f))
-            distanceView.textSize = 11.5f
+            AutoHudTextFit.applyScaledSingleLineText(distanceView, 11.5f, lowDpi)
 
             statusSummaryPillView.visibility = View.GONE
             nowTravelingBarView.visibility = View.GONE
 
             (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(4f)
-            timeLabelView.textSize = 9.5f
-            avgLabelView.textSize = 9.5f
-            maxLabelView.textSize = 9.5f
+            AutoHudTextFit.applyScaledSingleLineText(timeLabelView, 9.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(avgLabelView, 9.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(maxLabelView, 9.5f, lowDpi)
             avgLabelView.text = "AVG"
             maxLabelView.text = "MAX"
-            timeValueView.textSize = 14.5f
-            avgValueView.textSize = 14.5f
-            maxValueView.textSize = 14.5f
+            AutoHudTextFit.applyScaledSingleLineText(timeValueView, 14.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(avgValueView, 14.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(maxValueView, 14.5f, lowDpi)
 
             (dividerView.layoutParams as? LayoutParams)?.apply {
                 topMargin = dp(4f)
                 bottomMargin = dp(4f)
             }
             listOf(kaBadgeView, kBadgeView, laserBadgeView, xBadgeView, mrcdBadgeView).forEach { badge ->
-                badge.textSize = 11f
-                badge.setPadding(dp(6f), dp(2.5f), dp(6f), dp(2.5f))
+                AutoHudTextFit.applyScaledSingleLineText(badge, 11f, lowDpi)
+                badge.setPadding(dp(if (lowDpi) 5f else 6f), dp(2.5f), dp(if (lowDpi) 5f else 6f), dp(2.5f))
             }
         } else {
-            setPadding(dp(13f), dp(10f), dp(13f), dp(11f))
-            freeDriveLocationBox.setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
-            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(8f)
-            freeDriveStreetView.textSize = 17.5f
-            freeDriveCityStateView.textSize = 13.5f
-            freeDriveAltitudeView.textSize = 13.5f
+            if (lowDpi) {
+                setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+                freeDriveLocationBox.setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+                statusSummaryPillView.setPadding(dp(6f), dp(3.5f), dp(6f), dp(3.5f))
+                nowTravelingBarView.setPadding(dp(6f), dp(4.5f), dp(6f), dp(4.5f))
+            } else {
+                setPadding(dp(13f), dp(10f), dp(13f), dp(11f))
+                freeDriveLocationBox.setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+                statusSummaryPillView.setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+                nowTravelingBarView.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            }
+            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(if (lowDpi) 5f else 8f)
+            AutoHudTextFit.applyScaledSingleLineText(freeDriveStreetView, 17.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(freeDriveCityStateView, 13.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(freeDriveAltitudeView, 13.5f, lowDpi)
 
             headerTitleView.text = "DRIVING SESSION"
-            headerTitleView.textSize = 11.5f
-            drivingModeBadgeView.textSize = 11f
-            drivingModeBadgeView.setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
-            distanceView.textSize = 12.5f
+            AutoHudTextFit.applyScaledSingleLineText(headerTitleView, 11.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(drivingModeBadgeView, 11f, lowDpi)
+            drivingModeBadgeView.setPadding(dp(if (lowDpi) 5f else 7f), dp(2.5f), dp(if (lowDpi) 5f else 7f), dp(2.5f))
+            AutoHudTextFit.applyScaledSingleLineText(distanceView, 12.5f, lowDpi)
 
             statusSummaryPillView.visibility = View.VISIBLE
             nowTravelingBarView.visibility = View.VISIBLE
+            AutoHudTextFit.applyScaledSingleLineText(statusSummaryPillView, 13f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(nowTravelingBarView, 13.5f, lowDpi)
 
-            (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(7f)
-            timeLabelView.textSize = 11f
-            avgLabelView.textSize = 11f
-            maxLabelView.textSize = 11f
+            (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(if (lowDpi) 5f else 7f)
+            AutoHudTextFit.applyScaledSingleLineText(timeLabelView, 11f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(avgLabelView, 11f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(maxLabelView, 11f, lowDpi)
             avgLabelView.text = "AVG SPEED"
             maxLabelView.text = "MAX SPEED"
-            timeValueView.textSize = 17.5f
-            avgValueView.textSize = 17.5f
-            maxValueView.textSize = 17.5f
+            AutoHudTextFit.applyScaledSingleLineText(timeValueView, 17.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(avgValueView, 17.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(maxValueView, 17.5f, lowDpi)
 
             (dividerView.layoutParams as? LayoutParams)?.apply {
-                topMargin = dp(7f)
-                bottomMargin = dp(7f)
+                topMargin = dp(if (lowDpi) 5f else 7f)
+                bottomMargin = dp(if (lowDpi) 5f else 7f)
             }
             listOf(kaBadgeView, kBadgeView, laserBadgeView, xBadgeView, mrcdBadgeView).forEach { badge ->
-                badge.textSize = 12.5f
-                badge.setPadding(dp(8f), dp(3.5f), dp(8f), dp(3.5f))
+                AutoHudTextFit.applyScaledSingleLineText(badge, 12.5f, lowDpi)
+                badge.setPadding(dp(if (lowDpi) 6f else 8f), dp(3f), dp(if (lowDpi) 6f else 8f), dp(3f))
             }
         }
         requestLayout()

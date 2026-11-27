@@ -269,9 +269,10 @@ class VehicleProfileMonitor(
         val previousProfile = RadarAppState.activeVehicleProfile.value
         if (previousProfile != resolvedProfile) {
             RadarAppState.applyActiveVehicleProfile(resolvedProfile)
+            val rentalSuffix = if (resolvedProfile.isRentalGuest) ", Rental/Guest" else ""
             RadarAppState.appendLog(
                 "VEHICLE",
-                "Active profile: ${resolvedProfile.displayName} (${resolvedProfile.avatarModel.shortName}, cluster=${resolvedProfile.clusterTelemetryMode.shortLabel})"
+                "Active profile: ${resolvedProfile.displayName} (${resolvedProfile.avatarModel.shortName}, cluster=${resolvedProfile.clusterTelemetryMode.shortLabel}$rentalSuffix)"
             )
         }
 
