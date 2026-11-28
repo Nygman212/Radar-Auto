@@ -2,6 +2,7 @@ package com.example.service
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
@@ -14,6 +15,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.state.RadarAppState
 import com.example.state.SettingsStore
+import com.example.state.UnidenConnectionState
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
@@ -70,8 +72,10 @@ class VehicleProfileMonitor(
     private var isStarted = false
     private var lastBtAddress: String? = null
     private var lastBtName: String? = null
+    private var lastAutoActivatedProfileId: String? = null
     private var carInfoCollectorJob: Job? = null
     private var profilesCollectorJob: Job? = null
+    private var detectorCollectorJob: Job? = null
 
     private val bluetoothManager: BluetoothManager?
         get() = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -132,9 +136,16 @@ class VehicleProfileMonitor(
         if (isStarted) return
         isStarted = true
 
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                settingsStore.pruneExpiredGuestProfiles(
+                    activeProfileId = RadarAppState.activeVehicleProfile.value.id
+                )
+            }
+        }
+
         profilesCollectorJob = scope.launch {
             settingsStore.vehicleProfilesFlow.collect { profiles ->
-                RadarAppState.updateVehicleProfiles(profiles)
                 recomputeActiveProfile(profilesOverride = profiles)
             }
         }
@@ -145,9 +156,38 @@ class VehicleProfileMonitor(
             }
         }
 
+        detectorCollectorJob = scope.launch {
+            RadarAppState.unidenConnectionState.collect { connState ->
+                if (connState is UnidenConnectionState.Connected) {
+                    val detectorLabel = connState.deviceName.trim().ifEmpty { "Uniden R8" }
+                    val detectorAddr = connState.deviceAddress.trim().takeIf { it.isNotEmpty() }
+                    recordLastDetectorForActiveVehicle(detectorLabel, detectorAddr)
+                }
+            }
+        }
+
         registerHfpReceiver()
         bindHeadsetProxyIfPermitted()
         recomputeActiveProfile()
+    }
+
+    private fun recordLastDetectorForActiveVehicle(
+        detectorLabel: String,
+        detectorAddress: String?
+    ) {
+        val active = RadarAppState.activeVehicleProfile.value
+        val nextAddress = detectorAddress ?: active.associatedDetectorAddress
+        if (active.lastDetectorUsed == detectorLabel && active.associatedDetectorAddress == nextAddress) {
+            return
+        }
+        val updated = active.copy(
+            lastDetectorUsed = detectorLabel,
+            associatedDetectorAddress = nextAddress
+        )
+        RadarAppState.applyActiveVehicleProfile(updated)
+        scope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveVehicleProfile(updated) }
+        }
     }
 
     fun refreshNow() {
@@ -167,6 +207,8 @@ class VehicleProfileMonitor(
         carInfoCollectorJob = null
         profilesCollectorJob?.cancel()
         profilesCollectorJob = null
+        detectorCollectorJob?.cancel()
+        detectorCollectorJob = null
         if (receiverRegistered) {
             runCatching { context.unregisterReceiver(hfpReceiver) }
             receiverRegistered = false
@@ -222,10 +264,20 @@ class VehicleProfileMonitor(
             headsetProxy?.connectedDevices.orEmpty()
         }.getOrElse { emptyList() }
 
-        val candidate = connected.firstOrNull { device ->
+        val eligible = connected.filter { device ->
             val name = runCatching { device.name }.getOrNull()
-            !isIgnoredDetectorName(name)
+            val majorClass = runCatching { device.bluetoothClass?.majorDeviceClass ?: 0 }.getOrElse { 0 }
+            !isIgnoredDetectorName(name) &&
+                majorClass != BluetoothClass.Device.Major.WEARABLE &&
+                !VehicleProfileClassifier.isWearableDevice(majorClass, name)
         }
+
+        // Prefer a whitelisted car MAC if multiple non-wearable HFP devices are connected
+        val savedProfiles = RadarAppState.vehicleProfiles.value
+        val candidate = eligible.firstOrNull { device ->
+            val addr = runCatching { device.address }.getOrNull()
+            VehicleProfileClassifier.isWhitelistedBluetoothMac(addr, savedProfiles)
+        } ?: eligible.firstOrNull()
 
         if (candidate != null) {
             applyDiscoveredBtDevice(candidate)
@@ -240,7 +292,14 @@ class VehicleProfileMonitor(
     private fun applyDiscoveredBtDevice(device: BluetoothDevice) {
         if (!UnidenR8BleManager.hasBluetoothPermissions(context)) return
         val name = runCatching { device.name }.getOrNull()?.trim()
+        val majorClass = runCatching { device.bluetoothClass?.majorDeviceClass ?: 0 }.getOrElse { 0 }
         if (isIgnoredDetectorName(name)) return
+        if (majorClass == BluetoothClass.Device.Major.WEARABLE ||
+            VehicleProfileClassifier.isWearableDevice(majorClass, name)
+        ) {
+            Log.d(TAG, "Ignoring WEARABLE (0x0700) Bluetooth device: $name")
+            return
+        }
         val address = runCatching { device.address }.getOrNull()?.trim()
         lastBtAddress = address?.takeIf { it.isNotEmpty() }
         lastBtName = name?.takeIf { it.isNotEmpty() }
@@ -250,35 +309,67 @@ class VehicleProfileMonitor(
     private fun recomputeActiveProfile(
         profilesOverride: Map<String, VehicleProfile>? = null
     ) {
+        val currentProfiles = profilesOverride ?: RadarAppState.vehicleProfiles.value
         val identity = buildCombinedIdentity(
             btAddress = lastBtAddress,
             btName = lastBtName,
             carHardwareInfo = RadarAppState.carHardwareModelInfo.value
         )
-        RadarAppState.updateConnectedVehicleIdentity(identity)
 
-        val currentProfiles = profilesOverride ?: RadarAppState.vehicleProfiles.value
-        val (resolvedProfile, shouldPersist) = if (identity != null) {
-            VehicleProfileClassifier.matchOrCreateProfile(identity, currentProfiles)
-        } else {
-            val standalone = currentProfiles[VehicleProfile.DEFAULT_STANDALONE_ID]
-                ?: VehicleProfile.defaultStandalone()
-            standalone to false
+        val isWhitelistedMatch = identity?.bluetoothAddress?.let { mac ->
+            VehicleProfileClassifier.isWhitelistedBluetoothMac(mac, currentProfiles)
+        } == true
+
+        // Only surface connected vehicle identity when a whitelisted BT MAC or CarInfo is present
+        val effectiveConnectedIdentity = when {
+            identity == null -> null
+            isWhitelistedMatch -> identity
+            identity.bluetoothAddress == null && (!identity.carMake.isNullOrBlank() || !identity.carModel.isNullOrBlank()) -> identity
+            else -> null
         }
+        RadarAppState.updateConnectedVehicleIdentity(effectiveConnectedIdentity)
 
         val previousProfile = RadarAppState.activeVehicleProfile.value
-        if (previousProfile != resolvedProfile) {
-            RadarAppState.applyActiveVehicleProfile(resolvedProfile)
-            val rentalSuffix = if (resolvedProfile.isRentalGuest) ", Rental/Guest" else ""
-            RadarAppState.appendLog(
-                "VEHICLE",
-                "Active profile: ${resolvedProfile.displayName} (${resolvedProfile.avatarModel.shortName}, cluster=${resolvedProfile.clusterTelemetryMode.shortLabel}$rentalSuffix)"
-            )
-        }
 
-        if (shouldPersist) {
-            scope.launch(Dispatchers.IO) {
-                runCatching { settingsStore.saveVehicleProfile(resolvedProfile) }
+        if (effectiveConnectedIdentity != null) {
+            val (resolvedProfile, shouldPersist) = VehicleProfileClassifier.resolveActiveProfileForConnection(
+                identity = effectiveConnectedIdentity,
+                profiles = currentProfiles,
+                nowMs = System.currentTimeMillis()
+            )
+            lastAutoActivatedProfileId = resolvedProfile.id
+            if (previousProfile != resolvedProfile) {
+                RadarAppState.applyActiveVehicleProfile(resolvedProfile)
+                val rentalSuffix = if (resolvedProfile.isRentalGuest) ", Guest" else ""
+                RadarAppState.appendLog(
+                    "VEHICLE",
+                    "Auto-activated whitelisted profile: ${resolvedProfile.displayName} (${resolvedProfile.avatarModel.shortName}, cluster=${resolvedProfile.clusterTelemetryMode.shortLabel}$rentalSuffix)"
+                )
+            }
+            if (shouldPersist) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching { settingsStore.saveVehicleProfile(resolvedProfile) }
+                }
+            }
+        } else {
+            // If a previously auto-activated whitelisted car disconnected, return cleanly to Standalone;
+            // otherwise preserve any manual profile selection made in Garage.
+            if (lastAutoActivatedProfileId != null && previousProfile.id == lastAutoActivatedProfileId) {
+                lastAutoActivatedProfileId = null
+                val standalone = currentProfiles[VehicleProfile.DEFAULT_STANDALONE_ID]
+                    ?: currentProfiles.values.firstOrNull()
+                    ?: VehicleProfile.defaultStandalone()
+                if (previousProfile != standalone) {
+                    RadarAppState.applyActiveVehicleProfile(standalone)
+                }
+            } else {
+                val refreshed = currentProfiles[previousProfile.id]
+                    ?: currentProfiles[VehicleProfile.DEFAULT_STANDALONE_ID]
+                    ?: currentProfiles.values.firstOrNull()
+                    ?: VehicleProfile.defaultStandalone()
+                if (refreshed != previousProfile) {
+                    RadarAppState.applyActiveVehicleProfile(refreshed)
+                }
             }
         }
     }

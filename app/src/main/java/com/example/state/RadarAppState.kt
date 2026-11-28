@@ -859,15 +859,41 @@ object RadarAppState {
         _wasDetectorConnectedThisSession.value = connected
     }
 
-    fun updateVehicleProfiles(profiles: Map<String, VehicleProfile>) {
-        val ensured = VehicleProfileClassifier.ensureBaseProfiles(profiles)
-        _vehicleProfiles.value = ensured
+    @Volatile
+    private var forgottenVehiclePresetIds: Set<String> = emptySet()
+
+    fun updateVehicleProfiles(
+        profiles: Map<String, VehicleProfile>,
+        forgottenPresets: Set<String>? = null
+    ) {
+        if (forgottenPresets != null) {
+            forgottenVehiclePresetIds = forgottenPresets
+        }
         val activeId = _activeVehicleProfile.value.id
+        val ensured = VehicleProfileClassifier.ensureBaseProfiles(
+            stored = profiles,
+            forgottenPresetIds = forgottenVehiclePresetIds,
+            activeProfileId = activeId
+        )
+        _vehicleProfiles.value = ensured
         ensured[activeId]?.let { refreshed ->
             if (refreshed != _activeVehicleProfile.value) {
                 applyActiveVehicleProfile(refreshed)
             }
         }
+    }
+
+    const val PASSENGER_LOCK_SPEED_THRESHOLD_MPH: Double = 5.0
+
+    private val _passengerOverrideConfirmed = MutableStateFlow(false)
+    val passengerOverrideConfirmed: StateFlow<Boolean> = _passengerOverrideConfirmed.asStateFlow()
+
+    fun confirmPassengerOverride() {
+        _passengerOverrideConfirmed.value = true
+    }
+
+    fun clearPassengerOverride() {
+        _passengerOverrideConfirmed.value = false
     }
 
     fun updateConnectedVehicleIdentity(identity: VehicleIdentity?) {
@@ -2339,6 +2365,10 @@ object RadarAppState {
 
     fun requestResetPerformanceTrip() {
         dispatch(RadarCommand.ResetPerformanceTrip)
+    }
+
+    fun requestResetPerformanceMetric(metricType: PerformanceMetricType) {
+        dispatch(RadarCommand.ResetPerformanceMetric(metricType))
     }
 
     fun requestClearPerformanceRecords() {

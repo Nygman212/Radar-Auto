@@ -3,6 +3,7 @@ package com.example.uniden
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -25,6 +26,7 @@ import com.example.state.RadarAppState
 import com.example.state.ScannedBleDevice
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
+import com.example.state.VehicleProfileClassifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -94,10 +96,16 @@ class UnidenR8BleManager(
             val mapped = combined.map { device ->
                 val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
                     ?: "Bluetooth Device"
+                val majorClass = runCatching { device.bluetoothClass?.majorDeviceClass ?: 0 }
+                    .getOrElse { 0 }
+                val wearable = majorClass == BluetoothClass.Device.Major.WEARABLE ||
+                    VehicleProfileClassifier.isWearableDevice(majorClass, name)
                 PairedBtDevice(
                     name = name,
                     address = device.address,
-                    likelyUnidenR8 = isLikelyUnidenName(name)
+                    likelyUnidenR8 = isLikelyUnidenName(name),
+                    majorDeviceClass = majorClass,
+                    isWearable = wearable
                 )
             }.sortedByDescending { it.likelyUnidenR8 }
             RadarAppState.updatePairedDevices(mapped)

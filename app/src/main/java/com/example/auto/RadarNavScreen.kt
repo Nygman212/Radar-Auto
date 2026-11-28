@@ -319,7 +319,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             isInHotspotZone: Boolean = false,
             activeRadarBandLabel: String? = null,
             primaryThreat: ActiveThreatItem? = null,
-            hasActiveRadarLock: Boolean = false
+            hasActiveRadarLock: Boolean = false,
+            suppressHotspotTicker: Boolean = false
         ): String {
             val panTag = when {
                 isMapPanned || isInPanMode -> " • PANNED"
@@ -336,6 +337,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     }
                     return "$radarTitle • RADAR$panTag"
                 }
+                // Suppress duplicate bottom-bar Hotspot ticker whenever top HOTSPOT banner is active
+                if (suppressHotspotTicker && primaryThreat.category == ActiveThreatCategory.HOTSPOT) {
+                    return if (panTag.isNotEmpty()) "$themeShort$panTag" else ""
+                }
                 // Non-radar primary threat without active R8 radar lock:
                 // omit radar band/frequency & R<score> tags and show explicit data source (WAZE / TOMTOM / HEATMAP)
                 val distPart = primaryThreat.formattedDistance?.let { " • $it" }.orEmpty()
@@ -347,14 +352,16 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 return "$nearestAlertLabel • $distText • WAZE$panTag"
             }
 
-            val statusText = when (
-                resolveCorridorStatusLevel(
-                    riskScore = riskScore,
-                    riskScoreEnabled = riskScoreEnabled,
-                    isInHotspotZone = isInHotspotZone,
-                    activeRadarBandLabel = activeRadarBandLabel
-                )
-            ) {
+            val resolvedLevel = resolveCorridorStatusLevel(
+                riskScore = riskScore,
+                riskScoreEnabled = riskScoreEnabled,
+                isInHotspotZone = isInHotspotZone,
+                activeRadarBandLabel = activeRadarBandLabel
+            )
+            if (suppressHotspotTicker && resolvedLevel == CorridorStatusLevel.HOTSPOT) {
+                return if (panTag.isNotEmpty()) "$themeShort$panTag" else ""
+            }
+            val statusText = when (resolvedLevel) {
                 CorridorStatusLevel.HOTSPOT -> "Hotspot Zone"
                 CorridorStatusLevel.HIGH_RISK -> "High Risk"
                 CorridorStatusLevel.MODERATE_RISK -> "Moderate Risk"
@@ -566,7 +573,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var lastFramedOverviewSignature: Int? = null
     private val isRouteOverviewMode: Boolean
         get() = routeOverviewPendingDestination != null && completedTripSummary == null
+    private var bottomHudBarRow: LinearLayout? = null
     private var bottomLeftContainer: LinearLayout? = null
+    private var compactBottomTickerSlot: LinearLayout? = null
+    private var compactBottomTickerText: TextView? = null
+    private var lastCompactTickerText: String = ""
+    private var lastCompactTickerColor: Int = Color.WHITE
     private var fasterRoutePromptView: AutoFasterRoutePromptView? = null
     private var quickReportButton: AutoQuickReportButtonView? = null
     private var incidentReportOverlay: AutoIncidentReportOverlayView? = null
@@ -589,6 +601,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var lastCameraStationaryState: Boolean? = null
     private val hudSafeZoneLayoutListener =
         View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncDynamicTopClearance()
+            syncCompactBottomTickerVisibility()
             syncHudSafeZones()
         }
 
@@ -659,6 +673,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private val smoothedHeadingDeg: Float? get() = headingSession.currentHeadingDeg
     private var lastAppliedMapOrientationDeg: Float? = null
     private var lastFixGeoPoint: GeoPoint? = null
+    private var interpolatedAvatarPoint: LatLngPoint? = null
+    private var lastLiveTrailAnchorPoint: LatLngPoint? = null
     private var lastCameraCenterPoint: GeoPoint? = null
     private var activeTopRightBanner: ThreatBanner? = null
     private var alertAutoHideJob: kotlinx.coroutines.Job? = null
@@ -1260,7 +1276,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             val initialZoom = SpeedAutoZoomController.targetZoomForSpeed(
                 speedMph = resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value),
                 isSatelliteMode = initialIsSatellite,
-                zoomOffset = viewportMetrics.zoomOffset
+                zoomOffset = viewportMetrics.zoomOffset,
+                isCompactLowDpi = viewportMetrics.isCompactLowDpi
             )
             currentZoomLevel = initialZoom
             val mapView = MapView(carContext, cachedProvider, null, null).apply {
@@ -1320,7 +1337,6 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
             val overlay = buildHudOverlayView(carContext)
             hudContainer = overlay
-            persistentLayer.addView(overlay, buildOverlayLayoutParams())
 
             val density = viewportMetrics.surfaceDensity
 
@@ -1379,7 +1395,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             rightActionRailView = actionRail
             persistentLayer.addView(actionRail, buildRightActionRailLayoutParams())
 
-            // ── 1.3 Persistent Lower-Left Bottom Control Bar (REPORT + Risk/Mute + Traffic) ──
+            // ── 1.3 Unified Bottom HUD Bar Row (REPORT + Risk/Mute + Traffic | Flex Slot | SPEED/LIMIT/R8) ──
+            // Anchoring bottom-left action pills and bottom-right Speed/Limit/R8 gauge inside one
+            // horizontal container guarantees text can never render behind REPORT / RISK / +0 min.
             val uniformRowHeightPx = (48f * density).roundToInt()
             val rowGapPx = (8f * density).roundToInt()
             val bottomControlsRow = LinearLayout(carContext).apply {
@@ -1437,9 +1455,87 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     gravity = Gravity.CENTER_VERTICAL
                 }
             )
-
             bottomLeftContainer = bottomControlsRow
-            persistentLayer.addView(bottomControlsRow, buildBottomLeftStackLayoutParams())
+
+            val compactTickerText = TextView(carContext).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                includeFontPadding = false
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(
+                    (8f * density).roundToInt(),
+                    (5f * density).roundToInt(),
+                    (8f * density).roundToInt(),
+                    (5f * density).roundToInt()
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    if (initialIsDark) {
+                        setColor(Color.argb(218, 11, 17, 30))
+                        setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(145, 56, 189, 248))
+                    } else {
+                        setColor(Color.argb(236, 241, 245, 249))
+                        setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(145, 15, 23, 42))
+                    }
+                }
+                visibility = View.GONE
+            }
+            compactBottomTickerText = compactTickerText
+
+            val middleTickerSlot = LinearLayout(carContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                addView(
+                    compactTickerText,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            compactBottomTickerSlot = middleTickerSlot
+
+            val unifiedBottomRow = LinearLayout(carContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                clipChildren = false
+                clipToPadding = false
+                addView(
+                    bottomControlsRow,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        gravity = Gravity.BOTTOM
+                    }
+                )
+                addView(
+                    middleTickerSlot,
+                    LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f
+                    ).apply {
+                        gravity = Gravity.BOTTOM
+                        marginStart = (8f * density).roundToInt()
+                        marginEnd = (8f * density).roundToInt()
+                    }
+                )
+                addView(
+                    overlay,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        gravity = Gravity.BOTTOM
+                    }
+                )
+            }
+            bottomHudBarRow = unifiedBottomRow
+            persistentLayer.addView(unifiedBottomRow, buildBottomHudBarLayoutParams())
 
             // ── 2.1 Independent Top-Center Transient Overlay Stack (directly below top status row) ──
             hotspotCountdownAlertView = null
@@ -1508,6 +1604,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             overlay.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
             topBarStack.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
             bottomControlsRow.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
+            middleTickerSlot.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
 
             setContentView(
                 root,
@@ -1556,6 +1653,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             updateTripSummaryOverlay()
             updateRouteOverviewOverlay()
             root.post {
+                syncDynamicTopClearance()
+                syncCompactBottomTickerVisibility()
                 syncHudSafeZones()
                 if (completedTripSummary != null) {
                     frameArrivalFullRouteCamera(animate = true)
@@ -1613,18 +1712,25 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
         hudSabreText?.let { AutoHudTextFit.applyScaledSingleLineText(it, 13f, isCompactLowDpi = lowDpi) }
         hudVoiceText?.let { AutoHudTextFit.applyScaledSingleLineText(it, 13.5f, isCompactLowDpi = lowDpi) }
+        compactBottomTickerText?.let {
+            AutoHudTextFit.applyScaledSingleLineText(it, 12.5f, isCompactLowDpi = lowDpi)
+        }
+        riskCircleBadgeView?.setCompactLowDpiMode(lowDpi)
+        trafficStatusBoxView?.setCompactLowDpiMode(lowDpi)
+        quickReportButton?.setCompactLowDpiMode(lowDpi)
         topRightAlertView?.setCompactLowDpiMode(lowDpi)
         drivingSessionPanelView?.setCompactLowDpiMode(lowDpi)
         turnManeuverView?.setCompactLowDpiMode(lowDpi)
         fasterRoutePromptView?.setCompactLowDpiMode(lowDpi)
         routeOverviewOverlay?.setCompactLowDpiMode(lowDpi)
+        syncCompactBottomTickerVisibility()
     }
 
     private fun refreshAllOverlayBounds() {
         recomputeViewportMetrics()
         applyCompactLowDpiToHudViews()
-        hudContainer?.layoutParams = buildOverlayLayoutParams()
-        hudContainer?.requestLayout()
+        bottomHudBarRow?.layoutParams = buildBottomHudBarLayoutParams()
+        bottomHudBarRow?.requestLayout()
         topRightContainer?.layoutParams = buildTopRightStackLayoutParams()
         topMergedRowView?.layoutParams = buildTopMergedRowLayoutParams()
         topRightContainer?.requestLayout()
@@ -1638,11 +1744,125 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         tripSummaryOverlay?.requestLayout()
         routeOverviewOverlay?.layoutParams = buildRouteOverviewOverlayLayoutParams()
         routeOverviewOverlay?.requestLayout()
-        bottomLeftContainer?.layoutParams = buildBottomLeftStackLayoutParams()
-        bottomLeftContainer?.requestLayout()
         incidentReportOverlay?.layoutParams = buildIncidentReportOverlayLayoutParams()
         incidentReportOverlay?.requestLayout()
-        osmMapView?.post { syncHudSafeZones() }
+        osmMapView?.post {
+            syncDynamicTopClearance()
+            syncCompactBottomTickerVisibility()
+            syncHudSafeZones()
+        }
+    }
+
+    /**
+     * Dynamically anchors BOTH the right floating action rail and the top-center transient alert
+     * stack below the live bottom boundary of the expanded top Navigation / Driving Session bar
+     * with a fixed 8dp vertical gap so alerts and floating buttons never overlap END TRIP,
+     * Navigation cards, or status pills.
+     */
+    private fun computeDynamicTopClearancePx(
+        metrics: AutoViewportMetrics,
+        baselineTopPx: Int
+    ): Int {
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val topBar = topRightContainer
+        val measuredBottom = when {
+            topBar != null && topBar.visibility == View.VISIBLE && topBar.bottom > 0 -> topBar.bottom
+            topBar != null && topBar.visibility == View.VISIBLE && topBar.height > 0 ->
+                metrics.topContainerTopMarginPx + topBar.height
+            else -> 0
+        }
+        val gapPx = (8f * density).roundToInt()
+        val desiredTop = if (measuredBottom > 0) {
+            maxOf(baselineTopPx, measuredBottom + gapPx)
+        } else {
+            baselineTopPx
+        }
+        val maxSafeTop = if (surfaceHeight > 0) {
+            (surfaceHeight - (140f * density).roundToInt()).coerceAtLeast(baselineTopPx)
+        } else {
+            desiredTop
+        }
+        return desiredTop.coerceAtMost(maxSafeTop)
+    }
+
+    private fun syncDynamicTopClearance() {
+        val metrics = viewportMetrics
+        rightActionRailView?.let { rail ->
+            val lp = rail.layoutParams as? FrameLayout.LayoutParams ?: return@let
+            val desiredTop = computeDynamicTopClearancePx(metrics, metrics.rightRailTopOffsetPx)
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                rail.layoutParams = lp
+                rail.requestLayout()
+            }
+        }
+        topCenterTransientStack?.let { stack ->
+            val lp = stack.layoutParams as? FrameLayout.LayoutParams ?: return@let
+            val desiredTop = computeDynamicTopClearancePx(metrics, metrics.transientBannerTopMarginPx)
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                stack.layoutParams = lp
+                stack.requestLayout()
+            }
+        }
+    }
+
+    /**
+     * Strictly gated to compact/low-DPI viewports (`<= 520px` short edge or `<= 160 dpi`):
+     * places the single-line ellipsized corridor/status ticker inside the bounded middle flex slot
+     * between `+0 min` and `SPEED / LIMIT`, hiding it cleanly if space is tight or Hotspot dedup
+     * suppressed the text. Standard/SYNC 4A viewports leave the middle slot empty and keep the
+     * card's existing bottom status line untouched.
+     */
+    private fun syncCompactBottomTickerVisibility() {
+        val ticker = compactBottomTickerText ?: return
+        val slot = compactBottomTickerSlot
+        val sabreView = hudSabreText
+        val isCompactLowDpi = viewportMetrics.isCompactLowDpi
+        val hudActive = completedTripSummary == null && !isRouteOverviewMode
+
+        if (!isCompactLowDpi) {
+            if (ticker.visibility != View.GONE) {
+                ticker.visibility = View.GONE
+            }
+            if (sabreView != null) {
+                val targetVis = if (hudActive && lastCompactTickerText.isNotBlank()) View.VISIBLE else View.GONE
+                if (sabreView.visibility != targetVis) {
+                    sabreView.visibility = targetVis
+                }
+            }
+            return
+        }
+
+        // On compact/SYNC 3 displays, keep the stacked sabre line hidden inside hudContainer so
+        // SPEED / LIMIT stays sleek and never widens into the bottom-left pills.
+        if (sabreView != null && sabreView.visibility != View.GONE) {
+            sabreView.visibility = View.GONE
+        }
+
+        val density = viewportMetrics.surfaceDensity.coerceAtLeast(1f)
+        val minReadableSlotPx = (88f * density).roundToInt()
+        val slotWidth = slot?.width ?: 0
+        val hasEnoughSpace = slotWidth == 0 || slotWidth >= minReadableSlotPx
+        val shouldShow = hudActive && lastCompactTickerText.isNotBlank() && hasEnoughSpace
+        val targetVis = if (shouldShow) View.VISIBLE else View.GONE
+        if (ticker.visibility != targetVis) {
+            ticker.visibility = targetVis
+        }
+    }
+
+    private fun isTopHotspotBannerActive(): Boolean {
+        if (topRightAlertView?.visibility != View.VISIBLE) return false
+        val primary = activeThreatUiState.primaryThreat
+        if (primary != null) {
+            return primary.category == ActiveThreatCategory.HOTSPOT
+        }
+        val banner = activeTopRightBanner ?: return false
+        return !banner.isRadar &&
+            !banner.isSabreAlert &&
+            (banner.title.contains("HOTSPOT", ignoreCase = true) ||
+                banner.subtitle.contains("HEATMAP", ignoreCase = true) ||
+                banner.id.contains("hotspot", ignoreCase = true))
     }
 
     /**
@@ -1672,6 +1892,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
         val topBarRect = boundsInMap(topMergedRowView)
         val bottomLeftRect = boundsInMap(bottomLeftContainer)
+        val bottomCompactTickerRect = boundsInMap(compactBottomTickerText)
         val bottomRightRect = boundsInMap(hudContainer)
         val rightRailRect = boundsInMap(rightActionRailView)
         val hotspotRect = boundsInMap(hotspotCountdownAlertView)
@@ -1683,6 +1904,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         val rawRects = listOfNotNull(
             topBarRect,
             bottomLeftRect,
+            bottomCompactTickerRect,
             bottomRightRect,
             rightRailRect,
             hotspotRect,
@@ -1698,8 +1920,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             .maxOfOrNull { (mapH - it.top).roundToInt().coerceAtLeast(0) }
             ?: 0
         val rightOccupiedPx = rightRailRect?.let { (mapW - it.left).roundToInt().coerceAtLeast(0) } ?: 0
-        val isStationary = resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value) <
-            SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH
+        val isStationary = metrics.isStationarySpeedMph(
+            resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value)
+        )
         lastCameraStationaryState = isStationary
         val focal = metrics.computeCameraFocalOffset(
             topOccupiedPx = topOccupiedPx,
@@ -2037,7 +2260,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 distanceToNextTurnMeters = navStepPreview?.distanceMeters,
                 force = true,
                 isSatelliteMode = currentSettings.mapViewTheme == MapViewTheme.SATELLITE,
-                zoomOffset = viewportMetrics.zoomOffset
+                zoomOffset = viewportMetrics.zoomOffset,
+                isCompactLowDpi = viewportMetrics.isCompactLowDpi
             )
             if (resumedZoom != null) {
                 currentZoomLevel = resumedZoom
@@ -2127,13 +2351,15 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             rawPhaseTick = mysteryAnimationPhaseTick,
             isPreviewCard = false
         )
+        val activeScale = RadarAppState.activeVehicleProfile.value.effectiveMapIconScale()
+        val scaledAvatarSizePx = viewportMetrics.resolveVehicleAvatarSizePx(activeScale)
         return VehicleAvatarRenderKey(
             headlightsOn = headlightsOn,
             appearance = appearance,
             convertibleTopDown = topDown,
             isDeadReckoning = deadReckoningState.isActive,
             mysteryAnimationFrame = mysteryFrame,
-            avatarSizePx = viewportMetrics.vehicleAvatarSizePx
+            avatarSizePx = scaledAvatarSizePx
         )
     }
 
@@ -2233,7 +2459,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             telemetryMode = currentSettings.clusterTelemetryMode,
             activeVehicleProfile = RadarAppState.activeVehicleProfile.value,
             connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity.value,
-            activeRoutePlan = activePlan
+            activeRoutePlan = activePlan,
+            useMetricUnits = currentSettings.useMetricUnits
         )
     }
 
@@ -2254,9 +2481,43 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         invalidateTemplateIfChanged()
     }
 
+    private fun smoothAvatarCoordinate(rawPoint: LatLngPoint, speedMph: Double): LatLngPoint {
+        val prev = interpolatedAvatarPoint
+        if (prev == null) {
+            interpolatedAvatarPoint = rawPoint
+            return rawPoint
+        }
+        val jumpMeters = AheadFilter.haversineMeters(prev, rawPoint)
+        val next = when {
+            !jumpMeters.isFinite() || jumpMeters > 120.0 -> rawPoint
+            // Suppress parked/idle GPS wander (< 2.2 m below 3 mph) to eliminate avatar micro-shake
+            speedMph < SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH && jumpMeters < 2.2 -> prev
+            else -> {
+                val alpha = when {
+                    jumpMeters >= 20.0 -> 0.82
+                    speedMph >= 25.0 -> 0.78
+                    else -> 0.65
+                }
+                LatLngPoint(
+                    lat = prev.lat + (rawPoint.lat - prev.lat) * alpha,
+                    lng = prev.lng + (rawPoint.lng - prev.lng) * alpha
+                )
+            }
+        }
+        interpolatedAvatarPoint = next
+        return next
+    }
+
     private fun updateVehiclePosition(location: Location) {
         val map = osmMapView ?: return
-        val geo = GeoPoint(location.latitude, location.longitude)
+        val effectiveMph = if (location.hasSpeed()) {
+            location.speed * 2.23693629
+        } else {
+            speedMph
+        }
+        val rawPoint = LatLngPoint(location.latitude, location.longitude)
+        val smoothPoint = smoothAvatarCoordinate(rawPoint, effectiveMph)
+        val geo = GeoPoint(smoothPoint.lat, smoothPoint.lng)
         val marker = vehicleMarker ?: PixelSnappedVehicleMarker(map).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             val initialKey = buildVehicleAvatarRenderKey(location)
@@ -2290,12 +2551,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             prevGeo != null -> {
                 val movedMeters = AheadFilter.haversineMeters(
                     LatLngPoint(prevGeo.latitude, prevGeo.longitude),
-                    LatLngPoint(location.latitude, location.longitude)
+                    rawPoint
                 )
                 if (movedMeters >= 5.0) {
                     AheadFilter.bearingDegrees(
                         LatLngPoint(prevGeo.latitude, prevGeo.longitude),
-                        LatLngPoint(location.latitude, location.longitude)
+                        rawPoint
                     ).toFloat()
                 } else {
                     null
@@ -2303,10 +2564,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             }
             else -> null
         }
-        lastFixGeoPoint = geo
+        lastFixGeoPoint = GeoPoint(rawPoint.lat, rawPoint.lng)
 
         if (derivedBearing != null) {
             headingSession.update(targetDeg = derivedBearing, speedMps = speedMps)
+        } else if (speedMps < HeadingSmoother.STOP_LOCK_MPS) {
+            headingSession.currentHeadingDeg?.let { lockedHeading ->
+                headingSession.update(targetDeg = lockedHeading, speedMps = speedMps)
+            }
         }
 
         val headingUp = RadarAppState.settings.value.mapHeadingUp &&
@@ -2334,13 +2599,15 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             marker.rotation = -displayBearing
         }
 
-        bringVehicleMarkerToFront(map, marker)
-        val effectiveMph = if (location.hasSpeed()) {
-            location.speed * 2.23693629
-        } else {
-            speedMph
+        if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH) {
+            val prevTrailAnchor = lastLiveTrailAnchorPoint
+            if (prevTrailAnchor == null || AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint) > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS) {
+                lastLiveTrailAnchorPoint = smoothPoint
+            }
         }
-        val isStationaryNow = effectiveMph < SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH
+        updateLiveBreadcrumbTailForPoint(map, smoothPoint)
+        bringVehicleMarkerToFront(map, marker)
+        val isStationaryNow = viewportMetrics.isStationarySpeedMph(effectiveMph)
         if (lastCameraStationaryState != isStationaryNow) {
             syncHudSafeZones()
         }
@@ -2352,7 +2619,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     enabled = true,
                     distanceToNextTurnMeters = navStepPreview?.distanceMeters,
                     isSatelliteMode = currentSettings.mapViewTheme == MapViewTheme.SATELLITE,
-                    zoomOffset = viewportMetrics.zoomOffset
+                    zoomOffset = viewportMetrics.zoomOffset,
+                    isCompactLowDpi = viewportMetrics.isCompactLowDpi
                 )
                 if (nextZoom != null) {
                     currentZoomLevel = nextZoom
@@ -2363,7 +2631,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             val movedMeters = if (prevCenter != null) {
                 AheadFilter.haversineMeters(
                     LatLngPoint(prevCenter.latitude, prevCenter.longitude),
-                    LatLngPoint(geo.latitude, geo.longitude)
+                    smoothPoint
                 )
             } else {
                 Double.MAX_VALUE
@@ -2375,7 +2643,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
         updateTurnManeuverOverlay()
         updateDrivingSessionOverlay()
-        val locPt = LatLngPoint(location.latitude, location.longitude)
+        val locPt = smoothPoint
         val activeHeadingDeg = smoothedHeadingDeg?.toDouble()
             ?: derivedBearing?.toDouble()
             ?: location.takeIf { it.hasBearing() }?.bearing?.toDouble()
@@ -2553,18 +2821,23 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     /**
-     * Pins the telemetry info box (speed, Uniden R8 radar, SABRE/SATELLITE status line) to the
-     * BOTTOM-RIGHT corner strictly within `visibleArea` and `stableArea` safe insets.
+     * Anchors the unified bottom HUD row (`REPORT + RISK + +0 min` on the left, bounded flex slot
+     * in the center, and `SPEED / LIMIT / R8` card on the right) strictly inside `visibleArea` and
+     * `stableArea` safe insets so action pills and status text can never overlap.
      */
-    private fun buildOverlayLayoutParams(): FrameLayout.LayoutParams {
+    private fun buildBottomHudBarLayoutParams(): FrameLayout.LayoutParams {
         val metrics = viewportMetrics
-        val defaultPad = (16f * metrics.surfaceDensity).roundToInt()
         return FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(defaultPad, defaultPad, metrics.bottomRightMarginPx, metrics.bottomSafeMarginPx)
+            gravity = Gravity.BOTTOM
+            setMargins(
+                metrics.bottomLeftMarginPx,
+                0,
+                metrics.bottomRightMarginPx,
+                metrics.bottomSafeMarginPx
+            )
         }
     }
 
@@ -2624,9 +2897,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     /**
-     * Pins the 3-button vertical action pill strictly to the right edge of `stableArea` with a
-     * fixed top offset below the top status row so appearing/disappearing transient banners never
-     * shift or misalign it.
+     * Pins the 3-button vertical action pill strictly to the right edge of `stableArea`, dynamically
+     * anchored below the expanded top Navigation / Driving Session banner with a clean vertical gap.
      */
     private fun buildRightActionRailLayoutParams(): FrameLayout.LayoutParams {
         val metrics = viewportMetrics
@@ -2637,7 +2909,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             gravity = Gravity.TOP or Gravity.END
             setMargins(
                 0,
-                metrics.rightRailTopOffsetPx,
+                computeDynamicTopClearancePx(metrics, metrics.rightRailTopOffsetPx),
                 metrics.rightRailRightMarginPx,
                 0
             )
@@ -2645,9 +2917,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     /**
-     * Positions the independent top-center transient overlay stack directly below the top status
-     * row inside [transientOverlayLayer] so alerts and faster-route notices float freely over the
-     * map without reflowing any persistent HUD cards.
+     * Positions the independent top-center transient overlay stack strictly below the live bottom
+     * boundary of the top Navigation and Driving Session cards inside [transientOverlayLayer] so
+     * Hotspot, Ka-band, radar alerts, and faster-route notices never overlap END TRIP or top cards.
      */
     private fun buildTopCenterTransientStackLayoutParams(): FrameLayout.LayoutParams {
         val metrics = viewportMetrics
@@ -2658,7 +2930,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             setMargins(
                 metrics.topContainerLeftMarginPx,
-                metrics.transientBannerTopMarginPx,
+                computeDynamicTopClearancePx(metrics, metrics.transientBannerTopMarginPx),
                 metrics.rightRailRightMarginPx + (64f * metrics.surfaceDensity).roundToInt(),
                 0
             )
@@ -2678,22 +2950,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         if (rail.visibility != View.VISIBLE) {
             rail.visibility = View.VISIBLE
         }
-    }
-
-    /**
-     * Pins the persistent lower-left bottom control bar (REPORT + circular Risk/Mute + Traffic)
-     * strictly inside `stableArea` safe insets across all screen ratios.
-     */
-    private fun buildBottomLeftStackLayoutParams(): FrameLayout.LayoutParams {
-        val metrics = viewportMetrics
-        val defaultPad = (14f * metrics.surfaceDensity).roundToInt()
-        return FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
-            setMargins(metrics.bottomLeftMarginPx, defaultPad, defaultPad, metrics.bottomSafeMarginPx)
-        }
+        syncDynamicTopClearance()
     }
 
     private fun buildFasterRoutePromptLayoutParams(): LinearLayout.LayoutParams {
@@ -2809,6 +3066,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             !TurnManeuverHudView.shouldShowForActiveRoute(step)
         ) {
             card.visibility = View.GONE
+            topRightContainer?.post { syncDynamicTopClearance() }
             return
         }
         val currentSettings = RadarAppState.settings.value
@@ -2821,6 +3079,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
         )
         card.visibility = View.VISIBLE
+        topRightContainer?.post { syncDynamicTopClearance() }
     }
 
     private fun updateDrivingSessionOverlay() {
@@ -2829,6 +3088,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         val enabled = currentSettings.showDrivingSessionPanel
         if (completedTripSummary != null || isRouteOverviewMode || !enabled) {
             panel.visibility = View.GONE
+            topRightContainer?.post { syncDynamicTopClearance() }
             return
         }
         panel.updateSession(
@@ -2845,12 +3105,17 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         )
         panel.visibility = View.VISIBLE
         updateRightActionRail()
+        topRightContainer?.post { syncDynamicTopClearance() }
     }
 
-    private fun updateTopRightAlertOverlay() {
+    private fun updateTopRightAlertOverlay(syncBottomTicker: Boolean = true) {
         val card = topRightAlertView ?: return
+        val wasHotspotActive = isTopHotspotBannerActive()
         if (completedTripSummary != null || isRouteOverviewMode) {
             card.visibility = View.GONE
+            if (syncBottomTicker && wasHotspotActive) {
+                updateHudOverlay()
+            }
             return
         }
         val primary = activeThreatUiState.primaryThreat
@@ -2881,12 +3146,19 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 isNight = resolveOverlayIsNight()
             )
             card.visibility = View.VISIBLE
+            syncDynamicTopClearance()
+            if (syncBottomTicker && wasHotspotActive != isTopHotspotBannerActive()) {
+                updateHudOverlay()
+            }
             return
         }
 
         val banner = activeTopRightBanner
         if (banner == null) {
             card.visibility = View.GONE
+            if (syncBottomTicker && wasHotspotActive) {
+                updateHudOverlay()
+            }
             return
         }
         val mutedSec = maxOf(
@@ -2906,6 +3178,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             mutedRemainingSeconds = mutedSec
         )
         card.visibility = View.VISIBLE
+        syncDynamicTopClearance()
+        if (syncBottomTicker && wasHotspotActive != isTopHotspotBannerActive()) {
+            updateHudOverlay()
+        }
     }
 
     private fun showTopRightAlertBanner(threat: ThreatBanner) {
@@ -2933,10 +3209,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     private fun clearTopRightAlertBanner() {
+        val wasHotspotActive = isTopHotspotBannerActive()
         alertAutoHideJob?.cancel()
         alertAutoHideJob = null
         activeTopRightBanner = null
         topRightAlertView?.visibility = View.GONE
+        if (wasHotspotActive) {
+            updateHudOverlay()
+        }
     }
 
     private fun buildTripSummaryLayoutParams(): FrameLayout.LayoutParams {
@@ -2970,6 +3250,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 }
             }
             routeOverviewOverlay?.visibility = View.GONE
+            bottomHudBarRow?.visibility = View.GONE
             hudContainer?.visibility = View.GONE
             riskCircleBadgeView?.visibility = View.GONE
             trafficStatusBoxView?.visibility = View.GONE
@@ -2986,6 +3267,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             overlay?.visibility = View.GONE
             lastStartedCountdownSummaryId = null
             if (!isRouteOverviewMode) {
+                bottomHudBarRow?.visibility = View.VISIBLE
                 hudContainer?.visibility = View.VISIBLE
                 quickReportButton?.visibility = View.VISIBLE
                 updateTopCornerBadges()
@@ -2995,6 +3277,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 updateTopRightAlertOverlay()
                 updateRightActionRail()
                 updateFasterRoutePromptOverlay()
+                syncCompactBottomTickerVisibility()
             }
         }
         osmMapView?.post { syncHudSafeZones() }
@@ -3120,6 +3403,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         if (completedTripSummary != null || dest == null) {
             overlay.visibility = View.GONE
             if (completedTripSummary == null) {
+                bottomHudBarRow?.visibility = View.VISIBLE
                 hudContainer?.visibility = View.VISIBLE
                 quickReportButton?.visibility = View.VISIBLE
                 updateTopCornerBadges()
@@ -3129,6 +3413,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 updateTopRightAlertOverlay()
                 updateRightActionRail()
                 updateFasterRoutePromptOverlay()
+                syncCompactBottomTickerVisibility()
             }
             osmMapView?.post { syncHudSafeZones() }
             return
@@ -3147,6 +3432,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             precomputedSnapshot = canonicalSnapshot
         )
         overlay.visibility = View.VISIBLE
+        bottomHudBarRow?.visibility = View.GONE
         hudContainer?.visibility = View.GONE
         quickReportButton?.visibility = View.GONE
         riskCircleBadgeView?.visibility = View.GONE
@@ -3703,6 +3989,17 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     setStroke((1.2f * density).toInt(), Color.argb(190, 15, 23, 42))
                 }
             }
+            compactBottomTickerText?.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 10f * density
+                if (isNight) {
+                    setColor(Color.argb(218, 11, 17, 30))
+                    setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(145, 56, 189, 248))
+                } else {
+                    setColor(Color.argb(236, 241, 245, 249))
+                    setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(145, 15, 23, 42))
+                }
+            }
             sabreView.setTextColor(if (isNight) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59))
             tripSummaryOverlay?.refreshTheme(isNight)
             quickReportButton?.applyTheme(isNight)
@@ -3711,8 +4008,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             updateTopCornerBadges()
             updateTurnManeuverOverlay()
             updateDrivingSessionOverlay()
-            updateHotspotCountdownOverlay()
-            updateTopRightAlertOverlay()
+            updateTopRightAlertOverlay(syncBottomTicker = false)
             updateRightActionRail()
             updateFasterRoutePromptOverlay()
         }
@@ -3756,6 +4052,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 nearestAlertDistanceMiles = null
             )
         }
+        val suppressHotspotTicker = isTopHotspotBannerActive()
         val nextSabreText = formatGaugeFooterStatus(
             themeShort = themeShort,
             riskScore = syncedRiskScore,
@@ -3769,7 +4066,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             isInHotspotZone = inHotspotZone,
             activeRadarBandLabel = activeRadarBand,
             primaryThreat = primaryThreat,
-            hasActiveRadarLock = hasRadarLock
+            hasActiveRadarLock = hasRadarLock,
+            suppressHotspotTicker = suppressHotspotTicker
         )
         val nextSabreColor = when (corridorLevel) {
             CorridorStatusLevel.HOTSPOT, CorridorStatusLevel.HIGH_RISK, CorridorStatusLevel.LIVE_ALERT ->
@@ -3779,12 +4077,19 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             CorridorStatusLevel.CLEAR ->
                 if (isNight) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59)
         }
-        val sabreStateKey = "$nextSabreText|$nextSabreColor"
+        lastCompactTickerText = nextSabreText
+        lastCompactTickerColor = nextSabreColor
+        val sabreStateKey = "$nextSabreText|$nextSabreColor|$suppressHotspotTicker|${viewportMetrics.isCompactLowDpi}"
         if (sabreStateKey != lastHudSabreKey) {
             lastHudSabreKey = sabreStateKey
             sabreView.text = nextSabreText
             sabreView.setTextColor(nextSabreColor)
+            compactBottomTickerText?.let { compactTicker ->
+                compactTicker.text = nextSabreText
+                compactTicker.setTextColor(nextSabreColor)
+            }
         }
+        syncCompactBottomTickerVisibility()
 
         hudVoiceText?.let { voiceView ->
             when (val vs = voiceState) {
@@ -3866,10 +4171,15 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         hudContainer?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         topRightContainer?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         bottomLeftContainer?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
+        compactBottomTickerSlot?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         osmMapView = null
         persistentHudLayer = null
         transientOverlayLayer = null
         topCenterTransientStack = null
+        bottomHudBarRow = null
+        compactBottomTickerSlot = null
+        compactBottomTickerText = null
+        lastCompactTickerText = ""
         hudContainer = null
         hudGaugeView = null
         hudSabreText = null
@@ -3901,10 +4211,31 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         reportOverlayAutoDismissJob?.cancel()
         reportOverlayAutoDismissJob = null
         lastHudOverlayIsNight = null
+        interpolatedAvatarPoint = null
+        lastLiveTrailAnchorPoint = null
         runCatching { presentation?.dismiss() }
         presentation = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
+    }
+
+    private fun updateLiveBreadcrumbTailForPoint(map: MapView, avatarPoint: LatLngPoint?): Boolean {
+        val showBreadcrumbs = completedTripSummary == null && RadarAppState.settings.value.showBreadcrumbs7Day
+        val density = carContext.resources.displayMetrics.density
+        val activeRouteMask = if (RadarAppState.activeDestination.value != null && routePoints.size >= 2) {
+            routePoints
+        } else {
+            emptyList()
+        }
+        return overlayRenderer.updateLiveBreadcrumbTail(
+            map = map,
+            showBreadcrumbs = showBreadcrumbs,
+            liveAvatarPoint = avatarPoint,
+            segments = breadcrumbs7Day,
+            density = density,
+            activeRoutePoints = activeRouteMask,
+            sessionAnchorPoint = lastLiveTrailAnchorPoint
+        )
     }
 
     private fun renderBreadcrumbs7Day() {
@@ -3916,7 +4247,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         } else {
             emptyList()
         }
-        if (overlayRenderer.renderBreadcrumbs7Day(map, showBreadcrumbs, breadcrumbs7Day, density, activeRouteMask)) {
+        val historyChanged = overlayRenderer.renderBreadcrumbs7Day(map, showBreadcrumbs, breadcrumbs7Day, density, activeRouteMask)
+        val livePoint = interpolatedAvatarPoint ?: RadarAppState.currentLocation.value?.let {
+            LatLngPoint(it.latitude, it.longitude)
+        }
+        val tailChanged = updateLiveBreadcrumbTailForPoint(map, livePoint)
+        if (historyChanged || tailChanged) {
             bringVehicleMarkerToFront(map)
             map.invalidate()
         }

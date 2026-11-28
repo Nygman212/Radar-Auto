@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
@@ -48,7 +47,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,8 +61,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -103,6 +108,53 @@ fun DevicesScreen(
     var permissionsExpanded by rememberSaveable { mutableStateOf(!permissions.allCoreGranted) }
     var sabreIpcLogExpanded by rememberSaveable { mutableStateOf(false) }
     var sabreCopiedFeedback by rememberSaveable { mutableStateOf(false) }
+    var btDropdownExpanded by rememberSaveable { mutableStateOf(false) }
+    var selectedBtAddress by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val connectedBtAddress = (unidenState as? UnidenConnectionState.Connected)?.deviceAddress
+    val allBluetoothDevices = remember(pairedDevices, scannedBleDevices, connectedBtAddress) {
+        val byAddress = LinkedHashMap<String, SelectableBluetoothDevice>()
+        pairedDevices.forEach { paired ->
+            val key = paired.address.uppercase()
+            byAddress[key] = SelectableBluetoothDevice(
+                name = paired.name,
+                address = paired.address,
+                likelyUnidenR8 = paired.likelyUnidenR8,
+                isPaired = true,
+                rssiDbm = null,
+                isConnected = connectedBtAddress.equals(paired.address, ignoreCase = true)
+            )
+        }
+        scannedBleDevices.forEach { scanned ->
+            val key = scanned.address.uppercase()
+            val existing = byAddress[key]
+            byAddress[key] = SelectableBluetoothDevice(
+                name = scanned.name.ifBlank { existing?.name ?: scanned.address },
+                address = scanned.address,
+                likelyUnidenR8 = scanned.likelyUnidenR8 || (existing?.likelyUnidenR8 == true),
+                isPaired = scanned.isBonded || (existing?.isPaired == true),
+                rssiDbm = scanned.rssi,
+                isConnected = connectedBtAddress.equals(scanned.address, ignoreCase = true)
+            )
+        }
+        byAddress.values.sortedWith(
+            compareByDescending<SelectableBluetoothDevice> { it.isConnected }
+                .thenByDescending { it.likelyUnidenR8 }
+                .thenByDescending { it.isPaired }
+                .thenByDescending { it.rssiDbm ?: Int.MIN_VALUE }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    LaunchedEffect(connectedBtAddress, allBluetoothDevices) {
+        when {
+            connectedBtAddress != null -> selectedBtAddress = connectedBtAddress
+            selectedBtAddress == null || allBluetoothDevices.none { it.address.equals(selectedBtAddress, ignoreCase = true) } -> {
+                selectedBtAddress = allBluetoothDevices.firstOrNull()?.address
+            }
+        }
+    }
+
     LaunchedEffect(sabreCopiedFeedback) {
         if (sabreCopiedFeedback) {
             kotlinx.coroutines.delay(2_000L)
@@ -357,104 +409,345 @@ fun DevicesScreen(
                 BleRawPacketConsoleSlot(viewModel = viewModel)
             }
 
-            if (scannedBleDevices.isNotEmpty()) {
-                item(key = "scanned_ble_header", contentType = "subheader") {
-                    Text(
-                        text = "Nearby BLE Devices (${scannedBleDevices.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary
-                    )
-                }
-                items(
-                    items = scannedBleDevices,
-                    key = { "scan_${it.address}" },
-                    contentType = { "ble_device" }
-                ) { device ->
-                    val isConnectedToThis = unidenState is UnidenConnectionState.Connected &&
-                        (unidenState as UnidenConnectionState.Connected).deviceAddress == device.address
+            // Collapsible Unified Bluetooth / Uniden R8 Device Dropdown Selector
+            item(key = "bluetooth_device_selector_card", contentType = "bt_selector") {
+                val selectedDevice = allBluetoothDevices.firstOrNull {
+                    it.address.equals(selectedBtAddress, ignoreCase = true)
+                } ?: allBluetoothDevices.firstOrNull()
+                val isSelectedConnected = selectedDevice?.isConnected == true
 
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = colors.card),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isConnectedToThis) colors.successAccent
-                            else if (device.likelyUnidenR8) colors.accent.copy(alpha = 0.6f)
-                            else colors.outline
-                        ),
-                        shape = RoundedCornerShape(16.dp)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = colors.card),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelectedConnected) colors.successAccent.copy(alpha = 0.65f) else colors.outline
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("bluetooth_device_selector_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Bluetooth,
+                                    contentDescription = null,
+                                    tint = colors.accent
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = device.name,
+                                        text = stringResource(R.string.devices_bt_selector_title),
                                         style = MaterialTheme.typography.titleMedium,
                                         color = colors.textPrimary
                                     )
-                                    if (device.likelyUnidenR8) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = colors.accentContainer
-                                        ) {
-                                            Text(
-                                                text = "R8",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.onAccentContainer,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                    if (device.isBonded) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = colors.successAccent.copy(alpha = 0.16f)
-                                        ) {
-                                            Text(
-                                                text = "Paired",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.successAccent,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    RssiBarsIndicator(rssiDbm = device.rssi)
                                     Text(
-                                        text = "${device.address} • ${device.rssi} dBm",
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = if (allBluetoothDevices.isEmpty()) {
+                                            "Pair R8 in Android Bluetooth first (1 BLE slot)"
+                                        } else {
+                                            "${allBluetoothDevices.size} paired / discovered device${if (allBluetoothDevices.size == 1) "" else "s"}"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
                                         color = colors.textSecondary
                                     )
                                 }
                             }
-                            if (isConnectedToThis) {
-                                OutlinedButton(
-                                    onClick = { viewModel.disconnectR8() },
-                                    modifier = Modifier.heightIn(min = 48.dp)
+                            IconButton(
+                                onClick = { viewModel.refreshPairedDevices() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("refresh_bt_devices_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "Refresh paired devices",
+                                    tint = colors.accent
+                                )
+                            }
+                        }
+
+                        if (allBluetoothDevices.isEmpty()) {
+                            Text(
+                                text = "No paired or nearby Bluetooth devices found yet. Tap Scan BLE above or open Android Bluetooth Settings.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textSecondary
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_bt_settings_button")
+                            ) {
+                                Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Open Bluetooth Settings")
+                            }
+                        } else {
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.cardElevated,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (btDropdownExpanded) colors.accent else colors.outline
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { btDropdownExpanded = !btDropdownExpanded }
+                                        .testTag("bluetooth_device_dropdown_trigger")
                                 ) {
-                                    Text("Disconnect")
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(end = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = selectedDevice?.name ?: stringResource(R.string.devices_bt_selector_placeholder),
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = colors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                if (selectedDevice?.likelyUnidenR8 == true) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = colors.accentContainer
+                                                    ) {
+                                                        Text(
+                                                            text = "R8",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = colors.onAccentContainer,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                                if (selectedDevice?.isConnected == true) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = colors.successAccent.copy(alpha = 0.18f)
+                                                    ) {
+                                                        Text(
+                                                            text = "Connected",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = colors.successAccent,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                } else if (selectedDevice?.isPaired == true) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = colors.card
+                                                    ) {
+                                                        Text(
+                                                            text = "Paired",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = colors.textSecondary,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (selectedDevice != null) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    selectedDevice.rssiDbm?.let { rssi ->
+                                                        RssiBarsIndicator(rssiDbm = rssi)
+                                                    }
+                                                    Text(
+                                                        text = buildString {
+                                                            append(selectedDevice.address)
+                                                            selectedDevice.rssiDbm?.let { append(" • $it dBm") }
+                                                        },
+                                                        fontFamily = MonoFontFamily,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.textSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Icon(
+                                            imageVector = if (btDropdownExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                            contentDescription = stringResource(R.string.devices_bt_dropdown_cd),
+                                            tint = colors.textSecondary
+                                        )
+                                    }
                                 }
-                            } else {
-                                FilledTonalButton(
-                                    onClick = { viewModel.connectR8ByAddress(device.address) },
+
+                                DropdownMenu(
+                                    expanded = btDropdownExpanded,
+                                    onDismissRequest = { btDropdownExpanded = false },
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.86f)
+                                        .testTag("bluetooth_device_dropdown_menu")
+                                ) {
+                                    allBluetoothDevices.forEachIndexed { index, device ->
+                                        val isChosen = device.address.equals(selectedDevice?.address, ignoreCase = true)
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = device.name,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = if (isChosen || device.isConnected) FontWeight.Bold else FontWeight.Medium,
+                                                            color = if (device.isConnected) colors.successAccent else colors.textPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
+                                                        )
+                                                        if (device.likelyUnidenR8) {
+                                                            Surface(
+                                                                shape = RoundedCornerShape(5.dp),
+                                                                color = colors.accentContainer
+                                                            ) {
+                                                                Text(
+                                                                    text = "R8",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = colors.onAccentContainer,
+                                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                        if (device.isPaired) {
+                                                            Text(
+                                                                text = "Paired",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = colors.textSecondary
+                                                            )
+                                                        }
+                                                    }
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        device.rssiDbm?.let { rssi ->
+                                                            RssiBarsIndicator(rssiDbm = rssi)
+                                                        }
+                                                        Text(
+                                                            text = buildString {
+                                                                append(device.address)
+                                                                device.rssiDbm?.let { append(" • $it dBm") }
+                                                                if (device.isConnected) append(" • Active")
+                                                            },
+                                                            fontFamily = MonoFontFamily,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = colors.textSecondary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            trailingIcon = if (isChosen) {
+                                                {
+                                                    Icon(
+                                                        imageVector = Icons.Default.CheckCircle,
+                                                        contentDescription = "Selected",
+                                                        tint = if (device.isConnected) colors.successAccent else colors.accent,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onClick = {
+                                                selectedBtAddress = device.address
+                                                btDropdownExpanded = false
+                                            },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("bluetooth_device_option_${device.address}")
+                                        )
+                                        if (index < allBluetoothDevices.lastIndex) {
+                                            HorizontalDivider(color = colors.divider.copy(alpha = 0.6f))
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (selectedDevice != null) {
+                                    if (isSelectedConnected) {
+                                        OutlinedButton(
+                                            onClick = { viewModel.disconnectR8() },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("bluetooth_device_disconnect_button")
+                                        ) {
+                                            Text("Disconnect", maxLines = 1, softWrap = false)
+                                        }
+                                    } else {
+                                        FilledTonalButton(
+                                            onClick = { viewModel.connectR8ByAddress(selectedDevice.address) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("bluetooth_device_connect_button")
+                                        ) {
+                                            Text("Connect Selected", maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
-                                        .testTag("connect_scanned_${device.address}")
+                                        .testTag("open_bt_settings_button")
                                 ) {
-                                    Text("Connect")
+                                    Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("BT Settings", maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -886,148 +1179,21 @@ fun DevicesScreen(
                 }
             }
 
-            // Uniden R8 Paired Devices Section
-            item(key = "paired_header", contentType = "subheader") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Paired Uniden R8 / BLE Devices",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = "Pair R8 in Android Bluetooth first and disconnect Highway Radar / R/Tach (1 BLE slot).",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.textSecondary
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.refreshPairedDevices() },
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Refresh,
-                            contentDescription = "Refresh paired devices",
-                            tint = colors.accent
-                        )
-                    }
-                }
-            }
-
-            if (pairedDevices.isEmpty()) {
-                item(key = "paired_empty", contentType = "empty") {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = colors.card),
-                        border = BorderStroke(1.dp, colors.outline),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "No paired Bluetooth devices found (or Bluetooth permission not yet granted).",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.textSecondary
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Icon(Icons.Default.Bluetooth, contentDescription = null)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Open Bluetooth Settings")
-                            }
-                        }
-                    }
-                }
-            } else {
-                items(
-                    items = pairedDevices,
-                    key = { it.address },
-                    contentType = { "paired_device" }
-                ) { device ->
-                    val isConnectedToThis = unidenState is UnidenConnectionState.Connected &&
-                        (unidenState as UnidenConnectionState.Connected).deviceAddress == device.address
-
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = colors.card),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isConnectedToThis) colors.successAccent else colors.outline
-                        ),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = device.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = colors.textPrimary
-                                    )
-                                    if (device.likelyUnidenR8) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = colors.accentContainer
-                                        ) {
-                                            Text(
-                                                text = "R8",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.onAccentContainer,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                                Text(
-                                    text = device.address,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.textSecondary
-                                )
-                            }
-                            if (isConnectedToThis) {
-                                OutlinedButton(
-                                    onClick = { viewModel.disconnectR8() },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) {
-                                    Text("Disconnect")
-                                }
-                            } else {
-                                FilledTonalButton(
-                                    onClick = { viewModel.connectR8ByAddress(device.address) },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) {
-                                    Text("Connect")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             item(key = "devices_bottom_spacer", contentType = "spacer") {
                 Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }
 }
+
+private data class SelectableBluetoothDevice(
+    val name: String,
+    val address: String,
+    val likelyUnidenR8: Boolean,
+    val isPaired: Boolean,
+    val rssiDbm: Int?,
+    val isConnected: Boolean
+)
 
 @Composable
 private fun R8TelemetryStatsTextSlot(

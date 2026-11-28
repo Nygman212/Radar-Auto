@@ -82,10 +82,12 @@ class RiskCircleBadgeView(context: Context) : View(context) {
     private var currentMuted: Boolean = false
     private var currentStyle: RiskVisualStyle = computeVisualStyle(0, true)
     private var bottomBarCompactMode: Boolean = false
+    private var isCompactLowDpiMode: Boolean = false
 
     val displayedScore: Int get() = currentScore
     val activeStyle: RiskVisualStyle get() = currentStyle
     val isBottomBarCompactMode: Boolean get() = bottomBarCompactMode
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
     val isMutedState: Boolean get() = currentMuted
 
     private val basePlatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -136,6 +138,12 @@ class RiskCircleBadgeView(context: Context) : View(context) {
         if (bottomBarCompactMode == compact) return
         bottomBarCompactMode = compact
         requestLayout()
+        invalidate()
+    }
+
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
         invalidate()
     }
 
@@ -218,15 +226,30 @@ class RiskCircleBadgeView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, radius, ringPaint)
 
         val effectiveTextColor = if (currentMuted) Color.WHITE else currentStyle.textColor
+        val textScale = if (isCompactLowDpiMode) AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE else AutoHudTextFit.STANDARD_TEXT_SCALE
+        val maxScoreWidthPx = (radius * 1.55f).coerceAtLeast(14f * density)
+        val maxCaptionWidthPx = (radius * 1.38f).coerceAtLeast(12f * density)
+
         scorePaint.color = effectiveTextColor
-        val scoreSp = if (bottomBarCompactMode) {
+        val baseScoreSp = if (bottomBarCompactMode) {
             if (currentScore >= 100) 13.5f else 15.5f
         } else {
             if (currentScore >= 100) 16.5f else 19f
         }
-        scorePaint.textSize = scoreSp * density
+        val scoreStr = currentScore.toString()
+        if (isCompactLowDpiMode) {
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = scorePaint,
+                text = scoreStr,
+                desiredSizePx = baseScoreSp * density * textScale,
+                minSizePx = 11f * density,
+                maxWidthPx = maxScoreWidthPx
+            )
+        } else {
+            scorePaint.textSize = baseScoreSp * density
+        }
         val scoreBaseline = cy + scorePaint.textSize * 0.10f
-        canvas.drawText(currentScore.toString(), cx, scoreBaseline, scorePaint)
+        canvas.drawText(scoreStr, cx, scoreBaseline, scorePaint)
 
         captionPaint.color = if (currentMuted) {
             Color.rgb(254, 202, 202)
@@ -238,8 +261,20 @@ class RiskCircleBadgeView(context: Context) : View(context) {
                 Color.blue(effectiveTextColor)
             )
         }
-        captionPaint.textSize = (if (bottomBarCompactMode) 7f else 8f) * density
-        canvas.drawText(if (currentMuted) "MUTED" else "RISK", cx, cy + radius * 0.68f, captionPaint)
+        val captionStr = if (currentMuted) "MUTED" else "RISK"
+        val baseCaptionSp = if (bottomBarCompactMode) 7f else 8f
+        if (isCompactLowDpiMode) {
+            AutoHudTextFit.fitSingleLinePaintTextSize(
+                paint = captionPaint,
+                text = captionStr,
+                desiredSizePx = baseCaptionSp * density * textScale,
+                minSizePx = 6f * density,
+                maxWidthPx = maxCaptionWidthPx
+            )
+        } else {
+            captionPaint.textSize = baseCaptionSp * density
+        }
+        canvas.drawText(captionStr, cx, cy + radius * 0.68f, captionPaint)
 
         // Distinct top-right muted-speaker badge when muted
         if (currentMuted) {
@@ -326,10 +361,12 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
     private var lastDelayMinutes: Int = -1
     private var lastIsNight: Boolean? = null
     private var bottomBarCompactMode: Boolean = false
+    private var isCompactLowDpiMode: Boolean = false
 
     val displayedDelayText: String get() = delayTextView.text.toString()
     val currentLevel: NyTrafficDelayLevel get() = trafficLightIcon.level
     val isBottomBarCompactMode: Boolean get() = bottomBarCompactMode
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
 
     init {
         orientation = VERTICAL
@@ -370,17 +407,33 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
     fun setBottomBarCompactMode(compact: Boolean) {
         if (bottomBarCompactMode == compact) return
         bottomBarCompactMode = compact
+        applyLayoutDensity()
+    }
+
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        applyLayoutDensity()
+    }
+
+    private fun applyLayoutDensity() {
+        val compact = bottomBarCompactMode
+        val lowDpi = isCompactLowDpiMode
         if (compact) {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(48f)
-            minimumWidth = dp(84f)
-            setPadding(dp(9f), dp(4f), dp(11f), dp(4f))
+            minimumWidth = dp(if (lowDpi) 82f else 84f)
+            if (lowDpi) {
+                setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            } else {
+                setPadding(dp(9f), dp(4f), dp(11f), dp(4f))
+            }
             cardDrawable.cornerRadius = dp(14f).toFloat()
             trafficLightIcon.layoutParams = LayoutParams(dp(16f), dp(32f)).apply {
-                marginEnd = dp(7f)
+                marginEnd = dp(if (lowDpi) 5f else 7f)
             }
-            delayTextView.textSize = 13.5f
+            AutoHudTextFit.applyScaledSingleLineText(delayTextView, 13.5f, isCompactLowDpi = lowDpi)
             delayTextView.layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -392,10 +445,14 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
             gravity = Gravity.CENTER_HORIZONTAL
             minimumHeight = 0
             minimumWidth = dp(64f)
-            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            if (lowDpi) {
+                setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+            } else {
+                setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            }
             cardDrawable.cornerRadius = dp(13f).toFloat()
             trafficLightIcon.layoutParams = LayoutParams(dp(22f), dp(38f))
-            delayTextView.textSize = 13f
+            AutoHudTextFit.applyScaledSingleLineText(delayTextView, 13f, isCompactLowDpi = lowDpi)
             delayTextView.layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT

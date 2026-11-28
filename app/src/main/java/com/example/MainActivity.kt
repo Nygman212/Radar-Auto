@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.Garage
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Radar
@@ -106,6 +108,7 @@ import com.example.phone.CockpitScreen
 import com.example.phone.CopilotScreen
 import com.example.phone.DevicesScreen
 import com.example.phone.DiagnosticsScreen
+import com.example.phone.GarageVehiclesScreen
 import com.example.phone.HeatmapScreen
 import com.example.phone.InstantMuteHudFab
 import com.example.phone.NavigateScreen
@@ -176,6 +179,7 @@ private enum class HudTab(
 
 const val ROUTE_DIAGNOSTICS = "diagnostics"
 const val ROUTE_COPILOT = "copilot"
+const val ROUTE_GARAGE = "garage"
 
 class MainActivity : ComponentActivity() {
 
@@ -274,6 +278,11 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             launchSingleTop = true
         }
     }
+    val openGarage: () -> Unit = {
+        navController.navigate(ROUTE_GARAGE) {
+            launchSingleTop = true
+        }
+    }
 
     LaunchedEffect(commandFeedback?.id) {
         val fb = commandFeedback ?: return@LaunchedEffect
@@ -314,6 +323,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
         }
         val isMoreDestinationActive = currentRoute == HudTab.PERFORMANCE.route ||
             currentRoute == HudTab.DEVICES.route ||
+            currentRoute == ROUTE_GARAGE ||
             currentRoute == ROUTE_COPILOT ||
             currentRoute == ROUTE_DIAGNOSTICS
 
@@ -476,6 +486,32 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 modifier = Modifier.testTag(tab.testTag)
                             )
                         }
+                        val garageSelected = currentRoute == ROUTE_GARAGE
+                        NavigationRailItem(
+                            selected = garageSelected,
+                            onClick = { openGarage() },
+                            icon = {
+                                Icon(
+                                    imageVector = if (garageSelected) Icons.Filled.Garage else Icons.Outlined.Garage,
+                                    contentDescription = stringResource(R.string.nav_garage)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.nav_garage_short),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            colors = NavigationRailItemDefaults.colors(
+                                selectedIconColor = colors.onAccentContainer,
+                                selectedTextColor = colors.onAccentContainer,
+                                indicatorColor = colors.accentContainer,
+                                unselectedIconColor = colors.textSecondary,
+                                unselectedTextColor = colors.textSecondary
+                            ),
+                            modifier = Modifier.testTag("rail_garage")
+                        )
                         val copilotSelected = currentRoute == ROUTE_COPILOT
                         NavigationRailItem(
                             selected = copilotSelected,
@@ -610,8 +646,20 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                         SettingsScreen(
                             viewModel = viewModel,
                             isExpandedWidth = isExpanded,
+                            onOpenGarage = openGarage,
                             onOpenDiagnostics = openDiagnostics,
                             onOpenCopilot = openCopilot
+                        )
+                    }
+                    composable(ROUTE_GARAGE) {
+                        GarageVehiclesScreen(
+                            viewModel = viewModel,
+                            isExpandedWidth = isExpanded,
+                            onNavigateBack = {
+                                if (!navController.popBackStack()) {
+                                    navigateToTab(navController, HudTab.SETTINGS.route)
+                                }
+                            }
                         )
                     }
                     composable(ROUTE_COPILOT) {
@@ -642,6 +690,10 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
         if (showMoreSheet && !isExpanded) {
             CompactMoreToolsSheet(
                 currentRoute = currentRoute,
+                onSelectGarage = {
+                    showMoreSheet = false
+                    openGarage()
+                },
                 onSelectPerformance = {
                     showMoreSheet = false
                     navigateToTab(navController, HudTab.PERFORMANCE.route)
@@ -668,6 +720,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
 @Composable
 private fun CompactMoreToolsSheet(
     currentRoute: String,
+    onSelectGarage: () -> Unit,
     onSelectPerformance: () -> Unit,
     onSelectDevices: () -> Unit,
     onSelectCopilot: () -> Unit,
@@ -700,6 +753,14 @@ private fun CompactMoreToolsSheet(
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
             )
 
+            CompactMoreMenuRow(
+                icon = Icons.Filled.Garage,
+                title = stringResource(R.string.nav_garage),
+                subtitle = stringResource(R.string.more_menu_garage_desc),
+                selected = currentRoute == ROUTE_GARAGE,
+                onClick = onSelectGarage,
+                testTag = "more_sheet_garage"
+            )
             CompactMoreMenuRow(
                 icon = Icons.Filled.Speed,
                 title = stringResource(R.string.nav_performance),
@@ -802,9 +863,11 @@ private fun CompactMoreMenuRow(
 internal fun navigateToTab(navController: NavHostController, route: String) {
     runCatching {
         val current = navController.currentDestination?.route
-        // Always unwind nested sub-routes (Diagnostics, Co-Pilot) so selecting Settings or any tab
-        // lands directly on that tab's root screen.
-        if (current == ROUTE_DIAGNOSTICS) {
+        // Always unwind nested sub-routes (Garage, Diagnostics, Co-Pilot) so selecting Settings or
+        // any tab lands directly on that tab's root screen.
+        if (current == ROUTE_GARAGE) {
+            navController.popBackStack(ROUTE_GARAGE, inclusive = true)
+        } else if (current == ROUTE_DIAGNOSTICS) {
             navController.popBackStack(ROUTE_DIAGNOSTICS, inclusive = true)
         } else if (current == ROUTE_COPILOT) {
             navController.popBackStack(ROUTE_COPILOT, inclusive = true)

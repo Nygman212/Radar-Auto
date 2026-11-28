@@ -1,57 +1,61 @@
 package com.example.service
 
+import com.example.state.PerformanceBenchmarkCategory
 import com.example.state.PerformanceMetricType
 import com.example.state.PerformanceRunRecord
 import com.example.state.PerformanceSummaryState
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
- * Deterministic real-time vehicle performance telemetry calculator.
+ * Deterministic real-time vehicle performance telemetry calculator driven strictly by
+ * GPS Doppler / vehicle speed telemetry (Uniden R8 primary or GPS fallback — no phone
+ * accelerometer integration).
  *
- * Measures with linear timestamp interpolation between speed samples:
- * - Standing Acceleration: 0–30 mph, 0–40 mph, 0–60 mph
- * - Rolling Acceleration: 20–40 mph, 30–60 mph
- * - Distance & Braking: Quarter Mile (1,320 ft) elapsed time + trap speed, and Braking Distance (ft)
- * - Personal Bests: All-Time Bests (persisted in Room) + Current Trip Bests
+ * Measures with linear timestamp interpolation at threshold crossings and trapezoidal
+ * speed-to-distance integration:
+ * - Standing Acceleration:
+ *   - Imperial: 0–30, 0–40, 0–55, 0–60, 0–75, 0–80, 0–100 mph
+ *   - Metric:   0–50, 0–65, 0–90, 0–100, 0–120, 0–130, 0–160 km/h
+ * - Rolling / Mid-Range:
+ *   - Imperial: 5–60, 15–35, 20–40, 20–50, 30–60, 40–70 mph
+ *   - Metric:   8–100, 25–55, 30–65, 30–80, 50–100, 65–115 km/h
+ * - Distance Runs (elapsed time + trap speed; strictly excludes 1,000 m and 2,500 m):
+ *   - Imperial: 1/8 Mile (201.168 m), 1/4 Mile (402.336 m), 500 m
+ *   - Metric:   200 m, 400 m, 500 m
+ * - Personal Bests: Independent per-benchmark All-Time Bests (persisted in Room) + Current Trip Bests
  */
 class PerformanceTelemetryEngine {
 
     companion object {
         const val LAUNCH_STANDSTILL_MPH: Double = 2.0
         const val LAUNCH_START_MPH: Double = 3.0
-        const val QUARTER_MILE_FEET: Double = 1320.0
-        const val BRAKING_MIN_START_MPH: Double = 25.0
-        const val BRAKING_DECEL_TRIGGER_MPH_PER_SEC: Double = 5.5
-        const val MPH_TO_FEET_PER_SEC: Double = 1.4666667
-        private const val MAX_RUN_DURATION_SEC: Double = 35.0
-        private const val MAX_BRAKING_DURATION_SEC: Double = 15.0
-        private const val MIN_VALID_TIME_SEC: Double = 0.5
+        const val MPH_TO_METERS_PER_SEC: Double = 0.44704
+        const val METERS_TO_FEET: Double = 3.2808399
+        const val MAX_DISTANCE_RUN_METERS: Double = 500.0
+        private const val MAX_STANDING_DURATION_SEC: Double = 45.0
+        private const val MAX_ROLLING_DURATION_SEC: Double = 35.0
+        private const val MIN_VALID_SPEED_RUN_SEC: Double = 0.5
+        private const val MIN_VALID_DISTANCE_RUN_SEC: Double = 3.5
         private const val MAX_SAMPLE_GAP_SEC: Double = 3.0
+        private const val ROLLING_HYSTERESIS_MPH: Double = 2.0
+        private const val MAX_RECENT_RUNS: Int = 60
     }
 
+    private var useMetricUnits: Boolean = false
     private var prevSpeedMph: Double? = null
     private var prevTimeMs: Long = 0L
 
-    // Standing launch state (0-30, 0-40, 0-60, Quarter Mile)
+    // Standing launch & distance state (0-55..0-100 / 0-90..0-160, 1/8 mi / 200 m, 1/4 mi / 400 m, 500 m)
     private var launchArmed: Boolean = false
     private var launchActive: Boolean = false
     private var launchStartMs: Long = 0L
-    private var launchDistanceFeet: Double = 0.0
+    private var launchDistanceMeters: Double = 0.0
     private var launchPeakSpeedMph: Double = 0.0
-    private var recorded0To30: Boolean = false
-    private var recorded0To40: Boolean = false
-    private var recorded0To60: Boolean = false
-    private var recordedQuarterMile: Boolean = false
+    private val recordedLaunchMetrics = mutableSetOf<PerformanceMetricType>()
 
-    // Rolling pull state (20-40, 30-60)
-    private var roll20StartMs: Long? = null
-    private var roll30StartMs: Long? = null
-
-    // Braking distance state
-    private var brakingActive: Boolean = false
-    private var brakingStartMs: Long = 0L
-    private var brakingStartSpeedMph: Double = 0.0
-    private var brakingDistanceFeet: Double = 0.0
+    // Independent rolling / mid-range trackers keyed by active-unit metric
+    private val rollingStartTimesMs = mutableMapOf<PerformanceMetricType, Long>()
 
     private val allTimeBests = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
     private val tripBests = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
@@ -59,6 +63,13 @@ class PerformanceTelemetryEngine {
     private var currentTripSessionId: String = ""
     private var isHoldingLastTrip: Boolean = false
     private var pendingResetOnNextTrip: Boolean = false
+
+    fun setUseMetricUnits(metric: Boolean) {
+        if (useMetricUnits == metric) return
+        useMetricUnits = metric
+        // Clear any in-flight opposite-unit rolling timers cleanly on unit switch
+        rollingStartTimesMs.keys.removeAll { !it.matchesUnits(metric) }
+    }
 
     fun seedPersistedRuns(
         runs: List<PerformanceRunRecord>,
@@ -69,7 +80,7 @@ class PerformanceTelemetryEngine {
         recentRuns.clear()
         val sorted = runs.sortedByDescending { it.recordedAtMs }
         for (run in sorted) {
-            if (recentRuns.size < 40) {
+            if (recentRuns.size < MAX_RECENT_RUNS) {
                 recentRuns.addLast(run)
             }
             val existing = allTimeBests[run.metricType]
@@ -78,7 +89,7 @@ class PerformanceTelemetryEngine {
             }
         }
 
-        // Update 4.1: Restore the last completed/recorded trip's bests across app restarts
+        // Restore the last completed/recorded trip's bests across app restarts
         // and hold them visible until a new trip is initiated.
         val resolvedSessionId = lastTripSessionId?.takeIf { it.isNotBlank() }
             ?: sorted.firstOrNull { it.tripSessionId.isNotBlank() }?.tripSessionId
@@ -128,6 +139,21 @@ class PerformanceTelemetryEngine {
         resetActiveTrackers()
     }
 
+    /**
+     * Resets an individual benchmark's All-Time Best, Current Trip Best, and matching run history.
+     */
+    fun resetMetric(metricType: PerformanceMetricType) {
+        allTimeBests.remove(metricType)
+        tripBests.remove(metricType)
+        recentRuns.removeAll { it.metricType == metricType }
+        recordedLaunchMetrics.remove(metricType)
+        rollingStartTimesMs.remove(metricType)
+        if (tripBests.isEmpty()) {
+            isHoldingLastTrip = false
+            pendingResetOnNextTrip = false
+        }
+    }
+
     fun clearAllRecords() {
         allTimeBests.clear()
         tripBests.clear()
@@ -142,29 +168,23 @@ class PerformanceTelemetryEngine {
         launchArmed = false
         launchActive = false
         launchStartMs = 0L
-        launchDistanceFeet = 0.0
+        launchDistanceMeters = 0.0
         launchPeakSpeedMph = 0.0
-        recorded0To30 = false
-        recorded0To40 = false
-        recorded0To60 = false
-        recordedQuarterMile = false
-        roll20StartMs = null
-        roll30StartMs = null
-        brakingActive = false
-        brakingStartMs = 0L
-        brakingStartSpeedMph = 0.0
-        brakingDistanceFeet = 0.0
+        recordedLaunchMetrics.clear()
+        rollingStartTimesMs.clear()
     }
 
     /**
-     * Feeds a speed sample (mph) at [timestampMs] and returns newly completed [PerformanceRunRecord]s
-     * along with the updated [PerformanceSummaryState].
+     * Feeds a GPS Doppler / vehicle speed sample (mph) at [timestampMs] and returns newly
+     * completed [PerformanceRunRecord]s along with the updated [PerformanceSummaryState].
      */
     fun onSpeedSample(
         speedMph: Double,
         timestampMs: Long,
-        tripSessionId: String = ""
+        tripSessionId: String = "",
+        useMetricUnits: Boolean = this.useMetricUnits
     ): Pair<List<PerformanceRunRecord>, PerformanceSummaryState> {
+        setUseMetricUnits(useMetricUnits)
         val cleanSpeed = speedMph.coerceIn(0.0, 240.0)
         val newRecords = mutableListOf<PerformanceRunRecord>()
 
@@ -187,146 +207,173 @@ class PerformanceTelemetryEngine {
             return newRecords to buildSummary()
         }
 
-        val avgSpeedFps = ((pSpeed + cleanSpeed) * 0.5) * MPH_TO_FEET_PER_SEC
-        val stepFeet = avgSpeedFps * dtSec
+        val avgSpeedMps = ((pSpeed + cleanSpeed) * 0.5) * MPH_TO_METERS_PER_SEC
+        val stepMeters = avgSpeedMps * dtSec
         val accelMphPerSec = (cleanSpeed - pSpeed) / dtSec
 
-        // ── 1. Standing Launch Detection (0-30, 0-40, 0-60, Quarter Mile) ──
+        // ── 1. Standing Launch & Distance Detection (GPS / vehicle speed threshold crossing) ──
         if (cleanSpeed <= LAUNCH_STANDSTILL_MPH) {
-            if (brakingActive && brakingDistanceFeet >= 15.0 && brakingStartSpeedMph >= BRAKING_MIN_START_MPH) {
-                val rec = emitRecord(
-                    metricType = PerformanceMetricType.BRAKING_DISTANCE,
-                    value = brakingDistanceFeet,
-                    startSpeed = brakingStartSpeedMph,
-                    endSpeed = cleanSpeed,
-                    peakSpeed = brakingStartSpeedMph,
-                    timestampMs = timestampMs,
-                    tripSessionId = tripSessionId
-                )
-                newRecords.add(rec)
-            }
-            brakingActive = false
             launchActive = false
             launchArmed = true
-            launchDistanceFeet = 0.0
+            launchDistanceMeters = 0.0
             launchPeakSpeedMph = 0.0
-            recorded0To30 = false
-            recorded0To40 = false
-            recorded0To60 = false
-            recordedQuarterMile = false
-            roll20StartMs = null
-            roll30StartMs = null
+            recordedLaunchMetrics.clear()
+            rollingStartTimesMs.clear()
         } else {
+            val activeStanding = PerformanceMetricType.forCategoryAndUnits(
+                PerformanceBenchmarkCategory.STANDING,
+                this.useMetricUnits
+            )
+            val activeDistances = PerformanceMetricType.forCategoryAndUnits(
+                PerformanceBenchmarkCategory.DISTANCE,
+                this.useMetricUnits
+            )
+
             if (launchArmed && !launchActive && cleanSpeed >= LAUNCH_START_MPH) {
                 launchArmed = false
                 launchActive = true
-                launchStartMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, LAUNCH_STANDSTILL_MPH)
-                launchDistanceFeet = stepFeet
+                launchStartMs = interpolateThresholdTimeMs(
+                    pTime,
+                    pSpeed,
+                    timestampMs,
+                    cleanSpeed,
+                    LAUNCH_STANDSTILL_MPH
+                )
+                launchDistanceMeters = stepMeters
                 launchPeakSpeedMph = cleanSpeed
+                recordedLaunchMetrics.clear()
             } else if (launchActive) {
                 val elapsedSec = (timestampMs - launchStartMs) / 1_000.0
-                if (elapsedSec > MAX_RUN_DURATION_SEC || accelMphPerSec < -6.0) {
+                if (elapsedSec > MAX_STANDING_DURATION_SEC || accelMphPerSec < -6.0) {
                     launchActive = false
                 } else {
-                    val prevDist = launchDistanceFeet
-                    launchDistanceFeet += stepFeet
+                    val prevDistMeters = launchDistanceMeters
+                    launchDistanceMeters += stepMeters
                     if (cleanSpeed > launchPeakSpeedMph) launchPeakSpeedMph = cleanSpeed
 
-                    if (!recorded0To30 && pSpeed < 30.0 && cleanSpeed >= 30.0) {
-                        val hitMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 30.0)
-                        val sec = (hitMs - launchStartMs) / 1_000.0
-                        if (sec in MIN_VALID_TIME_SEC..MAX_RUN_DURATION_SEC) {
-                            recorded0To30 = true
-                            newRecords.add(
-                                emitRecord(PerformanceMetricType.ZERO_TO_30, sec, 0.0, 30.0, launchPeakSpeedMph, hitMs, tripSessionId)
+                    // Standing speed benchmarks (0-55/60/75/80/100 mph or 0-90/100/120/130/160 km/h)
+                    for (metric in activeStanding) {
+                        if (metric !in recordedLaunchMetrics &&
+                            pSpeed < metric.targetSpeedMph &&
+                            cleanSpeed >= metric.targetSpeedMph
+                        ) {
+                            val hitMs = interpolateThresholdTimeMs(
+                                pTime,
+                                pSpeed,
+                                timestampMs,
+                                cleanSpeed,
+                                metric.targetSpeedMph
                             )
+                            val sec = (hitMs - launchStartMs) / 1_000.0
+                            if (sec in MIN_VALID_SPEED_RUN_SEC..MAX_STANDING_DURATION_SEC) {
+                                recordedLaunchMetrics.add(metric)
+                                newRecords.add(
+                                    emitRecord(
+                                        metricType = metric,
+                                        value = sec,
+                                        startSpeed = 0.0,
+                                        endSpeed = metric.targetSpeedMph,
+                                        peakSpeed = launchPeakSpeedMph,
+                                        timestampMs = hitMs,
+                                        tripSessionId = tripSessionId
+                                    )
+                                )
+                            }
                         }
                     }
-                    if (!recorded0To40 && pSpeed < 40.0 && cleanSpeed >= 40.0) {
-                        val hitMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 40.0)
-                        val sec = (hitMs - launchStartMs) / 1_000.0
-                        if (sec in MIN_VALID_TIME_SEC..MAX_RUN_DURATION_SEC) {
-                            recorded0To40 = true
-                            newRecords.add(
-                                emitRecord(PerformanceMetricType.ZERO_TO_40, sec, 0.0, 40.0, launchPeakSpeedMph, hitMs, tripSessionId)
-                            )
+
+                    // Distance benchmarks (1/8 mi / 200 m, 1/4 mi / 400 m, 500 m — elapsed + trap speed)
+                    for (metric in activeDistances) {
+                        val targetMeters = metric.targetDistanceMeters
+                        if (targetMeters <= 0.0 || targetMeters > MAX_DISTANCE_RUN_METERS) continue
+                        if (metric !in recordedLaunchMetrics &&
+                            prevDistMeters < targetMeters &&
+                            launchDistanceMeters >= targetMeters
+                        ) {
+                            val deltaDist = (launchDistanceMeters - prevDistMeters).coerceAtLeast(0.01)
+                            val frac = ((targetMeters - prevDistMeters) / deltaDist).coerceIn(0.0, 1.0)
+                            val hitMs = pTime + ((timestampMs - pTime) * frac).toLong()
+                            val trapSpeedMph = pSpeed + (cleanSpeed - pSpeed) * frac
+                            val sec = (hitMs - launchStartMs) / 1_000.0
+                            if (sec in MIN_VALID_DISTANCE_RUN_SEC..MAX_STANDING_DURATION_SEC) {
+                                recordedLaunchMetrics.add(metric)
+                                newRecords.add(
+                                    emitRecord(
+                                        metricType = metric,
+                                        value = sec,
+                                        startSpeed = 0.0,
+                                        endSpeed = trapSpeedMph,
+                                        peakSpeed = maxOf(launchPeakSpeedMph, trapSpeedMph),
+                                        timestampMs = hitMs,
+                                        tripSessionId = tripSessionId
+                                    )
+                                )
+                            }
                         }
                     }
-                    if (!recorded0To60 && pSpeed < 60.0 && cleanSpeed >= 60.0) {
-                        val hitMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 60.0)
-                        val sec = (hitMs - launchStartMs) / 1_000.0
-                        if (sec in MIN_VALID_TIME_SEC..MAX_RUN_DURATION_SEC) {
-                            recorded0To60 = true
-                            newRecords.add(
-                                emitRecord(PerformanceMetricType.ZERO_TO_60, sec, 0.0, 60.0, launchPeakSpeedMph, hitMs, tripSessionId)
-                            )
-                        }
-                    }
-                    if (!recordedQuarterMile && prevDist < QUARTER_MILE_FEET && launchDistanceFeet >= QUARTER_MILE_FEET) {
-                        val frac = ((QUARTER_MILE_FEET - prevDist) / (launchDistanceFeet - prevDist).coerceAtLeast(0.01))
-                            .coerceIn(0.0, 1.0)
-                        val hitMs = pTime + ((timestampMs - pTime) * frac).toLong()
-                        val trapSpeed = pSpeed + (cleanSpeed - pSpeed) * frac
-                        val sec = (hitMs - launchStartMs) / 1_000.0
-                        if (sec in 6.0..MAX_RUN_DURATION_SEC) {
-                            recordedQuarterMile = true
-                            newRecords.add(
-                                emitRecord(PerformanceMetricType.QUARTER_MILE, sec, 0.0, trapSpeed, launchPeakSpeedMph, hitMs, tripSessionId)
-                            )
-                        }
+
+                    val allStandingDone = activeStanding.all { it in recordedLaunchMetrics }
+                    val allDistancesDone = activeDistances.all { it in recordedLaunchMetrics }
+                    if ((allStandingDone && allDistancesDone) ||
+                        (allDistancesDone && launchDistanceMeters >= MAX_DISTANCE_RUN_METERS + 50.0)
+                    ) {
                         launchActive = false
                     }
                 }
             }
 
-            // ── 2. Rolling Pulls (20–40 mph and 30–60 mph) ──
-            if (pSpeed < 20.0 && cleanSpeed >= 20.0) {
-                roll20StartMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 20.0)
-            } else if (cleanSpeed < 18.0) {
-                roll20StartMs = null
-            }
-            val start20 = roll20StartMs
-            if (start20 != null && pSpeed < 40.0 && cleanSpeed >= 40.0) {
-                val hitMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 40.0)
-                val sec = (hitMs - start20) / 1_000.0
-                if (sec in MIN_VALID_TIME_SEC..25.0) {
-                    newRecords.add(
-                        emitRecord(PerformanceMetricType.TWENTY_TO_40, sec, 20.0, 40.0, cleanSpeed, hitMs, tripSessionId)
-                    )
-                }
-                roll20StartMs = null
-            }
+            // ── 2. Rolling / Mid-Range Pulls (speed threshold crossing) ──
+            val activeRolling = PerformanceMetricType.forCategoryAndUnits(
+                PerformanceBenchmarkCategory.ROLLING,
+                this.useMetricUnits
+            )
+            for (metric in activeRolling) {
+                val startTarget = metric.startSpeedMph
+                val endTarget = metric.targetSpeedMph
+                val hysteresisFloor = (startTarget - ROLLING_HYSTERESIS_MPH).coerceAtLeast(1.0)
 
-            if (pSpeed < 30.0 && cleanSpeed >= 30.0) {
-                roll30StartMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 30.0)
-            } else if (cleanSpeed < 28.0) {
-                roll30StartMs = null
-            }
-            val start30 = roll30StartMs
-            if (start30 != null && pSpeed < 60.0 && cleanSpeed >= 60.0) {
-                val hitMs = interpolateThresholdTimeMs(pTime, pSpeed, timestampMs, cleanSpeed, 60.0)
-                val sec = (hitMs - start30) / 1_000.0
-                if (sec in MIN_VALID_TIME_SEC..30.0) {
-                    newRecords.add(
-                        emitRecord(PerformanceMetricType.THIRTY_TO_60, sec, 30.0, 60.0, cleanSpeed, hitMs, tripSessionId)
+                if (pSpeed < startTarget && cleanSpeed >= startTarget) {
+                    rollingStartTimesMs[metric] = interpolateThresholdTimeMs(
+                        pTime,
+                        pSpeed,
+                        timestampMs,
+                        cleanSpeed,
+                        startTarget
                     )
+                } else if (cleanSpeed < hysteresisFloor || accelMphPerSec < -5.5) {
+                    rollingStartTimesMs.remove(metric)
                 }
-                roll30StartMs = null
-            }
 
-            // ── 3. Braking Distance (hard deceleration from >= 25 mph to full stop) ──
-            if (!brakingActive && pSpeed >= BRAKING_MIN_START_MPH && accelMphPerSec <= -BRAKING_DECEL_TRIGGER_MPH_PER_SEC) {
-                brakingActive = true
-                brakingStartMs = pTime
-                brakingStartSpeedMph = pSpeed
-                brakingDistanceFeet = stepFeet
-            } else if (brakingActive) {
-                val brakeElapsed = (timestampMs - brakingStartMs) / 1_000.0
-                if (brakeElapsed > MAX_BRAKING_DURATION_SEC || accelMphPerSec > 2.0) {
-                    brakingActive = false
-                    brakingDistanceFeet = 0.0
-                } else {
-                    brakingDistanceFeet += stepFeet
+                val startMs = rollingStartTimesMs[metric] ?: continue
+                val rollingElapsed = (timestampMs - startMs) / 1_000.0
+                if (rollingElapsed > MAX_ROLLING_DURATION_SEC) {
+                    rollingStartTimesMs.remove(metric)
+                    continue
+                }
+
+                if (pSpeed < endTarget && cleanSpeed >= endTarget) {
+                    val hitMs = interpolateThresholdTimeMs(
+                        pTime,
+                        pSpeed,
+                        timestampMs,
+                        cleanSpeed,
+                        endTarget
+                    )
+                    val sec = (hitMs - startMs) / 1_000.0
+                    if (sec in MIN_VALID_SPEED_RUN_SEC..MAX_ROLLING_DURATION_SEC) {
+                        newRecords.add(
+                            emitRecord(
+                                metricType = metric,
+                                value = sec,
+                                startSpeed = startTarget,
+                                endSpeed = endTarget,
+                                peakSpeed = cleanSpeed,
+                                timestampMs = hitMs,
+                                tripSessionId = tripSessionId
+                            )
+                        )
+                    }
+                    rollingStartTimesMs.remove(metric)
                 }
             }
         }
@@ -380,21 +427,36 @@ class PerformanceTelemetryEngine {
         isHoldingLastTrip = false
         pendingResetOnNextTrip = false
         recentRuns.addFirst(rec)
-        while (recentRuns.size > 40) {
+        while (recentRuns.size > MAX_RECENT_RUNS) {
             recentRuns.removeLast()
         }
         return rec
     }
 
     fun buildSummary(): PerformanceSummaryState {
+        val activeRollMetric = rollingStartTimesMs.entries
+            .maxByOrNull { it.key.targetSpeedMph }
+            ?.key
         val status = when {
-            brakingActive -> "Measuring Braking Distance (${brakingDistanceFeet.toInt()} ft)..."
-            launchActive -> "Timing Standing Launch (${launchDistanceFeet.toInt()} ft)..."
-            launchArmed -> "Launch Armed (0 mph — Accelerate to Time)"
-            roll30StartMs != null -> "Timing 30–60 mph Rolling Pull..."
-            roll20StartMs != null -> "Timing 20–40 mph Rolling Pull..."
+            launchActive -> {
+                val distLabel = if (useMetricUnits) {
+                    "${launchDistanceMeters.roundToInt()} m"
+                } else {
+                    "${(launchDistanceMeters * METERS_TO_FEET).roundToInt()} ft"
+                }
+                "Timing Standing / Distance Launch ($distLabel)..."
+            }
+            launchArmed -> {
+                if (useMetricUnits) {
+                    "Launch Armed (0 km/h — Accelerate to Time)"
+                } else {
+                    "Launch Armed (0 mph — Accelerate to Time)"
+                }
+            }
+            activeRollMetric != null -> "Timing ${activeRollMetric.label} Rolling Pull..."
             isHoldingLastTrip && tripBests.isNotEmpty() -> "Showing Last Trip Results — Resets on Next Trip"
-            else -> "Ready — Stop for 0–60 / 1/4 Mi or Roll 20–40 / 30–60"
+            useMetricUnits -> "Ready — Stop for 0–100 / 400 m / 500 m or Roll Mid-Range"
+            else -> "Ready — Stop for 0–60 / 1/4 Mi / 500 m or Roll Mid-Range"
         }
         return PerformanceSummaryState(
             allTimeBests = allTimeBests.toMap(),
@@ -402,7 +464,6 @@ class PerformanceTelemetryEngine {
             recentRuns = recentRuns.toList(),
             liveRunStatus = status,
             isLaunchArmed = launchArmed || launchActive,
-            isBrakingActive = brakingActive,
             tripSessionId = currentTripSessionId,
             isHoldingLastTrip = isHoldingLastTrip && tripBests.isNotEmpty()
         )

@@ -402,7 +402,20 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
 
     private fun hitView(view: View, screenX: Float, screenY: Float, pad: Float): Boolean {
         val loc = IntArray(2)
-        view.getLocationInWindow(loc)
+        if (view.isAttachedToWindow) {
+            view.getLocationInWindow(loc)
+        } else {
+            var x = 0
+            var y = 0
+            var curr: View? = view
+            while (curr != null && curr !== this) {
+                x += curr.left - curr.scrollX
+                y += curr.top - curr.scrollY
+                curr = curr.parent as? View
+            }
+            loc[0] = x
+            loc[1] = y
+        }
         val left = loc[0] - pad
         val top = loc[1] - pad
         val right = loc[0] + view.width + pad

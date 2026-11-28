@@ -48,11 +48,28 @@ object CarNavigationTemplateHelper {
     }
 
     /**
-     * Converts a maneuver distance in meters into a Car App [Distance] with clean
-     * imperial countdown granularity (miles down to 0.1 mi, then feet in crisp steps).
+     * Converts a maneuver distance in meters into a Car App [Distance] matching the active
+     * Imperial (`UNIT_MILES_P1` / `UNIT_FEET`) or Metric (`UNIT_KILOMETERS` / `UNIT_METERS`) setting.
      */
-    fun toCountdownCarDistance(distanceMeters: Int): Distance {
+    fun toCountdownCarDistance(distanceMeters: Int, useMetricUnits: Boolean = false): Distance {
         val clamped = distanceMeters.coerceAtLeast(0)
+        if (useMetricUnits) {
+            return when {
+                clamped >= 1000 -> {
+                    val km = clamped / 1000.0
+                    val unit = if (km < 10.0) Distance.UNIT_KILOMETERS_P1 else Distance.UNIT_KILOMETERS
+                    Distance.create(km, unit)
+                }
+                clamped >= 200 -> {
+                    val rounded = ((clamped / 50) * 50).coerceAtLeast(200)
+                    Distance.create(rounded.toDouble(), Distance.UNIT_METERS)
+                }
+                else -> {
+                    val rounded = ((clamped / 10) * 10).coerceAtLeast(if (clamped > 0) 10 else 0)
+                    Distance.create(rounded.toDouble(), Distance.UNIT_METERS)
+                }
+            }
+        }
         val feet = clamped * 3.28084
         return when {
             feet >= 1056.0 -> { // >= 0.2 mi
@@ -120,7 +137,8 @@ object CarNavigationTemplateHelper {
      */
     fun buildDestinationTravelEstimate(
         step: NavStepPreview,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        useMetricUnits: Boolean = false
     ): TravelEstimate {
         val remainingSec = EtaStabilizer.clampRemainingSeconds(
             remainingSeconds = step.remainingSeconds,
@@ -139,7 +157,7 @@ object CarNavigationTemplateHelper {
         }
 
         return TravelEstimate.Builder(
-            toCountdownCarDistance(step.remainingMeters),
+            toCountdownCarDistance(step.remainingMeters.coerceAtLeast(10), useMetricUnits),
             arrivalTime
         )
             .setRemainingTimeSeconds(remainingSec)

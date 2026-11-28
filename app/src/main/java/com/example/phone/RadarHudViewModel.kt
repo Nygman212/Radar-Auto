@@ -148,6 +148,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val vehicleProfiles = RadarAppState.vehicleProfiles
     val activeVehicleProfile = RadarAppState.activeVehicleProfile
     val connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity
+    val passengerOverrideConfirmed = RadarAppState.passengerOverrideConfirmed
     val ambientWeather = RadarAppState.ambientWeather
     val activeRadarAlert = RadarAppState.activeRadarAlert
     val r8Muted = RadarAppState.r8Muted
@@ -799,11 +800,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Persists vehicle-specific settings (avatar model/color/stripes and cluster telemetry mode)
-     * into the per-vehicle profile map. Never stores radar detector MAC addresses or state.
+     * Persists vehicle-specific settings (name, avatar model/color/stripes, map icon scale,
+     * Bluetooth binding, Garage/Guest pin, and cluster telemetry mode) into the per-vehicle
+     * profile map.
      */
     fun saveVehicleProfile(profile: VehicleProfile) {
-        val normalized = profile.withAvatarAppearance(profile.toAvatarAppearance())
+        val normalized = profile
+            .withAvatarAppearance(profile.toAvatarAppearance())
+            .copy(
+                displayName = profile.displayName.trim().ifEmpty { profile.avatarModel.displayName },
+                mapIconScale = profile.effectiveMapIconScale()
+            )
         val updatedMap = LinkedHashMap(RadarAppState.vehicleProfiles.value).apply {
             put(normalized.id, normalized)
         }
@@ -817,28 +824,146 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Deletes a non-preset Rental/Guest vehicle profile from the per-vehicle profile map.
-     * Built-in presets and the standalone default are protected from deletion.
+     * Shifts a vehicle one slot up (`directionDelta = -1`) or down (`directionDelta = +1`)
+     * strictly within its current section (Garage or Guest).
+     */
+    fun moveVehicleProfile(profileId: String, directionDelta: Int) {
+        val currentMap = RadarAppState.vehicleProfiles.value
+        val reordered = com.example.state.VehicleProfileClassifier.moveProfileWithinSection(
+            profiles = currentMap,
+            profileId = profileId,
+            directionDelta = directionDelta
+        )
+        if (reordered == currentMap) return
+        RadarAppState.updateVehicleProfiles(reordered)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.replaceVehicleProfiles(reordered)
+        }
+    }
+
+    /**
+     * Moves a vehicle between Garage (pinned permanently) and Guest (45-day auto-prune).
+     */
+    fun setVehicleGaragePin(profileId: String, pinToGarage: Boolean) {
+        val currentMap = RadarAppState.vehicleProfiles.value
+        val updated = com.example.state.VehicleProfileClassifier.toggleGaragePin(
+            profiles = currentMap,
+            profileId = profileId,
+            pinToGarage = pinToGarage
+        )
+        if (updated == currentMap) return
+        RadarAppState.updateVehicleProfiles(updated)
+        updated[profileId]?.let { toggled ->
+            if (RadarAppState.activeVehicleProfile.value.id == profileId) {
+                RadarAppState.applyActiveVehicleProfile(toggled)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.replaceVehicleProfiles(updated)
+        }
+    }
+
+    fun confirmPassengerOverride() = RadarAppState.confirmPassengerOverride()
+
+    fun clearPassengerOverride() = RadarAppState.clearPassengerOverride()
+
+    /**
+     * Manually switches the active vehicle profile immediately (remains open above 5 mph
+     * without requiring passenger setup confirmation).
+     */
+    fun switchActiveVehicleProfile(profileId: String) {
+        val target = RadarAppState.vehicleProfiles.value[profileId] ?: return
+        RadarAppState.applyActiveVehicleProfile(target)
+        RadarAppState.appendLog("VEHICLE", "Switched active vehicle to ${target.displayName}")
+    }
+
+    /**
+     * Establishes or updates a Garage car entry from a selected Bluetooth connection,
+     * whitelisting its MAC address for future auto-activation and associating any currently
+     * connected radar detector with that vehicle.
+     */
+    fun establishVehicleFromBluetooth(deviceAddress: String, deviceName: String): VehicleProfile? {
+        val cleanMac = deviceAddress.trim()
+        if (cleanMac.isEmpty()) return null
+        if (com.example.state.VehicleProfileClassifier.isWearableOrWatchName(deviceName)) {
+            return null
+        }
+        val connState = RadarAppState.unidenConnectionState.value
+        val connectedDetector = connState as? com.example.state.UnidenConnectionState.Connected
+        val detectorName = connectedDetector?.deviceName?.trim()?.ifEmpty { "Uniden R8" }
+        val detectorAddr = connectedDetector?.deviceAddress?.trim()?.takeIf { it.isNotEmpty() }
+
+        val established = com.example.state.VehicleProfileClassifier.establishVehicleFromBluetooth(
+            deviceAddress = cleanMac,
+            deviceName = deviceName,
+            profiles = RadarAppState.vehicleProfiles.value,
+            connectedDetectorName = detectorName,
+            connectedDetectorAddress = detectorAddr,
+            nowMs = System.currentTimeMillis()
+        )
+        saveVehicleProfile(established)
+        RadarAppState.applyActiveVehicleProfile(established)
+        val detSuffix = if (detectorName != null) " • Associated detector: $detectorName" else ""
+        RadarAppState.appendLog(
+            "VEHICLE",
+            "Whitelisted car Bluetooth ${established.displayName} (${established.bluetoothAddress})$detSuffix"
+        )
+        return established
+    }
+
+    /**
+     * Creates a new custom Garage vehicle appended first-come-first-served and returns its ID.
+     */
+    fun addCustomGarageVehicle(): String {
+        val currentMap = RadarAppState.vehicleProfiles.value
+        val garageCount = currentMap.values.count { !it.isRentalGuest }
+        val nextOrder = com.example.state.VehicleProfileClassifier.nextSortOrderForSection(
+            profiles = currentMap.values,
+            isGuestSection = false
+        )
+        val newId = "custom_vehicle_${System.currentTimeMillis()}"
+        val created = VehicleProfile(
+            id = newId,
+            displayName = "My Vehicle ${garageCount + 1}",
+            avatarModel = com.example.state.VehicleAvatarModel.GENERIC_SEDAN,
+            paintColor = com.example.state.VehiclePaintColor.VELOCITY_BLUE,
+            stripeStyle = com.example.state.VehicleStripeStyle.NONE,
+            clusterTelemetryMode = com.example.state.ClusterTelemetryMode.AUTO,
+            isBuiltInPreset = false,
+            isRentalGuest = false,
+            mapIconScale = VehicleProfile.MAP_ICON_SCALE_STANDARD,
+            sortOrder = nextOrder
+        )
+        saveVehicleProfile(created)
+        return newId
+    }
+
+    /**
+     * Forgets any non-active vehicle profile (including built-in presets).
+     * Active vehicle is always protected from deletion.
      */
     fun deleteVehicleProfile(profileId: String) {
-        if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
+        val activeId = RadarAppState.activeVehicleProfile.value.id
+        if (profileId == activeId) {
             return
         }
         val currentMap = RadarAppState.vehicleProfiles.value
-        val target = currentMap[profileId] ?: return
-        if (target.isBuiltInPreset) return
+        if (!currentMap.containsKey(profileId)) return
 
         val updatedMap = LinkedHashMap(currentMap).apply {
             remove(profileId)
         }
-        RadarAppState.updateVehicleProfiles(updatedMap)
-        if (RadarAppState.activeVehicleProfile.value.id == profileId) {
-            val fallback = updatedMap[VehicleProfile.DEFAULT_STANDALONE_ID]
-                ?: VehicleProfile.defaultStandalone()
-            RadarAppState.applyActiveVehicleProfile(fallback)
+        val forgottenUpdate = if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
+            setOf(profileId)
+        } else {
+            emptySet()
         }
         viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.deleteVehicleProfile(profileId)
+            settingsStore.deleteVehicleProfile(profileId, activeProfileId = activeId)
+        }
+        // Optimistically update in-memory state immediately for crisp UI response
+        if (forgottenUpdate.isEmpty()) {
+            RadarAppState.updateVehicleProfiles(updatedMap)
         }
     }
 
@@ -1131,6 +1256,31 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun resetPerformanceTrip() {
         RadarAppState.requestResetPerformanceTrip()
+    }
+
+    fun resetPerformanceMetric(metricType: com.example.state.PerformanceMetricType) {
+        if (serviceRunning.value) {
+            RadarAppState.requestResetPerformanceMetric(metricType)
+        } else {
+            val persistedKeys = metricType.persistedKeys()
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                        .performanceRunDao()
+                        .deleteByMetricTypes(persistedKeys)
+                }
+                val current = RadarAppState.performanceSummary.value
+                val updatedTrip = current.tripBests - metricType
+                RadarAppState.updatePerformanceSummary(
+                    current.copy(
+                        allTimeBests = current.allTimeBests - metricType,
+                        tripBests = updatedTrip,
+                        recentRuns = current.recentRuns.filterNot { it.metricType == metricType },
+                        isHoldingLastTrip = current.isHoldingLastTrip && updatedTrip.isNotEmpty()
+                    )
+                )
+            }
+        }
     }
 
     fun clearPerformanceRecords() {

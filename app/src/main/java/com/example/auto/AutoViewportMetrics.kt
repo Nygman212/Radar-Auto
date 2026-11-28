@@ -159,6 +159,31 @@ data class AutoViewportMetrics(
         return CameraFocalOffsetPx(offsetX = offsetX, offsetY = offsetY)
     }
 
+    /**
+     * Returns true when [speedMph] should use stationary camera centering within [stableRect]
+     * below the top HUD card: 0–5 mph on compact/low-DPI (SYNC 3), < 3 mph on standard/SYNC 4A.
+     */
+    fun isStationarySpeedMph(speedMph: Double): Boolean = if (isCompactLowDpi) {
+        speedMph <= com.example.service.SpeedAutoZoomController.COMPACT_LOW_SPEED_MAX_MPH
+    } else {
+        speedMph < com.example.service.SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH
+    }
+
+    /**
+     * Applies Step 2's per-vehicle `Map Icon Scale` (`1.0x / 1.25x / 1.5x`) directly on top of
+     * the display-gated base avatar size:
+     * - Compact/low-DPI (`isCompactLowDpi`): `clamp(14% * stableArea.height, 72..140)` × `mapIconScale`
+     * - Standard / SYNC 4A (`!isCompactLowDpi`): native `104dp * surfaceDensity` × `mapIconScale`
+     *   (keeping Mustang Mach-E locked at exact 150% / `156dp`).
+     */
+    fun resolveVehicleAvatarSizePx(mapIconScale: Float): Int {
+        val clampedScale = mapIconScale.coerceIn(0.75f, 2.0f)
+        val maxPx = if (isCompactLowDpi) AVATAR_SCALED_COMPACT_MAX_PX else AVATAR_SCALED_STANDARD_MAX_PX
+        return (vehicleAvatarSizePx * clampedScale)
+            .roundToInt()
+            .coerceIn(AVATAR_MIN_SIZE_PX, maxPx)
+    }
+
     companion object {
         private const val ULTRAWIDE_ASPECT_THRESHOLD = 2.0f
         private const val PORTRAIT_ASPECT_THRESHOLD = 0.85f
@@ -167,6 +192,9 @@ data class AutoViewportMetrics(
         const val AVATAR_STABLE_HEIGHT_FRACTION: Float = 0.14f
         const val AVATAR_MIN_SIZE_PX: Int = 72
         const val AVATAR_MAX_SIZE_PX: Int = 140
+        const val AVATAR_SCALED_COMPACT_MAX_PX: Int = 210
+        const val AVATAR_SCALED_STANDARD_MAX_PX: Int = 420
+        const val STANDARD_AVATAR_BASE_DP: Float = 104f
         private const val BEZEL_PAD_DP = 8f
         private const val ROUTE_OVERVIEW_SIDE_PAD_DP = 16f
         private const val ACTION_STRIP_CLEARANCE_DP = 68f
@@ -338,12 +366,20 @@ data class AutoViewportMetrics(
             val routeOverviewLeftMargin = effectiveStable.left + symmetricSlackEachSide
             val routeOverviewRightMargin = (safeW - effectiveStable.right).coerceAtLeast(0) + symmetricSlackEachSide
 
-            // Viewport-proportional vehicle avatar sizing: 14% of stableArea.height clamped [72px, 140px]
+            // Strictly gated vehicle avatar base sizing:
+            // - Compact/Low-DPI (<= 520px short edge or <= 160 dpi): 14% of stableArea.height clamped [72px, 140px]
+            // - Standard / SYNC 4A (!isCompactLowDpi): preserve native 104dp base (1.5x Mach-E = exact 156dp)
             val stableH = effectiveStable.height().coerceAtLeast(0)
-            val avatarSizePx = if (stableH > 0) {
-                (stableH * AVATAR_STABLE_HEIGHT_FRACTION).roundToInt().coerceIn(AVATAR_MIN_SIZE_PX, AVATAR_MAX_SIZE_PX)
+            val avatarSizePx = if (isCompactLowDpi) {
+                if (stableH > 0) {
+                    (stableH * AVATAR_STABLE_HEIGHT_FRACTION)
+                        .roundToInt()
+                        .coerceIn(AVATAR_MIN_SIZE_PX, AVATAR_MAX_SIZE_PX)
+                } else {
+                    AVATAR_MIN_SIZE_PX
+                }
             } else {
-                AVATAR_MIN_SIZE_PX
+                (STANDARD_AVATAR_BASE_DP * density).roundToInt().coerceAtLeast(AVATAR_MIN_SIZE_PX)
             }
             val avatarSizeDp = avatarSizePx / density
 

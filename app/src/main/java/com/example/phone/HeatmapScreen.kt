@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -873,59 +874,83 @@ fun HeatmapScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                                exportLauncher.launch("radarhud_heatmap_$stamp.json")
-                            },
-                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("export_heatmap_json_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Upload,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.heatmap_export_json),
-                                color = colors.textPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val stackVertically = maxWidth < 310.dp
+                        val exportButton: @Composable (Modifier) -> Unit = { btnModifier ->
+                            OutlinedButton(
+                                onClick = {
+                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                    exportLauncher.launch("radarhud_heatmap_$stamp.json")
+                                },
+                                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = btnModifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("export_heatmap_json_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Upload,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.heatmap_export_json),
+                                    color = colors.textPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-
-                        OutlinedButton(
-                            onClick = {
-                                importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                            },
-                            border = BorderStroke(1.dp, colors.outline),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("import_heatmap_json_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Download,
-                                contentDescription = null,
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.heatmap_import_json),
-                                color = colors.textPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        val importButton: @Composable (Modifier) -> Unit = { btnModifier ->
+                            OutlinedButton(
+                                onClick = {
+                                    importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                },
+                                border = BorderStroke(1.dp, colors.outline),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = btnModifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("import_heatmap_json_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = null,
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.heatmap_import_json),
+                                    color = colors.textPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (stackVertically) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                exportButton(Modifier.fillMaxWidth())
+                                importButton(Modifier.fillMaxWidth())
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                exportButton(Modifier.weight(1f))
+                                importButton(Modifier.weight(1f))
+                            }
                         }
                     }
                 }

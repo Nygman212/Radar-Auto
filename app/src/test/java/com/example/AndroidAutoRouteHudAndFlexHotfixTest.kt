@@ -584,11 +584,22 @@ class AndroidAutoRouteHudAndFlexHotfixTest {
             text = "188 MPH SUPER LONG READOUT",
             desiredSizePx = 36f,
             minSizePx = 10f,
-            maxWidthPx = 90f
+            maxWidthPx = 180f
         )
         assertTrue("Fitted text size ($fitted) must step down below 36px", fitted < 36f)
         paint.textSize = fitted
-        assertTrue("Fitted text width (${paint.measureText("188 MPH SUPER LONG READOUT")}) must fit <= 90px", paint.measureText("188 MPH SUPER LONG READOUT") <= 90.5f)
+        assertTrue(
+            "Fitted text width (${paint.measureText("188 MPH SUPER LONG READOUT")}) must fit <= 180px",
+            paint.measureText("188 MPH SUPER LONG READOUT") <= 180.5f
+        )
+        val minClamped = AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = paint,
+            text = "188 MPH SUPER LONG READOUT",
+            desiredSizePx = 36f,
+            minSizePx = 10f,
+            maxWidthPx = 90f
+        )
+        assertEquals("Extreme squeeze must clamp cleanly at minSizePx", 10f, minClamped, 0.01f)
 
         // Custom-drawn gauge & HUD card views accept setCompactLowDpiMode cleanly without clipping
         val gauge = HudSpeedRadarGaugeView(context)
@@ -629,33 +640,48 @@ class AndroidAutoRouteHudAndFlexHotfixTest {
     // ── PART B.3: Proportional Vehicle Avatar (14% stableArea.height, 72..140px) & Trim ───
 
     @Test
-    fun `Flex 3 - vehicle avatar uses 14 percent of stableArea height clamped 72 to 140px and trims transparent padding`() {
+    fun `Flex 3 - vehicle avatar uses 14 percent of stableArea height clamped 72 to 140px on compact low-DPI and preserves SYNC 4A 150 percent Mach-E scale`() {
         val flex = AutoViewportMetrics.compute(
             surfaceWidthPx = 800,
             surfaceHeightPx = 480,
             surfaceDpi = 160,
             visibleArea = Rect(0, 0, 800, 480),
-            stableArea = Rect(0, 0, 800, 444) // 14% = 62.16 -> clamps to 72px min
+            stableArea = Rect(0, 0, 800, 444) // compact/low-DPI: 14% = 62.16 -> clamps to 72px min
         )
+        assertTrue(flex.isCompactLowDpi)
         assertEquals(72, flex.vehicleAvatarSizePx)
 
-        val hd = AutoViewportMetrics.compute(
+        val lowDpiHd = AutoViewportMetrics.compute(
             surfaceWidthPx = 1280,
             surfaceHeightPx = 720,
-            surfaceDpi = 240,
+            surfaceDpi = 160,
             visibleArea = Rect(0, 0, 1280, 720),
-            stableArea = Rect(0, 0, 1280, 680) // 14% = 95.2 -> 95px
+            stableArea = Rect(0, 0, 1280, 680) // low-DPI (<= 160 dpi): 14% = 95.2 -> 95px
         )
-        assertEquals(95, hd.vehicleAvatarSizePx)
+        assertTrue(lowDpiHd.isCompactLowDpi)
+        assertEquals(95, lowDpiHd.vehicleAvatarSizePx)
 
-        val portrait = AutoViewportMetrics.compute(
+        val lowDpiTall = AutoViewportMetrics.compute(
+            surfaceWidthPx = 1200,
+            surfaceHeightPx = 1920,
+            surfaceDpi = 160,
+            visibleArea = Rect(0, 64, 1200, 1740),
+            stableArea = Rect(0, 64, 1200, 1700) // low-DPI (<= 160 dpi): 14% = 229 -> clamps to 140px max
+        )
+        assertTrue(lowDpiTall.isCompactLowDpi)
+        assertEquals(140, lowDpiTall.vehicleAvatarSizePx)
+
+        // Hard SYNC 4A Guardrail: 1200x1920 @ 240 dpi (!isCompactLowDpi) preserves 104dp base -> 156dp at 1.5x Mach-E
+        val sync4aPortrait = AutoViewportMetrics.compute(
             surfaceWidthPx = 1200,
             surfaceHeightPx = 1920,
             surfaceDpi = 240,
             visibleArea = Rect(0, 64, 1200, 1740),
-            stableArea = Rect(0, 64, 1200, 1700) // 14% = 229 -> clamps to 140px max
+            stableArea = Rect(0, 64, 1200, 1700)
         )
-        assertEquals(140, portrait.vehicleAvatarSizePx)
+        assertFalse(sync4aPortrait.isCompactLowDpi)
+        assertEquals(156, sync4aPortrait.vehicleAvatarSizePx) // 104dp * 1.5 density
+        assertEquals(234, sync4aPortrait.resolveVehicleAvatarSizePx(1.5f)) // 156dp * 1.5 density = exact 150% Mach-E
 
         // Padding normalization trims excessive transparent canvas margin to uniform ~90% visual fill
         val padded = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)

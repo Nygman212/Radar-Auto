@@ -337,7 +337,7 @@ class V15UnifiedFeaturesTest {
     // ── Batch C.3: Performance Statistics & Telemetry ──
 
     @Test
-    fun `PerformanceTelemetryEngine computes 0-30, 0-40, 0-60, 20-40, 30-60, Quarter Mile, Braking Distance, and All-Time vs Trip Bests`() {
+    fun `PerformanceTelemetryEngine computes 0-30, 0-40, 0-60, 20-40, 30-60, Quarter Mile, excludes Braking Distance, and tracks All-Time vs Trip Bests`() {
         val engine = PerformanceTelemetryEngine()
         var t = 1_000_000L
         val allRecorded = mutableListOf<PerformanceMetricType>()
@@ -353,20 +353,20 @@ class V15UnifiedFeaturesTest {
             allRecorded.addAll(recs.map { it.metricType })
         }
 
-        assertTrue(PerformanceMetricType.ZERO_TO_30 in allRecorded)
-        assertTrue(PerformanceMetricType.ZERO_TO_40 in allRecorded)
-        assertTrue(PerformanceMetricType.ZERO_TO_60 in allRecorded)
-        assertTrue(PerformanceMetricType.TWENTY_TO_40 in allRecorded)
-        assertTrue(PerformanceMetricType.THIRTY_TO_60 in allRecorded)
+        assertTrue(PerformanceMetricType.ZERO_TO_30_MPH in allRecorded)
+        assertTrue(PerformanceMetricType.ZERO_TO_40_MPH in allRecorded)
+        assertTrue(PerformanceMetricType.ZERO_TO_60_MPH in allRecorded)
+        assertTrue(PerformanceMetricType.ROLL_20_TO_40_MPH in allRecorded)
+        assertTrue(PerformanceMetricType.ROLL_30_TO_60_MPH in allRecorded)
         assertTrue(PerformanceMetricType.QUARTER_MILE in allRecorded)
 
-        // Now perform a hard stop from 60 mph -> 0 mph in 3 seconds (-20 mph/s)
+        // Phase 4 Step 4: Braking Distance is completely removed — hard stop emits zero braking records
         t += 1_000L; engine.onSpeedSample(60.0, t, "trip_a")
         t += 1_000L; engine.onSpeedSample(40.0, t, "trip_a")
         t += 1_000L; engine.onSpeedSample(20.0, t, "trip_a")
         t += 1_000L
         val (brakeRecs, summary) = engine.onSpeedSample(0.0, t, "trip_a")
-        assertTrue(brakeRecs.any { it.metricType == PerformanceMetricType.BRAKING_DISTANCE })
+        assertTrue("Braking Distance must remain removed in Phase 4", brakeRecs.isEmpty())
 
         assertNotNull(summary.bestZeroTo60)
         assertNotNull(summary.bestQuarterMile)

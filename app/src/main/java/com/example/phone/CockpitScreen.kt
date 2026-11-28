@@ -40,7 +40,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.text.format.DateFormat
 import com.example.R
+import com.example.service.EtaStabilizer
 import com.example.state.NavSdkStatus
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
@@ -72,6 +74,8 @@ fun CockpitScreen(
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val averageSpeedZone by viewModel.averageSpeedZone.collectAsStateWithLifecycle()
+    val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
+    val isRouteActive = activeDest != null || navStatus == NavSdkStatus.NAVIGATING
 
     val context = LocalContext.current
     val showOnboarding = (navStatus != NavSdkStatus.READY && navStatus != NavSdkStatus.NAVIGATING) ||
@@ -91,6 +95,16 @@ fun CockpitScreen(
             ) {
                 item(key = "hero_banner", contentType = "hero") {
                     CockpitHeroBannerSlot(viewModel = viewModel, navStatus = navStatus)
+                }
+                if (isRouteActive) {
+                    item(key = "active_trip_info", contentType = "active_trip_info") {
+                        CockpitActiveTripInfoSlot(
+                            viewModel = viewModel,
+                            destinationName = activeDest?.name,
+                            useMetricUnits = settings.useMetricUnits,
+                            onOpenNavigateTab = onOpenNavigateTab
+                        )
+                    }
                 }
                 item(key = "speed_radar_gauge", contentType = "gauge") {
                     CockpitSpeedGaugeSlot(viewModel = viewModel)
@@ -186,6 +200,16 @@ fun CockpitScreen(
         ) {
             item(key = "hero_banner", contentType = "hero") {
                 CockpitHeroBannerSlot(viewModel = viewModel, navStatus = navStatus)
+            }
+            if (isRouteActive) {
+                item(key = "active_trip_info", contentType = "active_trip_info") {
+                    CockpitActiveTripInfoSlot(
+                        viewModel = viewModel,
+                        destinationName = activeDest?.name,
+                        useMetricUnits = settings.useMetricUnits,
+                        onOpenNavigateTab = onOpenNavigateTab
+                    )
+                }
             }
             item(key = "speed_radar_gauge", contentType = "gauge") {
                 CockpitSpeedGaugeSlot(viewModel = viewModel)
@@ -295,6 +319,48 @@ private fun CockpitHeroBannerSlot(
             if (serviceRunning) viewModel.stopHudService() else viewModel.startHudService()
         },
         onScanForDetector = { viewModel.startSessionDetectorScan() }
+    )
+}
+
+@Composable
+private fun CockpitActiveTripInfoSlot(
+    viewModel: RadarHudViewModel,
+    destinationName: String?,
+    useMetricUnits: Boolean,
+    onOpenNavigateTab: () -> Unit
+) {
+    val navStep by viewModel.navStepPreview.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val is24Hour = DateFormat.is24HourFormat(context)
+    val etaClockText = navStep?.let { step ->
+        EtaStabilizer.formatArrivalClockTime(
+            remainingSeconds = step.remainingSeconds,
+            remainingMeters = step.remainingMeters,
+            is24Hour = is24Hour
+        )
+    } ?: "--"
+    val distanceText = navStep?.let { step ->
+        EtaStabilizer.formatRemainingDistance(
+            remainingMeters = step.remainingMeters,
+            useMetricUnits = useMetricUnits
+        )
+    } ?: "--"
+    val remainingTimeText = navStep?.let { step ->
+        EtaStabilizer.formatRemainingMinutes(
+            remainingSeconds = step.remainingSeconds,
+            remainingMeters = step.remainingMeters
+        )
+    } ?: "--"
+    val trafficDelayMin = (((navStep?.trafficDelaySeconds ?: 0) + 30) / 60).coerceAtLeast(0)
+
+    CockpitActiveTripInfoBar(
+        destinationName = destinationName ?: stringResource(R.string.cockpit_trip_info_title),
+        etaClockText = etaClockText,
+        distanceText = distanceText,
+        remainingTimeText = remainingTimeText,
+        trafficDelayMinutes = trafficDelayMin,
+        onOpenNavigateTab = onOpenNavigateTab
     )
 }
 

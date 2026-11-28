@@ -30,10 +30,31 @@ class RouteBreadcrumbRepository(
         const val MAX_GAP_DISTANCE_METERS: Double = 2_414.016 // 1.5 miles
         const val MAX_SEGMENT_METERS: Double = MAX_GAP_DISTANCE_METERS
         const val SUBDIVIDE_STEP_METERS: Double = 220.0
+        const val MAX_STITCH_GAP_METERS: Double = 150.0
         const val MIN_RECORD_SPEED_MPH: Double = 5.0
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
         private const val MAX_RENDERED_SEGMENTS: Int = 900
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
+
+        /**
+         * Prepends [anchor] onto [snappedPath] when the road-snapped batch starts 2–150 m away
+         * from the preceding anchor so free-drive road-snap transitions never leave gaps in Room.
+         */
+        fun stitchPathFromAnchor(
+            anchor: LatLngPoint,
+            snappedPath: List<LatLngPoint>
+        ): List<LatLngPoint> {
+            val first = snappedPath.firstOrNull() ?: return snappedPath
+            val leadGap = AheadFilter.haversineMeters(anchor, first)
+            return if (leadGap in 2.0..MAX_STITCH_GAP_METERS) {
+                buildList(snappedPath.size + 1) {
+                    add(anchor)
+                    addAll(snappedPath)
+                }
+            } else {
+                snappedPath
+            }
+        }
 
         /**
          * Determines whether two consecutive points within a trip should be connected
@@ -219,8 +240,9 @@ class RouteBreadcrumbRepository(
         }
 
         if (snappedPath != null && snappedPath.size >= 2) {
-            insertPolylineSegments(snappedPath, nowMs, tripSessionId)
-            lastAnchor = snappedPath.last()
+            val continuousPath = stitchPathFromAnchor(prev, snappedPath)
+            insertPolylineSegments(continuousPath, nowMs, tripSessionId)
+            lastAnchor = continuousPath.last()
         } else {
             // Subdivide larger bridged gaps into connected subsegments with shared endpoints so
             // corridor aggregation and polyline chaining preserve a seamless continuous trail.

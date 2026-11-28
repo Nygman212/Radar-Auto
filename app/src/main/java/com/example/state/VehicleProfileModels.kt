@@ -163,7 +163,12 @@ data class VehicleProfile(
     val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
     val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
     val mysteryTestAnimationsEnabled: Boolean = false,
-    val isRentalGuest: Boolean = false
+    val isRentalGuest: Boolean = false,
+    val mapIconScale: Float = defaultMapIconScaleForModel(avatarModel),
+    val sortOrder: Int = 0,
+    val lastConnectedAtMs: Long = 0L,
+    val lastDetectorUsed: String? = null,
+    val associatedDetectorAddress: String? = null
 ) {
     val effectiveStripeStyle: VehicleStripeStyle
         get() = VehicleStripeStyle.normalizeForModel(avatarModel, stripeStyle)
@@ -173,6 +178,24 @@ data class VehicleProfile(
 
     val isStandaloneDefault: Boolean
         get() = id == DEFAULT_STANDALONE_ID
+
+    val isGaragePinned: Boolean
+        get() = !isRentalGuest
+
+    fun effectiveMapIconScale(): Float = normalizeMapIconScale(mapIconScale, avatarModel)
+
+    fun isGuestExpired(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!isRentalGuest || lastConnectedAtMs <= 0L) return false
+        return (nowMs - lastConnectedAtMs) >= GUEST_AUTO_PRUNE_MS
+    }
+
+    fun guestDaysRemaining(nowMs: Long = System.currentTimeMillis()): Int? {
+        if (!isRentalGuest) return null
+        if (lastConnectedAtMs <= 0L) return GUEST_AUTO_PRUNE_DAYS
+        val elapsedMs = (nowMs - lastConnectedAtMs).coerceAtLeast(0L)
+        val remainingMs = (GUEST_AUTO_PRUNE_MS - elapsedMs).coerceAtLeast(0L)
+        return ((remainingMs + ONE_DAY_MS - 1L) / ONE_DAY_MS).toInt().coerceIn(0, GUEST_AUTO_PRUNE_DAYS)
+    }
 
     fun toAvatarAppearance(): VehicleAvatarAppearance = VehicleAvatarAppearance(
         model = avatarModel,
@@ -220,6 +243,30 @@ data class VehicleProfile(
         const val PRESET_BMW_E93_ID = "preset_bmw_e93"
         const val PRESET_LUCID_AIR_ID = "preset_lucid_air"
 
+        const val GUEST_AUTO_PRUNE_DAYS: Int = 45
+        const val ONE_DAY_MS: Long = 24L * 60L * 60L * 1000L
+        const val GUEST_AUTO_PRUNE_MS: Long = GUEST_AUTO_PRUNE_DAYS * ONE_DAY_MS
+        const val MAP_ICON_SCALE_STANDARD: Float = 1.0f
+        const val MAP_ICON_SCALE_MEDIUM: Float = 1.25f
+        const val MAP_ICON_SCALE_LARGE: Float = 1.5f
+        val MAP_ICON_SCALE_OPTIONS: List<Float> = listOf(
+            MAP_ICON_SCALE_STANDARD,
+            MAP_ICON_SCALE_MEDIUM,
+            MAP_ICON_SCALE_LARGE
+        )
+
+        fun defaultMapIconScaleForModel(model: VehicleAvatarModel): Float =
+            if (model == VehicleAvatarModel.MACH_E) MAP_ICON_SCALE_LARGE else MAP_ICON_SCALE_STANDARD
+
+        fun normalizeMapIconScale(
+            raw: Float,
+            fallbackModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E
+        ): Float {
+            if (!raw.isFinite() || raw <= 0f) return defaultMapIconScaleForModel(fallbackModel)
+            return MAP_ICON_SCALE_OPTIONS.minByOrNull { kotlin.math.abs(it - raw) }
+                ?: defaultMapIconScaleForModel(fallbackModel)
+        }
+
         val BUILT_IN_PRESET_IDS: Set<String> = setOf(
             DEFAULT_STANDALONE_ID,
             PRESET_MACH_E_ID,
@@ -241,7 +288,9 @@ data class VehicleProfile(
             paintColor = paintColor,
             stripeStyle = VehicleStripeStyle.normalizeForModel(avatarModel, stripeStyle),
             clusterTelemetryMode = clusterTelemetryMode,
-            isBuiltInPreset = true
+            isBuiltInPreset = true,
+            mapIconScale = defaultMapIconScaleForModel(avatarModel),
+            sortOrder = 0
         )
 
         fun presetMachE(
@@ -256,7 +305,9 @@ data class VehicleProfile(
             clusterTelemetryMode = ClusterTelemetryMode.AUTO,
             carMake = "Ford",
             carModel = "Mustang Mach-E",
-            isBuiltInPreset = true
+            isBuiltInPreset = true,
+            mapIconScale = MAP_ICON_SCALE_LARGE,
+            sortOrder = 1
         )
 
         fun presetMustang(
@@ -271,7 +322,9 @@ data class VehicleProfile(
             clusterTelemetryMode = ClusterTelemetryMode.AUTO,
             carMake = "Ford",
             carModel = "Mustang",
-            isBuiltInPreset = true
+            isBuiltInPreset = true,
+            mapIconScale = MAP_ICON_SCALE_STANDARD,
+            sortOrder = 2
         )
 
         fun presetFordFlex(
@@ -286,7 +339,9 @@ data class VehicleProfile(
             carMake = "Ford",
             carModel = "Flex",
             carYear = 2018,
-            isBuiltInPreset = true
+            isBuiltInPreset = true,
+            mapIconScale = MAP_ICON_SCALE_STANDARD,
+            sortOrder = 3
         )
 
         fun presetBmwE93(
@@ -301,7 +356,9 @@ data class VehicleProfile(
             carMake = "BMW",
             carModel = "335i E93",
             convertibleInteriorColor = ConvertibleInteriorColor.defaultForModel(VehicleAvatarModel.BMW_E93),
-            isBuiltInPreset = true
+            isBuiltInPreset = true,
+            mapIconScale = MAP_ICON_SCALE_STANDARD,
+            sortOrder = 4
         )
 
         fun presetLucidAir(
@@ -315,7 +372,9 @@ data class VehicleProfile(
             clusterTelemetryMode = ClusterTelemetryMode.AUTO,
             carMake = "Lucid",
             carModel = "Air",
-            isBuiltInPreset = true
+            isBuiltInPreset = true,
+            mapIconScale = MAP_ICON_SCALE_STANDARD,
+            sortOrder = 5
         )
     }
 }
@@ -329,6 +388,57 @@ data class VehicleProfile(
  * - Unrecognized vehicles / Standalone default -> [EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP]
  */
 object VehicleProfileClassifier {
+
+    /** Android BluetoothClass.Device.Major.WEARABLE (0x0700). */
+    const val BLUETOOTH_MAJOR_CLASS_WEARABLE: Int = 0x0700
+
+    private val WEARABLE_NAME_KEYWORDS: List<String> = listOf(
+        "watch",
+        "galaxy watch",
+        "pixel watch",
+        "apple watch",
+        "garmin",
+        "fitbit",
+        "wear os",
+        "wearos",
+        "smartwatch",
+        "amazfit",
+        "ticwatch",
+        "whoop",
+        "oura",
+        "mi band",
+        "galaxy fit"
+    )
+
+    fun isWearableOrWatchName(name: String?): Boolean {
+        val clean = name?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+        return WEARABLE_NAME_KEYWORDS.any { keyword -> clean.contains(keyword) }
+    }
+
+    fun isWearableDevice(
+        majorDeviceClass: Int?,
+        deviceName: String?
+    ): Boolean {
+        if (majorDeviceClass == BLUETOOTH_MAJOR_CLASS_WEARABLE) return true
+        return isWearableOrWatchName(deviceName)
+    }
+
+    fun isWatchVehicleProfile(profile: VehicleProfile): Boolean {
+        if (profile.id in VehicleProfile.BUILT_IN_PRESET_IDS) return false
+        return isWearableOrWatchName(profile.displayName) ||
+            isWearableOrWatchName(profile.bluetoothName) ||
+            isWearableOrWatchName(profile.carModel)
+    }
+
+    fun isWhitelistedBluetoothMac(
+        macAddress: String?,
+        profiles: Map<String, VehicleProfile>
+    ): Boolean {
+        val cleanMac = macAddress?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+        return profiles.values.any {
+            !isWatchVehicleProfile(it) && it.bluetoothAddress?.equals(cleanMac, ignoreCase = true) == true
+        }
+    }
 
     private fun combinedTokens(
         profile: VehicleProfile?,
@@ -447,12 +557,16 @@ object VehicleProfileClassifier {
      *    keyed to that vehicle's CarInfo/Bluetooth ID defaulting to Generic Sedan + Continuous
      *    Full-Trip cluster telemetry (`isRentalGuest = true`) without overwriting any family profile.
      */
+    private const val RECONNECT_STAMP_MIN_INTERVAL_MS = 60_000L
+
     fun matchOrCreateProfile(
         identity: VehicleIdentity,
-        profiles: Map<String, VehicleProfile>
+        profiles: Map<String, VehicleProfile>,
+        nowMs: Long = System.currentTimeMillis()
     ): Pair<VehicleProfile, Boolean> {
         if (!identity.hasVehicleSignal) {
             val standalone = profiles[VehicleProfile.DEFAULT_STANDALONE_ID]
+                ?: profiles.values.firstOrNull()
                 ?: VehicleProfile.defaultStandalone()
             return standalone to false
         }
@@ -460,7 +574,7 @@ object VehicleProfileClassifier {
         val key = identity.toProfileKey()
         val exact = profiles[key]
         if (exact != null) {
-            val enriched = enrichMetadata(exact, identity)
+            val enriched = enrichMetadataAndStampConnection(exact, identity, nowMs)
             return enriched to (enriched != exact)
         }
 
@@ -470,7 +584,7 @@ object VehicleProfileClassifier {
                 it.bluetoothAddress?.equals(cleanMac, ignoreCase = true) == true
             }
             if (byMac != null) {
-                val enriched = enrichMetadata(byMac, identity)
+                val enriched = enrichMetadataAndStampConnection(byMac, identity, nowMs)
                 return enriched to (enriched != byMac)
             }
         }
@@ -481,7 +595,7 @@ object VehicleProfileClassifier {
                 !it.isStandaloneDefault && it.bluetoothName?.equals(cleanBtName, ignoreCase = true) == true
             }
             if (byName != null) {
-                val enriched = enrichMetadata(byName, identity)
+                val enriched = enrichMetadataAndStampConnection(byName, identity, nowMs)
                 return enriched to (enriched != byName)
             }
         }
@@ -500,7 +614,7 @@ object VehicleProfileClassifier {
             if (matchingPresetId != null) {
                 val preset = profiles[matchingPresetId]
                 if (preset != null && (preset.bluetoothAddress.isNullOrBlank() || preset.bluetoothAddress.equals(cleanMac, ignoreCase = true))) {
-                    val bound = enrichMetadata(preset, identity)
+                    val bound = enrichMetadataAndStampConnection(preset, identity, nowMs)
                     return bound to true
                 }
             }
@@ -512,7 +626,7 @@ object VehicleProfileClassifier {
                     (existing.bluetoothAddress.isNullOrBlank() || existing.bluetoothAddress.equals(cleanMac, ignoreCase = true))
             }
             if (savedUnboundFamily != null) {
-                val bound = enrichMetadata(savedUnboundFamily, identity)
+                val bound = enrichMetadataAndStampConnection(savedUnboundFamily, identity, nowMs)
                 return bound to true
             }
 
@@ -522,6 +636,7 @@ object VehicleProfileClassifier {
                 VehicleAvatarModel.LUCID_AIR -> VehiclePaintColor.OXFORD_WHITE
                 else -> VehiclePaintColor.VELOCITY_BLUE
             }
+            val nextGarageOrder = nextSortOrderForSection(profiles.values, isGuestSection = false)
             val createdFamily = VehicleProfile(
                 id = key,
                 displayName = identity.displayLabel(),
@@ -535,13 +650,17 @@ object VehicleProfileClassifier {
                 carModel = identity.carModel?.trim()?.takeIf { it.isNotEmpty() },
                 carYear = identity.carYear?.takeIf { it > 1990 },
                 isBuiltInPreset = false,
-                isRentalGuest = false
+                isRentalGuest = false,
+                mapIconScale = VehicleProfile.defaultMapIconScaleForModel(familyModel),
+                sortOrder = nextGarageOrder,
+                lastConnectedAtMs = nowMs
             )
             return createdFamily to true
         }
 
         // Unrecognized vehicle -> Auto-create dedicated Rental / Guest profile keyed to CarInfo/Bluetooth ID
         // Defaults to Generic Sedan + Continuous Full-Trip without overwriting any saved family profile.
+        val nextGuestOrder = nextSortOrderForSection(profiles.values, isGuestSection = true)
         val createdRental = VehicleProfile(
             id = key,
             displayName = identity.displayLabel(),
@@ -555,12 +674,172 @@ object VehicleProfileClassifier {
             carModel = identity.carModel?.trim()?.takeIf { it.isNotEmpty() },
             carYear = identity.carYear?.takeIf { it > 1990 },
             isBuiltInPreset = false,
-            isRentalGuest = true
+            isRentalGuest = true,
+            mapIconScale = VehicleProfile.MAP_ICON_SCALE_STANDARD,
+            sortOrder = nextGuestOrder,
+            lastConnectedAtMs = nowMs
         )
         return createdRental to true
     }
 
-    private fun enrichMetadata(profile: VehicleProfile, identity: VehicleIdentity): VehicleProfile {
+    /**
+     * Strict runtime auto-activation resolver:
+     * - Bluetooth devices ONLY auto-activate when their MAC address is explicitly whitelisted
+     *   (bound to a saved non-watch vehicle profile). Unwhitelisted Bluetooth devices never
+     *   auto-activate or auto-create a vehicle entry.
+     * - Wearable/watch identities are always ignored.
+     * - When connected via pure Android Auto CarInfo without a Bluetooth MAC, matches an
+     *   existing saved profile if available, otherwise stays on Standalone default.
+     */
+    fun resolveActiveProfileForConnection(
+        identity: VehicleIdentity,
+        profiles: Map<String, VehicleProfile>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<VehicleProfile, Boolean> {
+        val fallback = profiles[VehicleProfile.DEFAULT_STANDALONE_ID]
+            ?: profiles.values.firstOrNull { !isWatchVehicleProfile(it) }
+            ?: VehicleProfile.defaultStandalone()
+
+        if (!identity.hasVehicleSignal) {
+            return fallback to false
+        }
+        if (isWearableOrWatchName(identity.bluetoothName) || isWearableOrWatchName(identity.carModel)) {
+            return fallback to false
+        }
+
+        val cleanMac = identity.bluetoothAddress?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        if (cleanMac != null) {
+            val whitelisted = profiles.values.firstOrNull {
+                !isWatchVehicleProfile(it) && it.bluetoothAddress?.equals(cleanMac, ignoreCase = true) == true
+            }
+            if (whitelisted != null) {
+                val enriched = enrichMetadataAndStampConnection(whitelisted, identity, nowMs)
+                return enriched to (enriched != whitelisted)
+            }
+            // MAC is NOT whitelisted -> do not auto-activate or auto-create via Bluetooth
+            return fallback to false
+        }
+
+        // No Bluetooth MAC: if only a Bluetooth name is present (unwhitelisted), do not auto-activate
+        val hasCarInfo = !identity.carMake.isNullOrBlank() || !identity.carModel.isNullOrBlank()
+        if (!hasCarInfo) {
+            return fallback to false
+        }
+
+        // Android Auto CarInfo without BT MAC: match existing saved family/car profile only
+        val familyModel = recognizeFamilyVehicleModel(identity)
+        if (familyModel != null) {
+            val matchingPresetId = when (familyModel) {
+                VehicleAvatarModel.MACH_E -> VehicleProfile.PRESET_MACH_E_ID
+                VehicleAvatarModel.MUSTANG -> VehicleProfile.PRESET_MUSTANG_ID
+                VehicleAvatarModel.FLEX -> VehicleProfile.PRESET_FORD_FLEX_ID
+                VehicleAvatarModel.BMW_E93 -> VehicleProfile.PRESET_BMW_E93_ID
+                VehicleAvatarModel.LUCID_AIR -> VehicleProfile.PRESET_LUCID_AIR_ID
+                else -> null
+            }
+            val matched = matchingPresetId?.let { profiles[it] }
+                ?: profiles.values.firstOrNull {
+                    !it.isStandaloneDefault && !isWatchVehicleProfile(it) && it.avatarModel == familyModel
+                }
+            if (matched != null) {
+                val enriched = enrichMetadataAndStampConnection(matched, identity, nowMs)
+                return enriched to (enriched != matched)
+            }
+        }
+
+        return fallback to false
+    }
+
+    /**
+     * Establishes or updates a Garage vehicle entry from an explicitly chosen Bluetooth device,
+     * whitelisting its MAC address and associating any currently connected radar detector.
+     */
+    fun establishVehicleFromBluetooth(
+        deviceAddress: String,
+        deviceName: String,
+        profiles: Map<String, VehicleProfile>,
+        connectedDetectorName: String? = null,
+        connectedDetectorAddress: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): VehicleProfile {
+        val cleanMac = deviceAddress.trim().uppercase(Locale.US)
+        val cleanName = deviceName.trim().ifEmpty { cleanMac }
+        val cleanDetectorName = connectedDetectorName?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDetectorAddr = connectedDetectorAddress?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+
+        // 1. Existing profile already bound to this MAC -> refresh metadata & associate detector
+        val existingByMac = profiles.values.firstOrNull {
+            !isWatchVehicleProfile(it) && it.bluetoothAddress?.equals(cleanMac, ignoreCase = true) == true
+        }
+        if (existingByMac != null) {
+            return existingByMac.copy(
+                bluetoothAddress = cleanMac,
+                bluetoothName = cleanName,
+                lastConnectedAtMs = nowMs,
+                lastDetectorUsed = cleanDetectorName ?: existingByMac.lastDetectorUsed,
+                associatedDetectorAddress = cleanDetectorAddr ?: existingByMac.associatedDetectorAddress
+            )
+        }
+
+        // 2. Recognized family vehicle name matching an unbound family preset
+        val syntheticIdentity = VehicleIdentity(bluetoothAddress = cleanMac, bluetoothName = cleanName)
+        val familyModel = recognizeFamilyVehicleModel(syntheticIdentity)
+        if (familyModel != null) {
+            val matchingPresetId = when (familyModel) {
+                VehicleAvatarModel.MACH_E -> VehicleProfile.PRESET_MACH_E_ID
+                VehicleAvatarModel.MUSTANG -> VehicleProfile.PRESET_MUSTANG_ID
+                VehicleAvatarModel.FLEX -> VehicleProfile.PRESET_FORD_FLEX_ID
+                VehicleAvatarModel.BMW_E93 -> VehicleProfile.PRESET_BMW_E93_ID
+                VehicleAvatarModel.LUCID_AIR -> VehicleProfile.PRESET_LUCID_AIR_ID
+                else -> null
+            }
+            val unboundPreset = matchingPresetId?.let { profiles[it] }
+                ?.takeIf { it.bluetoothAddress.isNullOrBlank() }
+            if (unboundPreset != null) {
+                return unboundPreset.copy(
+                    bluetoothAddress = cleanMac,
+                    bluetoothName = cleanName,
+                    isRentalGuest = false,
+                    lastConnectedAtMs = nowMs,
+                    lastDetectorUsed = cleanDetectorName ?: unboundPreset.lastDetectorUsed,
+                    associatedDetectorAddress = cleanDetectorAddr ?: unboundPreset.associatedDetectorAddress
+                )
+            }
+        }
+
+        // 3. Create new permanently pinned Garage vehicle whitelisted to this Bluetooth MAC
+        val suggestedModel = familyModel ?: VehicleAvatarModel.GENERIC_SEDAN
+        val defaultPaint = when (suggestedModel) {
+            VehicleAvatarModel.FLEX -> VehiclePaintColor.CARBONIZED_GRAY
+            VehicleAvatarModel.BMW_E93 -> VehiclePaintColor.ICONIC_SILVER
+            VehicleAvatarModel.LUCID_AIR -> VehiclePaintColor.OXFORD_WHITE
+            else -> VehiclePaintColor.VELOCITY_BLUE
+        }
+        val nextGarageOrder = nextSortOrderForSection(profiles.values, isGuestSection = false)
+        return VehicleProfile(
+            id = syntheticIdentity.toProfileKey(),
+            displayName = cleanName,
+            avatarModel = suggestedModel,
+            paintColor = ModelPaintCatalog.normalizePaintForModel(suggestedModel, defaultPaint),
+            stripeStyle = VehicleStripeStyle.NONE,
+            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            bluetoothAddress = cleanMac,
+            bluetoothName = cleanName,
+            isBuiltInPreset = false,
+            isRentalGuest = false,
+            mapIconScale = VehicleProfile.defaultMapIconScaleForModel(suggestedModel),
+            sortOrder = nextGarageOrder,
+            lastConnectedAtMs = nowMs,
+            lastDetectorUsed = cleanDetectorName,
+            associatedDetectorAddress = cleanDetectorAddr
+        )
+    }
+
+    private fun enrichMetadataAndStampConnection(
+        profile: VehicleProfile,
+        identity: VehicleIdentity,
+        nowMs: Long
+    ): VehicleProfile {
         val nextMac = identity.bluetoothAddress?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
             ?: profile.bluetoothAddress
         val nextBtName = identity.bluetoothName?.trim()?.takeIf { it.isNotEmpty() }
@@ -568,47 +847,192 @@ object VehicleProfileClassifier {
         val nextMake = identity.carMake?.trim()?.takeIf { it.isNotEmpty() } ?: profile.carMake
         val nextModel = identity.carModel?.trim()?.takeIf { it.isNotEmpty() } ?: profile.carModel
         val nextYear = identity.carYear?.takeIf { it > 1990 } ?: profile.carYear
+        val shouldStampReconnect = profile.lastConnectedAtMs <= 0L ||
+            (nowMs - profile.lastConnectedAtMs) >= RECONNECT_STAMP_MIN_INTERVAL_MS
+        val nextLastConnected = if (shouldStampReconnect) nowMs else profile.lastConnectedAtMs
         return profile.copy(
             bluetoothAddress = nextMac,
             bluetoothName = nextBtName,
             carMake = nextMake,
             carModel = nextModel,
-            carYear = nextYear
+            carYear = nextYear,
+            lastConnectedAtMs = nextLastConnected
         )
+    }
+
+    fun nextSortOrderForSection(
+        profiles: Collection<VehicleProfile>,
+        isGuestSection: Boolean
+    ): Int {
+        val maxExisting = profiles
+            .filter { it.isRentalGuest == isGuestSection }
+            .maxOfOrNull { it.sortOrder }
+        return if (maxExisting == null) 0 else maxExisting + 1
+    }
+
+    fun orderedSectionProfiles(
+        profiles: Collection<VehicleProfile>,
+        isGuestSection: Boolean
+    ): List<VehicleProfile> {
+        return profiles
+            .withIndex()
+            .filter { it.value.isRentalGuest == isGuestSection }
+            .sortedWith(compareBy<IndexedValue<VehicleProfile>>({ it.value.sortOrder }, { it.index }))
+            .map { it.value }
+    }
+
+    /**
+     * Shifts [profileId] by one slot (`directionDelta = -1` for up, `+1` for down) strictly
+     * within its own section (Garage or Guest). Returns the updated ordered map with contiguous
+     * `sortOrder` indices per section.
+     */
+    fun moveProfileWithinSection(
+        profiles: Map<String, VehicleProfile>,
+        profileId: String,
+        directionDelta: Int
+    ): Map<String, VehicleProfile> {
+        val target = profiles[profileId] ?: return profiles
+        if (directionDelta == 0) return profiles
+        val step = if (directionDelta < 0) -1 else 1
+        val garage = orderedSectionProfiles(profiles.values, isGuestSection = false).toMutableList()
+        val guests = orderedSectionProfiles(profiles.values, isGuestSection = true).toMutableList()
+        val list = if (target.isRentalGuest) guests else garage
+        val idx = list.indexOfFirst { it.id == profileId }
+        if (idx < 0) return profiles
+        val swapIdx = idx + step
+        if (swapIdx !in list.indices) return profiles
+        val moved = list.removeAt(idx)
+        list.add(swapIdx, moved)
+        return rebuildNormalizedOrderMap(garage, guests)
+    }
+
+    /**
+     * Moves a vehicle between Garage (pinned permanently) and Guest (45-day auto-prune),
+     * placing it at the end of the target section (first-come-first-served) and stamping
+     * `lastConnectedAtMs` when moved to Guest so it receives a full 45-day window.
+     */
+    fun toggleGaragePin(
+        profiles: Map<String, VehicleProfile>,
+        profileId: String,
+        pinToGarage: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Map<String, VehicleProfile> {
+        val existing = profiles[profileId] ?: return profiles
+        val targetIsGuest = !pinToGarage
+        if (existing.isRentalGuest == targetIsGuest) return profiles
+
+        val garage = orderedSectionProfiles(profiles.values, isGuestSection = false)
+            .filterNot { it.id == profileId }
+            .toMutableList()
+        val guests = orderedSectionProfiles(profiles.values, isGuestSection = true)
+            .filterNot { it.id == profileId }
+            .toMutableList()
+
+        val updated = existing.copy(
+            isRentalGuest = targetIsGuest,
+            lastConnectedAtMs = if (targetIsGuest && existing.lastConnectedAtMs <= 0L) {
+                nowMs
+            } else {
+                existing.lastConnectedAtMs
+            }
+        )
+        if (targetIsGuest) {
+            guests.add(updated)
+        } else {
+            garage.add(updated)
+        }
+        return rebuildNormalizedOrderMap(garage, guests)
+    }
+
+    fun pruneExpiredAndWatchProfiles(
+        profiles: Map<String, VehicleProfile>,
+        nowMs: Long = System.currentTimeMillis(),
+        activeProfileId: String? = null
+    ): Map<String, VehicleProfile> {
+        val kept = profiles.values.filterNot { profile ->
+            isWatchVehicleProfile(profile) || (profile.id != activeProfileId && profile.isGuestExpired(nowMs))
+        }
+        if (kept.size == profiles.size) return profiles
+        val garage = orderedSectionProfiles(kept, isGuestSection = false)
+        val guests = orderedSectionProfiles(kept, isGuestSection = true)
+        return rebuildNormalizedOrderMap(garage, guests)
+    }
+
+    fun pruneExpiredGuestProfiles(
+        profiles: Map<String, VehicleProfile>,
+        nowMs: Long = System.currentTimeMillis(),
+        activeProfileId: String? = null
+    ): Map<String, VehicleProfile> = pruneExpiredAndWatchProfiles(profiles, nowMs, activeProfileId)
+
+    private fun rebuildNormalizedOrderMap(
+        garage: List<VehicleProfile>,
+        guests: List<VehicleProfile>
+    ): Map<String, VehicleProfile> {
+        val out = LinkedHashMap<String, VehicleProfile>(garage.size + guests.size)
+        garage.forEachIndexed { index, profile ->
+            out[profile.id] = profile.copy(sortOrder = index)
+        }
+        guests.forEachIndexed { index, profile ->
+            out[profile.id] = profile.copy(sortOrder = index)
+        }
+        return out
     }
 
     fun ensureBaseProfiles(
         stored: Map<String, VehicleProfile>,
         legacyModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
         legacyColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
-        legacyStripe: VehicleStripeStyle = VehicleStripeStyle.NONE
+        legacyStripe: VehicleStripeStyle = VehicleStripeStyle.NONE,
+        forgottenPresetIds: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis(),
+        activeProfileId: String? = null
     ): Map<String, VehicleProfile> {
-        val out = LinkedHashMap<String, VehicleProfile>()
-        out[VehicleProfile.DEFAULT_STANDALONE_ID] = stored[VehicleProfile.DEFAULT_STANDALONE_ID]
-            ?: VehicleProfile.defaultStandalone(
+        val combined = LinkedHashMap<String, VehicleProfile>()
+        val presets: List<Pair<String, () -> VehicleProfile>> = listOf(
+            VehicleProfile.DEFAULT_STANDALONE_ID to {
+                VehicleProfile.defaultStandalone(
+                    avatarModel = legacyModel,
+                    paintColor = legacyColor,
+                    stripeStyle = legacyStripe
+                )
+            },
+            VehicleProfile.PRESET_MACH_E_ID to {
+                VehicleProfile.presetMachE(
+                    paintColor = if (legacyModel == VehicleAvatarModel.MACH_E) legacyColor else VehiclePaintColor.VELOCITY_BLUE,
+                    stripeStyle = if (legacyModel == VehicleAvatarModel.MACH_E) legacyStripe else VehicleStripeStyle.NONE
+                )
+            },
+            VehicleProfile.PRESET_MUSTANG_ID to { VehicleProfile.presetMustang() },
+            VehicleProfile.PRESET_FORD_FLEX_ID to { VehicleProfile.presetFordFlex() },
+            VehicleProfile.PRESET_BMW_E93_ID to { VehicleProfile.presetBmwE93() },
+            VehicleProfile.PRESET_LUCID_AIR_ID to { VehicleProfile.presetLucidAir() }
+        )
+
+        // Preserve stored order first, stripping any watch entries and expired Guest profiles
+        stored.forEach { (id, profile) ->
+            if (!isWatchVehicleProfile(profile) && (profile.id == activeProfileId || !profile.isGuestExpired(nowMs))) {
+                combined[id] = profile.copy(
+                    mapIconScale = profile.effectiveMapIconScale()
+                )
+            }
+        }
+        presets.forEach { (presetId, factory) ->
+            if (!combined.containsKey(presetId) && presetId !in forgottenPresetIds) {
+                val seeded = factory()
+                val nextOrder = nextSortOrderForSection(combined.values, isGuestSection = seeded.isRentalGuest)
+                combined[presetId] = seeded.copy(sortOrder = nextOrder)
+            }
+        }
+        if (combined.isEmpty()) {
+            combined[VehicleProfile.DEFAULT_STANDALONE_ID] = VehicleProfile.defaultStandalone(
                 avatarModel = legacyModel,
                 paintColor = legacyColor,
                 stripeStyle = legacyStripe
             )
-        out[VehicleProfile.PRESET_MACH_E_ID] = stored[VehicleProfile.PRESET_MACH_E_ID]
-            ?: VehicleProfile.presetMachE(
-                paintColor = if (legacyModel == VehicleAvatarModel.MACH_E) legacyColor else VehiclePaintColor.VELOCITY_BLUE,
-                stripeStyle = if (legacyModel == VehicleAvatarModel.MACH_E) legacyStripe else VehicleStripeStyle.NONE
-            )
-        out[VehicleProfile.PRESET_MUSTANG_ID] = stored[VehicleProfile.PRESET_MUSTANG_ID]
-            ?: VehicleProfile.presetMustang()
-        out[VehicleProfile.PRESET_FORD_FLEX_ID] = stored[VehicleProfile.PRESET_FORD_FLEX_ID]
-            ?: VehicleProfile.presetFordFlex()
-        out[VehicleProfile.PRESET_BMW_E93_ID] = stored[VehicleProfile.PRESET_BMW_E93_ID]
-            ?: VehicleProfile.presetBmwE93()
-        out[VehicleProfile.PRESET_LUCID_AIR_ID] = stored[VehicleProfile.PRESET_LUCID_AIR_ID]
-            ?: VehicleProfile.presetLucidAir()
-        stored.forEach { (id, profile) ->
-            if (!out.containsKey(id)) {
-                out[id] = profile
-            }
         }
-        return out
+        val garage = orderedSectionProfiles(combined.values, isGuestSection = false)
+        val guests = orderedSectionProfiles(combined.values, isGuestSection = true)
+        return rebuildNormalizedOrderMap(garage, guests)
     }
 }
 
@@ -653,6 +1077,17 @@ object VehicleProfileJsonCodec {
             obj.put("mysteryVehicleVariant", p.mysteryVehicleVariant.name)
             obj.put("mysteryTestAnimationsEnabled", p.mysteryTestAnimationsEnabled)
             obj.put("isRentalGuest", p.isRentalGuest)
+            obj.put("mapIconScale", p.effectiveMapIconScale().toDouble())
+            obj.put("sortOrder", p.sortOrder)
+            if (p.lastConnectedAtMs > 0L) {
+                obj.put("lastConnectedAtMs", p.lastConnectedAtMs)
+            }
+            p.lastDetectorUsed?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                obj.put("lastDetectorUsed", it)
+            }
+            p.associatedDetectorAddress?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                obj.put("associatedDetectorAddress", it)
+            }
             arr.put(obj)
         }
         return arr.toString()
@@ -693,6 +1128,19 @@ object VehicleProfileJsonCodec {
                     VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
                     VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
                 )
+                val rawScale = if (obj.has("mapIconScale") && !obj.isNull("mapIconScale")) {
+                    obj.optDouble("mapIconScale", VehicleProfile.defaultMapIconScaleForModel(model).toDouble()).toFloat()
+                } else {
+                    VehicleProfile.defaultMapIconScaleForModel(model)
+                }
+                val sortOrder = if (obj.has("sortOrder") && !obj.isNull("sortOrder")) {
+                    obj.optInt("sortOrder", i)
+                } else {
+                    i
+                }
+                val lastConnectedAtMs = obj.optLong("lastConnectedAtMs", 0L).coerceAtLeast(0L)
+                val lastDetectorUsed = obj.optString("lastDetectorUsed").trim().ifEmpty { null }
+                val associatedDetectorAddress = obj.optString("associatedDetectorAddress").trim().ifEmpty { null }
                 result[id] = VehicleProfile(
                     id = id,
                     displayName = displayName,
@@ -717,7 +1165,12 @@ object VehicleProfileJsonCodec {
                     lucidRoofArchTrim = LucidRoofArchTrim.fromStorageName(obj.optString("lucidRoofArchTrim")),
                     mysteryVehicleVariant = MysteryVehicleVariant.fromStorageName(obj.optString("mysteryVehicleVariant")),
                     mysteryTestAnimationsEnabled = obj.optBoolean("mysteryTestAnimationsEnabled", false),
-                    isRentalGuest = obj.optBoolean("isRentalGuest", false)
+                    isRentalGuest = obj.optBoolean("isRentalGuest", false),
+                    mapIconScale = VehicleProfile.normalizeMapIconScale(rawScale, model),
+                    sortOrder = sortOrder,
+                    lastConnectedAtMs = lastConnectedAtMs,
+                    lastDetectorUsed = lastDetectorUsed,
+                    associatedDetectorAddress = associatedDetectorAddress
                 )
             }
             result

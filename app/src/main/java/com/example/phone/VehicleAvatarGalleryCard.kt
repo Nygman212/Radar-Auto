@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -340,7 +341,8 @@ internal fun VehicleAvatarGalleryCard(
                                 label = {
                                     Text(
                                         text = "${profile.displayName}$rentalTag$liveTag",
-                                        maxLines = 1,
+                                        maxLines = 2,
+                                        softWrap = true,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 },
@@ -444,45 +446,54 @@ internal fun VehicleAvatarGalleryCard(
                     .fillMaxWidth()
                     .testTag("vehicle_avatar_preview_stage")
             ) {
-                Row(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(100.dp)
-                            .testTag("vehicle_avatar_preview_image"),
-                        contentAlignment = Alignment.Center
+                    val isNarrowStage = maxWidth < 300.dp
+                    val stageBoxSize = if (isNarrowStage) 82.dp else 96.dp
+                    val stageImgSize = if (isNarrowStage) 78.dp else 92.dp
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isNarrowStage) 10.dp else 12.dp)
                     ) {
-                        Image(
-                            bitmap = previewBitmap,
-                            contentDescription = "$previewTitle in ${resolvedSwatch.displayName}",
-                            modifier = Modifier.size(96.dp)
-                        )
-                    }
+                        Box(
+                            modifier = Modifier
+                                .size(stageBoxSize)
+                                .testTag("vehicle_avatar_preview_image"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = previewBitmap,
+                                contentDescription = "$previewTitle in ${resolvedSwatch.displayName}",
+                                modifier = Modifier.size(stageImgSize)
+                            )
+                        }
 
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = previewTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFFF8FAFC),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = previewSubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = previewTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFF8FAFC),
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("vehicle_avatar_preview_title")
+                            )
+                            Text(
+                                text = previewSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCBD5E1),
+                                maxLines = 3,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
 
                         // Mystery "Test Animations" active preview badge
                         if (selectedModel == VehicleAvatarModel.MYSTERY && appearance.mysteryTestAnimationsEnabled) {
@@ -580,10 +591,11 @@ internal fun VehicleAvatarGalleryCard(
                                 borderColor = Color(0xFF475569),
                                 selectedBorderColor = Color(0xFF38BDF8)
                             ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("vehicle_avatar_headlight_preview_toggle")
-                        )
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("vehicle_avatar_headlight_preview_toggle")
+                            )
+                        }
                     }
                 }
             }

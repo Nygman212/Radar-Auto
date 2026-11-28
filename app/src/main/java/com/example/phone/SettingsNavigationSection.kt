@@ -196,6 +196,94 @@ internal fun SettingsAppearanceCard(
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
+            // Distance Units (Imperial mi default vs Metric km)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.units_distance_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = stringResource(R.string.units_distance_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    SolidStatusBadge(
+                        text = if (settings.useMetricUnits) "Metric" else "Imperial",
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer,
+                        modifier = Modifier.testTag("settings_distance_units_badge")
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_distance_units_row"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val unitOptions = listOf(
+                        false to stringResource(R.string.units_imperial_label),
+                        true to stringResource(R.string.units_metric_label)
+                    )
+                    unitOptions.forEach { (isMetric, label) ->
+                        val selected = settings.useMetricUnits == isMetric
+                        val tag = if (isMetric) "settings_units_metric" else "settings_units_imperial"
+                        if (selected) {
+                            Button(
+                                onClick = { onSaveSettings(settings.copy(useMetricUnits = isMetric)) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = if (colors.isDark) colors.canvas else colors.onDanger
+                                )
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onSaveSettings(settings.copy(useMetricUnits = isMetric)) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                border = BorderStroke(1.dp, colors.outline)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.textPrimary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
             // North-Up Arrival Debrief Duration (0s [Off] – 60s, default 20s)
             SliderSettingRow(
                 title = stringResource(R.string.arrival_debrief_duration_title),

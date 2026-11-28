@@ -451,7 +451,7 @@ data class GpsLossMuteZoneEntity(
 }
 
 /**
- * Persisted acceleration, quarter-mile, and braking distance run records for all-time bests
+ * Persisted standing, rolling, and drag-distance performance run records for all-time bests
  * and trip telemetry history.
  */
 @Entity(
@@ -472,8 +472,7 @@ data class PerformanceRunEntity(
     val tripSessionId: String = ""
 ) {
     fun toModel(): com.example.state.PerformanceRunRecord? {
-        val type = com.example.state.PerformanceMetricType.entries
-            .firstOrNull { it.name == metricType } ?: return null
+        val type = com.example.state.PerformanceMetricType.fromPersistedName(metricType) ?: return null
         return com.example.state.PerformanceRunRecord(
             id = id,
             metricType = type,

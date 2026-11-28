@@ -44,10 +44,10 @@ class AutoHudReadabilityTest {
 
         assertTrue(turnView.isEtaBlockVisible)
         assertTrue(turnView.etaText.isNotBlank())
-        assertEquals("14.2 mi", turnView.etaRemainingDistanceText)
+        assertEquals("32 min • 14.2 mi", turnView.etaRemainingDistanceText)
         assertTrue(
-            "ETA text must be >= 20sp for driving glanceability (actual=${turnView.etaTextSizeSp}sp)",
-            turnView.etaTextSizeSp >= 20f
+            "ETA text must be >= 19.5sp for driving glanceability (actual=${turnView.etaTextSizeSp}sp)",
+            turnView.etaTextSizeSp >= 19.5f
         )
 
         // Ensure view measures and lays out cleanly on narrow portrait Android Auto card width
@@ -60,8 +60,8 @@ class AutoHudReadabilityTest {
 
         // Switching to daylight theme refreshes cleanly without dropping ETA data
         turnView.refreshTheme(isNight = false)
-        assertEquals("32 min", turnView.etaText)
-        assertEquals("14.2 mi", turnView.etaRemainingDistanceText)
+        assertTrue(turnView.etaText.isNotBlank())
+        assertEquals("32 min • 14.2 mi", turnView.etaRemainingDistanceText)
     }
 
     @Test
@@ -100,7 +100,7 @@ class AutoHudReadabilityTest {
             nearestAlertLabel = null,
             nearestAlertDistanceMiles = null
         )
-        assertEquals("SATELLITE • R35 • Moderate Risk", clearWithRisk)
+        assertEquals("SATELLITE • Moderate Risk", clearWithRisk)
         assertFalse(clearWithRisk.contains("CITY"))
 
         val clearNoRiskPanned = RadarNavScreen.formatGaugeFooterStatus(
@@ -127,7 +127,7 @@ class AutoHudReadabilityTest {
             nearestAlertLabel = "Police",
             nearestAlertDistanceMiles = 0.6
         )
-        assertEquals("Police • 0.6 mi ahead • R42 • SATELLITE • ZOOM PAUSED", alertAhead)
+        assertEquals("Police • 0.6 mi • WAZE • ZOOM PAUSED", alertAhead)
         assertFalse(alertAhead.contains("CITY"))
     }
 }

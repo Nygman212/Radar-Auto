@@ -1,0 +1,871 @@
+package com.example.phone
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.EmojiEvents
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.state.PerformanceBenchmarkCategory
+import com.example.state.PerformanceMetricType
+import com.example.state.PerformanceRunRecord
+import com.example.state.PerformanceSummaryState
+import com.example.state.SpeedSourceSnapshot
+import com.example.state.TelemetrySpeedSource
+import com.example.ui.theme.DisplayFontFamily
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RadarTheme
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+internal const val PERF_HOLD_RESET_DURATION_MS = 2_000L
+
+@Composable
+internal fun SpeedSourcePill(speedSource: SpeedSourceSnapshot) {
+    val colors = RadarTheme.colors
+    val isR8 = speedSource.speedSource == TelemetrySpeedSource.UNIDEN_R8
+    SolidStatusBadge(
+        text = if (isR8) "R8 PRIMARY" else "TOMTOM / GPS",
+        containerColor = if (isR8) colors.successBg else colors.accentContainer,
+        contentColor = if (isR8) colors.onSuccess else colors.onAccentContainer
+    )
+}
+
+@Composable
+internal fun LivePerformanceBannerCard(
+    speedMph: Double,
+    speedLimitMph: Int?,
+    speedSource: SpeedSourceSnapshot,
+    perf: PerformanceSummaryState,
+    useMetricUnits: Boolean
+) {
+    val colors = RadarTheme.colors
+    val statusAccent = if (perf.isLaunchArmed) colors.successAccent else colors.accent
+    val displaySpeed = if (useMetricUnits) {
+        (speedMph * PerformanceMetricType.MPH_TO_KMH).roundToInt()
+    } else {
+        speedMph.roundToInt()
+    }
+    val speedUnitLabel = if (useMetricUnits) "KM/H" else "MPH"
+    val limitText = speedLimitMph?.let { mph ->
+        if (useMetricUnits) {
+            "${(mph * PerformanceMetricType.MPH_TO_KMH).roundToInt()} km/h"
+        } else {
+            "$mph mph"
+        }
+    } ?: "--"
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.2.dp, statusAccent.copy(alpha = 0.7f)),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("perf_live_telemetry_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "LIVE SPEED",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            text = displaySpeed.toString(),
+                            fontFamily = DisplayFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.displayLarge,
+                            color = colors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = speedUnitLabel,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.accent,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
+                }
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SolidStatusBadge(
+                        text = if (perf.isLaunchArmed) "LAUNCH ARMED" else "STANDBY",
+                        containerColor = if (perf.isLaunchArmed) colors.successBg else colors.cardElevated,
+                        contentColor = if (perf.isLaunchArmed) colors.onSuccess else colors.textSecondary
+                    )
+                    Text(
+                        text = "Limit: $limitText (${speedSource.speedLimitSource.shortBadge})",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.perf_hold_reset_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textMuted
+            )
+        }
+    }
+}
+
+@Composable
+internal fun AllTimeRecordsHeroCard(
+    perf: PerformanceSummaryState,
+    useMetricUnits: Boolean,
+    onRequestResetMetric: (PerformanceMetricType) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val standingMetric = perf.primaryStandingMetric(useMetricUnits)
+    val distanceMetric = perf.primaryDistanceMetric(useMetricUnits)
+    val bestStanding = perf.allTimeBests[standingMetric]
+    val bestDistance = perf.allTimeBests[distanceMetric]
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("perf_all_time_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.EmojiEvents,
+                    contentDescription = null,
+                    tint = colors.warningAccent,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = stringResource(R.string.perf_all_time_records),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.textPrimary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HeroRecordTile(
+                    label = "BEST ${standingMetric.label.uppercase(Locale.US)}",
+                    value = bestStanding?.formattedTimeOnly() ?: "--.--s",
+                    sublabel = if (bestStanding != null) "All-Time Best" else "Awaiting launch",
+                    hasRecord = bestStanding != null,
+                    onHoldReset = { onRequestResetMetric(standingMetric) },
+                    testTag = "perf_hero_${standingMetric.name.lowercase(Locale.US)}",
+                    modifier = Modifier.weight(1f)
+                )
+                HeroRecordTile(
+                    label = "BEST ${distanceMetric.label.uppercase(Locale.US)}",
+                    value = bestDistance?.formattedTimeOnly() ?: "--.--s",
+                    sublabel = bestDistance?.formattedTrapSpeed(useMetricUnits)?.let { "@ $it trap" }
+                        ?: if (useMetricUnits) "400 m run" else "1,320 ft run",
+                    hasRecord = bestDistance != null,
+                    onHoldReset = { onRequestResetMetric(distanceMetric) },
+                    testTag = "perf_hero_${distanceMetric.name.lowercase(Locale.US)}",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroRecordTile(
+    label: String,
+    value: String,
+    sublabel: String,
+    hasRecord: Boolean,
+    onHoldReset: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    HoldToResetSurface(
+        enabled = hasRecord,
+        onHoldComplete = onHoldReset,
+        shape = RoundedCornerShape(14.dp),
+        containerColor = colors.cardElevated,
+        borderColor = colors.outline,
+        testTag = testTag,
+        modifier = modifier
+    ) { isHolding ->
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isHolding) colors.dangerAccent else colors.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.headlineMedium,
+                color = colors.textPrimary,
+                maxLines = 1
+            )
+            Text(
+                text = if (isHolding) stringResource(R.string.perf_holding_reset_label) else sublabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isHolding) colors.dangerAccent else colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+internal fun TripBestCard(
+    perf: PerformanceSummaryState,
+    useMetricUnits: Boolean,
+    onResetTrip: () -> Unit,
+    onRequestClearAll: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val standingMetric = perf.primaryStandingMetric(useMetricUnits)
+    val shortDistMetric = perf.shortDistanceMetric(useMetricUnits)
+    val primaryDistMetric = perf.primaryDistanceMetric(useMetricUnits)
+    val activeTripCount = perf.tripBests.keys.count { it.matchesUnits(useMetricUnits) }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.outline),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("perf_trip_best_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Flag,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.perf_trip_bests),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary
+                    )
+                }
+                SolidStatusBadge(
+                    text = if (perf.isHoldingLastTrip && activeTripCount > 0) {
+                        stringResource(R.string.perf_last_trip_held)
+                    } else {
+                        "$activeTripCount recorded"
+                    },
+                    containerColor = if (perf.isHoldingLastTrip && activeTripCount > 0) {
+                        colors.accentContainer
+                    } else {
+                        colors.cardElevated
+                    },
+                    contentColor = if (perf.isHoldingLastTrip && activeTripCount > 0) {
+                        colors.onAccentContainer
+                    } else {
+                        colors.textSecondary
+                    }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CompactTripStatTile(
+                    label = if (useMetricUnits) "TRIP 0–100" else "TRIP 0–60",
+                    value = perf.tripBests[standingMetric]?.formattedTimeOnly() ?: "--",
+                    modifier = Modifier.weight(1f)
+                )
+                CompactTripStatTile(
+                    label = if (useMetricUnits) "TRIP 200 M" else "TRIP 1/8 MI",
+                    value = perf.tripBests[shortDistMetric]?.formattedTimeOnly() ?: "--",
+                    modifier = Modifier.weight(1f)
+                )
+                CompactTripStatTile(
+                    label = if (useMetricUnits) "TRIP 400 M" else "TRIP 1/4 MI",
+                    value = perf.tripBests[primaryDistMetric]?.formattedTimeOnly() ?: "--",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onResetTrip,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("perf_reset_trip_button"),
+                    border = BorderStroke(1.dp, colors.outline)
+                ) {
+                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.perf_reset_trip), maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onRequestClearAll,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.dangerAccent),
+                    border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("perf_clear_all_button")
+                ) {
+                    Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.perf_clear_records), maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactTripStatTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.cardElevated,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.textPrimary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+internal fun BenchmarkCategoryCard(
+    title: String,
+    icon: ImageVector,
+    metrics: List<PerformanceMetricType>,
+    perf: PerformanceSummaryState,
+    useMetricUnits: Boolean,
+    showTrapSpeed: Boolean,
+    onRequestResetMetric: (PerformanceMetricType) -> Unit,
+    testTag: String
+) {
+    val colors = RadarTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.outline),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.textPrimary
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "BENCHMARK",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1.15f)
+                )
+                Text(
+                    text = "TRIP BEST",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "ALL-TIME",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            metrics.forEachIndexed { idx, metric ->
+                val tripBest = perf.tripBests[metric]
+                val allTimeBest = perf.allTimeBests[metric]
+                val hasRecord = tripBest != null || allTimeBest != null
+
+                HoldToResetRow(
+                    metric = metric,
+                    tripBest = tripBest,
+                    allTimeBest = allTimeBest,
+                    hasRecord = hasRecord,
+                    useMetricUnits = useMetricUnits,
+                    showTrapSpeed = showTrapSpeed,
+                    onHoldReset = { onRequestResetMetric(metric) }
+                )
+
+                if (idx < metrics.lastIndex) {
+                    HorizontalDivider(thickness = 1.dp, color = colors.divider.copy(alpha = 0.45f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HoldToResetRow(
+    metric: PerformanceMetricType,
+    tripBest: PerformanceRunRecord?,
+    allTimeBest: PerformanceRunRecord?,
+    hasRecord: Boolean,
+    useMetricUnits: Boolean,
+    showTrapSpeed: Boolean,
+    onHoldReset: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    HoldToResetSurface(
+        enabled = hasRecord,
+        onHoldComplete = onHoldReset,
+        shape = RoundedCornerShape(10.dp),
+        containerColor = if (hasRecord) colors.cardElevated.copy(alpha = 0.35f) else colors.card,
+        borderColor = null,
+        testTag = "perf_metric_row_${metric.name.lowercase(Locale.US)}",
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+    ) { isHolding ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1.15f)) {
+                Text(
+                    text = metric.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (isHolding) colors.dangerAccent else colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isHolding) {
+                    Text(
+                        text = stringResource(R.string.perf_holding_reset_label),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.dangerAccent,
+                        maxLines = 1
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = tripBest?.formattedTimeOnly() ?: "--.--s",
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (tripBest != null) colors.textPrimary else colors.textMuted,
+                    maxLines = 1
+                )
+                if (showTrapSpeed) {
+                    val trap = tripBest?.formattedTrapSpeed(useMetricUnits)
+                    Text(
+                        text = trap?.let { "@ $it" } ?: "--",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (trap != null) colors.textSecondary else colors.textMuted,
+                        maxLines = 1
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = allTimeBest?.formattedTimeOnly() ?: "--.--s",
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (allTimeBest != null) colors.accent else colors.textMuted,
+                    maxLines = 1
+                )
+                if (showTrapSpeed) {
+                    val trap = allTimeBest?.formattedTrapSpeed(useMetricUnits)
+                    Text(
+                        text = trap?.let { "@ $it" } ?: "--",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (trap != null) colors.accent.copy(alpha = 0.85f) else colors.textMuted,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HoldToResetSurface(
+    enabled: Boolean,
+    onHoldComplete: () -> Unit,
+    shape: RoundedCornerShape,
+    containerColor: androidx.compose.ui.graphics.Color,
+    borderColor: androidx.compose.ui.graphics.Color?,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    content: @Composable (isHolding: Boolean) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val haptics = LocalHapticFeedback.current
+    var isHolding by remember { mutableStateOf(false) }
+    var holdProgress by remember { mutableFloatStateOf(0f) }
+
+    Surface(
+        shape = shape,
+        color = if (isHolding) colors.dangerBg.copy(alpha = 0.25f) else containerColor,
+        border = when {
+            isHolding -> BorderStroke(1.2.dp, colors.dangerAccent)
+            borderColor != null -> BorderStroke(1.dp, borderColor)
+            else -> null
+        },
+        modifier = modifier
+            .clip(shape)
+            .testTag(testTag)
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val slop = viewConfiguration.touchSlop
+                    val startedAt = System.currentTimeMillis()
+                    isHolding = true
+                    holdProgress = 0f
+                    var completed = false
+                    try {
+                        while (true) {
+                            val event = withTimeoutOrNull(40L) { awaitPointerEvent() }
+                            if (event != null) {
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed || change.isConsumed) {
+                                    break
+                                }
+                                if ((change.position - downPos).getDistance() > slop) {
+                                    break
+                                }
+                            }
+                            val elapsed = System.currentTimeMillis() - startedAt
+                            holdProgress = (elapsed / PERF_HOLD_RESET_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                            if (elapsed >= PERF_HOLD_RESET_DURATION_MS) {
+                                completed = true
+                                break
+                            }
+                        }
+                        if (completed) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onHoldComplete()
+                        }
+                    } finally {
+                        isHolding = false
+                        holdProgress = 0f
+                    }
+                }
+            }
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            content(isHolding)
+            if (isHolding && holdProgress > 0f) {
+                LinearProgressIndicator(
+                    progress = { holdProgress },
+                    color = colors.dangerAccent,
+                    trackColor = colors.dangerAccent.copy(alpha = 0.18f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .align(Alignment.BottomCenter)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CollapsibleRecentRunsCard(
+    runs: List<PerformanceRunRecord>,
+    useMetricUnits: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.outline),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("perf_recent_runs_card")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .clickable(onClick = onToggleExpanded)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .testTag("perf_recent_runs_toggle"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Timer,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.perf_recent_runs),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SolidStatusBadge(
+                        text = "${runs.size} runs",
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = stringResource(R.string.perf_recent_runs_toggle_cd),
+                        tint = colors.textSecondary
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                    if (runs.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 14.dp, horizontal = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Speed,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.perf_empty_runs),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textSecondary
+                            )
+                        }
+                    } else {
+                        runs.take(20).forEach { run ->
+                            RecentPerformanceRunRow(run = run, useMetricUnits = useMetricUnits)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentPerformanceRunRow(
+    run: PerformanceRunRecord,
+    useMetricUnits: Boolean
+) {
+    val colors = RadarTheme.colors
+    val dateFmt = remember { SimpleDateFormat("MMM d • h:mm a", Locale.getDefault()) }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.cardElevated,
+        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Text(
+                    text = run.metricType.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${dateFmt.format(Date(run.recordedAtMs))} • Peak ${run.formattedPeakSpeed(useMetricUnits)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = run.formattedValue(useMetricUnits),
+                fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.accent,
+                maxLines = 1
+            )
+        }
+    }
+}

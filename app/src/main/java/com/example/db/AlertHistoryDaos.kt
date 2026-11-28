@@ -182,6 +182,9 @@ interface PerformanceRunDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRun(entity: PerformanceRunEntity)
 
+    @Query("DELETE FROM performance_runs WHERE metricType IN (:metricNames)")
+    suspend fun deleteByMetricTypes(metricNames: List<String>)
+
     @Query("DELETE FROM performance_runs")
     suspend fun deleteAll()
 }

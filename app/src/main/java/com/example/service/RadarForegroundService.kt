@@ -340,6 +340,7 @@ class RadarForegroundService : Service() {
             runCatching {
                 val runs = radarDb.performanceRunDao().getRecentRuns(120).mapNotNull { it.toModel() }
                 val lastTripId = settingsStore.getLastPerformanceTripSessionId()
+                performanceEngine.setUseMetricUnits(RadarAppState.settings.value.useMetricUnits)
                 performanceEngine.seedPersistedRuns(
                     runs = runs,
                     lastTripSessionId = lastTripId,
@@ -504,6 +505,10 @@ class RadarForegroundService : Service() {
                     (settings.showTrafficLayer && !prev.showTrafficLayer)
                 ) {
                     pollingCoordinator.wakeLoops()
+                }
+                if (settings.useMetricUnits != prev.useMetricUnits) {
+                    performanceEngine.setUseMetricUnits(settings.useMetricUnits)
+                    RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
                 }
             }
         }
@@ -830,6 +835,17 @@ class RadarForegroundService : Service() {
                     runCatching { settingsStore.saveLastPerformanceTripSessionId(null) }
                 }
                 RadarAppState.appendLog("PERF", "Reset current trip performance bests")
+            }
+            is RadarCommand.ResetPerformanceMetric -> {
+                performanceEngine.resetMetric(command.metricType)
+                RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
+                val persistedKeys = command.metricType.persistedKeys()
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        radarDb.performanceRunDao().deleteByMetricTypes(persistedKeys)
+                    }
+                }
+                RadarAppState.appendLog("PERF", "Reset ${command.metricType.label} high score and run history")
             }
             RadarCommand.ClearPerformanceRecords -> {
                 performanceEngine.clearAllRecords()
@@ -1275,10 +1291,12 @@ class RadarForegroundService : Service() {
         if (performanceEngine.consumePendingResetIfMoving(speedMph, currentTripSessionId)) {
             RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
         }
+        val useMetric = RadarAppState.settings.value.useMetricUnits
         val (newRecords, summary) = performanceEngine.onSpeedSample(
             speedMph = speedMph,
             timestampMs = nowMs,
-            tripSessionId = currentTripSessionId
+            tripSessionId = currentTripSessionId,
+            useMetricUnits = useMetric
         )
         RadarAppState.updatePerformanceSummary(summary)
         if (newRecords.isNotEmpty()) {
@@ -1289,7 +1307,7 @@ class RadarForegroundService : Service() {
                     runCatching { radarDb.performanceRunDao().insertRun(PerformanceRunEntity.fromModel(rec)) }
                     RadarAppState.appendLog(
                         "PERF",
-                        "${rec.metricType.label}: ${rec.formattedValue()}"
+                        "${rec.metricType.label}: ${rec.formattedValue(useMetric)}"
                     )
                 }
             }

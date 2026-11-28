@@ -37,6 +37,9 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
     private val dotView: View
     private val labelView: TextView
     private var lastIsNight: Boolean? = null
+    private var isCompactLowDpiMode: Boolean = false
+
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
 
     init {
         orientation = HORIZONTAL
@@ -70,6 +73,22 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
         addView(dotView)
         addView(labelView)
         applyTheme(isNight = true)
+    }
+
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        if (enabled) {
+            minimumWidth = dp(96f)
+            setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+            (dotView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
+        } else {
+            minimumWidth = dp(104f)
+            setPadding(dp(13f), dp(8f), dp(15f), dp(8f))
+            (dotView.layoutParams as? LayoutParams)?.marginEnd = dp(7f)
+        }
+        AutoHudTextFit.applyScaledSingleLineText(labelView, 14f, isCompactLowDpi = enabled)
+        requestLayout()
     }
 
     fun applyTheme(isNight: Boolean) {

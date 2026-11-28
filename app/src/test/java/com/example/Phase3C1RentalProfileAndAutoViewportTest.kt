@@ -305,13 +305,12 @@ class Phase3C1RentalProfileAndAutoViewportTest {
             "BMW CIC threat banner must fit comfortably inside visibleArea",
             bmwCic.threatBannerWidthPx in 300..520
         )
-        // Avatar scales proportionally to 14% of stableArea height, clamped to 72..140px
+        // Non-compact high-DPI displays preserve native 104dp * density base (156px @ 240dpi)
         assertEquals(
-            "BMW CIC avatar px should be 14% of 700px stableArea height (98px)",
-            98,
+            "BMW CIC non-compact avatar base px should preserve 104dp * 1.5 density (156px)",
+            156,
             bmwCic.vehicleAvatarSizePx
         )
-        assertTrue(bmwCic.vehicleAvatarSizePx in 72..140)
         // 2D camera focal offset shifts right to compensate for left Coolwalk dock
         val bmwFocal = bmwCic.computeCameraFocalOffset(
             topOccupiedPx = 96,
@@ -374,8 +373,8 @@ class Phase3C1RentalProfileAndAutoViewportTest {
             machEPortrait.tripSummaryWidthPx <= machEPortrait.visibleRect.width()
         )
         assertEquals(
-            "Mach-E 15.5\" tall portrait avatar clamps cleanly at 140px max",
-            140,
+            "Mach-E 15.5\" SYNC 4A portrait preserves native 104dp base (156px @ 240dpi; 1.5x Mach-E = 156dp)",
+            156,
             machEPortrait.vehicleAvatarSizePx
         )
 

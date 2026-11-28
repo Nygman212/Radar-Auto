@@ -133,9 +133,9 @@ class PortraitHudAndSignalsUpgradeTest {
         val riskBadge = RiskCircleBadgeView(context)
         val trafficBox = TrafficStatusBoxView(context)
 
-        // Minimum >= 56dp height for generous driving touch targets
-        val minTargetPx = (56f * context.resources.displayMetrics.density).toInt()
-        assertTrue("REPORT button must be >= 56dp tall", reportBtn.minimumHeight >= minTargetPx)
+        // Minimum >= 48dp height for accessible driving touch targets inside shared bottom HUD row
+        val minTargetPx = (48f * context.resources.displayMetrics.density).toInt()
+        assertTrue("REPORT button must be >= 48dp tall", reportBtn.minimumHeight >= minTargetPx)
 
         // Compact bottom-bar layout modes
         riskBadge.setBottomBarCompactMode(true)
@@ -341,8 +341,8 @@ class PortraitHudAndSignalsUpgradeTest {
         engine1.onSpeedSample(32.0, 3_000L, tripSessionId = tripA)
         val (records, afterLaunch) = engine1.onSpeedSample(62.0, 5_000L, tripSessionId = tripA)
 
-        assertTrue(records.any { it.metricType == PerformanceMetricType.ZERO_TO_60 })
-        val trip0To60 = afterLaunch.tripBests[PerformanceMetricType.ZERO_TO_60]
+        assertTrue(records.any { it.metricType == PerformanceMetricType.ZERO_TO_60_MPH })
+        val trip0To60 = afterLaunch.tripBests[PerformanceMetricType.ZERO_TO_60_MPH]
         assertNotNull(trip0To60)
         assertEquals(tripA, afterLaunch.tripSessionId)
         assertFalse(afterLaunch.isHoldingLastTrip)
@@ -351,7 +351,7 @@ class PortraitHudAndSignalsUpgradeTest {
         engine1.markTripStopped()
         val heldSummary = engine1.buildSummary()
         assertTrue(heldSummary.isHoldingLastTrip)
-        assertEquals(trip0To60!!.value, heldSummary.tripBests[PerformanceMetricType.ZERO_TO_60]!!.value, 0.001)
+        assertEquals(trip0To60!!.value, heldSummary.tripBests[PerformanceMetricType.ZERO_TO_60_MPH]!!.value, 0.001)
 
         // Simulate app restart with persisted runs & lastTripSessionId
         val engineAfterRestart = PerformanceTelemetryEngine()
@@ -363,19 +363,19 @@ class PortraitHudAndSignalsUpgradeTest {
         val restored = engineAfterRestart.buildSummary()
         assertTrue("Restored trip bests must remain held across app restart", restored.isHoldingLastTrip)
         assertEquals(tripA, restored.tripSessionId)
-        assertNotNull(restored.tripBests[PerformanceMetricType.ZERO_TO_60])
-        assertEquals(trip0To60.value, restored.tripBests[PerformanceMetricType.ZERO_TO_60]!!.value, 0.001)
+        assertNotNull(restored.tripBests[PerformanceMetricType.ZERO_TO_60_MPH])
+        assertEquals(trip0To60.value, restored.tripBests[PerformanceMetricType.ZERO_TO_60_MPH]!!.value, 0.001)
 
         // Stationary / creeping (< 5 mph) must NOT wipe held trip values
         assertFalse(engineAfterRestart.consumePendingResetIfMoving(speedMph = 1.5, newSessionId = "trip_session_B"))
-        assertNotNull(engineAfterRestart.buildSummary().tripBests[PerformanceMetricType.ZERO_TO_60])
+        assertNotNull(engineAfterRestart.buildSummary().tripBests[PerformanceMetricType.ZERO_TO_60_MPH])
 
         // Starting a new trip (moving >= 5 mph) resets held values cleanly while preserving all-time bests
         assertTrue(engineAfterRestart.consumePendingResetIfMoving(speedMph = 12.0, newSessionId = "trip_session_B"))
         val newTripSummary = engineAfterRestart.buildSummary()
         assertFalse(newTripSummary.isHoldingLastTrip)
         assertEquals("trip_session_B", newTripSummary.tripSessionId)
-        assertNull("Previous trip bests must clear when new trip begins", newTripSummary.tripBests[PerformanceMetricType.ZERO_TO_60])
-        assertNotNull("All-time bests must still be preserved", newTripSummary.allTimeBests[PerformanceMetricType.ZERO_TO_60])
+        assertNull("Previous trip bests must clear when new trip begins", newTripSummary.tripBests[PerformanceMetricType.ZERO_TO_60_MPH])
+        assertNotNull("All-time bests must still be preserved", newTripSummary.allTimeBests[PerformanceMetricType.ZERO_TO_60_MPH])
     }
 }

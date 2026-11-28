@@ -85,7 +85,20 @@ class SettingsStore(private val context: Context) {
         val VEHICLE_PAINT_COLOR = stringPreferencesKey("vehicle_paint_color")
         val VEHICLE_STRIPE_STYLE = stringPreferencesKey("vehicle_stripe_style")
         val VEHICLE_PROFILES_JSON = stringPreferencesKey("vehicle_profiles_json")
+        val FORGOTTEN_VEHICLE_PRESET_IDS = stringPreferencesKey("forgotten_vehicle_preset_ids")
+        val USE_METRIC_UNITS = booleanPreferencesKey("use_metric_units")
     }
+
+    private fun decodeForgottenPresetIds(raw: String?): Set<String> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return raw.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
+    private fun encodeForgottenPresetIds(ids: Set<String>): String =
+        ids.filter { it.isNotBlank() }.sorted().joinToString(",")
 
     val vehicleProfilesFlow: Flow<Map<String, VehicleProfile>> = context.radarSettingsDataStore.data.map { prefs ->
         val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
@@ -95,12 +108,17 @@ class SettingsStore(private val context: Context) {
             stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
         )
         val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
-        VehicleProfileClassifier.ensureBaseProfiles(
+        val forgotten = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+        val ensured = VehicleProfileClassifier.ensureBaseProfiles(
             stored = decoded,
             legacyModel = legacyModel,
             legacyColor = legacyColor,
-            legacyStripe = legacyStripe
+            legacyStripe = legacyStripe,
+            forgottenPresetIds = forgotten,
+            activeProfileId = RadarAppState.activeVehicleProfile.value.id
         )
+        RadarAppState.updateVehicleProfiles(ensured, forgotten)
+        ensured
     }
 
     val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
@@ -192,7 +210,8 @@ class SettingsStore(private val context: Context) {
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
                 stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
-            )
+            ),
+            useMetricUnits = prefs[Keys.USE_METRIC_UNITS] ?: false
         )
     }
 
@@ -272,6 +291,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.VEHICLE_AVATAR_MODEL] = settings.vehicleAvatarModel.name
             prefs[Keys.VEHICLE_PAINT_COLOR] = settings.vehiclePaintColor.name
             prefs[Keys.VEHICLE_STRIPE_STYLE] = normalizedStripe.name
+            prefs[Keys.USE_METRIC_UNITS] = settings.useMetricUnits
         }
         val normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
@@ -288,9 +308,11 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveVehicleProfile(profile: VehicleProfile): Map<String, VehicleProfile> {
         val normalized = profile.copy(
-            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle)
+            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle),
+            mapIconScale = profile.effectiveMapIconScale()
         )
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
+        var forgottenIds: Set<String> = emptySet()
         context.radarSettingsDataStore.edit { prefs ->
             val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
             val legacyColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR])
@@ -298,16 +320,27 @@ class SettingsStore(private val context: Context) {
                 model = legacyModel,
                 stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
             )
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS]) - normalized.id
             val existing = VehicleProfileClassifier.ensureBaseProfiles(
                 stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
                 legacyModel = legacyModel,
                 legacyColor = legacyColor,
-                legacyStripe = legacyStripe
+                legacyStripe = legacyStripe,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id
             )
             val mutable = LinkedHashMap(existing)
             mutable[normalized.id] = normalized
-            updatedMap = mutable
-            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+            updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = mutable,
+                legacyModel = legacyModel,
+                legacyColor = legacyColor,
+                legacyStripe = legacyStripe,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id
+            )
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
+            prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS] = encodeForgottenPresetIds(forgottenIds)
             if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
                 prefs[Keys.VEHICLE_AVATAR_MODEL] = normalized.avatarModel.name
                 prefs[Keys.VEHICLE_PAINT_COLOR] = normalized.paintColor.name
@@ -315,28 +348,89 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.CLUSTER_TELEMETRY_MODE] = normalized.clusterTelemetryMode.name
             }
         }
-        RadarAppState.updateVehicleProfiles(updatedMap)
+        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
         if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
-            RadarAppState.applyActiveVehicleProfile(normalized)
+            RadarAppState.applyActiveVehicleProfile(updatedMap[normalized.id] ?: normalized)
         }
         return updatedMap
     }
 
-    suspend fun deleteVehicleProfile(profileId: String): Map<String, VehicleProfile> {
-        if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
+    suspend fun replaceVehicleProfiles(profiles: Map<String, VehicleProfile>): Map<String, VehicleProfile> {
+        var updatedMap: Map<String, VehicleProfile> = emptyMap()
+        var forgottenIds: Set<String> = emptySet()
+        context.radarSettingsDataStore.edit { prefs ->
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = profiles,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id
+            )
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
+        }
+        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
+        return updatedMap
+    }
+
+    suspend fun pruneExpiredGuestProfiles(
+        activeProfileId: String? = RadarAppState.activeVehicleProfile.value.id,
+        nowMs: Long = System.currentTimeMillis()
+    ): Map<String, VehicleProfile> {
+        var updatedMap: Map<String, VehicleProfile> = emptyMap()
+        var forgottenIds: Set<String> = emptySet()
+        context.radarSettingsDataStore.edit { prefs ->
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
+            val pruned = VehicleProfileClassifier.pruneExpiredGuestProfiles(
+                profiles = decoded,
+                nowMs = nowMs,
+                activeProfileId = activeProfileId
+            )
+            updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = pruned,
+                forgottenPresetIds = forgottenIds,
+                nowMs = nowMs,
+                activeProfileId = activeProfileId
+            )
+            if (pruned.size != decoded.size) {
+                prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
+            }
+        }
+        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
+        return updatedMap
+    }
+
+    suspend fun deleteVehicleProfile(
+        profileId: String,
+        activeProfileId: String? = RadarAppState.activeVehicleProfile.value.id
+    ): Map<String, VehicleProfile> {
+        if (profileId == activeProfileId) {
             return getVehicleProfiles()
         }
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
+        var forgottenIds: Set<String> = emptySet()
         context.radarSettingsDataStore.edit { prefs ->
+            val currentForgotten = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            forgottenIds = if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
+                currentForgotten + profileId
+            } else {
+                currentForgotten
+            }
             val existing = VehicleProfileClassifier.ensureBaseProfiles(
-                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
+                stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
+                forgottenPresetIds = currentForgotten,
+                activeProfileId = activeProfileId
             )
             val mutable = LinkedHashMap(existing)
             mutable.remove(profileId)
-            updatedMap = mutable
-            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(mutable)
+            updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
+                stored = mutable,
+                forgottenPresetIds = forgottenIds,
+                activeProfileId = activeProfileId
+            )
+            prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
+            prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS] = encodeForgottenPresetIds(forgottenIds)
         }
-        RadarAppState.updateVehicleProfiles(updatedMap)
+        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
         return updatedMap
     }
 

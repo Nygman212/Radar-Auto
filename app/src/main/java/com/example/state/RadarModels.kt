@@ -663,7 +663,8 @@ data class RadarHudSettings(
     val lucidRoofStyle: LucidRoofStyle = LucidRoofStyle.GLASS_CANOPY,
     val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
     val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
-    val mysteryTestAnimationsEnabled: Boolean = false
+    val mysteryTestAnimationsEnabled: Boolean = false,
+    val useMetricUnits: Boolean = false
 ) {
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
@@ -1012,7 +1013,9 @@ object LowLevelAlertPolicy {
 data class PairedBtDevice(
     val name: String,
     val address: String,
-    val likelyUnidenR8: Boolean
+    val likelyUnidenR8: Boolean,
+    val majorDeviceClass: Int = 0,
+    val isWearable: Boolean = false
 )
 
 data class ScannedBleDevice(
@@ -1516,18 +1519,107 @@ data class GpsLossMuteState(
     val lostSinceMs: Long = 0L
 )
 
+enum class PerformanceBenchmarkCategory {
+    STANDING,
+    ROLLING,
+    DISTANCE
+}
+
+enum class PerformanceUnitScope {
+    IMPERIAL,
+    METRIC,
+    BOTH
+}
+
 enum class PerformanceMetricType(
     val label: String,
     val unit: String,
+    val category: PerformanceBenchmarkCategory,
+    val unitScope: PerformanceUnitScope,
+    val startSpeedMph: Double = 0.0,
+    val targetSpeedMph: Double = 0.0,
+    val targetDistanceMeters: Double = 0.0,
     val lowerIsBetter: Boolean = true
 ) {
-    ZERO_TO_30("0–30 mph", "s", true),
-    ZERO_TO_40("0–40 mph", "s", true),
-    ZERO_TO_60("0–60 mph", "s", true),
-    TWENTY_TO_40("20–40 mph", "s", true),
-    THIRTY_TO_60("30–60 mph", "s", true),
-    QUARTER_MILE("Quarter Mile", "s", true),
-    BRAKING_DISTANCE("Braking Distance", "ft", true)
+    // Standing Acceleration — Imperial (mph, ascending speed order)
+    ZERO_TO_30_MPH("0–30 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 30.0),
+    ZERO_TO_40_MPH("0–40 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 40.0),
+    ZERO_TO_55_MPH("0–55 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 55.0),
+    ZERO_TO_60_MPH("0–60 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 60.0),
+    ZERO_TO_75_MPH("0–75 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 75.0),
+    ZERO_TO_80_MPH("0–80 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 80.0),
+    ZERO_TO_100_MPH("0–100 mph", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.IMPERIAL, 0.0, 100.0),
+
+    // Standing Acceleration — Metric (rounded km/h equivalents, ascending speed order)
+    ZERO_TO_50_KMH("0–50 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 50.0 / 1.609344),
+    ZERO_TO_65_KMH("0–65 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 65.0 / 1.609344),
+    ZERO_TO_90_KMH("0–90 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 90.0 / 1.609344),
+    ZERO_TO_100_KMH("0–100 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 100.0 / 1.609344),
+    ZERO_TO_120_KMH("0–120 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 120.0 / 1.609344),
+    ZERO_TO_130_KMH("0–130 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 130.0 / 1.609344),
+    ZERO_TO_160_KMH("0–160 km/h", "s", PerformanceBenchmarkCategory.STANDING, PerformanceUnitScope.METRIC, 0.0, 160.0 / 1.609344),
+
+    // Rolling / Mid-Range — Imperial (mph, ascending speed order)
+    ROLL_5_TO_60_MPH("5–60 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 5.0, 60.0),
+    ROLL_15_TO_35_MPH("15–35 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 15.0, 35.0),
+    ROLL_20_TO_40_MPH("20–40 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 20.0, 40.0),
+    ROLL_20_TO_50_MPH("20–50 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 20.0, 50.0),
+    ROLL_30_TO_60_MPH("30–60 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 30.0, 60.0),
+    ROLL_40_TO_70_MPH("40–70 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 40.0, 70.0),
+
+    // Rolling / Mid-Range — Metric (rounded km/h equivalents, ascending speed order)
+    ROLL_8_TO_100_KMH("8–100 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 8.0 / 1.609344, 100.0 / 1.609344),
+    ROLL_25_TO_55_KMH("25–55 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 25.0 / 1.609344, 55.0 / 1.609344),
+    ROLL_30_TO_65_KMH("30–65 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 30.0 / 1.609344, 65.0 / 1.609344),
+    ROLL_30_TO_80_KMH("30–80 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 30.0 / 1.609344, 80.0 / 1.609344),
+    ROLL_50_TO_100_KMH("50–100 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 50.0 / 1.609344, 100.0 / 1.609344),
+    ROLL_65_TO_115_KMH("65–115 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 65.0 / 1.609344, 115.0 / 1.609344),
+
+    // Distance Runs (Elapsed Time + Trap Speed) — strictly excludes 1,000 m and 2,500 m
+    EIGHTH_MILE("1/8 Mile", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.IMPERIAL, targetDistanceMeters = 201.168),
+    QUARTER_MILE("1/4 Mile", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.IMPERIAL, targetDistanceMeters = 402.336),
+    DIST_200M("200 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.METRIC, targetDistanceMeters = 200.0),
+    DIST_400M("400 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.METRIC, targetDistanceMeters = 400.0),
+    DIST_500M("500 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.BOTH, targetDistanceMeters = 500.0);
+
+    fun matchesUnits(useMetricUnits: Boolean): Boolean = when (unitScope) {
+        PerformanceUnitScope.BOTH -> true
+        PerformanceUnitScope.METRIC -> useMetricUnits
+        PerformanceUnitScope.IMPERIAL -> !useMetricUnits
+    }
+
+    /**
+     * All database metricType keys (including migrated legacy names) that map to this benchmark
+     * so deleting an individual high score cleanly purges matching rows.
+     */
+    fun persistedKeys(): List<String> = when (this) {
+        ZERO_TO_30_MPH -> listOf(name, "ZERO_TO_30")
+        ZERO_TO_40_MPH -> listOf(name, "ZERO_TO_40")
+        ZERO_TO_60_MPH -> listOf(name, "ZERO_TO_60")
+        ROLL_20_TO_40_MPH -> listOf(name, "TWENTY_TO_40")
+        ROLL_30_TO_60_MPH -> listOf(name, "THIRTY_TO_60")
+        else -> listOf(name)
+    }
+
+    companion object {
+        const val MPH_TO_KMH: Double = 1.609344
+
+        fun forCategoryAndUnits(
+            category: PerformanceBenchmarkCategory,
+            useMetricUnits: Boolean
+        ): List<PerformanceMetricType> = entries.filter {
+            it.category == category && it.matchesUnits(useMetricUnits)
+        }
+
+        fun fromPersistedName(rawName: String): PerformanceMetricType? = when (rawName) {
+            "ZERO_TO_30" -> ZERO_TO_30_MPH
+            "ZERO_TO_40" -> ZERO_TO_40_MPH
+            "ZERO_TO_60" -> ZERO_TO_60_MPH
+            "TWENTY_TO_40" -> ROLL_20_TO_40_MPH
+            "THIRTY_TO_60" -> ROLL_30_TO_60_MPH
+            else -> entries.firstOrNull { it.name == rawName }
+        }
+    }
 }
 
 data class PerformanceRunRecord(
@@ -1540,13 +1632,43 @@ data class PerformanceRunRecord(
     val recordedAtMs: Long = System.currentTimeMillis(),
     val tripSessionId: String = ""
 ) {
-    fun formattedValue(): String = when (metricType) {
-        PerformanceMetricType.BRAKING_DISTANCE -> String.format(java.util.Locale.US, "%.0f ft", value)
-        PerformanceMetricType.QUARTER_MILE -> {
-            val trapPart = if (endSpeedMph >= 20.0) " @ ${kotlin.math.round(endSpeedMph).toInt()} mph" else ""
-            String.format(java.util.Locale.US, "%.2fs%s", value, trapPart)
+    fun formattedTimeOnly(): String = String.format(java.util.Locale.US, "%.2fs", value)
+
+    fun formattedTrapSpeed(useMetricUnits: Boolean = false): String? {
+        if (metricType.category != PerformanceBenchmarkCategory.DISTANCE || endSpeedMph < 10.0) {
+            return null
         }
-        else -> String.format(java.util.Locale.US, "%.2fs", value)
+        val effectiveMetric = when (metricType.unitScope) {
+            PerformanceUnitScope.METRIC -> true
+            PerformanceUnitScope.IMPERIAL -> false
+            PerformanceUnitScope.BOTH -> useMetricUnits
+        }
+        return if (effectiveMetric) {
+            val kmh = kotlin.math.round(endSpeedMph * PerformanceMetricType.MPH_TO_KMH).toInt()
+            "$kmh km/h"
+        } else {
+            "${kotlin.math.round(endSpeedMph).toInt()} mph"
+        }
+    }
+
+    fun formattedPeakSpeed(useMetricUnits: Boolean = false): String {
+        val effectiveMetric = when (metricType.unitScope) {
+            PerformanceUnitScope.METRIC -> true
+            PerformanceUnitScope.IMPERIAL -> false
+            PerformanceUnitScope.BOTH -> useMetricUnits
+        }
+        return if (effectiveMetric) {
+            val kmh = kotlin.math.round(peakSpeedMph * PerformanceMetricType.MPH_TO_KMH).toInt()
+            "$kmh km/h"
+        } else {
+            "${kotlin.math.round(peakSpeedMph).toInt()} mph"
+        }
+    }
+
+    fun formattedValue(useMetricUnits: Boolean = false): String {
+        val base = formattedTimeOnly()
+        val trap = formattedTrapSpeed(useMetricUnits)
+        return if (trap != null) "$base @ $trap" else base
     }
 }
 
@@ -1554,16 +1676,24 @@ data class PerformanceSummaryState(
     val allTimeBests: Map<PerformanceMetricType, PerformanceRunRecord> = emptyMap(),
     val tripBests: Map<PerformanceMetricType, PerformanceRunRecord> = emptyMap(),
     val recentRuns: List<PerformanceRunRecord> = emptyList(),
-    val liveRunStatus: String = "Ready — Standing or Rolling Pull",
+    val liveRunStatus: String = "Ready — Stop for Standing / Distance or Roll Mid-Range",
     val isLaunchArmed: Boolean = false,
-    val isBrakingActive: Boolean = false,
     val tripSessionId: String = "",
     val isHoldingLastTrip: Boolean = false
 ) {
-    val bestZeroTo60: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.ZERO_TO_60]
+    val bestZeroTo60: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.ZERO_TO_60_MPH]
     val bestQuarterMile: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.QUARTER_MILE]
-    val tripBestZeroTo60: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.ZERO_TO_60]
+    val tripBestZeroTo60: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.ZERO_TO_60_MPH]
     val tripBestQuarterMile: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.QUARTER_MILE]
+
+    fun primaryStandingMetric(useMetricUnits: Boolean): PerformanceMetricType =
+        if (useMetricUnits) PerformanceMetricType.ZERO_TO_100_KMH else PerformanceMetricType.ZERO_TO_60_MPH
+
+    fun primaryDistanceMetric(useMetricUnits: Boolean): PerformanceMetricType =
+        if (useMetricUnits) PerformanceMetricType.DIST_400M else PerformanceMetricType.QUARTER_MILE
+
+    fun shortDistanceMetric(useMetricUnits: Boolean): PerformanceMetricType =
+        if (useMetricUnits) PerformanceMetricType.DIST_200M else PerformanceMetricType.EIGHTH_MILE
 }
 
 enum class TelemetrySpeedSource(val label: String, val shortBadge: String) {

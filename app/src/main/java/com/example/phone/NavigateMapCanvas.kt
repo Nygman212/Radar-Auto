@@ -319,6 +319,7 @@ internal fun RouteOverviewMapCanvas(
     }
 
     val ambientWeather by RadarAppState.ambientWeather.collectAsStateWithLifecycle()
+    val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val liveSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
     val activeRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
     val activeThreatUiState by RadarAppState.activeThreatUiState.collectAsStateWithLifecycle()
@@ -326,6 +327,7 @@ internal fun RouteOverviewMapCanvas(
     val liveSabreAlerts by RadarAppState.filteredSabreAlerts.collectAsStateWithLifecycle()
 
     val avatarAppearance = remember(settings) { settings.toVehicleAvatarAppearance() }
+    val activeMapIconScale = activeVehicleProfile.effectiveMapIconScale()
     val convertibleTopDown = remember(avatarAppearance, ambientWeather) {
         avatarAppearance.isConvertibleTopDown(ambientWeather)
     }
@@ -395,6 +397,7 @@ internal fun RouteOverviewMapCanvas(
         currentLocation?.longitude,
         currentLocation?.bearing,
         avatarAppearance,
+        activeMapIconScale,
         convertibleTopDown,
         vehicleHeadlightsOn,
         liveMysteryFrame,
@@ -409,9 +412,13 @@ internal fun RouteOverviewMapCanvas(
             location = avatarPoint,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
+        val scaledPhoneAvatarDp = (
+            MachEVehicleDrawable.PHONE_MAP_SIZE_DP *
+                (activeMapIconScale / com.example.state.VehicleProfile.MAP_ICON_SCALE_LARGE)
+            ).coerceIn(44f, 96f)
         val avatarIcon = MachEVehicleDrawable.create(
             context = context,
-            sizeDp = MachEVehicleDrawable.PHONE_MAP_SIZE_DP,
+            sizeDp = scaledPhoneAvatarDp,
             headlightsOn = vehicleHeadlightsOn,
             model = avatarAppearance.model,
             paintColor = avatarAppearance.effectivePaintColor,

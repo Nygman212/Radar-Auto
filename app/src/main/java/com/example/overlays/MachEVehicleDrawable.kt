@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -52,6 +53,7 @@ object MachEVehicleDrawable {
     private const val MAX_CACHE_ENTRIES = 64
     private const val NORMALIZED_CONTENT_FILL_FRACTION = 0.90f
     private const val NORMALIZED_ALPHA_THRESHOLD = 12
+    private const val NORMALIZED_BODY_ALPHA_THRESHOLD = 245
     private val bitmapCache = LinkedHashMap<CacheKey, Bitmap>(MAX_CACHE_ENTRIES, 0.75f, true)
 
     const val DEFAULT_SIZE_DP: Float = 156f // 150% of original 104dp Android Auto scale
@@ -118,8 +120,13 @@ object MachEVehicleDrawable {
 
     /**
      * Trims excessive transparent outer margins from a rendered vehicle bitmap and scales/centers
-     * the visible silhouette uniformly into [targetSizePx] so every vehicle model has consistent
-     * visual weight on Android Auto maps.
+     * the vehicle silhouette uniformly into [targetSizePx] so every vehicle model has consistent
+     * visual weight on Android Auto maps in both daytime and nighttime lighting.
+     *
+     * When soft translucent aura or nighttime headlight projection cones (`alpha < 245`) extend
+     * beyond the opaque painted vehicle body (`alpha >= 245`), scales from the opaque body bounds
+     * centered on the body's geometric midpoint so headlight beams never shrink or decenter the
+     * vehicle silhouette.
      */
     fun normalizeTransparentCanvasPadding(
         source: Bitmap,
@@ -134,31 +141,74 @@ object MachEVehicleDrawable {
         val pixels = IntArray(srcW * srcH)
         source.getPixels(pixels, 0, srcW, 0, 0, srcW, srcH)
 
-        var minX = srcW
-        var minY = srcH
-        var maxX = -1
-        var maxY = -1
+        var visMinX = srcW
+        var visMinY = srcH
+        var visMaxX = -1
+        var visMaxY = -1
+
+        var bodyMinX = srcW
+        var bodyMinY = srcH
+        var bodyMaxX = -1
+        var bodyMaxY = -1
+
         for (y in 0 until srcH) {
             val rowOffset = y * srcW
             for (x in 0 until srcW) {
                 val alpha = (pixels[rowOffset + x] ushr 24) and 0xFF
                 if (alpha > NORMALIZED_ALPHA_THRESHOLD) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
+                    if (x < visMinX) visMinX = x
+                    if (x > visMaxX) visMaxX = x
+                    if (y < visMinY) visMinY = y
+                    if (y > visMaxY) visMaxY = y
+                    if (alpha >= NORMALIZED_BODY_ALPHA_THRESHOLD) {
+                        if (x < bodyMinX) bodyMinX = x
+                        if (x > bodyMaxX) bodyMaxX = x
+                        if (y < bodyMinY) bodyMinY = y
+                        if (y > bodyMaxY) bodyMaxY = y
+                    }
                 }
             }
         }
 
-        if (maxX < minX || maxY < minY) {
+        if (visMaxX < visMinX || visMaxY < visMinY) {
             return source
         }
 
-        val contentW = (maxX - minX + 1).toFloat()
-        val contentH = (maxY - minY + 1).toFloat()
-        val maxContentDim = maxOf(contentW, contentH).coerceAtLeast(1f)
+        val hasOpaqueBody = bodyMaxX >= bodyMinX && bodyMaxY >= bodyMinY
+        val hasSoftOverhang = hasOpaqueBody && (
+            visMinX < bodyMinX - 2 ||
+                visMaxX > bodyMaxX + 2 ||
+                visMinY < bodyMinY - 2 ||
+                visMaxY > bodyMaxY + 2
+            )
+
+        val out = Bitmap.createBitmap(dstSize, dstSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         val clampedFill = fillFraction.coerceIn(0.75f, 0.96f)
+
+        if (hasSoftOverhang) {
+            val bodyW = (bodyMaxX - bodyMinX + 1).toFloat()
+            val bodyH = (bodyMaxY - bodyMinY + 1).toFloat()
+            val maxBodyDim = maxOf(bodyW, bodyH).coerceAtLeast(1f)
+            // Keep opaque car body at a uniform ~80% visual weight across all models & lighting states,
+            // reserving clean symmetric headroom for nighttime headlight projection cones and rim glow.
+            val targetBodyExtent = dstSize * (clampedFill * 0.88f).coerceIn(0.74f, 0.86f)
+            val scale = targetBodyExtent / maxBodyDim
+            val bodyCenterX = (bodyMinX + bodyMaxX + 1) * 0.5f
+            val bodyCenterY = (bodyMinY + bodyMaxY + 1) * 0.5f
+            val matrix = Matrix().apply {
+                postTranslate(-bodyCenterX, -bodyCenterY)
+                postScale(scale, scale)
+                postTranslate(dstSize * 0.5f, dstSize * 0.5f)
+            }
+            canvas.drawBitmap(source, matrix, paint)
+            return out
+        }
+
+        val contentW = (visMaxX - visMinX + 1).toFloat()
+        val contentH = (visMaxY - visMinY + 1).toFloat()
+        val maxContentDim = maxOf(contentW, contentH).coerceAtLeast(1f)
         val targetExtent = dstSize * clampedFill
         val scale = targetExtent / maxContentDim
 
@@ -167,10 +217,7 @@ object MachEVehicleDrawable {
         val dstLeft = (dstSize - scaledW) * 0.5f
         val dstTop = (dstSize - scaledH) * 0.5f
 
-        val out = Bitmap.createBitmap(dstSize, dstSize, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-        val srcRect = android.graphics.Rect(minX, minY, maxX + 1, maxY + 1)
+        val srcRect = android.graphics.Rect(visMinX, visMinY, visMaxX + 1, visMaxY + 1)
         val dstRect = RectF(dstLeft, dstTop, dstLeft + scaledW, dstTop + scaledH)
         canvas.drawBitmap(source, srcRect, dstRect, paint)
         return out

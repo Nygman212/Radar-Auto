@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.DirectionsCar
@@ -67,6 +68,7 @@ import com.example.ui.theme.RadarTheme
 fun SettingsScreen(
     viewModel: RadarHudViewModel,
     isExpandedWidth: Boolean = false,
+    onOpenGarage: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
     onOpenCopilot: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -78,34 +80,23 @@ fun SettingsScreen(
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
     val ambientWeather by viewModel.ambientWeather.collectAsStateWithLifecycle()
 
-    var editingProfileId by remember { mutableStateOf(activeVehicleProfile.id) }
-    LaunchedEffect(activeVehicleProfile.id) {
-        editingProfileId = activeVehicleProfile.id
+    val garageCount = remember(vehicleProfilesMap) {
+        vehicleProfilesMap.values.count { !it.isRentalGuest }
     }
-
-    val orderedProfiles = remember(vehicleProfilesMap) {
-        vehicleProfilesMap.values.toList()
+    val guestCount = remember(vehicleProfilesMap) {
+        vehicleProfilesMap.values.count { it.isRentalGuest }
     }
-    val editingProfile = vehicleProfilesMap[editingProfileId] ?: activeVehicleProfile
+    val editingProfile = activeVehicleProfile
 
     val primaryAppearanceAndMapItems: LazyListScope.() -> Unit = {
         item(key = "settings_header", contentType = "header") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Settings",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = colors.textPrimary
-                )
-                val isCarConnected = connectedVehicleIdentity != null
-                val badgeLabel = if (isCarConnected) {
-                    stringResource(R.string.vehicle_profile_connected_badge, activeVehicleProfile.displayName)
-                } else {
-                    stringResource(R.string.vehicle_profile_standalone_badge)
-                }
+            val isCarConnected = connectedVehicleIdentity != null
+            val badgeLabel = if (isCarConnected) {
+                stringResource(R.string.vehicle_profile_connected_badge, activeVehicleProfile.displayName)
+            } else {
+                stringResource(R.string.vehicle_profile_standalone_badge)
+            }
+            val vehicleBadge: @Composable () -> Unit = {
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = if (isCarConnected) colors.successBg.copy(alpha = 0.22f) else colors.cardElevated,
@@ -137,9 +128,40 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isCarConnected) colors.textPrimary else colors.textSecondary,
-                            maxLines = 1,
+                            maxLines = 2,
+                            softWrap = true,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+            }
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackHeader = maxWidth < 360.dp || (isCarConnected && badgeLabel.length > 22 && maxWidth < 420.dp)
+                if (stackHeader) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Settings",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = colors.textPrimary
+                        )
+                        vehicleBadge()
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Settings",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        vehicleBadge()
                     }
                 }
             }
@@ -157,24 +179,14 @@ fun SettingsScreen(
             )
         }
 
-        // 1b. Phone-only Vehicle & Color/Stripe Map Avatar Gallery (hidden from Android Auto)
-        item(key = "vehicle_avatar_gallery", contentType = "vehicle_avatar") {
-            VehicleAvatarGalleryCard(
-                settings = settings,
-                onSaveSettings = { viewModel.saveSettings(it) },
-                editingProfile = editingProfile,
-                allProfiles = orderedProfiles,
-                activeProfileId = activeVehicleProfile.id,
-                connectedIdentity = connectedVehicleIdentity,
+        // 1b. Dedicated Garage & Vehicles launcher (phone-only; hidden from Android Auto)
+        item(key = "garage_vehicles_entry", contentType = "garage_entry") {
+            SettingsGarageEntryCard(
+                activeProfile = activeVehicleProfile,
+                garageCount = garageCount,
+                guestCount = guestCount,
                 ambientWeather = ambientWeather,
-                onSelectProfileToEdit = { selectedId -> editingProfileId = selectedId },
-                onSaveVehicleProfile = { viewModel.saveVehicleProfile(it) },
-                onDeleteVehicleProfile = { deletedId ->
-                    viewModel.deleteVehicleProfile(deletedId)
-                    if (editingProfileId == deletedId) {
-                        editingProfileId = com.example.state.VehicleProfile.DEFAULT_STANDALONE_ID
-                    }
-                }
+                onOpenGarage = onOpenGarage
             )
         }
 

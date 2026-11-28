@@ -8,6 +8,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -48,6 +49,10 @@ import com.example.ui.theme.RadarTheme
 /**
  * Clean collapsible section card used across Settings, Cockpit, and Devices to eliminate visual
  * clutter while keeping every control 1 tap away.
+ *
+ * Uses [BoxWithConstraints] to measure the actual container width so long status pills
+ * (e.g. "Stationary (Paused)", "Auto On") never squeeze titles or subtitles into vertical
+ * single-character columns in narrow portrait, folded, or unfolded split-screen panes.
  */
 @Composable
 fun CollapsibleSectionCard(
@@ -79,67 +84,95 @@ fun CollapsibleSectionCard(
         shape = RoundedCornerShape(18.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
                     .clickable { expanded = !expanded }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = colors.accentContainer,
-                    modifier = Modifier.size(38.dp)
+                val hasBadge = !badgeText.isNullOrBlank()
+                val estimatedBadgeWidth = if (hasBadge) {
+                    (badgeText!!.length * 7.5f + 28f).dp
+                } else {
+                    0.dp
+                }
+                // Reserve at least 180.dp for title/subtitle column; stack badge cleanly below otherwise
+                val placeBadgeInline = !hasBadge ||
+                    (maxWidth - 38.dp - 24.dp - 36.dp - estimatedBadgeWidth) >= 180.dp
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.accentContainer,
+                        modifier = Modifier.size(38.dp)
                     ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = colors.onAccentContainer,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = colors.onAccentContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
-                }
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary,
-                        maxLines = 2
-                    )
-                    if (!subtitle.isNullOrBlank()) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
                             maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = true,
+                            overflow = TextOverflow.Clip
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                                maxLines = 3,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (hasBadge && !placeBadgeInline) {
+                            SolidStatusBadge(
+                                text = badgeText!!,
+                                containerColor = badgeColor ?: colors.accentContainer,
+                                contentColor = badgeContentColor ?: colors.onAccentContainer,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (hasBadge && placeBadgeInline) {
+                        SolidStatusBadge(
+                            text = badgeText!!,
+                            containerColor = badgeColor ?: colors.accentContainer,
+                            contentColor = badgeContentColor ?: colors.onAccentContainer
                         )
                     }
-                }
 
-                if (!badgeText.isNullOrBlank()) {
-                    SolidStatusBadge(
-                        text = badgeText,
-                        containerColor = badgeColor ?: colors.accentContainer,
-                        contentColor = badgeContentColor ?: colors.onAccentContainer
+                    Icon(
+                        imageVector = Icons.Default.ExpandMore,
+                        contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                        tint = colors.textSecondary,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .rotate(chevronRotation)
                     )
                 }
-
-                Icon(
-                    imageVector = Icons.Default.ExpandMore,
-                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
-                    tint = colors.textSecondary,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .rotate(chevronRotation)
-                )
             }
 
             AnimatedVisibility(
@@ -197,7 +230,8 @@ fun SolidStatusBadge(
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = contentColor,
                 maxLines = 1,
-                softWrap = false
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

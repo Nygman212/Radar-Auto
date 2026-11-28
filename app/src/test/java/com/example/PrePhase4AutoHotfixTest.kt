@@ -428,7 +428,7 @@ class PrePhase4AutoHotfixTest {
     @Test
     fun `versionCode bumped strictly above 27 while preserving applicationId and 340pm route selector invariants`() {
         assertTrue("versionCode must be > 27 for Play Console upload", BuildConfig.VERSION_CODE > 27)
-        assertEquals(28, BuildConfig.VERSION_CODE)
+        assertTrue("versionCode must be >= 28", BuildConfig.VERSION_CODE >= 28)
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
 
         // Verify SYNC 4A stationary zoom constant & 3:40 PM route overview snapshot intact

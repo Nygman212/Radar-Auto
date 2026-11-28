@@ -311,6 +311,8 @@ class Phase3C2UnfoldedSettingsLayoutTest {
         assertEquals("Expected 3 Appearance pills", 3, pillNodes.fetchSemanticsNodes().size)
 
         modesToExpected.forEachIndexed { index, (_, expectedLabel) ->
+            pillNodes[index].performScrollTo()
+            composeRule.waitForIdle()
             val pillBounds = pillNodes[index].getUnclippedBoundsInRoot()
             val pillWidth = pillBounds.right - pillBounds.left
             assertTrue(

@@ -59,27 +59,97 @@ class SpeedAutoZoomController {
         const val STATIONARY_DEFAULT_ZOOM: Double = 17.0
         const val SATELLITE_MAX_ZOOM: Double = 17.5
         const val COMPACT_LOW_DPI_ZOOM_OFFSET: Double = -0.6
+        const val COMPACT_LOW_SPEED_MAX_MPH: Double = 5.0
+        const val COMPACT_LOW_DPI_STATIONARY_ZOOM: Double = 17.5
+        const val COMPACT_OFFSET_TAPER_START_MPH: Double = 15.0
+        const val COMPACT_OFFSET_TAPER_END_MPH: Double = 30.0
         const val TURN_ANTICIPATION_METERS: Int = 563 // ~0.35 mi
         const val MIN_ZOOM_DELTA: Double = 0.12
         const val MIN_UPDATE_INTERVAL_MS: Long = 900L
 
         /**
+         * Returns the effective zoom offset for [speedMph].
+         * Strictly inside the compact/low-DPI branch (`<= 520px` short edge or `<= 160 dpi`),
+         * zero offset is applied at 0–15 mph so stopped and neighborhood driving stays tight at
+         * street level, then the negative horizon offset (`-0.6`) tapers in linearly across
+         * 15–30 mph. Standard / SYNC 4A displays remain completely unchanged.
+         */
+        fun effectiveZoomOffsetForSpeed(
+            speedMph: Double,
+            zoomOffset: Double,
+            isCompactLowDpi: Boolean
+        ): Double {
+            if (!isCompactLowDpi) return zoomOffset
+            val clampedSpeed = speedMph.coerceIn(0.0, 120.0)
+            if (clampedSpeed <= COMPACT_OFFSET_TAPER_START_MPH) return 0.0
+            val taper = ((clampedSpeed - COMPACT_OFFSET_TAPER_START_MPH) /
+                (COMPACT_OFFSET_TAPER_END_MPH - COMPACT_OFFSET_TAPER_START_MPH))
+                .coerceIn(0.0, 1.0)
+            return zoomOffset * taper
+        }
+
+        /**
          * Piecewise-linear speed-to-zoom curve with stationary cap, Satellite ceiling, and
-         * screen-aware compact/low-DPI offset:
-         *  < 3 mph (stationary) -> 17.0 (default idle cap; 16.4 on compact/low-DPI)
+         * strictly gated compact/low-DPI street-level zoom rules:
+         * Standard / SYNC 4A (`isCompactLowDpi == false`, untouched baseline):
+         *  < 3 mph (stationary) -> 17.0
          *  3–12 mph             -> 17.0..17.2
          *  30 mph               -> 16.0 (urban street)
          *  50 mph               -> 14.8 (arterial)
          *  70 mph               -> 13.6 (highway)
          *  90+ mph              -> 12.6 (fast interstate horizon)
+         *
+         * Compact / Low-DPI (`isCompactLowDpi == true`, e.g., 800x480 SYNC 3):
+         *  0–5 mph              -> 17.5 street-level minimum (satellite max; zero -0.6 pull-out)
+         *  5–15 mph             -> 17.5..17.0 (zero -0.6 offset)
+         *  15–30 mph            -> smoothly tapers -0.6 horizon offset into urban/highway curve
          */
         fun targetZoomForSpeed(
             speedMph: Double,
             distanceToNextTurnMeters: Int? = null,
             isSatelliteMode: Boolean = false,
-            zoomOffset: Double = 0.0
+            zoomOffset: Double = 0.0,
+            isCompactLowDpi: Boolean = false
         ): Double {
             val clampedSpeed = speedMph.coerceIn(0.0, 120.0)
+            val modeCeiling = if (isSatelliteMode) minOf(MAX_ZOOM, SATELLITE_MAX_ZOOM) else MAX_ZOOM
+
+            if (isCompactLowDpi) {
+                val isCompactLowSpeed = clampedSpeed <= COMPACT_LOW_SPEED_MAX_MPH
+                val baseZoom = when {
+                    isCompactLowSpeed -> COMPACT_LOW_DPI_STATIONARY_ZOOM
+                    clampedSpeed <= COMPACT_OFFSET_TAPER_START_MPH -> lerp(
+                        COMPACT_LOW_DPI_STATIONARY_ZOOM,
+                        17.0,
+                        (clampedSpeed - COMPACT_LOW_SPEED_MAX_MPH) /
+                            (COMPACT_OFFSET_TAPER_START_MPH - COMPACT_LOW_SPEED_MAX_MPH)
+                    )
+                    clampedSpeed <= 30.0 -> lerp(17.0, 16.0, (clampedSpeed - 15.0) / 15.0)
+                    clampedSpeed <= 50.0 -> lerp(16.0, 14.8, (clampedSpeed - 30.0) / 20.0)
+                    clampedSpeed <= 70.0 -> lerp(14.8, 13.6, (clampedSpeed - 50.0) / 20.0)
+                    clampedSpeed <= 90.0 -> lerp(13.6, 12.6, (clampedSpeed - 70.0) / 20.0)
+                    else -> 12.6
+                }
+                val turnBoost = if (!isCompactLowSpeed && distanceToNextTurnMeters != null && distanceToNextTurnMeters in 1..TURN_ANTICIPATION_METERS) {
+                    val closeness = 1.0 - (distanceToNextTurnMeters.toDouble() / TURN_ANTICIPATION_METERS.toDouble())
+                    (0.95 * closeness).coerceIn(0.0, 0.95)
+                } else {
+                    0.0
+                }
+                val taperedOffset = effectiveZoomOffsetForSpeed(
+                    speedMph = clampedSpeed,
+                    zoomOffset = zoomOffset,
+                    isCompactLowDpi = true
+                )
+                val rawTarget = baseZoom + turnBoost + taperedOffset
+                val compactLowSpeedFloor = if (isCompactLowSpeed) {
+                    minOf(COMPACT_LOW_DPI_STATIONARY_ZOOM, modeCeiling)
+                } else {
+                    MIN_ZOOM
+                }
+                return rawTarget.coerceIn(compactLowSpeedFloor, modeCeiling)
+            }
+
             val isStationary = clampedSpeed < STATIONARY_SPEED_THRESHOLD_MPH
             val baseZoom = when {
                 isStationary -> STATIONARY_DEFAULT_ZOOM
@@ -96,7 +166,6 @@ class SpeedAutoZoomController {
             } else {
                 0.0
             }
-            val modeCeiling = if (isSatelliteMode) minOf(MAX_ZOOM, SATELLITE_MAX_ZOOM) else MAX_ZOOM
             val rawTarget = (baseZoom + turnBoost + zoomOffset)
             val effectiveCeiling = if (isStationary) {
                 minOf(modeCeiling, STATIONARY_DEFAULT_ZOOM + zoomOffset.coerceAtMost(0.0))
@@ -145,7 +214,8 @@ class SpeedAutoZoomController {
         nowMs: Long = System.currentTimeMillis(),
         force: Boolean = false,
         isSatelliteMode: Boolean = false,
-        zoomOffset: Double = 0.0
+        zoomOffset: Double = 0.0,
+        isCompactLowDpi: Boolean = false
     ): Double? {
         if (!enabled) return null
         if (isPausedByUser && !force) return null
@@ -163,7 +233,8 @@ class SpeedAutoZoomController {
             speedMph = nextSmoothed,
             distanceToNextTurnMeters = distanceToNextTurnMeters,
             isSatelliteMode = isSatelliteMode,
-            zoomOffset = zoomOffset
+            zoomOffset = zoomOffset,
+            isCompactLowDpi = isCompactLowDpi
         )
         val prevZoom = lastAppliedZoom
         if (!force && prevZoom != null) {
@@ -227,6 +298,53 @@ class EtaStabilizer {
             val pattern = if (is24Hour) "HH:mm" else "h:mm a"
             val formatter = java.time.format.DateTimeFormatter.ofPattern(pattern, java.util.Locale.US)
             return localArrival.format(formatter)
+        }
+
+        /**
+         * Formats remaining distance to destination respecting Imperial (miles/feet default)
+         * or Metric (km/m) unit settings.
+         */
+        fun formatRemainingDistance(
+            remainingMeters: Int,
+            useMetricUnits: Boolean = false
+        ): String {
+            val meters = remainingMeters.coerceAtLeast(0)
+            if (meters == 0) return if (useMetricUnits) "0 m" else "0 ft"
+            return if (useMetricUnits) {
+                if (meters < 1_000) {
+                    val rounded = when {
+                        meters < 50 -> 50
+                        meters < 200 -> ((meters + 5) / 10) * 10
+                        else -> ((meters + 25) / 50) * 50
+                    }
+                    if (meters < 50) "< 50 m" else "$rounded m"
+                } else {
+                    val km = meters / 1_000.0
+                    if (km >= 100.0) {
+                        String.format(java.util.Locale.US, "%.0f km", km)
+                    } else {
+                        String.format(java.util.Locale.US, "%.1f km", km)
+                    }
+                }
+            } else {
+                val feetSwitchMeters = 322 // ~0.20 mi
+                if (meters < feetSwitchMeters) {
+                    val rawFeet = (meters * 3.2808399).roundToInt()
+                    when {
+                        rawFeet < 50 -> "< 50 ft"
+                        rawFeet < 150 -> "${((rawFeet + 5) / 10) * 10} ft"
+                        rawFeet < 500 -> "${((rawFeet + 12) / 25) * 25} ft"
+                        else -> "${((rawFeet + 25) / 50) * 50} ft"
+                    }
+                } else {
+                    val miles = meters / 1609.344
+                    if (miles >= 100.0) {
+                        String.format(java.util.Locale.US, "%.0f mi", miles)
+                    } else {
+                        String.format(java.util.Locale.US, "%.1f mi", miles)
+                    }
+                }
+            }
         }
     }
 

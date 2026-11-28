@@ -63,6 +63,7 @@ sealed interface RadarCommand {
     // Trip, Performance & Session Lifecycle
     data object SaveAndResetTrip : RadarCommand
     data object ResetPerformanceTrip : RadarCommand
+    data class ResetPerformanceMetric(val metricType: PerformanceMetricType) : RadarCommand
     data object ClearPerformanceRecords : RadarCommand
     data object DisconnectAndExit : RadarCommand
     data object FinishCarApp : RadarCommand
