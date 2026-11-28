@@ -43,7 +43,8 @@ class UnidenR8BleManager(
     private val scope: CoroutineScope,
     private val onAlertReceived: (UnidenAlert?) -> Unit,
     private val onMuteStateUpdated: (Boolean) -> Unit,
-    private val onR8SpeedTelemetry: (Double?, Int?) -> Unit = { _, _ -> }
+    private val onR8SpeedTelemetry: (Double?, Int?) -> Unit = { _, _ -> },
+    private val onR8AltitudeTelemetry: (Double) -> Unit = {}
 ) {
 
     companion object {
@@ -1213,6 +1214,7 @@ class UnidenR8BleManager(
             val speedTelemetry = UnidenPacketParser.parseSpeedAndLimitTelemetry(value)
             if (speedTelemetry != null) {
                 onR8SpeedTelemetry(speedTelemetry.speedMph, speedTelemetry.speedLimitMph)
+                speedTelemetry.altitudeMeters?.let { onR8AltitudeTelemetry(it) }
             }
             val telemNote = speedTelemetry?.let {
                 val sp = it.speedMph?.let { s -> "${s.toInt()}mph" } ?: "--"
@@ -1271,6 +1273,7 @@ class UnidenR8BleManager(
 
         UnidenPacketParser.parseSpeedAndLimitTelemetry(value)?.let { speedTelemetry ->
             onR8SpeedTelemetry(speedTelemetry.speedMph, speedTelemetry.speedLimitMph)
+            speedTelemetry.altitudeMeters?.let { onR8AltitudeTelemetry(it) }
         }
 
         when (val parsed = UnidenPacketParser.parseAlertPacket(value)) {

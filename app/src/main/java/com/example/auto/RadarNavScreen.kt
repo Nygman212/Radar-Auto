@@ -104,8 +104,12 @@ import com.example.state.RiskTier
 import com.example.state.RoadAlert
 import com.example.state.RoutePoi
 import com.example.state.SabreAlertType
+import com.example.state.ActiveTelemetryGauge
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
+import com.example.state.SettingsStore
+import com.example.state.TelemetryGaugeState
+import com.example.state.TelemetrySlotMode
 import com.example.state.ThreatBanner
 import com.example.state.ThreatRouteSegment
 import com.example.state.ThreatSummaryStatus
@@ -537,6 +541,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var topCenterTransientStack: LinearLayout? = null
     private var hudContainer: LinearLayout? = null
     private var hudGaugeView: HudSpeedRadarGaugeView? = null
+    private var autoTelemetryGaugeView: AutoTelemetryGaugeView? = null
+    private var telemetryGaugeState: TelemetryGaugeState = RadarAppState.telemetryGaugeState.value
     private var hudSabreText: TextView? = null
     private var hudVoiceText: TextView? = null
     private var riskCircleBadgeView: RiskCircleBadgeView? = null
@@ -946,6 +952,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         RadarAppState.gpsLossMuteStateLiveData.observe(this) { lossState ->
             gpsLossMuteState = lossState
             updateDrivingSessionOverlay()
+            updateHudOverlay()
+        }
+        RadarAppState.telemetryGaugeStateLiveData.observe(this) { state ->
+            telemetryGaugeState = state
             updateHudOverlay()
         }
 
@@ -1723,6 +1733,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         turnManeuverView?.setCompactLowDpiMode(lowDpi)
         fasterRoutePromptView?.setCompactLowDpiMode(lowDpi)
         routeOverviewOverlay?.setCompactLowDpiMode(lowDpi)
+        syncAutoTelemetrySlotLayout()
         syncCompactBottomTickerVisibility()
     }
 
@@ -1748,6 +1759,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         incidentReportOverlay?.requestLayout()
         osmMapView?.post {
             syncDynamicTopClearance()
+            syncAutoTelemetrySlotLayout()
             syncCompactBottomTickerVisibility()
             syncHudSafeZones()
         }
@@ -1848,6 +1860,61 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         val targetVis = if (shouldShow) View.VISIBLE else View.GONE
         if (ticker.visibility != targetVis) {
             ticker.visibility = targetVis
+        }
+    }
+
+    /**
+     * Automatically scales down or hides the extra telemetry gauge slot whenever horizontal space
+     * is tight on compact/low-DPI Android Auto displays (e.g. 800x480 SYNC 3) or when disabled
+     * in phone Settings so the speedometer and bottom HUD bar never crowd or clip.
+     */
+    private fun syncAutoTelemetrySlotLayout() {
+        val telemetryView = autoTelemetryGaugeView ?: return
+        val hudActive = completedTripSummary == null && !isRouteOverviewMode
+        if (!hudActive) {
+            if (telemetryView.visibility != View.GONE) {
+                telemetryView.visibility = View.GONE
+            }
+            return
+        }
+        val density = viewportMetrics.surfaceDensity.coerceAtLeast(1f)
+        val availableRowW = bottomHudBarRow?.width?.takeIf { it > 0 }
+            ?: viewportMetrics.visibleRect.width().takeIf { it > 0 }
+            ?: surfaceWidth
+        val bottomLeftW = bottomLeftContainer?.let { if (it.width > 0) it.width else it.measuredWidth }
+            ?.takeIf { it > 0 }
+            ?: (176f * density).roundToInt()
+        val speedRadarW = hudGaugeView?.let { if (it.width > 0) it.width else it.measuredWidth }
+            ?.takeIf { it > 0 }
+            ?: ((if (viewportMetrics.isCompactLowDpi) 212f else 206f) * density).roundToInt()
+        val currentSettings = RadarAppState.settings.value
+        val presentation = AutoTelemetrySlotLayoutPolicy.resolvePresentation(
+            slotMode = currentSettings.telemetrySlotMode,
+            showOnAndroidAuto = currentSettings.showTelemetryGaugeOnAuto,
+            isCompactLowDpi = viewportMetrics.isCompactLowDpi,
+            availableBottomRowWidthPx = availableRowW,
+            bottomLeftWidthPx = bottomLeftW,
+            speedRadarWidthPx = speedRadarW,
+            density = density
+        )
+        when (presentation) {
+            AutoTelemetrySlotPresentation.HIDDEN -> {
+                if (telemetryView.visibility != View.GONE) {
+                    telemetryView.visibility = View.GONE
+                }
+            }
+            AutoTelemetrySlotPresentation.COMPACT -> {
+                telemetryView.setCompactScaledMode(true)
+                if (telemetryView.visibility != View.VISIBLE) {
+                    telemetryView.visibility = View.VISIBLE
+                }
+            }
+            AutoTelemetrySlotPresentation.STANDARD -> {
+                telemetryView.setCompactScaledMode(false)
+                if (telemetryView.visibility != View.VISIBLE) {
+                    telemetryView.visibility = View.VISIBLE
+                }
+            }
         }
     }
 
@@ -2018,6 +2085,28 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
         if (quickReportButton?.hitTest(x, y) == true) {
             showIncidentReportOverlay()
+            return
+        }
+        if (autoTelemetryGaugeView?.hitTest(x, y) == true) {
+            // Single-purpose Android Auto tap strictly swaps between G-Force and Altimeter in Both mode.
+            // Strict no-op in single-gauge modes; all L / 1 / 2 and reset controls remain phone-only.
+            if (telemetryGaugeState.slotMode == TelemetrySlotMode.BOTH) {
+                val nextGauge = RadarAppState.swapActiveTelemetryGaugeIfBoth()
+                if (nextGauge != null) {
+                    telemetryGaugeState = RadarAppState.telemetryGaugeState.value
+                    screenScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            SettingsStore(carContext.applicationContext).saveActiveTelemetryGauge(nextGauge)
+                        }
+                    }
+                    updateHudOverlay()
+                    CarToast.makeText(
+                        carContext,
+                        "Switched to ${nextGauge.label}",
+                        CarToast.LENGTH_SHORT
+                    ).show()
+                }
+            }
             return
         }
         if (riskCircleBadgeView?.hitTest(x, y) == true) {
@@ -3838,6 +3927,35 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 isNight = isNight
             )
         }
+        val telemetryView = AutoTelemetryGaugeView(context).apply {
+            updateState(
+                nextState = telemetryGaugeState,
+                useMetricUnits = currentSettings.useMetricUnits,
+                isNight = isNight
+            )
+            visibility = if (currentSettings.telemetrySlotMode.isEnabled &&
+                currentSettings.showTelemetryGaugeOnAuto
+            ) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
+        val gaugeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(gaugeView)
+            addView(
+                telemetryView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = (8f * density).roundToInt()
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+            )
+        }
         val sabreView = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -3853,6 +3971,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
         lastHudOverlayIsNight = isNight
         hudGaugeView = gaugeView
+        autoTelemetryGaugeView = telemetryView
         hudSabreText = sabreView
         hudVoiceText = voiceView
 
@@ -3860,7 +3979,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             orientation = LinearLayout.VERTICAL
             background = bg
             setPadding(hPad, vPad, hPad, (14 * density).toInt())
-            addView(gaugeView)
+            addView(gaugeRow)
             addView(sabreView)
             addView(voiceView)
         }
@@ -4023,6 +4142,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             isNight = isNight,
             bogeyCount = RadarAppState.activeBogeyCount.value
         )
+        autoTelemetryGaugeView?.updateState(
+            nextState = telemetryGaugeState,
+            useMetricUnits = currentSettings.useMetricUnits,
+            isNight = isNight
+        )
+        syncAutoTelemetrySlotLayout()
 
         val themeShort = currentSettings.mapViewTheme.shortLabel.uppercase(Locale.US)
         val primaryThreat = activeThreatUiState.primaryThreat
@@ -4182,6 +4307,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         lastCompactTickerText = ""
         hudContainer = null
         hudGaugeView = null
+        autoTelemetryGaugeView = null
         hudSabreText = null
         hudVoiceText = null
         riskCircleBadgeView = null

@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.state.RadarAppState
 import com.example.state.SettingsStore
+import com.example.state.TelemetryTripEndReason
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
@@ -327,7 +328,17 @@ class VehicleProfileMonitor(
             identity.bluetoothAddress == null && (!identity.carMake.isNullOrBlank() || !identity.carModel.isNullOrBlank()) -> identity
             else -> null
         }
+        val previousConnectedIdentity = RadarAppState.connectedVehicleIdentity.value
+        val hadTrustedBtConnection = previousConnectedIdentity?.bluetoothAddress != null
+        val hasTrustedBtConnection = effectiveConnectedIdentity?.bluetoothAddress != null && isWhitelistedMatch
+
         RadarAppState.updateConnectedVehicleIdentity(effectiveConnectedIdentity)
+
+        if (hadTrustedBtConnection && !hasTrustedBtConnection) {
+            RadarAppState.notifyTelemetryTripEnded(TelemetryTripEndReason.TRUSTED_VEHICLE_BT_DISCONNECT)
+        } else if (!hadTrustedBtConnection && hasTrustedBtConnection) {
+            RadarAppState.notifyTelemetryTripResumed()
+        }
 
         val previousProfile = RadarAppState.activeVehicleProfile.value
 

@@ -1,0 +1,1161 @@
+package com.example.service
+
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
+import android.view.Display
+import android.view.Surface
+import com.example.state.ActiveTelemetryGauge
+import com.example.state.TelemetryGaugeBucket
+import com.example.state.TelemetryGaugeState
+import com.example.state.TelemetryRenderDataHub
+import com.example.state.TelemetrySlotMode
+import com.example.state.TelemetryTripEndReason
+import com.example.state.TelemetryTripMode
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Continuous dual-gauge telemetry engine powering the single-slot speedometer gauge
+ * (Circular G-Force Meter + Dynamically Scaling Altimeter Graph) across `L`, `1`, and `2` buckets.
+ *
+ * Phase 5 Step 2 guarantees:
+ * 1. **Sensor Lifecycle Hygiene**: Pins accelerometer (`TYPE_LINEAR_ACCELERATION` + `TYPE_GRAVITY`
+ *    or `TYPE_ACCELEROMETER` fallback) and barometric pressure (`TYPE_PRESSURE`) listeners strictly
+ *    to `SENSOR_DELAY_GAME` (~50 Hz), unregistering all listeners completely whenever the toggle is
+ *    `None` or the driving session is idle (no Android Auto, no trusted car Bluetooth, no active
+ *    route, and stationary for >= 60s).
+ * 2. **Gravity-Vector Leveling & Calibration**: Projects 3D linear acceleration onto the leveled
+ *    horizontal vehicle plane using gravity vector + display rotation (compensating for mounting
+ *    angle and folded/unfolded posture) and applies persisted parked zero offsets.
+ * 3. **Complementary Filter Altimeter + Cold-Start & Spike Gate**: Holds at `ALT --` until GPS
+ *    horizontal accuracy settles `< 15m`, rejects single-sample GPS altitude spikes before fusion,
+ *    uses `TYPE_PRESSURE` for smooth short-term elevation deltas while slowly re-anchoring to
+ *    validated GPS (and optional detector altitude), and falls back cleanly to GPS-only when
+ *    barometric hardware is absent.
+ */
+class TelemetryGaugeTracker(
+    private val onStateChanged: ((TelemetryGaugeState) -> Unit)? = null,
+    private val onDownsampledSample: ((TelemetryLogSample) -> Unit)? = null
+) : SensorEventListener {
+
+    private var appContext: Context? = null
+    private var sensorManager: SensorManager? = null
+    private var linearAccelSensor: Sensor? = null
+    private var gravitySensor: Sensor? = null
+    private var fallbackAccelSensor: Sensor? = null
+    private var pressureSensor: Sensor? = null
+    private var isRegistered: Boolean = false
+    private var hasBarometerHardware: Boolean = false
+
+    private var state: TelemetryGaugeState = TelemetryGaugeState()
+
+    // Idle lifecycle tracking (no car session, no trusted BT, no active route, stationary >= 60s)
+    private var stationarySinceMs: Long? = null
+    private var isSessionIdle: Boolean = false
+
+    // Gravity-vector leveling state (m/s² in device frame)
+    private var gravX: Double = 0.0
+    private var gravY: Double = STANDARD_GRAVITY_MPS2
+    private var gravZ: Double = 0.0
+    private var hasGravityFix: Boolean = false
+
+    // Smoothed linear G state (pre-calibration leveled estimate + calibrated output)
+    private var filteredUncalLatG: Double = 0.0
+    private var filteredUncalLongG: Double = 0.0
+    private var filteredLatG: Double = 0.0
+    private var filteredLongG: Double = 0.0
+    private var lastStatePublishMs: Long = 0L
+
+    // Complementary filter altimeter + cold-start (<15m) & spike gate state
+    private var isAltitudeLocked: Boolean = false
+    private var fusedAltitudeMeters: Double? = null
+    private var lastBaroIsaAltitudeMeters: Double? = null
+    private var lastBaroTimestampMs: Long = 0L
+    private var lastValidatedGpsAltMeters: Double? = null
+    private var lastValidatedGpsTimestampMs: Long = 0L
+    private var pendingSpikeCandidateMeters: Double? = null
+    private var pendingSpikeCandidateTimeMs: Long = 0L
+    private var lastProfileAppendAltMeters: Double? = null
+    private var lastProfileAppendMs: Long = 0L
+
+    // 2-second downsampling accumulator (primitive fields for zero allocation at 50 Hz)
+    private var downsampleWindowStartMs: Long = 0L
+    private var downsampleWindowSlot: TelemetryTripMode = TelemetryTripMode.LIVE
+    private var downsampleSampleCount: Int = 0
+    private var downsampleSumLongG: Double = 0.0
+    private var downsampleSumLatG: Double = 0.0
+    private var downsamplePeakLongG: Double = 0.0
+    private var downsamplePeakLatG: Double = 0.0
+    private var downsampleHasAltitude: Boolean = false
+    private var downsampleLatestAltitudeM: Double = 0.0
+
+    // Persistence tracking for Trip 1 & Trip 2
+    private var bucketsDirty: Boolean = false
+    private var lastPersistedMs: Long = 0L
+
+    @Synchronized
+    fun snapshot(): TelemetryGaugeState = state
+
+    @Synchronized
+    fun isSensorRegistered(): Boolean = isRegistered
+
+    @Synchronized
+    fun startSensors(context: Context) {
+        appContext = context.applicationContext
+        if (isRegistered || !state.slotMode.isEnabled || isSessionIdle) return
+        val mgr = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        sensorManager = mgr
+        linearAccelSensor = mgr.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        gravitySensor = mgr.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        fallbackAccelSensor = if (gravitySensor == null || linearAccelSensor == null) {
+            mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        } else {
+            null
+        }
+        pressureSensor = mgr.getDefaultSensor(Sensor.TYPE_PRESSURE)
+        hasBarometerHardware = pressureSensor != null
+
+        var anyRegistered = false
+        linearAccelSensor?.let {
+            if (runCatching { mgr.registerListener(this, it, SENSOR_RATE) }.getOrDefault(false)) {
+                anyRegistered = true
+            }
+        }
+        gravitySensor?.let {
+            if (runCatching { mgr.registerListener(this, it, SENSOR_RATE) }.getOrDefault(false)) {
+                anyRegistered = true
+            }
+        }
+        fallbackAccelSensor?.let {
+            if (runCatching { mgr.registerListener(this, it, SENSOR_RATE) }.getOrDefault(false)) {
+                anyRegistered = true
+            }
+        }
+        pressureSensor?.let {
+            if (runCatching { mgr.registerListener(this, it, SENSOR_RATE) }.getOrDefault(false)) {
+                anyRegistered = true
+            }
+        }
+
+        isRegistered = anyRegistered
+        val next = state.copy(
+            sensorsActive = isRegistered,
+            hasBarometerHardware = hasBarometerHardware,
+            isSessionIdle = isSessionIdle
+        )
+        if (next != state) {
+            state = next
+            notifyListener(next)
+        }
+    }
+
+    @Synchronized
+    fun stopSensors() {
+        flushDownsampleWindowLocked(System.currentTimeMillis())
+        if (isRegistered) {
+            runCatching { sensorManager?.unregisterListener(this) }
+            isRegistered = false
+        }
+        lastBaroIsaAltitudeMeters = null
+        TelemetryRenderDataHub.clearLiveGForceMotion()
+        val next = state.copy(
+            sensorsActive = false,
+            currentLateralG = 0.0,
+            currentLongitudinalG = 0.0,
+            currentCombinedG = 0.0,
+            isSessionIdle = isSessionIdle
+        )
+        if (next != state) {
+            state = next
+            notifyListener(next)
+        }
+    }
+
+    /**
+     * Evaluates sensor lifecycle hygiene based on the confirmed idle rule:
+     * Unregisters all `SENSOR_DELAY_GAME` listeners completely whenever `slotMode == NONE` OR
+     * `!isDrivingSessionActive && !isMoving` for `>= 60s`. Re-registers immediately on activity.
+     */
+    @Synchronized
+    fun evaluateSensorLifecycle(
+        context: Context,
+        isDrivingSessionActive: Boolean,
+        isMoving: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        appContext = context.applicationContext
+        if (!state.slotMode.isEnabled) {
+            isSessionIdle = false
+            stationarySinceMs = null
+            stopSensors()
+            return false
+        }
+
+        if (isDrivingSessionActive || isMoving) {
+            stationarySinceMs = null
+            isSessionIdle = false
+            if (!isRegistered) {
+                startSensors(context)
+            } else if (state.isSessionIdle) {
+                val next = state.copy(isSessionIdle = false, sensorsActive = isRegistered)
+                state = next
+                notifyListener(next)
+            }
+            return isRegistered
+        }
+
+        // No active car/BT/route session and stationary: count up to 60 seconds before unregistering
+        val since = stationarySinceMs
+        if (since == null) {
+            stationarySinceMs = nowMs
+            return isRegistered
+        }
+        if (nowMs - since >= IDLE_UNREGISTER_DELAY_MS) {
+            isSessionIdle = true
+            stopSensors()
+            return false
+        }
+        return isRegistered
+    }
+
+    @Synchronized
+    fun syncSettings(
+        slotMode: TelemetrySlotMode,
+        activeGauge: ActiveTelemetryGauge,
+        tripMode: TelemetryTripMode,
+        showOnAndroidAuto: Boolean,
+        cometTailSeconds: Float = state.cometTailSeconds,
+        calibrationLatOffsetG: Double = state.calibrationLatOffsetG,
+        calibrationLongOffsetG: Double = state.calibrationLongOffsetG
+    ): TelemetryGaugeState {
+        val clampedTail = cometTailSeconds.coerceIn(
+            TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+            TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+        )
+        val cleanLatOff = calibrationLatOffsetG.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+        val cleanLongOff = calibrationLongOffsetG.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+        if (tripMode != state.tripMode) {
+            flushDownsampleWindowLocked(System.currentTimeMillis())
+        }
+        val next = state.copy(
+            slotMode = slotMode,
+            activeGauge = activeGauge,
+            tripMode = tripMode,
+            showOnAndroidAuto = showOnAndroidAuto,
+            cometTailSeconds = clampedTail,
+            calibrationLatOffsetG = cleanLatOff,
+            calibrationLongOffsetG = cleanLongOff
+        )
+        if (next != state) {
+            state = next
+            notifyListener(next)
+            TelemetryRenderDataHub.notifyListeners()
+        }
+        return state
+    }
+
+    @Synchronized
+    fun seedPersistedBuckets(
+        trip1: TelemetryGaugeBucket,
+        trip2: TelemetryGaugeBucket
+    ): TelemetryGaugeState {
+        val next = state.copy(
+            trip1Bucket = trip1,
+            trip2Bucket = trip2
+        )
+        state = next
+        bucketsDirty = false
+        TelemetryRenderDataHub.seedPersistedElevationProfiles(
+            trip1Profile = trip1.elevationProfileMeters,
+            trip2Profile = trip2.elevationProfileMeters
+        )
+        notifyListener(next)
+        return state
+    }
+
+    /**
+     * One-tap parked "Zero / Calibrate" action from Phone Settings.
+     * Refuses calibration if moving (`>= 2.0 mph`); while parked, captures current gravity-leveled
+     * resting G offsets so resting dot centers at `(0.00g, 0.00g)`.
+     *
+     * Returns `(latOffsetG, longOffsetG, feedbackMessage)` on success, or `null` if moving.
+     */
+    @Synchronized
+    fun calibrateZeroWhileParked(
+        currentSpeedMph: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): Triple<Double, Double, String>? {
+        if (currentSpeedMph.isFinite() && currentSpeedMph >= PARKED_CALIBRATION_MAX_MPH) {
+            val next = state.copy(
+                calibrationFeedback = "Park vehicle (< 2 mph) before calibrating G-force"
+            )
+            state = next
+            notifyListener(next)
+            return null
+        }
+        val latOff = filteredUncalLatG.coerceIn(-1.0, 1.0)
+        val longOff = filteredUncalLongG.coerceIn(-1.0, 1.0)
+        filteredLatG = 0.0
+        filteredLongG = 0.0
+        TelemetryRenderDataHub.clearLiveGForceMotion()
+        val feedback = String.format(
+            Locale.US,
+            "Zeroed resting offset (Lat %+.2fg, Long %+.2fg)",
+            latOff,
+            longOff
+        )
+        val next = state.copy(
+            calibrationLatOffsetG = latOff,
+            calibrationLongOffsetG = longOff,
+            lastCalibratedAtMs = nowMs,
+            calibrationFeedback = feedback,
+            currentLateralG = 0.0,
+            currentLongitudinalG = 0.0,
+            currentCombinedG = 0.0
+        )
+        state = next
+        notifyListener(next)
+        return Triple(latOff, longOff, feedback)
+    }
+
+    /**
+     * Updates the gravity reference vector `(gx, gy, gz)` in m/s² for phone mount & orientation leveling.
+     */
+    @Synchronized
+    fun onGravityVectorSample(gxMps2: Double, gyMps2: Double, gzMps2: Double) {
+        if (!gxMps2.isFinite() || !gyMps2.isFinite() || !gzMps2.isFinite()) return
+        val mag = sqrt(gxMps2 * gxMps2 + gyMps2 * gyMps2 + gzMps2 * gzMps2)
+        if (mag < 2.0 || mag > 20.0) return
+        if (!hasGravityFix) {
+            gravX = gxMps2
+            gravY = gyMps2
+            gravZ = gzMps2
+            hasGravityFix = true
+        } else {
+            gravX += (gxMps2 - gravX) * GRAVITY_LOW_PASS_ALPHA
+            gravY += (gyMps2 - gravY) * GRAVITY_LOW_PASS_ALPHA
+            gravZ += (gzMps2 - gravZ) * GRAVITY_LOW_PASS_ALPHA
+        }
+    }
+
+    /**
+     * Projects 3D linear acceleration `(ax, ay, az)` onto the gravity-leveled horizontal plane
+     * compensated for current display rotation (`Surface.ROTATION_0/90/180/270`), returning
+     * `(lateralG, longitudinalG)` in units of standard gravity.
+     */
+    internal fun projectGravityLeveledHorizontalG(
+        axMps2: Double,
+        ayMps2: Double,
+        azMps2: Double,
+        displayRotation: Int = resolveDisplayRotation()
+    ): Pair<Double, Double> {
+        val gMag = sqrt(gravX * gravX + gravY * gravY + gravZ * gravZ)
+        if (!hasGravityFix || gMag < 2.0) {
+            // Fallback before first gravity sample arrives
+            val (rx, ry) = remapScreenAxes(axMps2, ayMps2, displayRotation)
+            val rawLong = if (abs(ry) >= abs(azMps2)) ry else -azMps2
+            return (rx / STANDARD_GRAVITY_MPS2) to (rawLong / STANDARD_GRAVITY_MPS2)
+        }
+
+        // Unit gravity vector pointing "down" in device coordinates
+        val gx = gravX / gMag
+        val gy = gravY / gMag
+        val gz = gravZ / gMag
+
+        // Remove vertical (gravity-aligned) acceleration so road bumps/tilt don't bleed into horizontal G
+        val aDotG = axMps2 * gx + ayMps2 * gy + azMps2 * gz
+        val hx = axMps2 - aDotG * gx
+        val hy = ayMps2 - aDotG * gy
+        val hz = azMps2 - aDotG * gz
+
+        // Choose nominal screen-right vector based on display rotation (handles portrait, landscape, folded/unfolded)
+        val (refRx, refRy, refRz) = when (displayRotation) {
+            Surface.ROTATION_90 -> Triple(0.0, -1.0, 0.0)
+            Surface.ROTATION_180 -> Triple(-1.0, 0.0, 0.0)
+            Surface.ROTATION_270 -> Triple(0.0, 1.0, 0.0)
+            else -> Triple(1.0, 0.0, 0.0)
+        }
+
+        // Orthogonalize screen-right against gravity to form horizontal lateral basis vector `rightHat`
+        var rDotG = refRx * gx + refRy * gy + refRz * gz
+        var rx = refRx - rDotG * gx
+        var ry = refRy - rDotG * gy
+        var rz = refRz - rDotG * gz
+        var rMag = sqrt(rx * rx + ry * ry + rz * rz)
+        if (rMag < 0.15) {
+            // Device lying sideways along reference axis — fall back to screen-up axis
+            val altX = 0.0
+            val altY = 1.0
+            val altZ = 0.0
+            rDotG = altX * gx + altY * gy + altZ * gz
+            rx = altX - rDotG * gx
+            ry = altY - rDotG * gy
+            rz = altZ - rDotG * gz
+            rMag = sqrt(rx * rx + ry * ry + rz * rz).coerceAtLeast(1e-6)
+        }
+        rx /= rMag
+        ry /= rMag
+        rz /= rMag
+
+        // Horizontal forward basis vector `forwardHat = cross(gHat, rightHat)` (orthogonal to both gravity & lateral)
+        val fx = gy * rz - gz * ry
+        val fy = gz * rx - gx * rz
+        val fz = gx * ry - gy * rx
+
+        val latG = (hx * rx + hy * ry + hz * rz) / STANDARD_GRAVITY_MPS2
+        val longG = (hx * fx + hy * fy + hz * fz) / STANDARD_GRAVITY_MPS2
+        return latG to longG
+    }
+
+    private fun remapScreenAxes(ax: Double, ay: Double, rotation: Int): Pair<Double, Double> = when (rotation) {
+        Surface.ROTATION_90 -> (-ay) to ax
+        Surface.ROTATION_180 -> (-ax) to (-ay)
+        Surface.ROTATION_270 -> ay to (-ax)
+        else -> ax to ay
+    }
+
+    private fun resolveDisplayRotation(): Int {
+        val ctx = appContext ?: return Surface.ROTATION_0
+        return runCatching {
+            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        }.getOrDefault(Surface.ROTATION_0)
+    }
+
+    /**
+     * Ingests a linear acceleration sample (m/s², gravity removed) and updates:
+     * - Gravity-leveled, low-pass filtered, calibration-adjusted live `(latG, longG)`
+     * - High-frequency zero-alloc [TelemetryRenderDataHub] comet trail
+     * - All three trip buckets (`L`, `1`, `2`) including 4-way peak-hold markers
+     */
+    @Synchronized
+    fun onLinearAccelerationSample(
+        axMps2: Double,
+        ayMps2: Double,
+        azMps2: Double,
+        nowMs: Long = System.currentTimeMillis(),
+        displayRotation: Int = resolveDisplayRotation()
+    ): TelemetryGaugeState {
+        if (!state.slotMode.isEnabled) return state
+        if (!axMps2.isFinite() || !ayMps2.isFinite() || !azMps2.isFinite()) return state
+
+        val (rawLatG, rawLongG) = projectGravityLeveledHorizontalG(axMps2, ayMps2, azMps2, displayRotation)
+        val clampedRawLat = rawLatG.coerceIn(-MAX_VALID_G, MAX_VALID_G)
+        val clampedRawLong = rawLongG.coerceIn(-MAX_VALID_G, MAX_VALID_G)
+
+        if (!state.hasGForceSignal) {
+            filteredUncalLatG = clampedRawLat
+            filteredUncalLongG = clampedRawLong
+        } else {
+            filteredUncalLatG += (clampedRawLat - filteredUncalLatG) * G_LOW_PASS_ALPHA
+            filteredUncalLongG += (clampedRawLong - filteredUncalLongG) * G_LOW_PASS_ALPHA
+        }
+
+        val calLat = (filteredUncalLatG - state.calibrationLatOffsetG).coerceIn(-MAX_VALID_G, MAX_VALID_G)
+        val calLong = (filteredUncalLongG - state.calibrationLongOffsetG).coerceIn(-MAX_VALID_G, MAX_VALID_G)
+        filteredLatG = calLat
+        filteredLongG = calLong
+
+        val effLatG = if (abs(calLat) < G_NOISE_DEADBAND) 0.0 else calLat
+        val effLongG = if (abs(calLong) < G_NOISE_DEADBAND) 0.0 else calLong
+        val combinedG = hypot(effLatG, effLongG).coerceIn(0.0, MAX_VALID_G)
+
+        // Push every 50 Hz sample into zero-allocation render hub for smooth 60 fps comet tail
+        TelemetryRenderDataHub.recordGForceSample(
+            latG = effLatG.toFloat(),
+            longG = effLongG.toFloat(),
+            combinedG = combinedG.toFloat(),
+            timestampMs = nowMs
+        )
+
+        // Fold into ~2-second downsampled persistence window (zero allocations until window completes)
+        accumulateDownsampleGForceLocked(
+            latG = effLatG,
+            longG = effLongG,
+            nowMs = nowMs
+        )
+
+        val nextLive = updateBucketWithGForce(state.liveBucket, effLatG, effLongG, combinedG, nowMs)
+        val nextTrip1 = updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
+        val nextTrip2 = updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
+
+        if (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket) {
+            bucketsDirty = true
+        }
+
+        val next = state.copy(
+            currentLateralG = effLatG,
+            currentLongitudinalG = effLongG,
+            currentCombinedG = combinedG,
+            hasGForceSignal = true,
+            liveBucket = nextLive,
+            trip1Bucket = nextTrip1,
+            trip2Bucket = nextTrip2
+        )
+        state = next
+        if (nowMs - lastStatePublishMs >= STATE_PUBLISH_INTERVAL_MS) {
+            lastStatePublishMs = nowMs
+            notifyListener(next)
+        }
+        return state
+    }
+
+    /**
+     * Ingests a barometric pressure sample (hPa) at `SENSOR_DELAY_GAME`.
+     * Drives smooth short-term elevation deltas ONLY once the GPS `< 15m` cold-start lock has
+     * been established so pre-lock barometer readings never plot bogus unanchored curves.
+     */
+    @Synchronized
+    fun onBarometricPressureSample(
+        pressureHpa: Float,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState {
+        if (!state.slotMode.isEnabled) return state
+        if (!pressureHpa.isFinite() || pressureHpa !in 300f..1100f) return state
+        hasBarometerHardware = true
+
+        val isaAltMeters = SensorManager.getAltitude(
+            SensorManager.PRESSURE_STANDARD_ATMOSPHERE,
+            pressureHpa
+        ).toDouble()
+        if (!isaAltMeters.isFinite()) return state
+
+        val prevIsa = lastBaroIsaAltitudeMeters
+        lastBaroIsaAltitudeMeters = isaAltMeters
+        lastBaroTimestampMs = nowMs
+
+        // Hold off plotting until GPS horizontal accuracy settles strictly < 15m
+        if (!isAltitudeLocked || fusedAltitudeMeters == null || prevIsa == null) {
+            return state
+        }
+
+        val rawDelta = isaAltMeters - prevIsa
+        // Reject impossible single-frame barometric glitches (e.g., slamming a car door / cabin pressure pulse)
+        if (!rawDelta.isFinite() || abs(rawDelta) > MAX_BARO_STEP_METERS) {
+            return state
+        }
+        // Smooth barometric micro-jitter while preserving real grade changes
+        val smoothedDelta = rawDelta * BARO_DELTA_SMOOTH_ALPHA
+        val nextFused = (fusedAltitudeMeters!! + smoothedDelta).coerceIn(-500.0, 9_500.0)
+        fusedAltitudeMeters = nextFused
+
+        return commitFusedAltitudeMeters(
+            altitudeMeters = nextFused,
+            isBarometric = true,
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Ingests a raw GPS fix with horizontal accuracy gating (`< 15m` cold-start gate) and
+     * single-sample outlier spike rejection before fusing with barometric pressure deltas.
+     */
+    @Synchronized
+    fun onGpsAltitudeFix(
+        hasAltitude: Boolean,
+        altitudeMeters: Double,
+        hasAccuracy: Boolean,
+        accuracyMeters: Float,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState {
+        if (!state.slotMode.isEnabled) return state
+        if (!hasAltitude || !altitudeMeters.isFinite() || altitudeMeters !in -500.0..9_500.0) {
+            return state
+        }
+
+        val accuracyValid = hasAccuracy &&
+            accuracyMeters.isFinite() &&
+            accuracyMeters > 0f &&
+            accuracyMeters < GPS_ALTITUDE_LOCK_ACCURACY_METERS
+
+        if (!isAltitudeLocked) {
+            // Cold-start gate: strictly wait until horizontal accuracy < 15m (displaying "ALT --")
+            if (!accuracyValid) return state
+            // Also guard against wild negative cold-start geoid spikes
+            if (altitudeMeters < -150.0) return state
+            isAltitudeLocked = true
+            fusedAltitudeMeters = altitudeMeters
+            lastValidatedGpsAltMeters = altitudeMeters
+            lastValidatedGpsTimestampMs = nowMs
+            pendingSpikeCandidateMeters = null
+            pendingSpikeCandidateTimeMs = 0L
+            return commitFusedAltitudeMeters(
+                altitudeMeters = altitudeMeters,
+                isBarometric = hasBarometerHardware && (nowMs - lastBaroTimestampMs) < BARO_FRESH_WINDOW_MS,
+                nowMs = nowMs,
+                forcePlot = true
+            )
+        }
+
+        // Ignore degraded fixes (> 25m accuracy) while locked so garage exits don't corrupt fusion
+        if (hasAccuracy && accuracyMeters.isFinite() && accuracyMeters > GPS_DEGRADED_ACCURACY_METERS) {
+            return state
+        }
+
+        return ingestValidatedReferenceAltitude(
+            referenceAltMeters = altitudeMeters,
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Backward-compatible GPS altitude entry point for already-locked altitude fixes (e.g., tests or
+     * pre-validated fixtures).
+     */
+    @Synchronized
+    fun onGpsAltitudeSample(
+        altitudeMeters: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState = onGpsAltitudeFix(
+        hasAltitude = true,
+        altitudeMeters = altitudeMeters,
+        hasAccuracy = true,
+        accuracyMeters = 5.0f,
+        nowMs = nowMs
+    )
+
+    /**
+     * Optional detector altitude hook (e.g., Uniden R8 GPS/POI channel when altitude is exposed).
+     * Participates in the same spike gate and slow complementary-filter re-anchor.
+     */
+    @Synchronized
+    fun onDetectorAltitudeSample(
+        altitudeMeters: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState {
+        if (!state.slotMode.isEnabled) return state
+        if (!altitudeMeters.isFinite() || altitudeMeters !in -500.0..9_500.0) return state
+        if (!isAltitudeLocked) {
+            // Detector altitude can also establish initial lock only if plausible (above -150m)
+            if (altitudeMeters < -150.0) return state
+            isAltitudeLocked = true
+            fusedAltitudeMeters = altitudeMeters
+            lastValidatedGpsAltMeters = altitudeMeters
+            lastValidatedGpsTimestampMs = nowMs
+            return commitFusedAltitudeMeters(
+                altitudeMeters = altitudeMeters,
+                isBarometric = hasBarometerHardware && (nowMs - lastBaroTimestampMs) < BARO_FRESH_WINDOW_MS,
+                nowMs = nowMs,
+                forcePlot = true
+            )
+        }
+        return ingestValidatedReferenceAltitude(referenceAltMeters = altitudeMeters, nowMs = nowMs)
+    }
+
+    /**
+     * Rejects single-sample altitude outliers before applying complementary-filter GPS re-anchoring
+     * (when barometer is active) or smooth GPS-only filtering (when barometer is absent).
+     */
+    private fun ingestValidatedReferenceAltitude(
+        referenceAltMeters: Double,
+        nowMs: Long
+    ): TelemetryGaugeState {
+        val prevRef = lastValidatedGpsAltMeters
+        val prevTime = lastValidatedGpsTimestampMs
+        if (prevRef != null && prevTime > 0L) {
+            val dtSec = ((nowMs - prevTime).coerceAtLeast(100L)) / 1000.0
+            val jump = abs(referenceAltMeters - prevRef)
+            val maxAllowedJump = max(
+                MAX_GPS_SINGLE_STEP_METERS,
+                dtSec * MAX_VERTICAL_SPEED_MPS
+            )
+            if (jump > maxAllowedJump) {
+                // Single-sample spike gate: require a confirming second sample within 15m of the candidate
+                val pending = pendingSpikeCandidateMeters
+                val pendingAgeMs = nowMs - pendingSpikeCandidateTimeMs
+                if (pending != null &&
+                    pendingAgeMs in 200L..12_000L &&
+                    abs(referenceAltMeters - pending) <= SPIKE_CONFIRM_TOLERANCE_METERS
+                ) {
+                    // Two consistent readings confirm a genuine elevation shift (e.g., tunnel/garage exit)
+                    pendingSpikeCandidateMeters = null
+                    pendingSpikeCandidateTimeMs = 0L
+                } else {
+                    pendingSpikeCandidateMeters = referenceAltMeters
+                    pendingSpikeCandidateTimeMs = nowMs
+                    return state
+                }
+            } else {
+                pendingSpikeCandidateMeters = null
+                pendingSpikeCandidateTimeMs = 0L
+            }
+        }
+
+        lastValidatedGpsAltMeters = referenceAltMeters
+        lastValidatedGpsTimestampMs = nowMs
+
+        val baroActive = hasBarometerHardware &&
+            lastBaroIsaAltitudeMeters != null &&
+            (nowMs - lastBaroTimestampMs) < BARO_FRESH_WINDOW_MS
+
+        val curFused = fusedAltitudeMeters
+        val nextFused = if (curFused == null) {
+            referenceAltMeters
+        } else if (baroActive) {
+            // Complementary filter: barometer drives smooth short-term deltas; GPS slowly re-anchors
+            // to cancel long-term weather-driven barometric drift across Trip 1 / Trip 2 drives.
+            curFused + (referenceAltMeters - curFused) * COMPLEMENTARY_GPS_ANCHOR_ALPHA
+        } else {
+            // Clean GPS-only fallback when TYPE_PRESSURE hardware is absent
+            curFused + (referenceAltMeters - curFused) * GPS_ONLY_SMOOTH_ALPHA
+        }
+        fusedAltitudeMeters = nextFused
+
+        return commitFusedAltitudeMeters(
+            altitudeMeters = nextFused,
+            isBarometric = baroActive,
+            nowMs = nowMs
+        )
+    }
+
+    private fun commitFusedAltitudeMeters(
+        altitudeMeters: Double,
+        isBarometric: Boolean,
+        nowMs: Long,
+        forcePlot: Boolean = false
+    ): TelemetryGaugeState {
+        val prevAlt = state.currentAltitudeMeters
+        val delta = if (prevAlt != null && state.isAltitudeLocked) altitudeMeters - prevAlt else 0.0
+        val effectiveDelta = if (abs(delta) >= ALTITUDE_DELTA_DEADBAND_METERS && abs(delta) <= MAX_STEP_ALT_DELTA_METERS) {
+            delta
+        } else {
+            0.0
+        }
+
+        // Append to zero-allocation auto-compressing elevation profile buffers
+        val shouldAppendPlot = forcePlot ||
+            lastProfileAppendAltMeters == null ||
+            abs(altitudeMeters - lastProfileAppendAltMeters!!) >= PLOT_SAMPLE_MIN_DELTA_METERS ||
+            (nowMs - lastProfileAppendMs) >= PLOT_SAMPLE_INTERVAL_MS
+        if (shouldAppendPlot) {
+            lastProfileAppendAltMeters = altitudeMeters
+            lastProfileAppendMs = nowMs
+            TelemetryRenderDataHub.recordAltitudeAcrossBuckets(altitudeMeters.toFloat())
+        }
+
+        // Update ~2-second downsampled persistence window with locked altitude
+        accumulateDownsampleAltitudeLocked(altitudeMeters = altitudeMeters, nowMs = nowMs)
+
+        val nextLive = updateBucketWithAltitude(state.liveBucket, altitudeMeters, effectiveDelta, nowMs)
+        val nextTrip1 = updateBucketWithAltitude(state.trip1Bucket, altitudeMeters, effectiveDelta, nowMs)
+        val nextTrip2 = updateBucketWithAltitude(state.trip2Bucket, altitudeMeters, effectiveDelta, nowMs)
+
+        if (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket) {
+            bucketsDirty = true
+        }
+
+        val next = state.copy(
+            currentAltitudeMeters = altitudeMeters,
+            isAltitudeLocked = isAltitudeLocked,
+            isBarometricAltitude = isBarometric,
+            hasBarometerHardware = hasBarometerHardware,
+            liveBucket = nextLive,
+            trip1Bucket = nextTrip1,
+            trip2Bucket = nextTrip2
+        )
+        state = next
+        if (forcePlot || nowMs - lastStatePublishMs >= STATE_PUBLISH_INTERVAL_MS || prevAlt == null) {
+            lastStatePublishMs = nowMs
+            notifyListener(next)
+        }
+        return state
+    }
+
+    /**
+     * Schedules the strict 10-second `L` (Live) auto-clear countdown after a real trip end.
+     * NEVER call this for temporary traffic stops (`speed == 0`).
+     */
+    @Synchronized
+    fun onTripEnded(
+        reason: TelemetryTripEndReason,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState {
+        flushDownsampleWindowLocked(nowMs)
+        val deadline = nowMs + TelemetryGaugeState.LIVE_AUTO_CLEAR_DELAY_MS
+        val next = state.copy(
+            liveAutoClearDeadlineMs = deadline,
+            liveAutoClearReason = reason
+        )
+        state = next
+        notifyListener(next)
+        return state
+    }
+
+    @Synchronized
+    fun onTripResumed(): TelemetryGaugeState {
+        if (state.liveAutoClearDeadlineMs == null && state.liveAutoClearReason == null) {
+            return state
+        }
+        val next = state.copy(
+            liveAutoClearDeadlineMs = null,
+            liveAutoClearReason = null
+        )
+        state = next
+        notifyListener(next)
+        return state
+    }
+
+    @Synchronized
+    fun tickAutoClear(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val deadline = state.liveAutoClearDeadlineMs ?: return false
+        if (nowMs < deadline) return false
+
+        TelemetryRenderDataHub.clearElevationBucket(TelemetryTripMode.LIVE)
+        TelemetryRenderDataHub.cometTrail.clear()
+        val next = state.copy(
+            liveBucket = TelemetryGaugeBucket(),
+            liveAutoClearDeadlineMs = null,
+            liveAutoClearReason = null
+        )
+        state = next
+        notifyListener(next)
+        return true
+    }
+
+    @Synchronized
+    fun resetTripBucket(
+        mode: TelemetryTripMode,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState {
+        TelemetryRenderDataHub.clearElevationBucket(mode)
+        val cleared = TelemetryGaugeBucket()
+        val next = when (mode) {
+            TelemetryTripMode.LIVE -> state.copy(
+                liveBucket = cleared,
+                liveAutoClearDeadlineMs = null,
+                liveAutoClearReason = null,
+                lastResetFeedback = "Live (L) gauge stats cleared",
+                lastResetFeedbackMs = nowMs
+            )
+            TelemetryTripMode.TRIP_1 -> {
+                bucketsDirty = true
+                state.copy(
+                    trip1Bucket = cleared,
+                    lastResetFeedback = "Trip 1 reset across G-Force & Altimeter",
+                    lastResetFeedbackMs = nowMs
+                )
+            }
+            TelemetryTripMode.TRIP_2 -> {
+                bucketsDirty = true
+                state.copy(
+                    trip2Bucket = cleared,
+                    lastResetFeedback = "Trip 2 reset across G-Force & Altimeter",
+                    lastResetFeedbackMs = nowMs
+                )
+            }
+        }
+        state = next
+        notifyListener(next)
+        return state
+    }
+
+    @Synchronized
+    fun consumeBucketsToPersist(
+        force: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<TelemetryGaugeBucket, TelemetryGaugeBucket>? {
+        if (!bucketsDirty && !force) return null
+        if (!force && lastPersistedMs > 0L && (nowMs - lastPersistedMs) < PERSIST_THROTTLE_MS) {
+            return null
+        }
+        bucketsDirty = false
+        lastPersistedMs = nowMs
+        val t1WithProfile = state.trip1Bucket.copy(
+            elevationProfileMeters = TelemetryRenderDataHub
+                .elevationBufferFor(TelemetryTripMode.TRIP_1)
+                .exportSnapshot(maxExportPoints = 64)
+        )
+        val t2WithProfile = state.trip2Bucket.copy(
+            elevationProfileMeters = TelemetryRenderDataHub
+                .elevationBufferFor(TelemetryTripMode.TRIP_2)
+                .exportSnapshot(maxExportPoints = 64)
+        )
+        return t1WithProfile to t2WithProfile
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+        val nowMs = System.currentTimeMillis()
+        when (event.sensor.type) {
+            Sensor.TYPE_GRAVITY -> {
+                if (event.values.size >= 3) {
+                    onGravityVectorSample(
+                        gxMps2 = event.values[0].toDouble(),
+                        gyMps2 = event.values[1].toDouble(),
+                        gzMps2 = event.values[2].toDouble()
+                    )
+                }
+            }
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                if (event.values.size >= 3) {
+                    onLinearAccelerationSample(
+                        axMps2 = event.values[0].toDouble(),
+                        ayMps2 = event.values[1].toDouble(),
+                        azMps2 = event.values[2].toDouble(),
+                        nowMs = nowMs
+                    )
+                }
+            }
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (event.values.size >= 3) {
+                    val ax = event.values[0].toDouble()
+                    val ay = event.values[1].toDouble()
+                    val az = event.values[2].toDouble()
+                    onGravityVectorSample(ax, ay, az)
+                    if (linearAccelSensor == null) {
+                        onLinearAccelerationSample(
+                            axMps2 = ax - gravX,
+                            ayMps2 = ay - gravY,
+                            azMps2 = az - gravZ,
+                            nowMs = nowMs
+                        )
+                    }
+                }
+            }
+            Sensor.TYPE_PRESSURE -> {
+                if (event.values.isNotEmpty()) {
+                    onBarometricPressureSample(
+                        pressureHpa = event.values[0],
+                        nowMs = nowMs
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    private fun updateBucketWithGForce(
+        bucket: TelemetryGaugeBucket,
+        lateralG: Double,
+        longitudinalG: Double,
+        combinedG: Double,
+        nowMs: Long
+    ): TelemetryGaugeBucket {
+        val absLat = abs(lateralG)
+        val leftG = (-lateralG).coerceAtLeast(0.0)
+        val rightG = lateralG.coerceAtLeast(0.0)
+        val accelG = longitudinalG.coerceAtLeast(0.0)
+        val brakeG = (-longitudinalG).coerceAtLeast(0.0)
+        return bucket.copy(
+            peakCombinedG = max(bucket.peakCombinedG, combinedG),
+            peakLateralG = max(bucket.peakLateralG, absLat),
+            peakLeftG = max(bucket.peakLeftG, leftG),
+            peakRightG = max(bucket.peakRightG, rightG),
+            peakAccelG = max(bucket.peakAccelG, accelG),
+            peakBrakeG = max(bucket.peakBrakeG, brakeG),
+            gSampleCount = bucket.gSampleCount + 1,
+            lastUpdatedMs = nowMs
+        )
+    }
+
+    private fun updateBucketWithAltitude(
+        bucket: TelemetryGaugeBucket,
+        altitudeMeters: Double,
+        effectiveDeltaMeters: Double,
+        nowMs: Long
+    ): TelemetryGaugeBucket {
+        val nextStart = bucket.startAltitudeMeters ?: altitudeMeters
+        val nextMin = bucket.minAltitudeMeters?.let { min(it, altitudeMeters) } ?: altitudeMeters
+        val nextMax = bucket.maxAltitudeMeters?.let { max(it, altitudeMeters) } ?: altitudeMeters
+        val climbAdd = if (effectiveDeltaMeters > 0.0) effectiveDeltaMeters else 0.0
+        val descentAdd = if (effectiveDeltaMeters < 0.0) -effectiveDeltaMeters else 0.0
+        return bucket.copy(
+            startAltitudeMeters = nextStart,
+            latestAltitudeMeters = altitudeMeters,
+            minAltitudeMeters = nextMin,
+            maxAltitudeMeters = nextMax,
+            totalClimbMeters = bucket.totalClimbMeters + climbAdd,
+            totalDescentMeters = bucket.totalDescentMeters + descentAdd,
+            altSampleCount = bucket.altSampleCount + 1,
+            lastUpdatedMs = nowMs
+        )
+    }
+
+    /**
+     * Explicitly flushes any accumulated partial ~2-second downsampling window (e.g. before export
+     * or graceful service shutdown).
+     */
+    @Synchronized
+    fun flushDownsampleWindow(nowMs: Long = System.currentTimeMillis()): TelemetryLogSample? {
+        return flushDownsampleWindowLocked(nowMs)
+    }
+
+    private fun accumulateDownsampleGForceLocked(
+        latG: Double,
+        longG: Double,
+        nowMs: Long
+    ) {
+        if (onDownsampledSample == null) return
+        if (downsampleWindowStartMs == 0L) {
+            downsampleWindowStartMs = nowMs
+            downsampleWindowSlot = state.tripMode
+        } else if (downsampleWindowSlot != state.tripMode) {
+            flushDownsampleWindowLocked(nowMs)
+            downsampleWindowStartMs = nowMs
+            downsampleWindowSlot = state.tripMode
+        }
+
+        downsampleSumLongG += longG
+        downsampleSumLatG += latG
+        if (abs(longG) > abs(downsamplePeakLongG)) {
+            downsamplePeakLongG = longG
+        }
+        if (abs(latG) > abs(downsamplePeakLatG)) {
+            downsamplePeakLatG = latG
+        }
+        downsampleSampleCount++
+
+        val curAlt = fusedAltitudeMeters
+        if (isAltitudeLocked && curAlt != null && curAlt.isFinite()) {
+            downsampleHasAltitude = true
+            downsampleLatestAltitudeM = curAlt
+        }
+
+        if (nowMs - downsampleWindowStartMs >= TelemetryLogRepository.DOWNSAMPLE_INTERVAL_MS) {
+            flushDownsampleWindowLocked(nowMs)
+        }
+    }
+
+    private fun accumulateDownsampleAltitudeLocked(
+        altitudeMeters: Double,
+        nowMs: Long
+    ) {
+        if (onDownsampledSample == null) return
+        if (!isAltitudeLocked || !altitudeMeters.isFinite()) return
+        if (downsampleWindowStartMs == 0L) {
+            downsampleWindowStartMs = nowMs
+            downsampleWindowSlot = state.tripMode
+        }
+        downsampleHasAltitude = true
+        downsampleLatestAltitudeM = altitudeMeters
+
+        if (nowMs - downsampleWindowStartMs >= TelemetryLogRepository.DOWNSAMPLE_INTERVAL_MS) {
+            flushDownsampleWindowLocked(nowMs)
+        }
+    }
+
+    private fun flushDownsampleWindowLocked(nowMs: Long): TelemetryLogSample? {
+        val listener = onDownsampledSample ?: return null
+        if (downsampleWindowStartMs == 0L) return null
+        if (downsampleSampleCount <= 0 && !downsampleHasAltitude) {
+            resetDownsampleAccumulatorLocked()
+            return null
+        }
+
+        val count = downsampleSampleCount
+        val avgLong = if (count > 0) downsampleSumLongG / count else 0.0
+        val avgLat = if (count > 0) downsampleSumLatG / count else 0.0
+        val peakLong = if (count > 0) downsamplePeakLongG else 0.0
+        val peakLat = if (count > 0) downsamplePeakLatG else 0.0
+        val alt: Double? = if (downsampleHasAltitude && downsampleLatestAltitudeM.isFinite()) {
+            downsampleLatestAltitudeM
+        } else if (isAltitudeLocked && fusedAltitudeMeters?.isFinite() == true) {
+            fusedAltitudeMeters
+        } else {
+            null
+        }
+        val sample = TelemetryLogSample(
+            timestamp = nowMs,
+            avgLongitudinalG = avgLong,
+            peakLongitudinalG = peakLong,
+            avgLateralG = avgLat,
+            peakLateralG = peakLat,
+            altitude = alt,
+            tripSlot = downsampleWindowSlot
+        )
+        resetDownsampleAccumulatorLocked()
+        listener.invoke(sample)
+        return sample
+    }
+
+    private fun resetDownsampleAccumulatorLocked() {
+        downsampleWindowStartMs = 0L
+        downsampleWindowSlot = state.tripMode
+        downsampleSampleCount = 0
+        downsampleSumLongG = 0.0
+        downsampleSumLatG = 0.0
+        downsamplePeakLongG = 0.0
+        downsamplePeakLatG = 0.0
+        downsampleHasAltitude = false
+        downsampleLatestAltitudeM = 0.0
+    }
+
+    private fun notifyListener(snapshot: TelemetryGaugeState) {
+        onStateChanged?.invoke(snapshot)
+    }
+
+    companion object {
+        const val SENSOR_RATE: Int = SensorManager.SENSOR_DELAY_GAME
+        const val IDLE_UNREGISTER_DELAY_MS: Long = 60_000L
+        const val PARKED_CALIBRATION_MAX_MPH: Double = 2.0
+        const val IDLE_MOVING_THRESHOLD_MPH: Double = 1.5
+        const val STANDARD_GRAVITY_MPS2: Double = 9.80665
+        const val GRAVITY_LOW_PASS_ALPHA: Double = 0.08
+        const val G_LOW_PASS_ALPHA: Double = 0.22
+        const val G_NOISE_DEADBAND: Double = 0.015
+        const val MAX_VALID_G: Double = 4.0
+
+        // Altimeter fusion & spike gate constants
+        const val GPS_ALTITUDE_LOCK_ACCURACY_METERS: Float = 15.0f
+        const val GPS_DEGRADED_ACCURACY_METERS: Float = 25.0f
+        const val MAX_GPS_SINGLE_STEP_METERS: Double = 45.0
+        const val MAX_VERTICAL_SPEED_MPS: Double = 18.0
+        const val SPIKE_CONFIRM_TOLERANCE_METERS: Double = 15.0
+        const val MAX_BARO_STEP_METERS: Double = 8.0
+        const val BARO_DELTA_SMOOTH_ALPHA: Double = 0.65
+        const val BARO_FRESH_WINDOW_MS: Long = 5_000L
+        const val COMPLEMENTARY_GPS_ANCHOR_ALPHA: Double = 0.08
+        const val GPS_ONLY_SMOOTH_ALPHA: Double = 0.30
+        const val ALTITUDE_DELTA_DEADBAND_METERS: Double = 1.2
+        const val MAX_STEP_ALT_DELTA_METERS: Double = 60.0
+        const val PLOT_SAMPLE_MIN_DELTA_METERS: Double = 0.6
+        const val PLOT_SAMPLE_INTERVAL_MS: Long = 2_000L
+        const val STATE_PUBLISH_INTERVAL_MS: Long = 100L
+        const val PERSIST_THROTTLE_MS: Long = 10_000L
+
+        /**
+         * Merges DataStore-persisted bucket with sidecar `trip_peaks_meta.json` so restarts never
+         * flatten exact 4-way peak holds (`peakAccelG`, `peakBrakeG`, `peakLeftG`, `peakRightG`).
+         */
+        fun mergePersistedBucketWithMetadata(
+            dataStoreBucket: TelemetryGaugeBucket,
+            sidecarMeta: TelemetryTripPeakMetadata
+        ): TelemetryGaugeBucket {
+            if (dataStoreBucket.isEmpty() && !sidecarMeta.hasData) return dataStoreBucket
+            if (dataStoreBucket.isEmpty() && sidecarMeta.hasData) {
+                return sidecarMeta.toBucket()
+            }
+            if (!sidecarMeta.hasData) return dataStoreBucket
+            return dataStoreBucket.copy(
+                peakCombinedG = max(dataStoreBucket.peakCombinedG, sidecarMeta.peakCombinedG),
+                peakLateralG = max(dataStoreBucket.peakLateralG, sidecarMeta.peakLateralG),
+                peakLeftG = max(dataStoreBucket.peakLeftG, sidecarMeta.peakLeftG),
+                peakRightG = max(dataStoreBucket.peakRightG, sidecarMeta.peakRightG),
+                peakAccelG = max(dataStoreBucket.peakAccelG, sidecarMeta.peakAccelG),
+                peakBrakeG = max(dataStoreBucket.peakBrakeG, sidecarMeta.peakBrakeG),
+                startAltitudeMeters = dataStoreBucket.startAltitudeMeters ?: sidecarMeta.startAltitudeMeters,
+                latestAltitudeMeters = if (sidecarMeta.lastUpdatedMs > dataStoreBucket.lastUpdatedMs) {
+                    sidecarMeta.latestAltitudeMeters ?: dataStoreBucket.latestAltitudeMeters
+                } else {
+                    dataStoreBucket.latestAltitudeMeters ?: sidecarMeta.latestAltitudeMeters
+                },
+                minAltitudeMeters = listOfNotNull(dataStoreBucket.minAltitudeMeters, sidecarMeta.minAltitudeMeters).minOrNull(),
+                maxAltitudeMeters = listOfNotNull(dataStoreBucket.maxAltitudeMeters, sidecarMeta.maxAltitudeMeters).maxOrNull(),
+                totalClimbMeters = max(dataStoreBucket.totalClimbMeters, sidecarMeta.totalClimbMeters),
+                totalDescentMeters = max(dataStoreBucket.totalDescentMeters, sidecarMeta.totalDescentMeters),
+                gSampleCount = max(dataStoreBucket.gSampleCount, sidecarMeta.gSampleCount),
+                altSampleCount = max(dataStoreBucket.altSampleCount, sidecarMeta.altSampleCount),
+                lastUpdatedMs = max(dataStoreBucket.lastUpdatedMs, sidecarMeta.lastUpdatedMs)
+            )
+        }
+    }
+}

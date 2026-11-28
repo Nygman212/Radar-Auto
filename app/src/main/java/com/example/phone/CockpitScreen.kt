@@ -373,6 +373,8 @@ private fun CockpitSpeedGaugeSlot(viewModel: RadarHudViewModel) {
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
     val speedSource by viewModel.speedSourceSnapshot.collectAsStateWithLifecycle()
+    val telemetryState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -385,6 +387,11 @@ private fun CockpitSpeedGaugeSlot(viewModel: RadarHudViewModel) {
             unidenState = unidenState,
             isMuted = r8Muted,
             onRadarGaugeClick = { viewModel.toggleMuteR8() },
+            telemetryState = telemetryState,
+            useMetricUnits = settings.useMetricUnits,
+            onSwapTelemetryGauge = { viewModel.swapActiveTelemetryGauge() },
+            onSelectTelemetryTripMode = { viewModel.setTelemetryTripMode(it) },
+            onHoldResetTelemetryTrip = { viewModel.resetTelemetryTripBucket(it) },
             modifier = Modifier.fillMaxWidth()
         )
         Text(

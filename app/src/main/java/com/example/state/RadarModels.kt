@@ -664,7 +664,14 @@ data class RadarHudSettings(
     val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
     val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
     val mysteryTestAnimationsEnabled: Boolean = false,
-    val useMetricUnits: Boolean = false
+    val useMetricUnits: Boolean = false,
+    val telemetrySlotMode: TelemetrySlotMode = TelemetrySlotMode.BOTH,
+    val activeTelemetryGauge: ActiveTelemetryGauge = ActiveTelemetryGauge.G_FORCE,
+    val telemetryTripMode: TelemetryTripMode = TelemetryTripMode.LIVE,
+    val showTelemetryGaugeOnAuto: Boolean = true,
+    val gForceCometTailSeconds: Float = TelemetryGaugeState.DEFAULT_COMET_TAIL_SECONDS,
+    val gForceCalibrationLatOffset: Double = 0.0,
+    val gForceCalibrationLongOffset: Double = 0.0
 ) {
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE

@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.sp
 import com.example.state.HudGaugeSnapshot
 import com.example.state.SpeedLimitEvaluator
 import com.example.state.SpeedZone
+import com.example.state.TelemetryGaugeState
+import com.example.state.TelemetryTripMode
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.ui.theme.CockpitCard
@@ -86,7 +88,12 @@ fun HudSpeedRadarGaugeOverlay(
     isMuted: Boolean,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
-    onRadarGaugeClick: (() -> Unit)? = null
+    onRadarGaugeClick: (() -> Unit)? = null,
+    telemetryState: TelemetryGaugeState? = null,
+    useMetricUnits: Boolean = false,
+    onSwapTelemetryGauge: () -> Unit = {},
+    onSelectTelemetryTripMode: (TelemetryTripMode) -> Unit = {},
+    onHoldResetTelemetryTrip: (TelemetryTripMode) -> Unit = {}
 ) {
     val snapshot = remember(speedMph, speedLimitMph, activeRadar, unidenState, isMuted) {
         SpeedLimitEvaluator.computeGaugeSnapshot(
@@ -156,16 +163,20 @@ fun HudSpeedRadarGaugeOverlay(
                     vertical = if (compact) 8.dp else 12.dp
                 )
         ) {
-            val isTightWidth = maxWidth < 310.dp
+            val showTelemetrySlot = telemetryState != null && telemetryState.isVisibleOnPhone
+            val canPlaceTelemetryInline = showTelemetrySlot && !compact && maxWidth >= 360.dp
+            val isTightWidth = maxWidth < 310.dp || canPlaceTelemetryInline
             val gaugeSize = when {
                 compact && isTightWidth -> 64.dp
                 compact -> 74.dp
+                canPlaceTelemetryInline -> 82.dp
                 isTightWidth -> 84.dp
                 else -> 98.dp
             }
             val boxWidth = when {
                 compact && isTightWidth -> 48.dp
                 compact -> 54.dp
+                canPlaceTelemetryInline -> 56.dp
                 isTightWidth -> 58.dp
                 else -> 68.dp
             }
@@ -189,7 +200,7 @@ fun HudSpeedRadarGaugeOverlay(
 
                 Row(
                     modifier = if (compact) Modifier else Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (compact) {
+                    horizontalArrangement = if (compact || canPlaceTelemetryInline) {
                         Arrangement.spacedBy(if (isTightWidth) 8.dp else 10.dp)
                     } else {
                         Arrangement.SpaceEvenly
@@ -203,12 +214,36 @@ fun HudSpeedRadarGaugeOverlay(
                         boxHeight = boxHeight
                     )
 
+                    if (canPlaceTelemetryInline && telemetryState != null) {
+                        PhoneTelemetryGaugeTile(
+                            state = telemetryState,
+                            useMetricUnits = useMetricUnits,
+                            compact = true,
+                            onTapSwap = onSwapTelemetryGauge,
+                            onSelectTripMode = onSelectTelemetryTripMode,
+                            onHoldResetTrip = onHoldResetTelemetryTrip,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
                     RadarIntensityArcGauge(
                         snapshot = snapshot,
                         activeRadar = activeRadar,
                         size = gaugeSize,
                         compact = compact,
                         onClick = onRadarGaugeClick
+                    )
+                }
+
+                if (showTelemetrySlot && !canPlaceTelemetryInline && telemetryState != null) {
+                    PhoneTelemetryGaugeTile(
+                        state = telemetryState,
+                        useMetricUnits = useMetricUnits,
+                        compact = compact,
+                        onTapSwap = onSwapTelemetryGauge,
+                        onSelectTripMode = onSelectTelemetryTripMode,
+                        onHoldResetTrip = onHoldResetTelemetryTrip,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }

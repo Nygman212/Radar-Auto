@@ -47,8 +47,11 @@ import com.example.state.RoutePoi
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
+import com.example.state.ActiveTelemetryGauge
 import com.example.state.DetectorSessionMode
 import com.example.state.SettingsStore
+import com.example.state.TelemetrySlotMode
+import com.example.state.TelemetryTripMode
 import com.example.state.TripSummary
 import com.example.state.UnidenSensitivityMode
 import com.example.state.VehicleProfile
@@ -220,6 +223,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val performanceSummary = RadarAppState.performanceSummary
     val speedSourceSnapshot = RadarAppState.speedSourceSnapshot
     val deadReckoningState = RadarAppState.deadReckoningState
+    val telemetryGaugeState = RadarAppState.telemetryGaugeState
+    val telemetryLogStorageStats = RadarAppState.telemetryLogStorageStats
     val activePersistentSabreBanner = RadarAppState.activePersistentSabreBanner
     val activeThreatUiState = RadarAppState.activeThreatUiState
     val bleHexPackets = BlePacketLogger.entries
@@ -400,6 +405,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { alertDbRepository.ensureInitializedAndMigrated() }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val (trip1, trip2) = settingsStore.getPersistedTelemetryBuckets()
+                RadarAppState.seedPersistedTelemetryBuckets(trip1 = trip1, trip2 = trip2)
+            }
         }
     }
 
@@ -797,6 +808,88 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         if (updated == settings.value) return
         RadarAppState.updateSettings(updated)
         viewModelScope.launch { settingsStore.saveSettings(updated) }
+    }
+
+    fun setTelemetrySlotMode(mode: TelemetrySlotMode) {
+        saveSettings(settings.value.copy(telemetrySlotMode = mode))
+    }
+
+    fun setShowTelemetryGaugeOnAuto(enabled: Boolean) {
+        saveSettings(settings.value.copy(showTelemetryGaugeOnAuto = enabled))
+    }
+
+    fun swapActiveTelemetryGauge() {
+        val next = RadarAppState.swapActiveTelemetryGaugeIfBoth() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveActiveTelemetryGauge(next) }
+        }
+    }
+
+    fun setTelemetryTripMode(mode: TelemetryTripMode) {
+        RadarAppState.setTelemetryTripMode(mode)
+        saveSettings(settings.value.copy(telemetryTripMode = mode))
+    }
+
+    fun resetTelemetryTripBucket(mode: TelemetryTripMode) {
+        if (!mode.supportsHoldReset) return
+        RadarAppState.resetTelemetryTripBucket(mode)
+        val latest = RadarAppState.telemetryGaugeState.value
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                settingsStore.savePersistedTelemetryBuckets(
+                    trip1 = latest.trip1Bucket,
+                    trip2 = latest.trip2Bucket
+                )
+            }
+            runCatching {
+                val repo = com.example.service.TelemetryLogRepository(getApplication<Application>())
+                repo.saveTripPeakMetadataSync(
+                    trip1 = com.example.service.TelemetryTripPeakMetadata.fromBucket(
+                        TelemetryTripMode.TRIP_1,
+                        latest.trip1Bucket
+                    ),
+                    trip2 = com.example.service.TelemetryTripPeakMetadata.fromBucket(
+                        TelemetryTripMode.TRIP_2,
+                        latest.trip2Bucket
+                    )
+                )
+                RadarAppState.updateTelemetryLogStorageStats(repo.getCachedStats())
+                repo.shutdown()
+            }
+        }
+    }
+
+    fun setGForceCometTailSeconds(seconds: Float) {
+        val snapped = ((seconds * 2f).toInt() / 2f).coerceIn(
+            com.example.state.TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+            com.example.state.TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+        )
+        saveSettings(settings.value.copy(gForceCometTailSeconds = snapped))
+    }
+
+    fun calibrateGForceZero() {
+        val speedMph = currentSpeedMph.value
+        if (speedMph >= com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH) {
+            val cur = RadarAppState.telemetryGaugeState.value
+            RadarAppState.updateTelemetryGaugeState(
+                cur.copy(calibrationFeedback = "Park vehicle (< 2 mph) before calibrating G-force")
+            )
+            return
+        }
+        if (serviceRunning.value) {
+            RadarAppState.requestCalibrateGForceZero()
+        } else {
+            // Service offline fallback: zero stored offsets cleanly while parked
+            val feedback = "Zeroed G-force resting offset (0.00g, 0.00g)"
+            val updated = settings.value.copy(
+                gForceCalibrationLatOffset = 0.0,
+                gForceCalibrationLongOffset = 0.0
+            )
+            RadarAppState.applyGForceCalibrationFeedback(0.0, 0.0, feedback)
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { settingsStore.saveSettings(updated) }
+            }
+        }
     }
 
     /**
@@ -1373,6 +1466,126 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 }
             }
             onResult(result)
+        }
+    }
+
+    fun refreshTelemetryLogStorageStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val repo = com.example.service.TelemetryLogRepository(getApplication<Application>())
+                val stats = repo.refreshStatsSync()
+                RadarAppState.updateTelemetryLogStorageStats(stats)
+                repo.shutdown()
+            }
+        }
+    }
+
+    fun shareTelemetryLog(
+        activityContext: android.content.Context,
+        scope: com.example.service.TelemetryExportScope,
+        format: com.example.service.TelemetryExportFormat,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val nowMs = System.currentTimeMillis()
+                    val (payload, sampleCount) = buildTelemetryExportPayload(appCtx, scope, format, nowMs)
+                    val file = com.example.service.TelemetryLogExporter.writeCacheExportFile(
+                        context = appCtx,
+                        scope = scope,
+                        format = format,
+                        content = payload,
+                        nowMs = nowMs
+                    )
+                    val shareIntent = com.example.service.TelemetryLogExporter.buildShareIntent(
+                        context = appCtx,
+                        file = file,
+                        scope = scope,
+                        format = format
+                    )
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        activityContext.startActivity(shareIntent)
+                    }
+                    val summary = "Shared ${format.label} (${scope.label}): $sampleCount samples (${file.name})"
+                    RadarAppState.appendLog("EXPORT", summary)
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun saveTelemetryLogToSafUri(
+        uri: android.net.Uri,
+        scope: com.example.service.TelemetryExportScope,
+        format: com.example.service.TelemetryExportFormat,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val nowMs = System.currentTimeMillis()
+                    val (payload, sampleCount) = buildTelemetryExportPayload(appCtx, scope, format, nowMs)
+                    com.example.service.TelemetryLogExporter.writeToSafUri(
+                        context = appCtx,
+                        uri = uri,
+                        content = payload
+                    )
+                    val summary = "Saved ${format.label} (${scope.label}): $sampleCount samples"
+                    RadarAppState.appendLog("EXPORT", summary)
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    private suspend fun buildTelemetryExportPayload(
+        appCtx: android.content.Context,
+        scope: com.example.service.TelemetryExportScope,
+        format: com.example.service.TelemetryExportFormat,
+        nowMs: Long
+    ): Pair<String, Int> {
+        val repo = com.example.service.TelemetryLogRepository(appCtx)
+        return try {
+            val samples = repo.readSamplesSync(scope)
+            val (sidecarT1, sidecarT2) = repo.loadTripPeakMetadataSync()
+            val (dsT1, dsT2) = runCatching { settingsStore.getPersistedTelemetryBuckets() }
+                .getOrDefault(
+                    com.example.state.TelemetryGaugeBucket() to com.example.state.TelemetryGaugeBucket()
+                )
+            val liveState = RadarAppState.telemetryGaugeState.value
+            val mergedT1 = com.example.service.TelemetryGaugeTracker.mergePersistedBucketWithMetadata(
+                dataStoreBucket = if (!liveState.trip1Bucket.isEmpty()) liveState.trip1Bucket else dsT1,
+                sidecarMeta = sidecarT1
+            )
+            val mergedT2 = com.example.service.TelemetryGaugeTracker.mergePersistedBucketWithMetadata(
+                dataStoreBucket = if (!liveState.trip2Bucket.isEmpty()) liveState.trip2Bucket else dsT2,
+                sidecarMeta = sidecarT2
+            )
+            val metaT1 = com.example.service.TelemetryTripPeakMetadata.fromBucket(
+                TelemetryTripMode.TRIP_1,
+                mergedT1
+            )
+            val metaT2 = com.example.service.TelemetryTripPeakMetadata.fromBucket(
+                TelemetryTripMode.TRIP_2,
+                mergedT2
+            )
+            RadarAppState.updateTelemetryLogStorageStats(repo.refreshStatsSync())
+            val payload = com.example.service.TelemetryLogExporter.buildPayload(
+                format = format,
+                samples = samples,
+                trip1Meta = metaT1,
+                trip2Meta = metaT2,
+                scope = scope,
+                generatedAtMs = nowMs
+            )
+            payload to samples.size
+        } finally {
+            repo.shutdown()
         }
     }
 

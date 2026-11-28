@@ -65,6 +65,10 @@ sealed interface RadarCommand {
     data object ResetPerformanceTrip : RadarCommand
     data class ResetPerformanceMetric(val metricType: PerformanceMetricType) : RadarCommand
     data object ClearPerformanceRecords : RadarCommand
+    data class ResetTelemetryTripBucket(val mode: TelemetryTripMode) : RadarCommand
+    data class NotifyTelemetryTripEnded(val reason: TelemetryTripEndReason) : RadarCommand
+    data object NotifyTelemetryTripResumed : RadarCommand
+    data object CalibrateGForceZero : RadarCommand
     data object DisconnectAndExit : RadarCommand
     data object FinishCarApp : RadarCommand
 }

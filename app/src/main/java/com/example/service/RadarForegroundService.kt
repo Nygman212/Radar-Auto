@@ -235,8 +235,22 @@ class RadarForegroundService : Service() {
     private val speedSourceArbitrator = SpeedSourceArbitrator()
     private val imuMotionTracker = ImuMotionTracker()
     private val deadReckoningEngine = TunnelDeadReckoningEngine(imuMotionTracker)
+    private val telemetryLogRepository: TelemetryLogRepository by lazy {
+        TelemetryLogRepository(applicationContext) { stats ->
+            RadarAppState.updateTelemetryLogStorageStats(stats)
+        }
+    }
+    private val telemetryGaugeTracker = TelemetryGaugeTracker(
+        onStateChanged = { snapshot ->
+            RadarAppState.updateTelemetryGaugeState(snapshot)
+        },
+        onDownsampledSample = { sample ->
+            telemetryLogRepository.enqueueSample(sample)
+        }
+    )
     private val ambientWeatherRepository = AmbientWeatherRepository()
     private val avgSpeedTracker: AverageSpeedZoneTracker get() = RadarAppState.averageSpeedZoneTracker
+    private var telemetryGaugeWatchdogJob: Job? = null
 
     @Volatile private var currentPollingState = PollingModeState()
     @Volatile private var currentDrivingProfile: DrivingEnvironmentProfile =
@@ -404,6 +418,9 @@ class RadarForegroundService : Service() {
             },
             onR8SpeedTelemetry = { r8Speed, r8Limit ->
                 handleR8SpeedTelemetry(r8Speed, r8Limit)
+            },
+            onR8AltitudeTelemetry = { r8AltitudeMeters ->
+                telemetryGaugeTracker.onDetectorAltitudeSample(r8AltitudeMeters)
             }
         )
         unidenCoordinator = UnidenTelemetryCoordinator(
@@ -460,7 +477,65 @@ class RadarForegroundService : Service() {
         startGpsSignalWatchdog()
         // IMU listeners register on demand during GNSS degradation, dropout, tunnel, or parking-garage proximity
         startDeadReckoningLoop()
+        startTelemetryGaugeEngine()
         observeSharedStateFlows()
+    }
+
+    private fun evaluateTelemetrySensorLifecycle(nowMs: Long = System.currentTimeMillis()) {
+        val isDrivingSessionActive = RadarAppState.carSessionActive.value ||
+            RadarAppState.connectedVehicleIdentity.value != null ||
+            RadarAppState.activeDestination.value != null
+        val isMoving = RadarAppState.currentSpeedMph.value >= TelemetryGaugeTracker.IDLE_MOVING_THRESHOLD_MPH
+        telemetryGaugeTracker.evaluateSensorLifecycle(
+            context = this,
+            isDrivingSessionActive = isDrivingSessionActive,
+            isMoving = isMoving,
+            nowMs = nowMs
+        )
+    }
+
+    private fun startTelemetryGaugeEngine() {
+        val currentSettings = RadarAppState.settings.value
+        telemetryGaugeTracker.syncSettings(
+            slotMode = currentSettings.telemetrySlotMode,
+            activeGauge = currentSettings.activeTelemetryGauge,
+            tripMode = currentSettings.telemetryTripMode,
+            showOnAndroidAuto = currentSettings.showTelemetryGaugeOnAuto,
+            cometTailSeconds = currentSettings.gForceCometTailSeconds,
+            calibrationLatOffsetG = currentSettings.gForceCalibrationLatOffset,
+            calibrationLongOffsetG = currentSettings.gForceCalibrationLongOffset
+        )
+        serviceScope.launch(Dispatchers.IO) {
+            val (dsTrip1, dsTrip2) = runCatching { settingsStore.getPersistedTelemetryBuckets() }
+                .getOrDefault(
+                    com.example.state.TelemetryGaugeBucket() to com.example.state.TelemetryGaugeBucket()
+                )
+            val (metaTrip1, metaTrip2) = runCatching { telemetryLogRepository.loadTripPeakMetadataSync() }
+                .getOrDefault(
+                    TelemetryTripPeakMetadata(com.example.state.TelemetryTripMode.TRIP_1) to
+                        TelemetryTripPeakMetadata(com.example.state.TelemetryTripMode.TRIP_2)
+                )
+            val mergedTrip1 = TelemetryGaugeTracker.mergePersistedBucketWithMetadata(dsTrip1, metaTrip1)
+            val mergedTrip2 = TelemetryGaugeTracker.mergePersistedBucketWithMetadata(dsTrip2, metaTrip2)
+            telemetryGaugeTracker.seedPersistedBuckets(mergedTrip1, mergedTrip2)
+            runCatching { telemetryLogRepository.refreshStatsSync() }
+        }
+        evaluateTelemetrySensorLifecycle()
+        telemetryGaugeWatchdogJob?.cancel()
+        telemetryGaugeWatchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val nowMs = System.currentTimeMillis()
+                evaluateTelemetrySensorLifecycle(nowMs)
+                telemetryGaugeTracker.tickAutoClear(nowMs)
+                telemetryGaugeTracker.consumeBucketsToPersist(force = false, nowMs = nowMs)?.let { (t1, t2) ->
+                    telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                    launch(Dispatchers.IO) {
+                        runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+                    }
+                }
+            }
+        }
     }
 
     private fun observeSharedStateFlows() {
@@ -509,6 +584,25 @@ class RadarForegroundService : Service() {
                 if (settings.useMetricUnits != prev.useMetricUnits) {
                     performanceEngine.setUseMetricUnits(settings.useMetricUnits)
                     RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
+                }
+                if (settings.telemetrySlotMode != prev.telemetrySlotMode ||
+                    settings.activeTelemetryGauge != prev.activeTelemetryGauge ||
+                    settings.telemetryTripMode != prev.telemetryTripMode ||
+                    settings.showTelemetryGaugeOnAuto != prev.showTelemetryGaugeOnAuto ||
+                    settings.gForceCometTailSeconds != prev.gForceCometTailSeconds ||
+                    settings.gForceCalibrationLatOffset != prev.gForceCalibrationLatOffset ||
+                    settings.gForceCalibrationLongOffset != prev.gForceCalibrationLongOffset
+                ) {
+                    telemetryGaugeTracker.syncSettings(
+                        slotMode = settings.telemetrySlotMode,
+                        activeGauge = settings.activeTelemetryGauge,
+                        tripMode = settings.telemetryTripMode,
+                        showOnAndroidAuto = settings.showTelemetryGaugeOnAuto,
+                        cometTailSeconds = settings.gForceCometTailSeconds,
+                        calibrationLatOffsetG = settings.gForceCalibrationLatOffset,
+                        calibrationLongOffsetG = settings.gForceCalibrationLongOffset
+                    )
+                    evaluateTelemetrySensorLifecycle()
                 }
             }
         }
@@ -560,6 +654,7 @@ class RadarForegroundService : Service() {
                     vehicleProfileMonitor.refreshNow()
                 }
                 previouslyActive = active
+                evaluateTelemetrySensorLifecycle()
             }
         }
     }
@@ -858,6 +953,49 @@ class RadarForegroundService : Service() {
                 }
                 RadarAppState.appendLog("PERF", "Cleared all performance telemetry records")
             }
+            is RadarCommand.ResetTelemetryTripBucket -> {
+                val updated = telemetryGaugeTracker.resetTripBucket(command.mode)
+                telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
+                    telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+                    }
+                }
+                RadarAppState.appendLog(
+                    "GAUGE",
+                    updated.lastResetFeedback ?: "Reset telemetry trip ${command.mode.code}"
+                )
+            }
+            is RadarCommand.NotifyTelemetryTripEnded -> {
+                telemetryGaugeTracker.onTripEnded(command.reason)
+                telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
+                    telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+                    }
+                }
+            }
+            RadarCommand.NotifyTelemetryTripResumed -> {
+                telemetryGaugeTracker.onTripResumed()
+                evaluateTelemetrySensorLifecycle()
+            }
+            RadarCommand.CalibrateGForceZero -> {
+                val calResult = telemetryGaugeTracker.calibrateZeroWhileParked(
+                    currentSpeedMph = RadarAppState.currentSpeedMph.value
+                )
+                if (calResult != null) {
+                    val (latOff, longOff, feedback) = calResult
+                    val updatedSettings = RadarAppState.settings.value.copy(
+                        gForceCalibrationLatOffset = latOff,
+                        gForceCalibrationLongOffset = longOff
+                    )
+                    RadarAppState.applyGForceCalibrationFeedback(latOff, longOff, feedback)
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { settingsStore.saveSettings(updatedSettings) }
+                    }
+                    RadarAppState.appendLog("GAUGE", feedback)
+                }
+            }
             RadarCommand.DisconnectAndExit -> disconnectAndExitService()
             RadarCommand.FinishCarApp -> {
                 // Handled directly by RadarCarAppService's session-bound command collector
@@ -983,6 +1121,14 @@ class RadarForegroundService : Service() {
             lastAltitudeFeet = resolvedAltFeet
             publishFreeDriveLocationInfo(nowMs)
         }
+        telemetryGaugeTracker.onGpsAltitudeFix(
+            hasAltitude = enrichedLocation.hasAltitude(),
+            altitudeMeters = enrichedLocation.altitude,
+            hasAccuracy = enrichedLocation.hasAccuracy(),
+            accuracyMeters = enrichedLocation.accuracy,
+            nowMs = nowMs
+        )
+        evaluateTelemetrySensorLifecycle(nowMs)
 
         // Monitor GPS signal health for parking garage / dead-zone radar auto-mute
         val activeRoadName = RadarAppState.currentRoadName.value
@@ -1991,6 +2137,18 @@ class RadarForegroundService : Service() {
         deadReckoningJob?.cancel()
         drReconcileJob?.cancel()
         imuMotionTracker.stop()
+        telemetryGaugeWatchdogJob?.cancel()
+        telemetryGaugeWatchdogJob = null
+        telemetryGaugeTracker.stopSensors()
+        telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
+            telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+            CoroutineScope(NonCancellable + Dispatchers.IO).launch {
+                runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+            }
+        }
+        CoroutineScope(NonCancellable + Dispatchers.IO).launch {
+            runCatching { telemetryLogRepository.shutdown() }
+        }
         deadReckoningEngine.reset()
         RadarAppState.updateDeadReckoningState(com.example.state.DeadReckoningState())
         breadcrumbRefreshJob?.cancel()

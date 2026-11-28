@@ -553,15 +553,18 @@ object UnidenPacketParser {
     }
 
     /**
-     * Extracted vehicle speed (mph) and posted speed limit (mph) telemetry reported directly
-     * by the Uniden R8 / R8w GPS & POI status channel (`15005991` or annotated CSV frames).
+     * Extracted vehicle speed (mph), posted speed limit (mph), and optional GPS altitude (meters)
+     * telemetry reported directly by the Uniden R8 / R8w GPS & POI status channel (`15005991` or
+     * annotated CSV frames).
      */
     data class R8SpeedLimitTelemetry(
         val speedMph: Double? = null,
-        val speedLimitMph: Int? = null
+        val speedLimitMph: Int? = null,
+        val altitudeMeters: Double? = null
     )
 
     private const val KPH_TO_MPH = 0.62137119
+    private const val FEET_TO_METERS = 0.3048
 
     fun parseSpeedAndLimitTelemetry(raw: ByteArray): R8SpeedLimitTelemetry? {
         if (raw.isEmpty()) return null
@@ -572,8 +575,9 @@ object UnidenPacketParser {
 
         var speedMph: Double? = null
         var limitMph: Int? = null
+        var altitudeMeters: Double? = null
 
-        // Key-value / labeled format (e.g., SPD=62,LIM=55 or SPEED:62MPH,LIMIT:55)
+        // Key-value / labeled format (e.g., SPD=62,LIM=55,ALT=420FT or SPEED:62MPH,LIMIT:55)
         val speedKeyMatch = Regex("""(?i)\b(?:SPD|SPEED)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(KPH|KMH|KM/H|MPH)?""").find(text)
         if (speedKeyMatch != null) {
             val rawVal = speedKeyMatch.groupValues[1].toDoubleOrNull()
@@ -590,6 +594,16 @@ object UnidenPacketParser {
             if (rawVal != null) {
                 val converted = if (unit.startsWith("K")) kotlin.math.round(rawVal * KPH_TO_MPH).toInt() else rawVal.toInt()
                 if (converted in 5..100) limitMph = converted
+            }
+        }
+
+        val altKeyMatch = Regex("""(?i)\b(?:ALT|ALTITUDE|ELEV)\s*[:=]\s*(-?\d+(?:\.\d+)?)\s*(FT|FEET|M|METERS)?""").find(text)
+        if (altKeyMatch != null) {
+            val rawAlt = altKeyMatch.groupValues[1].toDoubleOrNull()
+            val unit = altKeyMatch.groupValues[2].uppercase(Locale.US)
+            if (rawAlt != null && rawAlt.isFinite()) {
+                val meters = if (unit == "M" || unit == "METERS") rawAlt else rawAlt * FEET_TO_METERS
+                if (meters in -500.0..9_500.0) altitudeMeters = meters
             }
         }
 
@@ -610,8 +624,12 @@ object UnidenPacketParser {
             }
         }
 
-        return if (speedMph != null || limitMph != null) {
-            R8SpeedLimitTelemetry(speedMph = speedMph, speedLimitMph = limitMph)
+        return if (speedMph != null || limitMph != null || altitudeMeters != null) {
+            R8SpeedLimitTelemetry(
+                speedMph = speedMph,
+                speedLimitMph = limitMph,
+                altitudeMeters = altitudeMeters
+            )
         } else {
             null
         }

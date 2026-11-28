@@ -431,6 +431,13 @@ object RadarAppState {
     private val _activeThreatUiState = MutableStateFlow(ActiveThreatUiState())
     val activeThreatUiState: StateFlow<ActiveThreatUiState> = _activeThreatUiState.asStateFlow()
 
+    private val _telemetryGaugeState = MutableStateFlow(TelemetryGaugeState())
+    val telemetryGaugeState: StateFlow<TelemetryGaugeState> = _telemetryGaugeState.asStateFlow()
+
+    private val _telemetryLogStorageStats = MutableStateFlow(com.example.service.TelemetryLogStorageStats())
+    val telemetryLogStorageStats: StateFlow<com.example.service.TelemetryLogStorageStats> =
+        _telemetryLogStorageStats.asStateFlow()
+
     data class R8CommandFeedback(
         val id: Long = System.nanoTime(),
         val command: String,
@@ -577,6 +584,9 @@ object RadarAppState {
 
     private val _gpsLossMuteStateLiveData = MutableLiveData(GpsLossMuteState())
     val gpsLossMuteStateLiveData: LiveData<GpsLossMuteState> = _gpsLossMuteStateLiveData
+
+    private val _telemetryGaugeStateLiveData = MutableLiveData(TelemetryGaugeState())
+    val telemetryGaugeStateLiveData: LiveData<TelemetryGaugeState> = _telemetryGaugeStateLiveData
 
     // Thread-safe typed command bus collected by RadarForegroundService & RadarCarAppService
     private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = 32)
@@ -1587,6 +1597,155 @@ object RadarAppState {
         _settings.value = normalized
         _mapStyleModeLiveData.setOrPost(normalized.mapStyleMode)
         _mapViewThemeLiveData.setOrPost(normalized.mapViewTheme)
+        val curGauge = _telemetryGaugeState.value
+        val syncedGauge = curGauge.copy(
+            slotMode = normalized.telemetrySlotMode,
+            activeGauge = normalized.activeTelemetryGauge,
+            tripMode = normalized.telemetryTripMode,
+            showOnAndroidAuto = normalized.showTelemetryGaugeOnAuto,
+            cometTailSeconds = normalized.gForceCometTailSeconds.coerceIn(
+                TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+                TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+            ),
+            calibrationLatOffsetG = normalized.gForceCalibrationLatOffset,
+            calibrationLongOffsetG = normalized.gForceCalibrationLongOffset
+        )
+        if (syncedGauge != curGauge) {
+            _telemetryGaugeState.value = syncedGauge
+            _telemetryGaugeStateLiveData.setOrPost(syncedGauge)
+            TelemetryRenderDataHub.notifyListeners()
+        }
+    }
+
+    fun updateTelemetryGaugeState(state: TelemetryGaugeState) {
+        if (_telemetryGaugeState.value == state) return
+        _telemetryGaugeState.value = state
+        _telemetryGaugeStateLiveData.setOrPost(state)
+    }
+
+    fun updateTelemetryLogStorageStats(stats: com.example.service.TelemetryLogStorageStats) {
+        if (_telemetryLogStorageStats.value == stats) return
+        _telemetryLogStorageStats.value = stats
+    }
+
+    fun seedPersistedTelemetryBuckets(
+        trip1: TelemetryGaugeBucket,
+        trip2: TelemetryGaugeBucket
+    ) {
+        val cur = _telemetryGaugeState.value
+        val next = cur.copy(
+            trip1Bucket = if (cur.trip1Bucket.isEmpty()) trip1 else cur.trip1Bucket,
+            trip2Bucket = if (cur.trip2Bucket.isEmpty()) trip2 else cur.trip2Bucket
+        )
+        TelemetryRenderDataHub.seedPersistedElevationProfiles(
+            trip1Profile = next.trip1Bucket.elevationProfileMeters,
+            trip2Profile = next.trip2Bucket.elevationProfileMeters
+        )
+        updateTelemetryGaugeState(next)
+    }
+
+    /**
+     * Single-purpose swap between G-Force and Altimeter strictly when in [TelemetrySlotMode.BOTH].
+     * Returns the newly active gauge face, or `null` (no-op) in single-gauge or `NONE` modes.
+     */
+    fun swapActiveTelemetryGaugeIfBoth(): ActiveTelemetryGauge? {
+        val curSettings = _settings.value
+        if (curSettings.telemetrySlotMode != TelemetrySlotMode.BOTH) return null
+        val nextFace = curSettings.activeTelemetryGauge.toggled()
+        updateSettings(curSettings.copy(activeTelemetryGauge = nextFace))
+        return nextFace
+    }
+
+    fun setTelemetryTripMode(mode: TelemetryTripMode) {
+        val curSettings = _settings.value
+        if (curSettings.telemetryTripMode != mode) {
+            updateSettings(curSettings.copy(telemetryTripMode = mode))
+        }
+    }
+
+    fun resetTelemetryTripBucket(
+        mode: TelemetryTripMode,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val cur = _telemetryGaugeState.value
+        val cleared = TelemetryGaugeBucket()
+        val next = when (mode) {
+            TelemetryTripMode.LIVE -> cur.copy(
+                liveBucket = cleared,
+                liveAutoClearDeadlineMs = null,
+                liveAutoClearReason = null,
+                lastResetFeedback = "Live (L) gauge stats cleared",
+                lastResetFeedbackMs = nowMs
+            )
+            TelemetryTripMode.TRIP_1 -> cur.copy(
+                trip1Bucket = cleared,
+                lastResetFeedback = "Trip 1 reset across G-Force & Altimeter",
+                lastResetFeedbackMs = nowMs
+            )
+            TelemetryTripMode.TRIP_2 -> cur.copy(
+                trip2Bucket = cleared,
+                lastResetFeedback = "Trip 2 reset across G-Force & Altimeter",
+                lastResetFeedbackMs = nowMs
+            )
+        }
+        TelemetryRenderDataHub.clearElevationBucket(mode)
+        updateTelemetryGaugeState(next)
+        dispatch(RadarCommand.ResetTelemetryTripBucket(mode))
+    }
+
+    fun requestCalibrateGForceZero() {
+        dispatch(RadarCommand.CalibrateGForceZero)
+    }
+
+    fun applyGForceCalibrationFeedback(
+        latOffsetG: Double,
+        longOffsetG: Double,
+        feedback: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val curSettings = _settings.value
+        updateSettings(
+            curSettings.copy(
+                gForceCalibrationLatOffset = latOffsetG,
+                gForceCalibrationLongOffset = longOffsetG
+            )
+        )
+        val cur = _telemetryGaugeState.value
+        updateTelemetryGaugeState(
+            cur.copy(
+                calibrationLatOffsetG = latOffsetG,
+                calibrationLongOffsetG = longOffsetG,
+                lastCalibratedAtMs = nowMs,
+                calibrationFeedback = feedback
+            )
+        )
+    }
+
+    fun notifyTelemetryTripEnded(
+        reason: TelemetryTripEndReason,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val cur = _telemetryGaugeState.value
+        updateTelemetryGaugeState(
+            cur.copy(
+                liveAutoClearDeadlineMs = nowMs + TelemetryGaugeState.LIVE_AUTO_CLEAR_DELAY_MS,
+                liveAutoClearReason = reason
+            )
+        )
+        dispatch(RadarCommand.NotifyTelemetryTripEnded(reason))
+    }
+
+    fun notifyTelemetryTripResumed() {
+        val cur = _telemetryGaugeState.value
+        if (cur.liveAutoClearDeadlineMs != null || cur.liveAutoClearReason != null) {
+            updateTelemetryGaugeState(
+                cur.copy(
+                    liveAutoClearDeadlineMs = null,
+                    liveAutoClearReason = null
+                )
+            )
+        }
+        dispatch(RadarCommand.NotifyTelemetryTripResumed)
     }
 
     fun updateDeadReckoningState(state: DeadReckoningState) {
@@ -1996,6 +2155,7 @@ object RadarAppState {
         _shouldExitApp.value = false
         setClusterHandedOffToExternalNav(false)
         _activeDestination.value = destination
+        notifyTelemetryTripResumed()
         dispatch(RadarCommand.SaveSelectedDestination(destination))
         dispatch(RadarCommand.NavigateToDestination(destination))
     }
@@ -2023,6 +2183,7 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         dispatch(RadarCommand.StopGuidance)
+        notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         appendLog("NAV", "Ended active route early — radar monitoring active")
     }
 
@@ -2056,10 +2217,15 @@ object RadarAppState {
         _carWasConnectedInSession.value = true
         _shouldExitApp.value = false
         _userStoppedService.value = false
+        notifyTelemetryTripResumed()
     }
 
     fun onCarDisconnected() {
+        val wasActive = _carSessionActive.value
         _carSessionActive.value = false
+        if (wasActive) {
+            notifyTelemetryTripEnded(TelemetryTripEndReason.ANDROID_AUTO_DISCONNECT)
+        }
         evaluateDisconnectAndExit()
     }
 
@@ -2155,6 +2321,13 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         appendLog("TRIP", reason)
+        notifyTelemetryTripEnded(
+            if (arrivedAtDestination) {
+                TelemetryTripEndReason.DESTINATION_ARRIVAL
+            } else {
+                TelemetryTripEndReason.END_TRIP_ACTION
+            }
+        )
         dispatch(RadarCommand.SaveAndResetTrip)
         evaluateDisconnectAndExit()
     }
@@ -2168,6 +2341,7 @@ object RadarAppState {
         _selectedRouteIndex.value = 0
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
+        notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         dispatch(RadarCommand.StopGuidance)
         dispatch(RadarCommand.FinishCarApp)
         triggerDisconnectAndExit()

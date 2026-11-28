@@ -47,6 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.MapThemeResolver
 import com.example.overlays.MachEHeadlightController
+import com.example.state.ActiveTelemetryGauge
 import com.example.state.AppThemeMode
 import com.example.state.ClusterTbtMode
 import com.example.state.ClusterTelemetryMode
@@ -55,6 +56,7 @@ import com.example.state.RadarHudSettings
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
+import com.example.state.TelemetrySlotMode
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
@@ -74,6 +76,8 @@ internal fun SettingsAppearanceCard(
 ) {
     val colors = RadarTheme.colors
     val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
+    val telemetryGaugeState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
+    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(1.dp, colors.outline),
@@ -280,6 +284,234 @@ internal fun SettingsAppearanceCard(
                         }
                     }
                 }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // Speedometer Telemetry Slot (4-State: Altimeter only / G-force only / Both / None + Auto Toggle + L / 1 / 2)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.testTag("settings_telemetry_slot_section")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Speed,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.telemetry_slot_settings_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = stringResource(R.string.telemetry_slot_settings_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                        }
+                    }
+                    val slotBadgeText = when (settings.telemetrySlotMode) {
+                        TelemetrySlotMode.BOTH -> {
+                            val face = when (telemetryGaugeState.activeGauge) {
+                                ActiveTelemetryGauge.G_FORCE -> "G-Force"
+                                ActiveTelemetryGauge.ALTIMETER -> "Altimeter"
+                            }
+                            "Both • $face"
+                        }
+                        else -> settings.telemetrySlotMode.shortLabel
+                    }
+                    SolidStatusBadge(
+                        text = slotBadgeText,
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer,
+                        modifier = Modifier.testTag("settings_telemetry_slot_badge")
+                    )
+                }
+
+                // Two balanced rows of 2 buttons so all 4 labels remain crisp & >=48dp on narrow phones
+                val slotRows = listOf(
+                    listOf(TelemetrySlotMode.ALTIMETER_ONLY, TelemetrySlotMode.G_FORCE_ONLY),
+                    listOf(TelemetrySlotMode.BOTH, TelemetrySlotMode.NONE)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    slotRows.forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            pair.forEach { mode ->
+                                val selected = settings.telemetrySlotMode == mode
+                                val labelRes = when (mode) {
+                                    TelemetrySlotMode.ALTIMETER_ONLY -> R.string.telemetry_slot_mode_altimeter_only
+                                    TelemetrySlotMode.G_FORCE_ONLY -> R.string.telemetry_slot_mode_g_force_only
+                                    TelemetrySlotMode.BOTH -> R.string.telemetry_slot_mode_both
+                                    TelemetrySlotMode.NONE -> R.string.telemetry_slot_mode_none
+                                }
+                                val tag = "telemetry_slot_mode_${mode.name.lowercase()}"
+                                if (selected) {
+                                    Button(
+                                        onClick = { viewModel.setTelemetrySlotMode(mode) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag(tag),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = colors.accent,
+                                            contentColor = if (colors.isDark) colors.canvas else colors.onDanger
+                                        )
+                                    ) {
+                                        Text(
+                                            text = stringResource(labelRes),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { viewModel.setTelemetrySlotMode(mode) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag(tag),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                        border = BorderStroke(1.dp, colors.outline)
+                                    ) {
+                                        Text(
+                                            text = stringResource(labelRes),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ToggleSettingRow(
+                    icon = Icons.Default.DirectionsCar,
+                    title = stringResource(R.string.telemetry_slot_auto_toggle_title),
+                    subtitle = stringResource(R.string.telemetry_slot_auto_toggle_subtitle),
+                    checked = settings.showTelemetryGaugeOnAuto,
+                    onCheckedChange = { viewModel.setShowTelemetryGaugeOnAuto(it) },
+                    testTag = "settings_toggle_telemetry_on_auto"
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.telemetry_trip_selector_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.accent
+                    )
+                    TelemetryTripModeSelectorRow(
+                        selectedMode = telemetryGaugeState.tripMode,
+                        liveAutoClearDeadlineMs = telemetryGaugeState.liveAutoClearDeadlineMs,
+                        onSelect = { viewModel.setTelemetryTripMode(it) },
+                        onHoldReset = { viewModel.resetTelemetryTripBucket(it) },
+                        testTagPrefix = "settings_telemetry_trip",
+                        compact = false
+                    )
+                    Text(
+                        text = stringResource(R.string.telemetry_trip_selector_caption),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    telemetryGaugeState.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
+                        Text(
+                            text = feedback,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.successAccent,
+                            modifier = Modifier.testTag("settings_telemetry_reset_feedback")
+                        )
+                    }
+                }
+
+                SliderSettingRow(
+                    title = stringResource(R.string.telemetry_comet_tail_title),
+                    value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
+                    valueRange = 0f..5f,
+                    steps = 9,
+                    valueFormatter = { raw ->
+                        val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                        if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
+                    },
+                    onValueCommitted = { raw ->
+                        val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                        viewModel.setGForceCometTailSeconds(snapped)
+                    },
+                    testTag = "slider_gforce_comet_tail"
+                )
+                Text(
+                    text = stringResource(R.string.telemetry_comet_tail_caption),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+
+                val isParkedForCal = currentSpeedMph < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
+                OutlinedButton(
+                    onClick = { viewModel.calibrateGForceZero() },
+                    enabled = isParkedForCal,
+                    border = BorderStroke(1.dp, if (isParkedForCal) colors.accent else colors.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("button_zero_calibrate_gforce")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = null,
+                        tint = if (isParkedForCal) colors.accent else colors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.telemetry_zero_calibrate_button),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (isParkedForCal) colors.textPrimary else colors.textMuted
+                    )
+                }
+                Text(
+                    text = stringResource(
+                        if (isParkedForCal) R.string.telemetry_zero_calibrate_parked_hint
+                        else R.string.telemetry_zero_calibrate_moving_hint
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+                telemetryGaugeState.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
+                    Text(
+                        text = calFeedback,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.successAccent,
+                        modifier = Modifier.testTag("settings_gforce_calibration_feedback")
+                    )
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+                TelemetryLogExportPanel(
+                    viewModel = viewModel,
+                    testTagPrefix = "settings_telemetry_log",
+                    wrapInCard = false
+                )
             }
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)

@@ -87,6 +87,15 @@ class SettingsStore(private val context: Context) {
         val VEHICLE_PROFILES_JSON = stringPreferencesKey("vehicle_profiles_json")
         val FORGOTTEN_VEHICLE_PRESET_IDS = stringPreferencesKey("forgotten_vehicle_preset_ids")
         val USE_METRIC_UNITS = booleanPreferencesKey("use_metric_units")
+        val TELEMETRY_SLOT_MODE = stringPreferencesKey("telemetry_slot_mode")
+        val ACTIVE_TELEMETRY_GAUGE = stringPreferencesKey("active_telemetry_gauge")
+        val TELEMETRY_TRIP_MODE = stringPreferencesKey("telemetry_trip_mode")
+        val SHOW_TELEMETRY_GAUGE_ON_AUTO = booleanPreferencesKey("show_telemetry_gauge_on_auto")
+        val G_FORCE_COMET_TAIL_SEC = floatPreferencesKey("g_force_comet_tail_sec")
+        val G_FORCE_CAL_LAT_OFFSET = doublePreferencesKey("g_force_cal_lat_offset")
+        val G_FORCE_CAL_LONG_OFFSET = doublePreferencesKey("g_force_cal_long_offset")
+        val TELEMETRY_TRIP_1_BUCKET_JSON = stringPreferencesKey("telemetry_trip_1_bucket_json")
+        val TELEMETRY_TRIP_2_BUCKET_JSON = stringPreferencesKey("telemetry_trip_2_bucket_json")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -211,7 +220,21 @@ class SettingsStore(private val context: Context) {
                 model = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
                 stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
             ),
-            useMetricUnits = prefs[Keys.USE_METRIC_UNITS] ?: false
+            useMetricUnits = prefs[Keys.USE_METRIC_UNITS] ?: false,
+            telemetrySlotMode = TelemetrySlotMode.fromStorageName(prefs[Keys.TELEMETRY_SLOT_MODE]),
+            activeTelemetryGauge = ActiveTelemetryGauge.fromStorageName(prefs[Keys.ACTIVE_TELEMETRY_GAUGE]),
+            telemetryTripMode = TelemetryTripMode.fromStorageName(prefs[Keys.TELEMETRY_TRIP_MODE]),
+            showTelemetryGaugeOnAuto = prefs[Keys.SHOW_TELEMETRY_GAUGE_ON_AUTO] ?: true,
+            gForceCometTailSeconds = (prefs[Keys.G_FORCE_COMET_TAIL_SEC]
+                ?: TelemetryGaugeState.DEFAULT_COMET_TAIL_SECONDS)
+                .coerceIn(
+                    TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+                    TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+                ),
+            gForceCalibrationLatOffset = prefs[Keys.G_FORCE_CAL_LAT_OFFSET]
+                ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0,
+            gForceCalibrationLongOffset = prefs[Keys.G_FORCE_CAL_LONG_OFFSET]
+                ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
         )
     }
 
@@ -292,6 +315,18 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.VEHICLE_PAINT_COLOR] = settings.vehiclePaintColor.name
             prefs[Keys.VEHICLE_STRIPE_STYLE] = normalizedStripe.name
             prefs[Keys.USE_METRIC_UNITS] = settings.useMetricUnits
+            prefs[Keys.TELEMETRY_SLOT_MODE] = settings.telemetrySlotMode.name
+            prefs[Keys.ACTIVE_TELEMETRY_GAUGE] = settings.activeTelemetryGauge.name
+            prefs[Keys.TELEMETRY_TRIP_MODE] = settings.telemetryTripMode.name
+            prefs[Keys.SHOW_TELEMETRY_GAUGE_ON_AUTO] = settings.showTelemetryGaugeOnAuto
+            prefs[Keys.G_FORCE_COMET_TAIL_SEC] = settings.gForceCometTailSeconds.coerceIn(
+                TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+                TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+            )
+            prefs[Keys.G_FORCE_CAL_LAT_OFFSET] = settings.gForceCalibrationLatOffset
+                .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+            prefs[Keys.G_FORCE_CAL_LONG_OFFSET] = settings.gForceCalibrationLongOffset
+                .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
         }
         val normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
@@ -465,6 +500,29 @@ class SettingsStore(private val context: Context) {
         val clean = sessionId?.trim().orEmpty()
         context.radarSettingsDataStore.edit { prefs ->
             prefs[Keys.LAST_PERFORMANCE_TRIP_SESSION_ID] = clean
+        }
+    }
+
+    suspend fun getPersistedTelemetryBuckets(): Pair<TelemetryGaugeBucket, TelemetryGaugeBucket> {
+        val prefs = context.radarSettingsDataStore.data.first()
+        val trip1 = TelemetryGaugeBucketCodec.decode(prefs[Keys.TELEMETRY_TRIP_1_BUCKET_JSON])
+        val trip2 = TelemetryGaugeBucketCodec.decode(prefs[Keys.TELEMETRY_TRIP_2_BUCKET_JSON])
+        return trip1 to trip2
+    }
+
+    suspend fun savePersistedTelemetryBuckets(
+        trip1: TelemetryGaugeBucket,
+        trip2: TelemetryGaugeBucket
+    ) {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.TELEMETRY_TRIP_1_BUCKET_JSON] = TelemetryGaugeBucketCodec.encode(trip1)
+            prefs[Keys.TELEMETRY_TRIP_2_BUCKET_JSON] = TelemetryGaugeBucketCodec.encode(trip2)
+        }
+    }
+
+    suspend fun saveActiveTelemetryGauge(gauge: ActiveTelemetryGauge) {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_TELEMETRY_GAUGE] = gauge.name
         }
     }
 

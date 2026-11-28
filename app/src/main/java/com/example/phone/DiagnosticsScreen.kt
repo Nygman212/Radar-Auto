@@ -175,6 +175,13 @@ fun DiagnosticsScreen(
                     onFailure = { "GeoJSON export failed: ${it.localizedMessage ?: "unknown error"}" }
                 )
             }
+        },
+        telemetryLogExportCard = {
+            TelemetryLogExportPanel(
+                viewModel = viewModel,
+                testTagPrefix = "diagnostics_telemetry_log",
+                wrapInCard = true
+            )
         }
     )
 }
@@ -206,7 +213,8 @@ fun DiagnosticsContent(
     onExportSabreIpcText: () -> String = { sabreIpc.formatDiagnosticsReport("com.aistudio.radarhud.v8k2m") },
     exportStatusMessage: String? = null,
     onExportSessionGpx: () -> Unit = {},
-    onExportSessionGeoJson: () -> Unit = {}
+    onExportSessionGeoJson: () -> Unit = {},
+    telemetryLogExportCard: @Composable () -> Unit = {}
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -656,6 +664,11 @@ fun DiagnosticsContent(
                     }
                 }
             }
+        }
+
+        // Downsampled Telemetry Log (25 MB FIFO) & CSV/JSON Share + SAF Save Card
+        item(key = "diag_telemetry_log_export_card") {
+            telemetryLogExportCard()
         }
 
         // SABRE v1.2 IPC Trace & Raw Payload Inspector Card
