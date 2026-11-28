@@ -352,7 +352,7 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateTrafficCameras(cams)
             }
             runCatching {
-                val runs = radarDb.performanceRunDao().getRecentRuns(120).mapNotNull { it.toModel() }
+                val runs = radarDb.performanceRunDao().getAllRuns().mapNotNull { it.toModel() }
                 val lastTripId = settingsStore.getLastPerformanceTripSessionId()
                 performanceEngine.setUseMetricUnits(RadarAppState.settings.value.useMetricUnits)
                 performanceEngine.seedPersistedRuns(
@@ -932,26 +932,64 @@ class RadarForegroundService : Service() {
                 RadarAppState.appendLog("PERF", "Reset current trip performance bests")
             }
             is RadarCommand.ResetPerformanceMetric -> {
-                performanceEngine.resetMetric(command.metricType)
+                val scopedVehicleId = command.vehicleId
+                performanceEngine.resetMetric(command.metricType, scopedVehicleId)
                 RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
                 val persistedKeys = command.metricType.persistedKeys()
                 serviceScope.launch(Dispatchers.IO) {
                     runCatching {
-                        radarDb.performanceRunDao().deleteByMetricTypes(persistedKeys)
+                        if (scopedVehicleId != null) {
+                            radarDb.performanceRunDao().deleteByMetricTypesAndVehicle(
+                                metricNames = persistedKeys,
+                                vehicleId = scopedVehicleId
+                            )
+                        } else {
+                            radarDb.performanceRunDao().deleteByMetricTypes(persistedKeys)
+                        }
                     }
                 }
-                RadarAppState.appendLog("PERF", "Reset ${command.metricType.label} high score and run history")
+                val scopeSuffix = scopedVehicleId?.let { " ($it)" }.orEmpty()
+                RadarAppState.appendLog("PERF", "Reset ${command.metricType.label} high score$scopeSuffix")
             }
-            RadarCommand.ClearPerformanceRecords -> {
-                performanceEngine.clearAllRecords()
-                RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
-                serviceScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        radarDb.performanceRunDao().deleteAll()
-                        settingsStore.saveLastPerformanceTripSessionId(null)
+            is RadarCommand.ClearPerformanceRecords -> {
+                val scopedIds = command.vehicleIds
+                if (scopedIds != null) {
+                    performanceEngine.clearRecordsForVehicles(scopedIds)
+                    RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            if (scopedIds.isNotEmpty()) {
+                                radarDb.performanceRunDao().deleteByVehicleIds(scopedIds.toList())
+                            }
+                        }
                     }
+                    RadarAppState.appendLog("PERF", "Cleared performance records for ${scopedIds.size} vehicle(s)")
+                } else {
+                    performanceEngine.clearAllRecords()
+                    RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            radarDb.performanceRunDao().deleteAll()
+                            settingsStore.saveLastPerformanceTripSessionId(null)
+                        }
+                    }
+                    RadarAppState.appendLog("PERF", "Cleared all performance telemetry records")
                 }
-                RadarAppState.appendLog("PERF", "Cleared all performance telemetry records")
+            }
+            is RadarCommand.DeleteVehiclePerformanceRuns -> {
+                if (command.vehicleIds.isNotEmpty()) {
+                    performanceEngine.clearRecordsForVehicles(command.vehicleIds)
+                    RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            radarDb.performanceRunDao().deleteByVehicleIds(command.vehicleIds.toList())
+                        }
+                    }
+                    RadarAppState.appendLog(
+                        "PERF",
+                        "Removed performance runs for deleted guest vehicle(s)"
+                    )
+                }
             }
             is RadarCommand.ResetTelemetryTripBucket -> {
                 val updated = telemetryGaugeTracker.resetTripBucket(command.mode)
@@ -1438,11 +1476,23 @@ class RadarForegroundService : Service() {
             RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
         }
         val useMetric = RadarAppState.settings.value.useMetricUnits
+        val activeProfile = RadarAppState.activeVehicleProfile.value
+        val (vehicleId, vehicleName) = if (!activeProfile.isStandaloneDefault) {
+            com.example.state.PerformanceRunRecord.resolveTag(
+                vehicleId = activeProfile.id,
+                vehicleName = activeProfile.displayName
+            )
+        } else {
+            com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_ID to
+                com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
+        }
         val (newRecords, summary) = performanceEngine.onSpeedSample(
             speedMph = speedMph,
             timestampMs = nowMs,
             tripSessionId = currentTripSessionId,
-            useMetricUnits = useMetric
+            useMetricUnits = useMetric,
+            vehicleId = vehicleId,
+            vehicleName = vehicleName
         )
         RadarAppState.updatePerformanceSummary(summary)
         if (newRecords.isNotEmpty()) {
@@ -1451,9 +1501,14 @@ class RadarForegroundService : Service() {
                 runCatching { settingsStore.saveLastPerformanceTripSessionId(tripIdSnapshot) }
                 newRecords.forEach { rec ->
                     runCatching { radarDb.performanceRunDao().insertRun(PerformanceRunEntity.fromModel(rec)) }
+                    val recMetric = when (rec.metricType.unitScope) {
+                        com.example.state.PerformanceUnitScope.METRIC -> true
+                        com.example.state.PerformanceUnitScope.IMPERIAL -> false
+                        com.example.state.PerformanceUnitScope.BOTH -> useMetric
+                    }
                     RadarAppState.appendLog(
                         "PERF",
-                        "${rec.metricType.label}: ${rec.formattedValue(useMetric)}"
+                        "[${rec.vehicleName}] ${rec.metricType.label}: ${rec.formattedValue(recMetric)}"
                     )
                 }
             }
@@ -2068,8 +2123,38 @@ class RadarForegroundService : Service() {
         }
     }
 
+    private fun finishCurrentTripSession(forceSave: Boolean): com.example.state.TripSummary? {
+        val settings = RadarAppState.settings.value
+        val activeProfile = RadarAppState.activeVehicleProfile.value
+        val (vehicleId, vehicleName) = if (!activeProfile.isStandaloneDefault) {
+            com.example.state.PerformanceRunRecord.resolveTag(
+                vehicleId = activeProfile.id,
+                vehicleName = activeProfile.displayName
+            )
+        } else {
+            com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_ID to
+                com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
+        }
+        val liveBucket = telemetryGaugeTracker.snapshot().liveBucket
+        val hasGForce = liveBucket.hasGForceData
+        val hasAlt = liveBucket.hasAltimeterData
+        return tripTracker.finishSession(
+            forceSave = forceSave,
+            minDistanceMiles = settings.minTripDistanceMiles.toDouble(),
+            minDurationMinutes = settings.minTripDurationMinutes,
+            vehicleId = vehicleId,
+            vehicleName = vehicleName,
+            peakCombinedG = if (hasGForce) liveBucket.peakCombinedG else null,
+            peakLateralG = if (hasGForce) liveBucket.peakLateralG else null,
+            peakAccelG = if (hasGForce) liveBucket.peakAccelG else null,
+            peakBrakeG = if (hasGForce) liveBucket.peakBrakeG else null,
+            elevationGainMeters = if (hasAlt) liveBucket.totalClimbMeters else null,
+            elevationLossMeters = if (hasAlt) liveBucket.totalDescentMeters else null
+        )
+    }
+
     private fun saveCurrentTripAndRestart(forceSave: Boolean) {
-        val summary = tripTracker.finishSession(forceSave = forceSave)
+        val summary = finishCurrentTripSession(forceSave = forceSave)
         currentTripSessionId = UUID.randomUUID().toString()
         breadcrumbRepository.resetAnchor()
         // Update 4.1: Hold last trip Performance values visible until a new trip starts
@@ -2105,7 +2190,7 @@ class RadarForegroundService : Service() {
                 tripSummaryStore.saveTrip(summary)
                 RadarAppState.appendLog(
                     "TRIP",
-                    "Saved trip: ${String.format(Locale.US, "%.1f mi", summary.distanceMiles)}, avg ${summary.averageSpeedMph.toInt()} mph, ${summary.alertedSpeedTrapsEncountered} speed traps"
+                    "Saved trip (${summary.displayVehicleName}): ${String.format(Locale.US, "%.1f mi", summary.distanceMiles)}, avg ${summary.averageSpeedMph.toInt()} mph, ${summary.alertedSpeedTrapsEncountered} speed traps"
                 )
             }
         }
@@ -2121,7 +2206,7 @@ class RadarForegroundService : Service() {
                 }
             }
         }
-        val summary = tripTracker.finishSession(forceSave = false)
+        val summary = finishCurrentTripSession(forceSave = false)
         if (summary != null) {
             CoroutineScope(NonCancellable + Dispatchers.IO).launch {
                 runCatching { tripSummaryStore.saveTrip(summary) }
@@ -2148,6 +2233,7 @@ class RadarForegroundService : Service() {
         }
         CoroutineScope(NonCancellable + Dispatchers.IO).launch {
             runCatching { telemetryLogRepository.shutdown() }
+            runCatching { MapTileCacheManager.persistCountersNow() }
         }
         deadReckoningEngine.reset()
         RadarAppState.updateDeadReckoningState(com.example.state.DeadReckoningState())

@@ -139,9 +139,17 @@ class VehicleProfileMonitor(
 
         scope.launch(Dispatchers.IO) {
             runCatching {
-                settingsStore.pruneExpiredGuestProfiles(
+                val (_, removedGuestIds) = settingsStore.pruneExpiredGuestProfilesWithRemovedIds(
                     activeProfileId = RadarAppState.activeVehicleProfile.value.id
                 )
+                if (removedGuestIds.isNotEmpty()) {
+                    runCatching {
+                        com.example.db.RadarAlertDatabase.getInstance(context)
+                            .performanceRunDao()
+                            .deleteByVehicleIds(removedGuestIds.toList())
+                    }
+                    RadarAppState.requestDeleteVehiclePerformanceRuns(removedGuestIds)
+                }
             }
         }
 

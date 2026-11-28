@@ -64,7 +64,6 @@ fun CockpitScreen(
     onOpenDevicesTab: () -> Unit,
     onOpenNavigateTab: () -> Unit,
     onOpenDiagnostics: () -> Unit = {},
-    onOpenCopilot: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val navStatus by viewModel.navSdkStatus.collectAsStateWithLifecycle()
@@ -183,6 +182,12 @@ fun CockpitScreen(
                         onOpenNavigateTab = onOpenNavigateTab
                     )
                 }
+                item(key = "section_saved_trips", contentType = "saved_trips") {
+                    CockpitSavedTripsSection(
+                        viewModel = viewModel,
+                        useMetricUnits = settings.useMetricUnits
+                    )
+                }
                 item(key = "section_band_bogey", contentType = "bogey_telemetry") {
                     CockpitActiveBandBogeySlot(
                         viewModel = viewModel,
@@ -279,6 +284,12 @@ fun CockpitScreen(
                 CockpitRouteAndTripSectionSlot(
                     viewModel = viewModel,
                     onOpenNavigateTab = onOpenNavigateTab
+                )
+            }
+            item(key = "section_saved_trips", contentType = "saved_trips") {
+                CockpitSavedTripsSection(
+                    viewModel = viewModel,
+                    useMetricUnits = settings.useMetricUnits
                 )
             }
             item(key = "section_band_bogey", contentType = "bogey_telemetry") {

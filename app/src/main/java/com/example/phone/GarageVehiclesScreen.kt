@@ -2,15 +2,13 @@ package com.example.phone
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,20 +17,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BluetoothConnected
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Garage
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,15 +40,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -65,9 +60,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
-import com.example.overlays.MachEVehicleDrawable
 import com.example.state.AmbientWeatherSnapshot
-import com.example.state.MysteryAnimationFrame
 import com.example.state.RadarAppState
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
@@ -76,8 +69,8 @@ import com.example.ui.theme.RadarTheme
 /**
  * Dedicated "Garage & Vehicles" management view (phone-only; never shown on Android Auto).
  *
- * - Vertical stack on compact screens and responsive 2-column grid on wide screens (no horizontal
- *   swipe carousel, no drag-and-drop).
+ * - Vertical single-expansion accordion on compact screens and stable side-by-side Master-Detail
+ *   list + editor pane on unfolded/wide screens (no dynamic grid span mutations, no drag-and-drop).
  * - Vehicles grouped into permanently pinned **Garage** and temporary 45-day auto-pruned **Guest**.
  * - Includes "Link Car BT" picker/pairing button to whitelist car MAC addresses and associate
  *   any connected radar detector with the vehicle.
@@ -128,10 +121,12 @@ fun GarageVehiclesScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Auto-collapse open edit panels if vehicle begins moving > 5 mph while unconfirmed
-    LaunchedEffect(areSetupEditsLocked) {
+    // Auto-collapse inline edit panels if vehicle begins moving > 5 mph while unconfirmed
+    LaunchedEffect(areSetupEditsLocked, isExpandedWidth) {
         if (areSetupEditsLocked) {
-            expandedVehicleId = null
+            if (!isExpandedWidth) {
+                expandedVehicleId = null
+            }
             showBluetoothLinkSheet = false
         }
     }
@@ -150,8 +145,23 @@ fun GarageVehiclesScreen(
         }
     }
 
+    val effectiveSelectedProfile: VehicleProfile? = remember(
+        expandedVehicleId,
+        vehicleProfilesMap,
+        activeVehicleProfile,
+        garageVehicles,
+        guestVehicles
+    ) {
+        expandedVehicleId?.let { vehicleProfilesMap[it] }
+            ?: vehicleProfilesMap[activeVehicleProfile.id]
+            ?: garageVehicles.firstOrNull()
+            ?: guestVehicles.firstOrNull()
+    }
+
     val toggleExpand: (String) -> Unit = { targetId ->
-        if (areSetupEditsLocked) {
+        if (isExpandedWidth) {
+            expandedVehicleId = targetId
+        } else if (areSetupEditsLocked) {
             showPassengerPromptDialog = true
         } else {
             expandedVehicleId = if (expandedVehicleId == targetId) null else targetId
@@ -277,7 +287,7 @@ fun GarageVehiclesScreen(
                 onConfirmPassenger = { viewModel.confirmPassengerOverride() },
                 onRelockPassenger = {
                     viewModel.clearPassengerOverride()
-                    if (isMovingAboveLockSpeed) {
+                    if (!isExpandedWidth && isMovingAboveLockSpeed) {
                         expandedVehicleId = null
                     }
                 },
@@ -288,135 +298,156 @@ fun GarageVehiclesScreen(
         }
 
         if (isExpandedWidth) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
+            // Unfolded Master-Detail layout: persistent vehicle list on the left, dedicated
+            // scrollable editor pane on the right. Avoids dynamic LazyVerticalGrid span mutations
+            // that caused tapped vehicles to shift/disappear or crash on rapid switching.
+            Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .testTag("garage_vehicles_grid"),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                item(key = "header_garage", span = { GridItemSpan(maxLineSpan) }) {
-                    GarageSectionHeader(
-                        icon = Icons.Default.Garage,
-                        title = stringResource(R.string.garage_section_title),
-                        subtitle = stringResource(R.string.garage_section_subtitle),
-                        count = garageVehicles.size,
-                        testTag = "garage_section_header"
-                    )
-                }
-
-                if (garageVehicles.isEmpty()) {
-                    item(key = "empty_garage", span = { GridItemSpan(maxLineSpan) }) {
-                        GarageEmptySectionBanner(
-                            text = stringResource(R.string.garage_section_empty),
-                            testTag = "garage_section_empty"
-                        )
-                    }
-                } else {
-                    gridItemsIndexed(
-                        items = garageVehicles,
-                        key = { _, profile -> "garage_${profile.id}" },
-                        span = { _, profile ->
-                            if (expandedVehicleId == profile.id && !areSetupEditsLocked) {
-                                GridItemSpan(maxLineSpan)
-                            } else {
-                                GridItemSpan(1)
-                            }
-                        }
-                    ) { index, profile ->
-                        GarageVehicleCard(
-                            profile = profile,
-                            isExpanded = expandedVehicleId == profile.id,
-                            isActiveVehicle = profile.id == activeVehicleProfile.id,
-                            isLiveConnected = connectedVehicleIdentity != null && profile.id == activeVehicleProfile.id,
-                            isFirstInSection = index == 0,
-                            isLastInSection = index == garageVehicles.lastIndex,
-                            editsLocked = areSetupEditsLocked,
-                            connectedIdentity = connectedVehicleIdentity,
-                            ambientWeather = ambientWeather,
-                            pairedDevices = pairedDevices,
-                            hasBluetoothPermission = hasBluetoothPermission,
-                            onToggleExpand = { toggleExpand(profile.id) },
-                            onSwitchActive = { viewModel.switchActiveVehicleProfile(profile.id) },
-                            onRequestPassengerUnlock = { showPassengerPromptDialog = true },
-                            onMoveUp = { viewModel.moveVehicleProfile(profile.id, -1) },
-                            onMoveDown = { viewModel.moveVehicleProfile(profile.id, +1) },
-                            onSaveProfile = { viewModel.saveVehicleProfile(it) },
-                            onSetGaragePin = { pin -> viewModel.setVehicleGaragePin(profile.id, pin) },
-                            onForgetVehicle = {
-                                if (expandedVehicleId == profile.id) expandedVehicleId = null
-                                viewModel.deleteVehicleProfile(profile.id)
-                            },
-                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() }
-                        )
-                    }
-                }
-
-                item(key = "header_guest", span = { GridItemSpan(maxLineSpan) }) {
-                    Column {
-                        Spacer(modifier = Modifier.height(6.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(0.45f)
+                        .fillMaxHeight()
+                        .testTag("garage_vehicles_list"),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item(key = "header_garage") {
                         GarageSectionHeader(
-                            icon = Icons.Default.Schedule,
-                            title = stringResource(R.string.garage_guest_section_title),
-                            subtitle = stringResource(R.string.garage_guest_section_subtitle),
-                            count = guestVehicles.size,
-                            testTag = "guest_section_header"
+                            icon = Icons.Default.Garage,
+                            title = stringResource(R.string.garage_section_title),
+                            subtitle = stringResource(R.string.garage_section_subtitle),
+                            count = garageVehicles.size,
+                            testTag = "garage_section_header"
                         )
                     }
-                }
 
-                if (guestVehicles.isEmpty()) {
-                    item(key = "empty_guest", span = { GridItemSpan(maxLineSpan) }) {
-                        GarageEmptySectionBanner(
-                            text = stringResource(R.string.garage_guest_empty),
-                            testTag = "guest_section_empty"
-                        )
-                    }
-                } else {
-                    gridItemsIndexed(
-                        items = guestVehicles,
-                        key = { _, profile -> "guest_${profile.id}" },
-                        span = { _, profile ->
-                            if (expandedVehicleId == profile.id && !areSetupEditsLocked) {
-                                GridItemSpan(maxLineSpan)
-                            } else {
-                                GridItemSpan(1)
-                            }
+                    if (garageVehicles.isEmpty()) {
+                        item(key = "empty_garage") {
+                            GarageEmptySectionBanner(
+                                text = stringResource(R.string.garage_section_empty),
+                                testTag = "garage_section_empty"
+                            )
                         }
-                    ) { index, profile ->
-                        GarageVehicleCard(
-                            profile = profile,
-                            isExpanded = expandedVehicleId == profile.id,
-                            isActiveVehicle = profile.id == activeVehicleProfile.id,
-                            isLiveConnected = connectedVehicleIdentity != null && profile.id == activeVehicleProfile.id,
-                            isFirstInSection = index == 0,
-                            isLastInSection = index == guestVehicles.lastIndex,
-                            editsLocked = areSetupEditsLocked,
-                            connectedIdentity = connectedVehicleIdentity,
-                            ambientWeather = ambientWeather,
-                            pairedDevices = pairedDevices,
-                            hasBluetoothPermission = hasBluetoothPermission,
-                            onToggleExpand = { toggleExpand(profile.id) },
-                            onSwitchActive = { viewModel.switchActiveVehicleProfile(profile.id) },
-                            onRequestPassengerUnlock = { showPassengerPromptDialog = true },
-                            onMoveUp = { viewModel.moveVehicleProfile(profile.id, -1) },
-                            onMoveDown = { viewModel.moveVehicleProfile(profile.id, +1) },
-                            onSaveProfile = { viewModel.saveVehicleProfile(it) },
-                            onSetGaragePin = { pin -> viewModel.setVehicleGaragePin(profile.id, pin) },
-                            onForgetVehicle = {
-                                if (expandedVehicleId == profile.id) expandedVehicleId = null
-                                viewModel.deleteVehicleProfile(profile.id)
-                            },
-                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() }
-                        )
+                    } else {
+                        itemsIndexed(
+                            items = garageVehicles,
+                            key = { _, profile -> "garage_${profile.id}" }
+                        ) { index, profile ->
+                            GarageVehicleCard(
+                                profile = profile,
+                                isExpanded = false,
+                                isActiveVehicle = profile.id == activeVehicleProfile.id,
+                                isLiveConnected = connectedVehicleIdentity != null && profile.id == activeVehicleProfile.id,
+                                isFirstInSection = index == 0,
+                                isLastInSection = index == garageVehicles.lastIndex,
+                                editsLocked = areSetupEditsLocked,
+                                connectedIdentity = connectedVehicleIdentity,
+                                ambientWeather = ambientWeather,
+                                pairedDevices = pairedDevices,
+                                hasBluetoothPermission = hasBluetoothPermission,
+                                onToggleExpand = { toggleExpand(profile.id) },
+                                onSwitchActive = { viewModel.switchActiveVehicleProfile(profile.id) },
+                                onRequestPassengerUnlock = { showPassengerPromptDialog = true },
+                                onMoveUp = { viewModel.moveVehicleProfile(profile.id, -1) },
+                                onMoveDown = { viewModel.moveVehicleProfile(profile.id, +1) },
+                                onSaveProfile = { viewModel.saveVehicleProfile(it) },
+                                onSetGaragePin = { pin -> viewModel.setVehicleGaragePin(profile.id, pin) },
+                                onForgetVehicle = {
+                                    if (expandedVehicleId == profile.id) expandedVehicleId = null
+                                    viewModel.deleteVehicleProfile(profile.id)
+                                },
+                                onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
+                                isSelectedInMasterPane = profile.id == effectiveSelectedProfile?.id,
+                                allowInlineExpand = false
+                            )
+                        }
+                    }
+
+                    item(key = "header_guest") {
+                        Column {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            GarageSectionHeader(
+                                icon = Icons.Default.Schedule,
+                                title = stringResource(R.string.garage_guest_section_title),
+                                subtitle = stringResource(R.string.garage_guest_section_subtitle),
+                                count = guestVehicles.size,
+                                testTag = "guest_section_header"
+                            )
+                        }
+                    }
+
+                    if (guestVehicles.isEmpty()) {
+                        item(key = "empty_guest") {
+                            GarageEmptySectionBanner(
+                                text = stringResource(R.string.garage_guest_empty),
+                                testTag = "guest_section_empty"
+                            )
+                        }
+                    } else {
+                        itemsIndexed(
+                            items = guestVehicles,
+                            key = { _, profile -> "guest_${profile.id}" }
+                        ) { index, profile ->
+                            GarageVehicleCard(
+                                profile = profile,
+                                isExpanded = false,
+                                isActiveVehicle = profile.id == activeVehicleProfile.id,
+                                isLiveConnected = connectedVehicleIdentity != null && profile.id == activeVehicleProfile.id,
+                                isFirstInSection = index == 0,
+                                isLastInSection = index == guestVehicles.lastIndex,
+                                editsLocked = areSetupEditsLocked,
+                                connectedIdentity = connectedVehicleIdentity,
+                                ambientWeather = ambientWeather,
+                                pairedDevices = pairedDevices,
+                                hasBluetoothPermission = hasBluetoothPermission,
+                                onToggleExpand = { toggleExpand(profile.id) },
+                                onSwitchActive = { viewModel.switchActiveVehicleProfile(profile.id) },
+                                onRequestPassengerUnlock = { showPassengerPromptDialog = true },
+                                onMoveUp = { viewModel.moveVehicleProfile(profile.id, -1) },
+                                onMoveDown = { viewModel.moveVehicleProfile(profile.id, +1) },
+                                onSaveProfile = { viewModel.saveVehicleProfile(it) },
+                                onSetGaragePin = { pin -> viewModel.setVehicleGaragePin(profile.id, pin) },
+                                onForgetVehicle = {
+                                    if (expandedVehicleId == profile.id) expandedVehicleId = null
+                                    viewModel.deleteVehicleProfile(profile.id)
+                                },
+                                onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
+                                isSelectedInMasterPane = profile.id == effectiveSelectedProfile?.id,
+                                allowInlineExpand = false
+                            )
+                        }
+                    }
+
+                    item(key = "bottom_spacer") {
+                        Spacer(modifier = Modifier.height(24.dp))
                     }
                 }
 
-                item(key = "bottom_spacer", span = { GridItemSpan(maxLineSpan) }) {
-                    Spacer(modifier = Modifier.height(24.dp))
-                }
+                GarageUnfoldedDetailPane(
+                    selectedProfile = effectiveSelectedProfile,
+                    activeVehicleId = activeVehicleProfile.id,
+                    connectedIdentity = connectedVehicleIdentity,
+                    ambientWeather = ambientWeather,
+                    pairedDevices = pairedDevices,
+                    hasBluetoothPermission = hasBluetoothPermission,
+                    areSetupEditsLocked = areSetupEditsLocked,
+                    onSwitchActive = { id -> viewModel.switchActiveVehicleProfile(id) },
+                    onConfirmPassenger = { viewModel.confirmPassengerOverride() },
+                    onSaveProfile = { viewModel.saveVehicleProfile(it) },
+                    onSetGaragePin = { id, pin -> viewModel.setVehicleGaragePin(id, pin) },
+                    onForgetVehicle = { id ->
+                        if (expandedVehicleId == id) expandedVehicleId = null
+                        viewModel.deleteVehicleProfile(id)
+                    },
+                    onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
+                    modifier = Modifier
+                        .weight(0.55f)
+                        .fillMaxHeight()
+                )
             }
         } else {
             LazyColumn(
@@ -567,6 +598,204 @@ fun GarageVehiclesScreen(
 }
 
 @Composable
+private fun GarageUnfoldedDetailPane(
+    selectedProfile: VehicleProfile?,
+    activeVehicleId: String,
+    connectedIdentity: com.example.state.VehicleIdentity?,
+    ambientWeather: AmbientWeatherSnapshot?,
+    pairedDevices: List<com.example.state.PairedBtDevice>,
+    hasBluetoothPermission: Boolean,
+    areSetupEditsLocked: Boolean,
+    onSwitchActive: (String) -> Unit,
+    onConfirmPassenger: () -> Unit,
+    onSaveProfile: (VehicleProfile) -> Unit,
+    onSetGaragePin: (String, Boolean) -> Unit,
+    onForgetVehicle: (String) -> Unit,
+    onRefreshPairedDevices: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, colors.outline),
+        modifier = modifier.testTag("garage_detail_pane")
+    ) {
+        if (selectedProfile == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Garage,
+                        contentDescription = null,
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(36.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.garage_detail_select_prompt),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+        } else {
+            val isActive = selectedProfile.id == activeVehicleId
+            val isLiveConnected = connectedIdentity != null && isActive
+            val appearance = remember(selectedProfile) { selectedProfile.toAvatarAppearance() }
+            val convertibleTopDown = appearance.isConvertibleTopDown(ambientWeather)
+
+            key(selectedProfile.id) {
+                val scrollState = rememberScrollState()
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                ) {
+                    // Selected vehicle header bar inside right pane
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = selectedProfile.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("garage_detail_title_${selectedProfile.id}")
+                            )
+                            Text(
+                                text = when {
+                                    isLiveConnected -> stringResource(R.string.garage_live_badge_label)
+                                    isActive -> stringResource(R.string.garage_active_badge_label)
+                                    selectedProfile.isRentalGuest -> stringResource(R.string.garage_guest_badge_label)
+                                    else -> stringResource(R.string.garage_badge_label)
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isLiveConnected) colors.successAccent else colors.accent
+                            )
+                        }
+
+                        if (!isActive) {
+                            val switchCd = stringResource(
+                                R.string.garage_switch_active_cd,
+                                selectedProfile.displayName
+                            )
+                            Surface(
+                                onClick = { onSwitchActive(selectedProfile.id) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.accent.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = switchCd }
+                                    .testTag("garage_detail_switch_active_${selectedProfile.id}")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.garage_switch_active_label),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (areSetupEditsLocked) {
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = colors.divider,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.garage_detail_motion_locked_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textPrimary
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.garage_detail_motion_locked_body),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                            FilledTonalButton(
+                                onClick = onConfirmPassenger,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("garage_detail_passenger_unlock")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.garage_passenger_confirm_button),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    } else {
+                        GarageVehicleExpandedEditor(
+                            profile = selectedProfile,
+                            appearance = appearance,
+                            convertibleTopDown = convertibleTopDown,
+                            isActiveVehicle = isActive,
+                            connectedIdentity = connectedIdentity,
+                            ambientWeather = ambientWeather,
+                            pairedDevices = pairedDevices,
+                            hasBluetoothPermission = hasBluetoothPermission,
+                            onSaveProfile = onSaveProfile,
+                            onSetGaragePin = { pin -> onSetGaragePin(selectedProfile.id, pin) },
+                            onForgetVehicle = { onForgetVehicle(selectedProfile.id) },
+                            onRefreshPairedDevices = onRefreshPairedDevices,
+                            showTopDivider = true
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun GarageSectionHeader(
     icon: ImageVector,
     title: String,
@@ -638,111 +867,5 @@ private fun GarageEmptySectionBanner(
             color = colors.textSecondary,
             modifier = Modifier.padding(14.dp)
         )
-    }
-}
-
-/**
- * Compact Settings entry card that launches the dedicated [GarageVehiclesScreen],
- * replacing the old inline vehicle paint studio inside Settings.
- */
-@Composable
-internal fun SettingsGarageEntryCard(
-    activeProfile: VehicleProfile,
-    garageCount: Int,
-    guestCount: Int,
-    ambientWeather: AmbientWeatherSnapshot?,
-    onOpenGarage: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val colors = RadarTheme.colors
-    val appearance = remember(activeProfile) { activeProfile.toAvatarAppearance() }
-    val topDown = appearance.isConvertibleTopDown(ambientWeather)
-    val miniAvatar = remember(appearance, topDown) {
-        MachEVehicleDrawable.createBitmap(
-            sizePx = 112,
-            headlightsOn = true,
-            model = appearance.model,
-            paintColor = appearance.effectivePaintColor,
-            stripeStyle = appearance.effectiveStripeStyle,
-            isDeadReckoning = false,
-            appearance = appearance,
-            convertibleTopDown = topDown,
-            mysteryAnimationFrame = MysteryAnimationFrame.STATIC
-        ).asImageBitmap()
-    }
-    val openCd = stringResource(R.string.settings_garage_card_cd)
-
-    Surface(
-        onClick = onOpenGarage,
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, colors.outline),
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 78.dp)
-            .semantics { contentDescription = openCd }
-            .testTag("settings_open_garage_card")
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF0F172A))
-                    .border(1.dp, Color(0xFF334155), RoundedCornerShape(14.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    bitmap = miniAvatar,
-                    contentDescription = null,
-                    modifier = Modifier.size(50.dp)
-                )
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_garage_card_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = activeProfile.displayName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.accent,
-                    maxLines = 2,
-                    softWrap = true,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = stringResource(
-                        R.string.settings_garage_card_subtitle,
-                        garageCount,
-                        guestCount
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = colors.textMuted,
-                modifier = Modifier.size(22.dp)
-            )
-        }
     }
 }

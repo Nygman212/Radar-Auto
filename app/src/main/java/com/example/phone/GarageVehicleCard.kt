@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Radar
@@ -84,6 +86,7 @@ import com.example.R
 import com.example.overlays.MachEVehicleDrawable
 import com.example.service.VehicleProfileMonitor
 import com.example.state.AmbientWeatherSnapshot
+import com.example.state.ClusterTelemetryMode
 import com.example.state.ConvertibleInteriorColor
 import com.example.state.ConvertibleRoofMode
 import com.example.state.ModelPaintCatalog
@@ -95,6 +98,7 @@ import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
+import com.example.state.VehicleProfileClassifier
 import com.example.state.VehicleStripeStyle
 import com.example.ui.theme.RadarTheme
 import kotlinx.coroutines.Job
@@ -128,6 +132,8 @@ internal fun GarageVehicleCard(
     onSetGaragePin: (Boolean) -> Unit,
     onForgetVehicle: () -> Unit,
     onRefreshPairedDevices: () -> Unit,
+    isSelectedInMasterPane: Boolean = false,
+    allowInlineExpand: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -151,16 +157,22 @@ internal fun GarageVehicleCard(
         ).asImageBitmap()
     }
 
+    val isHighlighted = (allowInlineExpand && isExpanded) || isSelectedInMasterPane
     val cardBorderColor = when {
-        isExpanded -> colors.accent
+        isHighlighted -> colors.accent
         isLiveConnected -> colors.successAccent.copy(alpha = 0.7f)
         else -> colors.outline
+    }
+    val cardContainerColor = if (isSelectedInMasterPane) {
+        colors.accentContainer.copy(alpha = 0.24f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
     }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(width = if (isExpanded) 1.5.dp else 1.dp, color = cardBorderColor),
+        color = cardContainerColor,
+        border = BorderStroke(width = if (isHighlighted) 1.5.dp else 1.dp, color = cardBorderColor),
         modifier = modifier
             .fillMaxWidth()
             .testTag("garage_vehicle_card_${profile.id}")
@@ -174,7 +186,7 @@ internal fun GarageVehicleCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val expandCd = if (isExpanded) {
+                val expandCd = if (allowInlineExpand && isExpanded) {
                     stringResource(R.string.garage_collapse_cd, profile.displayName)
                 } else {
                     stringResource(R.string.garage_expand_cd, profile.displayName)
@@ -186,7 +198,7 @@ internal fun GarageVehicleCard(
                         .weight(1f)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable(role = Role.Button) {
-                            if (editsLocked) {
+                            if (editsLocked && allowInlineExpand) {
                                 onRequestPassengerUnlock()
                             } else {
                                 onToggleExpand()
@@ -236,9 +248,13 @@ internal fun GarageVehicleCard(
                                     .testTag("garage_vehicle_name_${profile.id}")
                             )
                             Icon(
-                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                imageVector = when {
+                                    !allowInlineExpand -> Icons.Default.ChevronRight
+                                    isExpanded -> Icons.Default.ExpandLess
+                                    else -> Icons.Default.ExpandMore
+                                },
                                 contentDescription = null,
-                                tint = colors.textSecondary,
+                                tint = if (isSelectedInMasterPane) colors.accent else colors.textSecondary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -422,22 +438,24 @@ internal fun GarageVehicleCard(
                 }
             }
 
-            // Single-car expanded editing studio (automatically hidden while motion-locked)
-            AnimatedVisibility(visible = isExpanded && !editsLocked) {
-                GarageVehicleExpandedEditor(
-                    profile = profile,
-                    appearance = appearance,
-                    convertibleTopDown = convertibleTopDown,
-                    isActiveVehicle = isActiveVehicle,
-                    connectedIdentity = connectedIdentity,
-                    ambientWeather = ambientWeather,
-                    pairedDevices = pairedDevices,
-                    hasBluetoothPermission = hasBluetoothPermission,
-                    onSaveProfile = onSaveProfile,
-                    onSetGaragePin = onSetGaragePin,
-                    onForgetVehicle = onForgetVehicle,
-                    onRefreshPairedDevices = onRefreshPairedDevices
-                )
+            // Single-car expanded editing studio (compact inline mode only; hidden while motion-locked)
+            if (allowInlineExpand) {
+                AnimatedVisibility(visible = isExpanded && !editsLocked) {
+                    GarageVehicleExpandedEditor(
+                        profile = profile,
+                        appearance = appearance,
+                        convertibleTopDown = convertibleTopDown,
+                        isActiveVehicle = isActiveVehicle,
+                        connectedIdentity = connectedIdentity,
+                        ambientWeather = ambientWeather,
+                        pairedDevices = pairedDevices,
+                        hasBluetoothPermission = hasBluetoothPermission,
+                        onSaveProfile = onSaveProfile,
+                        onSetGaragePin = onSetGaragePin,
+                        onForgetVehicle = onForgetVehicle,
+                        onRefreshPairedDevices = onRefreshPairedDevices
+                    )
+                }
             }
         }
     }
@@ -445,7 +463,7 @@ internal fun GarageVehicleCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GarageVehicleExpandedEditor(
+internal fun GarageVehicleExpandedEditor(
     profile: VehicleProfile,
     appearance: VehicleAvatarAppearance,
     convertibleTopDown: Boolean,
@@ -457,7 +475,8 @@ private fun GarageVehicleExpandedEditor(
     onSaveProfile: (VehicleProfile) -> Unit,
     onSetGaragePin: (Boolean) -> Unit,
     onForgetVehicle: () -> Unit,
-    onRefreshPairedDevices: () -> Unit
+    onRefreshPairedDevices: () -> Unit,
+    showTopDivider: Boolean = true
 ) {
     val colors = RadarTheme.colors
     var previewHeadlightsOn by remember(profile.id) { mutableStateOf(true) }
@@ -612,7 +631,9 @@ private fun GarageVehicleExpandedEditor(
             .testTag("garage_vehicle_editor_${profile.id}"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        if (showTopDivider) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        }
 
         // 1. Live Dark Cockpit Preview Stage
         Surface(
@@ -998,7 +1019,94 @@ private fun GarageVehicleExpandedEditor(
             }
         }
 
-        // 7. Garage / Guest Pin Toggle
+        // 7. Per-Vehicle Instrument Cluster Telemetry Mode (Auto / Gated / Full-Trip)
+        val resolvedClusterCaption = VehicleProfileClassifier.describeResolution(
+            telemetryMode = profile.clusterTelemetryMode,
+            profile = profile,
+            identity = if (isActiveVehicle) connectedIdentity else null
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Navigation,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.cluster_telemetry_mode_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary
+                    )
+                }
+                SolidStatusBadge(
+                    text = profile.clusterTelemetryMode.shortLabel,
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("garage_cluster_mode_row_${profile.id}"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ClusterTelemetryMode.entries.forEach { mode ->
+                    val selected = profile.clusterTelemetryMode == mode
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) colors.accent else colors.outline
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(role = Role.RadioButton) {
+                                onSaveProfile(profile.copy(clusterTelemetryMode = mode))
+                            }
+                            .testTag("garage_cluster_mode_${profile.id}_${mode.name.lowercase()}")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) colors.accent else colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                text = resolvedClusterCaption,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("garage_cluster_mode_caption_${profile.id}")
+            )
+        }
+
+        // 8. Garage / Guest Pin Toggle
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = stringResource(R.string.garage_pin_section_label),

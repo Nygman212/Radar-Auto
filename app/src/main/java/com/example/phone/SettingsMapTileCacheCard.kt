@@ -3,6 +3,7 @@ package com.example.phone
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -278,6 +280,7 @@ internal fun MapTileCacheCardContent(
                     onClick = onRefresh,
                     enabled = !stats.isClearing,
                     border = BorderStroke(1.dp, colors.outline),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("map_cache_refresh_button")
@@ -288,7 +291,12 @@ internal fun MapTileCacheCardContent(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.map_tile_cache_refresh), maxLines = 1, softWrap = false)
+                    Text(
+                        text = stringResource(R.string.map_tile_cache_refresh),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 OutlinedButton(
@@ -296,6 +304,7 @@ internal fun MapTileCacheCardContent(
                     enabled = !stats.isClearing,
                     border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.65f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.dangerAccent),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -308,9 +317,10 @@ internal fun MapTileCacheCardContent(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (stats.isClearing) "Clearing…" else stringResource(R.string.map_tile_cache_clear),
+                        text = if (stats.isClearing) "Clearing…" else stringResource(R.string.map_tile_cache_clear_short),
                         maxLines = 1,
-                        softWrap = false
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

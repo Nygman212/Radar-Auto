@@ -179,7 +179,9 @@ internal fun LivePerformanceBannerCard(
 internal fun AllTimeRecordsHeroCard(
     perf: PerformanceSummaryState,
     useMetricUnits: Boolean,
-    onRequestResetMetric: (PerformanceMetricType) -> Unit
+    onRequestResetMetric: (PerformanceMetricType) -> Unit,
+    showVehicleAttribution: Boolean = false,
+    vehicleNamesById: Map<String, String> = emptyMap()
 ) {
     val colors = RadarTheme.colors
     val standingMetric = perf.primaryStandingMetric(useMetricUnits)
@@ -224,9 +226,15 @@ internal fun AllTimeRecordsHeroCard(
                     label = "BEST ${standingMetric.label.uppercase(Locale.US)}",
                     value = bestStanding?.formattedTimeOnly() ?: "--.--s",
                     sublabel = if (bestStanding != null) "All-Time Best" else "Awaiting launch",
+                    vehicleAttribution = if (showVehicleAttribution) {
+                        bestStanding?.resolvedVehicleDisplayName(vehicleNamesById)
+                    } else {
+                        null
+                    },
                     hasRecord = bestStanding != null,
                     onHoldReset = { onRequestResetMetric(standingMetric) },
                     testTag = "perf_hero_${standingMetric.name.lowercase(Locale.US)}",
+                    vehicleTag = "perf_hero_vehicle_${standingMetric.name.lowercase(Locale.US)}",
                     modifier = Modifier.weight(1f)
                 )
                 HeroRecordTile(
@@ -234,9 +242,15 @@ internal fun AllTimeRecordsHeroCard(
                     value = bestDistance?.formattedTimeOnly() ?: "--.--s",
                     sublabel = bestDistance?.formattedTrapSpeed(useMetricUnits)?.let { "@ $it trap" }
                         ?: if (useMetricUnits) "400 m run" else "1,320 ft run",
+                    vehicleAttribution = if (showVehicleAttribution) {
+                        bestDistance?.resolvedVehicleDisplayName(vehicleNamesById)
+                    } else {
+                        null
+                    },
                     hasRecord = bestDistance != null,
                     onHoldReset = { onRequestResetMetric(distanceMetric) },
                     testTag = "perf_hero_${distanceMetric.name.lowercase(Locale.US)}",
+                    vehicleTag = "perf_hero_vehicle_${distanceMetric.name.lowercase(Locale.US)}",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -249,9 +263,11 @@ private fun HeroRecordTile(
     label: String,
     value: String,
     sublabel: String,
+    vehicleAttribution: String?,
     hasRecord: Boolean,
     onHoldReset: () -> Unit,
     testTag: String,
+    vehicleTag: String,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -292,6 +308,16 @@ private fun HeroRecordTile(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (!isHolding && !vehicleAttribution.isNullOrBlank()) {
+                Text(
+                    text = vehicleAttribution,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag(vehicleTag)
+                )
+            }
         }
     }
 }
@@ -460,7 +486,9 @@ internal fun BenchmarkCategoryCard(
     useMetricUnits: Boolean,
     showTrapSpeed: Boolean,
     onRequestResetMetric: (PerformanceMetricType) -> Unit,
-    testTag: String
+    testTag: String,
+    showVehicleAttribution: Boolean = false,
+    vehicleNamesById: Map<String, String> = emptyMap()
 ) {
     val colors = RadarTheme.colors
     Card(
@@ -532,6 +560,11 @@ internal fun BenchmarkCategoryCard(
                     hasRecord = hasRecord,
                     useMetricUnits = useMetricUnits,
                     showTrapSpeed = showTrapSpeed,
+                    vehicleAttribution = if (showVehicleAttribution) {
+                        allTimeBest?.resolvedVehicleDisplayName(vehicleNamesById)
+                    } else {
+                        null
+                    },
                     onHoldReset = { onRequestResetMetric(metric) }
                 )
 
@@ -551,6 +584,7 @@ private fun HoldToResetRow(
     hasRecord: Boolean,
     useMetricUnits: Boolean,
     showTrapSpeed: Boolean,
+    vehicleAttribution: String?,
     onHoldReset: () -> Unit
 ) {
     val colors = RadarTheme.colors
@@ -625,6 +659,16 @@ private fun HoldToResetRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (trap != null) colors.accent.copy(alpha = 0.85f) else colors.textMuted,
                         maxLines = 1
+                    )
+                }
+                if (!vehicleAttribution.isNullOrBlank()) {
+                    Text(
+                        text = vehicleAttribution,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("perf_metric_vehicle_${metric.name.lowercase(Locale.US)}")
                     )
                 }
             }
@@ -721,7 +765,9 @@ internal fun CollapsibleRecentRunsCard(
     runs: List<PerformanceRunRecord>,
     useMetricUnits: Boolean,
     expanded: Boolean,
-    onToggleExpanded: () -> Unit
+    onToggleExpanded: () -> Unit,
+    showVehicleAttribution: Boolean = false,
+    vehicleNamesById: Map<String, String> = emptyMap()
 ) {
     val colors = RadarTheme.colors
     Card(
@@ -809,7 +855,15 @@ internal fun CollapsibleRecentRunsCard(
                         }
                     } else {
                         runs.take(20).forEach { run ->
-                            RecentPerformanceRunRow(run = run, useMetricUnits = useMetricUnits)
+                            RecentPerformanceRunRow(
+                                run = run,
+                                useMetricUnits = useMetricUnits,
+                                vehicleLabel = if (showVehicleAttribution) {
+                                    run.resolvedVehicleDisplayName(vehicleNamesById)
+                                } else {
+                                    null
+                                }
+                            )
                         }
                     }
                 }
@@ -821,10 +875,20 @@ internal fun CollapsibleRecentRunsCard(
 @Composable
 private fun RecentPerformanceRunRow(
     run: PerformanceRunRecord,
-    useMetricUnits: Boolean
+    useMetricUnits: Boolean,
+    vehicleLabel: String? = null
 ) {
     val colors = RadarTheme.colors
     val dateFmt = remember { SimpleDateFormat("MMM d • h:mm a", Locale.getDefault()) }
+    val subtitle = buildString {
+        if (!vehicleLabel.isNullOrBlank()) {
+            append(vehicleLabel)
+            append(" • ")
+        }
+        append(dateFmt.format(Date(run.recordedAtMs)))
+        append(" • Peak ")
+        append(run.formattedPeakSpeed(useMetricUnits))
+    }
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = colors.cardElevated,
@@ -851,7 +915,7 @@ private fun RecentPerformanceRunRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${dateFmt.format(Date(run.recordedAtMs))} • Peak ${run.formattedPeakSpeed(useMetricUnits)}",
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                     maxLines = 1,

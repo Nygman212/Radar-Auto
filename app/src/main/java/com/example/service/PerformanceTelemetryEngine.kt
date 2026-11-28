@@ -14,12 +14,12 @@ import kotlin.math.roundToInt
  *
  * Measures with linear timestamp interpolation at threshold crossings and trapezoidal
  * speed-to-distance integration:
- * - Standing Acceleration:
+ * - Standing Acceleration (recorded simultaneously in both unit systems):
  *   - Imperial: 0–30, 0–40, 0–55, 0–60, 0–75, 0–80, 0–100 mph
  *   - Metric:   0–50, 0–65, 0–90, 0–100, 0–120, 0–130, 0–160 km/h
- * - Rolling / Mid-Range:
+ * - Rolling / Mid-Range (recorded simultaneously in both unit systems):
  *   - Imperial: 5–60, 15–35, 20–40, 20–50, 30–60, 40–70 mph
- *   - Metric:   8–100, 25–55, 30–65, 30–80, 50–100, 65–115 km/h
+ *   - Metric:   10–100, 25–55, 30–65, 30–80, 50–100, 65–115 km/h
  * - Distance Runs (elapsed time + trap speed; strictly excludes 1,000 m and 2,500 m):
  *   - Imperial: 1/8 Mile (201.168 m), 1/4 Mile (402.336 m), 500 m
  *   - Metric:   200 m, 400 m, 500 m
@@ -39,7 +39,15 @@ class PerformanceTelemetryEngine {
         private const val MIN_VALID_DISTANCE_RUN_SEC: Double = 3.5
         private const val MAX_SAMPLE_GAP_SEC: Double = 3.0
         private const val ROLLING_HYSTERESIS_MPH: Double = 2.0
-        private const val MAX_RECENT_RUNS: Int = 60
+        private const val MAX_RECENT_RUNS: Int = 120
+        private const val MAX_RETAINED_RUNS: Int = 2_000
+
+        private val ALL_STANDING_METRICS: List<PerformanceMetricType> =
+            PerformanceMetricType.entries.filter { it.category == PerformanceBenchmarkCategory.STANDING }
+        private val ALL_DISTANCE_METRICS: List<PerformanceMetricType> =
+            PerformanceMetricType.entries.filter { it.category == PerformanceBenchmarkCategory.DISTANCE }
+        private val ALL_ROLLING_METRICS: List<PerformanceMetricType> =
+            PerformanceMetricType.entries.filter { it.category == PerformanceBenchmarkCategory.ROLLING }
     }
 
     private var useMetricUnits: Boolean = false
@@ -59,6 +67,11 @@ class PerformanceTelemetryEngine {
 
     private val allTimeBests = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
     private val tripBests = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
+    private val perVehicleAllTimeBests =
+        mutableMapOf<String, MutableMap<PerformanceMetricType, PerformanceRunRecord>>()
+    private val perVehicleTripBests =
+        mutableMapOf<String, MutableMap<PerformanceMetricType, PerformanceRunRecord>>()
+    private val allHistoryRuns = mutableListOf<PerformanceRunRecord>()
     private val recentRuns = ArrayDeque<PerformanceRunRecord>()
     private var currentTripSessionId: String = ""
     private var isHoldingLastTrip: Boolean = false
@@ -67,8 +80,8 @@ class PerformanceTelemetryEngine {
     fun setUseMetricUnits(metric: Boolean) {
         if (useMetricUnits == metric) return
         useMetricUnits = metric
-        // Clear any in-flight opposite-unit rolling timers cleanly on unit switch
-        rollingStartTimesMs.keys.removeAll { !it.matchesUnits(metric) }
+        // Both Imperial and Metric benchmarks track continuously in the background;
+        // do not cancel in-flight rolling timers when preferred display units change.
     }
 
     fun seedPersistedRuns(
@@ -77,15 +90,36 @@ class PerformanceTelemetryEngine {
         holdAsLastTrip: Boolean = false
     ) {
         allTimeBests.clear()
+        perVehicleAllTimeBests.clear()
+        allHistoryRuns.clear()
         recentRuns.clear()
-        val sorted = runs.sortedByDescending { it.recordedAtMs }
+
+        val sorted = runs
+            .map { run ->
+                val (resolvedId, resolvedName) = PerformanceRunRecord.resolveTag(run.vehicleId, run.vehicleName)
+                if (resolvedId == run.vehicleId && resolvedName == run.vehicleName) {
+                    run
+                } else {
+                    run.copy(vehicleId = resolvedId, vehicleName = resolvedName)
+                }
+            }
+            .sortedByDescending { it.recordedAtMs }
+
         for (run in sorted) {
+            if (allHistoryRuns.size < MAX_RETAINED_RUNS) {
+                allHistoryRuns.add(run)
+            }
             if (recentRuns.size < MAX_RECENT_RUNS) {
                 recentRuns.addLast(run)
             }
             val existing = allTimeBests[run.metricType]
             if (existing == null || run.value < existing.value) {
                 allTimeBests[run.metricType] = run
+            }
+            val vehicleMap = perVehicleAllTimeBests.getOrPut(run.vehicleId) { mutableMapOf() }
+            val existingVehicleBest = vehicleMap[run.metricType]
+            if (existingVehicleBest == null || run.value < existingVehicleBest.value) {
+                vehicleMap[run.metricType] = run
             }
         }
 
@@ -95,11 +129,17 @@ class PerformanceTelemetryEngine {
             ?: sorted.firstOrNull { it.tripSessionId.isNotBlank() }?.tripSessionId
         if (holdAsLastTrip && !resolvedSessionId.isNullOrBlank()) {
             tripBests.clear()
+            perVehicleTripBests.clear()
             for (run in sorted) {
                 if (run.tripSessionId == resolvedSessionId) {
                     val existing = tripBests[run.metricType]
                     if (existing == null || run.value < existing.value) {
                         tripBests[run.metricType] = run
+                    }
+                    val vehicleTripMap = perVehicleTripBests.getOrPut(run.vehicleId) { mutableMapOf() }
+                    val existingVehTrip = vehicleTripMap[run.metricType]
+                    if (existingVehTrip == null || run.value < existingVehTrip.value) {
+                        vehicleTripMap[run.metricType] = run
                     }
                 }
             }
@@ -133,6 +173,7 @@ class PerformanceTelemetryEngine {
 
     fun startNewTrip(newSessionId: String = "") {
         tripBests.clear()
+        perVehicleTripBests.clear()
         currentTripSessionId = newSessionId
         isHoldingLastTrip = false
         pendingResetOnNextTrip = false
@@ -141,13 +182,61 @@ class PerformanceTelemetryEngine {
 
     /**
      * Resets an individual benchmark's All-Time Best, Current Trip Best, and matching run history.
+     *
+     * When [vehicleId] is provided, clears ONLY that vehicle's records for [metricType] and
+     * immediately recalculates aggregate All-Time / Trip bests from remaining vehicles.
+     * When [vehicleId] is null, clears [metricType] across all vehicles.
      */
-    fun resetMetric(metricType: PerformanceMetricType) {
-        allTimeBests.remove(metricType)
-        tripBests.remove(metricType)
-        recentRuns.removeAll { it.metricType == metricType }
-        recordedLaunchMetrics.remove(metricType)
-        rollingStartTimesMs.remove(metricType)
+    fun resetMetric(metricType: PerformanceMetricType, vehicleId: String? = null) {
+        if (vehicleId == null) {
+            allTimeBests.remove(metricType)
+            tripBests.remove(metricType)
+            perVehicleAllTimeBests.values.forEach { it.remove(metricType) }
+            perVehicleAllTimeBests.entries.removeAll { it.value.isEmpty() }
+            perVehicleTripBests.values.forEach { it.remove(metricType) }
+            perVehicleTripBests.entries.removeAll { it.value.isEmpty() }
+            allHistoryRuns.removeAll { it.metricType == metricType }
+            recentRuns.removeAll { it.metricType == metricType }
+            recordedLaunchMetrics.remove(metricType)
+            rollingStartTimesMs.remove(metricType)
+        } else {
+            val (normalizedId, _) = PerformanceRunRecord.resolveTag(vehicleId, null)
+            perVehicleAllTimeBests[normalizedId]?.remove(metricType)
+            if (perVehicleAllTimeBests[normalizedId]?.isEmpty() == true) {
+                perVehicleAllTimeBests.remove(normalizedId)
+            }
+            perVehicleTripBests[normalizedId]?.remove(metricType)
+            if (perVehicleTripBests[normalizedId]?.isEmpty() == true) {
+                perVehicleTripBests.remove(normalizedId)
+            }
+            allHistoryRuns.removeAll { it.metricType == metricType && it.vehicleId == normalizedId }
+            recentRuns.removeAll { it.metricType == metricType && it.vehicleId == normalizedId }
+            recomputeAggregateBestForMetric(metricType)
+        }
+        if (tripBests.isEmpty()) {
+            isHoldingLastTrip = false
+            pendingResetOnNextTrip = false
+        }
+    }
+
+    /**
+     * Clears all stored records, all-time bests, and trip bests for the given [vehicleIds],
+     * preserving all other vehicles and recalculating aggregate leaderboards cleanly.
+     */
+    fun clearRecordsForVehicles(vehicleIds: Set<String>) {
+        if (vehicleIds.isEmpty()) return
+        val normalizedIds = vehicleIds.map { PerformanceRunRecord.resolveTag(it, null).first }.toSet()
+        normalizedIds.forEach { id ->
+            perVehicleAllTimeBests.remove(id)
+            perVehicleTripBests.remove(id)
+        }
+        allHistoryRuns.removeAll { it.vehicleId in normalizedIds }
+        recentRuns.clear()
+        for (run in allHistoryRuns) {
+            if (recentRuns.size >= MAX_RECENT_RUNS) break
+            recentRuns.addLast(run)
+        }
+        rebuildAggregateBestsFromPerVehicle()
         if (tripBests.isEmpty()) {
             isHoldingLastTrip = false
             pendingResetOnNextTrip = false
@@ -157,11 +246,55 @@ class PerformanceTelemetryEngine {
     fun clearAllRecords() {
         allTimeBests.clear()
         tripBests.clear()
+        perVehicleAllTimeBests.clear()
+        perVehicleTripBests.clear()
+        allHistoryRuns.clear()
         recentRuns.clear()
         currentTripSessionId = ""
         isHoldingLastTrip = false
         pendingResetOnNextTrip = false
         resetActiveTrackers()
+    }
+
+    private fun recomputeAggregateBestForMetric(metricType: PerformanceMetricType) {
+        val nextAllTime = perVehicleAllTimeBests.values
+            .mapNotNull { it[metricType] }
+            .minByOrNull { it.value }
+        if (nextAllTime != null) {
+            allTimeBests[metricType] = nextAllTime
+        } else {
+            allTimeBests.remove(metricType)
+        }
+
+        val nextTrip = perVehicleTripBests.values
+            .mapNotNull { it[metricType] }
+            .minByOrNull { it.value }
+        if (nextTrip != null) {
+            tripBests[metricType] = nextTrip
+        } else {
+            tripBests.remove(metricType)
+        }
+    }
+
+    private fun rebuildAggregateBestsFromPerVehicle() {
+        allTimeBests.clear()
+        for (vehicleMap in perVehicleAllTimeBests.values) {
+            for ((metric, rec) in vehicleMap) {
+                val existing = allTimeBests[metric]
+                if (existing == null || rec.value < existing.value) {
+                    allTimeBests[metric] = rec
+                }
+            }
+        }
+        tripBests.clear()
+        for (vehicleMap in perVehicleTripBests.values) {
+            for ((metric, rec) in vehicleMap) {
+                val existing = tripBests[metric]
+                if (existing == null || rec.value < existing.value) {
+                    tripBests[metric] = rec
+                }
+            }
+        }
     }
 
     private fun resetActiveTrackers() {
@@ -182,9 +315,12 @@ class PerformanceTelemetryEngine {
         speedMph: Double,
         timestampMs: Long,
         tripSessionId: String = "",
-        useMetricUnits: Boolean = this.useMetricUnits
+        useMetricUnits: Boolean = this.useMetricUnits,
+        vehicleId: String = PerformanceRunRecord.UNASSIGNED_VEHICLE_ID,
+        vehicleName: String = PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
     ): Pair<List<PerformanceRunRecord>, PerformanceSummaryState> {
         setUseMetricUnits(useMetricUnits)
+        val (resolvedVehicleId, resolvedVehicleName) = PerformanceRunRecord.resolveTag(vehicleId, vehicleName)
         val cleanSpeed = speedMph.coerceIn(0.0, 240.0)
         val newRecords = mutableListOf<PerformanceRunRecord>()
 
@@ -220,15 +356,6 @@ class PerformanceTelemetryEngine {
             recordedLaunchMetrics.clear()
             rollingStartTimesMs.clear()
         } else {
-            val activeStanding = PerformanceMetricType.forCategoryAndUnits(
-                PerformanceBenchmarkCategory.STANDING,
-                this.useMetricUnits
-            )
-            val activeDistances = PerformanceMetricType.forCategoryAndUnits(
-                PerformanceBenchmarkCategory.DISTANCE,
-                this.useMetricUnits
-            )
-
             if (launchArmed && !launchActive && cleanSpeed >= LAUNCH_START_MPH) {
                 launchArmed = false
                 launchActive = true
@@ -251,8 +378,8 @@ class PerformanceTelemetryEngine {
                     launchDistanceMeters += stepMeters
                     if (cleanSpeed > launchPeakSpeedMph) launchPeakSpeedMph = cleanSpeed
 
-                    // Standing speed benchmarks (0-55/60/75/80/100 mph or 0-90/100/120/130/160 km/h)
-                    for (metric in activeStanding) {
+                    // Dual-unit standing speed benchmarks (Imperial mph + rounded Metric km/h simultaneously)
+                    for (metric in ALL_STANDING_METRICS) {
                         if (metric !in recordedLaunchMetrics &&
                             pSpeed < metric.targetSpeedMph &&
                             cleanSpeed >= metric.targetSpeedMph
@@ -275,15 +402,17 @@ class PerformanceTelemetryEngine {
                                         endSpeed = metric.targetSpeedMph,
                                         peakSpeed = launchPeakSpeedMph,
                                         timestampMs = hitMs,
-                                        tripSessionId = tripSessionId
+                                        tripSessionId = tripSessionId,
+                                        vehicleId = resolvedVehicleId,
+                                        vehicleName = resolvedVehicleName
                                     )
                                 )
                             }
                         }
                     }
 
-                    // Distance benchmarks (1/8 mi / 200 m, 1/4 mi / 400 m, 500 m — elapsed + trap speed)
-                    for (metric in activeDistances) {
+                    // Dual-unit distance benchmarks (1/8 mi, 200 m, 1/4 mi, 400 m, 500 m simultaneously)
+                    for (metric in ALL_DISTANCE_METRICS) {
                         val targetMeters = metric.targetDistanceMeters
                         if (targetMeters <= 0.0 || targetMeters > MAX_DISTANCE_RUN_METERS) continue
                         if (metric !in recordedLaunchMetrics &&
@@ -305,15 +434,17 @@ class PerformanceTelemetryEngine {
                                         endSpeed = trapSpeedMph,
                                         peakSpeed = maxOf(launchPeakSpeedMph, trapSpeedMph),
                                         timestampMs = hitMs,
-                                        tripSessionId = tripSessionId
+                                        tripSessionId = tripSessionId,
+                                        vehicleId = resolvedVehicleId,
+                                        vehicleName = resolvedVehicleName
                                     )
                                 )
                             }
                         }
                     }
 
-                    val allStandingDone = activeStanding.all { it in recordedLaunchMetrics }
-                    val allDistancesDone = activeDistances.all { it in recordedLaunchMetrics }
+                    val allStandingDone = ALL_STANDING_METRICS.all { it in recordedLaunchMetrics }
+                    val allDistancesDone = ALL_DISTANCE_METRICS.all { it in recordedLaunchMetrics }
                     if ((allStandingDone && allDistancesDone) ||
                         (allDistancesDone && launchDistanceMeters >= MAX_DISTANCE_RUN_METERS + 50.0)
                     ) {
@@ -322,12 +453,8 @@ class PerformanceTelemetryEngine {
                 }
             }
 
-            // ── 2. Rolling / Mid-Range Pulls (speed threshold crossing) ──
-            val activeRolling = PerformanceMetricType.forCategoryAndUnits(
-                PerformanceBenchmarkCategory.ROLLING,
-                this.useMetricUnits
-            )
-            for (metric in activeRolling) {
+            // ── 2. Dual-Unit Rolling / Mid-Range Pulls (Imperial mph + rounded Metric km/h simultaneously) ──
+            for (metric in ALL_ROLLING_METRICS) {
                 val startTarget = metric.startSpeedMph
                 val endTarget = metric.targetSpeedMph
                 val hysteresisFloor = (startTarget - ROLLING_HYSTERESIS_MPH).coerceAtLeast(1.0)
@@ -369,7 +496,9 @@ class PerformanceTelemetryEngine {
                                 endSpeed = endTarget,
                                 peakSpeed = cleanSpeed,
                                 timestampMs = hitMs,
-                                tripSessionId = tripSessionId
+                                tripSessionId = tripSessionId,
+                                vehicleId = resolvedVehicleId,
+                                vehicleName = resolvedVehicleName
                             )
                         )
                     }
@@ -401,7 +530,9 @@ class PerformanceTelemetryEngine {
         endSpeed: Double,
         peakSpeed: Double,
         timestampMs: Long,
-        tripSessionId: String
+        tripSessionId: String,
+        vehicleId: String,
+        vehicleName: String
     ): PerformanceRunRecord {
         val rec = PerformanceRunRecord(
             id = "perf_${metricType.name}_${UUID.randomUUID()}",
@@ -411,21 +542,39 @@ class PerformanceTelemetryEngine {
             endSpeedMph = endSpeed,
             peakSpeedMph = peakSpeed,
             recordedAtMs = timestampMs,
-            tripSessionId = tripSessionId
+            tripSessionId = tripSessionId,
+            vehicleId = vehicleId,
+            vehicleName = vehicleName
         )
         val bestAll = allTimeBests[metricType]
         if (bestAll == null || rec.value < bestAll.value) {
             allTimeBests[metricType] = rec
         }
+        val vehAllMap = perVehicleAllTimeBests.getOrPut(vehicleId) { mutableMapOf() }
+        val vehBestAll = vehAllMap[metricType]
+        if (vehBestAll == null || rec.value < vehBestAll.value) {
+            vehAllMap[metricType] = rec
+        }
+
         val bestTrip = tripBests[metricType]
         if (bestTrip == null || rec.value < bestTrip.value) {
             tripBests[metricType] = rec
         }
+        val vehTripMap = perVehicleTripBests.getOrPut(vehicleId) { mutableMapOf() }
+        val vehBestTrip = vehTripMap[metricType]
+        if (vehBestTrip == null || rec.value < vehBestTrip.value) {
+            vehTripMap[metricType] = rec
+        }
+
         if (tripSessionId.isNotBlank()) {
             currentTripSessionId = tripSessionId
         }
         isHoldingLastTrip = false
         pendingResetOnNextTrip = false
+        allHistoryRuns.add(0, rec)
+        while (allHistoryRuns.size > MAX_RETAINED_RUNS) {
+            allHistoryRuns.removeAt(allHistoryRuns.lastIndex)
+        }
         recentRuns.addFirst(rec)
         while (recentRuns.size > MAX_RECENT_RUNS) {
             recentRuns.removeLast()
@@ -433,13 +582,13 @@ class PerformanceTelemetryEngine {
         return rec
     }
 
-    fun buildSummary(): PerformanceSummaryState {
-        val activeRollMetric = rollingStartTimesMs.entries
-            .maxByOrNull { it.key.targetSpeedMph }
-            ?.key
-        val status = when {
+    private fun buildStatusForUnits(metricUnits: Boolean): String {
+        val activeRollMetric = rollingStartTimesMs.keys
+            .filter { it.matchesUnits(metricUnits) }
+            .maxByOrNull { it.targetSpeedMph }
+        return when {
             launchActive -> {
-                val distLabel = if (useMetricUnits) {
+                val distLabel = if (metricUnits) {
                     "${launchDistanceMeters.roundToInt()} m"
                 } else {
                     "${(launchDistanceMeters * METERS_TO_FEET).roundToInt()} ft"
@@ -447,7 +596,7 @@ class PerformanceTelemetryEngine {
                 "Timing Standing / Distance Launch ($distLabel)..."
             }
             launchArmed -> {
-                if (useMetricUnits) {
+                if (metricUnits) {
                     "Launch Armed (0 km/h — Accelerate to Time)"
                 } else {
                     "Launch Armed (0 mph — Accelerate to Time)"
@@ -455,17 +604,27 @@ class PerformanceTelemetryEngine {
             }
             activeRollMetric != null -> "Timing ${activeRollMetric.label} Rolling Pull..."
             isHoldingLastTrip && tripBests.isNotEmpty() -> "Showing Last Trip Results — Resets on Next Trip"
-            useMetricUnits -> "Ready — Stop for 0–100 / 400 m / 500 m or Roll Mid-Range"
+            metricUnits -> "Ready — Stop for 0–100 / 400 m / 500 m or Roll Mid-Range"
             else -> "Ready — Stop for 0–60 / 1/4 Mi / 500 m or Roll Mid-Range"
         }
+    }
+
+    fun buildSummary(): PerformanceSummaryState {
+        val statusImperial = buildStatusForUnits(metricUnits = false)
+        val statusMetric = buildStatusForUnits(metricUnits = true)
         return PerformanceSummaryState(
             allTimeBests = allTimeBests.toMap(),
             tripBests = tripBests.toMap(),
             recentRuns = recentRuns.toList(),
-            liveRunStatus = status,
+            liveRunStatus = if (useMetricUnits) statusMetric else statusImperial,
             isLaunchArmed = launchArmed || launchActive,
             tripSessionId = currentTripSessionId,
-            isHoldingLastTrip = isHoldingLastTrip && tripBests.isNotEmpty()
+            isHoldingLastTrip = isHoldingLastTrip && tripBests.isNotEmpty(),
+            liveRunStatusImperial = statusImperial,
+            liveRunStatusMetric = statusMetric,
+            perVehicleAllTimeBests = perVehicleAllTimeBests.mapValues { it.value.toMap() },
+            perVehicleTripBests = perVehicleTripBests.mapValues { it.value.toMap() },
+            allRuns = allHistoryRuns.toList()
         )
     }
 }

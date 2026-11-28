@@ -458,7 +458,8 @@ data class GpsLossMuteZoneEntity(
     tableName = "performance_runs",
     indices = [
         Index(value = ["metricType", "value"]),
-        Index(value = ["recordedAtMs"])
+        Index(value = ["recordedAtMs"]),
+        Index(value = ["vehicleId", "metricType", "value"])
     ]
 )
 data class PerformanceRunEntity(
@@ -469,10 +470,16 @@ data class PerformanceRunEntity(
     val endSpeedMph: Double,
     val peakSpeedMph: Double,
     val recordedAtMs: Long = System.currentTimeMillis(),
-    val tripSessionId: String = ""
+    val tripSessionId: String = "",
+    val vehicleId: String = com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_ID,
+    val vehicleName: String = com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
 ) {
     fun toModel(): com.example.state.PerformanceRunRecord? {
         val type = com.example.state.PerformanceMetricType.fromPersistedName(metricType) ?: return null
+        val (resolvedId, resolvedName) = com.example.state.PerformanceRunRecord.resolveTag(
+            vehicleId = vehicleId,
+            vehicleName = vehicleName
+        )
         return com.example.state.PerformanceRunRecord(
             id = id,
             metricType = type,
@@ -481,21 +488,31 @@ data class PerformanceRunEntity(
             endSpeedMph = endSpeedMph,
             peakSpeedMph = peakSpeedMph,
             recordedAtMs = recordedAtMs,
-            tripSessionId = tripSessionId
+            tripSessionId = tripSessionId,
+            vehicleId = resolvedId,
+            vehicleName = resolvedName
         )
     }
 
     companion object {
-        fun fromModel(record: com.example.state.PerformanceRunRecord): PerformanceRunEntity = PerformanceRunEntity(
-            id = record.id,
-            metricType = record.metricType.name,
-            value = record.value,
-            startSpeedMph = record.startSpeedMph,
-            endSpeedMph = record.endSpeedMph,
-            peakSpeedMph = record.peakSpeedMph,
-            recordedAtMs = record.recordedAtMs,
-            tripSessionId = record.tripSessionId
-        )
+        fun fromModel(record: com.example.state.PerformanceRunRecord): PerformanceRunEntity {
+            val (resolvedId, resolvedName) = com.example.state.PerformanceRunRecord.resolveTag(
+                vehicleId = record.vehicleId,
+                vehicleName = record.vehicleName
+            )
+            return PerformanceRunEntity(
+                id = record.id,
+                metricType = record.metricType.name,
+                value = record.value,
+                startSpeedMph = record.startSpeedMph,
+                endSpeedMph = record.endSpeedMph,
+                peakSpeedMph = record.peakSpeedMph,
+                recordedAtMs = record.recordedAtMs,
+                tripSessionId = record.tripSessionId,
+                vehicleId = resolvedId,
+                vehicleName = resolvedName
+            )
+        }
     }
 }
 

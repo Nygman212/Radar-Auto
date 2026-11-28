@@ -126,7 +126,7 @@ import com.example.ui.theme.resolveDarkTheme
  * Secondary tools (AI Co-Pilot & BLE Diagnostics) open cleanly as sub-routes and unwind automatically
  * whenever any primary tab is selected.
  */
-private enum class HudTab(
+internal enum class HudTab(
     val route: String,
     val labelRes: Int,
     val selectedIcon: ImageVector,
@@ -160,6 +160,13 @@ private enum class HudTab(
         selectedIcon = Icons.Filled.Speed,
         unselectedIcon = Icons.Outlined.Speed,
         testTag = "tab_performance"
+    ),
+    GARAGE(
+        route = ROUTE_GARAGE,
+        labelRes = R.string.nav_garage_short,
+        selectedIcon = Icons.Filled.Garage,
+        unselectedIcon = Icons.Outlined.Garage,
+        testTag = "tab_garage"
     ),
     DEVICES(
         route = "devices",
@@ -279,9 +286,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
         }
     }
     val openGarage: () -> Unit = {
-        navController.navigate(ROUTE_GARAGE) {
-            launchSingleTop = true
-        }
+        navigateToTab(navController, HudTab.GARAGE.route)
     }
 
     LaunchedEffect(commandFeedback?.id) {
@@ -322,8 +327,8 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
             listOf(HudTab.COCKPIT, HudTab.NAVIGATE, HudTab.HEATMAP, HudTab.SETTINGS)
         }
         val isMoreDestinationActive = currentRoute == HudTab.PERFORMANCE.route ||
+            currentRoute == HudTab.GARAGE.route ||
             currentRoute == HudTab.DEVICES.route ||
-            currentRoute == ROUTE_GARAGE ||
             currentRoute == ROUTE_COPILOT ||
             currentRoute == ROUTE_DIAGNOSTICS
 
@@ -337,14 +342,6 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     WindowInsetsSides.Top + WindowInsetsSides.Horizontal
                 }
             ),
-            floatingActionButton = {
-                if (showInstantMuteFab) {
-                    InstantMuteHudFab(
-                        remainingSeconds = instantMuteRemainingSec,
-                        onClick = { viewModel.toggleInstantMute60s() }
-                    )
-                }
-            },
             bottomBar = {
                 if (!isExpanded) {
                     Column(
@@ -486,32 +483,6 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 modifier = Modifier.testTag(tab.testTag)
                             )
                         }
-                        val garageSelected = currentRoute == ROUTE_GARAGE
-                        NavigationRailItem(
-                            selected = garageSelected,
-                            onClick = { openGarage() },
-                            icon = {
-                                Icon(
-                                    imageVector = if (garageSelected) Icons.Filled.Garage else Icons.Outlined.Garage,
-                                    contentDescription = stringResource(R.string.nav_garage)
-                                )
-                            },
-                            label = {
-                                Text(
-                                    text = stringResource(R.string.nav_garage_short),
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            },
-                            colors = NavigationRailItemDefaults.colors(
-                                selectedIconColor = colors.onAccentContainer,
-                                selectedTextColor = colors.onAccentContainer,
-                                indicatorColor = colors.accentContainer,
-                                unselectedIconColor = colors.textSecondary,
-                                unselectedTextColor = colors.textSecondary
-                            ),
-                            modifier = Modifier.testTag("rail_garage")
-                        )
                         val copilotSelected = currentRoute == ROUTE_COPILOT
                         NavigationRailItem(
                             selected = copilotSelected,
@@ -600,8 +571,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                             isExpandedWidth = isExpanded,
                             onOpenDevicesTab = { navigateToTab(navController, HudTab.DEVICES.route) },
                             onOpenNavigateTab = { navigateToTab(navController, HudTab.NAVIGATE.route) },
-                            onOpenDiagnostics = openDiagnostics,
-                            onOpenCopilot = openCopilot
+                            onOpenDiagnostics = openDiagnostics
                         )
                     }
                     composable(HudTab.NAVIGATE.route) {
@@ -646,7 +616,6 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                         SettingsScreen(
                             viewModel = viewModel,
                             isExpandedWidth = isExpanded,
-                            onOpenGarage = openGarage,
                             onOpenDiagnostics = openDiagnostics,
                             onOpenCopilot = openCopilot
                         )
@@ -682,6 +651,17 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                             }
                         )
                     }
+                    }
+
+                    if (showInstantMuteFab) {
+                        InstantMuteHudFab(
+                            remainingSeconds = instantMuteRemainingSec,
+                            onClick = { viewModel.toggleInstantMute60s() },
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(start = 16.dp, bottom = 16.dp)
+                                .zIndex(2f)
+                        )
                     }
                 }
             }
@@ -754,20 +734,20 @@ private fun CompactMoreToolsSheet(
             )
 
             CompactMoreMenuRow(
-                icon = Icons.Filled.Garage,
-                title = stringResource(R.string.nav_garage),
-                subtitle = stringResource(R.string.more_menu_garage_desc),
-                selected = currentRoute == ROUTE_GARAGE,
-                onClick = onSelectGarage,
-                testTag = "more_sheet_garage"
-            )
-            CompactMoreMenuRow(
                 icon = Icons.Filled.Speed,
                 title = stringResource(R.string.nav_performance),
                 subtitle = stringResource(R.string.more_menu_perf_desc),
                 selected = currentRoute == HudTab.PERFORMANCE.route,
                 onClick = onSelectPerformance,
                 testTag = "more_sheet_perf"
+            )
+            CompactMoreMenuRow(
+                icon = Icons.Filled.Garage,
+                title = stringResource(R.string.nav_garage),
+                subtitle = stringResource(R.string.more_menu_garage_desc),
+                selected = currentRoute == HudTab.GARAGE.route,
+                onClick = onSelectGarage,
+                testTag = "more_sheet_garage"
             )
             CompactMoreMenuRow(
                 icon = Icons.Filled.Bluetooth,
@@ -863,11 +843,9 @@ private fun CompactMoreMenuRow(
 internal fun navigateToTab(navController: NavHostController, route: String) {
     runCatching {
         val current = navController.currentDestination?.route
-        // Always unwind nested sub-routes (Garage, Diagnostics, Co-Pilot) so selecting Settings or
-        // any tab lands directly on that tab's root screen.
-        if (current == ROUTE_GARAGE) {
-            navController.popBackStack(ROUTE_GARAGE, inclusive = true)
-        } else if (current == ROUTE_DIAGNOSTICS) {
+        // Always unwind nested sub-routes (Diagnostics, Co-Pilot) so selecting any primary tab
+        // lands directly on that tab's root screen.
+        if (current == ROUTE_DIAGNOSTICS) {
             navController.popBackStack(ROUTE_DIAGNOSTICS, inclusive = true)
         } else if (current == ROUTE_COPILOT) {
             navController.popBackStack(ROUTE_COPILOT, inclusive = true)

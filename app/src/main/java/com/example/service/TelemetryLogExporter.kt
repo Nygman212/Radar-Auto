@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
 import com.example.state.TelemetryTripMode
+import com.example.state.TripSummary
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -220,6 +221,180 @@ object TelemetryLogExporter {
         stream.use { output ->
             output.write(content.toByteArray(Charsets.UTF_8))
             output.flush()
+        }
+    }
+
+    fun buildTripExportFilename(
+        trip: TripSummary,
+        format: TelemetryExportFormat
+    ): String {
+        val stamp = FILE_TS_FORMATTER.format(Instant.ofEpochMilli(trip.endedAtMs.coerceAtLeast(0L)))
+        val vehicleSlug = trip.displayVehicleName
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(24)
+            .ifBlank { "trip" }
+        return "radarhud_trip_${vehicleSlug}_${stamp}.${format.extension}"
+    }
+
+    fun buildTripCsv(
+        trip: TripSummary,
+        generatedAtMs: Long = System.currentTimeMillis()
+    ): String {
+        fun escapeCsv(value: String): String {
+            val needsQuotes = value.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+            return if (needsQuotes) "\"${value.replace("\"", "\"\"")}\"" else value
+        }
+
+        val bandsSummary = trip.radarBandCounts.entries
+            .filter { it.value > 0 }
+            .sortedBy { it.key.ordinal }
+            .joinToString(";") { "${it.key.displayName}:${it.value}" }
+
+        val sb = StringBuilder(512)
+        sb.append("# RadarHUD Trip Summary Export\n")
+        sb.append("# generatedAtUtc=${formatIsoUtc(generatedAtMs)},schemaVersion=1\n")
+        sb.append(
+            "tripId,title,vehicleId,vehicleName,startedAtMs,startedAtUtc,endedAtMs,endedAtUtc," +
+                "durationSeconds,distanceMiles,distanceKm,averageSpeedMph,averageSpeedKmh," +
+                "maxSpeedMph,maxSpeedKmh,radarAlertsCount,speedTrapsCount,hazardAlertsCount," +
+                "totalAlerts,radarBandBreakdown,peakCombinedG,peakLateralG,peakAccelG,peakBrakeG," +
+                "elevationGainMeters,elevationLossMeters\n"
+        )
+        val distanceKm = trip.distanceMiles * 1.609344
+        val avgKmh = trip.averageSpeedMph * 1.609344
+        val maxKmh = trip.maxSpeedMph * 1.609344
+        val title = trip.destinationName?.takeIf { it.isNotBlank() } ?: "Cruise Session"
+
+        sb.append(escapeCsv(trip.id)).append(',')
+        sb.append(escapeCsv(title)).append(',')
+        sb.append(escapeCsv(trip.vehicleId.orEmpty())).append(',')
+        sb.append(escapeCsv(trip.displayVehicleName)).append(',')
+        sb.append(trip.startedAtMs).append(',')
+        sb.append(formatIsoUtc(trip.startedAtMs)).append(',')
+        sb.append(trip.endedAtMs).append(',')
+        sb.append(formatIsoUtc(trip.endedAtMs)).append(',')
+        sb.append(trip.durationSeconds).append(',')
+        sb.append(String.format(Locale.US, "%.3f", trip.distanceMiles)).append(',')
+        sb.append(String.format(Locale.US, "%.3f", distanceKm)).append(',')
+        sb.append(String.format(Locale.US, "%.2f", trip.averageSpeedMph)).append(',')
+        sb.append(String.format(Locale.US, "%.2f", avgKmh)).append(',')
+        sb.append(String.format(Locale.US, "%.2f", trip.maxSpeedMph)).append(',')
+        sb.append(String.format(Locale.US, "%.2f", maxKmh)).append(',')
+        sb.append(trip.radarAlertsCount).append(',')
+        sb.append(trip.speedTrapsCount).append(',')
+        sb.append(trip.hazardAlertsCount).append(',')
+        sb.append(trip.totalAlerts).append(',')
+        sb.append(escapeCsv(bandsSummary)).append(',')
+        sb.append(trip.peakCombinedG?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.3f", it) }.orEmpty()).append(',')
+        sb.append(trip.peakLateralG?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.3f", it) }.orEmpty()).append(',')
+        sb.append(trip.peakAccelG?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.3f", it) }.orEmpty()).append(',')
+        sb.append(trip.peakBrakeG?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.3f", it) }.orEmpty()).append(',')
+        sb.append(trip.elevationGainMeters?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.1f", it) }.orEmpty()).append(',')
+        sb.append(trip.elevationLossMeters?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.1f", it) }.orEmpty()).append('\n')
+        return sb.toString()
+    }
+
+    fun buildTripJson(
+        trip: TripSummary,
+        generatedAtMs: Long = System.currentTimeMillis()
+    ): String {
+        val bandObj = JSONObject()
+        trip.radarBandCounts.forEach { (band, count) ->
+            if (count > 0) bandObj.put(band.name, count)
+        }
+        val telemetryObj = JSONObject().apply {
+            put("peakCombinedG", trip.peakCombinedG?.takeIf { it.isFinite() } ?: JSONObject.NULL)
+            put("peakLateralG", trip.peakLateralG?.takeIf { it.isFinite() } ?: JSONObject.NULL)
+            put("peakAccelG", trip.peakAccelG?.takeIf { it.isFinite() } ?: JSONObject.NULL)
+            put("peakBrakeG", trip.peakBrakeG?.takeIf { it.isFinite() } ?: JSONObject.NULL)
+            put("elevationGainMeters", trip.elevationGainMeters?.takeIf { it.isFinite() } ?: JSONObject.NULL)
+            put("elevationLossMeters", trip.elevationLossMeters?.takeIf { it.isFinite() } ?: JSONObject.NULL)
+        }
+        val tripObj = JSONObject().apply {
+            put("id", trip.id)
+            put("title", trip.destinationName?.takeIf { it.isNotBlank() } ?: "Cruise Session")
+            put("vehicleId", trip.vehicleId ?: JSONObject.NULL)
+            put("vehicleName", trip.displayVehicleName)
+            put("startedAtMs", trip.startedAtMs)
+            put("startedAtUtc", formatIsoUtc(trip.startedAtMs))
+            put("endedAtMs", trip.endedAtMs)
+            put("endedAtUtc", formatIsoUtc(trip.endedAtMs))
+            put("durationSeconds", trip.durationSeconds)
+            put("durationMinutes", trip.durationMinutes)
+            put("distanceMiles", trip.distanceMiles)
+            put("distanceKm", trip.distanceMiles * 1.609344)
+            put("averageSpeedMph", trip.averageSpeedMph)
+            put("averageSpeedKmh", trip.averageSpeedMph * 1.609344)
+            put("maxSpeedMph", trip.maxSpeedMph)
+            put("maxSpeedKmh", trip.maxSpeedMph * 1.609344)
+            put(
+                "alerts",
+                JSONObject().apply {
+                    put("radarAlertsCount", trip.radarAlertsCount)
+                    put("speedTrapsCount", trip.speedTrapsCount)
+                    put("hazardAlertsCount", trip.hazardAlertsCount)
+                    put("totalAlerts", trip.totalAlerts)
+                    put("radarBandCounts", bandObj)
+                }
+            )
+            put("phase5Telemetry", telemetryObj)
+        }
+        return JSONObject().apply {
+            put("generator", "RadarHUD")
+            put("schemaVersion", 1)
+            put("generatedAtMs", generatedAtMs)
+            put("generatedAtUtc", formatIsoUtc(generatedAtMs))
+            put("trip", tripObj)
+        }.toString(2)
+    }
+
+    fun buildTripPayload(
+        trip: TripSummary,
+        format: TelemetryExportFormat,
+        generatedAtMs: Long = System.currentTimeMillis()
+    ): String = when (format) {
+        TelemetryExportFormat.CSV -> buildTripCsv(trip, generatedAtMs)
+        TelemetryExportFormat.JSON -> buildTripJson(trip, generatedAtMs)
+    }
+
+    fun writeTripCacheExportFile(
+        context: Context,
+        trip: TripSummary,
+        format: TelemetryExportFormat,
+        content: String
+    ): File {
+        val dir = File(context.cacheDir, EXPORTS_SUBDIR)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val file = File(dir, buildTripExportFilename(trip, format))
+        file.writeText(content, Charsets.UTF_8)
+        return file
+    }
+
+    fun buildTripShareIntent(
+        context: Context,
+        file: File,
+        trip: TripSummary,
+        format: TelemetryExportFormat
+    ): Intent {
+        val authority = "${context.packageName}.fileprovider"
+        val uri = FileProvider.getUriForFile(context, authority, file)
+        val title = trip.destinationName?.takeIf { it.isNotBlank() } ?: "Cruise Session"
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = format.mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(
+                Intent.EXTRA_SUBJECT,
+                "RadarHUD Trip ${format.label}: $title (${trip.displayVehicleName})"
+            )
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return Intent.createChooser(sendIntent, "Share RadarHUD Trip (${format.label})").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
 }

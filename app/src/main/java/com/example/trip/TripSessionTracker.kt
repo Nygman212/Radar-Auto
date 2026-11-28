@@ -289,7 +289,17 @@ class TripSessionTracker {
 
     fun finishSession(
         nowMs: Long = System.currentTimeMillis(),
-        forceSave: Boolean = false
+        forceSave: Boolean = false,
+        minDistanceMiles: Double? = null,
+        minDurationMinutes: Int? = null,
+        vehicleId: String? = null,
+        vehicleName: String? = null,
+        peakCombinedG: Double? = null,
+        peakLateralG: Double? = null,
+        peakAccelG: Double? = null,
+        peakBrakeG: Double? = null,
+        elevationGainMeters: Double? = null,
+        elevationLossMeters: Double? = null
     ): TripSummary? {
         if (!active) return null
         val snap = snapshot(nowMs)
@@ -297,9 +307,21 @@ class TripSessionTracker {
         lastLocation = null
 
         val durationMs = (nowMs - startedAtMs).coerceAtLeast(0L)
-        val hasMeaningfulData = snap.distanceMiles >= 0.02 || snap.totalAlerts > 0 || durationMs >= 10_000L
-        if (!forceSave && !hasMeaningfulData) {
-            return null
+        if (!forceSave) {
+            if (minDistanceMiles != null || minDurationMinutes != null) {
+                val requiredDistance = (minDistanceMiles ?: com.example.state.RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES.toDouble())
+                    .coerceAtLeast(0.0)
+                val requiredDurationMs = (minDurationMinutes ?: com.example.state.RadarHudSettings.DEFAULT_MIN_TRIP_DURATION_MINUTES)
+                    .coerceAtLeast(0) * 60_000L
+                if (snap.distanceMiles < requiredDistance || durationMs < requiredDurationMs) {
+                    return null
+                }
+            } else {
+                val hasMeaningfulData = snap.distanceMiles >= 0.02 || snap.totalAlerts > 0 || durationMs >= 10_000L
+                if (!hasMeaningfulData) {
+                    return null
+                }
+            }
         }
 
         return TripSummary(
@@ -316,7 +338,16 @@ class TripSessionTracker {
             completedRoutePoints = snap.completedRoutePoints,
             encounterPins = snap.encounterPins,
             originPoint = snap.completedRoutePoints.firstOrNull(),
-            destinationPoint = snap.completedRoutePoints.lastOrNull()
+            destinationPoint = snap.completedRoutePoints.lastOrNull(),
+            vehicleId = vehicleId?.trim()?.takeIf { it.isNotEmpty() },
+            vehicleName = vehicleName?.trim()?.takeIf { it.isNotEmpty() },
+            radarBandCounts = snap.radarBandCounts.filterValues { it > 0 },
+            peakCombinedG = peakCombinedG?.takeIf { it.isFinite() },
+            peakLateralG = peakLateralG?.takeIf { it.isFinite() },
+            peakAccelG = peakAccelG?.takeIf { it.isFinite() },
+            peakBrakeG = peakBrakeG?.takeIf { it.isFinite() },
+            elevationGainMeters = elevationGainMeters?.takeIf { it.isFinite() },
+            elevationLossMeters = elevationLossMeters?.takeIf { it.isFinite() }
         )
     }
 

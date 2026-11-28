@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
@@ -26,13 +25,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -41,10 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.state.RadarHudSettings
-import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -330,8 +324,17 @@ internal fun SettingsSmartProtectionSection(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings
 ) {
+    val colors = RadarTheme.colors
     val pollingMode by viewModel.pollingModeState.collectAsStateWithLifecycle()
     val avgZone by viewModel.averageSpeedZone.collectAsStateWithLifecycle()
+    val minDistMiles = settings.minTripDistanceMiles.coerceIn(
+        RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+        RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+    )
+    val minDurMinutes = settings.minTripDurationMinutes.coerceIn(
+        RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+        RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+    )
 
     CollapsibleSectionCard(
         title = "Smart Protection & Power",
@@ -364,6 +367,61 @@ internal fun SettingsSmartProtectionSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(adaptivePollingEnabled = it)) },
             testTag = "toggle_adaptive_polling"
         )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        Text(
+            text = stringResource(R.string.settings_micro_trip_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = colors.textPrimary,
+            modifier = Modifier.testTag("settings_micro_trip_header")
+        )
+        Text(
+            text = stringResource(R.string.settings_micro_trip_caption),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
+        SliderSettingRow(
+            title = stringResource(R.string.settings_min_trip_distance_title),
+            value = minDistMiles,
+            valueRange = RadarHudSettings.MIN_TRIP_DISTANCE_MILES..RadarHudSettings.MAX_TRIP_DISTANCE_MILES,
+            steps = 38,
+            valueFormatter = { miles ->
+                val snapped = (miles * 20f).roundToInt() / 20f
+                if (settings.useMetricUnits) {
+                    String.format(Locale.US, "%.2f km", snapped * 1.609344)
+                } else {
+                    String.format(Locale.US, "%.2f mi", snapped)
+                }
+            },
+            onValueCommitted = { raw ->
+                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(
+                    RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+                    RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+                )
+                viewModel.saveSettings(settings.copy(minTripDistanceMiles = snapped))
+            },
+            testTag = "slider_min_trip_distance"
+        )
+        SliderSettingRow(
+            title = stringResource(R.string.settings_min_trip_duration_title),
+            value = minDurMinutes.toFloat(),
+            valueRange = RadarHudSettings.MIN_TRIP_DURATION_MINUTES.toFloat()..RadarHudSettings.MAX_TRIP_DURATION_MINUTES.toFloat(),
+            steps = RadarHudSettings.MAX_TRIP_DURATION_MINUTES - RadarHudSettings.MIN_TRIP_DURATION_MINUTES - 1,
+            valueFormatter = { v ->
+                val mins = v.roundToInt()
+                if (mins <= 0) "Off" else "$mins min"
+            },
+            onValueCommitted = { raw ->
+                val mins = raw.roundToInt().coerceIn(
+                    RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+                    RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+                )
+                viewModel.saveSettings(settings.copy(minTripDurationMinutes = mins))
+            },
+            testTag = "slider_min_trip_duration"
+        )
+
         Spacer(modifier = Modifier.height(4.dp))
         FilledTonalButton(
             onClick = { viewModel.toggleAverageSpeedZoneSimulator() },
@@ -380,143 +438,6 @@ internal fun SettingsSmartProtectionSection(
                     else R.string.simulate_avg_speed_zone
                 )
             )
-        }
-    }
-}
-
-/**
- * Trip History & Activity Log settings section.
- * Collects [RadarHudViewModel.tripHistory] and [RadarHudViewModel.activityLog] locally so live
- * telemetry log writes never recompose the parent Settings screen.
- */
-@Composable
-internal fun SettingsHistoryAndLogsSection(viewModel: RadarHudViewModel) {
-    val colors = RadarTheme.colors
-    val trips by viewModel.tripHistory.collectAsStateWithLifecycle()
-    val logs by viewModel.activityLog.collectAsStateWithLifecycle()
-    val dateFmt = remember { SimpleDateFormat("MMM d • h:mm a", Locale.getDefault()) }
-
-    CollapsibleSectionCard(
-        title = "Trip History & Activity Log",
-        subtitle = "${trips.size} saved trips • ${logs.size} recent events",
-        icon = Icons.Default.History,
-        testTag = "section_history_logs"
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Saved Trips (${trips.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = colors.textPrimary,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
-            )
-            if (trips.isNotEmpty()) {
-                TextButton(
-                    onClick = { viewModel.clearTripHistory() },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("clear_trips_button")
-                ) {
-                    Text(
-                        text = "Clear Trips",
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-        }
-        if (trips.isEmpty()) {
-            Text(
-                text = "No completed trips saved yet.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
-            )
-        } else {
-            trips.take(5).forEach { trip ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = colors.cardElevated,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = trip.destinationName ?: "Cruise Session",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.textPrimary
-                            )
-                            Text(
-                                text = dateFmt.format(Date(trip.endedAtMs)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary
-                            )
-                        }
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "%.1f mi • Avg %d mph (Max %d) • %d alerts",
-                                trip.distanceMiles,
-                                trip.averageSpeedMph.toInt(),
-                                trip.maxSpeedMph.toInt(),
-                                trip.totalAlerts
-                            ),
-                            fontFamily = MonoFontFamily,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.accent
-                        )
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-        Text(
-            text = "Recent Telemetry Events",
-            style = MaterialTheme.typography.titleSmall,
-            color = colors.textPrimary
-        )
-        if (logs.isEmpty()) {
-            Text(
-                text = "No telemetry events recorded yet.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
-            )
-        } else {
-            val recentLogs = logs.take(15)
-            recentLogs.forEachIndexed { index, entry ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    SolidStatusBadge(
-                        text = entry.tag,
-                        containerColor = if (entry.isWarning) colors.warningBg else colors.accentContainer,
-                        contentColor = if (entry.isWarning) colors.onWarning else colors.onAccentContainer
-                    )
-                    Text(
-                        text = entry.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                if (index < recentLogs.lastIndex) {
-                    HorizontalDivider(thickness = 1.dp, color = colors.divider.copy(alpha = 0.6f))
-                }
-            }
         }
     }
 }

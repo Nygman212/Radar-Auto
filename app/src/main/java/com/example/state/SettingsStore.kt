@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -96,6 +97,12 @@ class SettingsStore(private val context: Context) {
         val G_FORCE_CAL_LONG_OFFSET = doublePreferencesKey("g_force_cal_long_offset")
         val TELEMETRY_TRIP_1_BUCKET_JSON = stringPreferencesKey("telemetry_trip_1_bucket_json")
         val TELEMETRY_TRIP_2_BUCKET_JSON = stringPreferencesKey("telemetry_trip_2_bucket_json")
+        val MIN_TRIP_DISTANCE_MILES = floatPreferencesKey("min_trip_distance_miles")
+        val MIN_TRIP_DURATION_MINUTES = intPreferencesKey("min_trip_duration_minutes")
+        val MAP_CACHE_API_CALLS_SAVED = longPreferencesKey("map_cache_api_calls_saved")
+        val MAP_CACHE_NETWORK_FETCHES = longPreferencesKey("map_cache_network_fetches")
+        val MAP_CACHE_ESTIMATED_BYTES_SAVED = longPreferencesKey("map_cache_estimated_bytes_saved")
+        val MAP_CACHE_AVG_TILE_BYTES = longPreferencesKey("map_cache_avg_tile_bytes")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -234,7 +241,19 @@ class SettingsStore(private val context: Context) {
             gForceCalibrationLatOffset = prefs[Keys.G_FORCE_CAL_LAT_OFFSET]
                 ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0,
             gForceCalibrationLongOffset = prefs[Keys.G_FORCE_CAL_LONG_OFFSET]
-                ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+                ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0,
+            minTripDistanceMiles = (prefs[Keys.MIN_TRIP_DISTANCE_MILES]
+                ?: RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES)
+                .coerceIn(
+                    RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+                    RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+                ),
+            minTripDurationMinutes = (prefs[Keys.MIN_TRIP_DURATION_MINUTES]
+                ?: RadarHudSettings.DEFAULT_MIN_TRIP_DURATION_MINUTES)
+                .coerceIn(
+                    RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+                    RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+                )
         )
     }
 
@@ -327,6 +346,14 @@ class SettingsStore(private val context: Context) {
                 .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
             prefs[Keys.G_FORCE_CAL_LONG_OFFSET] = settings.gForceCalibrationLongOffset
                 .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+            prefs[Keys.MIN_TRIP_DISTANCE_MILES] = settings.minTripDistanceMiles.coerceIn(
+                RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+                RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+            )
+            prefs[Keys.MIN_TRIP_DURATION_MINUTES] = settings.minTripDurationMinutes.coerceIn(
+                RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+                RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+            )
         }
         val normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
@@ -409,9 +436,16 @@ class SettingsStore(private val context: Context) {
     suspend fun pruneExpiredGuestProfiles(
         activeProfileId: String? = RadarAppState.activeVehicleProfile.value.id,
         nowMs: Long = System.currentTimeMillis()
-    ): Map<String, VehicleProfile> {
+    ): Map<String, VehicleProfile> =
+        pruneExpiredGuestProfilesWithRemovedIds(activeProfileId = activeProfileId, nowMs = nowMs).first
+
+    suspend fun pruneExpiredGuestProfilesWithRemovedIds(
+        activeProfileId: String? = RadarAppState.activeVehicleProfile.value.id,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<Map<String, VehicleProfile>, Set<String>> {
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
         var forgottenIds: Set<String> = emptySet()
+        var removedGuestIds: Set<String> = emptySet()
         context.radarSettingsDataStore.edit { prefs ->
             forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
             val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
@@ -420,6 +454,10 @@ class SettingsStore(private val context: Context) {
                 nowMs = nowMs,
                 activeProfileId = activeProfileId
             )
+            removedGuestIds = decoded.entries
+                .filter { (id, profile) -> profile.isRentalGuest && !pruned.containsKey(id) }
+                .map { it.key }
+                .toSet()
             updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
                 stored = pruned,
                 forgottenPresetIds = forgottenIds,
@@ -431,7 +469,7 @@ class SettingsStore(private val context: Context) {
             }
         }
         RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
-        return updatedMap
+        return updatedMap to removedGuestIds
     }
 
     suspend fun deleteVehicleProfile(
@@ -523,6 +561,34 @@ class SettingsStore(private val context: Context) {
     suspend fun saveActiveTelemetryGauge(gauge: ActiveTelemetryGauge) {
         context.radarSettingsDataStore.edit { prefs ->
             prefs[Keys.ACTIVE_TELEMETRY_GAUGE] = gauge.name
+        }
+    }
+
+    data class PersistedMapTileCacheCounters(
+        val apiCallsSaved: Long = 0L,
+        val networkFetches: Long = 0L,
+        val estimatedBytesSaved: Long = 0L,
+        val avgTileBytes: Long = com.example.service.MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES
+    )
+
+    suspend fun getMapTileCacheCounters(): PersistedMapTileCacheCounters {
+        val prefs = context.radarSettingsDataStore.data.first()
+        return PersistedMapTileCacheCounters(
+            apiCallsSaved = (prefs[Keys.MAP_CACHE_API_CALLS_SAVED] ?: 0L).coerceAtLeast(0L),
+            networkFetches = (prefs[Keys.MAP_CACHE_NETWORK_FETCHES] ?: 0L).coerceAtLeast(0L),
+            estimatedBytesSaved = (prefs[Keys.MAP_CACHE_ESTIMATED_BYTES_SAVED] ?: 0L).coerceAtLeast(0L),
+            avgTileBytes = (prefs[Keys.MAP_CACHE_AVG_TILE_BYTES]
+                ?: com.example.service.MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES)
+                .coerceIn(4_096L, 250_000L)
+        )
+    }
+
+    suspend fun saveMapTileCacheCounters(counters: PersistedMapTileCacheCounters) {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.MAP_CACHE_API_CALLS_SAVED] = counters.apiCallsSaved.coerceAtLeast(0L)
+            prefs[Keys.MAP_CACHE_NETWORK_FETCHES] = counters.networkFetches.coerceAtLeast(0L)
+            prefs[Keys.MAP_CACHE_ESTIMATED_BYTES_SAVED] = counters.estimatedBytesSaved.coerceAtLeast(0L)
+            prefs[Keys.MAP_CACHE_AVG_TILE_BYTES] = counters.avgTileBytes.coerceIn(4_096L, 250_000L)
         }
     }
 

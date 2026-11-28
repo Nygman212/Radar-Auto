@@ -73,7 +73,9 @@ class RadarHudApplication : Application() {
             val tileCache = File(osmBase, "tiles").apply { mkdirs() }
             osmConfig.osmdroidBasePath = osmBase
             osmConfig.osmdroidTileCache = tileCache
+            // Explicitly override short TomTom HTTP Cache-Control / max-age / no-cache headers
             osmConfig.expirationOverrideDuration = OSM_TILE_EXPIRATION_MS
+            osmConfig.expirationExtendedDuration = 0L
             osmConfig.tileFileSystemCacheMaxBytes = OSM_TILE_CACHE_MAX_BYTES
             osmConfig.tileFileSystemCacheTrimBytes = OSM_TILE_CACHE_TRIM_BYTES
             osmConfig.tileDownloadThreads = 4.toShort()

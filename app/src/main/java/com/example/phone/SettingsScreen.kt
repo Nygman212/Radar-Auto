@@ -1,7 +1,11 @@
 package com.example.phone
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,9 +21,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -33,26 +43,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.DirectionsCar
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import com.example.R
+import com.example.overlays.MachEVehicleDrawable
+import com.example.state.AmbientWeatherSnapshot
+import com.example.state.ClusterTelemetryMode
+import com.example.state.EffectiveClusterEmissionMode
+import com.example.state.MysteryAnimationFrame
+import com.example.state.UnidenConnectionState
+import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
+import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 
@@ -68,7 +79,6 @@ import com.example.ui.theme.RadarTheme
 fun SettingsScreen(
     viewModel: RadarHudViewModel,
     isExpandedWidth: Boolean = false,
-    onOpenGarage: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
     onOpenCopilot: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -78,93 +88,39 @@ fun SettingsScreen(
     val vehicleProfilesMap by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
+    val unidenConnectionState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val ambientWeather by viewModel.ambientWeather.collectAsStateWithLifecycle()
 
-    val garageCount = remember(vehicleProfilesMap) {
-        vehicleProfilesMap.values.count { !it.isRentalGuest }
+    val vehicleContextSummary = remember(
+        activeVehicleProfile,
+        vehicleProfilesMap,
+        connectedVehicleIdentity,
+        unidenConnectionState
+    ) {
+        resolveSettingsVehicleContext(
+            activeProfile = activeVehicleProfile,
+            vehicleProfiles = vehicleProfilesMap,
+            connectedIdentity = connectedVehicleIdentity,
+            unidenConnectionState = unidenConnectionState
+        )
     }
-    val guestCount = remember(vehicleProfilesMap) {
-        vehicleProfilesMap.values.count { it.isRentalGuest }
-    }
-    val editingProfile = activeVehicleProfile
 
     val primaryAppearanceAndMapItems: LazyListScope.() -> Unit = {
         item(key = "settings_header", contentType = "header") {
-            val isCarConnected = connectedVehicleIdentity != null
-            val badgeLabel = if (isCarConnected) {
-                stringResource(R.string.vehicle_profile_connected_badge, activeVehicleProfile.displayName)
-            } else {
-                stringResource(R.string.vehicle_profile_standalone_badge)
-            }
-            val vehicleBadge: @Composable () -> Unit = {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (isCarConnected) colors.successBg.copy(alpha = 0.22f) else colors.cardElevated,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isCarConnected) colors.successAccent.copy(alpha = 0.6f) else colors.outline
-                    ),
-                    modifier = Modifier.testTag("settings_connected_vehicle_badge")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (isCarConnected) colors.successAccent else colors.textMuted)
-                        )
-                        Icon(
-                            imageVector = Icons.Default.DirectionsCar,
-                            contentDescription = null,
-                            tint = if (isCarConnected) colors.successAccent else colors.textSecondary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = badgeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isCarConnected) colors.textPrimary else colors.textSecondary,
-                            maxLines = 2,
-                            softWrap = true,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val stackHeader = maxWidth < 360.dp || (isCarConnected && badgeLabel.length > 22 && maxWidth < 420.dp)
-                if (stackHeader) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "Settings",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = colors.textPrimary
-                        )
-                        vehicleBadge()
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Settings",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = colors.textPrimary,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
-                        vehicleBadge()
-                    }
-                }
-            }
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.headlineMedium,
+                color = colors.textPrimary,
+                modifier = Modifier.testTag("settings_screen_title")
+            )
+        }
+
+        // 0. Compact, strictly non-tappable read-only Active-Vehicle Context Summary Card
+        item(key = "active_vehicle_context_summary", contentType = "vehicle_context") {
+            SettingsActiveVehicleSummaryCard(
+                summary = vehicleContextSummary,
+                ambientWeather = ambientWeather
+            )
         }
 
         // 1. Always-visible Appearance & Cockpit Display card
@@ -172,21 +128,7 @@ fun SettingsScreen(
             SettingsAppearanceCard(
                 viewModel = viewModel,
                 settings = settings,
-                onSaveSettings = { viewModel.saveSettings(it) },
-                editingProfile = editingProfile,
-                connectedIdentity = connectedVehicleIdentity,
-                onSaveVehicleProfile = { viewModel.saveVehicleProfile(it) }
-            )
-        }
-
-        // 1b. Dedicated Garage & Vehicles launcher (phone-only; hidden from Android Auto)
-        item(key = "garage_vehicles_entry", contentType = "garage_entry") {
-            SettingsGarageEntryCard(
-                activeProfile = activeVehicleProfile,
-                garageCount = garageCount,
-                guestCount = guestCount,
-                ambientWeather = ambientWeather,
-                onOpenGarage = onOpenGarage
+                onSaveSettings = { viewModel.saveSettings(it) }
             )
         }
 
@@ -222,12 +164,7 @@ fun SettingsScreen(
             SettingsSmartProtectionSection(viewModel = viewModel, settings = settings)
         }
 
-        // 6. Trip History & Telemetry Log (Collapsible; collects trips/activityLog locally)
-        item(key = "section_history_logs", contentType = "collapsible") {
-            SettingsHistoryAndLogsSection(viewModel = viewModel)
-        }
-
-        // 6b. Compact System & API Health Status Row (taps through to Diagnostics)
+        // 6. Compact System & API Health Status Row (taps through to Diagnostics)
         item(key = "section_system_api_health", contentType = "system_health") {
             SettingsSystemApiHealthRow(
                 viewModel = viewModel,
@@ -402,5 +339,206 @@ internal fun ToggleSettingRow(
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
         }
         Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+internal data class SettingsVehicleContextSummary(
+    val profile: VehicleProfile?,
+    val isConnected: Boolean,
+    val detectorLabel: String?,
+    val isDetectorLive: Boolean,
+    val effectiveClusterMode: EffectiveClusterEmissionMode
+)
+
+internal fun resolveSettingsVehicleContext(
+    activeProfile: VehicleProfile,
+    vehicleProfiles: Map<String, VehicleProfile>,
+    connectedIdentity: VehicleIdentity?,
+    unidenConnectionState: UnidenConnectionState
+): SettingsVehicleContextSummary {
+    val isConnected = connectedIdentity != null
+    val resolvedProfile: VehicleProfile? = when {
+        isConnected -> activeProfile
+        !activeProfile.isStandaloneDefault -> activeProfile
+        else -> vehicleProfiles.values
+            .filter { !it.isStandaloneDefault && it.lastConnectedAtMs > 0L }
+            .maxByOrNull { it.lastConnectedAtMs }
+    }
+
+    val liveDetector = (unidenConnectionState as? UnidenConnectionState.Connected)
+        ?.deviceName
+        ?.trim()
+        ?.ifEmpty { "Uniden R8" }
+    val recordedDetector = resolvedProfile?.lastDetectorUsed?.trim()?.takeIf { it.isNotEmpty() }
+    val detectorLabel = liveDetector ?: recordedDetector
+    val isDetectorLive = liveDetector != null
+
+    val effectiveClusterMode = VehicleProfileClassifier.resolveEffectiveClusterMode(
+        telemetryMode = resolvedProfile?.clusterTelemetryMode ?: ClusterTelemetryMode.AUTO,
+        profile = resolvedProfile,
+        identity = if (isConnected) connectedIdentity else null
+    )
+
+    return SettingsVehicleContextSummary(
+        profile = resolvedProfile,
+        isConnected = isConnected,
+        detectorLabel = detectorLabel,
+        isDetectorLive = isDetectorLive,
+        effectiveClusterMode = effectiveClusterMode
+    )
+}
+
+/**
+ * Compact, strictly non-tappable read-only summary card showing the active or last-selected
+ * vehicle context at the top of Settings (avatar, vehicle name, attached/last detector,
+ * Connected/Last Selected dot, and effective Gated/Full-Trip cluster pill).
+ */
+@Composable
+internal fun SettingsActiveVehicleSummaryCard(
+    summary: SettingsVehicleContextSummary,
+    ambientWeather: AmbientWeatherSnapshot?,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val profile = summary.profile
+    val appearance = remember(profile) { profile?.toAvatarAppearance() }
+    val topDown = appearance?.isConvertibleTopDown(ambientWeather) ?: false
+    val miniAvatar = remember(appearance, topDown) {
+        appearance?.let {
+            MachEVehicleDrawable.createBitmap(
+                sizePx = 96,
+                headlightsOn = true,
+                model = it.model,
+                paintColor = it.effectivePaintColor,
+                stripeStyle = it.effectiveStripeStyle,
+                isDeadReckoning = false,
+                appearance = it,
+                convertibleTopDown = topDown,
+                mysteryAnimationFrame = MysteryAnimationFrame.STATIC
+            ).asImageBitmap()
+        }
+    }
+
+    val clusterPillText = when (summary.effectiveClusterMode) {
+        EffectiveClusterEmissionMode.GATED -> stringResource(R.string.settings_vehicle_summary_pill_gated)
+        EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> stringResource(R.string.settings_vehicle_summary_pill_full_trip)
+    }
+    val statusText = when {
+        summary.isConnected -> stringResource(R.string.settings_vehicle_summary_connected)
+        profile != null -> stringResource(R.string.settings_vehicle_summary_last_selected)
+        else -> stringResource(R.string.settings_vehicle_summary_no_vehicle_hint)
+    }
+    val detectorText = summary.detectorLabel ?: stringResource(R.string.settings_vehicle_summary_no_detector)
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (summary.isConnected) colors.successAccent.copy(alpha = 0.45f) else colors.outline
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("settings_vehicle_context_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF0F172A))
+                    .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (miniAvatar != null) {
+                    Image(
+                        bitmap = miniAvatar,
+                        contentDescription = profile?.displayName,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .testTag("settings_vehicle_context_avatar")
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.DirectionsCar,
+                        contentDescription = stringResource(R.string.settings_vehicle_summary_no_vehicle),
+                        tint = colors.textMuted,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .testTag("settings_vehicle_context_avatar_fallback")
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = profile?.displayName ?: stringResource(R.string.settings_vehicle_summary_no_vehicle),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (profile != null) colors.textPrimary else colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("settings_vehicle_context_name")
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (summary.isConnected) colors.successAccent else colors.textMuted)
+                            .testTag("settings_vehicle_context_status_dot")
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = if (summary.isConnected) colors.successAccent else colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("settings_vehicle_context_status_text")
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Radar,
+                        contentDescription = null,
+                        tint = if (summary.isDetectorLive) colors.accent else colors.textMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = detectorText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (summary.isDetectorLive) colors.textPrimary else colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("settings_vehicle_context_detector")
+                    )
+                }
+            }
+
+            SolidStatusBadge(
+                text = clusterPillText,
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer,
+                modifier = Modifier.testTag("settings_vehicle_context_cluster_pill")
+            )
+        }
     }
 }

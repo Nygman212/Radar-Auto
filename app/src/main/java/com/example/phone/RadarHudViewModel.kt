@@ -412,6 +412,30 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 RadarAppState.seedPersistedTelemetryBuckets(trip1 = trip1, trip2 = trip2)
             }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                if (!RadarAppState.serviceRunning.value &&
+                    RadarAppState.performanceSummary.value.allRuns.isEmpty()
+                ) {
+                    val runs = com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                        .performanceRunDao()
+                        .getAllRuns()
+                        .mapNotNull { it.toModel() }
+                    if (runs.isNotEmpty()) {
+                        val lastTripId = settingsStore.getLastPerformanceTripSessionId()
+                        val engine = com.example.service.PerformanceTelemetryEngine().apply {
+                            setUseMetricUnits(RadarAppState.settings.value.useMetricUnits)
+                            seedPersistedRuns(
+                                runs = runs,
+                                lastTripSessionId = lastTripId,
+                                holdAsLastTrip = true
+                            )
+                        }
+                        RadarAppState.updatePerformanceSummary(engine.buildSummary())
+                    }
+                }
+            }
+        }
     }
 
     fun refreshPermissions() {
@@ -810,6 +834,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { settingsStore.saveSettings(updated) }
     }
 
+    fun setUseMetricUnits(useMetric: Boolean) {
+        saveSettings(settings.value.copy(useMetricUnits = useMetric))
+    }
+
     fun setTelemetrySlotMode(mode: TelemetrySlotMode) {
         saveSettings(settings.value.copy(telemetrySlotMode = mode))
     }
@@ -1041,7 +1069,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val currentMap = RadarAppState.vehicleProfiles.value
-        if (!currentMap.containsKey(profileId)) return
+        val deletedProfile = currentMap[profileId] ?: return
 
         val updatedMap = LinkedHashMap(currentMap).apply {
             remove(profileId)
@@ -1053,6 +1081,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.deleteVehicleProfile(profileId, activeProfileId = activeId)
+            if (deletedProfile.isRentalGuest) {
+                purgeVehiclePerformanceRuns(setOf(profileId))
+            }
         }
         // Optimistically update in-memory state immediately for crisp UI response
         if (forgottenUpdate.isEmpty()) {
@@ -1139,6 +1170,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         } else {
             val snap = activeTrip.value
             if (snap.isActive) {
+                val activeProfile = RadarAppState.activeVehicleProfile.value
+                val (vehicleId, vehicleName) = if (!activeProfile.isStandaloneDefault) {
+                    com.example.state.PerformanceRunRecord.resolveTag(activeProfile.id, activeProfile.displayName)
+                } else {
+                    com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_ID to
+                        com.example.state.PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
+                }
+                val liveBucket = RadarAppState.telemetryGaugeState.value.liveBucket
+                val hasGForce = liveBucket.hasGForceData
+                val hasAlt = liveBucket.hasAltimeterData
                 viewModelScope.launch {
                     tripSummaryStore.saveTrip(
                         TripSummary(
@@ -1150,11 +1191,28 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                             maxSpeedMph = snap.maxSpeedMph,
                             radarAlertsCount = snap.radarAlertsCount,
                             hazardAlertsCount = snap.hazardAlertsCount,
-                            destinationName = snap.destinationName
+                            speedTrapsCount = snap.speedTrapsCount,
+                            destinationName = snap.destinationName,
+                            vehicleId = vehicleId,
+                            vehicleName = vehicleName,
+                            radarBandCounts = snap.radarBandCounts.filterValues { it > 0 },
+                            peakCombinedG = if (hasGForce) liveBucket.peakCombinedG else null,
+                            peakLateralG = if (hasGForce) liveBucket.peakLateralG else null,
+                            peakAccelG = if (hasGForce) liveBucket.peakAccelG else null,
+                            peakBrakeG = if (hasGForce) liveBucket.peakBrakeG else null,
+                            elevationGainMeters = if (hasAlt) liveBucket.totalClimbMeters else null,
+                            elevationLossMeters = if (hasAlt) liveBucket.totalDescentMeters else null
                         )
                     )
                 }
             }
+        }
+    }
+
+    fun deleteTrip(tripId: String) {
+        viewModelScope.launch {
+            tripSummaryStore.deleteTrip(tripId)
+            RadarAppState.appendLog("TRIP", "Deleted saved trip")
         }
     }
 
@@ -1351,42 +1409,82 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.requestResetPerformanceTrip()
     }
 
-    fun resetPerformanceMetric(metricType: com.example.state.PerformanceMetricType) {
+    private suspend fun rebuildOfflinePerformanceSummaryFromRoom() {
+        val runs = com.example.db.RadarAlertDatabase.getInstance(getApplication())
+            .performanceRunDao()
+            .getAllRuns()
+            .mapNotNull { it.toModel() }
+        val lastTripId = settingsStore.getLastPerformanceTripSessionId()
+        val current = RadarAppState.performanceSummary.value
+        val engine = com.example.service.PerformanceTelemetryEngine().apply {
+            setUseMetricUnits(RadarAppState.settings.value.useMetricUnits)
+            seedPersistedRuns(
+                runs = runs,
+                lastTripSessionId = current.tripSessionId.ifBlank { lastTripId },
+                holdAsLastTrip = current.isHoldingLastTrip || runs.isNotEmpty()
+            )
+        }
+        RadarAppState.updatePerformanceSummary(engine.buildSummary())
+    }
+
+    private suspend fun purgeVehiclePerformanceRuns(vehicleIds: Set<String>) {
+        if (vehicleIds.isEmpty()) return
         if (serviceRunning.value) {
-            RadarAppState.requestResetPerformanceMetric(metricType)
+            RadarAppState.requestDeleteVehiclePerformanceRuns(vehicleIds)
+        } else {
+            runCatching {
+                com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                    .performanceRunDao()
+                    .deleteByVehicleIds(vehicleIds.toList())
+            }
+            runCatching { rebuildOfflinePerformanceSummaryFromRoom() }
+        }
+    }
+
+    fun resetPerformanceMetric(
+        metricType: com.example.state.PerformanceMetricType,
+        vehicleId: String? = null
+    ) {
+        if (serviceRunning.value) {
+            RadarAppState.requestResetPerformanceMetric(metricType = metricType, vehicleId = vehicleId)
         } else {
             val persistedKeys = metricType.persistedKeys()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching {
-                    com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                    val dao = com.example.db.RadarAlertDatabase.getInstance(getApplication())
                         .performanceRunDao()
-                        .deleteByMetricTypes(persistedKeys)
+                    if (vehicleId != null) {
+                        dao.deleteByMetricTypesAndVehicle(persistedKeys, vehicleId)
+                    } else {
+                        dao.deleteByMetricTypes(persistedKeys)
+                    }
                 }
-                val current = RadarAppState.performanceSummary.value
-                val updatedTrip = current.tripBests - metricType
-                RadarAppState.updatePerformanceSummary(
-                    current.copy(
-                        allTimeBests = current.allTimeBests - metricType,
-                        tripBests = updatedTrip,
-                        recentRuns = current.recentRuns.filterNot { it.metricType == metricType },
-                        isHoldingLastTrip = current.isHoldingLastTrip && updatedTrip.isNotEmpty()
-                    )
-                )
+                runCatching { rebuildOfflinePerformanceSummaryFromRoom() }
             }
         }
     }
 
-    fun clearPerformanceRecords() {
+    fun clearPerformanceRecords(vehicleIds: Set<String>? = null) {
         if (serviceRunning.value) {
-            RadarAppState.requestClearPerformanceRecords()
+            RadarAppState.requestClearPerformanceRecords(vehicleIds = vehicleIds)
         } else {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching {
-                    com.example.db.RadarAlertDatabase.getInstance(getApplication())
+                    val dao = com.example.db.RadarAlertDatabase.getInstance(getApplication())
                         .performanceRunDao()
-                        .deleteAll()
+                    if (vehicleIds != null) {
+                        if (vehicleIds.isNotEmpty()) {
+                            dao.deleteByVehicleIds(vehicleIds.toList())
+                        }
+                    } else {
+                        dao.deleteAll()
+                    }
                 }
-                RadarAppState.updatePerformanceSummary(com.example.state.PerformanceSummaryState())
+                if (vehicleIds == null) {
+                    RadarAppState.updatePerformanceSummary(com.example.state.PerformanceSummaryState())
+                } else {
+                    runCatching { rebuildOfflinePerformanceSummaryFromRoom() }
+                }
             }
         }
     }
@@ -1537,6 +1635,72 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     val summary = "Saved ${format.label} (${scope.label}): $sampleCount samples"
                     RadarAppState.appendLog("EXPORT", summary)
                     summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun shareTripSummary(
+        activityContext: android.content.Context,
+        trip: TripSummary,
+        format: com.example.service.TelemetryExportFormat,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val payload = com.example.service.TelemetryLogExporter.buildTripPayload(
+                        trip = trip,
+                        format = format
+                    )
+                    val file = com.example.service.TelemetryLogExporter.writeTripCacheExportFile(
+                        context = appCtx,
+                        trip = trip,
+                        format = format,
+                        content = payload
+                    )
+                    val shareIntent = com.example.service.TelemetryLogExporter.buildTripShareIntent(
+                        context = appCtx,
+                        file = file,
+                        trip = trip,
+                        format = format
+                    )
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        activityContext.startActivity(shareIntent)
+                    }
+                    val msg = "Shared trip ${format.label} (${file.name})"
+                    RadarAppState.appendLog("EXPORT", msg)
+                    msg
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun saveTripSummaryToSafUri(
+        uri: android.net.Uri,
+        trip: TripSummary,
+        format: com.example.service.TelemetryExportFormat,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val payload = com.example.service.TelemetryLogExporter.buildTripPayload(
+                        trip = trip,
+                        format = format
+                    )
+                    com.example.service.TelemetryLogExporter.writeToSafUri(
+                        context = appCtx,
+                        uri = uri,
+                        content = payload
+                    )
+                    val msg = "Saved trip ${format.label}"
+                    RadarAppState.appendLog("EXPORT", msg)
+                    msg
                 }
             }
             onResult(result)

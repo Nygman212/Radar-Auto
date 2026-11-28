@@ -1,7 +1,6 @@
 package com.example.phone
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,7 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -77,7 +75,6 @@ import com.example.state.RadarAppState
 import com.example.state.TelemetryStats
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
-import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitCardElevated
 import com.example.ui.theme.CockpitDivider
 import com.example.ui.theme.CockpitObsidian
@@ -91,7 +88,6 @@ import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarAmberDim
 import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
-import com.example.ui.theme.SignalEmeraldDim
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary

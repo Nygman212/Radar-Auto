@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -50,16 +51,12 @@ import com.example.overlays.MachEHeadlightController
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.AppThemeMode
 import com.example.state.ClusterTbtMode
-import com.example.state.ClusterTelemetryMode
 import com.example.state.MachEHeadlightMode
 import com.example.state.RadarHudSettings
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.TelemetrySlotMode
-import com.example.state.VehicleIdentity
-import com.example.state.VehicleProfile
-import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
 import kotlin.math.abs
@@ -69,10 +66,7 @@ import kotlin.math.roundToInt
 internal fun SettingsAppearanceCard(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
-    onSaveSettings: (RadarHudSettings) -> Unit,
-    editingProfile: VehicleProfile? = null,
-    connectedIdentity: VehicleIdentity? = null,
-    onSaveVehicleProfile: ((VehicleProfile) -> Unit)? = null
+    onSaveSettings: (RadarHudSettings) -> Unit
 ) {
     val colors = RadarTheme.colors
     val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
@@ -245,12 +239,12 @@ internal fun SettingsAppearanceCard(
                         val tag = if (isMetric) "settings_units_metric" else "settings_units_imperial"
                         if (selected) {
                             Button(
-                                onClick = { onSaveSettings(settings.copy(useMetricUnits = isMetric)) },
+                                onClick = { viewModel.setUseMetricUnits(isMetric) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag(tag),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = colors.accent,
                                     contentColor = if (colors.isDark) colors.canvas else colors.onDanger
@@ -260,17 +254,18 @@ internal fun SettingsAppearanceCard(
                                     text = label,
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
-                                    softWrap = false
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         } else {
                             OutlinedButton(
-                                onClick = { onSaveSettings(settings.copy(useMetricUnits = isMetric)) },
+                                onClick = { viewModel.setUseMetricUnits(isMetric) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag(tag),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                 border = BorderStroke(1.dp, colors.outline)
                             ) {
                                 Text(
@@ -278,7 +273,8 @@ internal fun SettingsAppearanceCard(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = colors.textPrimary,
                                     maxLines = 1,
-                                    softWrap = false
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -548,124 +544,6 @@ internal fun SettingsAppearanceCard(
                 checked = settings.showBreadcrumbs7Day,
                 onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
                 testTag = "settings_toggle_breadcrumbs_7day"
-            )
-
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-            // Cluster Telemetry Mode (Auto / Gated / Continuous Full-Trip) — saved per vehicle profile
-            val selectedClusterMode = editingProfile?.clusterTelemetryMode ?: settings.clusterTelemetryMode
-            val resolvedClusterCaption = VehicleProfileClassifier.describeResolution(
-                telemetryMode = selectedClusterMode,
-                profile = editingProfile,
-                identity = if (editingProfile == null || editingProfile.id == RadarAppState.activeVehicleProfile.value.id) {
-                    connectedIdentity
-                } else {
-                    null
-                }
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Navigation,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.cluster_telemetry_mode_title),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.accent
-                        )
-                        if (editingProfile != null) {
-                            Text(
-                                text = stringResource(
-                                    R.string.vehicle_profile_editing_caption,
-                                    editingProfile.displayName
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-                }
-                SolidStatusBadge(
-                    text = selectedClusterMode.shortLabel,
-                    containerColor = colors.accentContainer,
-                    contentColor = colors.onAccentContainer
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("cluster_telemetry_mode_row"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ClusterTelemetryMode.entries.forEach { mode ->
-                    val selected = selectedClusterMode == mode
-                    val onSelectMode = {
-                        if (editingProfile != null && onSaveVehicleProfile != null) {
-                            onSaveVehicleProfile(editingProfile.copy(clusterTelemetryMode = mode))
-                        } else {
-                            onSaveSettings(settings.copy(clusterTelemetryMode = mode))
-                        }
-                    }
-                    if (selected) {
-                        Button(
-                            onClick = onSelectMode,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("cluster_telemetry_mode_${mode.name.lowercase()}"),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = if (colors.isDark) colors.canvas else colors.onDanger
-                            )
-                        ) {
-                            Text(
-                                text = mode.shortLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = onSelectMode,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("cluster_telemetry_mode_${mode.name.lowercase()}"),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            border = BorderStroke(1.dp, colors.outline)
-                        ) {
-                            Text(
-                                text = mode.shortLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-            }
-            Text(
-                text = resolvedClusterCaption,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary,
-                modifier = Modifier.testTag("cluster_telemetry_resolution_caption")
             )
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)

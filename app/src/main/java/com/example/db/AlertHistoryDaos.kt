@@ -177,6 +177,9 @@ interface PerformanceRunDao {
     suspend fun getRecentRuns(limit: Int = 100): List<PerformanceRunEntity>
 
     @Query("SELECT * FROM performance_runs ORDER BY recordedAtMs DESC")
+    suspend fun getAllRuns(): List<PerformanceRunEntity>
+
+    @Query("SELECT * FROM performance_runs ORDER BY recordedAtMs DESC")
     fun observeAllRuns(): Flow<List<PerformanceRunEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -184,6 +187,15 @@ interface PerformanceRunDao {
 
     @Query("DELETE FROM performance_runs WHERE metricType IN (:metricNames)")
     suspend fun deleteByMetricTypes(metricNames: List<String>)
+
+    @Query("DELETE FROM performance_runs WHERE metricType IN (:metricNames) AND vehicleId = :vehicleId")
+    suspend fun deleteByMetricTypesAndVehicle(metricNames: List<String>, vehicleId: String)
+
+    @Query("DELETE FROM performance_runs WHERE vehicleId = :vehicleId")
+    suspend fun deleteByVehicleId(vehicleId: String)
+
+    @Query("DELETE FROM performance_runs WHERE vehicleId IN (:vehicleIds)")
+    suspend fun deleteByVehicleIds(vehicleIds: List<String>)
 
     @Query("DELETE FROM performance_runs")
     suspend fun deleteAll()

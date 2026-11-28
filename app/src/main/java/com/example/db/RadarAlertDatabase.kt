@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         GpsLossMuteZoneEntity::class,
         PerformanceRunEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class RadarAlertDatabase : RoomDatabase() {
@@ -148,6 +148,23 @@ abstract class RadarAlertDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `performance_runs` " +
+                        "ADD COLUMN `vehicleId` TEXT NOT NULL DEFAULT 'unassigned'"
+                )
+                db.execSQL(
+                    "ALTER TABLE `performance_runs` " +
+                        "ADD COLUMN `vehicleName` TEXT NOT NULL DEFAULT 'Unassigned'"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_performance_runs_vehicleId_metricType_value` " +
+                        "ON `performance_runs` (`vehicleId`, `metricType`, `value`)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: RadarAlertDatabase? = null
 
@@ -158,7 +175,7 @@ abstract class RadarAlertDatabase : RoomDatabase() {
                     RadarAlertDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

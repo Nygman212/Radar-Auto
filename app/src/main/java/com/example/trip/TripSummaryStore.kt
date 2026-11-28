@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.state.RadarBand
 import com.example.state.TripSummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -44,6 +45,29 @@ class TripSummaryStore(private val context: Context) {
                     if (!trip.destinationName.isNullOrBlank()) {
                         put("destinationName", trip.destinationName)
                     }
+                    if (!trip.vehicleId.isNullOrBlank()) {
+                        put("vehicleId", trip.vehicleId)
+                    }
+                    if (!trip.vehicleName.isNullOrBlank()) {
+                        put("vehicleName", trip.vehicleName)
+                    }
+                    if (trip.radarBandCounts.isNotEmpty()) {
+                        val bandsObj = JSONObject()
+                        trip.radarBandCounts.forEach { (band, count) ->
+                            if (count > 0) {
+                                bandsObj.put(band.name, count)
+                            }
+                        }
+                        if (bandsObj.length() > 0) {
+                            put("radarBandCounts", bandsObj)
+                        }
+                    }
+                    trip.peakCombinedG?.takeIf { it.isFinite() }?.let { put("peakCombinedG", it) }
+                    trip.peakLateralG?.takeIf { it.isFinite() }?.let { put("peakLateralG", it) }
+                    trip.peakAccelG?.takeIf { it.isFinite() }?.let { put("peakAccelG", it) }
+                    trip.peakBrakeG?.takeIf { it.isFinite() }?.let { put("peakBrakeG", it) }
+                    trip.elevationGainMeters?.takeIf { it.isFinite() }?.let { put("elevationGainMeters", it) }
+                    trip.elevationLossMeters?.takeIf { it.isFinite() }?.let { put("elevationLossMeters", it) }
                 }
                 array.put(obj)
             }
@@ -58,6 +82,18 @@ class TripSummaryStore(private val context: Context) {
                     for (i in 0 until array.length()) {
                         val obj = array.optJSONObject(i) ?: continue
                         val id = obj.optString("id", "").ifBlank { continue }
+                        val bandCounts = buildMap<RadarBand, Int> {
+                            val bandsObj = obj.optJSONObject("radarBandCounts")
+                            if (bandsObj != null) {
+                                val keys = bandsObj.keys()
+                                while (keys.hasNext()) {
+                                    val key = keys.next()
+                                    val band = RadarBand.entries.firstOrNull { it.name == key } ?: continue
+                                    val count = bandsObj.optInt(key, 0)
+                                    if (count > 0) put(band, count)
+                                }
+                            }
+                        }
                         add(
                             TripSummary(
                                 id = id,
@@ -69,12 +105,27 @@ class TripSummaryStore(private val context: Context) {
                                 radarAlertsCount = obj.optInt("radarAlertsCount", 0),
                                 hazardAlertsCount = obj.optInt("hazardAlertsCount", 0),
                                 speedTrapsCount = obj.optInt("speedTrapsCount", 0),
-                                destinationName = obj.optString("destinationName", "").takeIf { it.isNotBlank() }
+                                destinationName = obj.optString("destinationName", "").takeIf { it.isNotBlank() },
+                                vehicleId = obj.optString("vehicleId", "").takeIf { it.isNotBlank() },
+                                vehicleName = obj.optString("vehicleName", "").takeIf { it.isNotBlank() },
+                                radarBandCounts = bandCounts,
+                                peakCombinedG = obj.optNullableDouble("peakCombinedG"),
+                                peakLateralG = obj.optNullableDouble("peakLateralG"),
+                                peakAccelG = obj.optNullableDouble("peakAccelG"),
+                                peakBrakeG = obj.optNullableDouble("peakBrakeG"),
+                                elevationGainMeters = obj.optNullableDouble("elevationGainMeters"),
+                                elevationLossMeters = obj.optNullableDouble("elevationLossMeters")
                             )
                         )
                     }
                 }
             }.getOrDefault(emptyList())
+        }
+
+        private fun JSONObject.optNullableDouble(key: String): Double? {
+            if (!has(key) || isNull(key)) return null
+            val v = optDouble(key, Double.NaN)
+            return v.takeIf { it.isFinite() }
         }
     }
 
@@ -88,6 +139,19 @@ class TripSummaryStore(private val context: Context) {
             val updated = (listOf(summary) + current.filterNot { it.id == summary.id })
                 .take(MAX_STORED_TRIPS)
             prefs[Keys.TRIP_HISTORY_JSON] = serializeTrips(updated)
+        }
+    }
+
+    suspend fun deleteTrip(tripId: String) {
+        if (tripId.isBlank()) return
+        context.tripHistoryDataStore.edit { prefs ->
+            val current = deserializeTrips(prefs[Keys.TRIP_HISTORY_JSON])
+            val updated = current.filterNot { it.id == tripId }
+            if (updated.isEmpty()) {
+                prefs.remove(Keys.TRIP_HISTORY_JSON)
+            } else {
+                prefs[Keys.TRIP_HISTORY_JSON] = serializeTrips(updated)
+            }
         }
     }
 

@@ -1,9 +1,9 @@
 package com.example.service
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.graphics.drawable.Drawable
 import com.example.state.RadarAppState
+import com.example.state.SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -14,14 +14,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.ExpirableBitmapDrawable
 import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.modules.IFilesystemCache
+import org.osmdroid.tileprovider.modules.MapTileFilesystemProvider
+import org.osmdroid.tileprovider.modules.MapTileModuleProviderBase
+import org.osmdroid.tileprovider.modules.MapTileSqlCacheProvider
 import org.osmdroid.tileprovider.modules.SqlTileWriter
 import org.osmdroid.tileprovider.tilesource.ITileSource
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -123,8 +129,9 @@ data class MapTileCacheStats(
 
 /**
  * Source-aware [IFilesystemCache] wrapper enforcing 21-day expiration on static TomTom base,
- * satellite, and hybrid label tiles while keeping live Traffic & Weather overlays fresh (3-5 min).
- * Also instruments real disk cache hits (API calls saved) and network downloads.
+ * satellite, and hybrid label tiles (explicitly overriding short TomTom HTTP `Cache-Control` /
+ * `max-age` / `no-cache` expiration timestamps) while keeping live Traffic & Weather overlays
+ * fresh (3-5 min). Instruments real disk cache hits (API calls saved) and network downloads.
  */
 internal class DualTtlTileCacheWriter(
     private val delegate: IFilesystemCache,
@@ -142,6 +149,7 @@ internal class DualTtlTileCacheWriter(
     ): Boolean {
         if (pTileSourceInfo == null || pStream == null) return false
         val sourceName = pTileSourceInfo.name()
+        // Explicitly override any short HTTP Cache-Control / max-age / no-cache expiration time
         val enforcedExpiry = MapTileCachePolicy.computeExpirationMs(sourceName, clockMs())
         val countingStream = CountingInputStream(pStream)
         val saved = delegate.saveFile(pTileSourceInfo, pMapTileIndex, countingStream, enforcedExpiry)
@@ -154,11 +162,9 @@ internal class DualTtlTileCacheWriter(
     override fun exists(pTileSource: ITileSource?, pMapTileIndex: Long): Boolean {
         if (pTileSource == null) return false
         if (!delegate.exists(pTileSource, pMapTileIndex)) return false
-        if (MapTileCachePolicy.isLiveOverlaySource(pTileSource.name())) {
-            val exp = delegate.getExpirationTimestamp(pTileSource, pMapTileIndex)
-            if (exp != null && !MapTileCachePolicy.isTileFresh(exp, clockMs())) {
-                return false
-            }
+        val exp = runCatching { delegate.getExpirationTimestamp(pTileSource, pMapTileIndex) }.getOrNull()
+        if (exp != null && !MapTileCachePolicy.isTileFresh(exp, clockMs())) {
+            return false
         }
         return true
     }
@@ -189,8 +195,17 @@ internal class DualTtlTileCacheWriter(
             return null
         }
 
+        // Static base/satellite/label tiles past their 21-day TTL refresh cleanly from network
+        if (!MapTileCachePolicy.isLiveOverlaySource(sourceName) && exp != null && !isFresh) {
+            return null
+        }
+
         val drawable = delegate.loadTile(pTileSource, pMapTileIndex)
         if (drawable != null && isFresh) {
+            // Ensure osmdroid never treats a fresh 21-day static tile as EXPIRED and re-fetches it
+            if (drawable is ExpirableBitmapDrawable) {
+                ExpirableBitmapDrawable.setState(drawable, ExpirableBitmapDrawable.UP_TO_DATE)
+            }
             onCacheHit(sourceName)
         }
         return drawable
@@ -215,11 +230,88 @@ internal class DualTtlTileCacheWriter(
 }
 
 /**
+ * Custom osmdroid disk-cache module provider that routes ALL disk reads through
+ * [DualTtlTileCacheWriter] instead of osmdroid's default [MapTileSqlCacheProvider]
+ * (which instantiates its own private [SqlTileWriter] and bypasses [DualTtlTileCacheWriter.loadTile]).
+ */
+internal class DualTtlDiskCacheModuleProvider(
+    initialTileSource: ITileSource,
+    private val cacheWriter: DualTtlTileCacheWriter
+) : MapTileModuleProviderBase(
+    Configuration.getInstance().tileFileSystemThreads.toInt().coerceAtLeast(2),
+    Configuration.getInstance().tileFileSystemMaxQueueSize.toInt().coerceAtLeast(40)
+) {
+    @Volatile
+    private var currentTileSource: ITileSource? = initialTileSource
+
+    override fun getUsesDataConnection(): Boolean = false
+
+    override fun getName(): String = "Dual-TTL SQLite Cache Provider"
+
+    override fun getThreadGroupName(): String = "dualTtlDiskCache"
+
+    override fun getTileLoader(): TileLoader = DiskTileLoader()
+
+    override fun getMinimumZoomLevel(): Int = currentTileSource?.minimumZoomLevel ?: 0
+
+    override fun getMaximumZoomLevel(): Int = currentTileSource?.maximumZoomLevel ?: 22
+
+    override fun setTileSource(pTileSource: ITileSource?) {
+        currentTileSource = pTileSource
+    }
+
+    private inner class DiskTileLoader : TileLoader() {
+        override fun loadTile(pMapTileIndex: Long): Drawable? {
+            val source = currentTileSource ?: return null
+            return runCatching { cacheWriter.loadTile(source, pMapTileIndex) }.getOrNull()
+        }
+    }
+}
+
+/**
+ * [MapTileProviderBasic] subclass whose disk cache module is wired directly to our shared
+ * [DualTtlTileCacheWriter], guaranteeing 21-day static disk serving and accurate API/data savings
+ * telemetry on both Phone and Android Auto maps.
+ */
+internal class DualTtlMapTileProvider(
+    context: Context,
+    tileSource: ITileSource,
+    cacheWriter: DualTtlTileCacheWriter
+) : MapTileProviderBasic(context, tileSource, cacheWriter) {
+    init {
+        val diskModule = DualTtlDiskCacheModuleProvider(tileSource, cacheWriter)
+        var insertIndex = 0
+        val iterator = mTileProviderList.listIterator()
+        var currentIndex = 0
+        var removedDefaultDiskProvider = false
+        while (iterator.hasNext()) {
+            val module = iterator.next()
+            if (module is MapTileSqlCacheProvider || module is MapTileFilesystemProvider) {
+                if (!removedDefaultDiskProvider) {
+                    insertIndex = currentIndex
+                    removedDefaultDiskProvider = true
+                }
+                runCatching { module.detach() }
+                iterator.remove()
+            } else {
+                currentIndex++
+            }
+        }
+        val safeInsertIdx = if (removedDefaultDiskProvider) {
+            insertIndex.coerceIn(0, mTileProviderList.size)
+        } else {
+            1.coerceAtMost(mTileProviderList.size)
+        }
+        mTileProviderList.add(safeInsertIdx, diskModule)
+    }
+}
+
+/**
  * App-wide coordinator for the durable 21-day osmdroid SQLite tile cache shared across
  * Phone Navigate, Phone Heatmap, and Android Auto maps.
  */
 object MapTileCacheManager {
-    private const val PREFS_NAME = "radarhud_map_tile_cache_stats"
+    private const val LEGACY_PREFS_NAME = "radarhud_map_tile_cache_stats"
     private const val KEY_API_CALLS_SAVED = "api_calls_saved"
     private const val KEY_NETWORK_FETCHES = "network_fetches"
     private const val KEY_ESTIMATED_BYTES_SAVED = "estimated_bytes_saved"
@@ -236,7 +328,9 @@ object MapTileCacheManager {
     private val avgTileBytes = AtomicLong(MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES)
 
     @Volatile
-    private var prefs: SharedPreferences? = null
+    private var settingsStore: SettingsStore? = null
+
+    private val hydratedFromStore = AtomicBoolean(false)
 
     @Volatile
     private var sharedSqlWriter: SqlTileWriter? = null
@@ -253,28 +347,58 @@ object MapTileCacheManager {
 
     fun init(context: Context) {
         val appContext = context.applicationContext
-        if (prefs == null) {
-            val p = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs = p
-            apiCallsSavedCount.set(p.getLong(KEY_API_CALLS_SAVED, 0L).coerceAtLeast(0L))
-            networkFetchesCount.set(p.getLong(KEY_NETWORK_FETCHES, 0L).coerceAtLeast(0L))
-            estimatedBytesSavedCount.set(p.getLong(KEY_ESTIMATED_BYTES_SAVED, 0L).coerceAtLeast(0L))
-            avgTileBytes.set(
-                p.getLong(KEY_AVG_TILE_BYTES, MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES)
-                    .coerceIn(4_096L, 250_000L)
-            )
-            publishCounters()
+        val store = settingsStore ?: synchronized(this) {
+            settingsStore ?: SettingsStore(appContext).also { settingsStore = it }
         }
 
-        // Remove legacy cacheDir/osmdroid tiles in the background so device storage isn't doubled
-        scope.launch {
-            runCatching {
-                val legacyDir = File(appContext.cacheDir, "osmdroid")
-                if (legacyDir.exists() && legacyDir.absolutePath != resolveDurableOsmBaseDir(appContext).absolutePath) {
-                    legacyDir.deleteRecursively()
+        // Hydrate persisted counters from DataStore (with one-time legacy SharedPreferences migration)
+        if (hydratedFromStore.compareAndSet(false, true)) {
+            scope.launch {
+                runCatching {
+                    val persisted = store.getMapTileCacheCounters()
+                    val legacyPrefs = appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+                    val legacyApi = legacyPrefs.getLong(KEY_API_CALLS_SAVED, 0L).coerceAtLeast(0L)
+                    val legacyNet = legacyPrefs.getLong(KEY_NETWORK_FETCHES, 0L).coerceAtLeast(0L)
+                    val legacyBytes = legacyPrefs.getLong(KEY_ESTIMATED_BYTES_SAVED, 0L).coerceAtLeast(0L)
+                    val legacyAvg = legacyPrefs.getLong(
+                        KEY_AVG_TILE_BYTES,
+                        MapTileCachePolicy.DEFAULT_AVG_TILE_BYTES
+                    ).coerceIn(4_096L, 250_000L)
+
+                    val baseApi = maxOf(persisted.apiCallsSaved, legacyApi)
+                    val baseNet = maxOf(persisted.networkFetches, legacyNet)
+                    val baseBytes = maxOf(persisted.estimatedBytesSaved, legacyBytes)
+                    val resolvedAvg = if (persisted.apiCallsSaved > 0L || persisted.networkFetches > 0L) {
+                        persisted.avgTileBytes
+                    } else {
+                        legacyAvg
+                    }
+
+                    // Add persisted baseline onto any early hits already accumulated during cold start
+                    if (baseApi > 0L) apiCallsSavedCount.addAndGet(baseApi)
+                    if (baseNet > 0L) networkFetchesCount.addAndGet(baseNet)
+                    if (baseBytes > 0L) estimatedBytesSavedCount.addAndGet(baseBytes)
+                    avgTileBytes.set(resolvedAvg.coerceIn(4_096L, 250_000L))
+                    publishCounters()
+
+                    // Migrate legacy SharedPreferences counts into DataStore if needed
+                    if (legacyApi > persisted.apiCallsSaved ||
+                        legacyNet > persisted.networkFetches ||
+                        legacyBytes > persisted.estimatedBytesSaved
+                    ) {
+                        persistCountersNow()
+                    }
                 }
+
+                // Remove legacy cacheDir/osmdroid tiles in the background so device storage isn't doubled
+                runCatching {
+                    val legacyDir = File(appContext.cacheDir, "osmdroid")
+                    if (legacyDir.exists() && legacyDir.absolutePath != resolveDurableOsmBaseDir(appContext).absolutePath) {
+                        legacyDir.deleteRecursively()
+                    }
+                }
+                refreshStatsInternal(appContext)
             }
-            refreshStatsInternal(appContext)
         }
     }
 
@@ -283,14 +407,14 @@ object MapTileCacheManager {
         tileSource: ITileSource
     ): MapTileProviderBasic {
         val appContext = context.applicationContext
-        if (prefs == null) init(appContext)
+        if (settingsStore == null) init(appContext)
         val writer = getOrCreateSharedWriter()
-        return MapTileProviderBasic(appContext, tileSource, writer)
+        return DualTtlMapTileProvider(appContext, tileSource, writer)
     }
 
     fun refreshStatsAsync(context: Context) {
         val appContext = context.applicationContext
-        if (prefs == null) init(appContext)
+        if (settingsStore == null) init(appContext)
         scope.launch {
             refreshStatsInternal(appContext)
         }
@@ -298,7 +422,7 @@ object MapTileCacheManager {
 
     fun clearCacheAsync(context: Context) {
         val appContext = context.applicationContext
-        if (prefs == null) init(appContext)
+        if (settingsStore == null) init(appContext)
         _stats.update { it.copy(isClearing = true, lastStatusMessage = null) }
         scope.launch {
             val purged = runCatching {
@@ -314,6 +438,7 @@ object MapTileCacheManager {
                 ok
             }.getOrDefault(false)
 
+            persistCountersNow()
             val (used, count) = measureDiskCache(appContext)
             _stats.update {
                 it.copy(
@@ -324,6 +449,27 @@ object MapTileCacheManager {
                 )
             }
             RadarAppState.appendLog("MAP CACHE", "Cleared 21-day map tile cache")
+        }
+    }
+
+    fun flushCountersAsync() {
+        if (settingsStore == null) return
+        scope.launch {
+            persistCountersNow()
+        }
+    }
+
+    internal suspend fun persistCountersNow() {
+        val store = settingsStore ?: return
+        runCatching {
+            store.saveMapTileCacheCounters(
+                SettingsStore.PersistedMapTileCacheCounters(
+                    apiCallsSaved = apiCallsSavedCount.get(),
+                    networkFetches = networkFetchesCount.get(),
+                    estimatedBytesSaved = estimatedBytesSavedCount.get(),
+                    avgTileBytes = avgTileBytes.get()
+                )
+            )
         }
     }
 
@@ -402,19 +548,16 @@ object MapTileCacheManager {
     private fun schedulePersistCounters() {
         if (persistJob?.isActive == true) return
         persistJob = scope.launch {
-            delay(4_000L)
-            prefs?.edit()
-                ?.putLong(KEY_API_CALLS_SAVED, apiCallsSavedCount.get())
-                ?.putLong(KEY_NETWORK_FETCHES, networkFetchesCount.get())
-                ?.putLong(KEY_ESTIMATED_BYTES_SAVED, estimatedBytesSavedCount.get())
-                ?.putLong(KEY_AVG_TILE_BYTES, avgTileBytes.get())
-                ?.apply()
+            delay(800L)
+            persistCountersNow()
         }
     }
 
     internal fun resetForTesting(statsOverride: MapTileCacheStats = MapTileCacheStats()) {
         persistJob?.cancel()
         persistJob = null
+        hydratedFromStore.set(false)
+        settingsStore = null
         apiCallsSavedCount.set(statsOverride.apiCallsSaved)
         networkFetchesCount.set(statsOverride.networkFetches)
         estimatedBytesSavedCount.set(statsOverride.estimatedBytesSaved)

@@ -671,7 +671,9 @@ data class RadarHudSettings(
     val showTelemetryGaugeOnAuto: Boolean = true,
     val gForceCometTailSeconds: Float = TelemetryGaugeState.DEFAULT_COMET_TAIL_SECONDS,
     val gForceCalibrationLatOffset: Double = 0.0,
-    val gForceCalibrationLongOffset: Double = 0.0
+    val gForceCalibrationLongOffset: Double = 0.0,
+    val minTripDistanceMiles: Float = DEFAULT_MIN_TRIP_DISTANCE_MILES,
+    val minTripDurationMinutes: Int = DEFAULT_MIN_TRIP_DURATION_MINUTES
 ) {
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
@@ -697,6 +699,15 @@ data class RadarHudSettings(
         RadarBand.X, RadarBand.K -> xKAutoMuteDelaySec.coerceIn(0, 20)
         RadarBand.KA, RadarBand.MRCD, RadarBand.POP, RadarBand.LASER, RadarBand.UNKNOWN ->
             kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
+    }
+
+    companion object {
+        const val DEFAULT_MIN_TRIP_DISTANCE_MILES: Float = 0.25f
+        const val MIN_TRIP_DISTANCE_MILES: Float = 0.05f
+        const val MAX_TRIP_DISTANCE_MILES: Float = 2.00f
+        const val DEFAULT_MIN_TRIP_DURATION_MINUTES: Int = 3
+        const val MIN_TRIP_DURATION_MINUTES: Int = 0
+        const val MAX_TRIP_DURATION_MINUTES: Int = 15
     }
 }
 
@@ -1097,11 +1108,44 @@ data class TripSummary(
     val completedRoutePoints: List<LatLngPoint> = emptyList(),
     val encounterPins: List<TripEncounterPin> = emptyList(),
     val originPoint: LatLngPoint? = null,
-    val destinationPoint: LatLngPoint? = null
+    val destinationPoint: LatLngPoint? = null,
+    val vehicleId: String? = null,
+    val vehicleName: String? = null,
+    val radarBandCounts: Map<RadarBand, Int> = emptyMap(),
+    val peakCombinedG: Double? = null,
+    val peakLateralG: Double? = null,
+    val peakAccelG: Double? = null,
+    val peakBrakeG: Double? = null,
+    val elevationGainMeters: Double? = null,
+    val elevationLossMeters: Double? = null
 ) {
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
     val alertedSpeedTrapsEncountered: Int get() = speedTrapsCount + radarAlertsCount
+    val durationSeconds: Long get() = ((endedAtMs - startedAtMs).coerceAtLeast(0L) / 1_000L)
     val durationMinutes: Int get() = ((endedAtMs - startedAtMs).coerceAtLeast(0L) / 60_000L).toInt()
+    val displayVehicleName: String
+        get() = vehicleName?.trim()?.takeIf { it.isNotEmpty() } ?: PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
+    val hasGForceStats: Boolean
+        get() = listOf(peakCombinedG, peakLateralG, peakAccelG, peakBrakeG)
+            .any { it != null && it.isFinite() && it > 0.005 }
+    val hasElevationStats: Boolean
+        get() = (elevationGainMeters != null && elevationGainMeters.isFinite()) ||
+            (elevationLossMeters != null && elevationLossMeters.isFinite())
+    val hasTelemetryStats: Boolean
+        get() = hasGForceStats || hasElevationStats
+
+    fun formatDurationCompact(): String {
+        val totalSec = durationSeconds
+        if (totalSec < 60L) return "< 1m"
+        val totalMin = (totalSec / 60L).toInt()
+        val hours = totalMin / 60
+        val remMin = totalMin % 60
+        return when {
+            hours > 0 && remMin > 0 -> "${hours}h ${remMin}m"
+            hours > 0 -> "${hours}h"
+            else -> "${totalMin}m"
+        }
+    }
 }
 
 data class ActivityLogEntry(
@@ -1574,8 +1618,8 @@ enum class PerformanceMetricType(
     ROLL_30_TO_60_MPH("30–60 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 30.0, 60.0),
     ROLL_40_TO_70_MPH("40–70 mph", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.IMPERIAL, 40.0, 70.0),
 
-    // Rolling / Mid-Range — Metric (rounded km/h equivalents, ascending speed order)
-    ROLL_8_TO_100_KMH("8–100 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 8.0 / 1.609344, 100.0 / 1.609344),
+    // Rolling / Mid-Range — Metric (5/10-rounded km/h equivalents, ascending speed order)
+    ROLL_10_TO_100_KMH("10–100 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 10.0 / 1.609344, 100.0 / 1.609344),
     ROLL_25_TO_55_KMH("25–55 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 25.0 / 1.609344, 55.0 / 1.609344),
     ROLL_30_TO_65_KMH("30–65 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 30.0 / 1.609344, 65.0 / 1.609344),
     ROLL_30_TO_80_KMH("30–80 km/h", "s", PerformanceBenchmarkCategory.ROLLING, PerformanceUnitScope.METRIC, 30.0 / 1.609344, 80.0 / 1.609344),
@@ -1605,11 +1649,15 @@ enum class PerformanceMetricType(
         ZERO_TO_60_MPH -> listOf(name, "ZERO_TO_60")
         ROLL_20_TO_40_MPH -> listOf(name, "TWENTY_TO_40")
         ROLL_30_TO_60_MPH -> listOf(name, "THIRTY_TO_60")
+        ROLL_10_TO_100_KMH -> listOf(name, "ROLL_8_TO_100_KMH")
         else -> listOf(name)
     }
 
     companion object {
         const val MPH_TO_KMH: Double = 1.609344
+
+        /** Legacy alias preserved for backward source compatibility with prior verification tests. */
+        val ROLL_8_TO_100_KMH: PerformanceMetricType get() = ROLL_10_TO_100_KMH
 
         fun forCategoryAndUnits(
             category: PerformanceBenchmarkCategory,
@@ -1624,6 +1672,7 @@ enum class PerformanceMetricType(
             "ZERO_TO_60" -> ZERO_TO_60_MPH
             "TWENTY_TO_40" -> ROLL_20_TO_40_MPH
             "THIRTY_TO_60" -> ROLL_30_TO_60_MPH
+            "ROLL_8_TO_100_KMH" -> ROLL_10_TO_100_KMH
             else -> entries.firstOrNull { it.name == rawName }
         }
     }
@@ -1637,8 +1686,38 @@ data class PerformanceRunRecord(
     val endSpeedMph: Double,
     val peakSpeedMph: Double,
     val recordedAtMs: Long = System.currentTimeMillis(),
-    val tripSessionId: String = ""
+    val tripSessionId: String = "",
+    val vehicleId: String = UNASSIGNED_VEHICLE_ID,
+    val vehicleName: String = UNASSIGNED_VEHICLE_NAME
 ) {
+    companion object {
+        const val UNASSIGNED_VEHICLE_ID: String = "unassigned"
+        const val UNASSIGNED_VEHICLE_NAME: String = "Unassigned"
+
+        fun resolveTag(vehicleId: String?, vehicleName: String?): Pair<String, String> {
+            val cleanId = vehicleId?.trim().orEmpty()
+            if (cleanId.isEmpty() ||
+                cleanId.equals(UNASSIGNED_VEHICLE_ID, ignoreCase = true) ||
+                cleanId == VehicleProfile.DEFAULT_STANDALONE_ID
+            ) {
+                return UNASSIGNED_VEHICLE_ID to UNASSIGNED_VEHICLE_NAME
+            }
+            val cleanName = vehicleName?.trim().orEmpty().ifEmpty { UNASSIGNED_VEHICLE_NAME }
+            return cleanId to cleanName
+        }
+    }
+
+    val isUnassigned: Boolean
+        get() = vehicleId.isBlank() ||
+            vehicleId.equals(UNASSIGNED_VEHICLE_ID, ignoreCase = true) ||
+            vehicleId == VehicleProfile.DEFAULT_STANDALONE_ID
+
+    fun resolvedVehicleDisplayName(vehicleNamesById: Map<String, String> = emptyMap()): String {
+        if (isUnassigned) return UNASSIGNED_VEHICLE_NAME
+        return vehicleNamesById[vehicleId]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: vehicleName.trim().ifEmpty { UNASSIGNED_VEHICLE_NAME }
+    }
+
     fun formattedTimeOnly(): String = String.format(java.util.Locale.US, "%.2fs", value)
 
     fun formattedTrapSpeed(useMetricUnits: Boolean = false): String? {
@@ -1679,6 +1758,27 @@ data class PerformanceRunRecord(
     }
 }
 
+sealed interface PerformanceVehicleFilter {
+    val filterKey: String
+
+    data object Global : PerformanceVehicleFilter {
+        override val filterKey: String = GLOBAL_KEY
+    }
+
+    data class Vehicle(
+        val vehicleId: String,
+        val displayName: String,
+        val isGuest: Boolean = false,
+        val isUnassigned: Boolean = false
+    ) : PerformanceVehicleFilter {
+        override val filterKey: String = vehicleId
+    }
+
+    companion object {
+        const val GLOBAL_KEY: String = "__global__"
+    }
+}
+
 data class PerformanceSummaryState(
     val allTimeBests: Map<PerformanceMetricType, PerformanceRunRecord> = emptyMap(),
     val tripBests: Map<PerformanceMetricType, PerformanceRunRecord> = emptyMap(),
@@ -1686,12 +1786,20 @@ data class PerformanceSummaryState(
     val liveRunStatus: String = "Ready — Stop for Standing / Distance or Roll Mid-Range",
     val isLaunchArmed: Boolean = false,
     val tripSessionId: String = "",
-    val isHoldingLastTrip: Boolean = false
+    val isHoldingLastTrip: Boolean = false,
+    val liveRunStatusImperial: String = liveRunStatus,
+    val liveRunStatusMetric: String = liveRunStatus,
+    val perVehicleAllTimeBests: Map<String, Map<PerformanceMetricType, PerformanceRunRecord>> = emptyMap(),
+    val perVehicleTripBests: Map<String, Map<PerformanceMetricType, PerformanceRunRecord>> = emptyMap(),
+    val allRuns: List<PerformanceRunRecord> = recentRuns
 ) {
     val bestZeroTo60: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.ZERO_TO_60_MPH]
     val bestQuarterMile: PerformanceRunRecord? get() = allTimeBests[PerformanceMetricType.QUARTER_MILE]
     val tripBestZeroTo60: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.ZERO_TO_60_MPH]
     val tripBestQuarterMile: PerformanceRunRecord? get() = tripBests[PerformanceMetricType.QUARTER_MILE]
+
+    fun liveRunStatusForUnits(useMetricUnits: Boolean): String =
+        if (useMetricUnits) liveRunStatusMetric else liveRunStatusImperial
 
     fun primaryStandingMetric(useMetricUnits: Boolean): PerformanceMetricType =
         if (useMetricUnits) PerformanceMetricType.ZERO_TO_100_KMH else PerformanceMetricType.ZERO_TO_60_MPH
@@ -1701,6 +1809,94 @@ data class PerformanceSummaryState(
 
     fun shortDistanceMetric(useMetricUnits: Boolean): PerformanceMetricType =
         if (useMetricUnits) PerformanceMetricType.DIST_200M else PerformanceMetricType.EIGHTH_MILE
+
+    fun recordedVehicleIds(): Set<String> = buildSet {
+        addAll(perVehicleAllTimeBests.keys)
+        addAll(perVehicleTripBests.keys)
+        allRuns.forEach { add(it.vehicleId) }
+        allTimeBests.values.forEach { add(it.vehicleId) }
+        tripBests.values.forEach { add(it.vehicleId) }
+    }
+
+    fun latestVehicleName(vehicleId: String): String? {
+        allRuns.firstOrNull { it.vehicleId == vehicleId && it.vehicleName.isNotBlank() }?.let {
+            return it.vehicleName
+        }
+        perVehicleAllTimeBests[vehicleId]?.values?.firstOrNull { it.vehicleName.isNotBlank() }?.let {
+            return it.vehicleName
+        }
+        return null
+    }
+
+    /**
+     * Projects All-Time Bests, Current Trip Bests, and Recent Runs for the selected
+     * [PerformanceVehicleFilter].
+     *
+     * - [PerformanceVehicleFilter.Global] aggregates saved Garage vehicles and pre-hotfix
+     *   untagged ("unassigned") records while excluding Guest/temporary rental cars.
+     * - [PerformanceVehicleFilter.Vehicle] isolates records strictly to that single vehicleId.
+     */
+    fun projectedForFilter(
+        filter: PerformanceVehicleFilter,
+        garageVehicleIds: Set<String>
+    ): PerformanceSummaryState {
+        val allowedIds: Set<String> = when (filter) {
+            PerformanceVehicleFilter.Global -> garageVehicleIds + PerformanceRunRecord.UNASSIGNED_VEHICLE_ID
+            is PerformanceVehicleFilter.Vehicle -> setOf(filter.vehicleId)
+        }
+
+        val filteredAllTime = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
+        if (perVehicleAllTimeBests.isNotEmpty()) {
+            for (vehId in allowedIds) {
+                val perVehicleMap = perVehicleAllTimeBests[vehId] ?: continue
+                for ((metric, rec) in perVehicleMap) {
+                    val existing = filteredAllTime[metric]
+                    if (existing == null || rec.value < existing.value) {
+                        filteredAllTime[metric] = rec
+                    }
+                }
+            }
+        } else {
+            val source = if (allRuns.isNotEmpty()) allRuns else allTimeBests.values.toList()
+            for (rec in source) {
+                if (rec.vehicleId !in allowedIds) continue
+                val existing = filteredAllTime[rec.metricType]
+                if (existing == null || rec.value < existing.value) {
+                    filteredAllTime[rec.metricType] = rec
+                }
+            }
+        }
+
+        val filteredTrip = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
+        if (perVehicleTripBests.isNotEmpty()) {
+            for (vehId in allowedIds) {
+                val perVehicleMap = perVehicleTripBests[vehId] ?: continue
+                for ((metric, rec) in perVehicleMap) {
+                    val existing = filteredTrip[metric]
+                    if (existing == null || rec.value < existing.value) {
+                        filteredTrip[metric] = rec
+                    }
+                }
+            }
+        } else {
+            for ((metric, rec) in tripBests) {
+                if (rec.vehicleId !in allowedIds) continue
+                val existing = filteredTrip[metric]
+                if (existing == null || rec.value < existing.value) {
+                    filteredTrip[metric] = rec
+                }
+            }
+        }
+
+        val filteredRecent = allRuns.filter { it.vehicleId in allowedIds }
+
+        return copy(
+            allTimeBests = filteredAllTime.toMap(),
+            tripBests = filteredTrip.toMap(),
+            recentRuns = filteredRecent,
+            isHoldingLastTrip = isHoldingLastTrip && filteredTrip.isNotEmpty()
+        )
+    }
 }
 
 enum class TelemetrySpeedSource(val label: String, val shortBadge: String) {

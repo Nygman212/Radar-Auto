@@ -2541,12 +2541,20 @@ object RadarAppState {
         dispatch(RadarCommand.ResetPerformanceTrip)
     }
 
-    fun requestResetPerformanceMetric(metricType: PerformanceMetricType) {
-        dispatch(RadarCommand.ResetPerformanceMetric(metricType))
+    fun requestResetPerformanceMetric(
+        metricType: PerformanceMetricType,
+        vehicleId: String? = null
+    ) {
+        dispatch(RadarCommand.ResetPerformanceMetric(metricType = metricType, vehicleId = vehicleId))
     }
 
-    fun requestClearPerformanceRecords() {
-        dispatch(RadarCommand.ClearPerformanceRecords)
+    fun requestClearPerformanceRecords(vehicleIds: Set<String>? = null) {
+        dispatch(RadarCommand.ClearPerformanceRecords(vehicleIds = vehicleIds))
+    }
+
+    fun requestDeleteVehiclePerformanceRuns(vehicleIds: Set<String>) {
+        if (vehicleIds.isEmpty()) return
+        dispatch(RadarCommand.DeleteVehiclePerformanceRuns(vehicleIds = vehicleIds))
     }
 
     fun updateSpeedSourceSnapshot(snapshot: SpeedSourceSnapshot) {
