@@ -1,0 +1,987 @@
+package com.example.phone
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.location.Location
+import android.os.Build
+import android.os.PowerManager
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.example.BuildConfig
+import com.example.R
+import com.example.auto.AutoViewportMetrics
+import com.example.service.MapTileCacheStats
+import com.example.service.TelemetryLogStorageStats
+import com.example.state.ActiveTripTelemetry
+import com.example.state.AiTriageHealthState
+import com.example.state.EffectiveClusterEmissionMode
+import com.example.state.NavStepPreview
+import com.example.state.PollingModeState
+import com.example.state.RadarAppState
+import com.example.state.RadarHudSettings
+import com.example.state.RouteDestination
+import com.example.state.TelemetryGaugeState
+import com.example.state.TelemetryStats
+import com.example.state.TomTomApiHealthState
+import com.example.state.TomTomHealthStatus
+import com.example.state.UnidenAutomationState
+import com.example.state.UnidenConnectionState
+import com.example.state.VehicleIdentity
+import com.example.state.VehicleProfile
+import com.example.state.VehicleProfileClassifier
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarTheme
+import com.example.ui.theme.SignalEmerald
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.google.firebase.FirebaseApp
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private const val WZSABRE_PACKAGE_NAME = "app.sabre.wzsabre"
+
+data class DiagnosticsHealthItem(
+    val label: String,
+    val value: String,
+    val isOk: Boolean,
+    val badgeText: String = if (isOk) "[OK]" else "[WARN]"
+)
+
+/**
+ * Immutable, zero-polling diagnostic snapshot assembled from existing in-memory/persisted
+ * flows plus one-shot system service checks on screen entry or manual refresh.
+ */
+data class DiagnosticsSystemSnapshot(
+    val capturedAtMs: Long = System.currentTimeMillis(),
+    val versionName: String = BuildConfig.VERSION_NAME,
+    val versionCode: Int = BuildConfig.VERSION_CODE,
+    val applicationId: String = BuildConfig.APPLICATION_ID,
+    // 1. Permissions & Power
+    val locationModeItem: DiagnosticsHealthItem,
+    val bluetoothPermItem: DiagnosticsHealthItem,
+    val notificationsPermItem: DiagnosticsHealthItem,
+    val microphonePermItem: DiagnosticsHealthItem,
+    val radarHudBatteryItem: DiagnosticsHealthItem,
+    val wzSabreBatteryItem: DiagnosticsHealthItem,
+    // 2. Android Auto & Cluster Snapshot
+    val aaSessionItem: DiagnosticsHealthItem,
+    val aaSurfaceSync3GateItem: DiagnosticsHealthItem,
+    val activeVehicleItem: DiagnosticsHealthItem,
+    val clusterTbtModeItem: DiagnosticsHealthItem,
+    val lastTripUpdateItem: DiagnosticsHealthItem,
+    // 3. Phase 5 Sensors & 25 MB FIFO Buffer
+    val gpsAccuracyFixItem: DiagnosticsHealthItem,
+    val coldStartAltGateItem: DiagnosticsHealthItem,
+    val barometerSensorItem: DiagnosticsHealthItem,
+    val linearAccelCalibItem: DiagnosticsHealthItem,
+    val fifoBufferUsageItem: DiagnosticsHealthItem,
+    // 4. API & 21-Day Tile Cache Health
+    val tomTomApiItem: DiagnosticsHealthItem,
+    val firebaseAppCheckItem: DiagnosticsHealthItem,
+    val tileCacheSummaryItem: DiagnosticsHealthItem,
+    val tileCacheTtlSavingsItem: DiagnosticsHealthItem,
+    // 5. BLE & SABRE IPC Summary lines for Full System Snapshot clipboard export
+    val bleSummaryLine: String,
+    val sabreSummaryLine: String
+) {
+    val permissionsAndPowerItems: List<DiagnosticsHealthItem>
+        get() = listOf(
+            locationModeItem,
+            bluetoothPermItem,
+            notificationsPermItem,
+            microphonePermItem,
+            radarHudBatteryItem,
+            wzSabreBatteryItem
+        )
+
+    val aaAndClusterItems: List<DiagnosticsHealthItem>
+        get() = listOf(
+            aaSessionItem,
+            aaSurfaceSync3GateItem,
+            activeVehicleItem,
+            clusterTbtModeItem,
+            lastTripUpdateItem
+        )
+
+    val phase5SensorItems: List<DiagnosticsHealthItem>
+        get() = listOf(
+            gpsAccuracyFixItem,
+            coldStartAltGateItem,
+            barometerSensorItem,
+            linearAccelCalibItem,
+            fifoBufferUsageItem
+        )
+
+    val apiAndTileCacheItems: List<DiagnosticsHealthItem>
+        get() = listOf(
+            tomTomApiItem,
+            firebaseAppCheckItem,
+            tileCacheSummaryItem,
+            tileCacheTtlSavingsItem
+        )
+
+    fun formatFullSystemSnapshotReport(): String {
+        val tsFormatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        return buildString {
+            appendLine("=== RadarHUD Full System Snapshot ===")
+            appendLine("Generated: ${tsFormatter.format(Date(capturedAtMs))}")
+            appendLine("Build / Version: v$versionName (Build $versionCode) • Phase 6")
+            appendLine("Package: $applicationId")
+            appendLine()
+            appendLine("[Permissions & Power Health]")
+            permissionsAndPowerItems.forEach { item ->
+                appendLine("- ${item.label}: ${item.badgeText} ${item.value}")
+            }
+            appendLine()
+            appendLine("[Android Auto & Cluster Snapshot]")
+            aaAndClusterItems.forEach { item ->
+                appendLine("- ${item.label}: ${item.badgeText} ${item.value}")
+            }
+            appendLine()
+            appendLine("[BLE & SABRE IPC Summary]")
+            appendLine("- Uniden R8 BLE: $bleSummaryLine")
+            appendLine("- WzSabre IPC: $sabreSummaryLine")
+            appendLine()
+            appendLine("[Phase 5 Sensors & 25 MB FIFO Buffer]")
+            phase5SensorItems.forEach { item ->
+                appendLine("- ${item.label}: ${item.badgeText} ${item.value}")
+            }
+            appendLine()
+            appendLine("[API & 21-Day Tile Cache Status]")
+            apiAndTileCacheItems.forEach { item ->
+                appendLine("- ${item.label}: ${item.badgeText} ${item.value}")
+            }
+        }.trimEnd()
+    }
+}
+
+/**
+ * Builds a deterministic [DiagnosticsSystemSnapshot] without starting any background polling loops.
+ */
+fun buildDiagnosticsSystemSnapshot(
+    context: Context?,
+    permissions: PermissionStatusSnapshot? = null,
+    carSessionActive: Boolean = false,
+    carWasConnectedInSession: Boolean = false,
+    autoSurfaceWidthPx: Int = 0,
+    autoSurfaceHeightPx: Int = 0,
+    autoSurfaceDpi: Int = 0,
+    activeVehicleProfile: VehicleProfile = VehicleProfile.defaultStandalone(),
+    connectedVehicleIdentity: VehicleIdentity? = null,
+    settings: RadarHudSettings = RadarHudSettings(),
+    activeDestination: RouteDestination? = null,
+    navStepPreview: NavStepPreview? = null,
+    activeTrip: ActiveTripTelemetry = ActiveTripTelemetry(),
+    currentLocation: Location? = null,
+    telemetryGaugeState: TelemetryGaugeState = TelemetryGaugeState(),
+    telemetryLogStorageStats: TelemetryLogStorageStats = TelemetryLogStorageStats(),
+    tomTomApiHealth: TomTomApiHealthState = TomTomApiHealthState(),
+    aiTriageHealth: AiTriageHealthState = AiTriageHealthState(),
+    mapTileCacheStats: MapTileCacheStats = MapTileCacheStats(),
+    unidenState: UnidenConnectionState = UnidenConnectionState.Disconnected,
+    telemetryStats: TelemetryStats = TelemetryStats(),
+    totalBlePacketsCaptured: Long = 0L,
+    unmappedBlePacketsCount: Int = 0,
+    unidenAutomation: UnidenAutomationState = UnidenAutomationState(),
+    pollingMode: PollingModeState = PollingModeState(),
+    sabreIpc: RadarAppState.SabreIpcDiagnostics = RadarAppState.SabreIpcDiagnostics(),
+    nowMs: Long = System.currentTimeMillis()
+): DiagnosticsSystemSnapshot {
+    val timeOnlyFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    // 1. Permissions & Power checks
+    val fineGranted = permissions?.fineLocationGranted ?: (context?.let {
+        ContextCompat.checkSelfPermission(it, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+    } ?: true)
+    val coarseGranted = fineGranted || (context?.let {
+        ContextCompat.checkSelfPermission(it, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+    } ?: false)
+    val bgLocationGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && context != null) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+    } else {
+        fineGranted
+    }
+
+    val locationModeItem = when {
+        fineGranted && bgLocationGranted -> DiagnosticsHealthItem(
+            label = "Location Mode",
+            value = "Fine + All-the-Time (Background)",
+            isOk = true
+        )
+        fineGranted -> DiagnosticsHealthItem(
+            label = "Location Mode",
+            value = "Fine (While Using App / Foreground Service)",
+            isOk = true
+        )
+        coarseGranted -> DiagnosticsHealthItem(
+            label = "Location Mode",
+            value = "Coarse Only (Enable Precise Location)",
+            isOk = false
+        )
+        else -> DiagnosticsHealthItem(
+            label = "Location Mode",
+            value = "Missing Location Permission",
+            isOk = false
+        )
+    }
+
+    val btScanGranted = permissions?.bluetoothScanGranted ?: true
+    val btConnGranted = permissions?.bluetoothConnectGranted ?: true
+    val btOk = btScanGranted && btConnGranted
+    val bluetoothPermItem = DiagnosticsHealthItem(
+        label = "Bluetooth (BLE & HFP)",
+        value = if (btOk) "Granted (Scan + Connect)" else "Missing Scan/Connect Permission",
+        isOk = btOk
+    )
+
+    val notifOk = permissions?.postNotificationsGranted ?: true
+    val notificationsPermItem = DiagnosticsHealthItem(
+        label = "Notifications",
+        value = if (notifOk) "Granted (Foreground HUD & Alerts)" else "Muted / Permission Missing",
+        isOk = notifOk
+    )
+
+    val micOk = permissions?.recordAudioGranted ?: true
+    val microphonePermItem = DiagnosticsHealthItem(
+        label = "Microphone",
+        value = if (micOk) "Granted (Hands-Free Voice)" else "Missing (Voice Commands Disabled)",
+        isOk = micOk
+    )
+
+    val powerManager = context?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val radarHudUnrestricted = runCatching {
+        if (powerManager != null && context != null) {
+            powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        } else {
+            false
+        }
+    }.getOrDefault(false)
+
+    val radarHudBatteryItem = DiagnosticsHealthItem(
+        label = "RadarHUD Battery",
+        value = if (radarHudUnrestricted) "Unrestricted" else "Optimized (Recommend Unrestricted)",
+        isOk = radarHudUnrestricted
+    )
+
+    val sabreInstalled = runCatching {
+        if (context != null) {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(WZSABRE_PACKAGE_NAME, 0) != null
+        } else {
+            !sabreIpc.pluginPackage.isNullOrBlank() || sabreIpc.handshakeConfirmed
+        }
+    }.getOrElse {
+        !sabreIpc.pluginPackage.isNullOrBlank() || sabreIpc.handshakeConfirmed
+    }
+    val sabreUnrestricted = runCatching {
+        if (powerManager != null && sabreInstalled) {
+            powerManager.isIgnoringBatteryOptimizations(WZSABRE_PACKAGE_NAME)
+        } else {
+            false
+        }
+    }.getOrDefault(false)
+
+    val wzSabreBatteryItem = when {
+        sabreInstalled && sabreUnrestricted -> DiagnosticsHealthItem(
+            label = "WzSabre ($WZSABRE_PACKAGE_NAME)",
+            value = "Installed • Battery Unrestricted",
+            isOk = true
+        )
+        sabreInstalled -> DiagnosticsHealthItem(
+            label = "WzSabre ($WZSABRE_PACKAGE_NAME)",
+            value = "Installed • Battery Optimized (Set Unrestricted)",
+            isOk = false
+        )
+        else -> DiagnosticsHealthItem(
+            label = "WzSabre ($WZSABRE_PACKAGE_NAME)",
+            value = "Not Installed / Optional Companion",
+            isOk = false
+        )
+    }
+
+    // 2. Android Auto & Cluster Snapshot
+    val aaSessionItem = when {
+        carSessionActive -> DiagnosticsHealthItem(
+            label = "Head-Unit Session",
+            value = "Connected (Active Android Auto Session)",
+            isOk = true
+        )
+        carWasConnectedInSession -> DiagnosticsHealthItem(
+            label = "Head-Unit Session",
+            value = "Disconnected (Previous Session Recorded)",
+            isOk = true
+        )
+        else -> DiagnosticsHealthItem(
+            label = "Head-Unit Session",
+            value = "Standby (Phone Companion Active)",
+            isOk = true
+        )
+    }
+
+    val hasSurfaceDims = autoSurfaceWidthPx > 0 && autoSurfaceHeightPx > 0
+    val shortEdgePx = if (hasSurfaceDims) minOf(autoSurfaceWidthPx, autoSurfaceHeightPx) else 0
+    val effectiveDpi = if (autoSurfaceDpi > 0) autoSurfaceDpi else 160
+    val sync3GateApplies = if (hasSurfaceDims) {
+        shortEdgePx <= AutoViewportMetrics.COMPACT_LOW_DPI_SHORT_EDGE_PX ||
+            effectiveDpi <= AutoViewportMetrics.COMPACT_LOW_DPI_MAX_DPI
+    } else {
+        VehicleProfileClassifier.resolveEffectiveClusterMode(
+            activeVehicleProfile.clusterTelemetryMode,
+            activeVehicleProfile,
+            connectedVehicleIdentity
+        ) == EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP &&
+            activeVehicleProfile.id == VehicleProfile.PRESET_FORD_FLEX_ID
+    }
+    val aaSurfaceText = if (hasSurfaceDims) {
+        "${autoSurfaceWidthPx}×${autoSurfaceHeightPx}px @ ${effectiveDpi}dpi • " +
+            "SYNC 3 Gate (<=520px || <=160dpi): ${if (sync3GateApplies) "APPLIES" else "Standard"}"
+    } else {
+        "No Active Surface • SYNC 3 Gate (<=520px || <=160dpi): ${if (sync3GateApplies) "APPLIES (Profile)" else "Standby"}" +
+            " • AA Gauge: ${if (settings.showTelemetryGaugeOnAuto) "ON" else "OFF"}"
+    }
+    val aaSurfaceSync3GateItem = DiagnosticsHealthItem(
+        label = "AA Surface & SYNC 3 Gate",
+        value = aaSurfaceText,
+        isOk = true
+    )
+
+    val vehicleSlotLabel = when {
+        activeVehicleProfile.isStandaloneDefault -> "Standalone"
+        activeVehicleProfile.isRentalGuest -> "Guest (45-Day)"
+        else -> "Garage (Pinned)"
+    }
+    val scaleText = String.format(Locale.US, "%.2fx", activeVehicleProfile.effectiveMapIconScale())
+        .replace(".00x", ".0x")
+        .replace(".50x", ".5x")
+    val activeVehicleItem = DiagnosticsHealthItem(
+        label = "Active Vehicle Profile",
+        value = "${activeVehicleProfile.displayName} • $vehicleSlotLabel • Scale $scaleText",
+        isOk = true
+    )
+
+    val effectiveClusterMode = VehicleProfileClassifier.resolveEffectiveClusterMode(
+        telemetryMode = activeVehicleProfile.clusterTelemetryMode,
+        profile = activeVehicleProfile,
+        identity = connectedVehicleIdentity
+    )
+    val clusterShortMode = when (effectiveClusterMode) {
+        EffectiveClusterEmissionMode.GATED -> "Gated"
+        EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> "Full-Trip"
+    }
+    val clusterPrefLabel = activeVehicleProfile.clusterTelemetryMode.shortLabel
+    val clusterThresholds = if (effectiveClusterMode == EffectiveClusterEmissionMode.GATED) {
+        String.format(
+            Locale.US,
+            "Hwy %.1f mi / Surf %d ft",
+            settings.tbtHighwayAdvanceMiles,
+            settings.tbtSurfaceAdvanceFeet
+        )
+    } else {
+        "1 Hz Continuous Stream"
+    }
+    val clusterTbtModeItem = DiagnosticsHealthItem(
+        label = "Cluster TBT Mode",
+        value = "$clusterShortMode ($clusterPrefLabel -> ${effectiveClusterMode.label} • $clusterThresholds)",
+        isOk = true
+    )
+
+    val lastTripValue = when {
+        navStepPreview != null -> {
+            val distLabel = formatDiagnosticsDistance(navStepPreview.distanceMeters, settings.useMetricUnits)
+            val remLabel = formatDiagnosticsDistance(navStepPreview.remainingMeters, settings.useMetricUnits)
+            val road = navStepPreview.roadName.ifBlank { activeDestination?.name ?: "Active Route" }
+            val tsLabel = if (activeTrip.startedAtMs > 0L) {
+                timeOnlyFormatter.format(Date(nowMs))
+            } else {
+                "Live"
+            }
+            "Next turn $distLabel ($remLabel rem) on $road • Updated $tsLabel"
+        }
+        activeDestination != null -> {
+            "Routing to ${activeDestination.name} • Awaiting step preview"
+        }
+        activeTrip.distanceMiles > 0.0 -> {
+            val drivenLabel = if (settings.useMetricUnits) {
+                String.format(Locale.US, "%.1f km", activeTrip.distanceMiles * 1.609344)
+            } else {
+                String.format(Locale.US, "%.1f mi", activeTrip.distanceMiles)
+            }
+            "Free-Drive Session ($drivenLabel driven)"
+        }
+        else -> "No Active Route (Free-Drive Standby)"
+    }
+    val lastTripUpdateItem = DiagnosticsHealthItem(
+        label = "Last Trip Update",
+        value = lastTripValue,
+        isOk = true
+    )
+
+    // 3. Phase 5 Sensors & 25 MB FIFO Buffer
+    val hasGpsFix = currentLocation != null
+    val gpsAccuracyMeters = currentLocation?.takeIf { it.hasAccuracy() }?.accuracy
+    val gpsFixAgeSec = currentLocation?.time?.takeIf { it > 0L }?.let { locTime ->
+        ((nowMs - locTime).coerceAtLeast(0L) / 1000L)
+    }
+    val gpsAccuracyOk = hasGpsFix && (gpsAccuracyMeters == null || gpsAccuracyMeters < 15f)
+    val gpsValue = if (hasGpsFix) {
+        val accPart = gpsAccuracyMeters?.let { String.format(Locale.US, "±%.1f m", it) } ?: "Fix Acquired"
+        val agePart = gpsFixAgeSec?.let { "${it}s ago" } ?: "Live"
+        "$accPart • Age $agePart"
+    } else {
+        "No Active Fix (Awaiting GPS Lock)"
+    }
+    val gpsAccuracyFixItem = DiagnosticsHealthItem(
+        label = "GPS Accuracy & Fix Age",
+        value = gpsValue,
+        isOk = gpsAccuracyOk
+    )
+
+    val isAltLocked = telemetryGaugeState.isAltitudeLocked
+    val formattedAlt = telemetryGaugeState.currentAltitudeMeters?.takeIf { isAltLocked && it.isFinite() }?.let { altM ->
+        if (settings.useMetricUnits) {
+            String.format(Locale.US, "%d m", altM.roundToInt())
+        } else {
+            String.format(Locale.US, "%d ft", (altM * TelemetryGaugeState.METERS_TO_FEET).roundToInt())
+        }
+    } ?: "ALT --"
+    val coldStartAltGateItem = DiagnosticsHealthItem(
+        label = "< 15m Cold-Start ALT Gate",
+        value = if (isAltLocked) {
+            "LOCKED (< 15m met • Displaying $formattedAlt)"
+        } else {
+            "GATE ACTIVE (Holding ALT -- until GPS accuracy < 15m)"
+        },
+        isOk = isAltLocked
+    )
+
+    val hasBarometerHw = telemetryGaugeState.hasBarometerHardware || runCatching {
+        val sm = context?.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        sm?.getDefaultSensor(Sensor.TYPE_PRESSURE) != null
+    }.getOrDefault(false)
+    val baroFusionLabel = when {
+        telemetryGaugeState.isBarometricAltitude -> "Baro + GPS Complementary Filter ($formattedAlt)"
+        hasBarometerHw -> "Sensor.TYPE_PRESSURE Present • Standing By ($formattedAlt)"
+        else -> "No TYPE_PRESSURE Sensor • GPS-Only Mode ($formattedAlt)"
+    }
+    val barometerSensorItem = DiagnosticsHealthItem(
+        label = "Barometer (TYPE_PRESSURE)",
+        value = baroFusionLabel,
+        isOk = hasBarometerHw || isAltLocked
+    )
+
+    val calibTimePart = if (telemetryGaugeState.lastCalibratedAtMs > 0L) {
+        "Calibrated ${timeOnlyFormatter.format(Date(telemetryGaugeState.lastCalibratedAtMs))}"
+    } else {
+        "Default Zero"
+    }
+    val sensorStatePart = when {
+        telemetryGaugeState.sensorsActive -> "50 Hz Active"
+        telemetryGaugeState.isSessionIdle -> "Session Idle (Unregistered)"
+        !telemetryGaugeState.slotMode.isEnabled -> "Slot Mode None (Off)"
+        else -> "Standby"
+    }
+    val linearAccelCalibItem = DiagnosticsHealthItem(
+        label = "Linear Accel & Zero Offset",
+        value = String.format(
+            Locale.US,
+            "%s • Zero Lat %+.3fg / Long %+.3fg (%s)",
+            sensorStatePart,
+            telemetryGaugeState.calibrationLatOffsetG,
+            telemetryGaugeState.calibrationLongOffsetG,
+            calibTimePart
+        ),
+        isOk = telemetryGaugeState.sensorsActive || !telemetryGaugeState.slotMode.isEnabled || telemetryGaugeState.isSessionIdle
+    )
+
+    val fifoPct = String.format(Locale.US, "%.1f%%", telemetryLogStorageStats.usageFraction * 100f)
+    val fifoBufferUsageItem = DiagnosticsHealthItem(
+        label = "25 MB FIFO Log Buffer",
+        value = "${telemetryLogStorageStats.formatUsedSpace()} / ${telemetryLogStorageStats.formatMaxSpace()} ($fifoPct) • " +
+            "${telemetryLogStorageStats.sampleCount} samples • ${telemetryLogStorageStats.segmentCount} seg(s) • " +
+            "Pruned ${telemetryLogStorageStats.prunedSegmentCount}",
+        isOk = telemetryLogStorageStats.usedBytes <= telemetryLogStorageStats.maxBytes
+    )
+
+    // 4. API & 21-Day Tile Cache Health
+    val tomTomKeyPresent = com.example.service.MapsConfig.hasConfiguredTomTomKey()
+    val tomTomOk = tomTomKeyPresent &&
+        tomTomApiHealth.status != TomTomHealthStatus.KEY_ERROR &&
+        tomTomApiHealth.status != TomTomHealthStatus.RATE_LIMIT &&
+        tomTomApiHealth.status != TomTomHealthStatus.NETWORK_ERROR
+    val tomTomHttpPart = tomTomApiHealth.lastHttpCode?.let { " • HTTP $it" } ?: ""
+    val tomTomLatPart = tomTomApiHealth.lastLatencyMs?.let { " • ${it}ms" } ?: ""
+    val tomTomStatusLabel = when {
+        !tomTomKeyPresent -> "TOMTOM_API_KEY Missing in Secrets"
+        tomTomApiHealth.status == TomTomHealthStatus.OK -> "OK$tomTomHttpPart$tomTomLatPart"
+        tomTomApiHealth.status == TomTomHealthStatus.UNCHECKED -> "Key Configured • Ready$tomTomHttpPart"
+        else -> "${tomTomApiHealth.status.name}$tomTomHttpPart$tomTomLatPart"
+    }
+    val tomTomApiItem = DiagnosticsHealthItem(
+        label = "TomTom Routing & Traffic",
+        value = tomTomStatusLabel,
+        isOk = tomTomOk
+    )
+
+    val firebaseReady = runCatching {
+        context == null || FirebaseApp.getApps(context).isNotEmpty()
+    }.getOrDefault(true)
+    val appCheckProviderLabel = if (BuildConfig.DEBUG) "Debug Provider" else "reCAPTCHA Provider"
+    val aiStatusPart = when {
+        !aiTriageHealth.lastError.isNullOrBlank() -> "AI Warn: ${aiTriageHealth.lastError}"
+        aiTriageHealth.isAnalyzing -> "AI Analyzing…"
+        aiTriageHealth.lastLatencyMs != null -> "AI OK (${aiTriageHealth.lastLatencyMs}ms)"
+        else -> "AI Co-Pilot Ready"
+    }
+    val firebaseOk = firebaseReady && aiTriageHealth.lastError.isNullOrBlank()
+    val firebaseAppCheckItem = DiagnosticsHealthItem(
+        label = "Firebase & App Check",
+        value = "${if (firebaseReady) "Initialized" else "Not Initialized"} • $appCheckProviderLabel • $aiStatusPart",
+        isOk = firebaseOk
+    )
+
+    val tileCacheSummaryItem = DiagnosticsHealthItem(
+        label = "MapTileCacheManager",
+        value = "${mapTileCacheStats.cachedTileCount} tiles • ${mapTileCacheStats.formattedUsedMb()} / ${mapTileCacheStats.formattedMaxMb()}",
+        isOk = !mapTileCacheStats.isClearing
+    )
+
+    val tileCacheTtlSavingsItem = DiagnosticsHealthItem(
+        label = "21-Day TTL & Saved Quota",
+        value = "${mapTileCacheStats.retentionDays}-Day Static TTL Active • " +
+            "${mapTileCacheStats.apiCallsSaved} calls saved (${mapTileCacheStats.formattedDataSaved()} • ${mapTileCacheStats.hitRatePercent}% hit)",
+        isOk = mapTileCacheStats.retentionDays == 21
+    )
+
+    // 5. BLE & SABRE IPC summaries
+    val bleConnLabel = when (unidenState) {
+        is UnidenConnectionState.Connected -> "Connected (${unidenState.deviceName} ${unidenState.deviceAddress})"
+        is UnidenConnectionState.Connecting -> "Connecting (${unidenState.deviceName})"
+        is UnidenConnectionState.Scanning -> "Scanning"
+        is UnidenConnectionState.PairingRequired -> "Pairing Required"
+        is UnidenConnectionState.Error -> "Error (${unidenState.message})"
+        UnidenConnectionState.Disconnected -> "Disconnected"
+    }
+    val rssiText = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
+    val bleSummaryLine = "$bleConnLabel • Captured $totalBlePacketsCaptured • Parsed ${telemetryStats.alertsParsed} • " +
+        "Unmapped $unmappedBlePacketsCount$rssiText • Mode ${unidenAutomation.activeMode.shortCode} • " +
+        "BSM Filtered ${unidenAutomation.bsmFilteredCount}"
+
+    val sabreHandshakeText = when {
+        !sabreIpc.lastErrorMessage.isNullOrBlank() -> "ERROR (${sabreIpc.lastErrorMessage})"
+        sabreIpc.handshakeConfirmed -> "IPC OK"
+        else -> "STANDBY"
+    }
+    val sabreSummaryLine = "${sabreIpc.pluginName ?: sabreIpc.pluginPackage ?: "No Plugin"} " +
+        "${sabreIpc.pluginVersion?.let { "v$it " }.orEmpty()}• $sabreHandshakeText • " +
+        "Alerts ${sabreIpc.lastAlertCount} • Timeouts ${sabreIpc.consecutiveFetchTimeouts} • " +
+        "Cadence ${if (pollingMode.isSabrePaused) "PAUSED" else "${pollingMode.sabreIntervalSec}s"}"
+
+    return DiagnosticsSystemSnapshot(
+        capturedAtMs = nowMs,
+        locationModeItem = locationModeItem,
+        bluetoothPermItem = bluetoothPermItem,
+        notificationsPermItem = notificationsPermItem,
+        microphonePermItem = microphonePermItem,
+        radarHudBatteryItem = radarHudBatteryItem,
+        wzSabreBatteryItem = wzSabreBatteryItem,
+        aaSessionItem = aaSessionItem,
+        aaSurfaceSync3GateItem = aaSurfaceSync3GateItem,
+        activeVehicleItem = activeVehicleItem,
+        clusterTbtModeItem = clusterTbtModeItem,
+        lastTripUpdateItem = lastTripUpdateItem,
+        gpsAccuracyFixItem = gpsAccuracyFixItem,
+        coldStartAltGateItem = coldStartAltGateItem,
+        barometerSensorItem = barometerSensorItem,
+        linearAccelCalibItem = linearAccelCalibItem,
+        fifoBufferUsageItem = fifoBufferUsageItem,
+        tomTomApiItem = tomTomApiItem,
+        firebaseAppCheckItem = firebaseAppCheckItem,
+        tileCacheSummaryItem = tileCacheSummaryItem,
+        tileCacheTtlSavingsItem = tileCacheTtlSavingsItem,
+        bleSummaryLine = bleSummaryLine,
+        sabreSummaryLine = sabreSummaryLine
+    )
+}
+
+private fun formatDiagnosticsDistance(meters: Int, useMetricUnits: Boolean): String {
+    val safeMeters = meters.coerceAtLeast(0)
+    return if (useMetricUnits) {
+        if (safeMeters < 1000) {
+            "$safeMeters m"
+        } else {
+            String.format(Locale.US, "%.1f km", safeMeters / 1000.0)
+        }
+    } else {
+        val miles = safeMeters / 1609.344
+        if (miles < 0.2) {
+            "${(safeMeters * 3.2808399).roundToInt()} ft"
+        } else {
+            String.format(Locale.US, "%.1f mi", miles)
+        }
+    }
+}
+
+@Composable
+fun DiagnosticsSnapshotActionRow(
+    snapshotCopiedNotice: Boolean,
+    onCopyFullSnapshot: () -> Unit,
+    onRefreshSnapshot: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilledTonalButton(
+                onClick = onCopyFullSnapshot,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_copy_full_snapshot_button")
+            ) {
+                Icon(
+                    imageVector = if (snapshotCopiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.diagnostics_copy_full_snapshot_button),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+            OutlinedButton(
+                onClick = onRefreshSnapshot,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_refresh_snapshot_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = stringResource(R.string.diagnostics_refresh_snapshot_cd),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.map_tile_cache_refresh),
+                    maxLines = 1,
+                    softWrap = false,
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+        }
+        if (snapshotCopiedNotice) {
+            Text(
+                text = stringResource(R.string.diagnostics_copy_full_snapshot_copied),
+                style = MaterialTheme.typography.labelSmall,
+                color = SignalEmerald,
+                modifier = Modifier.testTag("diagnostics_full_snapshot_copied_notice")
+            )
+        }
+    }
+}
+
+@Composable
+fun DiagnosticsPermissionsPowerCard(
+    snapshot: DiagnosticsSystemSnapshot,
+    modifier: Modifier = Modifier
+) {
+    DiagnosticsReadOnlyHealthCard(
+        title = stringResource(R.string.diagnostics_permissions_power_title),
+        icon = Icons.Default.Security,
+        items = snapshot.permissionsAndPowerItems,
+        testTag = "diagnostics_permissions_power_card",
+        modifier = modifier
+    )
+}
+
+@Composable
+fun DiagnosticsAutoClusterCard(
+    snapshot: DiagnosticsSystemSnapshot,
+    modifier: Modifier = Modifier
+) {
+    DiagnosticsReadOnlyHealthCard(
+        title = stringResource(R.string.diagnostics_aa_cluster_title),
+        icon = Icons.Default.DirectionsCar,
+        items = snapshot.aaAndClusterItems,
+        testTag = "diagnostics_aa_cluster_card",
+        modifier = modifier
+    )
+}
+
+@Composable
+fun DiagnosticsPhase5SensorsCard(
+    snapshot: DiagnosticsSystemSnapshot,
+    modifier: Modifier = Modifier
+) {
+    DiagnosticsReadOnlyHealthCard(
+        title = stringResource(R.string.diagnostics_phase5_sensors_title),
+        icon = Icons.Default.Sensors,
+        items = snapshot.phase5SensorItems,
+        testTag = "diagnostics_phase5_sensors_card",
+        modifier = modifier
+    )
+}
+
+@Composable
+fun DiagnosticsApiTileCacheCard(
+    snapshot: DiagnosticsSystemSnapshot,
+    modifier: Modifier = Modifier
+) {
+    DiagnosticsReadOnlyHealthCard(
+        title = stringResource(R.string.diagnostics_api_tile_cache_title),
+        icon = Icons.Default.Map,
+        items = snapshot.apiAndTileCacheItems,
+        testTag = "diagnostics_api_tile_cache_card",
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun DiagnosticsReadOnlyHealthCard(
+    title: String,
+    icon: ImageVector,
+    items: List<DiagnosticsHealthItem>,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val allOk = items.all { it.isOk }
+    val warnCount = items.count { !it.isOk }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (allOk) ElectricCyan.copy(alpha = 0.45f) else RadarAmber.copy(alpha = 0.65f)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (allOk) ElectricCyan else RadarAmber,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (allOk) ElectricCyan else RadarAmber
+                    )
+                }
+                DiagnosticsStatusChip(
+                    text = if (allOk) "[OK]" else "[WARN $warnCount]",
+                    isOk = allOk
+                )
+            }
+
+            items.forEachIndexed { index, item ->
+                if (index > 0) {
+                    HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = item.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = item.value,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    DiagnosticsStatusChip(
+                        text = item.badgeText,
+                        isOk = item.isOk
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DiagnosticsStatusChip(
+    text: String,
+    isOk: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        color = if (isOk) colors.successBg else colors.warningBg,
+        shape = RoundedCornerShape(6.dp),
+        modifier = modifier
+    ) {
+        Text(
+            text = text,
+            fontFamily = MonoFontFamily,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (isOk) colors.onSuccess else colors.onWarning,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+        )
+    }
+}
+
+/**
+ * 1-line collapsible header bar for raw SABRE v1.2 IPC trace and raw Uniden R8 BLE hex console.
+ */
+@Composable
+fun DiagnosticsCollapsibleTraceHeader(
+    title: String,
+    summaryOneLine: String,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    isWarning: Boolean = false
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        color = colors.cardElevated,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isWarning) RadarAmber.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onToggleExpanded)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isWarning) RadarAmber else ElectricCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = summaryOneLine,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (expanded) "Collapse raw trace" else "Expand raw trace",
+                tint = if (isWarning) RadarAmber else ElectricCyan,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}

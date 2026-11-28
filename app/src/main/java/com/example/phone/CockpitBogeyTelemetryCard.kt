@@ -295,19 +295,21 @@ internal fun ActiveBandBogeyTelemetryCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.weight(1f))
+                if (settings.diagnosticsUnlocked) {
+                    Spacer(modifier = Modifier.weight(1f))
 
-                IconButton(
-                    onClick = onOpenDiagnostics,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("cockpit_open_diagnostics_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Terminal,
-                        contentDescription = "Open BLE Hex Diagnostics",
-                        tint = tc.accent
-                    )
+                    IconButton(
+                        onClick = onOpenDiagnostics,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("cockpit_open_diagnostics_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = "Open BLE Hex Diagnostics",
+                            tint = tc.accent
+                        )
+                    }
                 }
             }
 

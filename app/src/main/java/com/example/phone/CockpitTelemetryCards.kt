@@ -779,7 +779,8 @@ internal fun UnidenTelemetryCard(
     onCycleR8Mode: (UnidenSensitivityMode) -> Unit = {},
     onLockoutActive: () -> Unit = {},
     onOpenDevices: () -> Unit,
-    onOpenDiagnostics: () -> Unit = {}
+    onOpenDiagnostics: () -> Unit = {},
+    diagnosticsUnlocked: Boolean = false
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
@@ -890,17 +891,19 @@ internal fun UnidenTelemetryCard(
                             }
                         }
                     }
-                    IconButton(
-                        onClick = onOpenDiagnostics,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("cockpit_open_diagnostics_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Terminal,
-                            contentDescription = "Open BLE Hex Diagnostics",
-                            tint = tc.accent
-                        )
+                    if (diagnosticsUnlocked) {
+                        IconButton(
+                            onClick = onOpenDiagnostics,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("cockpit_open_diagnostics_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Terminal,
+                                contentDescription = "Open BLE Hex Diagnostics",
+                                tint = tc.accent
+                            )
+                        }
                     }
                     if (!isConnected) {
                         OutlinedButton(

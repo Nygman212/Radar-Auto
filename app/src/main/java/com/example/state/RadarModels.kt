@@ -673,7 +673,8 @@ data class RadarHudSettings(
     val gForceCalibrationLatOffset: Double = 0.0,
     val gForceCalibrationLongOffset: Double = 0.0,
     val minTripDistanceMiles: Float = DEFAULT_MIN_TRIP_DISTANCE_MILES,
-    val minTripDurationMinutes: Int = DEFAULT_MIN_TRIP_DURATION_MINUTES
+    val minTripDurationMinutes: Int = DEFAULT_MIN_TRIP_DURATION_MINUTES,
+    val diagnosticsUnlocked: Boolean = false
 ) {
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE

@@ -102,6 +102,8 @@ fun DevicesScreen(
     val sabreDiagnostic by viewModel.sabreDiagnostic.collectAsStateWithLifecycle()
     val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val diagnosticsUnlocked = settings.diagnosticsUnlocked
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
 
@@ -389,24 +391,28 @@ fun DevicesScreen(
                                 Text("User Mark")
                             }
                         }
-                        FilledTonalButton(
-                            onClick = onOpenDiagnostics,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("open_diagnostics_button")
-                        ) {
-                            Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Open Full Diagnostics Screen")
+                        if (diagnosticsUnlocked) {
+                            FilledTonalButton(
+                                onClick = onOpenDiagnostics,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_diagnostics_button")
+                            ) {
+                                Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Open Full Diagnostics Screen")
+                            }
                         }
                     }
                 }
             }
 
-            // Uniden R8 Raw BLE Hex Packet Console (isolated in its own recomposition scope)
-            item(key = "ble_hex_console", contentType = "console") {
-                BleRawPacketConsoleSlot(viewModel = viewModel)
+            // Uniden R8 Raw BLE Hex Packet Console (visible only when Diagnostics is unlocked)
+            if (diagnosticsUnlocked) {
+                item(key = "ble_hex_console", contentType = "console") {
+                    BleRawPacketConsoleSlot(viewModel = viewModel)
+                }
             }
 
             // Collapsible Unified Bluetooth / Uniden R8 Device Dropdown Selector
@@ -1036,137 +1042,139 @@ fun DevicesScreen(
                             }
                         }
 
-                        // Expandable Live IPC Log Console
-                        Surface(
-                            color = colors.cardElevated,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, colors.outline),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .clickable { sabreIpcLogExpanded = !sabreIpcLogExpanded }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                                        .testTag("sabre_ipc_log_toggle"),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                        // Expandable Live IPC Log Console (visible only when Diagnostics is unlocked)
+                        if (diagnosticsUnlocked) {
+                            Surface(
+                                color = colors.cardElevated,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, colors.outline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
                                     Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Terminal,
-                                            contentDescription = null,
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Text(
-                                            text = "${stringResource(R.string.sabre_ipc_log_title)} (${sabreIpc.traceLog.size})",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = colors.textPrimary
-                                        )
-                                    }
-                                    Icon(
-                                        imageVector = if (sabreIpcLogExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                        contentDescription = if (sabreIpcLogExpanded) "Collapse IPC log" else "Expand IPC log",
-                                        tint = colors.textSecondary
-                                    )
-                                }
-                                AnimatedVisibility(visible = sabreIpcLogExpanded) {
-                                    Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            .heightIn(min = 48.dp)
+                                            .clickable { sabreIpcLogExpanded = !sabreIpcLogExpanded }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            .testTag("sabre_ipc_log_toggle"),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            FilledTonalButton(
-                                                onClick = {
-                                                    clipboardManager.setText(
-                                                        AnnotatedString(viewModel.formatSabreDiagnosticsReport())
-                                                    )
-                                                    sabreCopiedFeedback = true
-                                                },
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("sabre_copy_diagnostics_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (sabreCopiedFeedback) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text(
-                                                    if (sabreCopiedFeedback) stringResource(R.string.sabre_copied_label)
-                                                    else stringResource(R.string.sabre_copy_log_button)
-                                                )
-                                            }
-                                            OutlinedButton(
-                                                onClick = { viewModel.clearSabreIpcLog() },
-                                                enabled = sabreIpc.traceLog.isNotEmpty(),
-                                                modifier = Modifier
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("sabre_clear_diagnostics_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.DeleteSweep,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text(stringResource(R.string.sabre_clear_log_button))
-                                            }
-                                        }
-                                        if (sabreIpc.discoveredReceivers.isNotEmpty()) {
+                                            Icon(
+                                                Icons.Default.Terminal,
+                                                contentDescription = null,
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp)
+                                            )
                                             Text(
-                                                text = "Manifest Receivers: ${sabreIpc.discoveredReceivers.joinToString(", ")}",
-                                                fontFamily = MonoFontFamily,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.textMuted
+                                                text = "${stringResource(R.string.sabre_ipc_log_title)} (${sabreIpc.traceLog.size})",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = colors.textPrimary
                                             )
                                         }
-                                        Surface(
-                                            color = colors.card,
-                                            shape = RoundedCornerShape(8.dp),
-                                            border = BorderStroke(1.dp, colors.outline),
-                                            modifier = Modifier.fillMaxWidth()
+                                        Icon(
+                                            imageVector = if (sabreIpcLogExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                            contentDescription = if (sabreIpcLogExpanded) "Collapse IPC log" else "Expand IPC log",
+                                            tint = colors.textSecondary
+                                        )
+                                    }
+                                    AnimatedVisibility(visible = sabreIpcLogExpanded) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            if (sabreIpc.traceLog.isEmpty()) {
-                                                Text(
-                                                    text = stringResource(R.string.sabre_ipc_log_empty),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = colors.textMuted,
-                                                    modifier = Modifier.padding(10.dp)
-                                                )
-                                            } else {
-                                                Column(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(10.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                                ) {
-                                                    sabreIpc.traceLog.take(18).forEach { entry ->
-                                                        val lineColor = when (entry.direction) {
-                                                            RadarAppState.SabreIpcDirection.TX -> colors.accent
-                                                            RadarAppState.SabreIpcDirection.RX -> colors.successAccent
-                                                            RadarAppState.SabreIpcDirection.FALLBACK -> colors.warningAccent
-                                                            RadarAppState.SabreIpcDirection.WARN -> colors.dangerAccent
-                                                        }
-                                                        Text(
-                                                            text = entry.formattedLine(),
-                                                            fontFamily = MonoFontFamily,
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = lineColor
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        clipboardManager.setText(
+                                                            AnnotatedString(viewModel.formatSabreDiagnosticsReport())
                                                         )
+                                                        sabreCopiedFeedback = true
+                                                    },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("sabre_copy_diagnostics_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (sabreCopiedFeedback) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        if (sabreCopiedFeedback) stringResource(R.string.sabre_copied_label)
+                                                        else stringResource(R.string.sabre_copy_log_button)
+                                                    )
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { viewModel.clearSabreIpcLog() },
+                                                    enabled = sabreIpc.traceLog.isNotEmpty(),
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("sabre_clear_diagnostics_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DeleteSweep,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(stringResource(R.string.sabre_clear_log_button))
+                                                }
+                                            }
+                                            if (sabreIpc.discoveredReceivers.isNotEmpty()) {
+                                                Text(
+                                                    text = "Manifest Receivers: ${sabreIpc.discoveredReceivers.joinToString(", ")}",
+                                                    fontFamily = MonoFontFamily,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textMuted
+                                                )
+                                            }
+                                            Surface(
+                                                color = colors.card,
+                                                shape = RoundedCornerShape(8.dp),
+                                                border = BorderStroke(1.dp, colors.outline),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                if (sabreIpc.traceLog.isEmpty()) {
+                                                    Text(
+                                                        text = stringResource(R.string.sabre_ipc_log_empty),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = colors.textMuted,
+                                                        modifier = Modifier.padding(10.dp)
+                                                    )
+                                                } else {
+                                                    Column(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(10.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        sabreIpc.traceLog.take(18).forEach { entry ->
+                                                            val lineColor = when (entry.direction) {
+                                                                RadarAppState.SabreIpcDirection.TX -> colors.accent
+                                                                RadarAppState.SabreIpcDirection.RX -> colors.successAccent
+                                                                RadarAppState.SabreIpcDirection.FALLBACK -> colors.warningAccent
+                                                                RadarAppState.SabreIpcDirection.WARN -> colors.dangerAccent
+                                                            }
+                                                            Text(
+                                                                text = entry.formattedLine(),
+                                                                fontFamily = MonoFontFamily,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = lineColor
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }

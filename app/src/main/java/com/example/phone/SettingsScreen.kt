@@ -164,32 +164,35 @@ fun SettingsScreen(
             SettingsSmartProtectionSection(viewModel = viewModel, settings = settings)
         }
 
-        // 6. Compact System & API Health Status Row (taps through to Diagnostics)
+        // 6. Compact System & API Health Status Row (taps through to Diagnostics only when unlocked)
         item(key = "section_system_api_health", contentType = "system_health") {
             SettingsSystemApiHealthRow(
                 viewModel = viewModel,
                 settings = settings,
-                onOpenDiagnostics = onOpenDiagnostics
+                onOpenDiagnostics = onOpenDiagnostics,
+                diagnosticsUnlocked = settings.diagnosticsUnlocked
             )
         }
 
-        // 7. Secondary Tools Shortcuts (Diagnostics & AI Co-Pilot)
+        // 7. Secondary Tools Shortcuts (AI Co-Pilot & gated Diagnostics)
         item(key = "secondary_shortcuts", contentType = "actions") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedButton(
-                    onClick = onOpenDiagnostics,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("settings_open_diagnostics_button"),
-                    border = BorderStroke(1.dp, colors.outline)
-                ) {
-                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Diagnostics", maxLines = 1, softWrap = false)
+                if (settings.diagnosticsUnlocked) {
+                    OutlinedButton(
+                        onClick = onOpenDiagnostics,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_open_diagnostics_button"),
+                        border = BorderStroke(1.dp, colors.outline)
+                    ) {
+                        Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Diagnostics", maxLines = 1, softWrap = false)
+                    }
                 }
                 OutlinedButton(
                     onClick = onOpenCopilot,

@@ -1,5 +1,6 @@
 package com.example.phone
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -47,19 +49,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -68,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.service.MapTileCacheManager
 import com.example.state.AircraftTarget
 import com.example.state.EnforcementRiskState
 import com.example.state.PollingModeState
@@ -111,6 +119,8 @@ fun DiagnosticsScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    BackHandler(onBack = onNavigateBack)
+
     val entries by viewModel.bleHexPackets.collectAsStateWithLifecycle()
     val isPaused by viewModel.bleHexPaused.collectAsStateWithLifecycle()
     val totalCaptured by viewModel.bleTotalPacketsCaptured.collectAsStateWithLifecycle()
@@ -123,9 +133,83 @@ fun DiagnosticsScreen(
     val enforcementRisk by viewModel.enforcementRisk.collectAsStateWithLifecycle()
     val aircraftTargets by viewModel.aircraftTargets.collectAsStateWithLifecycle()
     val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
+    val carWasConnectedInSession by viewModel.carWasConnectedInSession.collectAsStateWithLifecycle()
+    val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
+    val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
+    val activeDestination by viewModel.activeDestination.collectAsStateWithLifecycle()
+    val navStepPreview by viewModel.navStepPreview.collectAsStateWithLifecycle()
+    val activeTrip by viewModel.activeTrip.collectAsStateWithLifecycle()
+    val currentLocation by viewModel.currentLocation.collectAsStateWithLifecycle()
+    val telemetryGaugeState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
+    val telemetryLogStorageStats by viewModel.telemetryLogStorageStats.collectAsStateWithLifecycle()
+    val tomTomApiHealth by viewModel.tomTomApiHealth.collectAsStateWithLifecycle()
+    val aiTriageHealth by viewModel.aiTriageHealth.collectAsStateWithLifecycle()
+    val mapTileCacheStats by MapTileCacheManager.stats.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
+    var manualRefreshTick by remember { mutableIntStateOf(0) }
+
+    // One-shot refresh on screen entry (zero background polling loops)
+    LaunchedEffect(Unit) {
+        viewModel.refreshDiagnosticsSnapshot()
+    }
+
+    val unmappedCount = remember(entries) { entries.count { !it.isParserMatch } }
+    val systemSnapshot = remember(
+        manualRefreshTick,
+        permissions,
+        carSessionActive,
+        carWasConnectedInSession,
+        activeVehicleProfile,
+        connectedVehicleIdentity,
+        settings,
+        activeDestination,
+        navStepPreview,
+        activeTrip,
+        currentLocation,
+        telemetryGaugeState,
+        telemetryLogStorageStats,
+        tomTomApiHealth,
+        aiTriageHealth,
+        mapTileCacheStats,
+        unidenState,
+        telemetryStats,
+        totalCaptured,
+        unmappedCount,
+        unidenAutomation,
+        pollingMode,
+        sabreIpc
+    ) {
+        buildDiagnosticsSystemSnapshot(
+            context = context,
+            permissions = permissions,
+            carSessionActive = carSessionActive,
+            carWasConnectedInSession = carWasConnectedInSession,
+            activeVehicleProfile = activeVehicleProfile,
+            connectedVehicleIdentity = connectedVehicleIdentity,
+            settings = settings,
+            activeDestination = activeDestination,
+            navStepPreview = navStepPreview,
+            activeTrip = activeTrip,
+            currentLocation = currentLocation,
+            telemetryGaugeState = telemetryGaugeState,
+            telemetryLogStorageStats = telemetryLogStorageStats,
+            tomTomApiHealth = tomTomApiHealth,
+            aiTriageHealth = aiTriageHealth,
+            mapTileCacheStats = mapTileCacheStats,
+            unidenState = unidenState,
+            telemetryStats = telemetryStats,
+            totalBlePacketsCaptured = totalCaptured,
+            unmappedBlePacketsCount = unmappedCount,
+            unidenAutomation = unidenAutomation,
+            pollingMode = pollingMode,
+            sabreIpc = sabreIpc
+        )
+    }
 
     DiagnosticsContent(
         entries = entries,
@@ -145,6 +229,17 @@ fun DiagnosticsScreen(
             if (isScanningBle) viewModel.stopBleScan() else viewModel.startBleScan()
         },
         modifier = modifier,
+        diagnosticsMenuActive = settings.diagnosticsUnlocked,
+        onToggleDiagnosticsMenuActive = { active ->
+            viewModel.setDiagnosticsUnlocked(active)
+        },
+        systemSnapshot = systemSnapshot,
+        onRefreshSnapshot = {
+            viewModel.refreshDiagnosticsSnapshot()
+            manualRefreshTick++
+        },
+        initialBleConsoleExpanded = false,
+        initialSabreTraceExpanded = false,
         pollingMode = pollingMode,
         unidenAutomation = unidenAutomation,
         enforcementRisk = enforcementRisk,
@@ -199,6 +294,12 @@ fun DiagnosticsContent(
     onSendMarkTx: () -> Unit,
     onToggleScanBle: () -> Unit,
     modifier: Modifier = Modifier,
+    diagnosticsMenuActive: Boolean = true,
+    onToggleDiagnosticsMenuActive: (Boolean) -> Unit = {},
+    systemSnapshot: DiagnosticsSystemSnapshot? = null,
+    onRefreshSnapshot: () -> Unit = {},
+    initialBleConsoleExpanded: Boolean = false,
+    initialSabreTraceExpanded: Boolean = false,
     pollingMode: PollingModeState = PollingModeState(),
     unidenAutomation: UnidenAutomationState = UnidenAutomationState(),
     enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
@@ -212,14 +313,38 @@ fun DiagnosticsContent(
     onExportSessionGeoJson: () -> Unit = {},
     telemetryLogExportCard: @Composable () -> Unit = {}
 ) {
+    val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var copiedNotice by remember { mutableStateOf(false) }
     var sabreCopiedNotice by remember { mutableStateOf(false) }
+    var fullSnapshotCopiedNotice by remember { mutableStateOf(false) }
+    var bleConsoleExpanded by rememberSaveable { mutableStateOf(initialBleConsoleExpanded) }
+    var sabreTraceExpanded by rememberSaveable { mutableStateOf(initialSabreTraceExpanded) }
     val clipboard = LocalClipboardManager.current
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
     val unmappedCount = remember(entries) { entries.count { !it.isParserMatch } }
+    val effectiveSnapshot = systemSnapshot ?: remember(
+        unidenState,
+        telemetryStats,
+        totalCaptured,
+        unmappedCount,
+        unidenAutomation,
+        pollingMode,
+        sabreIpc
+    ) {
+        buildDiagnosticsSystemSnapshot(
+            context = context,
+            unidenState = unidenState,
+            telemetryStats = telemetryStats,
+            totalBlePacketsCaptured = totalCaptured,
+            unmappedBlePacketsCount = unmappedCount,
+            unidenAutomation = unidenAutomation,
+            pollingMode = pollingMode,
+            sabreIpc = sabreIpc
+        )
+    }
 
     val filteredEntries = remember(entries, selectedFilter, searchQuery) {
         val byDir = when (selectedFilter) {
@@ -345,6 +470,111 @@ fun DiagnosticsContent(
                     color = SignalEmerald
                 )
             }
+        }
+
+        // Deferred-Hide "Diagnostics Menu Active" Toggle Card
+        item(key = "diag_menu_active_card") {
+            val colors = RadarTheme.colors
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.card),
+                border = BorderStroke(
+                    1.dp,
+                    if (diagnosticsMenuActive) SignalEmerald.copy(alpha = 0.6f) else RadarAmber.copy(alpha = 0.6f)
+                ),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .toggleable(
+                        value = diagnosticsMenuActive,
+                        role = Role.Switch,
+                        onValueChange = onToggleDiagnosticsMenuActive
+                    )
+                    .testTag("diagnostics_menu_active_toggle")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = null,
+                            tint = if (diagnosticsMenuActive) SignalEmerald else RadarAmber,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.diagnostics_menu_active_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (diagnosticsMenuActive) {
+                                        R.string.diagnostics_menu_active_subtitle_on
+                                    } else {
+                                        R.string.diagnostics_menu_active_subtitle_off
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (diagnosticsMenuActive) colors.textSecondary else RadarAmber
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = diagnosticsMenuActive,
+                        onCheckedChange = null,
+                        modifier = Modifier.testTag("diagnostics_menu_active_switch")
+                    )
+                }
+            }
+        }
+
+        // Copy Full System Snapshot + Manual Refresh Action Row
+        item(key = "diag_full_snapshot_action") {
+            DiagnosticsSnapshotActionRow(
+                snapshotCopiedNotice = fullSnapshotCopiedNotice,
+                onCopyFullSnapshot = {
+                    clipboard.setText(AnnotatedString(effectiveSnapshot.formatFullSystemSnapshotReport()))
+                    fullSnapshotCopiedNotice = true
+                },
+                onRefreshSnapshot = {
+                    fullSnapshotCopiedNotice = false
+                    onRefreshSnapshot()
+                }
+            )
+        }
+
+        // Read-Only System Health Card 1: Permissions & Power Health
+        item(key = "diag_permissions_power_card") {
+            DiagnosticsPermissionsPowerCard(snapshot = effectiveSnapshot)
+        }
+
+        // Read-Only System Health Card 2: Android Auto & Cluster Snapshot
+        item(key = "diag_aa_cluster_card") {
+            DiagnosticsAutoClusterCard(snapshot = effectiveSnapshot)
+        }
+
+        // Read-Only System Health Card 3: Phase 5 Sensors & 25 MB FIFO Buffer Health
+        item(key = "diag_phase5_sensors_card") {
+            DiagnosticsPhase5SensorsCard(snapshot = effectiveSnapshot)
+        }
+
+        // Read-Only System Health Card 4: API & Tile Cache Health
+        item(key = "diag_api_tile_cache_card") {
+            DiagnosticsApiTileCacheCard(snapshot = effectiveSnapshot)
         }
 
         // BLE GATT Link & TX Command Probe Card
@@ -882,46 +1112,62 @@ fun DiagnosticsContent(
                         }
                     }
 
-                    Surface(
-                        color = CockpitObsidian,
-                        border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.8f)),
-                        shape = RoundedCornerShape(10.dp),
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("diagnostics_sabre_trace_log")
+                            .testTag("diagnostics_sabre_trace_log"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (sabreIpc.traceLog.isEmpty()) {
-                            Text(
-                                text = "No SABRE v1.2 TX/RX IPC events yet. Tap Test FETCH above or drive with GPS to inspect raw outgoing and incoming JSON payloads.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextMuted,
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                        DiagnosticsCollapsibleTraceHeader(
+                            title = stringResource(R.string.diagnostics_raw_sabre_trace_header),
+                            summaryOneLine = "${sabreIpc.traceLog.size} event(s) • ${sabreIpc.lastSummary}",
+                            expanded = sabreTraceExpanded,
+                            onToggleExpanded = { sabreTraceExpanded = !sabreTraceExpanded },
+                            testTag = "diagnostics_sabre_trace_toggle",
+                            isWarning = !sabreIpc.lastErrorMessage.isNullOrBlank() || sabreIpc.consecutiveFetchTimeouts > 0
+                        )
+
+                        if (sabreTraceExpanded) {
+                            Surface(
+                                color = CockpitObsidian,
+                                border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.8f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                sabreIpc.traceLog.take(20).forEachIndexed { idx, trace ->
-                                    val traceColor = when (trace.direction) {
-                                        RadarAppState.SabreIpcDirection.TX -> ElectricCyan
-                                        RadarAppState.SabreIpcDirection.RX -> SignalEmerald
-                                        RadarAppState.SabreIpcDirection.FALLBACK -> RadarAmber
-                                        RadarAppState.SabreIpcDirection.WARN -> LaserCrimson
-                                    }
-                                    if (idx > 0) {
-                                        HorizontalDivider(color = CockpitDivider.copy(alpha = 0.45f))
-                                    }
+                                if (sabreIpc.traceLog.isEmpty()) {
                                     Text(
-                                        text = trace.formattedLine(),
-                                        fontFamily = MonoFontFamily,
-                                        fontSize = 11.sp,
-                                        lineHeight = 15.sp,
-                                        color = traceColor,
-                                        modifier = Modifier.fillMaxWidth()
+                                        text = "No SABRE v1.2 TX/RX IPC events yet. Tap Test FETCH above or drive with GPS to inspect raw outgoing and incoming JSON payloads.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextMuted,
+                                        modifier = Modifier.padding(10.dp)
                                     )
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        sabreIpc.traceLog.take(20).forEachIndexed { idx, trace ->
+                                            val traceColor = when (trace.direction) {
+                                                RadarAppState.SabreIpcDirection.TX -> ElectricCyan
+                                                RadarAppState.SabreIpcDirection.RX -> SignalEmerald
+                                                RadarAppState.SabreIpcDirection.FALLBACK -> RadarAmber
+                                                RadarAppState.SabreIpcDirection.WARN -> LaserCrimson
+                                            }
+                                            if (idx > 0) {
+                                                HorizontalDivider(color = CockpitDivider.copy(alpha = 0.45f))
+                                            }
+                                            Text(
+                                                text = trace.formattedLine(),
+                                                fontFamily = MonoFontFamily,
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp,
+                                                color = traceColor,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -930,157 +1176,171 @@ fun DiagnosticsContent(
             }
         }
 
-        // Uniden R8 Protocol Framing Reference Card
-        item(key = "diag_protocol_spec") {
-            Surface(
-                color = CockpitCardElevated,
-                border = BorderStroke(1.dp, CockpitOutline),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "R8 / R8w DUAL PROTOCOL SUPPORT",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ElectricCyan
-                    )
-                    Text(
-                        text = "R8w CSV (6EB675AB): <Active>,<Mute>,<Band:KA/K/X/LA>,<Dir>,<Sig>,[Freq] • POI: 15005991",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Legacy Bin (B612/B611): AA 55 <Type> <Band: 01=X 02=K 03=Ka 04=Laser> <Sig> <Dir> <Flags>",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = TextSecondary
-                    )
-                }
-            }
+        // Collapsible 1-Line Summary Header for Raw BLE Hex Console (Collapsed by Default)
+        item(key = "diag_ble_console_toggle") {
+            DiagnosticsCollapsibleTraceHeader(
+                title = stringResource(R.string.diagnostics_raw_ble_console_header),
+                summaryOneLine = "Captured $totalCaptured • Buffered ${entries.size}/250 • Unmapped $unmappedCount",
+                expanded = bleConsoleExpanded,
+                onToggleExpanded = { bleConsoleExpanded = !bleConsoleExpanded },
+                testTag = "diagnostics_ble_console_toggle",
+                isWarning = unmappedCount > 0
+            )
         }
 
-        // Filter Chips + Hex Search Bar
-        item(key = "diag_filters_search") {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+        if (bleConsoleExpanded) {
+            // Uniden R8 Protocol Framing Reference Card
+            item(key = "diag_protocol_spec") {
+                Surface(
+                    color = CockpitCardElevated,
+                    border = BorderStroke(1.dp, CockpitOutline),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    DiagnosticsPacketFilter.entries.forEach { filter ->
-                        val count = when (filter) {
-                            DiagnosticsPacketFilter.ALL -> entries.size
-                            DiagnosticsPacketFilter.RX -> entries.count {
-                                it.direction == BlePacketDirection.RX_NOTIFY || it.direction == BlePacketDirection.RX_READ
-                            }
-                            DiagnosticsPacketFilter.TX -> entries.count { it.direction == BlePacketDirection.TX_WRITE }
-                            DiagnosticsPacketFilter.UNMAPPED -> unmappedCount
-                            DiagnosticsPacketFilter.GATT -> entries.count { it.direction == BlePacketDirection.GATT_EVENT }
-                        }
-                        FilterChip(
-                            selected = selectedFilter == filter,
-                            onClick = { selectedFilter = filter },
-                            label = {
-                                Text(
-                                    text = "${filter.label} ($count)",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
-                                    RadarAmberDim
-                                } else {
-                                    ElectricCyanDim
-                                },
-                                selectedLabelColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
-                                    RadarAmber
-                                } else {
-                                    ElectricCyan
-                                }
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_filter_${filter.name.lowercase(Locale.US)}")
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "R8 / R8w DUAL PROTOCOL SUPPORT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ElectricCyan
+                        )
+                        Text(
+                            text = "R8w CSV (6EB675AB): <Active>,<Mute>,<Band:KA/K/X/LA>,<Dir>,<Sig>,[Freq] • POI: 15005991",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Legacy Bin (B612/B611): AA 55 <Type> <Band: 01=X 02=K 03=Ka 04=Laser> <Sig> <Dir> <Flags>",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = TextSecondary
                         )
                     }
                 }
-
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("diagnostics_search_input"),
-                    label = { Text("Filter hex bytes, UUID, or parser summary") },
-                    placeholder = { Text("e.g. AA 55, B612, Unmapped") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(
-                                onClick = { searchQuery = "" },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear filter")
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp)
-                )
             }
-        }
 
-        // Raw Hex Packet List
-        if (filteredEntries.isEmpty()) {
-            item(key = "diag_empty_state") {
-                Surface(
-                    color = CockpitObsidian,
-                    border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.7f)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
+            // Filter Chips + Hex Search Bar
+            item(key = "diag_filters_search") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(28.dp),
-                        contentAlignment = Alignment.Center
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Terminal,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(32.dp)
-                            )
-                            Text(
-                                text = if (entries.isEmpty()) {
-                                    "No raw BLE hex packets captured yet.\nConnect your Uniden R8 or press Mute TX / Mark TX above to inspect live frames."
-                                } else {
-                                    "No frames match filter '${selectedFilter.label}'" +
-                                        if (searchQuery.isNotBlank()) " and \"$searchQuery\"." else "."
+                        DiagnosticsPacketFilter.entries.forEach { filter ->
+                            val count = when (filter) {
+                                DiagnosticsPacketFilter.ALL -> entries.size
+                                DiagnosticsPacketFilter.RX -> entries.count {
+                                    it.direction == BlePacketDirection.RX_NOTIFY || it.direction == BlePacketDirection.RX_READ
+                                }
+                                DiagnosticsPacketFilter.TX -> entries.count { it.direction == BlePacketDirection.TX_WRITE }
+                                DiagnosticsPacketFilter.UNMAPPED -> unmappedCount
+                                DiagnosticsPacketFilter.GATT -> entries.count { it.direction == BlePacketDirection.GATT_EVENT }
+                            }
+                            FilterChip(
+                                selected = selectedFilter == filter,
+                                onClick = { selectedFilter = filter },
+                                label = {
+                                    Text(
+                                        text = "${filter.label} ($count)",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
                                 },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextMuted,
-                                textAlign = TextAlign.Center
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
+                                        RadarAmberDim
+                                    } else {
+                                        ElectricCyanDim
+                                    },
+                                    selectedLabelColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
+                                        RadarAmber
+                                    } else {
+                                        ElectricCyan
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_filter_${filter.name.lowercase(Locale.US)}")
                             )
                         }
                     }
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_search_input"),
+                        label = { Text("Filter hex bytes, UUID, or parser summary") },
+                        placeholder = { Text("e.g. AA 55, B612, Unmapped") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear filter")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp)
+                    )
                 }
             }
-        } else {
-            items(filteredEntries, key = { it.id }) { entry ->
-                DiagnosticsHexPacketRow(
-                    entry = entry,
-                    timeText = timeFormatter.format(Date(entry.timestampMs))
-                )
+
+            // Raw Hex Packet List
+            if (filteredEntries.isEmpty()) {
+                item(key = "diag_empty_state") {
+                    Surface(
+                        color = CockpitObsidian,
+                        border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = null,
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Text(
+                                    text = if (entries.isEmpty()) {
+                                        "No raw BLE hex packets captured yet.\nConnect your Uniden R8 or press Mute TX / Mark TX above to inspect live frames."
+                                    } else {
+                                        "No frames match filter '${selectedFilter.label}'" +
+                                            if (searchQuery.isNotBlank()) " and \"$searchQuery\"." else "."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextMuted,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(filteredEntries, key = { it.id }) { entry ->
+                    DiagnosticsHexPacketRow(
+                        entry = entry,
+                        timeText = timeFormatter.format(Date(entry.timestampMs))
+                    )
+                }
             }
         }
     }

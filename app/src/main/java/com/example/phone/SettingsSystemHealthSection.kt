@@ -75,6 +75,7 @@ internal fun SettingsSystemApiHealthRow(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     onOpenDiagnostics: () -> Unit,
+    diagnosticsUnlocked: Boolean = settings.diagnosticsUnlocked,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -230,10 +231,16 @@ internal fun SettingsSystemApiHealthRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .clickable(
-                role = Role.Button,
-                onClickLabel = stringResource(R.string.system_health_open_diagnostics_cd),
-                onClick = onOpenDiagnostics
+            .then(
+                if (diagnosticsUnlocked) {
+                    Modifier.clickable(
+                        role = Role.Button,
+                        onClickLabel = stringResource(R.string.system_health_open_diagnostics_cd),
+                        onClick = onOpenDiagnostics
+                    )
+                } else {
+                    Modifier
+                }
             )
             .testTag("settings_system_api_health_row")
     ) {
@@ -270,23 +277,25 @@ internal fun SettingsSystemApiHealthRow(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.nav_diagnostics),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = stringResource(R.string.system_health_open_diagnostics_cd),
-                        tint = colors.textMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
+                if (diagnosticsUnlocked) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.nav_diagnostics),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = stringResource(R.string.system_health_open_diagnostics_cd),
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
 

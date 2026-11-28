@@ -178,6 +178,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activityLog = RadarAppState.activityLog
     val activeTrip = RadarAppState.activeTrip
     val carSessionActive = RadarAppState.carSessionActive
+    val carWasConnectedInSession = RadarAppState.carWasConnectedInSession
     val tripCompleted = RadarAppState.tripCompleted
 
     val tripHistory: StateFlow<List<TripSummary>> = tripSummaryStore.tripHistoryFlow
@@ -836,6 +837,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun setUseMetricUnits(useMetric: Boolean) {
         saveSettings(settings.value.copy(useMetricUnits = useMetric))
+    }
+
+    fun setDiagnosticsUnlocked(unlocked: Boolean) {
+        saveSettings(settings.value.copy(diagnosticsUnlocked = unlocked))
     }
 
     fun setTelemetrySlotMode(mode: TelemetrySlotMode) {
@@ -1575,6 +1580,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 RadarAppState.updateTelemetryLogStorageStats(stats)
                 repo.shutdown()
             }
+        }
+    }
+
+    /**
+     * One-shot refresh for DiagnosticsScreen entry or manual refresh tap (zero background polling).
+     */
+    fun refreshDiagnosticsSnapshot() {
+        refreshPermissions()
+        refreshTelemetryLogStorageStats()
+        runCatching {
+            com.example.service.MapTileCacheManager.refreshStatsAsync(getApplication<Application>())
         }
     }
 

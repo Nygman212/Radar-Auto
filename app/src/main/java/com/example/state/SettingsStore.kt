@@ -103,6 +103,7 @@ class SettingsStore(private val context: Context) {
         val MAP_CACHE_NETWORK_FETCHES = longPreferencesKey("map_cache_network_fetches")
         val MAP_CACHE_ESTIMATED_BYTES_SAVED = longPreferencesKey("map_cache_estimated_bytes_saved")
         val MAP_CACHE_AVG_TILE_BYTES = longPreferencesKey("map_cache_avg_tile_bytes")
+        val DIAGNOSTICS_UNLOCKED = booleanPreferencesKey("diagnostics_unlocked")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -253,7 +254,8 @@ class SettingsStore(private val context: Context) {
                 .coerceIn(
                     RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
                     RadarHudSettings.MAX_TRIP_DURATION_MINUTES
-                )
+                ),
+            diagnosticsUnlocked = prefs[Keys.DIAGNOSTICS_UNLOCKED] ?: false
         )
     }
 
@@ -354,6 +356,7 @@ class SettingsStore(private val context: Context) {
                 RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
                 RadarHudSettings.MAX_TRIP_DURATION_MINUTES
             )
+            prefs[Keys.DIAGNOSTICS_UNLOCKED] = settings.diagnosticsUnlocked
         }
         val normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
