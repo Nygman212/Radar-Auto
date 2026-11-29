@@ -205,16 +205,48 @@ internal fun SettingsAudioVoiceSection(
             )
         } else {
             val simplifiedAutoMuteOn = DriverModeSilo.isSimplifiedAutoMuteEnabled(settings)
+            val activeXkSec = if (settings.xKAutoMuteDelaySec > 0) {
+                settings.xKAutoMuteDelaySec
+            } else {
+                DriverModeSilo.DEFAULT_STANDARD_XK_AUTO_MUTE_SEC
+            }
+            val activeKaSec = if (settings.kaMrcdOtherAutoMuteDelaySec > 0) {
+                settings.kaMrcdOtherAutoMuteDelaySec
+            } else {
+                DriverModeSilo.DEFAULT_STANDARD_KA_AUTO_MUTE_SEC
+            }
             ToggleSettingRow(
                 icon = Icons.AutoMirrored.Filled.VolumeOff,
                 title = stringResource(R.string.settings_standard_auto_mute_title),
-                subtitle = stringResource(R.string.settings_standard_auto_mute_subtitle),
+                subtitle = stringResource(
+                    R.string.settings_standard_auto_mute_subtitle,
+                    activeXkSec,
+                    activeKaSec
+                ),
                 checked = simplifiedAutoMuteOn,
                 onCheckedChange = { enabled ->
                     viewModel.saveSettings(DriverModeSilo.applySimplifiedAutoMuteToggle(settings, enabled))
                 },
                 testTag = "toggle_simplified_auto_mute"
             )
+            if (simplifiedAutoMuteOn) {
+                SliderSettingRow(
+                    title = stringResource(R.string.auto_mute_xk_title),
+                    value = activeXkSec.coerceIn(1, 20).toFloat(),
+                    valueRange = 1f..20f,
+                    steps = 18,
+                    valueFormatter = { v -> "${v.roundToInt().coerceIn(1, 20)}s" },
+                    onValueCommitted = { v ->
+                        viewModel.saveSettings(
+                            DriverModeSilo.applyStandardAutoMutePrimaryDelay(
+                                settings = settings,
+                                delaySeconds = v.roundToInt().coerceIn(1, 20)
+                            )
+                        )
+                    },
+                    testTag = "slider_auto_mute_xk"
+                )
+            }
         }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(

@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -881,14 +882,14 @@ private fun DiagnosticsReadOnlyHealthCard(
                             text = item.label,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary
+                            color = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
                         )
                         Text(
                             text = item.value,
                             fontFamily = MonoFontFamily,
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
-                            color = TextSecondary
+                            color = if (colors.isDark) TextSecondary else Color(0xFF475569)
                         )
                     }
                     DiagnosticsStatusChip(
@@ -976,7 +977,7 @@ fun DiagnosticsCollapsibleTraceHeader(
                     text = summaryOneLine,
                     fontFamily = MonoFontFamily,
                     fontSize = 11.sp,
-                    color = TextPrimary,
+                    color = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF475569),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

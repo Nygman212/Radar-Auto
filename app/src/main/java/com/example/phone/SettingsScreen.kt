@@ -207,13 +207,15 @@ fun SettingsScreen(
             )
         }
 
-        // 4. Driving & Corridor Filters (Collapsible)
-        item(key = "section_corridor_filters", contentType = "collapsible") {
-            SettingsCorridorFiltersSection(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
+        // 4. Driving & Corridor Filters (Collapsible; visible in ENTHUSIAST mode only)
+        if (uiPolicy.showCorridorFiltersCard) {
+            item(key = "section_corridor_filters", contentType = "collapsible") {
+                SettingsCorridorFiltersSection(
+                    viewModel = viewModel,
+                    settings = settings,
+                    uiPolicy = uiPolicy
+                )
+            }
         }
 
         // 5. Auto-Lockouts & Quiet Ride (Collapsible; collects lockoutRules locally)

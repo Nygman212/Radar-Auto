@@ -47,14 +47,18 @@ object EnforcementRiskEngine {
         vehicleBearingDeg: Double? = null
     ): EnforcementRiskState {
         val factors = mutableListOf<String>()
+        val syncedAheadAlerts = com.example.state.ActiveThreatResolver.synchronizeAlerts(
+            alerts = aheadAlerts,
+            carPoint = carPoint
+        )
         val directionallyValidAlerts = if (routePoints.size >= 2 || vehicleBearingDeg != null) {
             AheadFilter.filterAlertsByDirection(
-                alerts = aheadAlerts,
+                alerts = syncedAheadAlerts,
                 routePoints = routePoints,
                 vehicleBearingDeg = vehicleBearingDeg
             )
         } else {
-            aheadAlerts
+            syncedAheadAlerts
         }
 
         // 1. Historical heatmap clusters within 2 miles (0-35 pts)

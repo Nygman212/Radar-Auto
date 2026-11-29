@@ -33,10 +33,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -46,8 +52,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.text.format.DateFormat
 import com.example.R
 import com.example.service.EtaStabilizer
+import com.example.state.ActiveThreatResolver
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.LatLngPoint
+import com.example.state.ManeuverDirection
 import com.example.state.NavSdkStatus
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
@@ -81,7 +90,30 @@ fun CockpitScreen(
     val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
     val averageSpeedZone by viewModel.averageSpeedZone.collectAsStateWithLifecycle()
     val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
-    val isRouteActive = activeDest != null || navStatus == NavSdkStatus.NAVIGATING
+    val navStep by viewModel.navStepPreview.collectAsStateWithLifecycle()
+    val activeRoutePlan by viewModel.activeRoutePlan.collectAsStateWithLifecycle()
+    val isRouteActive = activeDest != null ||
+        navStatus == NavSdkStatus.NAVIGATING ||
+        navStep != null ||
+        activeRoutePlan != null
+
+    val currentRouteKey = remember(activeDest?.placeId, activeRoutePlan) {
+        activeDest?.placeId
+            ?: activeRoutePlan?.destination?.placeId
+            ?: IntersectionThumbnailRenderer.computeRouteSignature(activeRoutePlan)
+    }
+    var isNextTurnDrawerExpanded by rememberSaveable { mutableStateOf(false) }
+
+    // Default to collapsed on new routes and auto-collapse cleanly when a route ends.
+    LaunchedEffect(currentRouteKey, isRouteActive) {
+        isNextTurnDrawerExpanded = false
+    }
+    // Keep collapsed by default in STANDARD driver mode.
+    LaunchedEffect(driverMode) {
+        if (driverMode == DriverMode.STANDARD) {
+            isNextTurnDrawerExpanded = false
+        }
+    }
 
     val context = LocalContext.current
     val showOnboarding = (navStatus != NavSdkStatus.READY && navStatus != NavSdkStatus.NAVIGATING) ||
@@ -97,7 +129,7 @@ fun CockpitScreen(
             LazyColumn(
                 modifier = Modifier.weight(1.15f),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 96.dp)
+                contentPadding = PaddingValues(bottom = 128.dp)
             ) {
                 item(key = "hero_banner", contentType = "hero") {
                     CockpitHeroBannerSlot(viewModel = viewModel, navStatus = navStatus)
@@ -106,7 +138,7 @@ fun CockpitScreen(
                     item(key = "active_trip_info", contentType = "active_trip_info") {
                         CockpitActiveTripInfoSlot(
                             viewModel = viewModel,
-                            destinationName = activeDest?.name,
+                            destinationName = activeDest?.name ?: activeRoutePlan?.destination?.name,
                             useMetricUnits = settings.useMetricUnits,
                             onOpenNavigateTab = onOpenNavigateTab
                         )
@@ -159,13 +191,25 @@ fun CockpitScreen(
                         )
                     }
                 }
+                item(key = "left_bottom_spacer", contentType = "spacer") {
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
             }
 
             LazyColumn(
                 modifier = Modifier.weight(0.85f),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 96.dp)
+                contentPadding = PaddingValues(bottom = 128.dp)
             ) {
+                if (isRouteActive) {
+                    item(key = "next_turn_intersection_preview", contentType = "next_turn_preview") {
+                        CockpitNextTurnPreviewSlot(
+                            viewModel = viewModel,
+                            isExpanded = isNextTurnDrawerExpanded,
+                            onToggleExpanded = { isNextTurnDrawerExpanded = !isNextTurnDrawerExpanded }
+                        )
+                    }
+                }
                 item(key = "ahead_header", contentType = "header") {
                     AheadHeaderRow(
                         filterMode = filterMode,
@@ -207,12 +251,15 @@ fun CockpitScreen(
                         )
                     }
                 }
+                item(key = "right_bottom_spacer", contentType = "spacer") {
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
             }
         }
     } else {
         LazyColumn(
             modifier = modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 116.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 128.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item(key = "hero_banner", contentType = "hero") {
@@ -222,9 +269,16 @@ fun CockpitScreen(
                 item(key = "active_trip_info", contentType = "active_trip_info") {
                     CockpitActiveTripInfoSlot(
                         viewModel = viewModel,
-                        destinationName = activeDest?.name,
+                        destinationName = activeDest?.name ?: activeRoutePlan?.destination?.name,
                         useMetricUnits = settings.useMetricUnits,
                         onOpenNavigateTab = onOpenNavigateTab
+                    )
+                }
+                item(key = "next_turn_intersection_preview", contentType = "next_turn_preview") {
+                    CockpitNextTurnPreviewSlot(
+                        viewModel = viewModel,
+                        isExpanded = isNextTurnDrawerExpanded,
+                        onToggleExpanded = { isNextTurnDrawerExpanded = !isNextTurnDrawerExpanded }
                     )
                 }
             }
@@ -389,6 +443,137 @@ private fun CockpitActiveTripInfoSlot(
         remainingTimeText = remainingTimeText,
         trafficDelayMinutes = trafficDelayMin,
         onOpenNavigateTab = onOpenNavigateTab
+    )
+}
+
+@Composable
+private fun CockpitNextTurnPreviewSlot(
+    viewModel: RadarHudViewModel,
+    isExpanded: Boolean,
+    onToggleExpanded: () -> Unit
+) {
+    val navStep by viewModel.navStepPreview.collectAsStateWithLifecycle()
+    val activePlan by viewModel.activeRoutePlan.collectAsStateWithLifecycle()
+    val activeStepIndex by viewModel.activeRouteStepIndex.collectAsStateWithLifecycle()
+    val thumbnailBatch by viewModel.intersectionThumbnails.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
+
+    val isDarkMapTheme = RadarTheme.colors.isDark
+    val density = LocalDensity.current.density
+
+    LaunchedEffect(activePlan, activeStepIndex, isDarkMapTheme, density) {
+        if (activePlan != null && activePlan?.steps?.isNotEmpty() == true) {
+            IntersectionThumbnailRenderer.onNavigationOrThemeStateChanged(
+                plan = activePlan,
+                activeStepIndex = activeStepIndex,
+                isDarkMapTheme = isDarkMapTheme,
+                density = density
+            )
+        } else {
+            IntersectionThumbnailRenderer.clearAndRecycle()
+        }
+    }
+
+    val planSteps = activePlan?.steps.orEmpty()
+    val safeStepIdx = if (planSteps.isEmpty()) 0 else activeStepIndex.coerceIn(0, planSteps.lastIndex)
+    val currentPlanStep = planSteps.getOrNull(safeStepIdx)
+
+    val primaryDirection = navStep?.maneuverDirection
+        ?: currentPlanStep?.maneuverDirection
+        ?: ManeuverDirection.STRAIGHT
+    val primaryDistanceMeters = navStep?.distanceMeters
+        ?: currentPlanStep?.distanceMeters
+        ?: 0
+    val primaryInstruction = navStep?.instruction?.takeIf { it.isNotBlank() }
+        ?: currentPlanStep?.instruction?.takeIf { it.isNotBlank() }
+        ?: activeDest?.name?.takeIf { it.isNotBlank() }?.let { "Proceed toward $it" }
+        ?: activePlan?.destination?.name?.takeIf { it.isNotBlank() }?.let { "Proceed toward $it" }
+        ?: "Proceed on route"
+    val primaryRoadName = navStep?.roadName?.takeIf { it.isNotBlank() }
+        ?: currentPlanStep?.roadName?.takeIf { it.isNotBlank() }
+        ?: activeDest?.name?.takeIf { it.isNotBlank() }
+        ?: activePlan?.destination?.name.orEmpty()
+    val primaryExitNumber = navStep?.exitNumber?.takeIf { it.isNotBlank() }
+        ?: currentPlanStep?.exitNumber?.takeIf { it.isNotBlank() }
+    val isHighwayRoad = navStep?.isHighwayRoad
+        ?: currentPlanStep?.isHighwayApproach
+        ?: (!primaryExitNumber.isNullOrBlank())
+    val laneGuidance = navStep?.laneGuidance?.takeIf { it.isNotEmpty() }
+        ?: activePlan?.laneSections?.firstOrNull()?.lanes.orEmpty()
+
+    val primaryThumbnailBitmap = thumbnailBatch?.primaryThumbnail?.bitmap?.takeIf { !it.isRecycled }
+    val configuredUpcomingCount = settings.clampedCockpitUpcomingStepsCount
+
+    val upcomingSteps = remember(
+        planSteps,
+        safeStepIdx,
+        primaryDistanceMeters,
+        configuredUpcomingCount,
+        thumbnailBatch,
+        navStep?.nextStep
+    ) {
+        if (planSteps.size > safeStepIdx + 1) {
+            val subThumbs = thumbnailBatch?.subsequentThumbnails.orEmpty()
+            var cumulativeMeters = primaryDistanceMeters.coerceAtLeast(0)
+            val maxSubsequent = minOf(configuredUpcomingCount, planSteps.size - (safeStepIdx + 1))
+            (1..maxSubsequent).map { offset ->
+                val stepIdx = safeStepIdx + offset
+                val step = planSteps[stepIdx]
+                cumulativeMeters += step.distanceMeters.coerceAtLeast(0)
+                val matchingThumb = (subThumbs.firstOrNull { it.stepIndex == stepIdx }
+                    ?: subThumbs.getOrNull(offset - 1))
+                    ?.bitmap
+                    ?.takeIf { !it.isRecycled }
+                CockpitUpcomingTurnStepUiModel(
+                    stepIndex = stepIdx,
+                    instruction = step.instruction,
+                    roadName = step.roadName,
+                    exitNumber = step.exitNumber,
+                    maneuverDirection = step.maneuverDirection,
+                    cumulativeDistanceMeters = cumulativeMeters,
+                    thumbnailBitmap = matchingThumb
+                )
+            }
+        } else {
+            val fallbackNext = navStep?.nextStep
+            if (fallbackNext != null) {
+                val thumb = thumbnailBatch?.subsequentThumbnails
+                    ?.firstOrNull()
+                    ?.bitmap
+                    ?.takeIf { !it.isRecycled }
+                listOf(
+                    CockpitUpcomingTurnStepUiModel(
+                        stepIndex = safeStepIdx + 1,
+                        instruction = fallbackNext.instruction,
+                        roadName = fallbackNext.roadName,
+                        exitNumber = fallbackNext.exitNumber,
+                        maneuverDirection = fallbackNext.maneuverDirection,
+                        cumulativeDistanceMeters = primaryDistanceMeters.coerceAtLeast(0) +
+                            fallbackNext.distanceMeters.coerceAtLeast(0),
+                        thumbnailBitmap = thumb
+                    )
+                )
+            } else {
+                emptyList()
+            }
+        }
+    }
+
+    CockpitNextTurnPreviewCard(
+        primaryDirection = primaryDirection,
+        primaryDistanceMeters = primaryDistanceMeters,
+        primaryInstruction = primaryInstruction,
+        primaryRoadName = primaryRoadName,
+        primaryExitNumber = primaryExitNumber,
+        isHighwayRoad = isHighwayRoad,
+        laneGuidance = laneGuidance,
+        primaryThumbnailBitmap = primaryThumbnailBitmap,
+        upcomingSteps = upcomingSteps,
+        configuredUpcomingCount = configuredUpcomingCount,
+        isExpanded = isExpanded,
+        useMetricUnits = settings.useMetricUnits,
+        onToggleExpanded = onToggleExpanded
     )
 }
 
@@ -701,9 +886,28 @@ private fun CockpitRoadAlertItemSlot(
     alert: RoadAlert
 ) {
     val muteRemainingMap by viewModel.alertMuteRemainingSecMap.collectAsStateWithLifecycle()
+    val activeThreatState by viewModel.activeThreatUiState.collectAsStateWithLifecycle()
+    val currentLocation by viewModel.currentLocation.collectAsStateWithLifecycle()
     val alertMuteSec = muteRemainingMap[alert.id] ?: 0
+
+    val synchronizedAlert = remember(alert, activeThreatState, currentLocation) {
+        val rankedMatchMiles = activeThreatState.rankedThreats
+            .firstOrNull { it.isSabreAlert && it.id == alert.id }
+            ?.distanceMiles
+        if (rankedMatchMiles != null) {
+            if (kotlin.math.abs(alert.distanceMiles - rankedMatchMiles) < 1e-7) {
+                alert
+            } else {
+                alert.copy(distanceMiles = rankedMatchMiles)
+            }
+        } else {
+            val carPt = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+            ActiveThreatResolver.synchronizeAlertDistance(alert, carPt)
+        }
+    }
+
     RoadAlertItemCard(
-        alert = alert,
+        alert = synchronizedAlert,
         mutedRemainingSec = alertMuteSec,
         onTapToMute = { viewModel.muteAlertOnTap(alert.id, isRadar = false) },
         onVote = { vote -> viewModel.submitCrowdVote(alert.id, vote) }

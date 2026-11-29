@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,6 +43,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -134,14 +136,15 @@ fun BleRawPacketConsoleCard(
                     Column {
                         Text(
                             text = "Uniden R8 Raw BLE Hex Log",
-                            style = MaterialTheme.typography.titleMedium
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color(0xFFF1F5F9)
                         )
                         Text(
                             text = "Captured: $totalCaptured • Showing: ${filteredEntries.size}" +
                                 if (isPaused) " • PAUSED" else "",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isPaused) RadarAmber else TextSecondary
+                            color = if (isPaused) RadarAmber else Color(0xFFCBD5E1)
                         )
                     }
                 }
@@ -170,7 +173,7 @@ fun BleRawPacketConsoleCard(
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
                             contentDescription = "Copy raw BLE hex log",
-                            tint = if (copiedNotice) SignalEmerald else TextSecondary
+                            tint = if (copiedNotice) SignalEmerald else Color(0xFFCBD5E1)
                         )
                     }
                     IconButton(
@@ -185,7 +188,7 @@ fun BleRawPacketConsoleCard(
                         Icon(
                             imageVector = Icons.Default.DeleteSweep,
                             contentDescription = "Clear BLE packet log",
-                            tint = TextSecondary
+                            tint = Color(0xFFCBD5E1)
                         )
                     }
                 }
@@ -214,15 +217,33 @@ fun BleRawPacketConsoleCard(
                         BleHexFilter.TX -> entries.count { it.direction == BlePacketDirection.TX_WRITE }
                         BleHexFilter.UNPARSED -> entries.count { !it.isParserMatch }
                     }
+                    val isSelected = selectedFilter == filter
                     FilterChip(
-                        selected = selectedFilter == filter,
+                        selected = isSelected,
                         onClick = { selectedFilter = filter },
                         label = {
                             Text(
                                 text = "${filter.label} ($count)",
-                                style = MaterialTheme.typography.labelSmall
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) ElectricCyan else Color(0xFFCBD5E1),
+                                maxLines = 1,
+                                softWrap = false
                             )
                         },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = CockpitObsidian,
+                            labelColor = Color(0xFFCBD5E1),
+                            selectedContainerColor = ElectricCyan.copy(alpha = 0.18f),
+                            selectedLabelColor = ElectricCyan
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = Color(0xFF475569),
+                            selectedBorderColor = ElectricCyan,
+                            borderWidth = 1.dp,
+                            selectedBorderWidth = 1.2.dp
+                        ),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("ble_hex_filter_${filter.name.lowercase(Locale.US)}")

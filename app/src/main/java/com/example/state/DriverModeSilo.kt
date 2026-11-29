@@ -1,5 +1,6 @@
 package com.example.state
 
+import com.example.service.DrivingEnvironmentMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -57,6 +58,28 @@ data class DriverModeProfilesState(
 }
 
 /**
+ * Effective corridor and polling parameters resolved for the active [DriverMode] and
+ * [DrivingEnvironmentMode] without mutating stored `enthusiastProfile` custom preferences.
+ */
+data class EffectiveCorridorParameters(
+    val lookaheadMiles: Double,
+    val alertThresholdMiles: Double,
+    val corridorWidthMeters: Double,
+    val sabrePollingIntervalSec: Int
+)
+
+/**
+ * Effective pre-gate turn lookahead and compound turn gap (`THEN`) tolerances resolved for
+ * the active [DriverMode] without overwriting stored `enthusiastProfile` preferences.
+ */
+data class EffectiveTurnPreviewTolerances(
+    val highwayPreGateLookaheadMiles: Float = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+    val cityPreGateLookaheadMiles: Float = DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
+    val highwayCompoundTurnGapMiles: Float = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+    val cityCompoundTurnGapMiles: Float = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+)
+
+/**
  * Active heading-gated GPS lockout zone cue displayed when driving in `STANDALONE_GPS` mode
  * (no BLE detector connected, e.g. standalone Uniden R7) inside a known false-alert zone.
  */
@@ -85,6 +108,8 @@ data class DriverModeUiPolicy(
     val showGranularCorridorSliders: Boolean,
     val showFullBsmManufacturerDrawerAndLockoutSliders: Boolean,
     val showMicroTripSlidersAndSimulators: Boolean,
+    val showCorridorFiltersCard: Boolean = mode == DriverMode.ENTHUSIAST,
+    val showCityHighwaySpeedTriggerSliders: Boolean = mode == DriverMode.ENTHUSIAST,
     val showCockpitBandBogeyDeepDive: Boolean = mode == DriverMode.ENTHUSIAST,
     val showCockpitSpeedSourceDiagnosticsCaption: Boolean = mode == DriverMode.ENTHUSIAST,
     val showTechnicalRadarFrequencyDetails: Boolean = mode == DriverMode.ENTHUSIAST,
@@ -104,6 +129,31 @@ object DriverModeSilo {
     const val DEFAULT_STANDARD_KA_AUTO_MUTE_SEC: Int = 10
     const val DEFAULT_STANDARD_LOW_SPEED_QUIET_MPH: Int = 25
 
+    /** Locked `STANDARD` mode speed-adaptive hysteresis thresholds (`>= 55 mph` sustained 3s -> Highway; `<= 38 mph` -> City). */
+    const val STANDARD_LOCKED_HIGHWAY_MIN_MPH: Int = 55
+    const val STANDARD_LOCKED_CITY_MAX_MPH: Int = 38
+    const val STANDARD_HIGHWAY_SUSTAINED_DWELL_MS: Long = 3_000L
+
+    const val STANDARD_HIGHWAY_LOOKAHEAD_MILES: Double = 6.0
+    const val STANDARD_HIGHWAY_ALERT_THRESHOLD_MILES: Double = 1.5
+    const val STANDARD_HIGHWAY_CORRIDOR_WIDTH_METERS: Double = 45.0
+    const val STANDARD_HIGHWAY_SABRE_POLL_SEC: Int = 15
+
+    const val STANDARD_CITY_LOOKAHEAD_MILES: Double = 2.5
+    const val STANDARD_CITY_ALERT_THRESHOLD_MILES: Double = 0.8
+    const val STANDARD_CITY_CORRIDOR_WIDTH_METERS: Double = 30.0
+    const val STANDARD_CITY_SABRE_POLL_SEC: Int = 25
+
+    /** Locked `STANDARD` mode turn pre-gate lookahead and compound turn gap (`THEN`) defaults. */
+    const val STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float =
+        RadarHudSettings.DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+    const val STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES: Float =
+        RadarHudSettings.DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
+    const val STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float =
+        RadarHudSettings.DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
+    const val STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES: Float =
+        RadarHudSettings.DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+
     private val ENTHUSIAST_UI_POLICY = DriverModeUiPolicy(
         mode = DriverMode.ENTHUSIAST,
         showPerformanceTab = true,
@@ -113,6 +163,8 @@ object DriverModeSilo {
         showGranularCorridorSliders = true,
         showFullBsmManufacturerDrawerAndLockoutSliders = true,
         showMicroTripSlidersAndSimulators = true,
+        showCorridorFiltersCard = true,
+        showCityHighwaySpeedTriggerSliders = true,
         showCockpitBandBogeyDeepDive = true,
         showCockpitSpeedSourceDiagnosticsCaption = true,
         showTechnicalRadarFrequencyDetails = true,
@@ -129,6 +181,8 @@ object DriverModeSilo {
         showGranularCorridorSliders = false,
         showFullBsmManufacturerDrawerAndLockoutSliders = false,
         showMicroTripSlidersAndSimulators = false,
+        showCorridorFiltersCard = false,
+        showCityHighwaySpeedTriggerSliders = false,
         showCockpitBandBogeyDeepDive = false,
         showCockpitSpeedSourceDiagnosticsCaption = false,
         showTechnicalRadarFrequencyDetails = false,
@@ -150,6 +204,134 @@ object DriverModeSilo {
      */
     fun isPerformanceTabVisible(mode: DriverMode): Boolean =
         uiPolicyFor(mode).showPerformanceTab
+
+    /**
+     * Returns the effective City maximum speed trigger (mph) for [mode]:
+     * - [DriverMode.STANDARD]: locked to `38 mph` (`<= 38 mph` falls back to City parameters).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityMaxMph] (`15..50 mph`).
+     */
+    fun effectiveCityMaxMph(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Int = when (mode) {
+        DriverMode.STANDARD -> STANDARD_LOCKED_CITY_MAX_MPH
+        DriverMode.ENTHUSIAST -> settings.cityMaxMph.coerceIn(15, 50)
+    }
+
+    /**
+     * Returns the effective Highway minimum speed trigger (mph) for [mode]:
+     * - [DriverMode.STANDARD]: locked to `55 mph` (`>= 55 mph` sustained `3s` engages Highway parameters).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayMinMph] (`cityMax + 10 .. 80 mph`).
+     */
+    fun effectiveHighwayMinMph(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Int = when (mode) {
+        DriverMode.STANDARD -> STANDARD_LOCKED_HIGHWAY_MIN_MPH
+        DriverMode.ENTHUSIAST -> {
+            val cityMax = effectiveCityMaxMph(DriverMode.ENTHUSIAST, settings)
+            settings.highwayMinMph.coerceIn(cityMax + 10, 80)
+        }
+    }
+
+    /**
+     * Resolves the effective corridor & SABRE polling parameters for [mode] and [environmentMode]
+     * without overwriting `enthusiastProfile` custom sliders in DataStore.
+     */
+    fun resolveEffectiveCorridorParameters(
+        mode: DriverMode,
+        settings: RadarHudSettings,
+        environmentMode: DrivingEnvironmentMode
+    ): EffectiveCorridorParameters {
+        return when (mode) {
+            DriverMode.STANDARD -> when (environmentMode) {
+                DrivingEnvironmentMode.HIGHWAY -> EffectiveCorridorParameters(
+                    lookaheadMiles = STANDARD_HIGHWAY_LOOKAHEAD_MILES,
+                    alertThresholdMiles = STANDARD_HIGHWAY_ALERT_THRESHOLD_MILES,
+                    corridorWidthMeters = STANDARD_HIGHWAY_CORRIDOR_WIDTH_METERS,
+                    sabrePollingIntervalSec = STANDARD_HIGHWAY_SABRE_POLL_SEC
+                )
+                DrivingEnvironmentMode.CITY -> EffectiveCorridorParameters(
+                    lookaheadMiles = STANDARD_CITY_LOOKAHEAD_MILES,
+                    alertThresholdMiles = STANDARD_CITY_ALERT_THRESHOLD_MILES,
+                    corridorWidthMeters = STANDARD_CITY_CORRIDOR_WIDTH_METERS,
+                    sabrePollingIntervalSec = STANDARD_CITY_SABRE_POLL_SEC
+                )
+            }
+            DriverMode.ENTHUSIAST -> EffectiveCorridorParameters(
+                lookaheadMiles = settings.lookaheadMiles.toDouble(),
+                alertThresholdMiles = settings.alertThresholdMiles.toDouble(),
+                corridorWidthMeters = settings.corridorWidthMeters.toDouble(),
+                sabrePollingIntervalSec = settings.sabrePollingIntervalSec
+            )
+        }
+    }
+
+    /**
+     * Returns the effective Highway Turn Pre-Gate Lookahead distance (miles) for [mode]:
+     * - [DriverMode.STANDARD]: locked to `3.0 mi`.
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayPreGateLookaheadMiles] (`1.5..5.0 mi`, step `0.5 mi`).
+     */
+    fun effectiveHighwayPreGateLookaheadMiles(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Float = when (mode) {
+        DriverMode.STANDARD -> STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+        DriverMode.ENTHUSIAST -> settings.clampedHighwayPreGateLookaheadMiles
+    }
+
+    /**
+     * Returns the effective City Turn Pre-Gate Lookahead distance (miles) for [mode]:
+     * - [DriverMode.STANDARD]: locked to `0.5 mi`.
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityPreGateLookaheadMiles] (`0.2..1.5 mi`, step `0.1 mi`).
+     */
+    fun effectiveCityPreGateLookaheadMiles(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Float = when (mode) {
+        DriverMode.STANDARD -> STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES
+        DriverMode.ENTHUSIAST -> settings.clampedCityPreGateLookaheadMiles
+    }
+
+    /**
+     * Returns the effective Highway Compound Turn Gap (`THEN`) distance (miles) for [mode]:
+     * - [DriverMode.STANDARD]: locked to `0.5 mi`.
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayCompoundTurnGapMiles] (`0.2..1.5 mi`, step `0.1 mi`).
+     */
+    fun effectiveHighwayCompoundTurnGapMiles(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Float = when (mode) {
+        DriverMode.STANDARD -> STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES
+        DriverMode.ENTHUSIAST -> settings.clampedHighwayCompoundTurnGapMiles
+    }
+
+    /**
+     * Returns the effective City Compound Turn Gap (`THEN`) distance (miles) for [mode]:
+     * - [DriverMode.STANDARD]: locked to `0.15 mi` (`~800 ft`).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityCompoundTurnGapMiles] (`0.05..0.50 mi`, step `0.05 mi`).
+     */
+    fun effectiveCityCompoundTurnGapMiles(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Float = when (mode) {
+        DriverMode.STANDARD -> STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+        DriverMode.ENTHUSIAST -> settings.clampedCityCompoundTurnGapMiles
+    }
+
+    /**
+     * Resolves all four turn preview and compound turn gap (`THEN`) tolerances for [mode]
+     * without mutating stored `enthusiastProfile` preferences.
+     */
+    fun resolveEffectiveTurnPreviewTolerances(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): EffectiveTurnPreviewTolerances = EffectiveTurnPreviewTolerances(
+        highwayPreGateLookaheadMiles = effectiveHighwayPreGateLookaheadMiles(mode, settings),
+        cityPreGateLookaheadMiles = effectiveCityPreGateLookaheadMiles(mode, settings),
+        highwayCompoundTurnGapMiles = effectiveHighwayCompoundTurnGapMiles(mode, settings),
+        cityCompoundTurnGapMiles = effectiveCityCompoundTurnGapMiles(mode, settings)
+    )
 
     /**
      * Formats the calm, muted-contrast `STANDALONE_GPS` lockout HUD pill text for [mode].
@@ -273,6 +455,27 @@ object DriverModeSilo {
     }
 
     /**
+     * Updates the primary Auto-Mute delay slider in [DriverMode.STANDARD], keeping Auto-Mute
+     * active (`1..20s`) and ensuring the secondary Ka/MRCD delay stays active (`>= DEFAULT_STANDARD_KA_AUTO_MUTE_SEC`
+     * or `>= clampedDelaySec`) without exposing the granular split-band Ka curve in Standard mode.
+     */
+    fun applyStandardAutoMutePrimaryDelay(
+        settings: RadarHudSettings,
+        delaySeconds: Int
+    ): RadarHudSettings {
+        val clampedDelay = delaySeconds.coerceIn(1, 20)
+        val currentKa = if (settings.kaMrcdOtherAutoMuteDelaySec > 0) {
+            settings.kaMrcdOtherAutoMuteDelaySec
+        } else {
+            DEFAULT_STANDARD_KA_AUTO_MUTE_SEC
+        }
+        return settings.copy(
+            xKAutoMuteDelaySec = clampedDelay,
+            kaMrcdOtherAutoMuteDelaySec = currentKa.coerceIn(1, 20)
+        )
+    }
+
+    /**
      * Simplified single-click Low-Speed Quiet Ride toggle state for [DriverMode.STANDARD].
      */
     fun isSimplifiedLowSpeedQuietEnabled(settings: RadarHudSettings): Boolean =
@@ -301,14 +504,21 @@ object DriverModeSilo {
 
     /**
      * Builds sensible defaults for [DriverMode.STANDARD], including defaulting the Phase 5
-     * single-slot HUD gauge (Altimeter / G-Force) to [TelemetrySlotMode.NONE] for a calmer
-     * screen while preserving global device/vehicle fields from [base].
+     * single-slot HUD gauge (Altimeter / G-Force) to [TelemetrySlotMode.NONE] and locking
+     * the speed-adaptive hysteresis thresholds to `38 / 55 mph` while preserving global
+     * device/vehicle fields from [base].
      */
     fun createDefaultStandardProfile(
         base: RadarHudSettings = RadarHudSettings()
     ): RadarHudSettings {
         val defaultSettings = RadarHudSettings(
-            telemetrySlotMode = TelemetrySlotMode.NONE
+            telemetrySlotMode = TelemetrySlotMode.NONE,
+            cityMaxMph = STANDARD_LOCKED_CITY_MAX_MPH,
+            highwayMinMph = STANDARD_LOCKED_HIGHWAY_MIN_MPH,
+            highwayPreGateLookaheadMiles = STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+            cityPreGateLookaheadMiles = STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
+            highwayCompoundTurnGapMiles = STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+            cityCompoundTurnGapMiles = STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
         )
         return mergeProfileOntoGlobalState(
             profileSnapshot = defaultSettings,
@@ -369,7 +579,18 @@ object DriverModeSilo {
         val mergedTargetSettings = mergeProfileOntoGlobalState(
             profileSnapshot = rawTargetProfile,
             currentGlobal = currentLiveSettings
-        )
+        ).let { merged ->
+            if (targetMode == DriverMode.STANDARD) {
+                merged.copy(
+                    highwayPreGateLookaheadMiles = STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                    cityPreGateLookaheadMiles = STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                    highwayCompoundTurnGapMiles = STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                    cityCompoundTurnGapMiles = STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+                )
+            } else {
+                merged
+            }
+        }
         val updatedState = when (targetMode) {
             DriverMode.ENTHUSIAST -> stateWithCurrentSaved.copy(
                 activeMode = DriverMode.ENTHUSIAST,
@@ -486,6 +707,11 @@ object DriverModeSilo {
         json.put("gForceCalibrationLongOffset", settings.gForceCalibrationLongOffset)
         json.put("minTripDistanceMiles", settings.minTripDistanceMiles.toDouble())
         json.put("minTripDurationMinutes", settings.minTripDurationMinutes)
+        json.put("cockpitUpcomingStepsCount", settings.clampedCockpitUpcomingStepsCount)
+        json.put("highwayPreGateLookaheadMiles", settings.clampedHighwayPreGateLookaheadMiles.toDouble())
+        json.put("cityPreGateLookaheadMiles", settings.clampedCityPreGateLookaheadMiles.toDouble())
+        json.put("highwayCompoundTurnGapMiles", settings.clampedHighwayCompoundTurnGapMiles.toDouble())
+        json.put("cityCompoundTurnGapMiles", settings.clampedCityCompoundTurnGapMiles.toDouble())
         return json.toString()
     }
 
@@ -649,6 +875,37 @@ object DriverModeSilo {
                 minTripDurationMinutes = json.optInt("minTripDurationMinutes", fallback.minTripDurationMinutes).coerceIn(
                     RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
                     RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+                ),
+                cockpitUpcomingStepsCount = json.optInt(
+                    "cockpitUpcomingStepsCount",
+                    fallback.clampedCockpitUpcomingStepsCount
+                ).coerceIn(
+                    RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
+                    RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT
+                ),
+                highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(
+                    json.optDouble(
+                        "highwayPreGateLookaheadMiles",
+                        fallback.clampedHighwayPreGateLookaheadMiles.toDouble()
+                    ).toFloat()
+                ),
+                cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(
+                    json.optDouble(
+                        "cityPreGateLookaheadMiles",
+                        fallback.clampedCityPreGateLookaheadMiles.toDouble()
+                    ).toFloat()
+                ),
+                highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(
+                    json.optDouble(
+                        "highwayCompoundTurnGapMiles",
+                        fallback.clampedHighwayCompoundTurnGapMiles.toDouble()
+                    ).toFloat()
+                ),
+                cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(
+                    json.optDouble(
+                        "cityCompoundTurnGapMiles",
+                        fallback.clampedCityCompoundTurnGapMiles.toDouble()
+                    ).toFloat()
                 )
             )
         } catch (_: Exception) {

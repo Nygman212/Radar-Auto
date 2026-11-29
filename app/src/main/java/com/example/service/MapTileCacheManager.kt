@@ -402,6 +402,9 @@ object MapTileCacheManager {
         }
     }
 
+    @Volatile
+    internal var customBaseTileBitmapLoader: ((isDark: Boolean, zoom: Int, tileX: Int, tileY: Int) -> android.graphics.Bitmap?)? = null
+
     fun createTileProvider(
         context: Context,
         tileSource: ITileSource
@@ -410,6 +413,39 @@ object MapTileCacheManager {
         if (settingsStore == null) init(appContext)
         val writer = getOrCreateSharedWriter()
         return DualTtlMapTileProvider(appContext, tileSource, writer)
+    }
+
+    /**
+     * Synchronously reads a cached static base map tile ([MapTileCachePolicy.TileCategory.STATIC_MAP]:
+     * `"TomTomBasicNight"` or `"TomTomBasicMain"`) from the local 21-day SQLite disk cache without
+     * performing any network requests and without loading live traffic, weather, heatmap, or geofence
+     * overlays. Returns `null` when the tile is not yet cached on disk.
+     */
+    fun loadCachedBaseTileBitmap(
+        isDark: Boolean,
+        zoom: Int,
+        tileX: Int,
+        tileY: Int
+    ): android.graphics.Bitmap? {
+        customBaseTileBitmapLoader?.let { loader ->
+            return loader(isDark, zoom, tileX, tileY)
+        }
+        val safeZoom = zoom.coerceIn(1, 20)
+        val maxTileCoord = (1 shl safeZoom) - 1
+        if (tileX !in 0..maxTileCoord || tileY !in 0..maxTileCoord) return null
+        return runCatching {
+            val baseSource = com.example.auto.MapThemeResolver.tomTomBasicTileSource(
+                isDark = isDark,
+                apiKey = "local_cache_lookup"
+            )
+            // Enforce static map category only (never traffic or weather overlay tiles)
+            if (MapTileCachePolicy.classifySource(baseSource.name()) != MapTileCachePolicy.TileCategory.STATIC_MAP) {
+                return null
+            }
+            val tileIndex = org.osmdroid.util.MapTileIndex.getTileIndex(safeZoom, tileX, tileY)
+            val drawable = getOrCreateSharedWriter().loadTile(baseSource, tileIndex)
+            (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+        }.getOrNull()
     }
 
     fun refreshStatsAsync(context: Context) {
@@ -556,6 +592,7 @@ object MapTileCacheManager {
     internal fun resetForTesting(statsOverride: MapTileCacheStats = MapTileCacheStats()) {
         persistJob?.cancel()
         persistJob = null
+        customBaseTileBitmapLoader = null
         hydratedFromStore.set(false)
         settingsStore = null
         apiCallsSavedCount.set(statsOverride.apiCallsSaved)

@@ -153,7 +153,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
             "Live Telemetry & Bogeys" to "Monitor real-time radar band, directional arrows, signal strength bars, GHz frequency readouts, and instant-on or ghost-tail holds.",
             "Enforcement Risk & Active Trip" to "Track the live 0–100 Enforcement Risk score with route risk tinting, plus the active trip bar with distance, duration, average speed, and alert counts.",
             "Route Search & Comparison Pills" to "Search destinations on the Map tab, compare alternative routes with live vs. typical traffic delay pills, and push guidance to Android Auto.",
-            "Saved Trips & Instant Mute" to "Review completed drives in Cockpit Saved Trips with CSV/JSON export, and use the bottom-left INSTANT MUTE action to silence alerts for 60 seconds."
+            "Saved Trips & Instant Mute" to "Review completed drives in Cockpit Saved Trips with CSV/JSON export, and use the bottom-right INSTANT MUTE action to silence alerts for 30 seconds."
         )
     ),
     HelpGuideTopic(

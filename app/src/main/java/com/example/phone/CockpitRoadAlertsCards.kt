@@ -763,6 +763,7 @@ internal fun AheadHeaderRow(
                 Text(
                     text = stringResource(R.string.ahead_alerts_title),
                     style = MaterialTheme.typography.titleLarge,
+                    color = if (tc.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A),
                     maxLines = 1,
                     softWrap = false
                 )

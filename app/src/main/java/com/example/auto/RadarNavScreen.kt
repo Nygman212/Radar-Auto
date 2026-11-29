@@ -561,7 +561,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var topMergedRowView: LinearLayout? = null
     private var topAlertSubStack: LinearLayout? = null
     private var rightActionRailView: AutoRightActionRailView? = null
+    private var topLeftTurnStackView: TopLeftCascadingTurnStackView? = null
     private var turnManeuverView: TurnManeuverHudView? = null
+    private var secondaryTurnPreviewView: SecondaryTurnPreviewHudView? = null
     private var drivingSessionPanelView: DrivingSessionPanelView? = null
     private var hotspotCountdownAlertView: HotspotCountdownAlertView? = null
     private var topRightAlertView: TopRightAlertHudView? = null
@@ -834,6 +836,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     lastHeadingUpSetting = updated.mapHeadingUp
                     applyMapOrientationForCurrentMode()
                 }
+                updateTurnManeuverOverlay()
                 updateDrivingSessionOverlay()
                 val overlayKey = OverlaySettingsKey(
                     showHeatmap = updated.showHeatmapLayer,
@@ -915,7 +918,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                     RadarAppState.dismissFasterRouteOffer()
                 }
                 if (isScreenStarted && osmMapView != null) {
-                    if (turnManeuverView?.visibility == View.VISIBLE) {
+                    if (turnManeuverView?.visibility == View.VISIBLE ||
+                        secondaryTurnPreviewView?.visibility == View.VISIBLE
+                    ) {
                         updateTurnManeuverOverlay()
                     }
                     if (drivingSessionPanelView?.visibility == View.VISIBLE) {
@@ -968,6 +973,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
         RadarAppState.driverModeLiveData.observe(this) { mode ->
             driverMode = mode
+            updateTurnManeuverOverlay()
             updateDrivingSessionOverlay()
             updateTopRightAlertOverlay()
             renderMapOverlays()
@@ -986,6 +992,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
         RadarAppState.drivingEnvironmentModeLiveData.observe(this) { mode ->
             drivingEnvironmentMode = mode
+            updateTurnManeuverOverlay()
             updateDrivingSessionOverlay()
             updateHudOverlay()
             syncClusterNavigation()
@@ -1390,9 +1397,21 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 setCompactTopBarMode(true)
                 visibility = View.GONE
             }
+            val secondaryPill = SecondaryTurnPreviewHudView(carContext).apply {
+                visibility = View.GONE
+            }
+            val turnStack = TopLeftCascadingTurnStackView(
+                context = carContext,
+                primaryTurnView = turnCard,
+                secondaryPillView = secondaryPill
+            ).apply {
+                applyViewportConstraints(viewportMetrics)
+            }
+            topLeftTurnStackView = turnStack
             turnManeuverView = turnCard
+            secondaryTurnPreviewView = secondaryPill
             topMergedRow.addView(
-                turnCard,
+                turnStack,
                 LinearLayout.LayoutParams(
                     0,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1755,7 +1774,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         quickReportButton?.setCompactLowDpiMode(lowDpi)
         topRightAlertView?.setCompactLowDpiMode(lowDpi)
         drivingSessionPanelView?.setCompactLowDpiMode(lowDpi)
+        topLeftTurnStackView?.setCompactLowDpiMode(lowDpi)
         turnManeuverView?.setCompactLowDpiMode(lowDpi)
+        secondaryTurnPreviewView?.setCompactLowDpiMode(lowDpi)
         fasterRoutePromptView?.setCompactLowDpiMode(lowDpi)
         routeOverviewOverlay?.setCompactLowDpiMode(lowDpi)
         syncAutoTelemetrySlotLayout()
@@ -1769,6 +1790,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         bottomHudBarRow?.requestLayout()
         topRightContainer?.layoutParams = buildTopRightStackLayoutParams()
         topMergedRowView?.layoutParams = buildTopMergedRowLayoutParams()
+        topLeftTurnStackView?.applyViewportConstraints(
+            metrics = viewportMetrics,
+            measuredBottomControlsHeightPx = bottomLeftContainer?.height ?: 0
+        )
         topRightContainer?.requestLayout()
         rightActionRailView?.layoutParams = buildRightActionRailLayoutParams()
         rightActionRailView?.requestLayout()
@@ -3171,28 +3196,77 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     private fun updateTurnManeuverOverlay() {
+        val stack = topLeftTurnStackView
         val card = turnManeuverView ?: return
         val step = navStepPreview
         val activeDest = RadarAppState.activeDestination.value
-        if (completedTripSummary != null ||
-            isRouteOverviewMode ||
-            activeDest == null ||
-            !TurnManeuverHudView.shouldShowForActiveRoute(step)
-        ) {
-            card.visibility = View.GONE
+        val currentSettings = RadarAppState.settings.value
+        val hasActiveRoute = completedTripSummary == null &&
+            !isRouteOverviewMode &&
+            activeDest != null &&
+            TurnManeuverHudView.shouldShowForActiveRoute(step)
+        val decision = CascadingTurnPreviewEvaluator.evaluate(
+            step = step,
+            hasActiveRoute = hasActiveRoute,
+            drivingEnvironmentMode = drivingEnvironmentMode,
+            driverMode = driverMode,
+            settings = currentSettings,
+            highwayPrimaryGateMiles = currentSettings.tbtHighwayAdvanceMiles,
+            cityPrimaryGateFeet = currentSettings.tbtSurfaceAdvanceFeet,
+            activeRoutePlan = RadarAppState.activeRoutePlan.value,
+            activeRouteStepIndex = RadarAppState.activeRouteStepIndex.value
+        )
+        if (!decision.isAnyBoxVisible) {
+            if (stack != null) {
+                stack.hideAll()
+            } else {
+                card.visibility = View.GONE
+                secondaryTurnPreviewView?.visibility = View.GONE
+            }
             topRightContainer?.post { syncDynamicTopClearance() }
             return
         }
-        val currentSettings = RadarAppState.settings.value
-        card.updateManeuver(
-            step = step!!,
-            isNight = resolveOverlayIsNight(),
-            bearingDeg = smoothedHeadingDeg?.toDouble(),
-            currentRoadName = currentRoadName,
-            highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
-            surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
-        )
-        card.visibility = View.VISIBLE
+        val isNight = resolveOverlayIsNight()
+        val bearingDeg = smoothedHeadingDeg?.toDouble()
+        if (stack != null) {
+            stack.applyViewportConstraints(
+                metrics = viewportMetrics,
+                measuredBottomControlsHeightPx = bottomLeftContainer?.height ?: 0
+            )
+            stack.applyCascadingDecision(
+                decision = decision,
+                step = step,
+                isNight = isNight,
+                bearingDeg = bearingDeg,
+                currentRoadName = currentRoadName,
+                highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
+                surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
+            )
+        } else {
+            if (decision.showPrimaryBanner && step != null) {
+                card.updateManeuver(
+                    step = step,
+                    isNight = isNight,
+                    bearingDeg = bearingDeg,
+                    currentRoadName = currentRoadName,
+                    highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
+                    surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
+                )
+                card.visibility = View.VISIBLE
+            } else {
+                card.visibility = View.GONE
+            }
+            val pill = secondaryTurnPreviewView
+            val pillState = decision.secondaryPill
+            if (pill != null) {
+                if (pillState != null) {
+                    pill.updatePill(pillState)
+                    pill.visibility = View.VISIBLE
+                } else {
+                    pill.visibility = View.GONE
+                }
+            }
+        }
         topRightContainer?.post { syncDynamicTopClearance() }
     }
 
@@ -3372,7 +3446,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             hudContainer?.visibility = View.GONE
             riskCircleBadgeView?.visibility = View.GONE
             trafficStatusBoxView?.visibility = View.GONE
+            topLeftTurnStackView?.hideAll()
             turnManeuverView?.visibility = View.GONE
+            secondaryTurnPreviewView?.visibility = View.GONE
             drivingSessionPanelView?.visibility = View.GONE
             hotspotCountdownAlertView?.visibility = View.GONE
             topRightAlertView?.visibility = View.GONE
@@ -3555,7 +3631,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         quickReportButton?.visibility = View.GONE
         riskCircleBadgeView?.visibility = View.GONE
         trafficStatusBoxView?.visibility = View.GONE
+        topLeftTurnStackView?.hideAll()
         turnManeuverView?.visibility = View.GONE
+        secondaryTurnPreviewView?.visibility = View.GONE
         drivingSessionPanelView?.visibility = View.GONE
         hotspotCountdownAlertView?.visibility = View.GONE
         topRightAlertView?.visibility = View.GONE
@@ -4347,7 +4425,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         topMergedRowView = null
         topAlertSubStack = null
         rightActionRailView = null
+        topLeftTurnStackView = null
         turnManeuverView = null
+        secondaryTurnPreviewView = null
         drivingSessionPanelView = null
         hotspotCountdownAlertView?.stopFlashing()
         hotspotCountdownAlertView = null

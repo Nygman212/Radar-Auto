@@ -674,8 +674,31 @@ data class RadarHudSettings(
     val gForceCalibrationLongOffset: Double = 0.0,
     val minTripDistanceMiles: Float = DEFAULT_MIN_TRIP_DISTANCE_MILES,
     val minTripDurationMinutes: Int = DEFAULT_MIN_TRIP_DURATION_MINUTES,
-    val diagnosticsUnlocked: Boolean = false
+    val diagnosticsUnlocked: Boolean = false,
+    val cockpitUpcomingStepsCount: Int = DEFAULT_COCKPIT_UPCOMING_STEPS_COUNT,
+    val highwayPreGateLookaheadMiles: Float = DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+    val cityPreGateLookaheadMiles: Float = DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES,
+    val highwayCompoundTurnGapMiles: Float = DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+    val cityCompoundTurnGapMiles: Float = DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
 ) {
+    val clampedCockpitUpcomingStepsCount: Int
+        get() = cockpitUpcomingStepsCount.coerceIn(
+            MIN_COCKPIT_UPCOMING_STEPS_COUNT,
+            MAX_COCKPIT_UPCOMING_STEPS_COUNT
+        )
+
+    val clampedHighwayPreGateLookaheadMiles: Float
+        get() = snapHighwayPreGateLookaheadMiles(highwayPreGateLookaheadMiles)
+
+    val clampedCityPreGateLookaheadMiles: Float
+        get() = snapCityPreGateLookaheadMiles(cityPreGateLookaheadMiles)
+
+    val clampedHighwayCompoundTurnGapMiles: Float
+        get() = snapHighwayCompoundTurnGapMiles(highwayCompoundTurnGapMiles)
+
+    val clampedCityCompoundTurnGapMiles: Float
+        get() = snapCityCompoundTurnGapMiles(cityCompoundTurnGapMiles)
+
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
 
@@ -709,6 +732,77 @@ data class RadarHudSettings(
         const val DEFAULT_MIN_TRIP_DURATION_MINUTES: Int = 3
         const val MIN_TRIP_DURATION_MINUTES: Int = 0
         const val MAX_TRIP_DURATION_MINUTES: Int = 15
+        const val DEFAULT_COCKPIT_UPCOMING_STEPS_COUNT: Int = 3
+        const val MIN_COCKPIT_UPCOMING_STEPS_COUNT: Int = 3
+        const val MAX_COCKPIT_UPCOMING_STEPS_COUNT: Int = 4
+
+        const val DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 3.0f
+        const val MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 1.5f
+        const val MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 5.0f
+        const val STEP_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.5f
+
+        const val DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.5f
+        const val MIN_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.2f
+        const val MAX_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 1.5f
+        const val STEP_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.1f
+
+        const val DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 0.5f
+        const val MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 0.2f
+        const val MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 1.5f
+        const val STEP_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 0.1f
+
+        const val DEFAULT_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.15f
+        const val MIN_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.05f
+        const val MAX_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.50f
+        const val STEP_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.05f
+
+        fun snapHighwayPreGateLookaheadMiles(raw: Float): Float {
+            if (!raw.isFinite()) return DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+            val clamped = raw.coerceIn(
+                MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+            )
+            return ((kotlin.math.round(clamped * 2f) / 2f)).coerceIn(
+                MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+            )
+        }
+
+        fun snapCityPreGateLookaheadMiles(raw: Float): Float {
+            if (!raw.isFinite()) return DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
+            val clamped = raw.coerceIn(
+                MIN_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                MAX_CITY_PRE_GATE_LOOKAHEAD_MILES
+            )
+            return ((kotlin.math.round(clamped * 10f) / 10f)).coerceIn(
+                MIN_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                MAX_CITY_PRE_GATE_LOOKAHEAD_MILES
+            )
+        }
+
+        fun snapHighwayCompoundTurnGapMiles(raw: Float): Float {
+            if (!raw.isFinite()) return DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
+            val clamped = raw.coerceIn(
+                MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES
+            )
+            return ((kotlin.math.round(clamped * 10f) / 10f)).coerceIn(
+                MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES
+            )
+        }
+
+        fun snapCityCompoundTurnGapMiles(raw: Float): Float {
+            if (!raw.isFinite()) return DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+            val clamped = raw.coerceIn(
+                MIN_CITY_COMPOUND_TURN_GAP_MILES,
+                MAX_CITY_COMPOUND_TURN_GAP_MILES
+            )
+            return ((kotlin.math.round(clamped * 20f) / 20f)).coerceIn(
+                MIN_CITY_COMPOUND_TURN_GAP_MILES,
+                MAX_CITY_COMPOUND_TURN_GAP_MILES
+            )
+        }
     }
 }
 

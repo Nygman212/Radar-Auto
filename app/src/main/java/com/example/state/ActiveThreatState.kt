@@ -157,6 +157,36 @@ object ActiveThreatResolver {
     private const val TRAFFIC_INCIDENT_DUPLICATE_RADIUS_M = 250.0
     private const val OPPOSITE_DIRECTION_BEARING_THRESHOLD_DEG = 120.0
 
+    /**
+     * Canonical distance calculation (in meters) used across the Top Priority Alert Card,
+     * Enforcement Risk Engine, and Ahead on My Road alert cards so identical threats never show
+     * conflicting distances.
+     */
+    fun computeAlertDistanceMeters(alert: RoadAlert, carPoint: LatLngPoint?): Double {
+        return if (carPoint != null) {
+            AheadFilter.haversineMeters(carPoint, LatLngPoint(alert.lat, alert.lng)).coerceAtLeast(0.0)
+        } else {
+            alert.distanceMiles.coerceAtLeast(0.0) * ThreatDistanceFormatter.METERS_PER_MILE
+        }
+    }
+
+    fun synchronizeAlertDistance(alert: RoadAlert, carPoint: LatLngPoint?): RoadAlert {
+        val distMeters = computeAlertDistanceMeters(alert, carPoint)
+        val distMiles = distMeters / ThreatDistanceFormatter.METERS_PER_MILE
+        return if (kotlin.math.abs(alert.distanceMiles - distMiles) < 1e-7) {
+            alert
+        } else {
+            alert.copy(distanceMiles = distMiles)
+        }
+    }
+
+    fun synchronizeAlerts(alerts: List<RoadAlert>, carPoint: LatLngPoint?): List<RoadAlert> {
+        if (alerts.isEmpty()) return emptyList()
+        return alerts
+            .map { synchronizeAlertDistance(it, carPoint) }
+            .sortedBy { it.distanceMiles }
+    }
+
     fun resolve(
         carPoint: LatLngPoint?,
         carHeadingDeg: Double?,
@@ -193,13 +223,9 @@ object ActiveThreatResolver {
                         ))
             }
             .map { alert ->
-                val distMeters = if (carPoint != null) {
-                    AheadFilter.haversineMeters(carPoint, LatLngPoint(alert.lat, alert.lng))
-                } else {
-                    alert.distanceMiles.coerceAtLeast(0.0) * ThreatDistanceFormatter.METERS_PER_MILE
-                }
-                val distMiles = distMeters / ThreatDistanceFormatter.METERS_PER_MILE
-                alert.copy(distanceMiles = distMiles) to distMeters
+                val synced = synchronizeAlertDistance(alert, carPoint)
+                val distMeters = synced.distanceMiles * ThreatDistanceFormatter.METERS_PER_MILE
+                synced to distMeters
             }
             .sortedBy { it.second }
 

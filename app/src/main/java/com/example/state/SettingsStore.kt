@@ -107,6 +107,15 @@ class SettingsStore(private val context: Context) {
         val ACTIVE_DRIVER_MODE = stringPreferencesKey("active_driver_mode")
         val ENTHUSIAST_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("enthusiast_profile_snapshot_json")
         val STANDARD_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("standard_profile_snapshot_json")
+        val COCKPIT_UPCOMING_STEPS_COUNT = intPreferencesKey("cockpit_upcoming_steps_count")
+        val ENTHUSIAST_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES =
+            floatPreferencesKey("enthusiast_highway_pre_gate_lookahead_miles")
+        val ENTHUSIAST_CITY_PRE_GATE_LOOKAHEAD_MILES =
+            floatPreferencesKey("enthusiast_city_pre_gate_lookahead_miles")
+        val ENTHUSIAST_HIGHWAY_COMPOUND_TURN_GAP_MILES =
+            floatPreferencesKey("enthusiast_highway_compound_turn_gap_miles")
+        val ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES =
+            floatPreferencesKey("enthusiast_city_compound_turn_gap_miles")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -258,7 +267,69 @@ class SettingsStore(private val context: Context) {
                     RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
                     RadarHudSettings.MAX_TRIP_DURATION_MINUTES
                 ),
-            diagnosticsUnlocked = prefs[Keys.DIAGNOSTICS_UNLOCKED] ?: false
+            diagnosticsUnlocked = prefs[Keys.DIAGNOSTICS_UNLOCKED] ?: false,
+            cockpitUpcomingStepsCount = (prefs[Keys.COCKPIT_UPCOMING_STEPS_COUNT]
+                ?: RadarHudSettings.DEFAULT_COCKPIT_UPCOMING_STEPS_COUNT)
+                .coerceIn(
+                    RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
+                    RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT
+                ),
+            highwayPreGateLookaheadMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
+                DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+            } else {
+                RadarHudSettings.snapHighwayPreGateLookaheadMiles(
+                    prefs[Keys.ENTHUSIAST_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES]
+                        ?: RadarHudSettings.DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+                )
+            },
+            cityPreGateLookaheadMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
+                DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES
+            } else {
+                RadarHudSettings.snapCityPreGateLookaheadMiles(
+                    prefs[Keys.ENTHUSIAST_CITY_PRE_GATE_LOOKAHEAD_MILES]
+                        ?: RadarHudSettings.DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
+                )
+            },
+            highwayCompoundTurnGapMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
+                DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES
+            } else {
+                RadarHudSettings.snapHighwayCompoundTurnGapMiles(
+                    prefs[Keys.ENTHUSIAST_HIGHWAY_COMPOUND_TURN_GAP_MILES]
+                        ?: RadarHudSettings.DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
+                )
+            },
+            cityCompoundTurnGapMiles = if (DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE]) == DriverMode.STANDARD) {
+                DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+            } else {
+                RadarHudSettings.snapCityCompoundTurnGapMiles(
+                    prefs[Keys.ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES]
+                        ?: RadarHudSettings.DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+                )
+            }
+        )
+    }
+
+    private fun readIsolatedEnthusiastTurnTolerances(
+        prefs: Preferences,
+        base: RadarHudSettings
+    ): RadarHudSettings {
+        return base.copy(
+            highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(
+                prefs[Keys.ENTHUSIAST_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES]
+                    ?: base.clampedHighwayPreGateLookaheadMiles
+            ),
+            cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(
+                prefs[Keys.ENTHUSIAST_CITY_PRE_GATE_LOOKAHEAD_MILES]
+                    ?: base.clampedCityPreGateLookaheadMiles
+            ),
+            highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(
+                prefs[Keys.ENTHUSIAST_HIGHWAY_COMPOUND_TURN_GAP_MILES]
+                    ?: base.clampedHighwayCompoundTurnGapMiles
+            ),
+            cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(
+                prefs[Keys.ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES]
+                    ?: base.clampedCityCompoundTurnGapMiles
+            )
         )
     }
 
@@ -274,7 +345,10 @@ class SettingsStore(private val context: Context) {
         val enthusiastFallback = if (activeMode == DriverMode.ENTHUSIAST) {
             liveSettings
         } else {
-            DriverModeSilo.mergeProfileOntoGlobalState(RadarHudSettings(), liveSettings)
+            readIsolatedEnthusiastTurnTolerances(
+                prefs = prefs,
+                base = DriverModeSilo.mergeProfileOntoGlobalState(RadarHudSettings(), liveSettings)
+            )
         }
         val standardFallback = if (activeMode == DriverMode.STANDARD && rawStandardJson != null) {
             liveSettings
@@ -282,13 +356,21 @@ class SettingsStore(private val context: Context) {
             DriverModeSilo.createDefaultStandardProfile(base = liveSettings)
         }
 
-        val enthusiastDecoded = DriverModeSilo.mergeProfileOntoGlobalState(
-            profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawEnthusiastJson, enthusiastFallback),
-            currentGlobal = liveSettings
+        val enthusiastDecoded = readIsolatedEnthusiastTurnTolerances(
+            prefs = prefs,
+            base = DriverModeSilo.mergeProfileOntoGlobalState(
+                profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawEnthusiastJson, enthusiastFallback),
+                currentGlobal = liveSettings
+            )
         )
         val standardDecoded = DriverModeSilo.mergeProfileOntoGlobalState(
             profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawStandardJson, standardFallback),
             currentGlobal = liveSettings
+        ).copy(
+            highwayPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+            cityPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
+            highwayCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+            cityCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
         )
 
         return when (activeMode) {
@@ -419,26 +501,57 @@ class SettingsStore(private val context: Context) {
             RadarHudSettings.MAX_TRIP_DURATION_MINUTES
         )
         prefs[Keys.DIAGNOSTICS_UNLOCKED] = settings.diagnosticsUnlocked
+        prefs[Keys.COCKPIT_UPCOMING_STEPS_COUNT] = settings.cockpitUpcomingStepsCount.coerceIn(
+            RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
+            RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT
+        )
+    }
+
+    private fun writeEnthusiastTurnTolerancesToPreferences(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        enthusiastSettings: RadarHudSettings
+    ) {
+        prefs[Keys.ENTHUSIAST_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES] =
+            enthusiastSettings.clampedHighwayPreGateLookaheadMiles
+        prefs[Keys.ENTHUSIAST_CITY_PRE_GATE_LOOKAHEAD_MILES] =
+            enthusiastSettings.clampedCityPreGateLookaheadMiles
+        prefs[Keys.ENTHUSIAST_HIGHWAY_COMPOUND_TURN_GAP_MILES] =
+            enthusiastSettings.clampedHighwayCompoundTurnGapMiles
+        prefs[Keys.ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES] =
+            enthusiastSettings.clampedCityCompoundTurnGapMiles
     }
 
     suspend fun saveSettings(settings: RadarHudSettings) {
-        val normalizedSettings = settings.copy(
+        var normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = settings.vehicleAvatarModel,
                 stripe = settings.vehicleStripeStyle
-            )
+            ),
+            highwayPreGateLookaheadMiles = settings.clampedHighwayPreGateLookaheadMiles,
+            cityPreGateLookaheadMiles = settings.clampedCityPreGateLookaheadMiles,
+            highwayCompoundTurnGapMiles = settings.clampedHighwayCompoundTurnGapMiles,
+            cityCompoundTurnGapMiles = settings.clampedCityCompoundTurnGapMiles
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
             val currentLive = parseSettingsFromPreferences(prefs)
             val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
-            writeSettingsToPreferences(prefs, normalizedSettings)
             val activeMode = currentModeState.activeMode
+            if (activeMode == DriverMode.STANDARD) {
+                normalizedSettings = normalizedSettings.copy(
+                    highwayPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                    cityPreGateLookaheadMiles = DriverModeSilo.STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                    highwayCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                    cityCompoundTurnGapMiles = DriverModeSilo.STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+                )
+            }
+            writeSettingsToPreferences(prefs, normalizedSettings)
             prefs[Keys.ACTIVE_DRIVER_MODE] = activeMode.name
             val nextModeState = DriverModeSilo.recordSettingsEdit(
                 currentState = currentModeState,
                 updatedSettings = normalizedSettings
             )
+            writeEnthusiastTurnTolerancesToPreferences(prefs, nextModeState.enthusiastProfile)
             prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] =
                 DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
             prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] =
@@ -476,6 +589,7 @@ class SettingsStore(private val context: Context) {
                 )
             )
             writeSettingsToPreferences(prefs, normalizedTarget)
+            writeEnthusiastTurnTolerancesToPreferences(prefs, nextModeState.enthusiastProfile)
             prefs[Keys.ACTIVE_DRIVER_MODE] = targetMode.name
             prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] =
                 DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)

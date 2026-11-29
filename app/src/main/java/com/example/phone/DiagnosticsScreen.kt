@@ -62,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -384,6 +385,9 @@ fun DiagnosticsContent(
     ) {
         // Header bar
         item(key = "diag_header") {
+            val diagColors = RadarTheme.colors
+            val headerTitleColor = if (diagColors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+            val headerSubtitleColor = if (diagColors.isDark) TextSecondary else Color(0xFF475569)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -406,15 +410,24 @@ fun DiagnosticsContent(
                             tint = ElectricCyan
                         )
                     }
-                    Column {
-                        Text(
-                            text = "Diagnostics",
-                            style = MaterialTheme.typography.headlineMedium
-                        )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "Diagnostics",
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = headerTitleColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                         Text(
                             text = "Uniden R8 BLE Hex & SABRE v1.2 IPC Trace",
                             style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
+                            color = headerSubtitleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -443,7 +456,7 @@ fun DiagnosticsContent(
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
                             contentDescription = "Copy raw hex stream",
-                            tint = if (copiedNotice) SignalEmerald else TextSecondary
+                            tint = if (copiedNotice) SignalEmerald else headerSubtitleColor
                         )
                     }
                     IconButton(
@@ -458,7 +471,7 @@ fun DiagnosticsContent(
                         Icon(
                             imageVector = Icons.Default.DeleteSweep,
                             contentDescription = "Clear hex stream",
-                            tint = TextSecondary
+                            tint = headerSubtitleColor
                         )
                     }
                 }
@@ -614,6 +627,7 @@ fun DiagnosticsContent(
                                 tint = ElectricCyan
                             )
                             Column {
+                                val diagColors = RadarTheme.colors
                                 val statusText = when (unidenState) {
                                     is UnidenConnectionState.Connected ->
                                         "Connected: ${unidenState.deviceName} (${unidenState.deviceAddress})"
@@ -628,15 +642,17 @@ fun DiagnosticsContent(
                                 }
                                 Text(
                                     text = statusText,
-                                    style = MaterialTheme.typography.titleMedium
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (diagColors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
                                 )
                                 val rssiPart = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
+                                val statsMutedColor = if (diagColors.isDark) TextSecondary else Color(0xFF475569)
                                 Text(
                                     text = "Captured $totalCaptured • Parsed ${telemetryStats.alertsParsed} • Buffered ${entries.size}/250$rssiPart" +
                                         if (isPaused) " • PAUSED" else "",
                                     fontFamily = MonoFontFamily,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (isPaused) RadarAmber else TextSecondary
+                                    color = if (isPaused) RadarAmber else statsMutedColor
                                 )
                             }
                         }
@@ -829,7 +845,7 @@ fun DiagnosticsContent(
                     Text(
                         text = stringResource(R.string.diagnostics_session_export_subtitle),
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
+                        color = if (RadarTheme.colors.isDark) TextSecondary else Color(0xFF475569)
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -951,7 +967,7 @@ fun DiagnosticsContent(
                                 Text(
                                     text = pluginHeader,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = TextPrimary
+                                    color = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
                                 )
                             }
                         }
@@ -986,7 +1002,7 @@ fun DiagnosticsContent(
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        color = TextSecondary
+                        color = if (colors.isDark) TextSecondary else Color(0xFF475569)
                     )
 
                     sabreIpc.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
@@ -1471,13 +1487,13 @@ private fun DiagnosticsHexPacketRow(
                 }
             }
 
-            HorizontalDivider(color = CockpitDivider.copy(alpha = 0.5f))
+            HorizontalDivider(color = colors.divider.copy(alpha = 0.5f))
 
             Text(
                 text = entry.parseSummary,
                 fontFamily = MonoFontFamily,
                 fontSize = 11.sp,
-                color = if (!entry.isParserMatch) RadarAmber else TextSecondary
+                color = if (!entry.isParserMatch) colors.warningAccent else colors.textSecondary
             )
         }
     }

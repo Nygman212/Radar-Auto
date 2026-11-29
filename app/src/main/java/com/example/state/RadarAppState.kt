@@ -223,6 +223,15 @@ object RadarAppState {
     private val _selectedRouteIndex = MutableStateFlow(0)
     val selectedRouteIndex: StateFlow<Int> = _selectedRouteIndex.asStateFlow()
 
+    private val _activeRoutePlan = MutableStateFlow<OpenRoutePlan?>(null)
+    val activeRoutePlan: StateFlow<OpenRoutePlan?> = _activeRoutePlan.asStateFlow()
+
+    private val _activeRouteStepIndex = MutableStateFlow(0)
+    val activeRouteStepIndex: StateFlow<Int> = _activeRouteStepIndex.asStateFlow()
+
+    val intersectionThumbnails: StateFlow<com.example.phone.IntersectionThumbnailBatch?> =
+        com.example.phone.IntersectionThumbnailRenderer.currentBatch
+
     private val _routeOverviewPendingDestination = MutableStateFlow<RouteDestination?>(null)
     val routeOverviewPendingDestination: StateFlow<RouteDestination?> = _routeOverviewPendingDestination.asStateFlow()
 
@@ -1358,9 +1367,15 @@ object RadarAppState {
     }
 
     fun addDriverReportedAlert(alert: RoadAlert) {
-        _driverReportedAlerts.update { current -> (listOf(alert) + current).take(20) }
-        _rawSabreAlerts.update { current -> listOf(alert) + current }
-        _filteredSabreAlerts.update { current -> listOf(alert) + current }
+        val carPoint = _currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
+        val syncedAlert = ActiveThreatResolver.synchronizeAlertDistance(alert, carPoint)
+        _driverReportedAlerts.update { current -> (listOf(syncedAlert) + current).take(20) }
+        _rawSabreAlerts.update { current ->
+            ActiveThreatResolver.synchronizeAlerts(listOf(syncedAlert) + current, carPoint)
+        }
+        _filteredSabreAlerts.update { current ->
+            ActiveThreatResolver.synchronizeAlerts(listOf(syncedAlert) + current, carPoint)
+        }
         _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
     }
 
@@ -1520,15 +1535,19 @@ object RadarAppState {
     fun updateSabreAlerts(raw: List<RoadAlert>, filtered: List<RoadAlert>, mode: FilterMode) {
         val dismissed = _dismissedSabreIds.value
         val deltas = _confirmedSabreDelta.value
-        val driverExtras = _driverReportedAlerts.value
+        val carPoint = _currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
+        val driverExtras = ActiveThreatResolver.synchronizeAlerts(_driverReportedAlerts.value, carPoint)
+        _driverReportedAlerts.value = driverExtras
         val applyAdjustments: (List<RoadAlert>) -> List<RoadAlert> = { list ->
-            (driverExtras + list)
+            val adjusted = (driverExtras + list)
                 .distinctBy { it.id }
                 .filterNot { it.id in dismissed }
                 .map { a ->
                     val extra = deltas[a.id] ?: 0
-                    if (extra > 0) a.copy(confidenceThumbs = a.confidenceThumbs + extra) else a
+                    val withVotes = if (extra > 0) a.copy(confidenceThumbs = a.confidenceThumbs + extra) else a
+                    ActiveThreatResolver.synchronizeAlertDistance(withVotes, carPoint)
                 }
+            adjusted.sortedBy { it.distanceMiles }
         }
         val adjustedRaw = applyAdjustments(raw)
         val adjustedFiltered = applyAdjustments(filtered)
@@ -1582,6 +1601,46 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(preview)
     }
 
+    fun resolveCurrentMapThemeDark(
+        settingsSnapshot: RadarHudSettings = _settings.value,
+        carHeadlightsDarkMode: Boolean = _carDarkMode.value
+    ): Boolean {
+        return com.example.auto.MapThemeResolver.resolve(
+            mode = settingsSnapshot.mapStyleMode,
+            carHeadlightsDarkMode = carHeadlightsDarkMode,
+            viewTheme = settingsSnapshot.mapViewTheme,
+            appThemeMode = settingsSnapshot.appThemeMode
+        ).isDark
+    }
+
+    fun updateActiveRouteStepState(plan: OpenRoutePlan?, stepIndex: Int) {
+        val safeIdx = if (plan == null || plan.steps.isEmpty()) {
+            0
+        } else {
+            stepIndex.coerceIn(0, plan.steps.lastIndex)
+        }
+        _activeRoutePlan.value = plan
+        _activeRouteStepIndex.value = safeIdx
+        com.example.phone.IntersectionThumbnailRenderer.onNavigationOrThemeStateChanged(
+            plan = plan,
+            activeStepIndex = safeIdx,
+            isDarkMapTheme = resolveCurrentMapThemeDark()
+        )
+    }
+
+    private fun refreshIntersectionThumbnailsForThemeIfNeeded(
+        prevDark: Boolean,
+        nextDark: Boolean
+    ) {
+        if (prevDark == nextDark) return
+        val plan = _activeRoutePlan.value ?: return
+        com.example.phone.IntersectionThumbnailRenderer.onNavigationOrThemeStateChanged(
+            plan = plan,
+            activeStepIndex = _activeRouteStepIndex.value,
+            isDarkMapTheme = nextDark
+        )
+    }
+
     fun postThreatBanner(banner: ThreatBanner) {
         _activeThreatEvent.setOrPost(banner)
     }
@@ -1594,12 +1653,15 @@ object RadarAppState {
 
     internal fun hydrateSettingsIfUnchanged(expectedVersion: Long, loaded: RadarHudSettings): Boolean {
         if (settingsMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
             _settings.value = loaded
             _driverModeProfiles.update { current ->
                 DriverModeSilo.recordSettingsEdit(current, loaded)
             }
             _mapStyleModeLiveData.setOrPost(loaded.mapStyleMode)
             _mapViewThemeLiveData.setOrPost(loaded.mapViewTheme)
+            val nextDark = resolveCurrentMapThemeDark(loaded, _carDarkMode.value)
+            refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
             return true
         }
         return false
@@ -1625,6 +1687,7 @@ object RadarAppState {
     }
 
     fun updateSettings(newSettings: RadarHudSettings) {
+        val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
         val normalized = newSettings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = newSettings.vehicleAvatarModel,
@@ -1638,6 +1701,8 @@ object RadarAppState {
         }
         _mapStyleModeLiveData.setOrPost(normalized.mapStyleMode)
         _mapViewThemeLiveData.setOrPost(normalized.mapViewTheme)
+        val nextDark = resolveCurrentMapThemeDark(normalized, _carDarkMode.value)
+        refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
         val curGauge = _telemetryGaugeState.value
         val syncedGauge = curGauge.copy(
             slotMode = normalized.telemetrySlotMode,
@@ -1867,6 +1932,32 @@ object RadarAppState {
             _enforcementRisk.value = state.enforcementRisk
             _enforcementRiskLiveData.setOrPost(state.enforcementRisk)
         }
+        val carPoint = _currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
+        val rankedSabreMilesById = state.rankedThreats
+            .filter { it.isSabreAlert && it.distanceMiles != null }
+            .associate { it.id to it.distanceMiles!! }
+        if (_filteredSabreAlerts.value.isNotEmpty()) {
+            val syncedFiltered = _filteredSabreAlerts.value
+                .map { alert ->
+                    val rankedMiles = rankedSabreMilesById[alert.id]
+                    if (rankedMiles != null) {
+                        if (kotlin.math.abs(alert.distanceMiles - rankedMiles) < 1e-7) alert else alert.copy(distanceMiles = rankedMiles)
+                    } else {
+                        ActiveThreatResolver.synchronizeAlertDistance(alert, carPoint)
+                    }
+                }
+                .sortedBy { it.distanceMiles }
+            if (syncedFiltered != _filteredSabreAlerts.value) {
+                _filteredSabreAlerts.value = syncedFiltered
+                _filteredSabreAlertsLiveData.setOrPost(syncedFiltered)
+            }
+        }
+        if (_driverReportedAlerts.value.isNotEmpty() && carPoint != null) {
+            val syncedDriver = ActiveThreatResolver.synchronizeAlerts(_driverReportedAlerts.value, carPoint)
+            if (syncedDriver != _driverReportedAlerts.value) {
+                _driverReportedAlerts.value = syncedDriver
+            }
+        }
     }
 
     /**
@@ -1932,8 +2023,11 @@ object RadarAppState {
     }
 
     fun updateCarDarkMode(isDark: Boolean) {
+        val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
         _carDarkMode.value = isDark
         _carDarkModeLiveData.setOrPost(isDark)
+        val nextDark = resolveCurrentMapThemeDark(_settings.value, isDark)
+        refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
     }
 
     fun updateActiveTrip(trip: ActiveTripTelemetry) {
@@ -2223,6 +2317,7 @@ object RadarAppState {
         _selectedRouteIndexLiveData.setOrPost(0)
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
+        updateActiveRouteStepState(null, 0)
         dispatch(RadarCommand.StopGuidance)
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         appendLog("NAV", "Ended active route early — radar monitoring active")
@@ -2247,6 +2342,7 @@ object RadarAppState {
         _selectedRouteIndexLiveData.setOrPost(0)
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
+        updateActiveRouteStepState(null, 0)
         dispatch(RadarCommand.StopGuidance)
         if (markTripEnded && hadRoute) {
             markTripCompleted(reason = "Navigation stopped", arrivedAtDestination = false)
@@ -2299,6 +2395,7 @@ object RadarAppState {
         _selectedRouteIndexLiveData.setOrPost(0)
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
+        updateActiveRouteStepState(null, 0)
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         dispatch(RadarCommand.StopGuidance)
@@ -2361,6 +2458,7 @@ object RadarAppState {
         _selectedRouteIndex.value = 0
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
+        updateActiveRouteStepState(null, 0)
         appendLog("TRIP", reason)
         notifyTelemetryTripEnded(
             if (arrivedAtDestination) {
@@ -2382,6 +2480,7 @@ object RadarAppState {
         _selectedRouteIndex.value = 0
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
+        updateActiveRouteStepState(null, 0)
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         dispatch(RadarCommand.StopGuidance)
         dispatch(RadarCommand.FinishCarApp)
@@ -2508,6 +2607,7 @@ object RadarAppState {
         _dismissedHotspotIds.value = emptySet()
         _activeThreatUiState.value = ActiveThreatUiState()
         _activeThreatUiStateLiveData.setOrPost(ActiveThreatUiState())
+        updateActiveRouteStepState(null, 0)
         resetBandDashboardState()
     }
 

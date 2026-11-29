@@ -506,6 +506,7 @@ object NavigatorHolder {
         RadarAppState.updateRoutePoints(cleanedPlan.points)
         RadarAppState.updateRouteTunnelPointRanges(cleanedPlan.tunnelPointRanges)
         RadarAppState.updateRouteAlternatives(alternatives, activeAlternativeIndex)
+        RadarAppState.updateActiveRouteStepState(cleanedPlan, initialIdx)
 
         val upcoming = cleanedPlan.steps.getOrNull(initialIdx) ?: cleanedPlan.steps.firstOrNull()
         val initialStepDistance = if (initialIdx == 1) {
@@ -937,6 +938,9 @@ object NavigatorHolder {
             TbtWatchdogAction.None -> Unit
         }
         activeStepIndex = idx
+        if (RadarAppState.activeRoutePlan.value !== plan || RadarAppState.activeRouteStepIndex.value != idx) {
+            RadarAppState.updateActiveRouteStepState(plan, idx)
+        }
 
         val currentStep = steps[idx]
         val stepDist = AheadFilter.haversineMeters(
@@ -997,7 +1001,8 @@ object NavigatorHolder {
                 roadName = following.roadName,
                 distanceMeters = following.distanceMeters,
                 maneuverDirection = following.maneuverDirection,
-                exitNumber = following.exitNumber
+                exitNumber = following.exitNumber,
+                isHighwayRoad = isHighwayRoadForStep(plan = plan, step = following, carPointIndex = carPointIdx)
             )
         }
         RadarAppState.updateNavStepPreview(
@@ -1084,6 +1089,7 @@ object NavigatorHolder {
         isRecalculatingRoute = false
         isTrafficReevaluating = false
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
+        RadarAppState.updateActiveRouteStepState(null, 0)
     }
 
     private fun clearActivePlanState() {
@@ -1105,6 +1111,7 @@ object NavigatorHolder {
         RadarAppState.updateRoutePoints(emptyList())
         RadarAppState.updateRouteTunnelPointRanges(emptyList())
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
+        RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.updateNavStepPreview(null)
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)

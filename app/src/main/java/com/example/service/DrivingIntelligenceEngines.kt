@@ -1,5 +1,8 @@
 package com.example.service
 
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
@@ -464,7 +467,9 @@ class LocationDrivingModeClassifier(
             roadName: String?,
             roadUseTags: List<String>,
             speedLimitMph: Int?,
-            speedMph: Double
+            speedMph: Double,
+            driverMode: DriverMode = RadarAppState.driverMode.value,
+            settings: RadarHudSettings = RadarAppState.settings.value
         ): Pair<DrivingEnvironmentMode, String>? {
             val normalizedTags = roadUseTags.map { it.trim().lowercase() }
             if (normalizedTags.any { tag -> HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
@@ -487,29 +492,49 @@ class LocationDrivingModeClassifier(
                 }
             }
 
-            return when {
-                speedMph >= 55.0 -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
-                speedMph in 1.0..40.0 -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
-                else -> null
+            return if (driverMode == DriverMode.STANDARD) {
+                val hwyMin = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_MIN_MPH.toDouble()
+                val cityMax = DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble()
+                when {
+                    speedMph >= hwyMin -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
+                    speedMph <= cityMax -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+                    else -> null
+                }
+            } else {
+                val hwyMin = DriverModeSilo.effectiveHighwayMinMph(driverMode, settings).toDouble()
+                val cityMax = DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
+                when {
+                    speedMph >= hwyMin -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
+                    speedMph in 1.0..cityMax -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+                    else -> null
+                }
             }
         }
 
-        fun profileFor(mode: DrivingEnvironmentMode, reason: String): DrivingEnvironmentProfile {
+        fun profileFor(
+            mode: DrivingEnvironmentMode,
+            reason: String,
+            driverMode: DriverMode = RadarAppState.driverMode.value
+        ): DrivingEnvironmentProfile {
             return when (mode) {
                 DrivingEnvironmentMode.HIGHWAY -> DrivingEnvironmentProfile(
                     mode = DrivingEnvironmentMode.HIGHWAY,
-                    recommendedLookaheadMiles = 6.0,
-                    recommendedAlertThresholdMiles = 1.5,
-                    recommendedCorridorWidthMeters = 45.0,
-                    recommendedSabrePollSec = 15,
+                    recommendedLookaheadMiles = DriverModeSilo.STANDARD_HIGHWAY_LOOKAHEAD_MILES,
+                    recommendedAlertThresholdMiles = DriverModeSilo.STANDARD_HIGHWAY_ALERT_THRESHOLD_MILES,
+                    recommendedCorridorWidthMeters = DriverModeSilo.STANDARD_HIGHWAY_CORRIDOR_WIDTH_METERS,
+                    recommendedSabrePollSec = DriverModeSilo.STANDARD_HIGHWAY_SABRE_POLL_SEC,
                     reason = reason
                 )
                 DrivingEnvironmentMode.CITY -> DrivingEnvironmentProfile(
                     mode = DrivingEnvironmentMode.CITY,
-                    recommendedLookaheadMiles = 2.5,
-                    recommendedAlertThresholdMiles = 0.8,
-                    recommendedCorridorWidthMeters = 32.0,
-                    recommendedSabrePollSec = 25,
+                    recommendedLookaheadMiles = DriverModeSilo.STANDARD_CITY_LOOKAHEAD_MILES,
+                    recommendedAlertThresholdMiles = DriverModeSilo.STANDARD_CITY_ALERT_THRESHOLD_MILES,
+                    recommendedCorridorWidthMeters = if (driverMode == DriverMode.STANDARD) {
+                        DriverModeSilo.STANDARD_CITY_CORRIDOR_WIDTH_METERS
+                    } else {
+                        32.0
+                    },
+                    recommendedSabrePollSec = DriverModeSilo.STANDARD_CITY_SABRE_POLL_SEC,
                     reason = reason
                 )
             }
@@ -530,26 +555,47 @@ class LocationDrivingModeClassifier(
         roadUseTags: List<String>,
         speedLimitMph: Int?,
         speedMph: Double,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        driverMode: DriverMode = RadarAppState.driverMode.value,
+        settings: RadarHudSettings = RadarAppState.settings.value
     ): DrivingEnvironmentProfile {
-        val candidatePair = inferInstantCandidate(roadName, roadUseTags, speedLimitMph, speedMph)
+        val candidatePair = inferInstantCandidate(
+            roadName = roadName,
+            roadUseTags = roadUseTags,
+            speedLimitMph = speedLimitMph,
+            speedMph = speedMph,
+            driverMode = driverMode,
+            settings = settings
+        )
         if (candidatePair == null) {
             pendingMode = null
-            return profileFor(currentMode, lastReason)
+            return profileFor(currentMode, lastReason, driverMode)
         }
 
         val (candidate, reason) = candidatePair
         if (candidate == currentMode) {
             pendingMode = null
             lastReason = reason
-            return profileFor(currentMode, lastReason)
+            return profileFor(currentMode, lastReason, driverMode)
         }
 
         // Strong explicit road-tag or highway shield switches faster than speed-only signals
         val hasExplicitRoadMetadata = roadUseTags.isNotEmpty() ||
             (!roadName.isNullOrBlank() && HIGHWAY_NAME_REGEX.containsMatchIn(roadName))
+        val isPureSpeedSignal = !hasExplicitRoadMetadata && (speedLimitMph == null || speedLimitMph <= 0)
         val requiredDwellMs = when {
-            candidate == DrivingEnvironmentMode.HIGHWAY -> if (hasExplicitRoadMetadata) 0L else CITY_TO_HIGHWAY_DWELL_MS
+            candidate == DrivingEnvironmentMode.HIGHWAY -> {
+                if (hasExplicitRoadMetadata) {
+                    0L
+                } else {
+                    DriverModeSilo.STANDARD_HIGHWAY_SUSTAINED_DWELL_MS
+                }
+            }
+            driverMode == DriverMode.STANDARD && isPureSpeedSignal &&
+                speedMph <= DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble() -> {
+                // Locked STANDARD mode falls back to City corridor parameters when <= 38 mph
+                0L
+            }
             else -> if (hasExplicitRoadMetadata && speedMph < 45.0) 2_500L else HIGHWAY_TO_CITY_DWELL_MS
         }
 
@@ -557,7 +603,7 @@ class LocationDrivingModeClassifier(
             pendingMode = candidate
             pendingSinceMs = nowMs
             if (requiredDwellMs > 0L) {
-                return profileFor(currentMode, lastReason)
+                return profileFor(currentMode, lastReason, driverMode)
             }
         }
 
@@ -567,7 +613,7 @@ class LocationDrivingModeClassifier(
             pendingMode = null
         }
 
-        return profileFor(currentMode, lastReason)
+        return profileFor(currentMode, lastReason, driverMode)
     }
 
     fun reset(mode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY) {

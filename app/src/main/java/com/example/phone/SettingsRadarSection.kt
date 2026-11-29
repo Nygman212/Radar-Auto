@@ -43,6 +43,7 @@ import com.example.state.DriverModeUiPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.ui.theme.RadarTheme
+import com.example.uniden.BsmFilterAndModeController
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -114,17 +115,40 @@ internal fun SettingsAutoLockoutsSection(
                 testTag = "slider_low_speed_quiet"
             )
         } else {
+            val simplifiedLowSpeedQuietOn = DriverModeSilo.isSimplifiedLowSpeedQuietEnabled(settings)
+            val activeQuietMph = if (settings.lowSpeedQuietMph > 0) {
+                settings.lowSpeedQuietMph
+            } else {
+                DriverModeSilo.DEFAULT_STANDARD_LOW_SPEED_QUIET_MPH
+            }
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
             ToggleSettingRow(
                 icon = Icons.Default.Speed,
                 title = stringResource(R.string.settings_standard_low_speed_quiet_title),
-                subtitle = stringResource(R.string.settings_standard_low_speed_quiet_subtitle),
-                checked = DriverModeSilo.isSimplifiedLowSpeedQuietEnabled(settings),
+                subtitle = stringResource(
+                    R.string.settings_standard_low_speed_quiet_subtitle,
+                    activeQuietMph
+                ),
+                checked = simplifiedLowSpeedQuietOn,
                 onCheckedChange = { enabled ->
                     viewModel.saveSettings(DriverModeSilo.applySimplifiedLowSpeedQuietToggle(settings, enabled))
                 },
                 testTag = "toggle_simplified_low_speed_quiet"
             )
+            if (simplifiedLowSpeedQuietOn) {
+                SliderSettingRow(
+                    title = stringResource(R.string.settings_standard_low_speed_quiet_title),
+                    value = activeQuietMph.coerceIn(5, 45).toFloat(),
+                    valueRange = 5f..45f,
+                    valueFormatter = { v -> "< ${v.roundToInt().coerceIn(5, 45)} mph" },
+                    onValueCommitted = { v ->
+                        viewModel.saveSettings(
+                            settings.copy(lowSpeedQuietMph = v.roundToInt().coerceIn(5, 45))
+                        )
+                    },
+                    testTag = "slider_low_speed_quiet"
+                )
+            }
         }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
@@ -143,16 +167,48 @@ internal fun SettingsAutoLockoutsSection(
                 onSaveSettings = { viewModel.saveSettings(it) }
             )
         } else {
+            val bsmLevel = settings.bsmSuppressionThreshold.coerceIn(
+                BsmFilterAndModeController.MIN_BSM_THRESHOLD,
+                BsmFilterAndModeController.MAX_BSM_THRESHOLD
+            )
+            val bsmOemCount = settings.enabledBsmManufacturers.size
             ToggleSettingRow(
                 icon = Icons.Default.Shield,
                 title = stringResource(R.string.settings_standard_bsm_title),
-                subtitle = stringResource(R.string.settings_standard_bsm_subtitle),
+                subtitle = stringResource(
+                    R.string.settings_standard_bsm_subtitle,
+                    bsmLevel,
+                    bsmOemCount
+                ),
                 checked = settings.bsmFilterEnabled,
                 onCheckedChange = { enabled ->
                     viewModel.saveSettings(settings.copy(bsmFilterEnabled = enabled))
                 },
                 testTag = "toggle_bsm_filter"
             )
+            if (settings.bsmFilterEnabled) {
+                SliderSettingRow(
+                    title = stringResource(R.string.bsm_threshold_slider_title),
+                    value = bsmLevel.toFloat(),
+                    valueRange = BsmFilterAndModeController.MIN_BSM_THRESHOLD.toFloat()..BsmFilterAndModeController.MAX_BSM_THRESHOLD.toFloat(),
+                    steps = BsmFilterAndModeController.MAX_BSM_THRESHOLD - BsmFilterAndModeController.MIN_BSM_THRESHOLD - 1,
+                    valueFormatter = { v ->
+                        val lvl = v.roundToInt().coerceIn(
+                            BsmFilterAndModeController.MIN_BSM_THRESHOLD,
+                            BsmFilterAndModeController.MAX_BSM_THRESHOLD
+                        )
+                        "Lvl $lvl / 8"
+                    },
+                    onValueCommitted = { v ->
+                        val next = v.roundToInt().coerceIn(
+                            BsmFilterAndModeController.MIN_BSM_THRESHOLD,
+                            BsmFilterAndModeController.MAX_BSM_THRESHOLD
+                        )
+                        viewModel.saveSettings(settings.copy(bsmSuppressionThreshold = next))
+                    },
+                    testTag = "slider_bsm_threshold"
+                )
+            }
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
         }
         ToggleSettingRow(
@@ -172,15 +228,17 @@ internal fun SettingsAutoLockoutsSection(
             testTag = "toggle_red_light_camera_alerts"
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        val effectiveCityMax = DriverModeSilo.effectiveCityMaxMph(uiPolicy.mode, settings)
+        val effectiveHighwayMin = DriverModeSilo.effectiveHighwayMinMph(uiPolicy.mode, settings)
         ToggleSettingRow(
             icon = Icons.Default.Tune,
             title = stringResource(R.string.auto_r8_mode_title),
-            subtitle = "City <= ${settings.cityMaxMph} mph • Hold ${settings.cityMaxMph + 1}–${settings.highwayMinMph - 1} mph • Highway >= ${settings.highwayMinMph} mph",
+            subtitle = "City <= $effectiveCityMax mph • Hold ${effectiveCityMax + 1}–${effectiveHighwayMin - 1} mph • Highway >= $effectiveHighwayMin mph",
             checked = settings.autoR8ModeEnabled,
             onCheckedChange = { viewModel.saveSettings(settings.copy(autoR8ModeEnabled = it)) },
             testTag = "toggle_auto_r8_mode"
         )
-        if (uiPolicy.showFullBsmManufacturerDrawerAndLockoutSliders && settings.autoR8ModeEnabled) {
+        if (uiPolicy.showCityHighwaySpeedTriggerSliders && settings.autoR8ModeEnabled) {
             SliderSettingRow(
                 title = "City Mode Max Speed",
                 value = settings.cityMaxMph.toFloat(),

@@ -4,7 +4,10 @@ import android.location.Location
 import com.example.sabre.AheadFilter
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.BsmManufacturer
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.LatLngPoint
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
@@ -246,20 +249,21 @@ class BsmFilterAndModeController {
     fun evaluateAutoModeSwitch(
         speedMph: Double,
         settings: RadarHudSettings,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        driverMode: DriverMode = RadarAppState.driverMode.value
     ): UnidenSensitivityMode? {
         if (!settings.autoR8ModeEnabled) return null
         if (lastModeSwitchMs > 0L && (nowMs - lastModeSwitchMs) < MODE_SWITCH_COOLDOWN_MS) {
             return null
         }
 
-        val cityMax = settings.cityMaxMph.coerceIn(15, 50).toDouble()
-        val highwayMin = settings.highwayMinMph.coerceIn(cityMax.toInt() + 10, 80).toDouble()
+        val cityMax = DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
+        val highwayMin = DriverModeSilo.effectiveHighwayMinMph(driverMode, settings).toDouble()
 
         val target = when {
             speedMph <= cityMax -> UnidenSensitivityMode.CITY
             speedMph >= highwayMin -> UnidenSensitivityMode.HIGHWAY
-            else -> currentMode // Hysteresis interim zone (e.g., 41–54 mph): hold previous mode
+            else -> currentMode // Hysteresis interim zone: hold previous mode
         }
 
         if (target != currentMode) {

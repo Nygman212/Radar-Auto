@@ -196,6 +196,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val routePoints = RadarAppState.routePoints
     val routeAlternatives = RadarAppState.routeAlternatives
     val selectedRouteIndex = RadarAppState.selectedRouteIndex
+    val activeRoutePlan = RadarAppState.activeRoutePlan
+    val activeRouteStepIndex = RadarAppState.activeRouteStepIndex
+    val intersectionThumbnails = RadarAppState.intersectionThumbnails
     val routePois = RadarAppState.routePois
     val activePitStop = RadarAppState.activePitStop
     val trafficSavingsNotice = RadarAppState.trafficSavingsNotice
@@ -865,6 +868,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun setUseMetricUnits(useMetric: Boolean) {
         saveSettings(settings.value.copy(useMetricUnits = useMetric))
+    }
+
+    fun setCockpitUpcomingStepsCount(count: Int) {
+        val clamped = count.coerceIn(
+            RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
+            RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT
+        )
+        saveSettings(settings.value.copy(cockpitUpcomingStepsCount = clamped))
     }
 
     fun setDiagnosticsUnlocked(unlocked: Boolean) {

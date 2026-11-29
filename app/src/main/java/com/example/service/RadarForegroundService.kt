@@ -30,6 +30,8 @@ import com.example.overlays.MachEHeadlightController
 import com.example.sabre.AheadFilter
 import com.example.sabre.SabreClient
 import com.example.state.AlertEncounter
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.EnforcementRiskState
 import com.example.state.FreeDriveLocationInfo
 import com.example.state.GeoLockoutRule
@@ -1704,27 +1706,39 @@ class RadarForegroundService : Service() {
         val nowMs = System.currentTimeMillis()
         RadarAppState.enforceMuteExpirations(nowMs)
         val settings = RadarAppState.settings.value
+        val activeDriverMode = RadarAppState.driverMode.value
         val routePts = RadarAppState.routePoints.value
         val speedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
         val speedMph = speedMps * 2.23693629
         val bearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
         val envProfile = currentDrivingProfile
+        val modeCorridor = DriverModeSilo.resolveEffectiveCorridorParameters(
+            mode = activeDriverMode,
+            settings = settings,
+            environmentMode = envProfile.mode
+        )
 
-        val effectiveLookaheadMiles = if (settings.adaptivePollingEnabled) {
-            minOf(settings.lookaheadMiles.toDouble(), envProfile.recommendedLookaheadMiles)
-                .coerceAtLeast(if (envProfile.mode == DrivingEnvironmentMode.HIGHWAY) settings.lookaheadMiles.toDouble() else 2.0)
+        val effectiveLookaheadMiles = if (activeDriverMode == DriverMode.STANDARD) {
+            modeCorridor.lookaheadMiles
+        } else if (settings.adaptivePollingEnabled) {
+            minOf(modeCorridor.lookaheadMiles, envProfile.recommendedLookaheadMiles)
+                .coerceAtLeast(if (envProfile.mode == DrivingEnvironmentMode.HIGHWAY) modeCorridor.lookaheadMiles else 2.0)
         } else {
-            settings.lookaheadMiles.toDouble()
+            modeCorridor.lookaheadMiles
         }
-        val effectiveCorridorMeters = if (settings.adaptivePollingEnabled && envProfile.mode == DrivingEnvironmentMode.CITY) {
-            minOf(settings.corridorWidthMeters.toDouble(), envProfile.recommendedCorridorWidthMeters)
+        val effectiveCorridorMeters = if (activeDriverMode == DriverMode.STANDARD) {
+            modeCorridor.corridorWidthMeters
+        } else if (settings.adaptivePollingEnabled && envProfile.mode == DrivingEnvironmentMode.CITY) {
+            minOf(modeCorridor.corridorWidthMeters, envProfile.recommendedCorridorWidthMeters)
         } else {
-            settings.corridorWidthMeters.toDouble()
+            modeCorridor.corridorWidthMeters
         }
-        val effectiveAlertThresholdMiles = if (settings.adaptivePollingEnabled && envProfile.mode == DrivingEnvironmentMode.CITY) {
-            minOf(settings.alertThresholdMiles.toDouble(), envProfile.recommendedAlertThresholdMiles)
+        val effectiveAlertThresholdMiles = if (activeDriverMode == DriverMode.STANDARD) {
+            modeCorridor.alertThresholdMiles
+        } else if (settings.adaptivePollingEnabled && envProfile.mode == DrivingEnvironmentMode.CITY) {
+            minOf(modeCorridor.alertThresholdMiles, envProfile.recommendedAlertThresholdMiles)
         } else {
-            settings.alertThresholdMiles.toDouble()
+            modeCorridor.alertThresholdMiles
         }
 
         val activeRawAlerts = AheadFilter.filterAlertsByDirection(

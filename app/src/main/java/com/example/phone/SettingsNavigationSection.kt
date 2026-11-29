@@ -287,6 +287,100 @@ internal fun SettingsAppearanceCard(
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
+            // Cockpit Upcoming Steps (3 default / 4) — visible in both Enthusiast and Standard Driver Modes
+            val selectedUpcomingSteps = settings.clampedCockpitUpcomingStepsCount
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.testTag("settings_cockpit_upcoming_steps_section")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.cockpit_upcoming_steps_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = stringResource(R.string.cockpit_upcoming_steps_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    SolidStatusBadge(
+                        text = "$selectedUpcomingSteps",
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer,
+                        modifier = Modifier.testTag("settings_cockpit_upcoming_steps_badge")
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_cockpit_upcoming_steps_row"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val stepOptions = listOf(
+                        RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT to stringResource(R.string.cockpit_upcoming_steps_option_3),
+                        RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT to stringResource(R.string.cockpit_upcoming_steps_option_4)
+                    )
+                    stepOptions.forEach { (stepCount, label) ->
+                        val selected = selectedUpcomingSteps == stepCount
+                        val tag = "settings_cockpit_upcoming_steps_$stepCount"
+                        if (selected) {
+                            Button(
+                                onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = if (colors.isDark) colors.canvas else colors.onDanger
+                                )
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                border = BorderStroke(1.dp, colors.outline)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.textPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
             // Speedometer Telemetry Slot (4-State: Altimeter only / G-force only / Both / None + Auto Toggle + L / 1 / 2)
             Column(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -922,6 +1016,7 @@ internal fun SettingsCorridorFiltersSection(
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
+    if (!uiPolicy.showCorridorFiltersCard) return
     val colors = RadarTheme.colors
     val isHighwayPreset = abs(settings.corridorWidthMeters - 45f) < 3f &&
         abs(settings.lookaheadMiles - 6.0f) < 0.3f &&
@@ -1023,6 +1118,148 @@ internal fun SettingsCorridorFiltersSection(
                 },
                 testTag = "slider_sabre_polling_interval"
             )
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // Highway Turn Pre-Gate Lookahead & Compound Turn Gap (THEN) Tolerances
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.testTag("corridor_highway_turn_tolerances_group")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Navigation,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Highway Turn Preview & Compound Gap",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accent
+                    )
+                }
+                Text(
+                    text = "Pre-gate NEXT pill lookahead (> 1.5 mi gate) and max step gap for compound THEN turns on highways",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+                SliderSettingRow(
+                    title = "Highway Turn Pre-Gate Lookahead",
+                    value = settings.clampedHighwayPreGateLookaheadMiles,
+                    valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                    steps = 6,
+                    valueFormatter = {
+                        String.format(
+                            Locale.US,
+                            "%.1f mi",
+                            RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
+                        )
+                    },
+                    onValueCommitted = {
+                        viewModel.saveSettings(
+                            settings.copy(
+                                highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
+                            )
+                        )
+                    },
+                    testTag = "slider_corridor_highway_pre_gate_lookahead"
+                )
+                SliderSettingRow(
+                    title = "Highway Compound Turn Gap (THEN)",
+                    value = settings.clampedHighwayCompoundTurnGapMiles,
+                    valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                    steps = 12,
+                    valueFormatter = {
+                        String.format(
+                            Locale.US,
+                            "%.1f mi",
+                            RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
+                        )
+                    },
+                    onValueCommitted = {
+                        viewModel.saveSettings(
+                            settings.copy(
+                                highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
+                            )
+                        )
+                    },
+                    testTag = "slider_corridor_highway_compound_turn_gap"
+                )
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            // City Turn Pre-Gate Lookahead & Compound Turn Gap (THEN) Tolerances
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.testTag("corridor_city_turn_tolerances_group")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.AltRoute,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "City Turn Preview & Compound Gap",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accent
+                    )
+                }
+                Text(
+                    text = "Pre-gate NEXT pill lookahead (> 750 ft gate) and max step gap for compound THEN turns on surface streets",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+                SliderSettingRow(
+                    title = "City Turn Pre-Gate Lookahead",
+                    value = settings.clampedCityPreGateLookaheadMiles,
+                    valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                    steps = 12,
+                    valueFormatter = {
+                        String.format(
+                            Locale.US,
+                            "%.1f mi",
+                            RadarHudSettings.snapCityPreGateLookaheadMiles(it)
+                        )
+                    },
+                    onValueCommitted = {
+                        viewModel.saveSettings(
+                            settings.copy(
+                                cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(it)
+                            )
+                        )
+                    },
+                    testTag = "slider_corridor_city_pre_gate_lookahead"
+                )
+                SliderSettingRow(
+                    title = "City Compound Turn Gap (THEN)",
+                    value = settings.clampedCityCompoundTurnGapMiles,
+                    valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_CITY_COMPOUND_TURN_GAP_MILES,
+                    steps = 8,
+                    valueFormatter = {
+                        val snapped = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
+                        val approxFeet = ((snapped * 5280f) / 50f).roundToInt() * 50
+                        String.format(Locale.US, "%.2f mi (~%d ft)", snapped, approxFeet)
+                    },
+                    onValueCommitted = {
+                        viewModel.saveSettings(
+                            settings.copy(
+                                cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
+                            )
+                        )
+                    },
+                    testTag = "slider_corridor_city_compound_turn_gap"
+                )
+            }
         }
     }
 }

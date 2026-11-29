@@ -70,7 +70,8 @@ data class NextNavStepPreview(
     val roadName: String,
     val distanceMeters: Int,
     val maneuverDirection: ManeuverDirection = ManeuverDirection.STRAIGHT,
-    val exitNumber: String? = null
+    val exitNumber: String? = null,
+    val isHighwayRoad: Boolean? = null
 )
 
 /**

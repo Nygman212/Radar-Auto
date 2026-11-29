@@ -1,23 +1,58 @@
 package com.example.phone
 
+import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CallMerge
+import androidx.compose.material.icons.automirrored.filled.CallSplit
+import androidx.compose.material.icons.automirrored.filled.RotateLeft
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.RampLeft
+import androidx.compose.material.icons.filled.RampRight
+import androidx.compose.material.icons.filled.RoundaboutLeft
+import androidx.compose.material.icons.filled.TurnLeft
+import androidx.compose.material.icons.filled.TurnRight
+import androidx.compose.material.icons.filled.TurnSharpLeft
+import androidx.compose.material.icons.filled.TurnSharpRight
+import androidx.compose.material.icons.filled.TurnSlightLeft
+import androidx.compose.material.icons.filled.TurnSlightRight
+import androidx.compose.material.icons.filled.UTurnLeft
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -25,20 +60,554 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.service.NavigatorHolder
+import com.example.state.LaneDirection
+import com.example.state.LaneGuidanceOption
+import com.example.state.ManeuverDirection
 import com.example.state.NavSdkStatus
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * UI model for each subsequent upcoming step inside the expandable Cockpit Next Turn drawer.
+ */
+data class CockpitUpcomingTurnStepUiModel(
+    val stepIndex: Int,
+    val instruction: String,
+    val roadName: String,
+    val exitNumber: String?,
+    val maneuverDirection: ManeuverDirection,
+    val cumulativeDistanceMeters: Int,
+    val thumbnailBitmap: Bitmap?
+)
+
+/**
+ * Formats turn countdown / cumulative distances for the Cockpit Next Turn card:
+ * - Imperial (`useMetricUnits = false`):
+ *   - `< 1,000 ft`: rounded feet (e.g. `650 ft`, `85 ft`).
+ *   - `>= 1,000 ft`: `0.1 mi` precision (e.g. `0.2 mi`, `1.4 mi`).
+ * - Metric (`useMetricUnits = true`):
+ *   - `< 1,000 m`: rounded meters (e.g. `250 m`).
+ *   - `>= 1,000 m`: `0.1 km` precision (e.g. `1.2 km`).
+ */
+fun formatCockpitTurnDistance(
+    distanceMeters: Int,
+    useMetricUnits: Boolean
+): String {
+    val safeMeters = distanceMeters.coerceAtLeast(0)
+    return if (useMetricUnits) {
+        if (safeMeters < 1_000) {
+            "$safeMeters m"
+        } else {
+            String.format(Locale.US, "%.1f km", safeMeters / 1000.0)
+        }
+    } else {
+        val feet = (safeMeters * 3.2808399).roundToInt().coerceAtLeast(0)
+        if (feet < 1_000) {
+            val snappedFeet = when {
+                feet >= 100 -> ((feet + 5) / 10) * 10
+                feet >= 20 -> ((feet + 2) / 5) * 5
+                else -> feet
+            }
+            "$snappedFeet ft"
+        } else {
+            val miles = (safeMeters / 1609.344).coerceAtLeast(0.1)
+            String.format(Locale.US, "%.1f mi", miles)
+        }
+    }
+}
+
+/**
+ * Maps a [ManeuverDirection] to a crisp Material vector icon.
+ */
+internal fun maneuverVectorIcon(direction: ManeuverDirection): ImageVector = when (direction) {
+    ManeuverDirection.LEFT -> Icons.Default.TurnLeft
+    ManeuverDirection.RIGHT -> Icons.Default.TurnRight
+    ManeuverDirection.SLIGHT_LEFT -> Icons.Default.TurnSlightLeft
+    ManeuverDirection.SLIGHT_RIGHT -> Icons.Default.TurnSlightRight
+    ManeuverDirection.SHARP_LEFT -> Icons.Default.TurnSharpLeft
+    ManeuverDirection.SHARP_RIGHT -> Icons.Default.TurnSharpRight
+    ManeuverDirection.RAMP_LEFT, ManeuverDirection.FORK_LEFT -> Icons.Default.RampLeft
+    ManeuverDirection.RAMP_RIGHT, ManeuverDirection.FORK_RIGHT -> Icons.Default.RampRight
+    ManeuverDirection.MERGE,
+    ManeuverDirection.MERGE_LEFT,
+    ManeuverDirection.MERGE_RIGHT -> Icons.AutoMirrored.Filled.CallMerge
+    ManeuverDirection.U_TURN -> Icons.Default.UTurnLeft
+    ManeuverDirection.ROUNDABOUT -> Icons.Default.RoundaboutLeft
+    ManeuverDirection.ARRIVE -> Icons.Default.Flag
+    ManeuverDirection.DEPART,
+    ManeuverDirection.STRAIGHT -> Icons.Default.ArrowUpward
+}
+
+/**
+ * Maps a [LaneDirection] to a compact lane guidance arrow symbol.
+ */
+internal fun laneDirectionGlyph(direction: LaneDirection): String = when (direction) {
+    LaneDirection.LEFT -> "↰"
+    LaneDirection.SLIGHT_LEFT -> "↖"
+    LaneDirection.SHARP_LEFT -> "⤶"
+    LaneDirection.STRAIGHT -> "↑"
+    LaneDirection.SLIGHT_RIGHT -> "↗"
+    LaneDirection.RIGHT -> "↱"
+    LaneDirection.SHARP_RIGHT -> "⤷"
+    LaneDirection.LEFT_U_TURN -> "↶"
+    LaneDirection.RIGHT_U_TURN -> "↷"
+}
+
+/**
+ * Always-On Active-Route **"Next Turn & Intersection Preview"** card for `CockpitScreen`.
+ *
+ * - **Collapsed Default State**:
+ *   - **Leading**: Pre-rendered `84dp x 84dp` static intersection [Bitmap] thumbnail from [IntersectionThumbnailRenderer].
+ *   - **Center**: Directional maneuver icon, live countdown distance (`ft` when `< 1,000 ft`,
+ *     `0.1 mi` precision when `>= 1,000 ft`, respecting Metric/Imperial setting), target street name
+ *     / highway exit badge (`Exit 14B`), and lane guidance arrows within `1.5 mi` on highways or
+ *     `750 ft` on surface streets.
+ *   - **Trailing**: Subtle chevron toggle (`⌄` / `⌃`) with a compact `+3` or `+4` badge when upcoming steps exist.
+ * - **Expanded Upcoming Directions Drawer**:
+ *   - Displays the next **N** upcoming maneuvers (`3` or `4` based on `"Cockpit Upcoming Steps"`),
+ *     each showing its pre-rendered `56dp x 56dp` static intersection [Bitmap], maneuver icon,
+ *     cumulative distance from current position, and target street / exit name.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun CockpitNextTurnPreviewCard(
+    primaryDirection: ManeuverDirection,
+    primaryDistanceMeters: Int,
+    primaryInstruction: String,
+    primaryRoadName: String,
+    primaryExitNumber: String?,
+    isHighwayRoad: Boolean,
+    laneGuidance: List<LaneGuidanceOption>,
+    primaryThumbnailBitmap: Bitmap?,
+    upcomingSteps: List<CockpitUpcomingTurnStepUiModel>,
+    configuredUpcomingCount: Int,
+    isExpanded: Boolean,
+    useMetricUnits: Boolean,
+    onToggleExpanded: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val distanceText = remember(primaryDistanceMeters, useMetricUnits) {
+        formatCockpitTurnDistance(primaryDistanceMeters, useMetricUnits)
+    }
+    val cleanRoadName = primaryRoadName.trim()
+    val cleanInstruction = primaryInstruction.trim()
+    val primaryTargetText = when {
+        cleanRoadName.isNotEmpty() -> cleanRoadName
+        cleanInstruction.isNotEmpty() -> cleanInstruction
+        else -> primaryDirection.shortLabel
+    }
+    val secondaryActionText = when {
+        cleanRoadName.isNotEmpty() && cleanInstruction.isNotEmpty() &&
+            !cleanInstruction.equals(cleanRoadName, ignoreCase = true) -> cleanInstruction
+        else -> primaryDirection.shortLabel
+    }
+    val cleanExit = primaryExitNumber?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+        if (raw.startsWith("exit", ignoreCase = true)) raw else "Exit $raw"
+    }
+
+    val laneThresholdMeters = NavigatorHolder.laneGuidanceThresholdMeters(isHighwayRoad)
+    val showLaneGuidance = laneGuidance.isNotEmpty() && primaryDistanceMeters in 0..laneThresholdMeters
+    val hasUpcomingSteps = upcomingSteps.isNotEmpty()
+    val badgeCount = configuredUpcomingCount.coerceIn(3, 4)
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = tc.card),
+        border = BorderStroke(1.3.dp, tc.accent.copy(alpha = 0.65f)),
+        shape = RoundedCornerShape(18.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("cockpit_next_turn_preview_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Leading: 84dp x 84dp pre-rendered static intersection Bitmap thumbnail
+                CockpitIntersectionThumbnailBox(
+                    bitmap = primaryThumbnailBitmap,
+                    direction = primaryDirection,
+                    size = IntersectionThumbnailRenderer.PRIMARY_THUMBNAIL_SIZE_DP.dp,
+                    cornerRadius = 14.dp,
+                    contentDescription = "Upcoming turn intersection preview: $primaryTargetText",
+                    testTag = "cockpit_next_turn_primary_thumbnail"
+                )
+
+                // Center: Maneuver icon, live countdown distance, target street / exit badge, lane guidance
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = tc.accent.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.5f)),
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = maneuverVectorIcon(primaryDirection),
+                                    contentDescription = primaryDirection.shortLabel,
+                                    tint = tc.accent,
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .testTag("cockpit_next_turn_maneuver_icon")
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = distanceText,
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 20.sp,
+                            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                            color = tc.accent,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("cockpit_next_turn_distance")
+                        )
+
+                        if (cleanExit != null) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = tc.warningAccent.copy(alpha = 0.18f),
+                                border = BorderStroke(1.dp, tc.warningAccent.copy(alpha = 0.65f)),
+                                modifier = Modifier.testTag("cockpit_next_turn_exit_badge")
+                            ) {
+                                Text(
+                                    text = cleanExit,
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tc.warningAccent,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = primaryTargetText,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = tc.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("cockpit_next_turn_target_street")
+                    )
+
+                    Text(
+                        text = secondaryActionText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tc.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("cockpit_next_turn_instruction")
+                    )
+
+                    if (showLaneGuidance) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .testTag("cockpit_next_turn_lane_guidance")
+                        ) {
+                            laneGuidance.take(6).forEachIndexed { laneIdx, lane ->
+                                val glyphs = lane.directions
+                                    .ifEmpty { listOf(LaneDirection.STRAIGHT) }
+                                    .joinToString("") { laneDirectionGlyph(it) }
+                                val recommended = lane.isRecommended
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (recommended) {
+                                        Color(0xFF00E5FF).copy(alpha = 0.20f)
+                                    } else {
+                                        tc.cardElevated
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (recommended) Color(0xFF00E5FF) else tc.outline
+                                    ),
+                                    modifier = Modifier.testTag("cockpit_next_turn_lane_$laneIdx")
+                                ) {
+                                    Text(
+                                        text = glyphs,
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = if (recommended) FontWeight.ExtraBold else FontWeight.Medium,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (recommended) Color(0xFF00E5FF) else tc.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Trailing: Subtle chevron toggle (⌄ / ⌃) with compact +3 or +4 badge when upcoming steps exist
+                if (hasUpcomingSteps) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isExpanded) tc.accentContainer else tc.cardElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isExpanded) tc.accent else tc.outline
+                        ),
+                        modifier = Modifier
+                            .widthIn(min = 48.dp)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(
+                                role = Role.Button,
+                                onClick = onToggleExpanded
+                            )
+                            .semantics {
+                                contentDescription = if (isExpanded) {
+                                    "Collapse upcoming turn steps"
+                                } else {
+                                    "Expand next $badgeCount upcoming turn steps"
+                                }
+                            }
+                            .testTag("cockpit_next_turn_expand_toggle")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = "+$badgeCount",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (isExpanded) tc.onAccentContainer else tc.accent,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.testTag("cockpit_next_turn_upcoming_badge")
+                            )
+                            Text(
+                                text = if (isExpanded) "⌃" else "⌄",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isExpanded) tc.onAccentContainer else tc.textSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.testTag("cockpit_next_turn_chevron_glyph")
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Expandable Upcoming Directions Drawer (3 or 4 Steps)
+            AnimatedVisibility(
+                visible = isExpanded && hasUpcomingSteps,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cockpit_next_turn_upcoming_drawer"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HorizontalDivider(thickness = 1.dp, color = tc.divider)
+
+                    upcomingSteps.forEachIndexed { idx, stepItem ->
+                        CockpitUpcomingTurnStepRow(
+                            index = idx,
+                            item = stepItem,
+                            useMetricUnits = useMetricUnits
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CockpitUpcomingTurnStepRow(
+    index: Int,
+    item: CockpitUpcomingTurnStepUiModel,
+    useMetricUnits: Boolean
+) {
+    val tc = RadarTheme.colors
+    val distanceText = remember(item.cumulativeDistanceMeters, useMetricUnits) {
+        formatCockpitTurnDistance(item.cumulativeDistanceMeters, useMetricUnits)
+    }
+    val cleanRoad = item.roadName.trim()
+    val cleanInstr = item.instruction.trim()
+    val targetLabel = when {
+        cleanRoad.isNotEmpty() -> cleanRoad
+        cleanInstr.isNotEmpty() -> cleanInstr
+        else -> item.maneuverDirection.shortLabel
+    }
+    val cleanExit = item.exitNumber?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+        if (raw.startsWith("exit", ignoreCase = true)) raw else "Exit $raw"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(tc.cardElevated.copy(alpha = 0.65f))
+            .border(1.dp, tc.outline.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+            .padding(8.dp)
+            .testTag("cockpit_upcoming_step_row_$index"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 56dp x 56dp pre-rendered static intersection Bitmap thumbnail
+        CockpitIntersectionThumbnailBox(
+            bitmap = item.thumbnailBitmap,
+            direction = item.maneuverDirection,
+            size = IntersectionThumbnailRenderer.SUBSEQUENT_THUMBNAIL_SIZE_DP.dp,
+            cornerRadius = 10.dp,
+            contentDescription = "Step ${index + 2} intersection thumbnail: $targetLabel",
+            testTag = "cockpit_upcoming_step_thumb_$index"
+        )
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = maneuverVectorIcon(item.maneuverDirection),
+                    contentDescription = item.maneuverDirection.shortLabel,
+                    tint = tc.accent,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .testTag("cockpit_upcoming_step_icon_$index")
+                )
+                Text(
+                    text = distanceText,
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                    color = tc.accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.testTag("cockpit_upcoming_step_distance_$index")
+                )
+                if (cleanExit != null) {
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = tc.warningAccent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, tc.warningAccent.copy(alpha = 0.55f))
+                    ) {
+                        Text(
+                            text = cleanExit,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tc.warningAccent,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = targetLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = tc.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("cockpit_upcoming_step_street_$index")
+            )
+        }
+    }
+}
+
+@Composable
+private fun CockpitIntersectionThumbnailBox(
+    bitmap: Bitmap?,
+    direction: ManeuverDirection,
+    size: Dp,
+    cornerRadius: Dp,
+    contentDescription: String,
+    testTag: String
+) {
+    val tc = RadarTheme.colors
+    val shape = RoundedCornerShape(cornerRadius)
+    val validBitmap = bitmap?.takeIf { !it.isRecycled }
+    val imageBitmap = remember(validBitmap) { validBitmap?.asImageBitmap() }
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .background(tc.canvas)
+            .border(1.dp, tc.outline.copy(alpha = 0.75f), shape)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        if (imageBitmap != null) {
+            Image(
+                bitmap = imageBitmap,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = maneuverVectorIcon(direction),
+                contentDescription = contentDescription,
+                tint = Color(0xFF00E5FF),
+                modifier = Modifier.size(size * 0.42f)
+            )
+        }
+    }
+}
 
 /**
  * Compact active-navigation trip info bar for the phone app Cockpit tab.

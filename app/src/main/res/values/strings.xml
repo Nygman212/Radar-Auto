@@ -205,7 +205,7 @@
     <string name="vehicle_profile_standalone_badge">Default / Standalone</string>
     <string name="vehicle_profile_selector_label">Saved Vehicle Profiles (Offline Editable)</string>
     <string name="vehicle_profile_editing_caption">Editing profile: %1$s</string>
-    <string name="detector_standalone_gps_label">NO DETECTOR / GPS ONLY</string>
+    <string name="detector_standalone_gps_label">NO DETECTOR</string>
     <string name="detector_standalone_gps_pill">GPS ONLY</string>
     <string name="detector_scanning_pill">SCAN R8</string>
     <string name="detector_scan_chip_action">Scan for Detector</string>
@@ -435,4 +435,8 @@
     <string name="about_help_copilot_title">AI Co-Pilot &amp; Voice</string>
     <string name="about_help_copilot_subtitle">Live threat briefings, radar Q&amp;A, encounter tagging &amp; hands-free voice</string>
     <string name="cd_standalone_lockout_zone">Known GPS lockout zone indicator</string>
+    <string name="cockpit_upcoming_steps_title">Cockpit Upcoming Steps</string>
+    <string name="cockpit_upcoming_steps_subtitle">Number of upcoming turn steps shown in Cockpit guidance</string>
+    <string name="cockpit_upcoming_steps_option_3">3</string>
+    <string name="cockpit_upcoming_steps_option_4">4</string>
 </resources>
