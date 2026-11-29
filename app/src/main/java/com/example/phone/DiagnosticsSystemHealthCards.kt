@@ -58,6 +58,7 @@ import com.example.service.MapTileCacheStats
 import com.example.service.TelemetryLogStorageStats
 import com.example.state.ActiveTripTelemetry
 import com.example.state.AiTriageHealthState
+import com.example.state.DriverMode
 import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.NavStepPreview
 import com.example.state.PollingModeState
@@ -104,6 +105,7 @@ data class DiagnosticsSystemSnapshot(
     val versionName: String = BuildConfig.VERSION_NAME,
     val versionCode: Int = BuildConfig.VERSION_CODE,
     val applicationId: String = BuildConfig.APPLICATION_ID,
+    val driverMode: DriverMode = DriverMode.DEFAULT_UPGRADE_MODE,
     // 1. Permissions & Power
     val locationModeItem: DiagnosticsHealthItem,
     val bluetoothPermItem: DiagnosticsHealthItem,
@@ -175,6 +177,7 @@ data class DiagnosticsSystemSnapshot(
             appendLine("Generated: ${tsFormatter.format(Date(capturedAtMs))}")
             appendLine("Build / Version: v$versionName (Build $versionCode) • Phase 6")
             appendLine("Package: $applicationId")
+            appendLine("Driver Mode: ${driverMode.name}")
             appendLine()
             appendLine("[Permissions & Power Health]")
             permissionsAndPowerItems.forEach { item ->
@@ -217,6 +220,7 @@ fun buildDiagnosticsSystemSnapshot(
     activeVehicleProfile: VehicleProfile = VehicleProfile.defaultStandalone(),
     connectedVehicleIdentity: VehicleIdentity? = null,
     settings: RadarHudSettings = RadarHudSettings(),
+    driverMode: DriverMode = RadarAppState.driverMode.value,
     activeDestination: RouteDestination? = null,
     navStepPreview: NavStepPreview? = null,
     activeTrip: ActiveTripTelemetry = ActiveTripTelemetry(),
@@ -629,6 +633,7 @@ fun buildDiagnosticsSystemSnapshot(
 
     return DiagnosticsSystemSnapshot(
         capturedAtMs = nowMs,
+        driverMode = driverMode,
         locationModeItem = locationModeItem,
         bluetoothPermItem = bluetoothPermItem,
         notificationsPermItem = notificationsPermItem,

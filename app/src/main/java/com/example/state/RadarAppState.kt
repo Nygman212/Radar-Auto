@@ -230,6 +230,15 @@ object RadarAppState {
     private val _settings = MutableStateFlow(RadarHudSettings())
     val settings: StateFlow<RadarHudSettings> = _settings.asStateFlow()
 
+    private val _driverMode = MutableStateFlow(DriverMode.DEFAULT_UPGRADE_MODE)
+    val driverMode: StateFlow<DriverMode> = _driverMode.asStateFlow()
+
+    private val _driverModeProfiles = MutableStateFlow(DriverModeProfilesState())
+    val driverModeProfiles: StateFlow<DriverModeProfilesState> = _driverModeProfiles.asStateFlow()
+
+    private val _driverModeLiveData = MutableLiveData(DriverMode.DEFAULT_UPGRADE_MODE)
+    val driverModeLiveData: LiveData<DriverMode> = _driverModeLiveData
+
     private val _activityLog = MutableStateFlow<List<ActivityLogEntry>>(emptyList())
     val activityLog: StateFlow<List<ActivityLogEntry>> = _activityLog.asStateFlow()
 
@@ -400,6 +409,9 @@ object RadarAppState {
 
     private val _gpsLossMuteState = MutableStateFlow(GpsLossMuteState())
     val gpsLossMuteState: StateFlow<GpsLossMuteState> = _gpsLossMuteState.asStateFlow()
+
+    private val _activeStandaloneLockoutCue = MutableStateFlow<StandaloneLockoutCue?>(null)
+    val activeStandaloneLockoutCue: StateFlow<StandaloneLockoutCue?> = _activeStandaloneLockoutCue.asStateFlow()
 
     private val _performanceSummary = MutableStateFlow(PerformanceSummaryState())
     val performanceSummary: StateFlow<PerformanceSummaryState> = _performanceSummary.asStateFlow()
@@ -584,6 +596,9 @@ object RadarAppState {
 
     private val _gpsLossMuteStateLiveData = MutableLiveData(GpsLossMuteState())
     val gpsLossMuteStateLiveData: LiveData<GpsLossMuteState> = _gpsLossMuteStateLiveData
+
+    private val _activeStandaloneLockoutCueLiveData = MutableLiveData<StandaloneLockoutCue?>(null)
+    val activeStandaloneLockoutCueLiveData: LiveData<StandaloneLockoutCue?> = _activeStandaloneLockoutCueLiveData
 
     private val _telemetryGaugeStateLiveData = MutableLiveData(TelemetryGaugeState())
     val telemetryGaugeStateLiveData: LiveData<TelemetryGaugeState> = _telemetryGaugeStateLiveData
@@ -845,6 +860,7 @@ object RadarAppState {
         if (state is UnidenConnectionState.Connected) {
             _wasDetectorConnectedThisSession.value = true
             _detectorSessionMode.value = DetectorSessionMode.R8_ACTIVE
+            updateActiveStandaloneLockoutCue(null)
             if (!manualMuteLatched || state.isMuted) {
                 setMutedInternal(state.isMuted)
             }
@@ -1579,11 +1595,33 @@ object RadarAppState {
     internal fun hydrateSettingsIfUnchanged(expectedVersion: Long, loaded: RadarHudSettings): Boolean {
         if (settingsMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
             _settings.value = loaded
+            _driverModeProfiles.update { current ->
+                DriverModeSilo.recordSettingsEdit(current, loaded)
+            }
             _mapStyleModeLiveData.setOrPost(loaded.mapStyleMode)
             _mapViewThemeLiveData.setOrPost(loaded.mapViewTheme)
             return true
         }
         return false
+    }
+
+    fun updateDriverModeState(state: DriverModeProfilesState) {
+        _driverModeProfiles.value = state
+        if (_driverMode.value != state.activeMode) {
+            _driverMode.value = state.activeMode
+            _driverModeLiveData.setOrPost(state.activeMode)
+        }
+    }
+
+    fun updateDriverMode(mode: DriverMode) {
+        if (_driverMode.value == mode && _driverModeProfiles.value.activeMode == mode) return
+        val (nextState, nextSettings) = DriverModeSilo.applyModeSwitch(
+            currentState = _driverModeProfiles.value,
+            currentLiveSettings = _settings.value,
+            targetMode = mode
+        )
+        updateDriverModeState(nextState)
+        updateSettings(nextSettings)
     }
 
     fun updateSettings(newSettings: RadarHudSettings) {
@@ -1595,6 +1633,9 @@ object RadarAppState {
         )
         settingsMutationVersion.incrementAndGet()
         _settings.value = normalized
+        _driverModeProfiles.update { current ->
+            DriverModeSilo.recordSettingsEdit(current, normalized)
+        }
         _mapStyleModeLiveData.setOrPost(normalized.mapStyleMode)
         _mapViewThemeLiveData.setOrPost(normalized.mapViewTheme)
         val curGauge = _telemetryGaugeState.value
@@ -2450,6 +2491,8 @@ object RadarAppState {
         _gpsLossZones.value = emptyList()
         _gpsLossMuteState.value = GpsLossMuteState()
         _gpsLossMuteStateLiveData.setOrPost(GpsLossMuteState())
+        _activeStandaloneLockoutCue.value = null
+        _activeStandaloneLockoutCueLiveData.setOrPost(null)
         _performanceSummary.value = PerformanceSummaryState()
         _speedSourceSnapshot.value = SpeedSourceSnapshot()
         _deadReckoningState.value = DeadReckoningState()
@@ -2513,6 +2556,12 @@ object RadarAppState {
         if (_gpsLossMuteState.value == state) return
         _gpsLossMuteState.value = state
         _gpsLossMuteStateLiveData.setOrPost(state)
+    }
+
+    fun updateActiveStandaloneLockoutCue(cue: StandaloneLockoutCue?) {
+        if (_activeStandaloneLockoutCue.value == cue) return
+        _activeStandaloneLockoutCue.value = cue
+        _activeStandaloneLockoutCueLiveData.setOrPost(cue)
     }
 
     fun isGpsLossRadarMuteActive(): Boolean = _gpsLossMuteState.value.isMutedForGpsLoss

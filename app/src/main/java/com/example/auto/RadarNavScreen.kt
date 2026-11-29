@@ -56,6 +56,7 @@ import com.example.heatmap.HeatmapClusterEngine
 import com.example.heatmap.HeatmapColorScheme
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.heatmap.RadarHeatmapTileProvider
+import com.example.lockout.LockoutEngine
 import com.example.overlays.MachEHeadlightController
 import com.example.overlays.MachEVehicleDrawable
 import com.example.overlays.MapOverlaysRepository
@@ -78,8 +79,11 @@ import com.example.state.ActiveThreatItem
 import com.example.state.ActiveThreatUiState
 import com.example.state.ActiveTripTelemetry
 import com.example.state.DeadReckoningState
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.OpenRoutePlan
 import com.example.state.RouteDestination
+import com.example.state.StandaloneLockoutCue
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.MysteryAnimationFrame
 import com.example.state.VehicleAvatarAppearance
@@ -324,7 +328,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             activeRadarBandLabel: String? = null,
             primaryThreat: ActiveThreatItem? = null,
             hasActiveRadarLock: Boolean = false,
-            suppressHotspotTicker: Boolean = false
+            suppressHotspotTicker: Boolean = false,
+            driverMode: DriverMode = DriverMode.ENTHUSIAST,
+            standaloneLockoutCue: StandaloneLockoutCue? = null
         ): String {
             val panTag = when {
                 isMapPanned || isInPanMode -> " • PANNED"
@@ -335,7 +341,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             if (primaryThreat != null) {
                 if (primaryThreat.isRadar || hasActiveRadarLock) {
                     val radarTitle = if (primaryThreat.isRadar) {
-                        primaryThreat.primaryHeader
+                        DriverModeSilo.formatThreatHeaderForMode(driverMode, primaryThreat)
                     } else {
                         activeRadarBandLabel ?: primaryThreat.shortLabel
                     }
@@ -354,6 +360,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             if (!nearestAlertLabel.isNullOrBlank() && nearestAlertDistanceMiles != null) {
                 val distText = ThreatDistanceFormatter.formatDistanceMiles(nearestAlertDistanceMiles)
                 return "$nearestAlertLabel • $distText • WAZE$panTag"
+            }
+
+            if (standaloneLockoutCue != null) {
+                return "${DriverModeSilo.formatStandaloneLockoutPillText(driverMode, standaloneLockoutCue)}$panTag"
             }
 
             val resolvedLevel = resolveCorridorStatusLevel(
@@ -627,6 +637,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     private var breadcrumbs7Day: List<RenderedBreadcrumbSegment> = RadarAppState.breadcrumbs7Day.value
     private var trafficCameras: List<TrafficCamera> = RadarAppState.trafficCameras.value
     private var gpsLossMuteState: GpsLossMuteState = RadarAppState.gpsLossMuteState.value
+    private var driverMode: DriverMode = RadarAppState.driverMode.value
+    private var activeStandaloneLockoutCue: StandaloneLockoutCue? = RadarAppState.activeStandaloneLockoutCue.value
     private var trafficIncidents: List<TrafficIncident> = RadarAppState.trafficIncidents.value
     private var aheadAlerts: List<RoadAlert> = RadarAppState.filteredSabreAlerts.value
     private var rawAlerts: List<RoadAlert> = RadarAppState.rawSabreAlerts.value
@@ -952,6 +964,19 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         RadarAppState.gpsLossMuteStateLiveData.observe(this) { lossState ->
             gpsLossMuteState = lossState
             updateDrivingSessionOverlay()
+            updateHudOverlay()
+        }
+        RadarAppState.driverModeLiveData.observe(this) { mode ->
+            driverMode = mode
+            updateDrivingSessionOverlay()
+            updateTopRightAlertOverlay()
+            renderMapOverlays()
+            updateHudOverlay()
+        }
+        RadarAppState.activeStandaloneLockoutCueLiveData.observe(this) { cue ->
+            activeStandaloneLockoutCue = cue
+            updateDrivingSessionOverlay()
+            renderMapOverlays()
             updateHudOverlay()
         }
         RadarAppState.telemetryGaugeStateLiveData.observe(this) { state ->
@@ -3190,7 +3215,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             bearingDeg = smoothedHeadingDeg?.toDouble(),
             currentRoadName = currentRoadName ?: navStepPreview?.roadName,
             gpsLossMuteState = gpsLossMuteState,
-            activeRadarBand = activeRadar?.band
+            activeRadarBand = activeRadar?.band,
+            driverMode = driverMode,
+            standaloneLockoutCue = activeStandaloneLockoutCue
         )
         panel.visibility = View.VISIBLE
         updateRightActionRail()
@@ -3232,7 +3259,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             }
             card.updateThreat(
                 state = syncedState,
-                isNight = resolveOverlayIsNight()
+                isNight = resolveOverlayIsNight(),
+                driverMode = driverMode
             )
             card.visibility = View.VISIBLE
             syncDynamicTopClearance()
@@ -3264,7 +3292,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         card.updateBanner(
             banner = banner,
             isNight = resolveOverlayIsNight(),
-            mutedRemainingSeconds = mutedSec
+            mutedRemainingSeconds = mutedSec,
+            driverMode = driverMode
         )
         card.visibility = View.VISIBLE
         syncDynamicTopClearance()
@@ -4192,7 +4221,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             activeRadarBandLabel = activeRadarBand,
             primaryThreat = primaryThreat,
             hasActiveRadarLock = hasRadarLock,
-            suppressHotspotTicker = suppressHotspotTicker
+            suppressHotspotTicker = suppressHotspotTicker,
+            driverMode = driverMode,
+            standaloneLockoutCue = activeStandaloneLockoutCue
         )
         val nextSabreColor = when (corridorLevel) {
             CorridorStatusLevel.HOTSPOT, CorridorStatusLevel.HIGH_RISK, CorridorStatusLevel.LIVE_ALERT ->
@@ -4679,14 +4710,17 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
 
         // Thin 1dp, 25%-opacity dashed neutral (#94A3B8) geofence lockout / auto-mute rings
-        val lockoutSig = enabledAutoMuteZones.joinToString("|") { z ->
+        // Strictly heading-gated & position-gated so opposite-direction, cross-street, or already-passed
+        // lockouts stay hidden/ignored and never clutter the screen.
+        val visibleLockoutZones = resolveHeadingFilteredMapLockoutZones()
+        val lockoutSig = visibleLockoutZones.joinToString("|") { z ->
             "${z.id}:${z.lat}:${z.lng}:${z.radiusMeters}:${z.radarBand}"
         }
         if (lastRenderedLockoutZoneSig != lockoutSig) {
             lastRenderedLockoutZoneSig = lockoutSig
             map.overlays.removeAll(lockoutZonePolygons)
             lockoutZonePolygons.clear()
-            enabledAutoMuteZones.take(24).forEach { zone ->
+            visibleLockoutZones.take(24).forEach { zone ->
                 val circle = Polygon(map).apply {
                     points = Polygon.pointsAsCircle(
                         GeoPoint(zone.lat, zone.lng),
@@ -4707,7 +4741,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             if (settings.showSabreHeatmapLayer) {
                 sabreHeatZones.forEach { add(ZoneLabelBadgeOverlay.fromSabreZone(it)) }
             }
-            enabledAutoMuteZones.take(24).forEach { add(ZoneLabelBadgeOverlay.fromLockoutZone(it)) }
+            visibleLockoutZones.take(24).forEach { add(ZoneLabelBadgeOverlay.fromLockoutZone(it)) }
         }
         zoneBadgeOverlay.updateBadges(badges)
         if (badges.isEmpty()) {
@@ -4718,6 +4752,44 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
         bringVehicleMarkerToFront(map)
         map.invalidate()
+    }
+
+    /**
+     * Filters map lockout rings strictly against vehicle position, approach window, and directional
+     * heading cone so opposite-direction, cross-street, or already-passed lockouts stay hidden.
+     * In STANDARD mode, ambient off-corridor lockout rings are omitted unless the zone is the active
+     * standalone lockout zone.
+     */
+    private fun resolveHeadingFilteredMapLockoutZones(): List<AutoMuteZoneEntity> {
+        val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
+        val loc = RadarAppState.currentLocation.value
+        val activeHeadingDeg = smoothedHeadingDeg?.toDouble()
+            ?: loc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val activeCueId = activeStandaloneLockoutCue?.zoneId
+        if (!uiPolicy.showAmbientMapLockoutRings) {
+            return if (activeCueId != null) {
+                enabledAutoMuteZones.filter { it.id == activeCueId }
+            } else {
+                emptyList()
+            }
+        }
+        if (loc == null) return enabledAutoMuteZones
+        return enabledAutoMuteZones.filter { zone ->
+            if (!zone.enabled) return@filter false
+            // Evaluate within an approach envelope (max of zone radius or 350m ahead) while
+            // strictly rejecting opposite-direction, cross-street, or already-passed lockouts.
+            val approachEnvelopeMeters = maxOf(zone.radiusMeters.coerceIn(60.0, 600.0), 350.0)
+            LockoutEngine.isLockoutActiveForVehiclePositionAndHeading(
+                carLat = loc.latitude,
+                carLng = loc.longitude,
+                zoneLat = zone.lat,
+                zoneLng = zone.lng,
+                radiusMeters = approachEnvelopeMeters,
+                zoneBearingDeg = zone.bearingDeg,
+                headingToleranceDeg = zone.headingToleranceDeg,
+                vehicleHeadingDeg = activeHeadingDeg
+            )
+        }
     }
 
     private fun renderSabreMarkers(forceRefresh: Boolean = false) {

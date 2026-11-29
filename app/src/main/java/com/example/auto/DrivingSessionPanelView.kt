@@ -13,9 +13,12 @@ import android.widget.TextView
 import com.example.service.DirectionProgressFormatter
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveTripTelemetry
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.FreeDriveLocationInfo
 import com.example.state.GpsLossMuteState
 import com.example.state.RadarBand
+import com.example.state.StandaloneLockoutCue
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -110,6 +113,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private val dividerView: View
 
     // 4. Radar Band Frequency Badges
+    private val bandsRow: LinearLayout
     private val kaBadgeView: TextView
     private val kBadgeView: TextView
     private val laserBadgeView: TextView
@@ -118,6 +122,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
     // 5. GPS-Loss Garage Mute / 1-Tap Save Prompt Banner
     private val gpsLossBannerView: TextView
+
+    // 5b. Phase 7 Step 7.3: STANDALONE_GPS "Known Lockout / Ignore" calm muted-contrast banner
+    private val standaloneLockoutBannerView: TextView
 
     // 6. Permanently positioned lower "Now Traveling" bar
     private val nowTravelingBarView: TextView
@@ -139,6 +146,10 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         cornerRadius = dp(9f).toFloat()
     }
     private val gpsLossBannerDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(9f).toFloat()
+    }
+    private val standaloneLockoutBannerDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(9f).toFloat()
     }
@@ -170,6 +181,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastCurrentRoadName: String? = null
     private var lastGpsLossState: GpsLossMuteState = GpsLossMuteState()
     private var lastActiveRadarBand: RadarBand? = null
+    private var lastDriverMode: DriverMode = DriverMode.ENTHUSIAST
+    private var lastStandaloneLockoutCue: StandaloneLockoutCue? = null
     private var compactTopBarMode: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
@@ -188,6 +201,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     val freeDriveAltitudeText: String get() = freeDriveAltitudeView.text.toString()
     val isGpsLossBannerVisible: Boolean get() = gpsLossBannerView.visibility == View.VISIBLE
     val gpsLossBannerText: String get() = gpsLossBannerView.text.toString()
+    val isStandaloneLockoutBannerVisible: Boolean get() = standaloneLockoutBannerView.visibility == View.VISIBLE
+    val standaloneLockoutBannerText: String get() = standaloneLockoutBannerView.text.toString()
+    val isBandsRowVisible: Boolean get() = bandsRow.visibility == View.VISIBLE
     val kaBadgeText: String get() = kaBadgeView.text.toString()
     val kBadgeText: String get() = kBadgeView.text.toString()
     val laserBadgeText: String get() = laserBadgeView.text.toString()
@@ -393,7 +409,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
 
         // ── 4. Radar Band Frequency Row: Ka, K, LSR, X, (+ MRCD when active) ──
-        val bandsRow = LinearLayout(context).apply {
+        bandsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(
@@ -435,6 +451,24 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
+        // ── 5b. Phase 7 Step 7.3: STANDALONE_GPS "Known Lockout / Ignore" Banner ──
+        standaloneLockoutBannerView = TextView(context).apply {
+            text = ""
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = standaloneLockoutBannerDrawable
+            setPadding(dp(9f), dp(4.5f), dp(9f), dp(4.5f))
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6f)
+            }
+        }
+
         // ── 6. Fixed lower "Now Traveling" bar (never shifts when top-left radar pops up) ──
         nowTravelingBarView = TextView(context).apply {
             text = "Now traveling"
@@ -466,6 +500,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         addView(dividerView)
         addView(bandsRow)
         addView(gpsLossBannerView)
+        addView(standaloneLockoutBannerView)
         addView(nowTravelingBarView)
 
         applyThemeAndValues(
@@ -479,7 +514,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             bearingDeg = null,
             currentRoadName = null,
             gpsLossMuteState = GpsLossMuteState(),
-            activeRadarBand = null
+            activeRadarBand = null,
+            driverMode = DriverMode.ENTHUSIAST,
+            standaloneLockoutCue = null
         )
     }
 
@@ -547,17 +584,27 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 AutoHudTextFit.applyScaledSingleLineText(badge, 11f, lowDpi)
                 badge.setPadding(dp(if (lowDpi) 5f else 6f), dp(2.5f), dp(if (lowDpi) 5f else 6f), dp(2.5f))
             }
+            AutoHudTextFit.applyScaledSingleLineText(standaloneLockoutBannerView, 10.5f, lowDpi)
+            standaloneLockoutBannerView.setPadding(
+                dp(if (lowDpi) 6f else 8f),
+                dp(if (lowDpi) 3f else 3.5f),
+                dp(if (lowDpi) 6f else 8f),
+                dp(if (lowDpi) 3f else 3.5f)
+            )
+            (standaloneLockoutBannerView.layoutParams as? LayoutParams)?.topMargin = dp(4f)
         } else {
             if (lowDpi) {
                 setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
                 freeDriveLocationBox.setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
                 statusSummaryPillView.setPadding(dp(6f), dp(3.5f), dp(6f), dp(3.5f))
                 nowTravelingBarView.setPadding(dp(6f), dp(4.5f), dp(6f), dp(4.5f))
+                standaloneLockoutBannerView.setPadding(dp(6f), dp(3.5f), dp(6f), dp(3.5f))
             } else {
                 setPadding(dp(13f), dp(10f), dp(13f), dp(11f))
                 freeDriveLocationBox.setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
                 statusSummaryPillView.setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
                 nowTravelingBarView.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                standaloneLockoutBannerView.setPadding(dp(9f), dp(4.5f), dp(9f), dp(4.5f))
             }
             (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(if (lowDpi) 5f else 8f)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveStreetView, 17.5f, lowDpi)
@@ -573,7 +620,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             statusSummaryPillView.visibility = View.VISIBLE
             nowTravelingBarView.visibility = View.VISIBLE
             AutoHudTextFit.applyScaledSingleLineText(statusSummaryPillView, 13f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(nowTravelingBarView, 13.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(nowTravelingBarView, 13f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(standaloneLockoutBannerView, 11.5f, lowDpi)
+            (standaloneLockoutBannerView.layoutParams as? LayoutParams)?.topMargin = dp(if (lowDpi) 4f else 6f)
 
             (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(if (lowDpi) 5f else 7f)
             AutoHudTextFit.applyScaledSingleLineText(timeLabelView, 11f, lowDpi)
@@ -660,7 +709,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         bearingDeg: Double? = lastBearingDeg,
         currentRoadName: String? = lastCurrentRoadName,
         gpsLossMuteState: GpsLossMuteState = lastGpsLossState,
-        activeRadarBand: RadarBand? = lastActiveRadarBand
+        activeRadarBand: RadarBand? = lastActiveRadarBand,
+        driverMode: DriverMode = lastDriverMode,
+        standaloneLockoutCue: StandaloneLockoutCue? = lastStandaloneLockoutCue
     ) {
         lastTrip = trip
         lastIsNight = isNight
@@ -673,6 +724,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         lastCurrentRoadName = currentRoadName
         lastGpsLossState = gpsLossMuteState
         lastActiveRadarBand = activeRadarBand
+        lastDriverMode = driverMode
+        lastStandaloneLockoutCue = standaloneLockoutCue
         applyThemeAndValues(
             trip = trip,
             isNight = isNight,
@@ -684,7 +737,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             bearingDeg = bearingDeg,
             currentRoadName = currentRoadName,
             gpsLossMuteState = gpsLossMuteState,
-            activeRadarBand = activeRadarBand
+            activeRadarBand = activeRadarBand,
+            driverMode = driverMode,
+            standaloneLockoutCue = standaloneLockoutCue
         )
     }
 
@@ -702,7 +757,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             bearingDeg = lastBearingDeg,
             currentRoadName = lastCurrentRoadName,
             gpsLossMuteState = lastGpsLossState,
-            activeRadarBand = lastActiveRadarBand
+            activeRadarBand = lastActiveRadarBand,
+            driverMode = lastDriverMode,
+            standaloneLockoutCue = lastStandaloneLockoutCue
         )
     }
 
@@ -717,7 +774,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         bearingDeg: Double?,
         currentRoadName: String?,
         gpsLossMuteState: GpsLossMuteState,
-        activeRadarBand: RadarBand?
+        activeRadarBand: RadarBand?,
+        driverMode: DriverMode,
+        standaloneLockoutCue: StandaloneLockoutCue?
     ) {
         val modeCode = drivingMode.shortCode
         if (drivingModeBadgeView.text != modeCode) {
@@ -907,6 +966,11 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             if (mrcdBadgeView.text != "MRCD 0") mrcdBadgeView.text = "MRCD 0"
         }
 
+        val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
+        val bandRowVis = if (uiPolicy.showSessionBandHitCounterBadges) View.VISIBLE else View.GONE
+        if (dividerView.visibility != bandRowVis) dividerView.visibility = bandRowVis
+        if (bandsRow.visibility != bandRowVis) bandsRow.visibility = bandRowVis
+
         // GPS-Loss Garage Mute Status / Prompt Banner
         when {
             gpsLossMuteState.isMutedForGpsLoss -> {
@@ -929,6 +993,29 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             else -> {
                 if (gpsLossBannerView.visibility != View.GONE) gpsLossBannerView.visibility = View.GONE
             }
+        }
+
+        // Phase 7 Step 7.3: STANDALONE_GPS "Known Lockout / Ignore" calm muted-contrast banner
+        if (standaloneLockoutCue != null) {
+            val lockoutText = DriverModeSilo.formatStandaloneLockoutPillText(driverMode, standaloneLockoutCue)
+            if (standaloneLockoutBannerView.text != lockoutText) {
+                standaloneLockoutBannerView.text = lockoutText
+            }
+            standaloneLockoutBannerView.setTextColor(
+                if (isNight) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59)
+            )
+            standaloneLockoutBannerDrawable.setColor(
+                if (isNight) Color.argb(215, 22, 34, 48) else Color.argb(235, 226, 232, 240)
+            )
+            standaloneLockoutBannerDrawable.setStroke(
+                dp(1f).coerceAtLeast(1),
+                if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
+            )
+            if (standaloneLockoutBannerView.visibility != View.VISIBLE) {
+                standaloneLockoutBannerView.visibility = View.VISIBLE
+            }
+        } else if (standaloneLockoutBannerView.visibility != View.GONE) {
+            standaloneLockoutBannerView.visibility = View.GONE
         }
 
         // Permanently positioned lower "Now Traveling" bar

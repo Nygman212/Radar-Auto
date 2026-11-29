@@ -323,18 +323,24 @@ object AutoMuteIntelligenceEngine {
                 }
             }
 
-            if (zone.matchHeading && zone.bearingDeg != null) {
-                if (bearingDeg == null) {
+            if (zone.bearingDeg != null && zone.bearingDeg.isFinite()) {
+                if (bearingDeg == null || !bearingDeg.isFinite()) {
                     // Conservative safety: directional zone does not mute when heading is unavailable
                     continue
                 }
-                val tolDeg = zone.headingToleranceDeg.coerceIn(15.0, 120.0)
+                val tolDeg = zone.headingToleranceDeg.coerceIn(15.0, 90.0)
                 if (circularHeadingDeltaDeg(bearingDeg, zone.bearingDeg) > tolDeg) {
                     continue
                 }
             }
+            if (bearingDeg != null && bearingDeg.isFinite() && dist > 35.0) {
+                val bearingToZone = AheadFilter.bearingDegrees(origin, LatLngPoint(zone.lat, zone.lng))
+                if (circularHeadingDeltaDeg(bearingDeg, bearingToZone) > 110.0) {
+                    continue
+                }
+            }
 
-            val specificity = (if (zone.frequencyGhz != null) 2 else 0) + (if (zone.matchHeading) 1 else 0)
+            val specificity = (if (zone.frequencyGhz != null) 2 else 0) + (if (zone.bearingDeg != null) 1 else 0)
             if (dist < bestDist - 1.0 || (abs(dist - bestDist) <= 1.0 && specificity > bestSpecificity)) {
                 bestMatch = zone
                 bestDist = dist

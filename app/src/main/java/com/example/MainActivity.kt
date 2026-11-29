@@ -122,6 +122,7 @@ import com.example.phone.PerformanceScreen
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
 import com.example.service.NavigatorHolder
+import com.example.state.DriverModeSilo
 import com.example.state.RadarAppState
 import com.example.ui.theme.RadarHudTheme
 import com.example.ui.theme.RadarTheme
@@ -276,6 +277,9 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     val currentRoute = backStackEntry?.destination?.route ?: HudTab.COCKPIT.route
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
+    val uiPolicy = remember(driverMode) { DriverModeSilo.uiPolicyFor(driverMode) }
+    val isPerformanceVisibleInMenu = uiPolicy.showPerformanceTab
     val diagnosticsUnlocked = settings.diagnosticsUnlocked
     val isDiagnosticsVisibleInMenu = diagnosticsUnlocked || currentRoute == ROUTE_DIAGNOSTICS
 
@@ -286,6 +290,17 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
     var countdownSnackbarJob by remember { mutableStateOf<Job?>(null) }
     val showInstantMuteFab = currentRoute == HudTab.COCKPIT.route
     var showMoreSheet by rememberSaveable { mutableStateOf(false) }
+
+    // Back-stack protection: whenever Standard mode hides the Performance tab, evict any lingering
+    // Performance route from the back stack and bounce to Cockpit if currently on Performance.
+    LaunchedEffect(isPerformanceVisibleInMenu, currentRoute) {
+        if (!isPerformanceVisibleInMenu) {
+            navController.popBackStack(HudTab.PERFORMANCE.route, inclusive = true)
+            if (currentRoute == HudTab.PERFORMANCE.route) {
+                navigateToTab(navController, HudTab.COCKPIT.route)
+            }
+        }
+    }
 
     val openDiagnostics: () -> Unit = {
         if (diagnosticsUnlocked || currentRoute == ROUTE_DIAGNOSTICS) {
@@ -351,7 +366,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
         val compactPrimaryTabs = remember {
             listOf(HudTab.COCKPIT, HudTab.NAVIGATE, HudTab.HEATMAP, HudTab.SETTINGS)
         }
-        val isMoreDestinationActive = currentRoute == HudTab.PERFORMANCE.route ||
+        val isMoreDestinationActive = (isPerformanceVisibleInMenu && currentRoute == HudTab.PERFORMANCE.route) ||
             currentRoute == HudTab.GARAGE.route ||
             currentRoute == HudTab.DEVICES.route ||
             currentRoute == ROUTE_COPILOT ||
@@ -488,6 +503,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                         HudTab.entries.forEach { tab ->
+                            if (tab == HudTab.PERFORMANCE && !isPerformanceVisibleInMenu) return@forEach
                             val selected = currentRoute == tab.route
                             NavigationRailItem(
                                 selected = selected,
@@ -742,6 +758,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
         if (showMoreSheet && !isExpanded) {
             CompactMoreToolsSheet(
                 currentRoute = currentRoute,
+                showPerformance = isPerformanceVisibleInMenu,
                 showDiagnostics = isDiagnosticsVisibleInMenu,
                 onSelectGarage = {
                     showMoreSheet = false
@@ -749,7 +766,9 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                 },
                 onSelectPerformance = {
                     showMoreSheet = false
-                    navigateToTab(navController, HudTab.PERFORMANCE.route)
+                    if (isPerformanceVisibleInMenu) {
+                        navigateToTab(navController, HudTab.PERFORMANCE.route)
+                    }
                 },
                 onSelectDevices = {
                     showMoreSheet = false
@@ -777,6 +796,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
 @Composable
 private fun CompactMoreToolsSheet(
     currentRoute: String,
+    showPerformance: Boolean = true,
     showDiagnostics: Boolean,
     onSelectGarage: () -> Unit,
     onSelectPerformance: () -> Unit,
@@ -813,14 +833,16 @@ private fun CompactMoreToolsSheet(
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
             )
 
-            CompactMoreMenuRow(
-                icon = Icons.Filled.Speed,
-                title = stringResource(R.string.nav_performance),
-                subtitle = stringResource(R.string.more_menu_perf_desc),
-                selected = currentRoute == HudTab.PERFORMANCE.route,
-                onClick = onSelectPerformance,
-                testTag = "more_sheet_perf"
-            )
+            if (showPerformance) {
+                CompactMoreMenuRow(
+                    icon = Icons.Filled.Speed,
+                    title = stringResource(R.string.nav_performance),
+                    subtitle = stringResource(R.string.more_menu_perf_desc),
+                    selected = currentRoute == HudTab.PERFORMANCE.route,
+                    onClick = onSelectPerformance,
+                    testTag = "more_sheet_perf"
+                )
+            }
             CompactMoreMenuRow(
                 icon = Icons.Filled.Garage,
                 title = stringResource(R.string.nav_garage),
@@ -932,6 +954,9 @@ private fun CompactMoreMenuRow(
 
 internal fun navigateToTab(navController: NavHostController, route: String) {
     runCatching {
+        if (route == HudTab.PERFORMANCE.route && !DriverModeSilo.isPerformanceTabVisible(RadarAppState.driverMode.value)) {
+            return
+        }
         val current = navController.currentDestination?.route
         // Always unwind nested sub-routes (Diagnostics, Co-Pilot, About) so selecting any primary tab
         // lands directly on that tab's root screen.
@@ -941,6 +966,9 @@ internal fun navigateToTab(navController: NavHostController, route: String) {
             navController.popBackStack(ROUTE_COPILOT, inclusive = true)
         } else if (current == ROUTE_ABOUT) {
             navController.popBackStack(ROUTE_ABOUT, inclusive = true)
+        }
+        if (!DriverModeSilo.isPerformanceTabVisible(RadarAppState.driverMode.value)) {
+            navController.popBackStack(HudTab.PERFORMANCE.route, inclusive = true)
         }
         if (navController.currentDestination?.route == route) {
             return

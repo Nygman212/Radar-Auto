@@ -374,6 +374,7 @@ class RadarForegroundService : Service() {
             alertDbRepository.autoMuteZonesFlow.collect { zones ->
                 cachedAutoMuteZones = zones
                 cachedLockoutRules = zones.mapNotNull { it.toGeoLockoutRule() }
+                evaluateAndPublishStandaloneLockoutCue()
             }
         }
         serviceScope.launch {
@@ -553,6 +554,9 @@ class RadarForegroundService : Service() {
                     lastPersistedGpsLng = settings.lastValidGpsLng
                 }
                 pollingCoordinator.onSettingsChanged(settings.enabledPoiCategories)
+                if (settings.autoLockoutsEnabled != prev.autoLockoutsEnabled) {
+                    evaluateAndPublishStandaloneLockoutCue()
+                }
                 if (settings.riskScoreEnabled != prev.riskScoreEnabled) {
                     refreshEnforcementRiskState()
                     refreshThreatSegmentsIfNeeded()
@@ -637,6 +641,7 @@ class RadarForegroundService : Service() {
                         snapshot = resolved.snapshot
                     )
                 }
+                evaluateAndPublishStandaloneLockoutCue()
             }
         }
         serviceScope.launch {
@@ -1179,6 +1184,7 @@ class RadarForegroundService : Service() {
             nowMs = nowMs
         )
         handleGpsLossStateTransition(gpsLossState, matchedLossZone, nowMs)
+        evaluateAndPublishStandaloneLockoutCue(enrichedLocation)
 
         // Feed real-time Performance Statistics telemetry engine
         feedPerformanceSample(speedMph = speedMph, nowMs = nowMs)
@@ -1268,7 +1274,11 @@ class RadarForegroundService : Service() {
                     speedLimitMph = RadarAppState.speedLimitMph.value,
                     settings = settings
                 )
-                if (!speedQuiet && !RadarAppState.isManualMuteActive(nowMs) && !RadarAppState.isInstantMuteActive(nowMs)) {
+                if (!speedQuiet &&
+                    !RadarAppState.isManualMuteActive(nowMs) &&
+                    !RadarAppState.isInstantMuteActive(nowMs) &&
+                    RadarAppState.activeStandaloneLockoutCue.value == null
+                ) {
                     val recMph = (zoneState.recommendedExitSpeedMph ?: zoneState.speedLimitMph.toDouble()).toInt()
                     audioManager.speak(
                         message = "Average speed zone, cruise at $recMph miles per hour.",
@@ -1600,6 +1610,7 @@ class RadarForegroundService : Service() {
             )
             val muted = RadarAppState.isManualMuteActive(nowMs) ||
                 RadarAppState.isInstantMuteActive(nowMs) ||
+                RadarAppState.activeStandaloneLockoutCue.value != null ||
                 RadarAppState.isAlertMuted(cam.id, nowMs) ||
                 underLimitMuted
             RadarAppState.postThreatBanner(
@@ -2053,7 +2064,7 @@ class RadarForegroundService : Service() {
             frequencyToleranceGhz = if (isMrcd) AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ else 0.008,
             bearingDeg = bearing,
             headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
-            matchHeading = isMrcd && bearing != null,
+            matchHeading = bearing != null,
             roadName = RadarAppState.navStepPreview.value?.roadName.orEmpty(),
             isAutoLearned = false,
             passCount = 1,
@@ -2066,6 +2077,37 @@ class RadarForegroundService : Service() {
         if (!alert.isMuted) {
             bleManager.sendMuteCommand()
         }
+    }
+
+    /**
+     * Phase 7 Step 7.3: Evaluates saved GPS lockouts strictly against current vehicle position
+     * (radius) and directional heading cone when NO BLE detector is connected (STANDALONE_GPS mode).
+     * When entering a valid matching lockout zone:
+     * - Suppresses phone threat audio/chimes for that known false zone.
+     * - Publishes a calm, muted-contrast StandaloneLockoutCue pill for both Android Auto and Phone Cockpit.
+     * - Auto-clears immediately upon exiting the lockout radius, turning outside the heading cone, or connecting BLE.
+     */
+    private fun evaluateAndPublishStandaloneLockoutCue(
+        location: Location? = RadarAppState.currentLocation.value
+    ) {
+        val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+        val cue = LockoutEngine.evaluateStandaloneGpsLockoutCue(
+            location = location,
+            vehicleHeadingDeg = location?.takeIf { it.hasBearing() }?.bearing?.toDouble(),
+            settings = RadarAppState.settings.value,
+            isBleDetectorConnected = r8Connected,
+            autoMuteZones = cachedAutoMuteZones,
+            lockoutRules = cachedLockoutRules
+        )
+        val previousCue = RadarAppState.activeStandaloneLockoutCue.value
+        if (cue != null && previousCue?.zoneId != cue.zoneId) {
+            audioManager.silenceRadarSpeech()
+            RadarAppState.appendLog(
+                "LOCKOUT CUE",
+                "Entered known lockout zone (${cue.band.displayName}) in STANDALONE_GPS mode — phone chimes muted"
+            )
+        }
+        RadarAppState.updateActiveStandaloneLockoutCue(cue)
     }
 
     /**
@@ -2243,6 +2285,7 @@ class RadarForegroundService : Service() {
         instantMuteTimerJob?.cancel()
         gpsSignalLossMonitor.reset()
         RadarAppState.updateGpsLossMuteState(com.example.state.GpsLossMuteState())
+        RadarAppState.updateActiveStandaloneLockoutCue(null)
         RadarAppState.updateActiveCameraAlert(null)
         NavigatorHolder.onSimulatedLocationListener = null
         locationController.stop()

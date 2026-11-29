@@ -29,6 +29,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.VoiceAlertPolicy
+import com.example.state.DriverModeSilo
+import com.example.state.DriverModeUiPolicy
+import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RadarBand
 import com.example.ui.theme.RadarTheme
@@ -42,7 +45,8 @@ import kotlin.math.roundToInt
 @Composable
 internal fun SettingsAudioVoiceSection(
     viewModel: RadarHudViewModel,
-    settings: RadarHudSettings
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
     val speedLimitMph by viewModel.speedLimitMph.collectAsStateWithLifecycle()
@@ -96,7 +100,7 @@ internal fun SettingsAudioVoiceSection(
             },
             testTag = "toggle_speed_threshold_suppression"
         )
-        if (settings.speedThresholdSuppressionEnabled) {
+        if (uiPolicy.showGranularAudioSlidersAndPreviews && settings.speedThresholdSuppressionEnabled) {
             SliderSettingRow(
                 title = stringResource(R.string.voice_speed_margin_title),
                 value = settings.speedThresholdMarginPercent.toFloat(),
@@ -161,43 +165,57 @@ internal fun SettingsAudioVoiceSection(
             )
         }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        SliderSettingRow(
-            title = stringResource(R.string.auto_mute_xk_title),
-            value = settings.xKAutoMuteDelaySec.coerceIn(0, 20).toFloat(),
-            valueRange = 0f..20f,
-            steps = 19,
-            valueFormatter = { v ->
-                val sec = v.roundToInt().coerceIn(0, 20)
-                if (sec == 0) "Off" else "${sec}s"
-            },
-            onValueCommitted = { v ->
-                viewModel.saveSettings(
-                    settings.copy(xKAutoMuteDelaySec = v.roundToInt().coerceIn(0, 20))
-                )
-            },
-            testTag = "slider_auto_mute_xk"
-        )
-        SliderSettingRow(
-            title = stringResource(R.string.auto_mute_ka_other_title),
-            value = settings.kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20).toFloat(),
-            valueRange = 0f..20f,
-            steps = 19,
-            valueFormatter = { v ->
-                val sec = v.roundToInt().coerceIn(0, 20)
-                if (sec == 0) "Off" else "${sec}s"
-            },
-            onValueCommitted = { v ->
-                viewModel.saveSettings(
-                    settings.copy(kaMrcdOtherAutoMuteDelaySec = v.roundToInt().coerceIn(0, 20))
-                )
-            },
-            testTag = "slider_auto_mute_ka_other"
-        )
-        Text(
-            text = stringResource(R.string.auto_mute_split_caption),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary
-        )
+        if (uiPolicy.showGranularAudioSlidersAndPreviews) {
+            SliderSettingRow(
+                title = stringResource(R.string.auto_mute_xk_title),
+                value = settings.xKAutoMuteDelaySec.coerceIn(0, 20).toFloat(),
+                valueRange = 0f..20f,
+                steps = 19,
+                valueFormatter = { v ->
+                    val sec = v.roundToInt().coerceIn(0, 20)
+                    if (sec == 0) "Off" else "${sec}s"
+                },
+                onValueCommitted = { v ->
+                    viewModel.saveSettings(
+                        settings.copy(xKAutoMuteDelaySec = v.roundToInt().coerceIn(0, 20))
+                    )
+                },
+                testTag = "slider_auto_mute_xk"
+            )
+            SliderSettingRow(
+                title = stringResource(R.string.auto_mute_ka_other_title),
+                value = settings.kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20).toFloat(),
+                valueRange = 0f..20f,
+                steps = 19,
+                valueFormatter = { v ->
+                    val sec = v.roundToInt().coerceIn(0, 20)
+                    if (sec == 0) "Off" else "${sec}s"
+                },
+                onValueCommitted = { v ->
+                    viewModel.saveSettings(
+                        settings.copy(kaMrcdOtherAutoMuteDelaySec = v.roundToInt().coerceIn(0, 20))
+                    )
+                },
+                testTag = "slider_auto_mute_ka_other"
+            )
+            Text(
+                text = stringResource(R.string.auto_mute_split_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        } else {
+            val simplifiedAutoMuteOn = DriverModeSilo.isSimplifiedAutoMuteEnabled(settings)
+            ToggleSettingRow(
+                icon = Icons.AutoMirrored.Filled.VolumeOff,
+                title = stringResource(R.string.settings_standard_auto_mute_title),
+                subtitle = stringResource(R.string.settings_standard_auto_mute_subtitle),
+                checked = simplifiedAutoMuteOn,
+                onCheckedChange = { enabled ->
+                    viewModel.saveSettings(DriverModeSilo.applySimplifiedAutoMuteToggle(settings, enabled))
+                },
+                testTag = "toggle_simplified_auto_mute"
+            )
+        }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.AutoAwesome,
@@ -223,39 +241,41 @@ internal fun SettingsAudioVoiceSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(geigerTicksEnabled = it)) },
             testTag = "toggle_geiger_ticks"
         )
-        Text(
-            text = "Preview band & Instant-On tones:",
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary
-        )
-        FlowWrapRow(
-            horizontalSpacing = 8.dp,
-            verticalSpacing = 6.dp
-        ) {
-            FilledTonalButton(
-                onClick = { viewModel.previewBandTone(RadarBand.KA) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("preview_tone_ka")
-            ) { Text("Test Ka") }
-            FilledTonalButton(
-                onClick = { viewModel.previewBandTone(RadarBand.LASER) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("preview_tone_laser")
-            ) { Text("Test Laser") }
-            FilledTonalButton(
-                onClick = { viewModel.previewBandTone(RadarBand.KA, isInstantOn = true) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("preview_tone_io")
-            ) { Text("Test I/O") }
-            FilledTonalButton(
-                onClick = { viewModel.previewBandTone(RadarBand.K) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("preview_tone_k")
-            ) { Text("Test K") }
+        if (uiPolicy.showGranularAudioSlidersAndPreviews) {
+            Text(
+                text = "Preview band & Instant-On tones:",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+            FlowWrapRow(
+                horizontalSpacing = 8.dp,
+                verticalSpacing = 6.dp
+            ) {
+                FilledTonalButton(
+                    onClick = { viewModel.previewBandTone(RadarBand.KA) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("preview_tone_ka")
+                ) { Text("Test Ka") }
+                FilledTonalButton(
+                    onClick = { viewModel.previewBandTone(RadarBand.LASER) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("preview_tone_laser")
+                ) { Text("Test Laser") }
+                FilledTonalButton(
+                    onClick = { viewModel.previewBandTone(RadarBand.KA, isInstantOn = true) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("preview_tone_io")
+                ) { Text("Test I/O") }
+                FilledTonalButton(
+                    onClick = { viewModel.previewBandTone(RadarBand.K) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("preview_tone_k")
+                ) { Text("Test K") }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
         FilledTonalButton(

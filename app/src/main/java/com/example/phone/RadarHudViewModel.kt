@@ -49,7 +49,11 @@ import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.DetectorSessionMode
+import com.example.state.DriverMode
+import com.example.state.DriverModeProfilesState
+import com.example.state.DriverModeSilo
 import com.example.state.SettingsStore
+import com.example.state.StandaloneLockoutCue
 import com.example.state.TelemetrySlotMode
 import com.example.state.TelemetryTripMode
 import com.example.state.TripSummary
@@ -175,6 +179,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activeDestination = RadarAppState.activeDestination
     val navStepPreview = RadarAppState.navStepPreview
     val settings = RadarAppState.settings
+    val driverMode = RadarAppState.driverMode
+    val driverModeProfiles = RadarAppState.driverModeProfiles
     val activityLog = RadarAppState.activityLog
     val activeTrip = RadarAppState.activeTrip
     val carSessionActive = RadarAppState.carSessionActive
@@ -221,6 +227,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activeCameraAlert = RadarAppState.activeCameraAlert
     val gpsLossZones = RadarAppState.gpsLossZones
     val gpsLossMuteState = RadarAppState.gpsLossMuteState
+    val activeStandaloneLockoutCue: StateFlow<StandaloneLockoutCue?> = RadarAppState.activeStandaloneLockoutCue
     val performanceSummary = RadarAppState.performanceSummary
     val speedSourceSnapshot = RadarAppState.speedSourceSnapshot
     val deadReckoningState = RadarAppState.deadReckoningState
@@ -397,6 +404,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     saved
                 }
                 RadarAppState.updateSettings(merged)
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.driverModeStateFlow.collect { modeState ->
+                RadarAppState.updateDriverModeState(modeState)
             }
         }
         viewModelScope.launch {
@@ -833,6 +845,22 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         if (updated == settings.value) return
         RadarAppState.updateSettings(updated)
         viewModelScope.launch { settingsStore.saveSettings(updated) }
+    }
+
+    /**
+     * Switches between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD] without wiping
+     * the outgoing profile snapshot, restoring the incoming mode's stored settings immediately.
+     */
+    fun setDriverMode(targetMode: DriverMode) {
+        if (RadarAppState.driverMode.value == targetMode &&
+            RadarAppState.driverModeProfiles.value.activeMode == targetMode
+        ) {
+            return
+        }
+        RadarAppState.updateDriverMode(targetMode)
+        viewModelScope.launch {
+            settingsStore.switchDriverMode(targetMode)
+        }
     }
 
     fun setUseMetricUnits(useMetric: Boolean) {

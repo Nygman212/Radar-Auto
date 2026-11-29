@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material3.Button
@@ -38,11 +39,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.text.format.DateFormat
 import com.example.R
 import com.example.service.EtaStabilizer
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.NavSdkStatus
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
@@ -72,6 +77,8 @@ fun CockpitScreen(
     val filterMode by viewModel.filterMode.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
+    val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
     val averageSpeedZone by viewModel.averageSpeedZone.collectAsStateWithLifecycle()
     val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
     val isRouteActive = activeDest != null || navStatus == NavSdkStatus.NAVIGATING
@@ -110,6 +117,9 @@ fun CockpitScreen(
                 }
                 item(key = "unified_priority_threat", contentType = "priority_threat") {
                     CockpitPriorityThreatSlot(viewModel = viewModel)
+                }
+                item(key = "standalone_lockout_cue", contentType = "standalone_lockout") {
+                    CockpitStandaloneLockoutBannerSlot(viewModel = viewModel, driverMode = driverMode)
                 }
                 item(key = "gps_loss_banner", contentType = "gps_loss") {
                     CockpitGpsLossBannerSlot(viewModel = viewModel)
@@ -188,12 +198,14 @@ fun CockpitScreen(
                         useMetricUnits = settings.useMetricUnits
                     )
                 }
-                item(key = "section_band_bogey", contentType = "bogey_telemetry") {
-                    CockpitActiveBandBogeySlot(
-                        viewModel = viewModel,
-                        onOpenDevicesTab = onOpenDevicesTab,
-                        onOpenDiagnostics = onOpenDiagnostics
-                    )
+                if (uiPolicy.showCockpitBandBogeyDeepDive) {
+                    item(key = "section_band_bogey", contentType = "bogey_telemetry") {
+                        CockpitActiveBandBogeySlot(
+                            viewModel = viewModel,
+                            onOpenDevicesTab = onOpenDevicesTab,
+                            onOpenDiagnostics = onOpenDiagnostics
+                        )
+                    }
                 }
             }
         }
@@ -221,6 +233,9 @@ fun CockpitScreen(
             }
             item(key = "unified_priority_threat", contentType = "priority_threat") {
                 CockpitPriorityThreatSlot(viewModel = viewModel)
+            }
+            item(key = "standalone_lockout_cue", contentType = "standalone_lockout") {
+                CockpitStandaloneLockoutBannerSlot(viewModel = viewModel, driverMode = driverMode)
             }
             item(key = "gps_loss_banner", contentType = "gps_loss") {
                 CockpitGpsLossBannerSlot(viewModel = viewModel)
@@ -292,12 +307,14 @@ fun CockpitScreen(
                     useMetricUnits = settings.useMetricUnits
                 )
             }
-            item(key = "section_band_bogey", contentType = "bogey_telemetry") {
-                CockpitActiveBandBogeySlot(
-                    viewModel = viewModel,
-                    onOpenDevicesTab = onOpenDevicesTab,
-                    onOpenDiagnostics = onOpenDiagnostics
-                )
+            if (uiPolicy.showCockpitBandBogeyDeepDive) {
+                item(key = "section_band_bogey", contentType = "bogey_telemetry") {
+                    CockpitActiveBandBogeySlot(
+                        viewModel = viewModel,
+                        onOpenDevicesTab = onOpenDevicesTab,
+                        onOpenDiagnostics = onOpenDiagnostics
+                    )
+                }
             }
             item(key = "bottom_spacer", contentType = "spacer") {
                 Spacer(modifier = Modifier.height(12.dp))
@@ -386,6 +403,8 @@ private fun CockpitSpeedGaugeSlot(viewModel: RadarHudViewModel) {
     val speedSource by viewModel.speedSourceSnapshot.collectAsStateWithLifecycle()
     val telemetryState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
+    val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -405,17 +424,19 @@ private fun CockpitSpeedGaugeSlot(viewModel: RadarHudViewModel) {
             onHoldResetTelemetryTrip = { viewModel.resetTelemetryTripBucket(it) },
             modifier = Modifier.fillMaxWidth()
         )
-        Text(
-            text = speedSource.formatSourceCaption(),
-            fontFamily = MonoFontFamily,
-            style = MaterialTheme.typography.labelSmall,
-            color = colors.textMuted,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier
-                .padding(horizontal = 6.dp)
-                .testTag("cockpit_speed_source_caption")
-        )
+        if (uiPolicy.showCockpitSpeedSourceDiagnosticsCaption) {
+            Text(
+                text = speedSource.formatSourceCaption(),
+                fontFamily = MonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textMuted,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .padding(horizontal = 6.dp)
+                    .testTag("cockpit_speed_source_caption")
+            )
+        }
     }
 }
 
@@ -596,11 +617,69 @@ private fun CockpitQuickActionDockSlot(
 @Composable
 private fun CockpitPriorityThreatSlot(viewModel: RadarHudViewModel) {
     val activeThreatState by viewModel.activeThreatUiState.collectAsStateWithLifecycle()
+    val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
     if (activeThreatState.primaryThreat != null) {
         UnifiedPriorityThreatCard(
             state = activeThreatState,
-            onTapPrimaryThreat = { viewModel.dismissPrimaryThreat() }
+            onTapPrimaryThreat = { viewModel.dismissPrimaryThreat() },
+            driverMode = driverMode
         )
+    }
+}
+
+@Composable
+private fun CockpitStandaloneLockoutBannerSlot(
+    viewModel: RadarHudViewModel,
+    driverMode: DriverMode
+) {
+    val colors = RadarTheme.colors
+    val cue by viewModel.activeStandaloneLockoutCue.collectAsStateWithLifecycle()
+    val activeCue = cue ?: return
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = colors.cardElevated.copy(alpha = 0.88f)
+        ),
+        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.85f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cockpit_standalone_lockout_pill")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                contentDescription = stringResource(R.string.cd_standalone_lockout_zone),
+                tint = colors.textSecondary,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = DriverModeSilo.formatStandaloneLockoutPillText(driverMode, activeCue),
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("cockpit_standalone_lockout_pill_title")
+                )
+                Text(
+                    text = DriverModeSilo.formatStandaloneLockoutSubtitle(driverMode, activeCue),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("cockpit_standalone_lockout_pill_subtitle")
+                )
+            }
+        }
     }
 }
 

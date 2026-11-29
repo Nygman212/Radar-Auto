@@ -51,6 +51,8 @@ import com.example.overlays.MachEHeadlightController
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.AppThemeMode
 import com.example.state.ClusterTbtMode
+import com.example.state.DriverModeSilo
+import com.example.state.DriverModeUiPolicy
 import com.example.state.MachEHeadlightMode
 import com.example.state.RadarHudSettings
 import com.example.state.MapStyleMode
@@ -66,6 +68,7 @@ import kotlin.math.roundToInt
 internal fun SettingsAppearanceCard(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
     onSaveSettings: (RadarHudSettings) -> Unit
 ) {
     val colors = RadarTheme.colors
@@ -411,128 +414,132 @@ internal fun SettingsAppearanceCard(
                     testTag = "settings_toggle_telemetry_on_auto"
                 )
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = stringResource(R.string.telemetry_trip_selector_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.accent
+                if (uiPolicy.showAdvancedTelemetryControls) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = stringResource(R.string.telemetry_trip_selector_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.accent
+                        )
+                        TelemetryTripModeSelectorRow(
+                            selectedMode = telemetryGaugeState.tripMode,
+                            liveAutoClearDeadlineMs = telemetryGaugeState.liveAutoClearDeadlineMs,
+                            onSelect = { viewModel.setTelemetryTripMode(it) },
+                            onHoldReset = { viewModel.resetTelemetryTripBucket(it) },
+                            testTagPrefix = "settings_telemetry_trip",
+                            compact = false
+                        )
+                        Text(
+                            text = stringResource(R.string.telemetry_trip_selector_caption),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        telemetryGaugeState.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
+                            Text(
+                                text = feedback,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.successAccent,
+                                modifier = Modifier.testTag("settings_telemetry_reset_feedback")
+                            )
+                        }
+                    }
+
+                    SliderSettingRow(
+                        title = stringResource(R.string.telemetry_comet_tail_title),
+                        value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
+                        valueRange = 0f..5f,
+                        steps = 9,
+                        valueFormatter = { raw ->
+                            val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                            if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
+                        },
+                        onValueCommitted = { raw ->
+                            val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                            viewModel.setGForceCometTailSeconds(snapped)
+                        },
+                        testTag = "slider_gforce_comet_tail"
                     )
-                    TelemetryTripModeSelectorRow(
-                        selectedMode = telemetryGaugeState.tripMode,
-                        liveAutoClearDeadlineMs = telemetryGaugeState.liveAutoClearDeadlineMs,
-                        onSelect = { viewModel.setTelemetryTripMode(it) },
-                        onHoldReset = { viewModel.resetTelemetryTripBucket(it) },
-                        testTagPrefix = "settings_telemetry_trip",
-                        compact = false
-                    )
                     Text(
-                        text = stringResource(R.string.telemetry_trip_selector_caption),
+                        text = stringResource(R.string.telemetry_comet_tail_caption),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
-                    telemetryGaugeState.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
+
+                    val isParkedForCal = currentSpeedMph < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
+                    OutlinedButton(
+                        onClick = { viewModel.calibrateGForceZero() },
+                        enabled = isParkedForCal,
+                        border = BorderStroke(1.dp, if (isParkedForCal) colors.accent else colors.outline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("button_zero_calibrate_gforce")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = if (isParkedForCal) colors.accent else colors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = feedback,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.successAccent,
-                            modifier = Modifier.testTag("settings_telemetry_reset_feedback")
+                            text = stringResource(R.string.telemetry_zero_calibrate_button),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isParkedForCal) colors.textPrimary else colors.textMuted
                         )
                     }
-                }
-
-                SliderSettingRow(
-                    title = stringResource(R.string.telemetry_comet_tail_title),
-                    value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
-                    valueRange = 0f..5f,
-                    steps = 9,
-                    valueFormatter = { raw ->
-                        val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
-                        if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
-                    },
-                    onValueCommitted = { raw ->
-                        val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
-                        viewModel.setGForceCometTailSeconds(snapped)
-                    },
-                    testTag = "slider_gforce_comet_tail"
-                )
-                Text(
-                    text = stringResource(R.string.telemetry_comet_tail_caption),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-
-                val isParkedForCal = currentSpeedMph < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
-                OutlinedButton(
-                    onClick = { viewModel.calibrateGForceZero() },
-                    enabled = isParkedForCal,
-                    border = BorderStroke(1.dp, if (isParkedForCal) colors.accent else colors.outline),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("button_zero_calibrate_gforce")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Tune,
-                        contentDescription = null,
-                        tint = if (isParkedForCal) colors.accent else colors.textMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = stringResource(R.string.telemetry_zero_calibrate_button),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isParkedForCal) colors.textPrimary else colors.textMuted
+                        text = stringResource(
+                            if (isParkedForCal) R.string.telemetry_zero_calibrate_parked_hint
+                            else R.string.telemetry_zero_calibrate_moving_hint
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    telemetryGaugeState.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
+                        Text(
+                            text = calFeedback,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.successAccent,
+                            modifier = Modifier.testTag("settings_gforce_calibration_feedback")
+                        )
+                    }
+
+                    HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+                    TelemetryLogExportPanel(
+                        viewModel = viewModel,
+                        testTagPrefix = "settings_telemetry_log",
+                        wrapInCard = false
                     )
                 }
-                Text(
-                    text = stringResource(
-                        if (isParkedForCal) R.string.telemetry_zero_calibrate_parked_hint
-                        else R.string.telemetry_zero_calibrate_moving_hint
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-                telemetryGaugeState.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
-                    Text(
-                        text = calFeedback,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.successAccent,
-                        modifier = Modifier.testTag("settings_gforce_calibration_feedback")
-                    )
-                }
-
-                HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-                TelemetryLogExportPanel(
-                    viewModel = viewModel,
-                    testTagPrefix = "settings_telemetry_log",
-                    wrapInCard = false
-                )
             }
 
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            if (uiPolicy.showGranularNavigationSliders) {
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-            // North-Up Arrival Debrief Duration (0s [Off] – 60s, default 20s)
-            SliderSettingRow(
-                title = stringResource(R.string.arrival_debrief_duration_title),
-                value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
-                valueRange = 0f..60f,
-                steps = 11,
-                valueFormatter = { raw ->
-                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
-                    if (snapped == 0) "Off" else "${snapped}s"
-                },
-                onValueCommitted = { raw ->
-                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
-                    onSaveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
-                },
-                testTag = "slider_arrival_debrief_duration"
-            )
-            Text(
-                text = stringResource(R.string.arrival_debrief_duration_caption),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
-            )
+                // North-Up Arrival Debrief Duration (0s [Off] – 60s, default 20s)
+                SliderSettingRow(
+                    title = stringResource(R.string.arrival_debrief_duration_title),
+                    value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
+                    valueRange = 0f..60f,
+                    steps = 11,
+                    valueFormatter = { raw ->
+                        val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                        if (snapped == 0) "Off" else "${snapped}s"
+                    },
+                    onValueCommitted = { raw ->
+                        val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                        onSaveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
+                    },
+                    testTag = "slider_arrival_debrief_duration"
+                )
+                Text(
+                    text = stringResource(R.string.arrival_debrief_duration_caption),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
@@ -546,59 +553,61 @@ internal fun SettingsAppearanceCard(
                 testTag = "settings_toggle_breadcrumbs_7day"
             )
 
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            if (uiPolicy.showGranularNavigationSliders) {
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-            // Smart Hybrid Gated TBT Thresholds (Highway mi + Surface ft)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Navigation,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(18.dp)
+                // Smart Hybrid Gated TBT Thresholds (Highway mi + Surface ft)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Navigation,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.smart_hybrid_tbt_thresholds_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.accent
+                    )
+                }
+                SliderSettingRow(
+                    title = stringResource(R.string.tbt_highway_advance_title),
+                    value = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f),
+                    valueRange = 0.5f..3.0f,
+                    steps = 9,
+                    valueFormatter = { raw ->
+                        val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
+                        if (snapped % 0.5f == 0f) {
+                            String.format(Locale.US, "%.1f mi", snapped)
+                        } else {
+                            String.format(Locale.US, "%.2f mi", snapped)
+                        }
+                    },
+                    onValueCommitted = { raw ->
+                        val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
+                        onSaveSettings(settings.copy(tbtHighwayAdvanceMiles = snapped))
+                    },
+                    testTag = "slider_tbt_highway_advance"
                 )
-                Text(
-                    text = stringResource(R.string.smart_hybrid_tbt_thresholds_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.accent
+                SliderSettingRow(
+                    title = stringResource(R.string.tbt_surface_advance_title),
+                    value = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500).toFloat(),
+                    valueRange = 300f..1500f,
+                    steps = 23,
+                    valueFormatter = { raw ->
+                        val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
+                        "$snapped ft"
+                    },
+                    onValueCommitted = { raw ->
+                        val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
+                        onSaveSettings(settings.copy(tbtSurfaceAdvanceFeet = snapped))
+                    },
+                    testTag = "slider_tbt_surface_advance"
                 )
             }
-            SliderSettingRow(
-                title = stringResource(R.string.tbt_highway_advance_title),
-                value = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f),
-                valueRange = 0.5f..3.0f,
-                steps = 9,
-                valueFormatter = { raw ->
-                    val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
-                    if (snapped % 0.5f == 0f) {
-                        String.format(Locale.US, "%.1f mi", snapped)
-                    } else {
-                        String.format(Locale.US, "%.2f mi", snapped)
-                    }
-                },
-                onValueCommitted = { raw ->
-                    val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
-                    onSaveSettings(settings.copy(tbtHighwayAdvanceMiles = snapped))
-                },
-                testTag = "slider_tbt_highway_advance"
-            )
-            SliderSettingRow(
-                title = stringResource(R.string.tbt_surface_advance_title),
-                value = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500).toFloat(),
-                valueRange = 300f..1500f,
-                steps = 23,
-                valueFormatter = { raw ->
-                    val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
-                    "$snapped ft"
-                },
-                onValueCommitted = { raw ->
-                    val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
-                    onSaveSettings(settings.copy(tbtSurfaceAdvanceFeet = snapped))
-                },
-                testTag = "slider_tbt_surface_advance"
-            )
         }
     }
 }
@@ -606,7 +615,8 @@ internal fun SettingsAppearanceCard(
 @Composable
 internal fun SettingsMapStyleSection(
     viewModel: RadarHudViewModel,
-    settings: RadarHudSettings
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
@@ -749,7 +759,7 @@ internal fun SettingsMapStyleSection(
             style = MaterialTheme.typography.bodySmall,
             color = colors.textSecondary
         )
-        if (settings.machEHeadlightMode == MachEHeadlightMode.SUNRISE_SUNSET) {
+        if (uiPolicy.showGranularNavigationSliders && settings.machEHeadlightMode == MachEHeadlightMode.SUNRISE_SUNSET) {
             SliderSettingRow(
                 title = stringResource(R.string.mache_headlight_offset_title),
                 value = settings.headlightSolarOffsetMinutes.toFloat(),
@@ -872,13 +882,16 @@ internal fun SettingsMapStyleSection(
             checked = settings.showWeatherRadarLayer,
             onCheckedChange = { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = it)) }
         )
-        ToggleSettingRow(
-            icon = Icons.Default.Layers,
-            title = "Overhead Aircraft Layer",
-            subtitle = "Show nearby ADS-B enforcement aircraft",
-            checked = settings.showAircraftLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) }
-        )
+        if (uiPolicy.showGranularNavigationSliders) {
+            ToggleSettingRow(
+                icon = Icons.Default.Layers,
+                title = "Overhead Aircraft Layer",
+                subtitle = "Show nearby ADS-B enforcement aircraft",
+                checked = settings.showAircraftLayer,
+                onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) },
+                testTag = "settings_toggle_aircraft_layer"
+            )
+        }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         OutlinedButton(
             onClick = { viewModel.clearBreadcrumbs7Day() },
@@ -906,7 +919,8 @@ internal fun SettingsMapStyleSection(
 @Composable
 internal fun SettingsCorridorFiltersSection(
     viewModel: RadarHudViewModel,
-    settings: RadarHudSettings
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
     val isHighwayPreset = abs(settings.corridorWidthMeters - 45f) < 3f &&
@@ -949,7 +963,10 @@ internal fun SettingsCorridorFiltersSection(
                         )
                     )
                 },
-                label = { Text("Highway (6 mi)") }
+                label = { Text("Highway (6 mi)") },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("corridor_preset_highway")
             )
             FilterChip(
                 selected = isCityPreset,
@@ -962,41 +979,50 @@ internal fun SettingsCorridorFiltersSection(
                         )
                     )
                 },
-                label = { Text("City (2.5 mi)") }
+                label = { Text("City (2.5 mi)") },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("corridor_preset_city")
             )
         }
 
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        if (uiPolicy.showGranularCorridorSliders) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        SliderSettingRow(
-            title = "Heads-Up Alert Proximity",
-            value = settings.alertThresholdMiles,
-            valueRange = 0.5f..3.0f,
-            valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
-            onValueCommitted = { viewModel.saveSettings(settings.copy(alertThresholdMiles = it)) }
-        )
-        SliderSettingRow(
-            title = "Route Corridor Half-Width",
-            value = settings.corridorWidthMeters,
-            valueRange = 25f..80f,
-            valueFormatter = { "${it.roundToInt()} m" },
-            onValueCommitted = { viewModel.saveSettings(settings.copy(corridorWidthMeters = it)) }
-        )
-        SliderSettingRow(
-            title = "Forward Lookahead Horizon",
-            value = settings.lookaheadMiles,
-            valueRange = 2.0f..10.0f,
-            valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
-            onValueCommitted = { viewModel.saveSettings(settings.copy(lookaheadMiles = it)) }
-        )
-        SliderSettingRow(
-            title = "SABRE Polling Interval",
-            value = settings.sabrePollingIntervalSec.toFloat(),
-            valueRange = 10f..60f,
-            valueFormatter = { "${it.roundToInt()} s" },
-            onValueCommitted = {
-                viewModel.saveSettings(settings.copy(sabrePollingIntervalSec = it.roundToInt()))
-            }
-        )
+            SliderSettingRow(
+                title = "Heads-Up Alert Proximity",
+                value = settings.alertThresholdMiles,
+                valueRange = 0.5f..3.0f,
+                valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
+                onValueCommitted = { viewModel.saveSettings(settings.copy(alertThresholdMiles = it)) },
+                testTag = "slider_corridor_alert_proximity"
+            )
+            SliderSettingRow(
+                title = "Route Corridor Half-Width",
+                value = settings.corridorWidthMeters,
+                valueRange = 25f..80f,
+                valueFormatter = { "${it.roundToInt()} m" },
+                onValueCommitted = { viewModel.saveSettings(settings.copy(corridorWidthMeters = it)) },
+                testTag = "slider_corridor_half_width"
+            )
+            SliderSettingRow(
+                title = "Forward Lookahead Horizon",
+                value = settings.lookaheadMiles,
+                valueRange = 2.0f..10.0f,
+                valueFormatter = { String.format(Locale.US, "%.1f mi", it) },
+                onValueCommitted = { viewModel.saveSettings(settings.copy(lookaheadMiles = it)) },
+                testTag = "slider_corridor_lookahead"
+            )
+            SliderSettingRow(
+                title = "SABRE Polling Interval",
+                value = settings.sabrePollingIntervalSec.toFloat(),
+                valueRange = 10f..60f,
+                valueFormatter = { "${it.roundToInt()} s" },
+                onValueCommitted = {
+                    viewModel.saveSettings(settings.copy(sabrePollingIntervalSec = it.roundToInt()))
+                },
+                testTag = "slider_sabre_polling_interval"
+            )
+        }
     }
 }

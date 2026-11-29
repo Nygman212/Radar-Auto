@@ -104,6 +104,9 @@ class SettingsStore(private val context: Context) {
         val MAP_CACHE_ESTIMATED_BYTES_SAVED = longPreferencesKey("map_cache_estimated_bytes_saved")
         val MAP_CACHE_AVG_TILE_BYTES = longPreferencesKey("map_cache_avg_tile_bytes")
         val DIAGNOSTICS_UNLOCKED = booleanPreferencesKey("diagnostics_unlocked")
+        val ACTIVE_DRIVER_MODE = stringPreferencesKey("active_driver_mode")
+        val ENTHUSIAST_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("enthusiast_profile_snapshot_json")
+        val STANDARD_PROFILE_SNAPSHOT_JSON = stringPreferencesKey("standard_profile_snapshot_json")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -138,7 +141,7 @@ class SettingsStore(private val context: Context) {
         ensured
     }
 
-    val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
+    private fun parseSettingsFromPreferences(prefs: Preferences): RadarHudSettings {
         val rawAppTheme = prefs[Keys.APP_THEME_MODE]
         val appThemeMode = AppThemeMode.entries.firstOrNull { it.name == rawAppTheme } ?: AppThemeMode.SYSTEM
         val rawMapMode = prefs[Keys.MAP_STYLE_MODE]
@@ -158,7 +161,7 @@ class SettingsStore(private val context: Context) {
         }
         val cityMax = (prefs[Keys.CITY_MAX_MPH] ?: 40).coerceIn(15, 50)
         val highwayMin = (prefs[Keys.HIGHWAY_MIN_MPH] ?: 55).coerceIn(cityMax + 10, 80)
-        RadarHudSettings(
+        return RadarHudSettings(
             appThemeMode = appThemeMode,
             alertThresholdMiles = prefs[Keys.ALERT_THRESHOLD_MILES] ?: 1.5f,
             corridorWidthMeters = prefs[Keys.CORRIDOR_WIDTH_METERS] ?: 45.0f,
@@ -259,112 +262,231 @@ class SettingsStore(private val context: Context) {
         )
     }
 
-    suspend fun saveSettings(settings: RadarHudSettings) {
-        context.radarSettingsDataStore.edit { prefs ->
-            prefs[Keys.APP_THEME_MODE] = settings.appThemeMode.name
-            prefs[Keys.ALERT_THRESHOLD_MILES] = settings.alertThresholdMiles
-            prefs[Keys.CORRIDOR_WIDTH_METERS] = settings.corridorWidthMeters
-            prefs[Keys.LOOKAHEAD_MILES] = settings.lookaheadMiles
-            prefs[Keys.SABRE_POLL_SEC] = settings.sabrePollingIntervalSec
-            prefs[Keys.TTS_ENABLED] = settings.ttsEnabled
-            prefs[Keys.AUDIO_DUCKING] = settings.audioDuckingEnabled
-            prefs[Keys.PREFERRED_R8_ADDRESS] = settings.preferredR8Address
-            prefs[Keys.MAP_STYLE_MODE] = settings.mapStyleMode.name
-            prefs[Keys.MAP_VIEW_THEME] = settings.mapViewTheme.name
-            prefs[Keys.MAP_HEADING_UP] = settings.mapHeadingUp
-            prefs[Keys.AUTO_AI_R8_THREAT_SUMMARY] = settings.autoAiR8ThreatSummary
-            prefs[Keys.AUTO_LOCKOUTS_ENABLED] = settings.autoLockoutsEnabled
-            prefs[Keys.AUTO_LOCKOUT_PASS_COUNT] = settings.autoLockoutPassCount.coerceIn(2, 8)
-            prefs[Keys.LOW_SPEED_QUIET_MPH] = settings.lowSpeedQuietMph
-            prefs[Keys.QUIET_BELOW_SPEED_LIMIT] = settings.quietBelowSpeedLimit
-            prefs[Keys.SHOW_HEATMAP_LAYER] = settings.showHeatmapLayer
-            prefs[Keys.SHOW_SABRE_HEATMAP_LAYER] = settings.showSabreHeatmapLayer
-            prefs[Keys.SHOW_WEATHER_RADAR_LAYER] = settings.showWeatherRadarLayer
-            prefs[Keys.SHOW_AIRCRAFT_LAYER] = settings.showAircraftLayer
-            prefs[Keys.SHOW_TRAFFIC_LAYER] = settings.showTrafficLayer
-            prefs[Keys.SHOW_DRIVING_SESSION_PANEL] = settings.showDrivingSessionPanel
-            prefs[Keys.SILENT_LOW_LEVEL_ALERTS] = settings.silentLowLevelAlerts
-            prefs[Keys.SILENT_X_BAND_ALERTS] = settings.silentXBandAlerts
-            prefs[Keys.SILENT_K_BAND_ALERTS] = settings.silentKBandAlerts
-            prefs[Keys.ENABLED_POI_CATEGORIES] = settings.enabledPoiCategories.joinToString(",") { it.name }
-            prefs[Keys.AVOID_TOLLS] = settings.avoidTolls
-            prefs[Keys.AVOID_HIGHWAYS] = settings.avoidHighways
-            prefs[Keys.ALERT_TONES_ENABLED] = settings.alertTonesEnabled
-            prefs[Keys.GEIGER_TICKS_ENABLED] = settings.geigerTicksEnabled
-            prefs[Keys.BSM_FILTER_ENABLED] = settings.bsmFilterEnabled
-            prefs[Keys.BSM_SUPPRESSION_THRESHOLD] = settings.bsmSuppressionThreshold.coerceIn(1, 8)
-            prefs[Keys.ENABLED_BSM_MANUFACTURERS] = if (settings.enabledBsmManufacturers.isEmpty()) {
-                EMPTY_SET_SENTINEL
-            } else {
-                settings.enabledBsmManufacturers.joinToString(",") { it.name }
-            }
-            prefs[Keys.AUTO_R8_MODE_ENABLED] = settings.autoR8ModeEnabled
-            prefs[Keys.CITY_MAX_MPH] = settings.cityMaxMph
-            prefs[Keys.HIGHWAY_MIN_MPH] = settings.highwayMinMph
-            prefs[Keys.ADAPTIVE_POLLING_ENABLED] = settings.adaptivePollingEnabled
-            prefs[Keys.RISK_SCORE_ENABLED] = settings.riskScoreEnabled
-            prefs[Keys.AVERAGE_SPEED_ZONES_ENABLED] = settings.averageSpeedZonesEnabled
-            prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] = settings.speedAutoZoomEnabled
-            prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] = settings.speedThresholdSuppressionEnabled
-            prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] = settings.speedThresholdMarginPercent.coerceIn(-15, 25)
-            prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] = settings.xKAutoMuteDelaySec.coerceIn(0, 20)
-            prefs[Keys.KA_MRCD_OTHER_AUTO_MUTE_DELAY_SEC] = settings.kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
-            prefs[Keys.HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN] = settings.heatmapWeakSignalThresholdTen.coerceIn(1, 4)
-            prefs[Keys.SHOW_BREADCRUMBS_7DAY] = settings.showBreadcrumbs7Day
-            prefs[Keys.ARRIVAL_DEBRIEF_DURATION_SEC] = settings.arrivalDebriefDurationSec.coerceIn(0, 60)
-            prefs[Keys.TBT_HIGHWAY_ADVANCE_MILES] = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f)
-            prefs[Keys.TBT_SURFACE_ADVANCE_FEET] = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500)
-            prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] = settings.showAltitudeInStatusPill
-            prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] = settings.speedCameraAlertsEnabled
-            prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] = settings.redLightCameraAlertsEnabled
-            prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] = settings.muteAllAlertsUnderSpeedLimit
-            prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
-            prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
-            prefs[Keys.CLUSTER_TBT_MODE] = settings.clusterTbtMode.name
-            prefs[Keys.CLUSTER_TELEMETRY_MODE] = settings.clusterTelemetryMode.name
-            val lat = settings.lastValidGpsLat
-            val lng = settings.lastValidGpsLng
-            if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
-                prefs[Keys.LAST_VALID_GPS_LAT] = lat
-                prefs[Keys.LAST_VALID_GPS_LNG] = lng
-            }
-            val normalizedStripe = VehicleStripeStyle.normalizeForModel(
-                model = settings.vehicleAvatarModel,
-                stripe = settings.vehicleStripeStyle
-            )
-            prefs[Keys.VEHICLE_AVATAR_MODEL] = settings.vehicleAvatarModel.name
-            prefs[Keys.VEHICLE_PAINT_COLOR] = settings.vehiclePaintColor.name
-            prefs[Keys.VEHICLE_STRIPE_STYLE] = normalizedStripe.name
-            prefs[Keys.USE_METRIC_UNITS] = settings.useMetricUnits
-            prefs[Keys.TELEMETRY_SLOT_MODE] = settings.telemetrySlotMode.name
-            prefs[Keys.ACTIVE_TELEMETRY_GAUGE] = settings.activeTelemetryGauge.name
-            prefs[Keys.TELEMETRY_TRIP_MODE] = settings.telemetryTripMode.name
-            prefs[Keys.SHOW_TELEMETRY_GAUGE_ON_AUTO] = settings.showTelemetryGaugeOnAuto
-            prefs[Keys.G_FORCE_COMET_TAIL_SEC] = settings.gForceCometTailSeconds.coerceIn(
-                TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
-                TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
-            )
-            prefs[Keys.G_FORCE_CAL_LAT_OFFSET] = settings.gForceCalibrationLatOffset
-                .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
-            prefs[Keys.G_FORCE_CAL_LONG_OFFSET] = settings.gForceCalibrationLongOffset
-                .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
-            prefs[Keys.MIN_TRIP_DISTANCE_MILES] = settings.minTripDistanceMiles.coerceIn(
-                RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
-                RadarHudSettings.MAX_TRIP_DISTANCE_MILES
-            )
-            prefs[Keys.MIN_TRIP_DURATION_MINUTES] = settings.minTripDurationMinutes.coerceIn(
-                RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
-                RadarHudSettings.MAX_TRIP_DURATION_MINUTES
-            )
-            prefs[Keys.DIAGNOSTICS_UNLOCKED] = settings.diagnosticsUnlocked
+    private fun parseDriverModeProfilesFromPreferences(
+        prefs: Preferences,
+        liveSettings: RadarHudSettings = parseSettingsFromPreferences(prefs)
+    ): DriverModeProfilesState {
+        // Default existing installs upgrading from v34 (where ACTIVE_DRIVER_MODE is unset) to ENTHUSIAST
+        val activeMode = DriverMode.fromStorageName(prefs[Keys.ACTIVE_DRIVER_MODE])
+        val rawEnthusiastJson = prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON]
+        val rawStandardJson = prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON]
+
+        val enthusiastFallback = if (activeMode == DriverMode.ENTHUSIAST) {
+            liveSettings
+        } else {
+            DriverModeSilo.mergeProfileOntoGlobalState(RadarHudSettings(), liveSettings)
         }
+        val standardFallback = if (activeMode == DriverMode.STANDARD && rawStandardJson != null) {
+            liveSettings
+        } else {
+            DriverModeSilo.createDefaultStandardProfile(base = liveSettings)
+        }
+
+        val enthusiastDecoded = DriverModeSilo.mergeProfileOntoGlobalState(
+            profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawEnthusiastJson, enthusiastFallback),
+            currentGlobal = liveSettings
+        )
+        val standardDecoded = DriverModeSilo.mergeProfileOntoGlobalState(
+            profileSnapshot = DriverModeSilo.decodeProfileSnapshot(rawStandardJson, standardFallback),
+            currentGlobal = liveSettings
+        )
+
+        return when (activeMode) {
+            DriverMode.ENTHUSIAST -> DriverModeProfilesState(
+                activeMode = DriverMode.ENTHUSIAST,
+                enthusiastProfile = liveSettings,
+                standardProfile = standardDecoded
+            )
+            DriverMode.STANDARD -> DriverModeProfilesState(
+                activeMode = DriverMode.STANDARD,
+                enthusiastProfile = enthusiastDecoded,
+                standardProfile = liveSettings
+            )
+        }
+    }
+
+    val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data.map { prefs ->
+        val liveSettings = parseSettingsFromPreferences(prefs)
+        val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
+        RadarAppState.updateDriverModeState(state)
+        state
+    }
+
+    val settingsFlow: Flow<RadarHudSettings> = context.radarSettingsDataStore.data.map { prefs ->
+        val liveSettings = parseSettingsFromPreferences(prefs)
+        val modeState = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
+        RadarAppState.updateDriverModeState(modeState)
+        liveSettings
+    }
+
+    private fun writeSettingsToPreferences(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        settings: RadarHudSettings
+    ) {
+        prefs[Keys.APP_THEME_MODE] = settings.appThemeMode.name
+        prefs[Keys.ALERT_THRESHOLD_MILES] = settings.alertThresholdMiles
+        prefs[Keys.CORRIDOR_WIDTH_METERS] = settings.corridorWidthMeters
+        prefs[Keys.LOOKAHEAD_MILES] = settings.lookaheadMiles
+        prefs[Keys.SABRE_POLL_SEC] = settings.sabrePollingIntervalSec
+        prefs[Keys.TTS_ENABLED] = settings.ttsEnabled
+        prefs[Keys.AUDIO_DUCKING] = settings.audioDuckingEnabled
+        prefs[Keys.PREFERRED_R8_ADDRESS] = settings.preferredR8Address
+        prefs[Keys.MAP_STYLE_MODE] = settings.mapStyleMode.name
+        prefs[Keys.MAP_VIEW_THEME] = settings.mapViewTheme.name
+        prefs[Keys.MAP_HEADING_UP] = settings.mapHeadingUp
+        prefs[Keys.AUTO_AI_R8_THREAT_SUMMARY] = settings.autoAiR8ThreatSummary
+        prefs[Keys.AUTO_LOCKOUTS_ENABLED] = settings.autoLockoutsEnabled
+        prefs[Keys.AUTO_LOCKOUT_PASS_COUNT] = settings.autoLockoutPassCount.coerceIn(2, 8)
+        prefs[Keys.LOW_SPEED_QUIET_MPH] = settings.lowSpeedQuietMph
+        prefs[Keys.QUIET_BELOW_SPEED_LIMIT] = settings.quietBelowSpeedLimit
+        prefs[Keys.SHOW_HEATMAP_LAYER] = settings.showHeatmapLayer
+        prefs[Keys.SHOW_SABRE_HEATMAP_LAYER] = settings.showSabreHeatmapLayer
+        prefs[Keys.SHOW_WEATHER_RADAR_LAYER] = settings.showWeatherRadarLayer
+        prefs[Keys.SHOW_AIRCRAFT_LAYER] = settings.showAircraftLayer
+        prefs[Keys.SHOW_TRAFFIC_LAYER] = settings.showTrafficLayer
+        prefs[Keys.SHOW_DRIVING_SESSION_PANEL] = settings.showDrivingSessionPanel
+        prefs[Keys.SILENT_LOW_LEVEL_ALERTS] = settings.silentLowLevelAlerts
+        prefs[Keys.SILENT_X_BAND_ALERTS] = settings.silentXBandAlerts
+        prefs[Keys.SILENT_K_BAND_ALERTS] = settings.silentKBandAlerts
+        prefs[Keys.ENABLED_POI_CATEGORIES] = settings.enabledPoiCategories.joinToString(",") { it.name }
+        prefs[Keys.AVOID_TOLLS] = settings.avoidTolls
+        prefs[Keys.AVOID_HIGHWAYS] = settings.avoidHighways
+        prefs[Keys.ALERT_TONES_ENABLED] = settings.alertTonesEnabled
+        prefs[Keys.GEIGER_TICKS_ENABLED] = settings.geigerTicksEnabled
+        prefs[Keys.BSM_FILTER_ENABLED] = settings.bsmFilterEnabled
+        prefs[Keys.BSM_SUPPRESSION_THRESHOLD] = settings.bsmSuppressionThreshold.coerceIn(1, 8)
+        prefs[Keys.ENABLED_BSM_MANUFACTURERS] = if (settings.enabledBsmManufacturers.isEmpty()) {
+            EMPTY_SET_SENTINEL
+        } else {
+            settings.enabledBsmManufacturers.joinToString(",") { it.name }
+        }
+        prefs[Keys.AUTO_R8_MODE_ENABLED] = settings.autoR8ModeEnabled
+        prefs[Keys.CITY_MAX_MPH] = settings.cityMaxMph
+        prefs[Keys.HIGHWAY_MIN_MPH] = settings.highwayMinMph
+        prefs[Keys.ADAPTIVE_POLLING_ENABLED] = settings.adaptivePollingEnabled
+        prefs[Keys.RISK_SCORE_ENABLED] = settings.riskScoreEnabled
+        prefs[Keys.AVERAGE_SPEED_ZONES_ENABLED] = settings.averageSpeedZonesEnabled
+        prefs[Keys.SPEED_AUTO_ZOOM_ENABLED] = settings.speedAutoZoomEnabled
+        prefs[Keys.SPEED_THRESHOLD_SUPPRESSION_ENABLED] = settings.speedThresholdSuppressionEnabled
+        prefs[Keys.SPEED_THRESHOLD_MARGIN_PERCENT] = settings.speedThresholdMarginPercent.coerceIn(-15, 25)
+        prefs[Keys.XK_AUTO_MUTE_DELAY_SEC] = settings.xKAutoMuteDelaySec.coerceIn(0, 20)
+        prefs[Keys.KA_MRCD_OTHER_AUTO_MUTE_DELAY_SEC] = settings.kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
+        prefs[Keys.HEATMAP_WEAK_SIGNAL_THRESHOLD_TEN] = settings.heatmapWeakSignalThresholdTen.coerceIn(1, 4)
+        prefs[Keys.SHOW_BREADCRUMBS_7DAY] = settings.showBreadcrumbs7Day
+        prefs[Keys.ARRIVAL_DEBRIEF_DURATION_SEC] = settings.arrivalDebriefDurationSec.coerceIn(0, 60)
+        prefs[Keys.TBT_HIGHWAY_ADVANCE_MILES] = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f)
+        prefs[Keys.TBT_SURFACE_ADVANCE_FEET] = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500)
+        prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] = settings.showAltitudeInStatusPill
+        prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] = settings.speedCameraAlertsEnabled
+        prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] = settings.redLightCameraAlertsEnabled
+        prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] = settings.muteAllAlertsUnderSpeedLimit
+        prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
+        prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
+        prefs[Keys.CLUSTER_TBT_MODE] = settings.clusterTbtMode.name
+        prefs[Keys.CLUSTER_TELEMETRY_MODE] = settings.clusterTelemetryMode.name
+        val lat = settings.lastValidGpsLat
+        val lng = settings.lastValidGpsLng
+        if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
+            prefs[Keys.LAST_VALID_GPS_LAT] = lat
+            prefs[Keys.LAST_VALID_GPS_LNG] = lng
+        }
+        val normalizedStripe = VehicleStripeStyle.normalizeForModel(
+            model = settings.vehicleAvatarModel,
+            stripe = settings.vehicleStripeStyle
+        )
+        prefs[Keys.VEHICLE_AVATAR_MODEL] = settings.vehicleAvatarModel.name
+        prefs[Keys.VEHICLE_PAINT_COLOR] = settings.vehiclePaintColor.name
+        prefs[Keys.VEHICLE_STRIPE_STYLE] = normalizedStripe.name
+        prefs[Keys.USE_METRIC_UNITS] = settings.useMetricUnits
+        prefs[Keys.TELEMETRY_SLOT_MODE] = settings.telemetrySlotMode.name
+        prefs[Keys.ACTIVE_TELEMETRY_GAUGE] = settings.activeTelemetryGauge.name
+        prefs[Keys.TELEMETRY_TRIP_MODE] = settings.telemetryTripMode.name
+        prefs[Keys.SHOW_TELEMETRY_GAUGE_ON_AUTO] = settings.showTelemetryGaugeOnAuto
+        prefs[Keys.G_FORCE_COMET_TAIL_SEC] = settings.gForceCometTailSeconds.coerceIn(
+            TelemetryGaugeState.MIN_COMET_TAIL_SECONDS,
+            TelemetryGaugeState.MAX_COMET_TAIL_SECONDS
+        )
+        prefs[Keys.G_FORCE_CAL_LAT_OFFSET] = settings.gForceCalibrationLatOffset
+            .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+        prefs[Keys.G_FORCE_CAL_LONG_OFFSET] = settings.gForceCalibrationLongOffset
+            .takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0
+        prefs[Keys.MIN_TRIP_DISTANCE_MILES] = settings.minTripDistanceMiles.coerceIn(
+            RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+            RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+        )
+        prefs[Keys.MIN_TRIP_DURATION_MINUTES] = settings.minTripDurationMinutes.coerceIn(
+            RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+            RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+        )
+        prefs[Keys.DIAGNOSTICS_UNLOCKED] = settings.diagnosticsUnlocked
+    }
+
+    suspend fun saveSettings(settings: RadarHudSettings) {
         val normalizedSettings = settings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = settings.vehicleAvatarModel,
                 stripe = settings.vehicleStripeStyle
             )
         )
+        var updatedModeState: DriverModeProfilesState? = null
+        context.radarSettingsDataStore.edit { prefs ->
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            writeSettingsToPreferences(prefs, normalizedSettings)
+            val activeMode = currentModeState.activeMode
+            prefs[Keys.ACTIVE_DRIVER_MODE] = activeMode.name
+            val nextModeState = DriverModeSilo.recordSettingsEdit(
+                currentState = currentModeState,
+                updatedSettings = normalizedSettings
+            )
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] =
+                DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] =
+                DriverModeSilo.encodeProfileSnapshot(nextModeState.standardProfile)
+            updatedModeState = nextModeState
+        }
+        updatedModeState?.let { RadarAppState.updateDriverModeState(it) }
         RadarAppState.updateSettings(normalizedSettings)
+    }
+
+    suspend fun getDriverModeState(): DriverModeProfilesState {
+        return driverModeStateFlow.first()
+    }
+
+    /**
+     * Atomically switches between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD],
+     * snapshotting the outgoing mode's settings and restoring the incoming mode's profile
+     * without wiping hidden Enthusiast settings.
+     */
+    suspend fun switchDriverMode(targetMode: DriverMode): RadarHudSettings {
+        var appliedSettings = RadarAppState.settings.value
+        var appliedModeState = RadarAppState.driverModeProfiles.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val currentLive = parseSettingsFromPreferences(prefs)
+            val currentModeState = parseDriverModeProfilesFromPreferences(prefs, currentLive)
+            val (nextModeState, targetSettings) = DriverModeSilo.applyModeSwitch(
+                currentState = currentModeState,
+                currentLiveSettings = currentLive,
+                targetMode = targetMode
+            )
+            val normalizedTarget = targetSettings.copy(
+                vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
+                    model = targetSettings.vehicleAvatarModel,
+                    stripe = targetSettings.vehicleStripeStyle
+                )
+            )
+            writeSettingsToPreferences(prefs, normalizedTarget)
+            prefs[Keys.ACTIVE_DRIVER_MODE] = targetMode.name
+            prefs[Keys.ENTHUSIAST_PROFILE_SNAPSHOT_JSON] =
+                DriverModeSilo.encodeProfileSnapshot(nextModeState.enthusiastProfile)
+            prefs[Keys.STANDARD_PROFILE_SNAPSHOT_JSON] =
+                DriverModeSilo.encodeProfileSnapshot(nextModeState.standardProfile)
+            appliedSettings = normalizedTarget
+            appliedModeState = nextModeState
+        }
+        RadarAppState.updateDriverModeState(appliedModeState)
+        RadarAppState.updateSettings(appliedSettings)
+        return appliedSettings
     }
 
     suspend fun getVehicleProfiles(): Map<String, VehicleProfile> {

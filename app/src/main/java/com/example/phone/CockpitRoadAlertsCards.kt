@@ -854,6 +854,7 @@ internal fun ClearRoadEmptyState(filterMode: FilterMode) {
 internal fun UnifiedPriorityThreatCard(
     state: ActiveThreatUiState,
     onTapPrimaryThreat: () -> Unit,
+    driverMode: com.example.state.DriverMode = com.example.state.DriverMode.ENTHUSIAST,
     modifier: Modifier = Modifier
 ) {
     val primary = state.primaryThreat ?: return
@@ -1075,7 +1076,7 @@ internal fun UnifiedPriorityThreatCard(
             }
 
             Text(
-                text = primary.primaryHeader,
+                text = com.example.state.DriverModeSilo.formatThreatHeaderForMode(driverMode, primary),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -1084,7 +1085,7 @@ internal fun UnifiedPriorityThreatCard(
             )
 
             Text(
-                text = primary.contextSubtitle,
+                text = com.example.state.DriverModeSilo.formatThreatSubtitleForMode(driverMode, primary),
                 style = MaterialTheme.typography.bodySmall,
                 color = tc.textSecondary,
                 maxLines = 1,

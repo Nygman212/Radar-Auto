@@ -16,6 +16,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatUiState
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.SabreAlertType
@@ -354,7 +356,8 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
      */
     fun updateThreat(
         state: ActiveThreatUiState,
-        isNight: Boolean
+        isNight: Boolean,
+        driverMode: DriverMode = DriverMode.ENTHUSIAST
     ) {
         val primary = state.primaryThreat ?: return
         lastMutedSeconds = primary.mutedRemainingSeconds.coerceAtLeast(0)
@@ -424,11 +427,13 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (signalBarStripView.visibility != View.GONE) signalBarStripView.visibility = View.GONE
         }
 
-        if (titleView.text != primary.primaryHeader) {
-            titleView.text = primary.primaryHeader
+        val formattedHeader = DriverModeSilo.formatThreatHeaderForMode(driverMode, primary)
+        val formattedSubtitle = DriverModeSilo.formatThreatSubtitleForMode(driverMode, primary)
+        if (titleView.text != formattedHeader) {
+            titleView.text = formattedHeader
         }
-        if (subtitleView.text != primary.contextSubtitle) {
-            subtitleView.text = primary.contextSubtitle
+        if (subtitleView.text != formattedSubtitle) {
+            subtitleView.text = formattedSubtitle
         }
 
         lastIsCorrelatedThreat = primary.isCorrelatedThreat
@@ -441,9 +446,9 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 append(ioBadgeLabel)
             }
             append(", ")
-            append(primary.primaryHeader)
+            append(formattedHeader)
             append(", ")
-            append(primary.contextSubtitle)
+            append(formattedSubtitle)
             if (extraCount > 0) {
                 append(", plus ")
                 append(extraCount)
@@ -469,7 +474,8 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     fun updateBanner(
         banner: ThreatBanner,
         isNight: Boolean,
-        mutedRemainingSeconds: Int = 0
+        mutedRemainingSeconds: Int = 0,
+        driverMode: DriverMode = DriverMode.ENTHUSIAST
     ) {
         val category = when {
             banner.isRadar -> ActiveThreatCategory.RADAR
@@ -540,7 +546,8 @@ class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 additionalThreatsCount = banner.queuedAlertsCount.coerceAtLeast(0),
                 hasActiveRadarLock = banner.isRadar
             ),
-            isNight = isNight
+            isNight = isNight,
+            driverMode = driverMode
         )
     }
 

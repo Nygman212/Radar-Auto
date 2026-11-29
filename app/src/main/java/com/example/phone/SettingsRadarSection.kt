@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
@@ -37,6 +38,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.state.DriverModeSilo
+import com.example.state.DriverModeUiPolicy
+import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
@@ -49,7 +53,8 @@ import kotlin.math.roundToInt
 @Composable
 internal fun SettingsAutoLockoutsSection(
     viewModel: RadarHudViewModel,
-    settings: RadarHudSettings
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
     val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
@@ -72,53 +77,84 @@ internal fun SettingsAutoLockoutsSection(
             title = "GPS + Frequency Auto-Lockouts",
             subtitle = "Mute repeat stationary K/X false sources (never Ka/Laser)",
             checked = settings.autoLockoutsEnabled,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(autoLockoutsEnabled = it)) }
+            onCheckedChange = { viewModel.saveSettings(settings.copy(autoLockoutsEnabled = it)) },
+            testTag = "toggle_auto_lockouts"
         )
-        SliderSettingRow(
-            title = stringResource(R.string.auto_lockout_pass_count_title),
-            value = settings.autoLockoutPassCount.coerceIn(2, 8).toFloat(),
-            valueRange = 2f..8f,
-            steps = 5,
-            valueFormatter = { "${it.roundToInt()} passes" },
-            onValueCommitted = {
-                viewModel.saveSettings(
-                    settings.copy(autoLockoutPassCount = it.roundToInt().coerceIn(2, 8))
-                )
-            },
-            testTag = "slider_auto_lockout_pass_count"
-        )
-        Text(
-            text = stringResource(R.string.auto_lockout_pass_count_caption),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary
-        )
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        SliderSettingRow(
-            title = "Low-Speed Quiet Ride (K/X)",
-            value = settings.lowSpeedQuietMph.toFloat(),
-            valueRange = 0f..45f,
-            valueFormatter = { v ->
-                val mph = v.roundToInt()
-                if (mph == 0) "Off" else "< $mph mph"
-            },
-            onValueCommitted = {
-                viewModel.saveSettings(settings.copy(lowSpeedQuietMph = it.roundToInt()))
-            }
-        )
+        if (uiPolicy.showFullBsmManufacturerDrawerAndLockoutSliders) {
+            SliderSettingRow(
+                title = stringResource(R.string.auto_lockout_pass_count_title),
+                value = settings.autoLockoutPassCount.coerceIn(2, 8).toFloat(),
+                valueRange = 2f..8f,
+                steps = 5,
+                valueFormatter = { "${it.roundToInt()} passes" },
+                onValueCommitted = {
+                    viewModel.saveSettings(
+                        settings.copy(autoLockoutPassCount = it.roundToInt().coerceIn(2, 8))
+                    )
+                },
+                testTag = "slider_auto_lockout_pass_count"
+            )
+            Text(
+                text = stringResource(R.string.auto_lockout_pass_count_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SliderSettingRow(
+                title = "Low-Speed Quiet Ride (K/X)",
+                value = settings.lowSpeedQuietMph.toFloat(),
+                valueRange = 0f..45f,
+                valueFormatter = { v ->
+                    val mph = v.roundToInt()
+                    if (mph == 0) "Off" else "< $mph mph"
+                },
+                onValueCommitted = {
+                    viewModel.saveSettings(settings.copy(lowSpeedQuietMph = it.roundToInt()))
+                },
+                testTag = "slider_low_speed_quiet"
+            )
+        } else {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            ToggleSettingRow(
+                icon = Icons.Default.Speed,
+                title = stringResource(R.string.settings_standard_low_speed_quiet_title),
+                subtitle = stringResource(R.string.settings_standard_low_speed_quiet_subtitle),
+                checked = DriverModeSilo.isSimplifiedLowSpeedQuietEnabled(settings),
+                onCheckedChange = { enabled ->
+                    viewModel.saveSettings(DriverModeSilo.applySimplifiedLowSpeedQuietToggle(settings, enabled))
+                },
+                testTag = "toggle_simplified_low_speed_quiet"
+            )
+        }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.Speed,
             title = "Quiet Below Speed Limit (K/X)",
             subtitle = "Suppress K/X at/under limit; exceeding limit overrides Low-Speed Quiet Ride",
             checked = settings.quietBelowSpeedLimit,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(quietBelowSpeedLimit = it)) }
+            onCheckedChange = { viewModel.saveSettings(settings.copy(quietBelowSpeedLimit = it)) },
+            testTag = "toggle_quiet_below_speed_limit"
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        SettingsBsmFilterDrawer(
-            settings = settings,
-            currentSpeedMph = currentSpeedMph,
-            onSaveSettings = { viewModel.saveSettings(it) }
-        )
+        if (uiPolicy.showFullBsmManufacturerDrawerAndLockoutSliders) {
+            SettingsBsmFilterDrawer(
+                settings = settings,
+                currentSpeedMph = currentSpeedMph,
+                onSaveSettings = { viewModel.saveSettings(it) }
+            )
+        } else {
+            ToggleSettingRow(
+                icon = Icons.Default.Shield,
+                title = stringResource(R.string.settings_standard_bsm_title),
+                subtitle = stringResource(R.string.settings_standard_bsm_subtitle),
+                checked = settings.bsmFilterEnabled,
+                onCheckedChange = { enabled ->
+                    viewModel.saveSettings(settings.copy(bsmFilterEnabled = enabled))
+                },
+                testTag = "toggle_bsm_filter"
+            )
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        }
         ToggleSettingRow(
             icon = Icons.Default.CameraAlt,
             title = stringResource(R.string.speed_camera_alerts_title),
@@ -144,7 +180,7 @@ internal fun SettingsAutoLockoutsSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(autoR8ModeEnabled = it)) },
             testTag = "toggle_auto_r8_mode"
         )
-        if (settings.autoR8ModeEnabled) {
+        if (uiPolicy.showFullBsmManufacturerDrawerAndLockoutSliders && settings.autoR8ModeEnabled) {
             SliderSettingRow(
                 title = "City Mode Max Speed",
                 value = settings.cityMaxMph.toFloat(),
@@ -154,7 +190,8 @@ internal fun SettingsAutoLockoutsSection(
                     val cityMax = v.roundToInt()
                     val hwyMin = settings.highwayMinMph.coerceAtLeast(cityMax + 10)
                     viewModel.saveSettings(settings.copy(cityMaxMph = cityMax, highwayMinMph = hwyMin))
-                }
+                },
+                testTag = "slider_r8_city_max_speed"
             )
             SliderSettingRow(
                 title = "Highway Mode Min Speed",
@@ -164,7 +201,8 @@ internal fun SettingsAutoLockoutsSection(
                 onValueCommitted = { v ->
                     val hwyMin = v.roundToInt().coerceAtLeast(settings.cityMaxMph + 10)
                     viewModel.saveSettings(settings.copy(highwayMinMph = hwyMin))
-                }
+                },
+                testTag = "slider_r8_highway_min_speed"
             )
         }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
@@ -322,7 +360,8 @@ internal fun SettingsAutoLockoutsSection(
 @Composable
 internal fun SettingsSmartProtectionSection(
     viewModel: RadarHudViewModel,
-    settings: RadarHudSettings
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
     val pollingMode by viewModel.pollingModeState.collectAsStateWithLifecycle()
@@ -368,76 +407,78 @@ internal fun SettingsSmartProtectionSection(
             testTag = "toggle_adaptive_polling"
         )
 
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        if (uiPolicy.showMicroTripSlidersAndSimulators) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        Text(
-            text = stringResource(R.string.settings_micro_trip_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = colors.textPrimary,
-            modifier = Modifier.testTag("settings_micro_trip_header")
-        )
-        Text(
-            text = stringResource(R.string.settings_micro_trip_caption),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary
-        )
-        SliderSettingRow(
-            title = stringResource(R.string.settings_min_trip_distance_title),
-            value = minDistMiles,
-            valueRange = RadarHudSettings.MIN_TRIP_DISTANCE_MILES..RadarHudSettings.MAX_TRIP_DISTANCE_MILES,
-            steps = 38,
-            valueFormatter = { miles ->
-                val snapped = (miles * 20f).roundToInt() / 20f
-                if (settings.useMetricUnits) {
-                    String.format(Locale.US, "%.2f km", snapped * 1.609344)
-                } else {
-                    String.format(Locale.US, "%.2f mi", snapped)
-                }
-            },
-            onValueCommitted = { raw ->
-                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(
-                    RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
-                    RadarHudSettings.MAX_TRIP_DISTANCE_MILES
-                )
-                viewModel.saveSettings(settings.copy(minTripDistanceMiles = snapped))
-            },
-            testTag = "slider_min_trip_distance"
-        )
-        SliderSettingRow(
-            title = stringResource(R.string.settings_min_trip_duration_title),
-            value = minDurMinutes.toFloat(),
-            valueRange = RadarHudSettings.MIN_TRIP_DURATION_MINUTES.toFloat()..RadarHudSettings.MAX_TRIP_DURATION_MINUTES.toFloat(),
-            steps = RadarHudSettings.MAX_TRIP_DURATION_MINUTES - RadarHudSettings.MIN_TRIP_DURATION_MINUTES - 1,
-            valueFormatter = { v ->
-                val mins = v.roundToInt()
-                if (mins <= 0) "Off" else "$mins min"
-            },
-            onValueCommitted = { raw ->
-                val mins = raw.roundToInt().coerceIn(
-                    RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
-                    RadarHudSettings.MAX_TRIP_DURATION_MINUTES
-                )
-                viewModel.saveSettings(settings.copy(minTripDurationMinutes = mins))
-            },
-            testTag = "slider_min_trip_duration"
-        )
-
-        Spacer(modifier = Modifier.height(4.dp))
-        FilledTonalButton(
-            onClick = { viewModel.toggleAverageSpeedZoneSimulator() },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .testTag("simulate_avg_speed_zone_button")
-        ) {
-            Icon(Icons.Default.Speed, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
             Text(
-                stringResource(
-                    if (avgZone.active && avgZone.isSimulated) R.string.stop_avg_speed_zone_sim
-                    else R.string.simulate_avg_speed_zone
-                )
+                text = stringResource(R.string.settings_micro_trip_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.textPrimary,
+                modifier = Modifier.testTag("settings_micro_trip_header")
             )
+            Text(
+                text = stringResource(R.string.settings_micro_trip_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+            SliderSettingRow(
+                title = stringResource(R.string.settings_min_trip_distance_title),
+                value = minDistMiles,
+                valueRange = RadarHudSettings.MIN_TRIP_DISTANCE_MILES..RadarHudSettings.MAX_TRIP_DISTANCE_MILES,
+                steps = 38,
+                valueFormatter = { miles ->
+                    val snapped = (miles * 20f).roundToInt() / 20f
+                    if (settings.useMetricUnits) {
+                        String.format(Locale.US, "%.2f km", snapped * 1.609344)
+                    } else {
+                        String.format(Locale.US, "%.2f mi", snapped)
+                    }
+                },
+                onValueCommitted = { raw ->
+                    val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(
+                        RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
+                        RadarHudSettings.MAX_TRIP_DISTANCE_MILES
+                    )
+                    viewModel.saveSettings(settings.copy(minTripDistanceMiles = snapped))
+                },
+                testTag = "slider_min_trip_distance"
+            )
+            SliderSettingRow(
+                title = stringResource(R.string.settings_min_trip_duration_title),
+                value = minDurMinutes.toFloat(),
+                valueRange = RadarHudSettings.MIN_TRIP_DURATION_MINUTES.toFloat()..RadarHudSettings.MAX_TRIP_DURATION_MINUTES.toFloat(),
+                steps = RadarHudSettings.MAX_TRIP_DURATION_MINUTES - RadarHudSettings.MIN_TRIP_DURATION_MINUTES - 1,
+                valueFormatter = { v ->
+                    val mins = v.roundToInt()
+                    if (mins <= 0) "Off" else "$mins min"
+                },
+                onValueCommitted = { raw ->
+                    val mins = raw.roundToInt().coerceIn(
+                        RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
+                        RadarHudSettings.MAX_TRIP_DURATION_MINUTES
+                    )
+                    viewModel.saveSettings(settings.copy(minTripDurationMinutes = mins))
+                },
+                testTag = "slider_min_trip_duration"
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+            FilledTonalButton(
+                onClick = { viewModel.toggleAverageSpeedZoneSimulator() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("simulate_avg_speed_zone_button")
+            ) {
+                Icon(Icons.Default.Speed, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    stringResource(
+                        if (avgZone.active && avgZone.isSimulated) R.string.stop_avg_speed_zone_sim
+                        else R.string.simulate_avg_speed_zone
+                    )
+                )
+            }
         }
     }
 }

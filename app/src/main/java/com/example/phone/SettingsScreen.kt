@@ -25,21 +25,31 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,8 +68,11 @@ import com.example.R
 import com.example.overlays.MachEVehicleDrawable
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.ClusterTelemetryMode
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
 import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.MysteryAnimationFrame
+import com.example.state.RadarAppState
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
@@ -85,11 +98,31 @@ fun SettingsScreen(
 ) {
     val colors = RadarTheme.colors
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
+    val uiPolicy = remember(driverMode) { DriverModeSilo.uiPolicyFor(driverMode) }
+    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val vehicleProfilesMap by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
     val unidenConnectionState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val ambientWeather by viewModel.ambientWeather.collectAsStateWithLifecycle()
+
+    val isMovingAboveLockSpeed = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
+    val isDriverModeMotionLocked = isMovingAboveLockSpeed && !passengerOverrideConfirmed
+    var pendingDriverModeTarget by rememberSaveable { mutableStateOf<DriverMode?>(null) }
+    var showPassengerConfirmDialog by rememberSaveable { mutableStateOf(false) }
+
+    val handleRequestDriverModeChange: (DriverMode) -> Unit = { targetMode ->
+        if (targetMode != driverMode) {
+            if (isDriverModeMotionLocked) {
+                pendingDriverModeTarget = targetMode
+                showPassengerConfirmDialog = true
+            } else {
+                viewModel.setDriverMode(targetMode)
+            }
+        }
+    }
 
     val vehicleContextSummary = remember(
         activeVehicleProfile,
@@ -123,18 +156,39 @@ fun SettingsScreen(
             )
         }
 
+        // 0b. Motion-gated Enthusiast / Standard Driver Mode Selector Card anchored directly below active-vehicle card
+        item(key = "driver_mode_selector_card", contentType = "driver_mode") {
+            SettingsDriverModeSelectorCard(
+                activeMode = driverMode,
+                isMotionLocked = isDriverModeMotionLocked,
+                isMovingAboveLockSpeed = isMovingAboveLockSpeed,
+                passengerOverrideConfirmed = passengerOverrideConfirmed,
+                onSelectMode = handleRequestDriverModeChange,
+                onRequestPassengerConfirm = {
+                    pendingDriverModeTarget = null
+                    showPassengerConfirmDialog = true
+                },
+                onRelockPassengerMode = { viewModel.clearPassengerOverride() }
+            )
+        }
+
         // 1. Always-visible Appearance & Cockpit Display card
         item(key = "appearance_card", contentType = "appearance") {
             SettingsAppearanceCard(
                 viewModel = viewModel,
                 settings = settings,
+                uiPolicy = uiPolicy,
                 onSaveSettings = { viewModel.saveSettings(it) }
             )
         }
 
         // 2. Map Style & Overlays (Collapsible)
         item(key = "section_map_style", contentType = "collapsible") {
-            SettingsMapStyleSection(viewModel = viewModel, settings = settings)
+            SettingsMapStyleSection(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
         }
 
         // 2b. 21-Day Map Tile Cache Storage & API Savings
@@ -146,22 +200,38 @@ fun SettingsScreen(
     val radarAudioAndSystemItems: LazyListScope.() -> Unit = {
         // 3. Audio, Voice & Alerts (Collapsible; collects speedLimitMph locally)
         item(key = "section_audio_voice", contentType = "collapsible") {
-            SettingsAudioVoiceSection(viewModel = viewModel, settings = settings)
+            SettingsAudioVoiceSection(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
         }
 
         // 4. Driving & Corridor Filters (Collapsible)
         item(key = "section_corridor_filters", contentType = "collapsible") {
-            SettingsCorridorFiltersSection(viewModel = viewModel, settings = settings)
+            SettingsCorridorFiltersSection(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
         }
 
         // 5. Auto-Lockouts & Quiet Ride (Collapsible; collects lockoutRules locally)
         item(key = "section_lockouts", contentType = "collapsible") {
-            SettingsAutoLockoutsSection(viewModel = viewModel, settings = settings)
+            SettingsAutoLockoutsSection(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
         }
 
         // 5b. Smart Protection & Power (Collapsible; collects pollingMode/avgZone locally)
         item(key = "section_smart_protection", contentType = "collapsible") {
-            SettingsSmartProtectionSection(viewModel = viewModel, settings = settings)
+            SettingsSmartProtectionSection(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
         }
 
         // 6. Compact System & API Health Status Row (taps through to Diagnostics only when unlocked)
@@ -252,6 +322,24 @@ fun SettingsScreen(
             primaryAppearanceAndMapItems()
             radarAudioAndSystemItems()
         }
+    }
+
+    if (showPassengerConfirmDialog) {
+        GaragePassengerConfirmDialog(
+            onConfirmPassenger = {
+                viewModel.confirmPassengerOverride()
+                val deferredTarget = pendingDriverModeTarget
+                pendingDriverModeTarget = null
+                showPassengerConfirmDialog = false
+                if (deferredTarget != null && deferredTarget != driverMode) {
+                    viewModel.setDriverMode(deferredTarget)
+                }
+            },
+            onDismiss = {
+                pendingDriverModeTarget = null
+                showPassengerConfirmDialog = false
+            }
+        )
     }
 }
 
@@ -541,6 +629,262 @@ internal fun SettingsActiveVehicleSummaryCard(
                 containerColor = colors.accentContainer,
                 contentColor = colors.onAccentContainer,
                 modifier = Modifier.testTag("settings_vehicle_context_cluster_pill")
+            )
+        }
+    }
+}
+
+/**
+ * Motion-gated Driver Mode selector card placed directly below [SettingsActiveVehicleSummaryCard].
+ *
+ * Allows switching between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD] while preserving
+ * separate profile snapshots (`enthusiastProfile` and `standardProfile`), gated behind the
+ * existing `> 5 mph` `"I'm a Passenger"` confirmation safeguard when the vehicle is in motion.
+ */
+@Composable
+internal fun SettingsDriverModeSelectorCard(
+    activeMode: DriverMode,
+    isMotionLocked: Boolean,
+    isMovingAboveLockSpeed: Boolean,
+    passengerOverrideConfirmed: Boolean,
+    onSelectMode: (DriverMode) -> Unit,
+    onRequestPassengerConfirm: () -> Unit,
+    onRelockPassengerMode: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val activeSubtitle = when (activeMode) {
+        DriverMode.ENTHUSIAST -> stringResource(R.string.settings_driver_mode_enthusiast_subtitle)
+        DriverMode.STANDARD -> stringResource(R.string.settings_driver_mode_standard_subtitle)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.outline),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("settings_driver_mode_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_driver_mode_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary
+                    )
+                }
+
+                SolidStatusBadge(
+                    text = activeMode.label,
+                    containerColor = if (activeMode == DriverMode.ENTHUSIAST) {
+                        colors.accentContainer
+                    } else {
+                        colors.successBg
+                    },
+                    contentColor = if (activeMode == DriverMode.ENTHUSIAST) {
+                        colors.onAccentContainer
+                    } else {
+                        colors.onSuccess
+                    },
+                    modifier = Modifier.testTag("settings_driver_mode_active_badge")
+                )
+            }
+
+            Text(
+                text = activeSubtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("settings_driver_mode_active_subtitle")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                DriverModeOptionButton(
+                    mode = DriverMode.ENTHUSIAST,
+                    selected = activeMode == DriverMode.ENTHUSIAST,
+                    isMotionLocked = isMotionLocked,
+                    icon = Icons.Default.Speed,
+                    onClick = { onSelectMode(DriverMode.ENTHUSIAST) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_driver_mode_enthusiast")
+                )
+
+                DriverModeOptionButton(
+                    mode = DriverMode.STANDARD,
+                    selected = activeMode == DriverMode.STANDARD,
+                    isMotionLocked = isMotionLocked,
+                    icon = Icons.Default.DirectionsCar,
+                    onClick = { onSelectMode(DriverMode.STANDARD) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_driver_mode_standard")
+                )
+            }
+
+            if (isMovingAboveLockSpeed) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isMotionLocked) {
+                        colors.warningAccent.copy(alpha = 0.14f)
+                    } else {
+                        colors.successAccent.copy(alpha = 0.14f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isMotionLocked) colors.warningAccent else colors.successAccent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_driver_mode_motion_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = if (isMotionLocked) colors.warningAccent else colors.successAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isMotionLocked) {
+                                    stringResource(R.string.settings_driver_mode_motion_locked)
+                                } else {
+                                    stringResource(R.string.settings_driver_mode_passenger_override_active)
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary
+                            )
+                        }
+
+                        if (isMotionLocked) {
+                            TextButton(
+                                onClick = onRequestPassengerConfirm,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_driver_mode_passenger_button")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.garage_passenger_confirm_button),
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.warningAccent
+                                )
+                            }
+                        } else if (passengerOverrideConfirmed) {
+                            TextButton(
+                                onClick = onRelockPassengerMode,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_driver_mode_relock_button")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.garage_passenger_relock_button),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.successAccent
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DriverModeOptionButton(
+    mode: DriverMode,
+    selected: Boolean,
+    isMotionLocked: Boolean,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    if (selected) {
+        FilledTonalButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer
+            ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = modifier.heightIn(min = 48.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = mode.label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, colors.outline),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = colors.textPrimary
+            ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = modifier.heightIn(min = 48.dp)
+        ) {
+            Icon(
+                imageVector = if (isMotionLocked) Icons.Default.Lock else icon,
+                contentDescription = null,
+                tint = if (isMotionLocked) colors.warningAccent else colors.textSecondary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = mode.label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

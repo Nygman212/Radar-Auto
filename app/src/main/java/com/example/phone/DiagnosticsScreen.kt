@@ -134,6 +134,7 @@ fun DiagnosticsScreen(
     val aircraftTargets by viewModel.aircraftTargets.collectAsStateWithLifecycle()
     val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val driverMode by viewModel.driverMode.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
     val carWasConnectedInSession by viewModel.carWasConnectedInSession.collectAsStateWithLifecycle()
@@ -167,6 +168,7 @@ fun DiagnosticsScreen(
         activeVehicleProfile,
         connectedVehicleIdentity,
         settings,
+        driverMode,
         activeDestination,
         navStepPreview,
         activeTrip,
@@ -192,6 +194,7 @@ fun DiagnosticsScreen(
             activeVehicleProfile = activeVehicleProfile,
             connectedVehicleIdentity = connectedVehicleIdentity,
             settings = settings,
+            driverMode = driverMode,
             activeDestination = activeDestination,
             navStepPreview = navStepPreview,
             activeTrip = activeTrip,

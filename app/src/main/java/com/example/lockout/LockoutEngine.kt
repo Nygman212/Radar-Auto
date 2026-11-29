@@ -1,16 +1,19 @@
 package com.example.lockout
 
 import android.location.Location
+import com.example.db.AlertSource
+import com.example.db.AutoMuteZoneEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.sabre.AheadFilter
 import com.example.service.VoiceAlertPolicy
 import com.example.state.GeoLockoutRule
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RadarHudSettings
+import com.example.state.StandaloneLockoutCue
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import java.util.UUID
-import kotlin.math.abs
 
 /**
  * Highway Radar-style GPS + Frequency Auto-Lockout and Speed-Based Quiet Ride evaluator.
@@ -25,6 +28,8 @@ object LockoutEngine {
     const val DEFAULT_AUTO_LEARN_PASSES = 3
     const val MAX_AUTO_LEARN_PASSES = 8
     private const val CANDIDATE_RADIUS_METERS = 120.0
+    private const val PASSED_CENTER_DEADZONE_METERS = 35.0
+    private const val PASSED_BEARING_CUTOFF_DEG = 110.0
 
     data class LockoutCandidate(
         val lat: Double,
@@ -51,6 +56,155 @@ object LockoutEngine {
         return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD
     }
 
+    /**
+     * Evaluates whether a saved GPS lockout zone/rule at ([zoneLat], [zoneLng]) with [radiusMeters]
+     * is currently active for the vehicle's position ([carLat], [carLng]) and directional
+     * [vehicleHeadingDeg].
+     *
+     * Strictly rejects:
+     * 1. Positions outside [radiusMeters].
+     * 2. Opposite-direction or cross-street approaches outside the directional heading cone when
+     *    the lockout has a recorded [zoneBearingDeg].
+     * 3. Already-passed lockouts once the vehicle is > 35 m past the zone center and moving away
+     *    (`circularHeadingDeltaDeg(vehicleHeadingDeg, bearingToZone) > 110°`).
+     */
+    fun isLockoutActiveForVehiclePositionAndHeading(
+        carLat: Double,
+        carLng: Double,
+        vehicleHeadingDeg: Double?,
+        zoneLat: Double,
+        zoneLng: Double,
+        radiusMeters: Double,
+        zoneBearingDeg: Double?,
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+    ): Boolean {
+        if (!carLat.isFinite() || !carLng.isFinite() || !zoneLat.isFinite() || !zoneLng.isFinite()) {
+            return false
+        }
+        val safeRadius = radiusMeters.coerceIn(40.0, 600.0)
+        val carPt = LatLngPoint(carLat, carLng)
+        val zonePt = LatLngPoint(zoneLat, zoneLng)
+        val dist = AheadFilter.haversineMeters(carPt, zonePt)
+        if (!dist.isFinite() || dist > safeRadius) return false
+
+        val cleanVehicleHeading = vehicleHeadingDeg?.takeIf { it.isFinite() }
+        val cleanZoneBearing = zoneBearingDeg?.takeIf { it.isFinite() }
+        if (cleanZoneBearing != null) {
+            if (cleanVehicleHeading == null) {
+                return false
+            }
+            val tol = headingToleranceDeg.coerceIn(15.0, 90.0)
+            if (AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(cleanVehicleHeading, cleanZoneBearing) > tol) {
+                return false
+            }
+        }
+
+        if (cleanVehicleHeading != null && dist > PASSED_CENTER_DEADZONE_METERS) {
+            val bearingToZone = AheadFilter.bearingDegrees(carPt, zonePt)
+            if (AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(cleanVehicleHeading, bearingToZone) > PASSED_BEARING_CUTOFF_DEG) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Evaluates whether the vehicle is currently inside a valid, heading-matched GPS lockout zone
+     * while operating in `STANDALONE_GPS` mode (no BLE detector connected, e.g. driving with a
+     * standalone Uniden R7).
+     *
+     * Returns a [StandaloneLockoutCue] when inside a matching zone/rule, or `null` immediately
+     * upon exiting the radius, turning outside the heading cone, or connecting a BLE detector.
+     */
+    fun evaluateStandaloneGpsLockoutCue(
+        location: Location?,
+        vehicleHeadingDeg: Double? = null,
+        settings: RadarHudSettings,
+        isBleDetectorConnected: Boolean,
+        autoMuteZones: List<AutoMuteZoneEntity>,
+        lockoutRules: List<GeoLockoutRule>
+    ): StandaloneLockoutCue? {
+        if (isBleDetectorConnected || !settings.autoLockoutsEnabled || location == null) {
+            return null
+        }
+        val carLat = location.latitude
+        val carLng = location.longitude
+        if (!carLat.isFinite() || !carLng.isFinite()) return null
+
+        val effectiveHeading = vehicleHeadingDeg?.takeIf { it.isFinite() }
+            ?: location.takeIf { it.hasBearing() }?.bearing?.toDouble()?.takeIf { it.isFinite() }
+        val carPt = LatLngPoint(carLat, carLng)
+
+        var bestCue: StandaloneLockoutCue? = null
+        var bestDist = Double.POSITIVE_INFINITY
+
+        val radarSourceName = AlertSource.RADAR.name
+        for (i in autoMuteZones.indices) {
+            val zone = autoMuteZones[i]
+            if (!zone.enabled || zone.source != radarSourceName) continue
+            val band = zone.resolvedRadarBand() ?: continue
+            if (!isEligibleForGeofenceMute(band)) continue
+
+            val active = isLockoutActiveForVehiclePositionAndHeading(
+                carLat = carLat,
+                carLng = carLng,
+                vehicleHeadingDeg = effectiveHeading,
+                zoneLat = zone.lat,
+                zoneLng = zone.lng,
+                radiusMeters = zone.radiusMeters,
+                zoneBearingDeg = zone.bearingDeg,
+                headingToleranceDeg = zone.headingToleranceDeg
+            )
+            if (!active) continue
+
+            val dist = AheadFilter.haversineMeters(carPt, LatLngPoint(zone.lat, zone.lng))
+            if (dist < bestDist) {
+                bestDist = dist
+                bestCue = StandaloneLockoutCue(
+                    zoneId = zone.id,
+                    band = band,
+                    frequencyGhz = zone.frequencyGhz,
+                    roadName = zone.roadName,
+                    radiusMeters = zone.radiusMeters,
+                    distanceMeters = dist,
+                    bearingDeg = zone.bearingDeg
+                )
+            }
+        }
+
+        for (i in lockoutRules.indices) {
+            val rule = lockoutRules[i]
+            if (!rule.enabled || !isEligibleForGeofenceMute(rule.band)) continue
+            val active = isLockoutActiveForVehiclePositionAndHeading(
+                carLat = carLat,
+                carLng = carLng,
+                vehicleHeadingDeg = effectiveHeading,
+                zoneLat = rule.lat,
+                zoneLng = rule.lng,
+                radiusMeters = rule.radiusMeters,
+                zoneBearingDeg = rule.bearingDeg,
+                headingToleranceDeg = rule.headingToleranceDeg
+            )
+            if (!active) continue
+
+            val dist = AheadFilter.haversineMeters(carPt, LatLngPoint(rule.lat, rule.lng))
+            if (dist < bestDist) {
+                bestDist = dist
+                bestCue = StandaloneLockoutCue(
+                    zoneId = rule.id,
+                    band = rule.band,
+                    frequencyGhz = rule.frequencyGhz,
+                    roadName = rule.roadName,
+                    radiusMeters = rule.radiusMeters,
+                    distanceMeters = dist,
+                    bearingDeg = rule.bearingDeg
+                )
+            }
+        }
+
+        return bestCue
+    }
+
     fun evaluateSuppression(
         alert: UnidenAlert,
         location: Location?,
@@ -70,7 +224,7 @@ object LockoutEngine {
             null
         }
         if (matched != null) {
-            val dirSuffix = if (matched.matchHeading && matched.bearingDeg != null) " • Directional" else ""
+            val dirSuffix = if (matched.bearingDeg != null) " • Directional" else ""
             return AudioSuppressionDecision(
                 shouldMuteAudio = true,
                 matchedLockout = matched,
@@ -112,22 +266,27 @@ object LockoutEngine {
         lockouts: List<GeoLockoutRule>
     ): GeoLockoutRule? {
         if (!isEligibleForGeofenceMute(alert.band)) return null
-        val carPt = LatLngPoint(location.latitude, location.longitude)
         val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
 
         return lockouts.firstOrNull { rule ->
             if (!rule.enabled || rule.band != alert.band) return@firstOrNull false
-            val dist = AheadFilter.haversineMeters(carPt, LatLngPoint(rule.lat, rule.lng))
-            if (dist > rule.radiusMeters) return@firstOrNull false
+            if (!isLockoutActiveForVehiclePositionAndHeading(
+                    carLat = location.latitude,
+                    carLng = location.longitude,
+                    vehicleHeadingDeg = bearing,
+                    zoneLat = rule.lat,
+                    zoneLng = rule.lng,
+                    radiusMeters = rule.radiusMeters,
+                    zoneBearingDeg = rule.bearingDeg,
+                    headingToleranceDeg = rule.headingToleranceDeg
+                )
+            ) {
+                return@firstOrNull false
+            }
             if (rule.frequencyGhz != null && alert.frequencyGhz != null &&
                 !RadarSignalIntelligence.frequenciesMatch(rule.frequencyGhz, alert.frequencyGhz, rule.frequencyToleranceGhz)
             ) {
                 return@firstOrNull false
-            }
-            if (rule.matchHeading && rule.bearingDeg != null) {
-                if (bearing == null) return@firstOrNull false
-                val angleDiff = abs(((bearing - rule.bearingDeg + 540.0) % 360.0) - 180.0)
-                if (angleDiff > rule.headingToleranceDeg.coerceIn(15.0, 120.0)) return@firstOrNull false
             }
             true
         }
@@ -154,12 +313,14 @@ object LockoutEngine {
         if (!isEligibleForAutoLockout(band) || sabreCorroborated) return null
         val pt = LatLngPoint(lat, lng)
 
-        // Skip if already covered by an existing rule
+        // Skip if already covered by an existing rule in the same direction
         val alreadyExists = existingRules.any { r ->
             r.band == band &&
                 AheadFilter.haversineMeters(pt, LatLngPoint(r.lat, r.lng)) <= r.radiusMeters &&
                 (r.frequencyGhz == null || frequencyGhz == null ||
-                    RadarSignalIntelligence.frequenciesMatch(r.frequencyGhz, frequencyGhz, r.frequencyToleranceGhz))
+                    RadarSignalIntelligence.frequenciesMatch(r.frequencyGhz, frequencyGhz, r.frequencyToleranceGhz)) &&
+                (r.bearingDeg == null || bearingDeg == null ||
+                    AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(r.bearingDeg, bearingDeg) <= r.headingToleranceDeg.coerceIn(15.0, 90.0))
         }
         if (alreadyExists) return null
 
@@ -167,7 +328,9 @@ object LockoutEngine {
             c.band == band &&
                 AheadFilter.haversineMeters(pt, LatLngPoint(c.lat, c.lng)) <= CANDIDATE_RADIUS_METERS &&
                 (c.frequencyGhz == null || frequencyGhz == null ||
-                    RadarSignalIntelligence.frequenciesMatch(c.frequencyGhz, frequencyGhz, 0.008))
+                    RadarSignalIntelligence.frequenciesMatch(c.frequencyGhz, frequencyGhz, 0.008)) &&
+                (c.bearingDeg == null || bearingDeg == null ||
+                    AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(c.bearingDeg, bearingDeg) <= AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG)
         }
 
         if (match == null) {
@@ -193,6 +356,7 @@ object LockoutEngine {
         }
 
         val targetPasses = requiredPassCount.coerceIn(MIN_AUTO_LEARN_PASSES, MAX_AUTO_LEARN_PASSES)
+        val resolvedBearing = bearingDeg ?: match.bearingDeg
         if (match.passCount >= targetPasses) {
             candidates.remove(match)
             return GeoLockoutRule(
@@ -202,7 +366,9 @@ object LockoutEngine {
                 radiusMeters = CANDIDATE_RADIUS_METERS,
                 band = band,
                 frequencyGhz = frequencyGhz,
-                bearingDeg = bearingDeg,
+                bearingDeg = resolvedBearing,
+                headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+                matchHeading = resolvedBearing != null,
                 roadName = roadName,
                 isAutoLearned = true,
                 passCount = match.passCount,

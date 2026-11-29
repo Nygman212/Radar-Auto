@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
@@ -197,6 +198,20 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         )
     ),
     HelpGuideTopic(
+        key = "help_ai_copilot",
+        titleRes = R.string.about_help_copilot_title,
+        subtitleRes = R.string.about_help_copilot_subtitle,
+        icon = Icons.Filled.AutoAwesome,
+        badgeText = "AI",
+        testTag = "about_help_card_copilot",
+        bullets = listOf(
+            "Live Drive Threat Briefs" to "Generate concise situational summaries combining active radar hits, upcoming road alerts, enforcement risk, and route traffic.",
+            "Interactive Radar & Band Q&A" to "Ask natural-language questions about Ka 34.7/35.5 GHz, MRCD, K-band false filtering, corridor sizing, or detector behavior.",
+            "Automated Encounter Tagging" to "Classify recent radar encounters into likely enforcement vs. stationary false patterns to keep your history organized.",
+            "Hands-Free Voice Briefings" to "Trigger spoken threat summaries or Co-Pilot answers with audio ducking so your eyes stay on the road."
+        )
+    ),
+    HelpGuideTopic(
         key = "help_settings",
         titleRes = R.string.about_help_settings_title,
         subtitleRes = R.string.about_help_settings_subtitle,
@@ -204,6 +219,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         badgeText = "Controls",
         testTag = "about_help_card_settings",
         bullets = listOf(
+            "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
             "Units & Active Vehicle Summary" to "Toggle Imperial (mph, mi, ft) or Metric (km/h, km, m) globally and view the read-only active vehicle, detector, and cluster mode summary card.",
             "BSM Filter & Speed-Limit Margins" to "Suppress automotive K-band Blind Spot Monitors by manufacturer window (with 24.125/24.150 GHz police safeguards), configure X/K and Ka auto-mute delays, and set speed-limit voice margins.",
             "Headlights, Auto-Zoom & Breadcrumbs" to "Control System/Day/Night cockpit themes, sunrise/sunset or car-dark-mode avatar headlights, speed-based map auto-zoom, and 7-day cyan-to-amber route breadcrumbs.",
@@ -229,8 +245,9 @@ fun AboutScreen(
 ) {
     val colors = RadarTheme.colors
     val tapTracker = remember { VersionTapTracker() }
-    val leftTopics = HELP_GUIDE_TOPICS.subList(0, 3)
-    val rightTopics = HELP_GUIDE_TOPICS.subList(3, HELP_GUIDE_TOPICS.size)
+    val splitIndex = (HELP_GUIDE_TOPICS.size + 1) / 2
+    val leftTopics = HELP_GUIDE_TOPICS.subList(0, splitIndex)
+    val rightTopics = HELP_GUIDE_TOPICS.subList(splitIndex, HELP_GUIDE_TOPICS.size)
 
     val handleVersionRowTap: () -> Unit = {
         onVersionTap?.invoke()
@@ -273,7 +290,7 @@ fun AboutScreen(
             item(key = topic.key, contentType = "help_topic") {
                 HelpGuideTopicCard(
                     topic = topic,
-                    initiallyExpanded = true
+                    initiallyExpanded = false
                 )
             }
         }
@@ -284,7 +301,7 @@ fun AboutScreen(
             item(key = topic.key, contentType = "help_topic") {
                 HelpGuideTopicCard(
                     topic = topic,
-                    initiallyExpanded = true
+                    initiallyExpanded = false
                 )
             }
         }
@@ -490,7 +507,7 @@ internal fun AboutHeaderCard(
 @Composable
 internal fun HelpGuideTopicCard(
     topic: HelpGuideTopic,
-    initiallyExpanded: Boolean = true,
+    initiallyExpanded: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors

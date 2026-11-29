@@ -416,4 +416,23 @@
     <string name="diagnostics_api_tile_cache_title">API &amp; 21-DAY TILE CACHE HEALTH</string>
     <string name="diagnostics_raw_ble_console_header">RAW UNIDEN R8 BLE HEX CONSOLE</string>
     <string name="diagnostics_raw_sabre_trace_header">RAW SABRE v1.2 IPC PAYLOAD TRACE</string>
+    <string name="settings_driver_mode_title">Driver Mode</string>
+    <string name="settings_driver_mode_enthusiast">Enthusiast</string>
+    <string name="settings_driver_mode_standard">Standard</string>
+    <string name="settings_driver_mode_enthusiast_subtitle">Full telemetry, HUD gauges &amp; granular radar/BSM controls</string>
+    <string name="settings_driver_mode_standard_subtitle">Streamlined everyday HUD with calm gauge &amp; alert defaults</string>
+    <string name="settings_driver_mode_snapshot_hint">Separate Enthusiast and Standard profile snapshots are preserved when switching modes.</string>
+    <string name="settings_driver_mode_motion_locked">Moving &gt; 5 mph — Passenger confirmation required to switch Driver Mode</string>
+    <string name="settings_driver_mode_passenger_override_active">Passenger Override Active (&gt; 5 mph)</string>
+    <string name="settings_standard_auto_mute_title">Auto-Mute Sustained Radar Hits</string>
+    <string name="settings_standard_auto_mute_subtitle">Automatically soften sustained alerts after %1$ds (X/K) and %2$ds (Ka/MRCD)</string>
+    <string name="settings_standard_auto_mute_off_subtitle">Disabled — full alert volume maintained for all sustained radar hits</string>
+    <string name="settings_standard_low_speed_quiet_title">Low-Speed Quiet Ride (K/X)</string>
+    <string name="settings_standard_low_speed_quiet_subtitle">Suppress routine K/X false alerts below %1$d mph in parking lots and traffic</string>
+    <string name="settings_standard_low_speed_quiet_off_subtitle">Disabled — K/X alerts active at all speeds</string>
+    <string name="settings_standard_bsm_title">K-Band Blind Spot (BSM) Filter</string>
+    <string name="settings_standard_bsm_subtitle">Suppress vehicle BSM false alerts (Lvl %1$d • %2$d OEMs • 24.125/24.150 GHz Police Safeguard)</string>
+    <string name="about_help_copilot_title">AI Co-Pilot &amp; Voice</string>
+    <string name="about_help_copilot_subtitle">Live threat briefings, radar Q&amp;A, encounter tagging &amp; hands-free voice</string>
+    <string name="cd_standalone_lockout_zone">Known GPS lockout zone indicator</string>
 </resources>
