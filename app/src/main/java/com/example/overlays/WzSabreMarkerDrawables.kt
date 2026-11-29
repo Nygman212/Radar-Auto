@@ -40,10 +40,10 @@ object WzSabreMarkerDrawables {
     const val ICON_ROTATION_ALIGNMENT: String = ProximityRingStyle.ICON_ROTATION_ALIGNMENT
     const val ICON_ROTATE_DEG: Float = ProximityRingStyle.ICON_ROTATE_DEG
 
-    const val DEFAULT_MARKER_SIZE_DP: Float = 36f
-    const val INLINE_HAZARD_MARKER_SIZE_DP: Float = 30f
-    const val OFF_CORRIDOR_MARKER_SIZE_DP: Float = 26f
-    const val HAZARD_BADGE_BORDER_DP: Float = 1.5f
+    const val DEFAULT_MARKER_SIZE_DP: Float = 44f
+    const val INLINE_HAZARD_MARKER_SIZE_DP: Float = 42f
+    const val OFF_CORRIDOR_MARKER_SIZE_DP: Float = 36f
+    const val HAZARD_BADGE_BORDER_DP: Float = 2.5f
 
     fun visualKindFor(type: SabreAlertType): MarkerVisualKind = when (type) {
         SabreAlertType.POLICE,
@@ -66,7 +66,7 @@ object WzSabreMarkerDrawables {
         dimmed: Boolean = false
     ): Drawable {
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val sizePx = (sizeDp * density).roundToInt().coerceIn(30, 192)
+        val sizePx = (sizeDp * density).roundToInt().coerceIn(36, 224)
         val borderPx = (HAZARD_BADGE_BORDER_DP * density).roundToInt().coerceAtLeast(2)
         val kind = visualKindFor(alertType)
         val bmp = createBitmap(kind, sizePx, dimmed, borderPx)
@@ -79,7 +79,7 @@ object WzSabreMarkerDrawables {
         dimmed: Boolean = false
     ): Drawable {
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val sizePx = (sizeDp * density).roundToInt().coerceIn(30, 192)
+        val sizePx = (sizeDp * density).roundToInt().coerceIn(36, 224)
         val borderPx = (HAZARD_BADGE_BORDER_DP * density).roundToInt().coerceAtLeast(2)
         val bmp = createBitmap(MarkerVisualKind.WARNING_TRIANGLE, sizePx, dimmed, borderPx)
         return BitmapDrawable(context.resources, bmp)
@@ -91,8 +91,8 @@ object WzSabreMarkerDrawables {
         dimmed: Boolean = false,
         borderPx: Int = 3
     ): Bitmap {
-        val safeSize = sizePx.coerceIn(30, 192)
-        val safeBorder = borderPx.coerceIn(2, 12)
+        val safeSize = sizePx.coerceIn(30, 224)
+        val safeBorder = borderPx.coerceIn(2, 14)
         val key = CacheKey(kind, safeSize, safeBorder, dimmed)
         synchronized(bitmapCache) {
             bitmapCache[key]?.takeIf { !it.isRecycled }?.let { return it }
@@ -125,25 +125,32 @@ object WzSabreMarkerDrawables {
         val cy = s * 0.5f
         val alphaScale = if (dimmed) 0.55f else 1.0f
 
-        // Drop shadow & dark navy circular badge
+        // Drop shadow & dark outer contrast ring (#CC0B0F17) + crisp white inner border
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((140 * alphaScale).roundToInt(), 0, 0, 0)
+            color = Color.argb((170 * alphaScale).roundToInt(), 11, 15, 23)
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy + s * 0.03f, s * 0.45f, shadowPaint)
+        canvas.drawCircle(cx, cy + s * 0.025f, s * 0.465f, shadowPaint)
+
+        val outerDarkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((220 * alphaScale).roundToInt(), 11, 15, 23)
+            style = Paint.Style.STROKE
+            strokeWidth = (s * 0.045f).coerceAtLeast(2.0f)
+        }
+        canvas.drawCircle(cx, cy, s * 0.45f, outerDarkHalo)
 
         val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((248 * alphaScale).roundToInt(), 15, 23, 42)
+            color = Color.argb((250 * alphaScale).roundToInt(), 15, 23, 42)
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy, s * 0.44f, badgeFill)
+        canvas.drawCircle(cx, cy, s * 0.43f, badgeFill)
 
         val badgeRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((245 * alphaScale).roundToInt(), 255, 255, 255)
+            color = Color.argb((252 * alphaScale).roundToInt(), 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.065f).coerceAtLeast(2.2f)
+            strokeWidth = (s * 0.068f).coerceAtLeast(2.4f)
         }
-        canvas.drawCircle(cx, cy, s * 0.42f, badgeRim)
+        canvas.drawCircle(cx, cy, s * 0.415f, badgeRim)
 
         // Radiating emergency flare rays around the siren dome
         val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -204,9 +211,9 @@ object WzSabreMarkerDrawables {
     }
 
     /**
-     * Renders a 30dp-proportioned inline hazard warning triangle inside a high-contrast dark
-     * circular badge (`#0F172A` fill, `1.5dp` `#F59E0B` amber border) so it stands out sharply
-     * over orange/red traffic polylines on satellite and night maps.
+     * Renders a 36dp–44dp proportioned inline hazard warning triangle inside a high-contrast dark
+     * circular badge (`#0F172A` fill, crisp dark/white outer contrast border + `#F59E0B` amber ring)
+     * so it stands out sharply at highway speeds over satellite imagery and traffic polylines.
      */
     private fun renderWarningTriangleBitmap(size: Int, borderPx: Int, dimmed: Boolean): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -217,13 +224,21 @@ object WzSabreMarkerDrawables {
         val alphaScale = if (dimmed) 0.55f else 1.0f
         val strokeW = borderPx.toFloat().coerceAtMost(s * 0.11f)
 
-        // Subtle outer drop shadow for separation over bright red/orange traffic corridors
+        // Outer dark translucent drop halo (#CC0B0F17) for separation over bright satellite tiles
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((155 * alphaScale).roundToInt(), 0, 0, 0)
+            color = Color.argb((195 * alphaScale).roundToInt(), 11, 15, 23)
             style = Paint.Style.FILL
         }
-        val badgeRadius = (s * 0.47f) - strokeW * 0.5f
-        canvas.drawCircle(cx, cy + s * 0.025f, badgeRadius + strokeW * 0.5f, shadowPaint)
+        val badgeRadius = (s * 0.445f) - strokeW * 0.5f
+        canvas.drawCircle(cx, cy + s * 0.02f, badgeRadius + strokeW * 0.75f, shadowPaint)
+
+        // Crisp white outer contrast rim (#FFFFFF)
+        val outerWhiteRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((248 * alphaScale).roundToInt(), 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = (strokeW * 0.75f).coerceAtLeast(2.0f)
+        }
+        canvas.drawCircle(cx, cy, badgeRadius + strokeW * 0.35f, outerWhiteRimPaint)
 
         // High-contrast #0F172A obsidian circular badge fill
         val badgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -232,13 +247,13 @@ object WzSabreMarkerDrawables {
         }
         canvas.drawCircle(cx, cy, badgeRadius, badgeFillPaint)
 
-        // 1.5dp #F59E0B amber perimeter ring
+        // #F59E0B amber inner perimeter ring
         val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((255 * alphaScale).roundToInt(), 245, 158, 11)
             style = Paint.Style.STROKE
-            strokeWidth = strokeW
+            strokeWidth = (strokeW * 0.78f).coerceAtLeast(1.8f)
         }
-        canvas.drawCircle(cx, cy, badgeRadius, badgeBorderPaint)
+        canvas.drawCircle(cx, cy, badgeRadius - strokeW * 0.25f, badgeBorderPaint)
 
         // Crisp centered amber warning triangle inside the circular badge
         val triangle = Path().apply {

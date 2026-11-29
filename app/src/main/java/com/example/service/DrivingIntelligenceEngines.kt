@@ -459,9 +459,30 @@ class LocationDrivingModeClassifier(
         )
 
         private val HIGHWAY_NAME_REGEX = Regex(
-            pattern = """(^|\b)(I-\d+|US-\d+|SR-\d+|RT\s*\d+|ROUTE\s+\d+|INTERSTATE|FREEWAY|FWY|HIGHWAY|HWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|MOTORWAY|TOLLWAY)(\b|$)""",
+            pattern = """(^|\b)(I-\d+|US-\d+|SR-\d+|NY-\d+[A-Z]?|NJ-\d+|CT-\d+|RT\s*\d+|ROUTE\s+\d+|INTERSTATE|FREEWAY|FWY|HIGHWAY|HWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|PARKWA|THRUWAY|MOTORWAY|TOLLWAY)(\b|$)""",
             option = RegexOption.IGNORE_CASE
         )
+
+        fun isExplicitHighwayMetadata(
+            roadName: String?,
+            roadUseTags: List<String>
+        ): Boolean {
+            val normalizedTags = roadUseTags.map { it.trim().lowercase() }
+            if (normalizedTags.any { tag -> HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                return true
+            }
+            val cleanedName = roadName?.trim().orEmpty()
+            return cleanedName.isNotEmpty() && HIGHWAY_NAME_REGEX.containsMatchIn(cleanedName)
+        }
+
+        fun isExplicitCityMetadata(
+            roadName: String?,
+            roadUseTags: List<String>
+        ): Boolean {
+            if (isExplicitHighwayMetadata(roadName, roadUseTags)) return false
+            val normalizedTags = roadUseTags.map { it.trim().lowercase() }
+            return normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }
+        }
 
         fun inferInstantCandidate(
             roadName: String?,
@@ -471,12 +492,20 @@ class LocationDrivingModeClassifier(
             driverMode: DriverMode = RadarAppState.driverMode.value,
             settings: RadarHudSettings = RadarAppState.settings.value
         ): Pair<DrivingEnvironmentMode, String>? {
+            val hwyMin = if (driverMode == DriverMode.STANDARD) {
+                DriverModeSilo.STANDARD_LOCKED_HIGHWAY_MIN_MPH.toDouble()
+            } else {
+                DriverModeSilo.effectiveHighwayMinMph(driverMode, settings).toDouble()
+            }
+            val cityMax = if (driverMode == DriverMode.STANDARD) {
+                DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble()
+            } else {
+                DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
+            }
+
             val normalizedTags = roadUseTags.map { it.trim().lowercase() }
             if (normalizedTags.any { tag -> HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
                 return DrivingEnvironmentMode.HIGHWAY to "Limited-access road"
-            }
-            if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
-                return DrivingEnvironmentMode.CITY to "Local city street"
             }
 
             val cleanedName = roadName?.trim().orEmpty()
@@ -484,31 +513,52 @@ class LocationDrivingModeClassifier(
                 return DrivingEnvironmentMode.HIGHWAY to "Highway route ($cleanedName)"
             }
 
-            if (speedLimitMph != null && speedLimitMph > 0) {
-                return when {
-                    speedLimitMph >= 55 -> DrivingEnvironmentMode.HIGHWAY to "Posted $speedLimitMph mph highway"
-                    speedLimitMph <= 45 -> DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
-                    else -> null
+            // Speed-adaptive highway gate priority: sustained high speed (>= 55 mph in STANDARD mode
+            // or >= enthusiastProfile highway threshold in ENTHUSIAST mode) must always trigger
+            // HIGHWAY evaluation even if reverse geocoding momentarily snapped to a parallel city street.
+            if (speedMph.isFinite() && speedMph >= hwyMin) {
+                return DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
+            }
+
+            if (speedLimitMph != null && speedLimitMph >= 55 && speedMph > cityMax) {
+                return DrivingEnvironmentMode.HIGHWAY to "Posted $speedLimitMph mph highway"
+            }
+
+            // Speed-adaptive city gate when vehicle speed is at or below the city threshold (<= 38 mph in STANDARD)
+            if (driverMode == DriverMode.STANDARD) {
+                if (speedMph.isFinite() && speedMph >= 0.0 && speedMph <= cityMax) {
+                    if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                        return DrivingEnvironmentMode.CITY to "Local city street"
+                    }
+                    if (speedLimitMph != null && speedLimitMph in 1..45) {
+                        return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
+                    }
+                    return DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+                }
+            } else {
+                if (speedMph.isFinite() && speedMph in 1.0..cityMax) {
+                    if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                        return DrivingEnvironmentMode.CITY to "Local city street"
+                    }
+                    if (speedLimitMph != null && speedLimitMph in 1..45) {
+                        return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
+                    }
+                    return DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
                 }
             }
 
-            return if (driverMode == DriverMode.STANDARD) {
-                val hwyMin = DriverModeSilo.STANDARD_LOCKED_HIGHWAY_MIN_MPH.toDouble()
-                val cityMax = DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble()
-                when {
-                    speedMph >= hwyMin -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
-                    speedMph <= cityMax -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
-                    else -> null
+            // Below 45 mph (not cruising at highway speed), allow explicit local-street tags or <= 45 mph posted limits
+            // to indicate City mode. Above 45 mph (inside the 39–54 mph hysteresis deadband), preserve current mode.
+            if (speedMph <= 45.0) {
+                if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                    return DrivingEnvironmentMode.CITY to "Local city street"
                 }
-            } else {
-                val hwyMin = DriverModeSilo.effectiveHighwayMinMph(driverMode, settings).toDouble()
-                val cityMax = DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
-                when {
-                    speedMph >= hwyMin -> DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
-                    speedMph in 1.0..cityMax -> DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
-                    else -> null
+                if (speedLimitMph != null && speedLimitMph in 1..45) {
+                    return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
                 }
             }
+
+            return null
         }
 
         fun profileFor(
@@ -579,24 +629,33 @@ class LocationDrivingModeClassifier(
             return profileFor(currentMode, lastReason, driverMode)
         }
 
-        // Strong explicit road-tag or highway shield switches faster than speed-only signals
-        val hasExplicitRoadMetadata = roadUseTags.isNotEmpty() ||
-            (!roadName.isNullOrBlank() && HIGHWAY_NAME_REGEX.containsMatchIn(roadName))
-        val isPureSpeedSignal = !hasExplicitRoadMetadata && (speedLimitMph == null || speedLimitMph <= 0)
+        val hasExplicitHighwayMeta = isExplicitHighwayMetadata(roadName, roadUseTags)
+        val hasExplicitCityMeta = isExplicitCityMetadata(roadName, roadUseTags)
+        val cityMax = if (driverMode == DriverMode.STANDARD) {
+            DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble()
+        } else {
+            DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
+        }
+
         val requiredDwellMs = when {
             candidate == DrivingEnvironmentMode.HIGHWAY -> {
-                if (hasExplicitRoadMetadata) {
+                if (hasExplicitHighwayMeta) {
                     0L
                 } else {
+                    // Speed-triggered highway promotion (>= 55 mph in STANDARD or enthusiast threshold)
+                    // requires 3 seconds sustained speed to filter brief throttle spikes.
                     DriverModeSilo.STANDARD_HIGHWAY_SUSTAINED_DWELL_MS
                 }
             }
-            driverMode == DriverMode.STANDARD && isPureSpeedSignal &&
-                speedMph <= DriverModeSilo.STANDARD_LOCKED_CITY_MAX_MPH.toDouble() -> {
+            driverMode == DriverMode.STANDARD &&
+                !hasExplicitHighwayMeta &&
+                !hasExplicitCityMeta &&
+                (speedLimitMph == null || speedLimitMph <= 0) &&
+                speedMph <= cityMax -> {
                 // Locked STANDARD mode falls back to City corridor parameters when <= 38 mph
                 0L
             }
-            else -> if (hasExplicitRoadMetadata && speedMph < 45.0) 2_500L else HIGHWAY_TO_CITY_DWELL_MS
+            else -> if ((hasExplicitCityMeta || speedMph <= cityMax) && speedMph < 45.0) 2_500L else HIGHWAY_TO_CITY_DWELL_MS
         }
 
         if (pendingMode != candidate) {

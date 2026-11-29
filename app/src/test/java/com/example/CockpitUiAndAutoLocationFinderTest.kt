@@ -239,7 +239,7 @@ class CockpitUiAndAutoLocationFinderTest {
             ).shouldBeActive
         )
 
-        // Inside 3.0 mi (4,600m = 2.86 mi, 230s at 20 m/s) -> ON via highway_distance_3_0mi
+        // Inside 3.0 mi (4,600m = 2.86 mi, 230s at 20 m/s) -> ON via highway_distance
         val hwyDistOn = smDist.evaluate(
             ClusterGatingInput(
                 mode = ClusterTbtMode.SMART_HYBRID_GATED,
@@ -251,7 +251,7 @@ class CockpitUiAndAutoLocationFinderTest {
             )
         )
         assertTrue(hwyDistOn.shouldBeActive)
-        assertEquals("highway_distance_3_0mi", hwyDistOn.triggerReason)
+        assertEquals("highway_distance", hwyDistOn.triggerReason)
 
         // Outside 3.0 mi (5,200m = 3.23 mi) but inside 120s at 45 m/s (115.6s) -> ON via highway_time_120s
         val smTime = ClusterGatingStateMachine()
@@ -316,7 +316,7 @@ class CockpitUiAndAutoLocationFinderTest {
             )
         )
         assertTrue(surfaceOn.shouldBeActive)
-        assertEquals("surface_distance_750ft", surfaceOn.triggerReason)
+        assertEquals("surface_distance", surfaceOn.triggerReason)
     }
 
     // ── 4. Android Auto Location Finder Parity & 30-Second Motion Auto-Start ──────────────

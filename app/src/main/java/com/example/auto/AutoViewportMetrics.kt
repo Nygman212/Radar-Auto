@@ -64,6 +64,9 @@ data class AutoViewportMetrics(
     val topContainerWidthPx: Int,
     val topMergedBarMaxWidthPx: Int,
     val topActionStripClearancePx: Int,
+    val topRowInterCardGapPx: Int,
+    val topLeftTurnColumnMaxWidthPx: Int,
+    val topRightSessionCardMaxWidthPx: Int,
     val rightRailTopOffsetPx: Int,
     val rightRailRightMarginPx: Int,
     val transientBannerTopMarginPx: Int,
@@ -204,8 +207,11 @@ data class AutoViewportMetrics(
         private const val RIGHT_RAIL_AND_GAP_DP = 64f
         private const val FIXED_TOP_ROW_CLEARANCE_DP = 96f
         private const val COMPACT_TOP_ROW_CLEARANCE_DP = 84f
-        private const val STANDARD_BOTTOM_FLOAT_DP = 14f
+        const val STANDARD_TOP_ROW_GAP_DP: Float = 20f
+        const val COMPACT_TOP_ROW_GAP_DP: Float = 8f
+        private const val STANDARD_BOTTOM_FLOAT_DP = 18f
         private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 10f
+        private const val PORTRAIT_CORNER_SAFE_INSET_DP = 18f
 
         fun compute(
             surfaceWidthPx: Int,
@@ -289,6 +295,21 @@ data class AutoViewportMetrics(
                 AutoViewportClass.PORTRAIT -> usableTopBarWidth
             }
 
+            // Explicit top-row separation: guarantee a 16dp-24dp (20dp target) clear map gap on SYNC 4A / standard
+            // displays while preserving compact 8dp clearances on SYNC 3 (isCompactLowDpi).
+            val topRowGapPx = dp(if (isCompactLowDpi) COMPACT_TOP_ROW_GAP_DP else STANDARD_TOP_ROW_GAP_DP)
+            val availableForTopCards = (topMergedBarMaxWidth - topRowGapPx).coerceAtLeast(dp(160f))
+            val topLeftTurnMaxW = if (isCompactLowDpi) {
+                (availableForTopCards * 0.52f).roundToInt().coerceAtLeast(dp(84f))
+            } else {
+                minOf(dp(258f), (availableForTopCards * 0.53f).roundToInt()).coerceAtLeast(dp(110f))
+            }
+            val topRightSessionMaxW = if (isCompactLowDpi) {
+                (availableForTopCards - topLeftTurnMaxW).coerceAtLeast(dp(76f))
+            } else {
+                minOf(dp(224f), (availableForTopCards - topLeftTurnMaxW)).coerceAtLeast(dp(100f))
+            }
+
             // Explicit fixed top offset & right margin for the decoupled 3-button vertical action pill
             val fixedTopRowClearance = dp(
                 if (isCompactLowDpi) COMPACT_TOP_ROW_CLEARANCE_DP else FIXED_TOP_ROW_CLEARANCE_DP
@@ -314,17 +335,18 @@ data class AutoViewportMetrics(
                 )
             ).coerceAtMost(usableAlertWidth)
 
-            // Bottom float margin tightens gently on vertically compact displays (< 440dp tall)
+            // Bottom float & corner safe margin: keeps REPORT, +1 min detour pill, and INSTANT MUTE clear of rounded corners
             val visibleHeightDp = visH / density
-            val bottomFloatDp = if (visibleHeightDp < 440f) {
+            val bottomFloatDp = if (isCompactLowDpi || visibleHeightDp < 440f) {
                 COMPACT_VERTICAL_BOTTOM_FLOAT_DP
             } else {
                 STANDARD_BOTTOM_FLOAT_DP
             }
             val bottomSafeMargin = safeBottomInset + dp(bottomFloatDp)
 
-            val bottomLeftMargin = maxOf(dp(14f), safeLeftInset + dp(10f))
-            val bottomRightMargin = maxOf(dp(16f), safeRightInset + dp(12f))
+            val cornerSidePadDp = if (isCompactLowDpi) 10f else PORTRAIT_CORNER_SAFE_INSET_DP
+            val bottomLeftMargin = maxOf(dp(if (isCompactLowDpi) 14f else 18f), safeLeftInset + dp(cornerSidePadDp))
+            val bottomRightMargin = maxOf(dp(if (isCompactLowDpi) 16f else 18f), safeRightInset + dp(cornerSidePadDp))
 
             val innerBottomUsableWidth = (safeW - bottomLeftMargin - bottomRightMargin)
                 .coerceAtLeast(dp(220f))
@@ -408,6 +430,9 @@ data class AutoViewportMetrics(
                 topContainerWidthPx = topContainerWidth,
                 topMergedBarMaxWidthPx = topMergedBarMaxWidth,
                 topActionStripClearancePx = actionStripClearance,
+                topRowInterCardGapPx = topRowGapPx,
+                topLeftTurnColumnMaxWidthPx = topLeftTurnMaxW,
+                topRightSessionCardMaxWidthPx = topRightSessionMaxW,
                 rightRailTopOffsetPx = rightRailTopOffsetPx,
                 rightRailRightMarginPx = rightRailRightMarginPx,
                 transientBannerTopMarginPx = transientBannerTopMarginPx,

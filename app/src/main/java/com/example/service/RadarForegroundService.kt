@@ -1213,11 +1213,15 @@ class RadarForegroundService : Service() {
         )
         currentDrivingProfile = envProfile
         RadarAppState.updateDrivingEnvironmentMode(envProfile.mode)
-        if (envProfile.mode != prevEnvMode) {
+        val envModeChanged = envProfile.mode != prevEnvMode
+        if (envModeChanged) {
             RadarAppState.appendLog(
                 "DRIVE MODE",
                 "Switched to ${envProfile.mode.displayName} (${envProfile.reason})"
             )
+            val rawNow = RadarAppState.rawSabreAlerts.value
+            applyAheadFilterAndCheckAlerts(enrichedLocation, rawNow)
+            refreshEnforcementRiskState()
             pollingCoordinator.wakeLoops()
         }
 
@@ -1256,7 +1260,7 @@ class RadarForegroundService : Service() {
         if (nowMs - lastSpatialEvalAtMs >= 1_200L) {
             lastSpatialEvalAtMs = nowMs
             val raw = RadarAppState.rawSabreAlerts.value
-            if (raw.isNotEmpty()) {
+            if (raw.isNotEmpty() || envModeChanged) {
                 applyAheadFilterAndCheckAlerts(enrichedLocation, raw)
             }
             evaluatePredictiveHotspots(enrichedLocation)
@@ -1446,6 +1450,29 @@ class RadarForegroundService : Service() {
         )
         if (r8SpeedMph != null) {
             feedPerformanceSample(speedMph = resolved.speedMph, nowMs = nowMs)
+            val prevEnvMode = currentDrivingProfile.mode
+            val roadNameForMode = RadarAppState.currentRoadName.value
+                ?: RadarAppState.navStepPreview.value?.roadName
+            val envProfile = locationDrivingModeClassifier.evaluate(
+                roadName = roadNameForMode,
+                roadUseTags = RadarAppState.currentRoadUseTags.value,
+                speedLimitMph = resolved.speedLimitMph,
+                speedMph = resolved.speedMph,
+                nowMs = nowMs
+            )
+            currentDrivingProfile = envProfile
+            RadarAppState.updateDrivingEnvironmentMode(envProfile.mode)
+            if (envProfile.mode != prevEnvMode) {
+                RadarAppState.appendLog(
+                    "DRIVE MODE",
+                    "Switched to ${envProfile.mode.displayName} (${envProfile.reason})"
+                )
+                RadarAppState.currentLocation.value?.let { loc ->
+                    applyAheadFilterAndCheckAlerts(loc, RadarAppState.rawSabreAlerts.value)
+                }
+                refreshEnforcementRiskState()
+                pollingCoordinator.wakeLoops()
+            }
         }
     }
 
@@ -1708,8 +1735,10 @@ class RadarForegroundService : Service() {
         val settings = RadarAppState.settings.value
         val activeDriverMode = RadarAppState.driverMode.value
         val routePts = RadarAppState.routePoints.value
-        val speedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
-        val speedMph = speedMps * 2.23693629
+        val locSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else 0.0
+        val arbitratedSpeedMph = RadarAppState.currentSpeedMph.value
+        val speedMph = maxOf(locSpeedMps * 2.23693629, arbitratedSpeedMph)
+        val speedMps = speedMph / 2.23693629
         val bearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
         val envProfile = currentDrivingProfile
         val modeCorridor = DriverModeSilo.resolveEffectiveCorridorParameters(

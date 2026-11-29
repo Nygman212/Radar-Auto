@@ -1900,14 +1900,17 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
 }
 
 /**
- * Top-left cascading navigation stack container on Android Auto.
+ * Top-left cascading navigation & hazard stack container on Android Auto.
  *
- * Strictly contains:
+ * Strictly contains in a single vertical Column inside `stableArea` with `6.dp` vertical spacing:
  * 1. [primaryTurnView] (`TurnManeuverHudView`) — top primary maneuver card
  * 2. [secondaryPillView] (`SecondaryTurnPreviewHudView`) — at most ONE compact secondary preview pill
  *    (`NEXT` in Stage 1 Pre-Gate Lookahead window, or `THEN` in Stage 2 Compound Turn Cascade)
+ * 3. [hazardAlertView] (`TopRightAlertHudView`) — active Waze / Sabre / Radar hazard banner stacked
+ *    directly beneath the Turn Card and `NEXT`/`THEN` pill (matching the top-left Turn Card width
+ *    constraint so it never renders at a hardcoded Y-offset that overlaps or covers `THEN`).
  *
- * Enforces constrained width and height inside `stableArea` so the secondary pill never collides
+ * Enforces constrained width and height inside `stableArea` so the stacked column never collides
  * with bottom-left controls (`REPORT`, `RISK`, traffic pill, zoom buttons) or SYNC 3 (`<= 520px || <= 160 dpi`)
  * clearances.
  */
@@ -1919,14 +1922,17 @@ class TopLeftCascadingTurnStackView(
     },
     val secondaryPillView: SecondaryTurnPreviewHudView = SecondaryTurnPreviewHudView(context).apply {
         visibility = View.GONE
+    },
+    val hazardAlertView: TopRightAlertHudView = TopRightAlertHudView(context).apply {
+        visibility = View.GONE
     }
 ) : LinearLayout(context) {
 
     companion object {
         const val BOTTOM_CONTROLS_RESERVE_DP: Float = 56f
         const val MIN_BOTTOM_CLEARANCE_DP: Float = 12f
-        const val STACK_GAP_STANDARD_DP: Float = 4f
-        const val STACK_GAP_COMPACT_DP: Float = 3f
+        const val STACK_GAP_STANDARD_DP: Float = 6f
+        const val STACK_GAP_COMPACT_DP: Float = 4f
     }
 
     private val density = context.resources.displayMetrics.density
@@ -1942,6 +1948,9 @@ class TopLeftCascadingTurnStackView(
 
     val visibleSecondaryBoxCount: Int
         get() = if (secondaryPillView.visibility == View.VISIBLE) 1 else 0
+
+    val isHazardAlertVisible: Boolean
+        get() = hazardAlertView.visibility == View.VISIBLE
 
     init {
         orientation = VERTICAL
@@ -1963,6 +1972,13 @@ class TopLeftCascadingTurnStackView(
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
+        addView(
+            hazardAlertView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
         visibility = View.GONE
     }
 
@@ -1970,13 +1986,15 @@ class TopLeftCascadingTurnStackView(
         isCompactLowDpiMode = enabled
         primaryTurnView.setCompactLowDpiMode(enabled)
         secondaryPillView.setCompactLowDpiMode(enabled)
-        syncSecondaryTopMargin()
+        hazardAlertView.setCompactLowDpiMode(enabled)
+        syncChildTopMargins()
     }
 
     /**
      * Computes and applies strict width/height ceilings inside [metrics.stableRect] so the
      * stacked top-left container never overflows into the bottom-left control bar (`REPORT`,
-     * `RISK`, traffic pill) or SYNC 3 low-DPI margins.
+     * `RISK`, traffic pill) or SYNC 3 low-DPI margins, and matches the top-left Turn Card
+     * column width constraint (`topLeftTurnColumnMaxWidthPx`).
      */
     fun applyViewportConstraints(
         metrics: AutoViewportMetrics,
@@ -1987,9 +2005,12 @@ class TopLeftCascadingTurnStackView(
         val stableH = metrics.stableRect.height()
 
         if (stableW > 0) {
-            val usableRowW = metrics.topMergedBarMaxWidthPx.coerceAtLeast((200f * effDensity).roundToInt())
-            // Top-left column shares topMergedRow or spans up to usableRowW inside stableArea
-            maxConstrainedWidthPx = usableRowW.coerceAtMost(stableW)
+            val columnCapPx = if (metrics.topLeftTurnColumnMaxWidthPx > 0) {
+                metrics.topLeftTurnColumnMaxWidthPx
+            } else {
+                metrics.topMergedBarMaxWidthPx.coerceAtLeast((200f * effDensity).roundToInt())
+            }
+            maxConstrainedWidthPx = columnCapPx.coerceAtMost(stableW)
         } else {
             maxConstrainedWidthPx = 0
         }
@@ -2055,15 +2076,29 @@ class TopLeftCascadingTurnStackView(
             }
         }
 
-        syncSecondaryTopMargin()
-
-        val targetStackVisibility = if (decision.isAnyBoxVisible) View.VISIBLE else View.GONE
-        if (visibility != targetStackVisibility) {
-            visibility = targetStackVisibility
-        }
+        syncChildTopMargins()
+        syncStackVisibility()
     }
 
-    fun hideAll() {
+    /**
+     * Updates the visibility of the stacked [hazardAlertView] and re-synchronizes the `6.dp`
+     * vertical spacing and parent container visibility so the Waze/Radar hazard banner sits
+     * directly below the Turn Card and `NEXT`/`THEN` pill in the top-left column.
+     */
+    fun setHazardAlertVisible(visible: Boolean) {
+        val targetVis = if (visible) View.VISIBLE else View.GONE
+        if (hazardAlertView.visibility != targetVis) {
+            hazardAlertView.visibility = targetVis
+        }
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    /**
+     * Hides the navigation Turn Card and `NEXT`/`THEN` pill while preserving any active Waze/Radar
+     * hazard banner in the top-left stack unless [includeHazardAlert] is true.
+     */
+    fun hideAll(includeHazardAlert: Boolean = false) {
         currentStage = CascadingTurnHudStage.STAGE_0_HIDDEN
         if (primaryTurnView.visibility != View.GONE) {
             primaryTurnView.visibility = View.GONE
@@ -2071,23 +2106,44 @@ class TopLeftCascadingTurnStackView(
         if (secondaryPillView.visibility != View.GONE) {
             secondaryPillView.visibility = View.GONE
         }
-        if (visibility != View.GONE) {
-            visibility = View.GONE
+        if (includeHazardAlert && hazardAlertView.visibility != View.GONE) {
+            hazardAlertView.visibility = View.GONE
+        }
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    fun syncStackVisibility() {
+        val anyVisible = primaryTurnView.visibility == View.VISIBLE ||
+            secondaryPillView.visibility == View.VISIBLE ||
+            hazardAlertView.visibility == View.VISIBLE
+        val targetStackVisibility = if (anyVisible) View.VISIBLE else View.GONE
+        if (visibility != targetStackVisibility) {
+            visibility = targetStackVisibility
         }
     }
 
-    private fun syncSecondaryTopMargin() {
-        val lp = secondaryPillView.layoutParams as? LayoutParams ?: return
-        val desiredTopMargin = if (primaryTurnView.visibility == View.VISIBLE &&
-            secondaryPillView.visibility == View.VISIBLE
-        ) {
-            dp(if (isCompactLowDpiMode) STACK_GAP_COMPACT_DP else STACK_GAP_STANDARD_DP)
-        } else {
-            0
+    fun syncChildTopMargins() {
+        val gapPx = dp(if (isCompactLowDpiMode) STACK_GAP_COMPACT_DP else STACK_GAP_STANDARD_DP)
+        var hasVisibleAbove = primaryTurnView.visibility == View.VISIBLE
+
+        (secondaryPillView.layoutParams as? LayoutParams)?.let { lp ->
+            val desiredTop = if (secondaryPillView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                secondaryPillView.layoutParams = lp
+            }
         }
-        if (lp.topMargin != desiredTopMargin) {
-            lp.topMargin = desiredTopMargin
-            secondaryPillView.layoutParams = lp
+        if (secondaryPillView.visibility == View.VISIBLE) {
+            hasVisibleAbove = true
+        }
+
+        (hazardAlertView.layoutParams as? LayoutParams)?.let { lp ->
+            val desiredTop = if (hazardAlertView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                hazardAlertView.layoutParams = lp
+            }
         }
     }
 
@@ -2124,7 +2180,7 @@ class TopLeftCascadingTurnStackView(
 
         super.onMeasure(constrainedWidthSpec, constrainedHeightSpec)
 
-        // If on an extreme ultra-short viewport both primary and secondary views exceed maxConstrainedHeightPx,
+        // If on an extreme ultra-short viewport stacked children exceed maxConstrainedHeightPx,
         // clamp total measured height to maxConstrainedHeightPx so it can never collide with bottom-left controls.
         if (maxConstrainedHeightPx > 0 && measuredHeight > maxConstrainedHeightPx) {
             setMeasuredDimension(measuredWidth, maxConstrainedHeightPx)

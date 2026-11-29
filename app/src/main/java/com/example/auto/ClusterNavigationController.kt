@@ -80,22 +80,26 @@ data class ClusterGatingDecision(
 class ClusterGatingStateMachine {
 
     companion object {
-        const val HIGHWAY_TRIGGER_METERS: Double = 2414.016 // 1.5 miles (7,920 ft)
+        const val HIGHWAY_TRIGGER_METERS: Double = 4_828.032 // 3.0 miles (15,840 ft)
         const val HIGHWAY_TRIGGER_SECONDS: Double = 120.0   // 2 minutes at highway pacing
         const val SURFACE_TRIGGER_METERS: Double = 228.6    // 750 feet
         const val SURFACE_TRIGGER_SECONDS: Double = 25.0
         private const val MIN_SPEED_FOR_TIME_TRIGGER_MPS: Double = 1.0 // ~2.2 mph
         private const val STEP_RESET_DISTANCE_JUMP_METERS: Int = 150
+        private const val PASSED_NODE_ARM_MAX_METERS: Int = 100 // ~328 ft close approach
+        private const val PASSED_NODE_RECEDE_DELTA_METERS: Int = 18 // ~59 ft receding after pass
     }
 
     private var latchedManeuverKey: String? = null
     private var lastObservedManeuverKey: String? = null
     private var lastObservedDistanceMeters: Int? = null
+    private var minObservedDistanceMeters: Int? = null
 
     fun reset() {
         latchedManeuverKey = null
         lastObservedManeuverKey = null
         lastObservedDistanceMeters = null
+        minObservedDistanceMeters = null
     }
 
     fun evaluate(input: ClusterGatingInput): ClusterGatingDecision {
@@ -139,12 +143,34 @@ class ClusterGatingStateMachine {
             prevDist != null && distanceMeters - prevDist >= STEP_RESET_DISTANCE_JUMP_METERS -> true
             else -> false
         }
-        if (maneuverAdvanced) {
+        if (maneuverAdvanced || prevKey != maneuverKey) {
             latchedManeuverKey = null
+            minObservedDistanceMeters = distanceMeters
+        } else {
+            val currentMin = minObservedDistanceMeters
+            minObservedDistanceMeters = if (currentMin == null) distanceMeters else minOf(currentMin, distanceMeters)
         }
 
         lastObservedManeuverKey = maneuverKey
         lastObservedDistanceMeters = distanceMeters
+
+        // Receding-pass guard: if the vehicle approached within <= 100m (~328 ft) of this step node
+        // and distance is now receding by >= 18m (~59 ft), the maneuver was already passed.
+        // Immediately unlatch and suppress stale maneuver display in Gated mode.
+        val minDist = minObservedDistanceMeters
+        val passedAndReceding = input.mode == ClusterTbtMode.SMART_HYBRID_GATED &&
+            minDist != null &&
+            minDist <= PASSED_NODE_ARM_MAX_METERS &&
+            (distanceMeters - minDist) >= PASSED_NODE_RECEDE_DELTA_METERS
+        if (passedAndReceding) {
+            latchedManeuverKey = null
+            return ClusterGatingDecision(
+                shouldBeActive = false,
+                triggerReason = "maneuver_passed_receding",
+                isHighwayContext = isHighway,
+                maneuverKey = maneuverKey
+            )
+        }
 
         // Always On fallback mode keeps cluster active continuously during an active trip
         if (input.mode == ClusterTbtMode.ALWAYS_ON) {
@@ -940,6 +966,8 @@ class ClusterNavigationController(
 
     internal var isClusterNavigationActive: Boolean = false
         private set
+    internal var gatedManeuverClearCount: Int = 0
+        private set
     private var lastTripPushAtMs: Long = 0L
     private var lastPushedManeuverKey: String? = null
     private var lastPushedDistanceMeters: Int? = null
@@ -998,7 +1026,7 @@ class ClusterNavigationController(
         drivingEnvironmentMode: DrivingEnvironmentMode,
         isTripCompleted: Boolean,
         isHandedOffToExternalNav: Boolean = false,
-        highwayAdvanceMiles: Float = 1.5f,
+        highwayAdvanceMiles: Float = 3.0f,
         surfaceAdvanceFeet: Int = 750,
         forceUpdate: Boolean = false,
         nowEpochMs: Long = System.currentTimeMillis(),
@@ -1094,6 +1122,71 @@ class ClusterNavigationController(
         val includeManeuverStep = when (effectiveEmissionMode) {
             EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> !effectiveStep.isRecalculating
             EffectiveClusterEmissionMode.GATED -> decision.shouldBeActive && !effectiveStep.isRecalculating
+        }
+
+        // In Smart Hybrid Gated mode (SYNC 4A), when a maneuver completes or the next step lies
+        // outside the active lookahead gate (3.0 mi / 120s highway, 750 ft / 25s surface), explicitly
+        // clear and end the active cluster maneuver session via NavigationManager so SYNC 4A never
+        // stays frozen on the last turn card (e.g. "235 ft ↑ NY-9A S" or "225 ft ⤵ Saw Mill River Parkw").
+        if (effectiveEmissionMode == EffectiveClusterEmissionMode.GATED && !includeManeuverStep) {
+            val clearedTrip = buildNativeTrip(
+                destination = destination,
+                step = effectiveStep,
+                currentRoadName = currentRoadName,
+                currentSpeedMps = currentSpeedMps,
+                nowEpochMs = nowEpochMs,
+                includeManeuverStep = false,
+                activeRoutePlan = activeRoutePlan,
+                useMetricUnits = useMetricUnits,
+                heldLastValidStep = lastValidStepSnapshot
+            )
+            if (isClusterNavigationActive || lastPushedStepIncluded == true) {
+                runCatching {
+                    if (tripSinkOverride != null) {
+                        tripSinkOverride.invoke(clearedTrip)
+                    } else {
+                        navigationManager?.updateTrip(clearedTrip)
+                    }
+                }
+                clearGatedClusterManeuverSession(
+                    reason = "gated_maneuver_cleared:${decision.triggerReason}",
+                    nowEpochMs = nowEpochMs,
+                    remainingMeters = safeRemainingMeters,
+                    effectiveEmissionMode = effectiveEmissionMode,
+                    useMetricUnits = useMetricUnits,
+                    isLoading = effectiveStep.isRecalculating
+                )
+            } else if (lastPushedStepIncluded == null || forceUpdate || lastEffectiveEmissionMode != effectiveEmissionMode) {
+                if (tripSinkOverride != null) {
+                    tripSinkOverride.invoke(clearedTrip)
+                }
+                lastTripPushAtMs = nowEpochMs
+                lastPushedManeuverKey = null
+                lastPushedDistanceMeters = effectiveStep.distanceMeters
+                lastPushedRemainingMeters = safeRemainingMeters
+                lastPushedStepIncluded = false
+                lastEffectiveEmissionMode = effectiveEmissionMode
+                lastPushedUseMetricUnits = useMetricUnits
+                lastPushedIsLoading = effectiveStep.isRecalculating
+            }
+            return
+        }
+
+        // In Smart Hybrid Gated mode, if a maneuver just completed and the next maneuver is ALREADY
+        // inside the lookahead gate, pulse navigationEnded() before starting the new maneuver so
+        // SYNC 4A's instrument cluster drops the completed turn card cleanly.
+        val gatedDirectManeuverTransition = effectiveEmissionMode == EffectiveClusterEmissionMode.GATED &&
+            isClusterNavigationActive &&
+            lastPushedStepIncluded == true &&
+            lastPushedManeuverKey != null &&
+            decision.maneuverKey != null &&
+            decision.maneuverKey != lastPushedManeuverKey
+        if (gatedDirectManeuverTransition) {
+            gatedManeuverClearCount++
+            runCatching {
+                navigationManager?.navigationEnded()
+                isClusterNavigationActive = false
+            }
         }
 
         // Transition: OFF -> ON for the active trip's cluster session
@@ -1230,7 +1323,36 @@ class ClusterNavigationController(
         }
     }
 
+    private fun clearGatedClusterManeuverSession(
+        reason: String,
+        nowEpochMs: Long,
+        remainingMeters: Int,
+        effectiveEmissionMode: EffectiveClusterEmissionMode,
+        useMetricUnits: Boolean,
+        isLoading: Boolean
+    ) {
+        gatedManeuverClearCount++
+        isClusterNavigationActive = false
+        lastTripPushAtMs = nowEpochMs
+        lastPushedManeuverKey = null
+        lastPushedDistanceMeters = null
+        lastPushedRemainingMeters = remainingMeters
+        lastPushedStepIncluded = false
+        lastEffectiveEmissionMode = effectiveEmissionMode
+        lastPushedUseMetricUnits = useMetricUnits
+        lastPushedIsLoading = isLoading
+        runCatching {
+            navigationManager?.navigationEnded()
+            Log.d(TAG, "Cluster gated maneuver session cleared ($reason)")
+        }.onFailure { err ->
+            Log.w(TAG, "navigationEnded() during gated clear failed: ${err.message}")
+        }
+    }
+
     private fun endClusterSessionInternal(reason: String) {
+        if (isClusterNavigationActive || lastPushedStepIncluded == true) {
+            gatedManeuverClearCount++
+        }
         isClusterNavigationActive = false
         lastTripPushAtMs = 0L
         lastPushedManeuverKey = null

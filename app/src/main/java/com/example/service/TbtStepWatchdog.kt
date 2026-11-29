@@ -346,9 +346,27 @@ class TbtStepWatchdog {
             stallEnteredAtMs = null
         }
 
-        // 2. Off-Route / Stuck Node Regression Check:
-        //    Distance increases by >= +50 ft (15.24 m) from recorded minimum without a heading match.
+        // 2. Receding Completed-Maneuver Check:
+        //    When passing a highway ramp/merge node (e.g. 225–235 ft lateral offset > 48m advance radius)
+        //    and distance then recedes by >= +50 ft (15.24 m) while aligned with the next leg or
+        //    shrinking distance to the following step, immediately advance to the next maneuver.
         val regressionMeters = safeDistMeters - minDistanceToStepMeters
+        val passedCloseApproach = minDistanceToStepMeters <= 95.0
+        if (passedCloseApproach &&
+            regressionMeters >= REGRESSION_INCREASE_METERS &&
+            stepIndex < totalSteps - 1 &&
+            (bearingAlignedWithNextLeg || isNextStepDecreasing)
+        ) {
+            val targetIdx = stepIndex + 1
+            val minFt = (minDistanceToStepMeters * METERS_TO_FEET).toInt()
+            val increaseFt = (regressionMeters * METERS_TO_FEET).toInt()
+            val reason = "Passed maneuver at ${minFt} ft min (+${increaseFt} ft receding) with next-leg progression"
+            resetStepProgress(targetIdx)
+            return TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+        }
+
+        // 3. Off-Route / Stuck Node Regression Check:
+        //    Distance increases by >= +50 ft (15.24 m) from recorded minimum without a heading match.
         val armedForRegression = minDistanceToStepMeters <= REGRESSION_ARM_MAX_METERS
         val cooldownReady = (nowMs - lastResnapAtMs) >= RESNAP_COOLDOWN_MS
         if (armedForRegression &&

@@ -40,6 +40,8 @@ class SpeedLimitProvider(
         private const val FAILURE_COOLDOWN_MS = 12_000L
         private const val SEARCH_RADIUS_METERS = 100
         private const val KPH_TO_MPH = 0.62137119
+        const val HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH: Double = 45.0
+        const val PARALLEL_LOCAL_MAX_REJECT_LIMIT_MPH: Int = 35
     }
 
     private var lastQueryLocation: Location? = null
@@ -52,6 +54,9 @@ class SpeedLimitProvider(
     private var lastResolvedState: String? = null
     private var lastResolvedStreetNumber: String? = null
     private var lastResolvedFormattedAddress: String? = null
+    private var lastConfirmedHighwayLimitMph: Int? = null
+    private var lastConfirmedHighwayRoadName: String? = null
+    private var lastConfirmedHighwayRoadUseTags: List<String> = emptyList()
     private var consecutiveEmptyCount: Int = 0
 
     fun shouldQuery(
@@ -81,7 +86,8 @@ class SpeedLimitProvider(
         location: Location,
         nowMs: Long = System.currentTimeMillis(),
         apiKeyOverride: String? = null,
-        minRefreshIntervalMs: Long = MIN_REFRESH_INTERVAL_MS
+        minRefreshIntervalMs: Long = MIN_REFRESH_INTERVAL_MS,
+        currentSpeedMphOverride: Double? = null
     ): Result<ResolvedRoadLimit> = withContext(Dispatchers.IO) {
         if (!shouldQuery(location, nowMs, minRefreshIntervalMs)) {
             return@withContext Result.success(
@@ -103,6 +109,13 @@ class SpeedLimitProvider(
             RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "SpeedLimit")
             return@withContext Result.success(ResolvedRoadLimit(null, null, "NO_TOMTOM_KEY"))
         }
+
+        val effectiveSpeedMph = currentSpeedMphOverride ?: run {
+            val locMph = if (location.hasSpeed()) location.speed * 2.23693629 else 0.0
+            maxOf(locMph, RadarAppState.currentSpeedMph.value)
+        }
+        val isHighwayContext = effectiveSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH ||
+            RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
 
         val url = buildReverseGeocodeUrl(location.latitude, location.longitude, apiKey)
         val request = Request.Builder()
@@ -127,7 +140,15 @@ class SpeedLimitProvider(
                     error("TomTom Reverse Geocode HTTP ${response.code}")
                 }
                 val body = response.body?.string().orEmpty()
-                val resolved = parseTomTomReverseGeocodeJson(body)
+                val rawResolved = parseTomTomReverseGeocodeJson(
+                    rawJson = body,
+                    currentSpeedMph = effectiveSpeedMph,
+                    isHighwayContext = isHighwayContext
+                )
+                val resolved = applyHighwayParallelRoadGuard(
+                    candidate = rawResolved,
+                    currentSpeedMph = effectiveSpeedMph
+                )
                 lastQueryLocation = Location(location)
                 lastQueryTimeMs = nowMs
                 lastFailureTimeMs = 0L
@@ -181,6 +202,78 @@ class SpeedLimitProvider(
         attempt
     }
 
+    /**
+     * Prevents highway-speed (`> 45 mph`) reverse-geocoding regressions where TomTom snaps onto
+     * a parallel local service road (e.g. Riverside Dr `25 mph` alongside Henry Hudson Pkwy `50 mph`).
+     * When traveling `> 45 mph` and the candidate road is a local/city road with a speed limit `<= 35 mph`
+     * (and not an explicit highway route), holds the last confirmed highway speed limit (`>= 45 mph`)
+     * and highway road metadata until a valid highway-class limit is resolved or speed drops.
+     */
+    internal fun applyHighwayParallelRoadGuard(
+        candidate: ResolvedRoadLimit,
+        currentSpeedMph: Double
+    ): ResolvedRoadLimit {
+        val isCandidateHighwayRoad = LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+            roadName = candidate.roadName,
+            roadUseTags = candidate.roadUseTags
+        )
+        val isCandidateHighwayLimit = (candidate.limitMph != null && candidate.limitMph >= 45) ||
+            (isCandidateHighwayRoad && candidate.limitMph != null && candidate.limitMph >= 40)
+
+        if (isCandidateHighwayLimit) {
+            lastConfirmedHighwayLimitMph = candidate.limitMph
+            if (!candidate.roadName.isNullOrBlank()) {
+                lastConfirmedHighwayRoadName = candidate.roadName
+            }
+            if (candidate.roadUseTags.isNotEmpty()) {
+                lastConfirmedHighwayRoadUseTags = candidate.roadUseTags
+            }
+            return candidate
+        }
+
+        if (isCandidateHighwayRoad) {
+            if (!candidate.roadName.isNullOrBlank()) {
+                lastConfirmedHighwayRoadName = candidate.roadName
+            }
+            if (candidate.roadUseTags.isNotEmpty()) {
+                lastConfirmedHighwayRoadUseTags = candidate.roadUseTags
+            }
+            if (candidate.limitMph == null && currentSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH && lastConfirmedHighwayLimitMph != null) {
+                return candidate.copy(
+                    limitMph = lastConfirmedHighwayLimitMph,
+                    source = "HELD_HIGHWAY_GUARD"
+                )
+            }
+            return candidate
+        }
+
+        val isTravelingAtHighwaySpeed = currentSpeedMph.isFinite() &&
+            currentSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH
+        if (!isTravelingAtHighwaySpeed) {
+            return candidate
+        }
+
+        val isCandidateLocalLowSpeed = (candidate.limitMph != null && candidate.limitMph <= PARALLEL_LOCAL_MAX_REJECT_LIMIT_MPH) ||
+            LocationDrivingModeClassifier.isExplicitCityMetadata(candidate.roadName, candidate.roadUseTags)
+
+        if (isCandidateLocalLowSpeed) {
+            val heldHighwayLimit = lastConfirmedHighwayLimitMph
+                ?: lastResolvedLimitMph?.takeIf { it >= 45 }
+            val heldHighwayRoad = lastConfirmedHighwayRoadName ?: candidate.roadName
+            val heldHighwayTags = lastConfirmedHighwayRoadUseTags.ifEmpty { emptyList() }
+            if (heldHighwayLimit != null) {
+                return candidate.copy(
+                    limitMph = heldHighwayLimit,
+                    roadName = heldHighwayRoad,
+                    roadUseTags = heldHighwayTags,
+                    source = "HELD_HIGHWAY_GUARD"
+                )
+            }
+        }
+
+        return candidate
+    }
+
     internal fun buildReverseGeocodeUrl(lat: Double, lng: Double, apiKey: String): String {
         return String.format(
             Locale.US,
@@ -193,15 +286,37 @@ class SpeedLimitProvider(
         )
     }
 
-    internal fun parseTomTomReverseGeocodeJson(rawJson: String): ResolvedRoadLimit {
+    internal fun parseTomTomReverseGeocodeJson(
+        rawJson: String,
+        currentSpeedMph: Double = 0.0,
+        isHighwayContext: Boolean = false
+    ): ResolvedRoadLimit {
         if (rawJson.isBlank()) return ResolvedRoadLimit(null)
         val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ResolvedRoadLimit(null)
         val addresses = root.optJSONArray("addresses") ?: return ResolvedRoadLimit(null)
         if (addresses.length() == 0) return ResolvedRoadLimit(null)
 
-        val first = addresses.optJSONObject(0) ?: return ResolvedRoadLimit(null)
-        val addr = first.optJSONObject("address") ?: return ResolvedRoadLimit(null)
+        val candidates = mutableListOf<ResolvedRoadLimit>()
+        for (idx in 0 until addresses.length()) {
+            val item = addresses.optJSONObject(idx) ?: continue
+            val addr = item.optJSONObject("address") ?: continue
+            candidates.add(parseSingleAddressCandidate(addr))
+        }
+        if (candidates.isEmpty()) return ResolvedRoadLimit(null)
 
+        if (candidates.size > 1 && (currentSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH || isHighwayContext)) {
+            val highwayCandidate = candidates.firstOrNull { cand ->
+                LocationDrivingModeClassifier.isExplicitHighwayMetadata(cand.roadName, cand.roadUseTags) ||
+                    (cand.limitMph != null && cand.limitMph >= 45)
+            }
+            if (highwayCandidate != null) {
+                return highwayCandidate
+            }
+        }
+        return candidates.first()
+    }
+
+    private fun parseSingleAddressCandidate(addr: JSONObject): ResolvedRoadLimit {
         val speedLimitStr = addr.optString("speedLimit", "").trim()
         val parsedMph = parseTomTomSpeedLimitToMph(speedLimitStr)
 
