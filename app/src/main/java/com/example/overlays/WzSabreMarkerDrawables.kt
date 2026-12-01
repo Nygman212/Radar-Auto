@@ -11,14 +11,22 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import com.example.sabre.AheadFilter
+import com.example.service.VoiceAlertPolicy
+import com.example.state.LatLngPoint
 import com.example.state.SabreAlertType
+import com.example.state.TrafficCameraType
+import com.example.state.VehicleProfile
 import kotlin.math.roundToInt
 
 /**
- * Renders cached, high-contrast map-pinned markers for WzSabre alerts shared across
- * both Android Auto active driving maps and the phone route overview map:
- * - **Police / Speed Trap**: Police siren (`🚨`) beacon badge with glowing red/blue dome & flare rays
- * - **Silent / Hazard Alerts**: High-visibility amber Warning Triangle (`⚠️`) marker with bold `!`
+ * Renders cached, high-contrast map-pinned markers for WzSabre alerts and traffic cameras shared
+ * across both Android Auto active driving maps and the phone route overview map:
+ * - **Police / Speed Trap**: Police siren (`🚨`) beacon badge with glowing red/blue dome, flare rays & `#0F172A` dark outer contrast halo
+ * - **Silent / Hazard Alerts**: High-visibility amber Warning Triangle (`⚠️`) marker with bold `!` & `#0F172A` dark outer contrast halo
+ * - **Traffic Cameras**: High-contrast camera lens badge with `#0F172A` dark outer contrast stroke/halo
+ * - **Per-Vehicle Scale**: Base `22dp` at `1.0x` multiplied by the active vehicle's `hazardIconScale` (`1.0x`–`4.0x`, default `2.0x` = `44dp`)
+ * - **Passed-Event Smooth Fade & Culling**: Fades smoothly from `50 ft` to `150 ft` behind the vehicle and culls at `> 150 ft` behind
  */
 object WzSabreMarkerDrawables {
 
@@ -34,16 +42,44 @@ object WzSabreMarkerDrawables {
         val dimmed: Boolean
     )
 
-    private const val MAX_CACHE_ENTRIES = 24
+    private data class CameraCacheKey(
+        val cameraType: TrafficCameraType,
+        val sizePx: Int,
+        val dimmed: Boolean
+    )
+
+    private const val MAX_CACHE_ENTRIES = 48
     private val bitmapCache = LinkedHashMap<CacheKey, Bitmap>(MAX_CACHE_ENTRIES, 0.75f, true)
+    private val cameraBitmapCache = LinkedHashMap<CameraCacheKey, Bitmap>(MAX_CACHE_ENTRIES, 0.75f, true)
 
     const val ICON_ROTATION_ALIGNMENT: String = ProximityRingStyle.ICON_ROTATION_ALIGNMENT
     const val ICON_ROTATE_DEG: Float = ProximityRingStyle.ICON_ROTATE_DEG
 
+    /** Base 1.0x marker size in dp (`22dp` at `1.0x`, `44dp` at default `2.0x`, `88dp` at `4.0x`). */
+    const val BASE_MARKER_SIZE_DP: Float = 22f
+    const val MIN_HAZARD_ICON_SCALE: Float = VehicleProfile.MIN_HAZARD_ICON_SCALE
+    const val MAX_HAZARD_ICON_SCALE: Float = VehicleProfile.MAX_HAZARD_ICON_SCALE
+    const val DEFAULT_HAZARD_ICON_SCALE: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE
+
     const val DEFAULT_MARKER_SIZE_DP: Float = 44f
     const val INLINE_HAZARD_MARKER_SIZE_DP: Float = 42f
     const val OFF_CORRIDOR_MARKER_SIZE_DP: Float = 36f
+    const val OFF_CORRIDOR_SCALE_FACTOR: Float = OFF_CORRIDOR_MARKER_SIZE_DP / DEFAULT_MARKER_SIZE_DP
+    const val InlineHazardScaleFactor: Float = INLINE_HAZARD_MARKER_SIZE_DP / DEFAULT_MARKER_SIZE_DP
     const val HAZARD_BADGE_BORDER_DP: Float = 2.5f
+
+    /** Crisp dark outer contrast stroke/halo (`#0F172A`) for separation over satellite tiles and heatmap blobs. */
+    const val OUTER_CONTRAST_HALO_COLOR_ARGB: Int = 0xFF0F172A.toInt()
+
+    /** Smooth behind-vehicle fade window (`50 ft` -> `150 ft` behind) and full culling threshold (`> 150 ft`). */
+    const val PASSED_FADE_START_FEET: Double = 50.0
+    const val PASSED_CULL_FEET: Double = ProximityRingStyle.PASSED_HAZARD_DISMISS_FEET // 150.0 ft
+    private const val FEET_TO_METERS: Double = 0.3048
+    private const val PASSED_BEARING_DELTA_DEG: Double = 100.0
+    private const val ROUTE_CORRIDOR_LATERAL_MAX_METERS: Double = 90.0
+
+    fun normalizeHazardIconScale(scale: Float): Float =
+        VehicleProfile.normalizeHazardIconScale(scale)
 
     fun visualKindFor(type: SabreAlertType): MarkerVisualKind = when (type) {
         SabreAlertType.POLICE,
@@ -51,23 +87,179 @@ object WzSabreMarkerDrawables {
         else -> MarkerVisualKind.WARNING_TRIANGLE
     }
 
-    fun recommendedSizeDpFor(type: SabreAlertType, offCorridor: Boolean = false): Float {
-        if (offCorridor) return OFF_CORRIDOR_MARKER_SIZE_DP
-        return when (visualKindFor(type)) {
-            MarkerVisualKind.POLICE_SIREN -> DEFAULT_MARKER_SIZE_DP
-            MarkerVisualKind.WARNING_TRIANGLE -> INLINE_HAZARD_MARKER_SIZE_DP
+    /**
+     * Multiplies the `22dp` (`1.0x`) base marker size by the active vehicle's [hazardIconScale]
+     * (`1.0x`–`4.0x`, default `2.0x` = `44dp`), applying a subtle proportional reduction
+     * (`~0.82x`, `36dp` at `2.0x`) for off-corridor markers so on-route threats stay dominant.
+     */
+    fun recommendedSizeDpFor(
+        type: SabreAlertType,
+        offCorridor: Boolean = false,
+        hazardIconScale: Float = DEFAULT_HAZARD_ICON_SCALE
+    ): Float {
+        val clampedScale = normalizeHazardIconScale(hazardIconScale)
+        val scaledOnRouteDp = BASE_MARKER_SIZE_DP * clampedScale
+        return if (offCorridor) {
+            scaledOnRouteDp * OFF_CORRIDOR_SCALE_FACTOR
+        } else {
+            scaledOnRouteDp
         }
+    }
+
+    fun recommendedInlineHazardSizeDp(
+        hazardIconScale: Float = DEFAULT_HAZARD_ICON_SCALE,
+        offCorridor: Boolean = false
+    ): Float {
+        val clampedScale = normalizeHazardIconScale(hazardIconScale)
+        val scaledBaseDp = BASE_MARKER_SIZE_DP * clampedScale
+        return if (offCorridor) {
+            scaledBaseDp * OFF_CORRIDOR_SCALE_FACTOR
+        } else {
+            scaledBaseDp
+        }
+    }
+
+    fun recommendedCameraSizeDp(
+        hazardIconScale: Float = DEFAULT_HAZARD_ICON_SCALE,
+        offCorridor: Boolean = false
+    ): Float {
+        val clampedScale = normalizeHazardIconScale(hazardIconScale)
+        val scaledBaseDp = BASE_MARKER_SIZE_DP * clampedScale
+        return if (offCorridor) {
+            scaledBaseDp * OFF_CORRIDOR_SCALE_FACTOR
+        } else {
+            scaledBaseDp
+        }
+    }
+
+    fun recommendedCameraSizePx(
+        hazardIconScale: Float = DEFAULT_HAZARD_ICON_SCALE,
+        density: Float = 1.5f,
+        offCorridor: Boolean = false
+    ): Int {
+        val safeDensity = density.coerceAtLeast(1f)
+        val sizeDp = recommendedCameraSizeDp(hazardIconScale = hazardIconScale, offCorridor = offCorridor)
+        return (sizeDp * safeDensity).roundToInt().coerceIn(18, 360)
+    }
+
+    /**
+     * Computes how many feet behind the vehicle an event lies along the active route corridor
+     * (when `routePoints.size >= 2` and within `90m` lateral corridor) or behind the vehicle's
+     * current heading cone (`deltaDeg > 100°`). Returns `0.0` when the event is ahead or stationary without heading.
+     */
+    fun computePassedBehindDistanceFeet(
+        eventLat: Double,
+        eventLng: Double,
+        carPoint: LatLngPoint?,
+        carHeadingDeg: Double?,
+        routePoints: List<LatLngPoint> = emptyList()
+    ): Double {
+        if (carPoint == null || !eventLat.isFinite() || !eventLng.isFinite()) return 0.0
+        val eventPt = LatLngPoint(eventLat, eventLng)
+
+        if (routePoints.size >= 2) {
+            val signed = AheadFilter.signedRouteAheadMeters(carPoint, eventPt, routePoints)
+            if (signed != null) {
+                val (aheadMeters, eventLateralMeters) = signed
+                if (eventLateralMeters <= ROUTE_CORRIDOR_LATERAL_MAX_METERS) {
+                    return if (aheadMeters < 0.0) (-aheadMeters / FEET_TO_METERS) else 0.0
+                }
+            }
+        }
+
+        if (carHeadingDeg == null || !carHeadingDeg.isFinite()) return 0.0
+        val distMeters = AheadFilter.haversineMeters(carPoint, eventPt)
+        if (distMeters <= 0.0) return 0.0
+        val bearingToEvent = VoiceAlertPolicy.initialBearingDegrees(
+            carPoint.lat,
+            carPoint.lng,
+            eventLat,
+            eventLng
+        )
+        val deltaDeg = VoiceAlertPolicy.angularDeltaDegrees(carHeadingDeg, bearingToEvent)
+        return if (deltaDeg > PASSED_BEARING_DELTA_DEG) {
+            distMeters / FEET_TO_METERS
+        } else {
+            0.0
+        }
+    }
+
+    /**
+     * Smoothly fades passed markers from `100%` of [baseAlpha] at `50 ft` behind down to `0%` at
+     * `150 ft` behind, returning `0f` once the vehicle is `> 150 ft` past the event coordinate.
+     */
+    fun computePassedEventOpacity(
+        eventLat: Double,
+        eventLng: Double,
+        carPoint: LatLngPoint?,
+        carHeadingDeg: Double?,
+        routePoints: List<LatLngPoint> = emptyList(),
+        baseAlpha: Float = 1.0f
+    ): Float {
+        val clampedBase = baseAlpha.coerceIn(0f, 1f)
+        val behindFeet = computePassedBehindDistanceFeet(
+            eventLat = eventLat,
+            eventLng = eventLng,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            routePoints = routePoints
+        )
+        if (behindFeet > PASSED_CULL_FEET) return 0f
+        if (behindFeet <= PASSED_FADE_START_FEET) return clampedBase
+        val progress = ((behindFeet - PASSED_FADE_START_FEET) / (PASSED_CULL_FEET - PASSED_FADE_START_FEET))
+            .toFloat()
+            .coerceIn(0f, 1f)
+        return (clampedBase * (1f - progress)).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Returns true once the vehicle is `> 150 ft` past the event coordinate so trailing markers
+     * and hazard geofence pills are culled completely.
+     */
+    fun isEventCulledAfterPassing(
+        eventLat: Double,
+        eventLng: Double,
+        carPoint: LatLngPoint?,
+        carHeadingDeg: Double?,
+        routePoints: List<LatLngPoint> = emptyList()
+    ): Boolean {
+        if (ProximityRingStyle.isEventPassedBeyondFeet(
+                eventLat = eventLat,
+                eventLng = eventLng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints,
+                thresholdFeet = PASSED_CULL_FEET
+            )
+        ) {
+            return true
+        }
+        return computePassedBehindDistanceFeet(
+            eventLat = eventLat,
+            eventLng = eventLng,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg,
+            routePoints = routePoints
+        ) > PASSED_CULL_FEET
     }
 
     fun createMarkerDrawable(
         context: Context,
         alertType: SabreAlertType,
         sizeDp: Float = recommendedSizeDpFor(alertType),
-        dimmed: Boolean = false
+        dimmed: Boolean = false,
+        hazardIconScale: Float? = null
     ): Drawable {
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val sizePx = (sizeDp * density).roundToInt().coerceIn(36, 224)
-        val borderPx = (HAZARD_BADGE_BORDER_DP * density).roundToInt().coerceAtLeast(2)
+        val effectiveSizeDp = if (hazardIconScale != null) {
+            recommendedSizeDpFor(type = alertType, offCorridor = dimmed, hazardIconScale = hazardIconScale)
+        } else {
+            sizeDp
+        }
+        val sizePx = (effectiveSizeDp * density).roundToInt().coerceIn(18, 360)
+        val borderPx = ((HAZARD_BADGE_BORDER_DP * (effectiveSizeDp / DEFAULT_MARKER_SIZE_DP).coerceIn(0.65f, 2.0f)) * density)
+            .roundToInt()
+            .coerceAtLeast(2)
         val kind = visualKindFor(alertType)
         val bmp = createBitmap(kind, sizePx, dimmed, borderPx)
         return BitmapDrawable(context.resources, bmp)
@@ -76,13 +268,60 @@ object WzSabreMarkerDrawables {
     fun createHazardBadgeDrawable(
         context: Context,
         sizeDp: Float = INLINE_HAZARD_MARKER_SIZE_DP,
-        dimmed: Boolean = false
+        dimmed: Boolean = false,
+        hazardIconScale: Float? = null
     ): Drawable {
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val sizePx = (sizeDp * density).roundToInt().coerceIn(36, 224)
-        val borderPx = (HAZARD_BADGE_BORDER_DP * density).roundToInt().coerceAtLeast(2)
+        val effectiveSizeDp = if (hazardIconScale != null) {
+            recommendedInlineHazardSizeDp(hazardIconScale = hazardIconScale, offCorridor = dimmed)
+        } else {
+            sizeDp
+        }
+        val sizePx = (effectiveSizeDp * density).roundToInt().coerceIn(18, 360)
+        val borderPx = ((HAZARD_BADGE_BORDER_DP * (effectiveSizeDp / DEFAULT_MARKER_SIZE_DP).coerceIn(0.65f, 2.0f)) * density)
+            .roundToInt()
+            .coerceAtLeast(2)
         val bmp = createBitmap(MarkerVisualKind.WARNING_TRIANGLE, sizePx, dimmed, borderPx)
         return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createCameraMarkerDrawable(
+        context: Context,
+        cameraType: TrafficCameraType,
+        sizeDp: Float = recommendedCameraSizeDp(DEFAULT_HAZARD_ICON_SCALE),
+        dimmed: Boolean = false,
+        hazardIconScale: Float? = null
+    ): Drawable {
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val effectiveSizeDp = if (hazardIconScale != null) {
+            recommendedCameraSizeDp(hazardIconScale = hazardIconScale, offCorridor = dimmed)
+        } else {
+            sizeDp
+        }
+        val sizePx = (effectiveSizeDp * density).roundToInt().coerceIn(18, 360)
+        val bmp = createCameraBitmap(cameraType, sizePx, dimmed)
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    fun createCameraBitmap(
+        cameraType: TrafficCameraType,
+        sizePx: Int,
+        dimmed: Boolean = false
+    ): Bitmap {
+        val safeSize = sizePx.coerceIn(18, 360)
+        val key = CameraCacheKey(cameraType, safeSize, dimmed)
+        synchronized(cameraBitmapCache) {
+            cameraBitmapCache[key]?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        val rendered = renderCameraMarkerBitmap(cameraType, safeSize, dimmed)
+        synchronized(cameraBitmapCache) {
+            cameraBitmapCache[key] = rendered
+            while (cameraBitmapCache.size > MAX_CACHE_ENTRIES) {
+                val eldest = cameraBitmapCache.keys.firstOrNull() ?: break
+                cameraBitmapCache.remove(eldest)
+            }
+        }
+        return rendered
     }
 
     fun createBitmap(
@@ -91,8 +330,8 @@ object WzSabreMarkerDrawables {
         dimmed: Boolean = false,
         borderPx: Int = 3
     ): Bitmap {
-        val safeSize = sizePx.coerceIn(30, 224)
-        val safeBorder = borderPx.coerceIn(2, 14)
+        val safeSize = sizePx.coerceIn(18, 360)
+        val safeBorder = borderPx.coerceIn(2, 18)
         val key = CacheKey(kind, safeSize, safeBorder, dimmed)
         synchronized(bitmapCache) {
             bitmapCache[key]?.takeIf { !it.isRecycled }?.let { return it }
@@ -115,6 +354,9 @@ object WzSabreMarkerDrawables {
         synchronized(bitmapCache) {
             bitmapCache.clear()
         }
+        synchronized(cameraBitmapCache) {
+            cameraBitmapCache.clear()
+        }
     }
 
     private fun renderPoliceSirenBitmap(size: Int, dimmed: Boolean): Bitmap {
@@ -125,38 +367,38 @@ object WzSabreMarkerDrawables {
         val cy = s * 0.5f
         val alphaScale = if (dimmed) 0.55f else 1.0f
 
-        // Drop shadow & dark outer contrast ring (#CC0B0F17) + crisp white inner border
+        // Crisp dark outer contrast stroke/halo (#0F172A) so markers stand out against satellite tiles & heatmaps
         val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((170 * alphaScale).roundToInt(), 11, 15, 23)
+            color = Color.argb((210 * alphaScale).roundToInt(), 15, 23, 42)
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy + s * 0.025f, s * 0.465f, shadowPaint)
+        canvas.drawCircle(cx, cy + s * 0.02f, s * 0.475f, shadowPaint)
 
         val outerDarkHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((220 * alphaScale).roundToInt(), 11, 15, 23)
+            color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42) // #0F172A
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.045f).coerceAtLeast(2.0f)
+            strokeWidth = (s * 0.075f).coerceAtLeast(2.2f)
         }
-        canvas.drawCircle(cx, cy, s * 0.45f, outerDarkHalo)
+        canvas.drawCircle(cx, cy, s * 0.452f, outerDarkHalo)
 
         val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((250 * alphaScale).roundToInt(), 15, 23, 42)
+            color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42) // #0F172A
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(cx, cy, s * 0.43f, badgeFill)
+        canvas.drawCircle(cx, cy, s * 0.425f, badgeFill)
 
         val badgeRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((252 * alphaScale).roundToInt(), 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.068f).coerceAtLeast(2.4f)
+            strokeWidth = (s * 0.062f).coerceAtLeast(2.0f)
         }
-        canvas.drawCircle(cx, cy, s * 0.415f, badgeRim)
+        canvas.drawCircle(cx, cy, s * 0.405f, badgeRim)
 
         // Radiating emergency flare rays around the siren dome
         val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((230 * alphaScale).roundToInt(), 253, 224, 71)
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.045f).coerceAtLeast(1.8f)
+            strokeWidth = (s * 0.045f).coerceAtLeast(1.6f)
             strokeCap = Paint.Cap.ROUND
         }
         canvas.drawLine(cx, s * 0.14f, cx, s * 0.23f, rayPaint)
@@ -191,7 +433,7 @@ object WzSabreMarkerDrawables {
         val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((210 * alphaScale).roundToInt(), 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.045f).coerceAtLeast(1.6f)
+            strokeWidth = (s * 0.045f).coerceAtLeast(1.4f)
             strokeCap = Paint.Cap.ROUND
         }
         canvas.drawLine(s * 0.38f, s * 0.42f, s * 0.45f, s * 0.37f, highlightPaint)
@@ -211,9 +453,9 @@ object WzSabreMarkerDrawables {
     }
 
     /**
-     * Renders a 36dp–44dp proportioned inline hazard warning triangle inside a high-contrast dark
-     * circular badge (`#0F172A` fill, crisp dark/white outer contrast border + `#F59E0B` amber ring)
-     * so it stands out sharply at highway speeds over satellite imagery and traffic polylines.
+     * Renders an inline hazard warning triangle inside a high-contrast dark circular badge
+     * (`#0F172A` outer contrast halo/stroke + crisp white rim + `#F59E0B` amber inner ring)
+     * so it stands out sharply at highway speeds over satellite imagery and heatmap overlays.
      */
     private fun renderWarningTriangleBitmap(size: Int, borderPx: Int, dimmed: Boolean): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -223,22 +465,29 @@ object WzSabreMarkerDrawables {
         val cy = s * 0.5f
         val alphaScale = if (dimmed) 0.55f else 1.0f
         val strokeW = borderPx.toFloat().coerceAtMost(s * 0.11f)
+        val badgeRadius = (s * 0.435f) - strokeW * 0.45f
 
-        // Outer dark translucent drop halo (#CC0B0F17) for separation over bright satellite tiles
-        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb((195 * alphaScale).roundToInt(), 11, 15, 23)
+        // Crisp #0F172A dark outer contrast halo/stroke for separation over satellite tiles & heatmap blobs
+        val outerHaloFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((220 * alphaScale).roundToInt(), 15, 23, 42) // #0F172A
             style = Paint.Style.FILL
         }
-        val badgeRadius = (s * 0.445f) - strokeW * 0.5f
-        canvas.drawCircle(cx, cy + s * 0.02f, badgeRadius + strokeW * 0.75f, shadowPaint)
+        canvas.drawCircle(cx, cy + s * 0.015f, badgeRadius + strokeW * 0.85f, outerHaloFillPaint)
 
-        // Crisp white outer contrast rim (#FFFFFF)
+        val outerDarkHaloStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42) // #0F172A
+            style = Paint.Style.STROKE
+            strokeWidth = (strokeW * 0.9f).coerceAtLeast(2.2f)
+        }
+        canvas.drawCircle(cx, cy, badgeRadius + strokeW * 0.65f, outerDarkHaloStrokePaint)
+
+        // Crisp white inner contrast rim (#FFFFFF)
         val outerWhiteRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((248 * alphaScale).roundToInt(), 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = (strokeW * 0.75f).coerceAtLeast(2.0f)
+            strokeWidth = (strokeW * 0.68f).coerceAtLeast(1.8f)
         }
-        canvas.drawCircle(cx, cy, badgeRadius + strokeW * 0.35f, outerWhiteRimPaint)
+        canvas.drawCircle(cx, cy, badgeRadius + strokeW * 0.25f, outerWhiteRimPaint)
 
         // High-contrast #0F172A obsidian circular badge fill
         val badgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -251,7 +500,7 @@ object WzSabreMarkerDrawables {
         val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((255 * alphaScale).roundToInt(), 245, 158, 11)
             style = Paint.Style.STROKE
-            strokeWidth = (strokeW * 0.78f).coerceAtLeast(1.8f)
+            strokeWidth = (strokeW * 0.75f).coerceAtLeast(1.6f)
         }
         canvas.drawCircle(cx, cy, badgeRadius - strokeW * 0.25f, badgeBorderPaint)
 
@@ -265,7 +514,7 @@ object WzSabreMarkerDrawables {
         val triangleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((255 * alphaScale).roundToInt(), 245, 158, 11)
             style = Paint.Style.STROKE
-            strokeWidth = (s * 0.055f).coerceAtLeast(1.8f)
+            strokeWidth = (s * 0.055f).coerceAtLeast(1.6f)
             strokeJoin = Paint.Join.ROUND
         }
         val triangleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -279,12 +528,72 @@ object WzSabreMarkerDrawables {
         val exclPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb((255 * alphaScale).roundToInt(), 15, 23, 42)
             style = Paint.Style.FILL_AND_STROKE
-            strokeWidth = (s * 0.068f).coerceAtLeast(2.0f)
+            strokeWidth = (s * 0.068f).coerceAtLeast(1.8f)
             strokeCap = Paint.Cap.ROUND
         }
         canvas.drawLine(cx, s * 0.37f, cx, s * 0.54f, exclPaint)
         exclPaint.style = Paint.Style.FILL
-        canvas.drawCircle(cx, s * 0.635f, (s * 0.042f).coerceAtLeast(1.6f), exclPaint)
+        canvas.drawCircle(cx, s * 0.635f, (s * 0.042f).coerceAtLeast(1.4f), exclPaint)
+
+        return bmp
+    }
+
+    /**
+     * Renders a scaled upright traffic camera marker with a crisp `#0F172A` dark outer contrast
+     * stroke/halo, white inner border, vivid camera type fill, and centered camera lens glyph.
+     */
+    private fun renderCameraMarkerBitmap(
+        cameraType: TrafficCameraType,
+        size: Int,
+        dimmed: Boolean
+    ): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val s = size.toFloat()
+        val cx = s * 0.5f
+        val cy = s * 0.5f
+        val alphaScale = if (dimmed) 0.58f else 1.0f
+
+        val accentFill = when (cameraType) {
+            TrafficCameraType.SPEED_CAMERA -> Color.argb((252 * alphaScale).roundToInt(), 168, 85, 247)
+            TrafficCameraType.RED_LIGHT_CAMERA -> Color.argb((252 * alphaScale).roundToInt(), 239, 68, 68)
+            TrafficCameraType.COMBINED -> Color.argb((252 * alphaScale).roundToInt(), 245, 158, 11)
+        }
+
+        // #0F172A dark outer contrast halo/stroke
+        val outerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42) // #0F172A
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, s * 0.465f, outerHaloPaint)
+
+        // Crisp white inner contrast ring
+        val whiteRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((250 * alphaScale).roundToInt(), 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = (s * 0.06f).coerceAtLeast(1.6f)
+        }
+        canvas.drawCircle(cx, cy, s * 0.395f, whiteRimPaint)
+
+        // Vivid camera badge fill
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentFill
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, s * 0.365f, fillPaint)
+
+        // Centered camera lens ring & dark aperture core (#0F172A)
+        val lensOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((245 * alphaScale).roundToInt(), 255, 255, 255)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, s * 0.165f, lensOuterPaint)
+
+        val lensCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb((252 * alphaScale).roundToInt(), 15, 23, 42)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, s * 0.095f, lensCorePaint)
 
         return bmp
     }

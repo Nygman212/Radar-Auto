@@ -22,15 +22,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -41,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -55,7 +61,14 @@ import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.R
 import com.example.auto.AutoViewportMetrics
+import com.example.service.ClusterPacketMirrorGateState
+import com.example.service.ClusterPacketMirrorSnapshot
+import com.example.service.CrashRingBuffer
+import com.example.service.CrashRingEntry
 import com.example.service.MapTileCacheStats
+import com.example.service.ReplayBogeyPreset
+import com.example.service.ReplayFaultMode
+import com.example.service.SelfModeReplayState
 import com.example.service.TelemetryLogStorageStats
 import com.example.state.ActiveTripTelemetry
 import com.example.state.AiTriageHealthState
@@ -76,6 +89,7 @@ import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarTheme
@@ -991,3 +1005,585 @@ fun DiagnosticsCollapsibleTraceHeader(
         }
     }
 }
+
+@Composable
+fun DiagnosticsSelfModeReplayCard(
+    replayState: SelfModeReplayState,
+    onStartReplay: () -> Unit,
+    onStopReplay: () -> Unit,
+    onToggleFreeDrive: () -> Unit,
+    onTriggerRapidTurns: () -> Unit,
+    onTriggerBriefReroute: () -> Unit,
+    onTriggerGpsDropout: () -> Unit,
+    onSelectBogeyPreset: (ReplayBogeyPreset) -> Unit,
+    onToggleOpenHeadunitLoop: () -> Unit = { com.example.service.SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val anyReplayActive = replayState.isRunning || replayState.isSimulationLoopActive
+    val borderColor = when {
+        replayState.activeFault != ReplayFaultMode.NONE -> RadarAmber.copy(alpha = 0.75f)
+        anyReplayActive -> SignalEmerald.copy(alpha = 0.7f)
+        else -> ElectricCyan.copy(alpha = 0.45f)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_self_mode_replay_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DirectionsCar,
+                        contentDescription = null,
+                        tint = if (anyReplayActive) SignalEmerald else ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "SYNC 4A SELF-MODE DRIVE REPLAY",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (anyReplayActive) SignalEmerald else ElectricCyan
+                    )
+                }
+                DiagnosticsStatusChip(
+                    text = when {
+                        replayState.isSimulationLoopActive -> "HEADUNIT LOOP"
+                        replayState.isRunning && replayState.isFreeDrive -> "FREE-DRIVE"
+                        replayState.isRunning -> "ACTIVE"
+                        else -> "STANDBY"
+                    },
+                    isOk = anyReplayActive
+                )
+            }
+
+            // Prominent Open Headunit Continuous Scripted Loop Button + Phase/Timer Status Line
+            FilledTonalButton(
+                onClick = onToggleOpenHeadunitLoop,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_open_headunit_loop_button")
+            ) {
+                Icon(
+                    imageVector = if (replayState.isSimulationLoopActive) Icons.Default.Stop else Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (replayState.isSimulationLoopActive) {
+                        "Stop Open Headunit Loop"
+                    } else {
+                        "Start Open Headunit Loop"
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Text(
+                text = if (replayState.isSimulationLoopActive) {
+                    "Loop Phase: ${replayState.loopPhaseLabel} • R8 LIVE (Ephemeral Mode)"
+                } else {
+                    "Loop Status: ${replayState.loopPhaseLabel} • 150s Nav -> Arrival Gate -> 45s Free-Drive"
+                },
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                fontWeight = if (replayState.isSimulationLoopActive) FontWeight.Bold else FontWeight.Normal,
+                color = if (replayState.isSimulationLoopActive) SignalEmerald else secondaryTextColor,
+                modifier = Modifier.testTag("diagnostics_open_headunit_loop_status")
+            )
+
+            Text(
+                text = "${replayState.corridorSegmentLabel} • ${replayState.simulatedSpeedMph.roundToInt()} mph • " +
+                    "Step ${replayState.stepDistanceLabel} • Alt ${replayState.simulatedAltitudeFeet} ft",
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                color = primaryTextColor,
+                modifier = Modifier.testTag("diagnostics_replay_telemetry_line")
+            )
+
+            val faultLine = if (replayState.activeFault != ReplayFaultMode.NONE) {
+                "Fault: ${replayState.activeFault.label} (${replayState.faultRemainingSec}s) • RF: ${replayState.bogeyPreset.label}"
+            } else {
+                "NY-9A N -> W 79th -> Columbus -> E 84th • RF: ${replayState.bogeyPreset.label}"
+            }
+            Text(
+                text = faultLine,
+                fontFamily = MonoFontFamily,
+                fontSize = 10.5.sp,
+                color = if (replayState.activeFault != ReplayFaultMode.NONE) RadarAmber else secondaryTextColor
+            )
+
+            val killSwitchBanner = replayState.killSwitchNotice
+            Text(
+                text = killSwitchBanner ?: "Real-Drive Kill-Switch armed: auto-stops if live GNSS > 5 mph or on restart",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                color = if (killSwitchBanner != null) LaserCrimson else secondaryTextColor,
+                modifier = Modifier.testTag("diagnostics_replay_killswitch_notice")
+            )
+
+            // Row 1: Start / Stop + Free-Drive Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = if (replayState.isRunning) onStopReplay else onStartReplay,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_start_stop_button")
+                ) {
+                    Icon(
+                        imageVector = if (replayState.isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (replayState.isRunning) "Stop Replay" else "Start Replay",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                OutlinedButton(
+                    onClick = onToggleFreeDrive,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_free_drive_button")
+                ) {
+                    Text(
+                        text = if (replayState.isFreeDrive) "Free-Drive: ON" else "Free-Drive: OFF",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+
+            // Row 2: One-Tap Fault & Maneuver Triggers
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onTriggerRapidTurns,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_rapid_turns_button")
+                ) {
+                    Text(
+                        text = "Rapid Turns",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                OutlinedButton(
+                    onClick = onTriggerBriefReroute,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_reroute_button")
+                ) {
+                    Text(
+                        text = "Reroute 2.5s",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                OutlinedButton(
+                    onClick = onTriggerGpsDropout,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_gps_dropout_button")
+                ) {
+                    Text(
+                        text = "GPS Drop 12s",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+
+            // Row 3: Multi-Bogey + Waze + Hotspot Burst
+            FilledTonalButton(
+                onClick = { onSelectBogeyPreset(ReplayBogeyPreset.MULTI_3_R8) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_replay_multibogey_burst_button")
+            ) {
+                Text(
+                    text = "3-Bogey R8 + Waze Police/Traffic + 850ft Hotspot",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+
+            // Row 4: Bogey / Detector State Toggles
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onSelectBogeyPreset(ReplayBogeyPreset.SINGLE_R8) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_single_bogey_button")
+                ) {
+                    Text(
+                        text = "1 Bogey",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onSelectBogeyPreset(ReplayBogeyPreset.R4_OMNI) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_r4_omni_button")
+                ) {
+                    Text(
+                        text = "R4 Omni",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onSelectBogeyPreset(ReplayBogeyPreset.CLEAR_0) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_clear_bogeys_button")
+                ) {
+                    Text(
+                        text = "Clear (0)",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onSelectBogeyPreset(ReplayBogeyPreset.DISCONNECTED_NO_R8) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_replay_no_r8_button")
+                ) {
+                    Text(
+                        text = "NO R8",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DiagnosticsClusterPacketMirrorCard(
+    snapshot: ClusterPacketMirrorSnapshot,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val tsFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
+    val heartbeatText = if (snapshot.heartbeatTimestampMs > 0L) {
+        tsFormatter.format(Date(snapshot.heartbeatTimestampMs))
+    } else {
+        "--:--:--"
+    }
+    val gateActive = snapshot.gateState == ClusterPacketMirrorGateState.GATED_ACTIVE ||
+        snapshot.gateState == ClusterPacketMirrorGateState.FULL_TRIP
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            1.dp,
+            if (gateActive) SignalEmerald.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_cluster_packet_mirror_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Speed,
+                        contentDescription = null,
+                        tint = if (gateActive) SignalEmerald else ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "CLUSTER TBT PACKET MIRROR",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (gateActive) SignalEmerald else ElectricCyan
+                    )
+                }
+                DiagnosticsStatusChip(
+                    text = snapshot.gateState.label,
+                    isOk = gateActive
+                )
+            }
+
+            Text(
+                text = "Step: ${snapshot.maneuverLabel} • ${snapshot.normalizedStreetName} (${snapshot.remainingStepDistance})",
+                fontFamily = MonoFontFamily,
+                fontSize = 11.sp,
+                color = primaryTextColor,
+                modifier = Modifier.testTag("diagnostics_cluster_mirror_step")
+            )
+            Text(
+                text = "Cue: ${snapshot.stepCue}",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.5.sp,
+                color = secondaryTextColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Dest Est: ${snapshot.destinationEstimate} • Road: ${snapshot.currentRoad}",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.5.sp,
+                color = primaryTextColor
+            )
+            Text(
+                text = "Loading: ${snapshot.isLoading} • 1Hz Beat: $heartbeatText (#${snapshot.updateCount}) • ${snapshot.sourceLabel}",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                color = if (snapshot.isLoading) RadarAmber else secondaryTextColor,
+                modifier = Modifier.testTag("diagnostics_cluster_mirror_heartbeat")
+            )
+        }
+    }
+}
+
+@Composable
+fun DiagnosticsCrashRingBufferCard(
+    entries: List<CrashRingEntry>,
+    copiedNotice: Boolean,
+    onCopyCrashLog: () -> Unit,
+    onClearCrashLog: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val tsFormatter = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.US) }
+    val hasCrashes = entries.isNotEmpty()
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            1.dp,
+            if (hasCrashes) LaserCrimson.copy(alpha = 0.7f) else ElectricCyan.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_crash_ring_buffer_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BugReport,
+                        contentDescription = null,
+                        tint = if (hasCrashes) LaserCrimson else ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "CRASH & EXCEPTION RING BUFFER",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (hasCrashes) LaserCrimson else ElectricCyan
+                    )
+                }
+                DiagnosticsStatusChip(
+                    text = "${entries.size}/${CrashRingBuffer.MAX_SLOTS} SLOTS",
+                    isOk = !hasCrashes
+                )
+            }
+
+            val latest = entries.firstOrNull()
+            if (latest == null) {
+                Text(
+                    text = "0/${CrashRingBuffer.MAX_SLOTS} slots used • Persisted uncaught & HUD boundary guard active.",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = secondaryTextColor
+                )
+            } else {
+                val stepText = if (latest.activeRouteStepCount > 0) {
+                    "Step ${latest.activeRouteStepIndex + 1}/${latest.activeRouteStepCount}"
+                } else {
+                    "Free-Drive"
+                }
+                Text(
+                    text = "[${latest.source}] ${tsFormatter.format(Date(latest.timestampMs))} • $stepText",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.5.sp,
+                    color = RadarAmber
+                )
+                Text(
+                    text = latest.exceptionSummary,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = primaryTextColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "HUD: ${latest.lastHudState}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = secondaryTextColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onCopyCrashLog,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_copy_crash_log_button")
+                ) {
+                    Icon(
+                        imageVector = if (copiedNotice) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (copiedNotice) "Crash Log Copied" else "Copy Crash Log",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                if (hasCrashes) {
+                    OutlinedButton(
+                        onClick = onClearCrashLog,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_clear_crash_log_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Clear crash buffer",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
@@ -179,12 +180,65 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         }
     }
 
-    fun hitTest(screenX: Float, screenY: Float): RightRailAction? {
-        if (visibility != View.VISIBLE) return null
+    private fun resolveRailScreenOrigin(): Pair<Float, Float> {
         val railLoc = IntArray(2)
         getLocationInWindow(railLoc)
-        val localX = screenX - railLoc[0]
-        val localY = screenY - railLoc[1]
+        var left = railLoc[0].toFloat()
+        var top = railLoc[1].toFloat()
+        if (left == 0f && top == 0f && (this.left != 0 || this.top != 0 || this.parent is View)) {
+            var cur: View? = this
+            var accX = 0f
+            var accY = 0f
+            while (cur != null) {
+                accX += cur.left - cur.scrollX
+                accY += cur.top - cur.scrollY
+                cur = cur.parent as? View
+            }
+            left = accX
+            top = accY
+        }
+        return left to top
+    }
+
+    /**
+     * Returns the exact rendered screen-space bounding box of this right action rail.
+     */
+    fun getRenderedRailScreenBounds(): RectF {
+        val (originX, originY) = resolveRailScreenOrigin()
+        return RectF(originX, originY, originX + width, originY + height)
+    }
+
+    /**
+     * Returns the exact rendered screen-space bounding box of the button for [action].
+     */
+    fun getRenderedButtonScreenBounds(action: RightRailAction): RectF? {
+        val slot = allSlots.firstOrNull { it.action == action } ?: return null
+        val view = slot.container
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return null
+        val (originX, originY) = resolveRailScreenOrigin()
+        return RectF(
+            originX + view.left,
+            originY + view.top,
+            originX + view.right,
+            originY + view.bottom
+        )
+    }
+
+    fun hitTest(screenX: Float, screenY: Float): RightRailAction? {
+        if (visibility != View.VISIBLE || width <= 0 || height <= 0) return null
+        var p: android.view.ViewParent? = parent
+        while (p is View) {
+            if ((p as View).visibility != View.VISIBLE) return null
+            p = p.parent
+        }
+        val (originX, originY) = resolveRailScreenOrigin()
+        val localX = screenX - originX
+        val localY = screenY - originY
+        // Strictly constrain hit-testing inside the rail's rendered container bounds so taps never
+        // collide with SESSION, TopRightAlertHudView, or the bottom-right telemetry pod.
+        if (localX !in 0f..width.toFloat() || localY !in 0f..height.toFloat()) {
+            return null
+        }
         val pad = 3f * density
         for (slot in allSlots) {
             val view = slot.container

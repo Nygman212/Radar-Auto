@@ -28,6 +28,11 @@ sealed class TbtWatchdogAction {
         val reason: String
     ) : TbtWatchdogAction()
 
+    data class ClearPassedManeuver(
+        val stepIndex: Int,
+        val reason: String
+    ) : TbtWatchdogAction()
+
     data class TriggerRouteResnap(
         val reason: String
     ) : TbtWatchdogAction()
@@ -66,6 +71,8 @@ class TbtStepWatchdog {
         const val STALL_MAX_DISTANCE_METERS: Double = STALL_MAX_DISTANCE_FEET * FEET_TO_METERS // 76.20 m
         const val STALL_DURATION_MS: Long = 3_000L
         const val STALL_MIN_SPEED_MPH: Double = 35.0
+        const val CITY_STALL_MIN_SPEED_MPH: Double = 8.0
+        const val PASSED_ZERO_DISTANCE_METERS: Double = 0.0
         const val NEXT_LEG_BEARING_TOLERANCE_DEG: Double = 25.0
 
         const val REGRESSION_INCREASE_FEET: Double = 50.0
@@ -91,39 +98,52 @@ class TbtStepWatchdog {
          * Estimates the outgoing bearing (degrees 0..360) of the leg immediately following [stepIndex].
          */
         fun computeNextLegBearingDeg(plan: OpenRoutePlan, stepIndex: Int): Double? {
-            val steps = plan.steps
-            val currentStep = steps.getOrNull(stepIndex) ?: return null
-            val nextStep = steps.getOrNull(stepIndex + 1)
+            return runCatching {
+                val steps = plan.steps
+                if (steps.isEmpty()) return null
+                val currentStep = steps.getOrNull(stepIndex) ?: return null
+                val nextStep = steps.getOrNull(stepIndex + 1)
 
-            // Prefer exact route polyline tangent starting just past the current maneuver node
-            if (plan.points.size >= 3) {
-                val maneuverPt = LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
-                var nearestIdx = 0
-                var bestDist = Double.MAX_VALUE
-                for (i in plan.points.indices) {
-                    val d = AheadFilter.haversineMeters(plan.points[i], maneuverPt)
-                    if (d < bestDist) {
-                        bestDist = d
-                        nearestIdx = i
+                // Prefer exact route polyline tangent starting just past the current maneuver node
+                val points = plan.points
+                if (points.size >= 3) {
+                    val maneuverPt = LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
+                    var nearestIdx = -1
+                    var bestDist = Double.MAX_VALUE
+                    for (i in points.indices) {
+                        val pt = points.getOrNull(i) ?: continue
+                        val d = AheadFilter.haversineMeters(pt, maneuverPt)
+                        if (d < bestDist) {
+                            bestDist = d
+                            nearestIdx = i
+                        }
+                    }
+                    val startPt = points.getOrNull(nearestIdx)
+                    if (startPt != null) {
+                        for (j in (nearestIdx + 1) until points.size) {
+                            val candidate = points.getOrNull(j) ?: continue
+                            if (AheadFilter.haversineMeters(startPt, candidate) >= 25.0) {
+                                return AheadFilter.bearingDegrees(startPt, candidate)
+                            }
+                        }
                     }
                 }
-                val startPt = plan.points[nearestIdx]
-                for (j in (nearestIdx + 1) until plan.points.size) {
-                    val candidate = plan.points[j]
-                    if (AheadFilter.haversineMeters(startPt, candidate) >= 25.0) {
-                        return AheadFilter.bearingDegrees(startPt, candidate)
+
+                if (nextStep != null) {
+                    val a = LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
+                    val b = LatLngPoint(nextStep.maneuverLat, nextStep.maneuverLng)
+                    if (AheadFilter.haversineMeters(a, b) >= 10.0) {
+                        return AheadFilter.bearingDegrees(a, b)
                     }
                 }
-            }
-
-            if (nextStep != null) {
-                val a = LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
-                val b = LatLngPoint(nextStep.maneuverLat, nextStep.maneuverLng)
-                if (AheadFilter.haversineMeters(a, b) >= 10.0) {
-                    return AheadFilter.bearingDegrees(a, b)
-                }
-            }
-            return null
+                null
+            }.onFailure { err ->
+                CrashRingBuffer.recordBoundaryException(
+                    source = "TBT_WATCHDOG_BEARING",
+                    throwable = err,
+                    extraContext = "stepIndex=$stepIndex steps=${plan.steps.size} points=${plan.points.size}"
+                )
+            }.getOrNull()
         }
 
         /**
@@ -283,12 +303,46 @@ class TbtStepWatchdog {
         currentLegBearingDeg: Double?,
         nowMs: Long
     ): TbtWatchdogAction {
-        if (stepIndex < 0 || stepIndex >= totalSteps || !distanceToManeuverMeters.isFinite()) {
+        if (totalSteps <= 0 || stepIndex < 0 || stepIndex >= totalSteps) {
+            if (totalSteps > 0 && stepIndex != -1) {
+                CrashRingBuffer.recordBoundaryException(
+                    source = "TBT_WATCHDOG_BOUNDS",
+                    throwable = IndexOutOfBoundsException("stepIndex=$stepIndex outside 0..${totalSteps - 1}"),
+                    extraContext = "totalSteps=$totalSteps"
+                )
+            }
+            return TbtWatchdogAction.None
+        }
+        if (!distanceToManeuverMeters.isFinite()) {
+            CrashRingBuffer.recordBoundaryException(
+                source = "TBT_WATCHDOG_NON_FINITE_DIST",
+                throwable = IllegalArgumentException("Non-finite distanceToManeuverMeters=$distanceToManeuverMeters"),
+                extraContext = "stepIndex=$stepIndex totalSteps=$totalSteps"
+            )
             return TbtWatchdogAction.None
         }
 
         if (trackedStepIndex != stepIndex) {
             resetStepProgress(stepIndex)
+        }
+
+        // 0. Immediate Passed-Intersection Check (<= 0 ft / <= 0 m):
+        //    Advance or clear immediately so the cluster never freezes at 0 ft on a passed turn.
+        if (distanceToManeuverMeters <= PASSED_ZERO_DISTANCE_METERS) {
+            return if (stepIndex < totalSteps - 1) {
+                val targetIdx = stepIndex + 1
+                resetStepProgress(targetIdx)
+                TbtWatchdogAction.ForceAdvanceNextStep(
+                    targetStepIndex = targetIdx,
+                    reason = "Passed intersection (<= 0 ft) — immediate step advance"
+                )
+            } else {
+                resetStepProgress(stepIndex)
+                TbtWatchdogAction.ClearPassedManeuver(
+                    stepIndex = stepIndex,
+                    reason = "Passed final maneuver (<= 0 ft) — clearing stale turn"
+                )
+            }
         }
 
         val safeDistMeters = distanceToManeuverMeters.coerceAtLeast(0.0)
@@ -320,17 +374,17 @@ class TbtStepWatchdog {
             currentLegBearingDeg != null &&
             AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, currentLegBearingDeg) <= NEXT_LEG_BEARING_TOLERANCE_DEG
 
-        // 1. Forward-Progress Check:
-        //    distanceToManeuver stalls within 150–250 ft for > 3 seconds while speed > 35 mph.
+        // 1. Forward-Progress Stall Check:
+        //    distanceToManeuver stalls within 150–250 ft for > 3 seconds:
+        //    - Allows city & highway advance at >= 8 mph when heading aligns within ±25° of next leg
+        //    - Also allows highway (> 35 mph) advance when distance to the next maneuver is shrinking
         val inStallWindow = safeDistMeters in STALL_MIN_DISTANCE_METERS..STALL_MAX_DISTANCE_METERS
-        if (inStallWindow && speedMph > STALL_MIN_SPEED_MPH) {
+        if (inStallWindow && speedMph >= CITY_STALL_MIN_SPEED_MPH) {
             val enteredAt = stallEnteredAtMs ?: nowMs.also { stallEnteredAtMs = it }
             val stalledForMs = (nowMs - enteredAt).coerceAtLeast(0L)
-            if (stalledForMs > STALL_DURATION_MS &&
-                stepIndex < totalSteps - 1 &&
-                (bearingAlignedWithNextLeg || isNextStepDecreasing)
-            ) {
-                val targetIdx = stepIndex + 1
+            val qualifiedForwardProgress = bearingAlignedWithNextLeg ||
+                (speedMph > STALL_MIN_SPEED_MPH && isNextStepDecreasing)
+            if (stalledForMs > STALL_DURATION_MS && qualifiedForwardProgress) {
                 val reason = when {
                     bearingAlignedWithNextLeg && isNextStepDecreasing ->
                         "Stalled ${"%.0f".format(safeDistMeters * METERS_TO_FEET)} ft (>3s, ${speedMph.toInt()} mph) — next-leg bearing aligned & distance shrinking"
@@ -339,30 +393,39 @@ class TbtStepWatchdog {
                     else ->
                         "Stalled ${"%.0f".format(safeDistMeters * METERS_TO_FEET)} ft (>3s, ${speedMph.toInt()} mph) — distance to next maneuver decreasing"
                 }
-                resetStepProgress(targetIdx)
-                return TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+                return if (stepIndex < totalSteps - 1) {
+                    val targetIdx = stepIndex + 1
+                    resetStepProgress(targetIdx)
+                    TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+                } else {
+                    resetStepProgress(stepIndex)
+                    TbtWatchdogAction.ClearPassedManeuver(stepIndex = stepIndex, reason = reason)
+                }
             }
         } else {
             stallEnteredAtMs = null
         }
 
-        // 2. Receding Completed-Maneuver Check:
-        //    When passing a highway ramp/merge node (e.g. 225–235 ft lateral offset > 48m advance radius)
-        //    and distance then recedes by >= +50 ft (15.24 m) while aligned with the next leg or
-        //    shrinking distance to the following step, immediately advance to the next maneuver.
+        // 2. Receding Completed-Maneuver Check (+50 ft past recorded minimum):
+        //    When passing a surface turn (e.g. 85 ft Columbus Ave) or highway ramp/merge node
+        //    and distance increases by >= +50 ft (15.24 m) past its minimum while progressing onto
+        //    the next leg, immediately advance or clear so the cluster never freezes on a passed turn.
         val regressionMeters = safeDistMeters - minDistanceToStepMeters
         val passedCloseApproach = minDistanceToStepMeters <= 95.0
-        if (passedCloseApproach &&
-            regressionMeters >= REGRESSION_INCREASE_METERS &&
-            stepIndex < totalSteps - 1 &&
-            (bearingAlignedWithNextLeg || isNextStepDecreasing)
-        ) {
-            val targetIdx = stepIndex + 1
+        if (passedCloseApproach && regressionMeters >= REGRESSION_INCREASE_METERS) {
             val minFt = (minDistanceToStepMeters * METERS_TO_FEET).toInt()
             val increaseFt = (regressionMeters * METERS_TO_FEET).toInt()
-            val reason = "Passed maneuver at ${minFt} ft min (+${increaseFt} ft receding) with next-leg progression"
-            resetStepProgress(targetIdx)
-            return TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+            if (stepIndex < totalSteps - 1 && (bearingAlignedWithNextLeg || isNextStepDecreasing)) {
+                val targetIdx = stepIndex + 1
+                val reason = "Passed maneuver at ${minFt} ft min (+${increaseFt} ft receding) with next-leg progression"
+                resetStepProgress(targetIdx)
+                return TbtWatchdogAction.ForceAdvanceNextStep(targetStepIndex = targetIdx, reason = reason)
+            }
+            if (stepIndex == totalSteps - 1 && (bearingAlignedWithNextLeg || !bearingAlignedWithCurrentLeg)) {
+                val reason = "Passed final maneuver at ${minFt} ft min (+${increaseFt} ft receding) — clearing stale turn"
+                resetStepProgress(stepIndex)
+                return TbtWatchdogAction.ClearPassedManeuver(stepIndex = stepIndex, reason = reason)
+            }
         }
 
         // 3. Off-Route / Stuck Node Regression Check:

@@ -2,6 +2,7 @@ package com.example.auto
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -692,18 +693,65 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         }
     }
 
+    private fun resolveViewScreenBounds(target: View): RectF {
+        val loc = IntArray(2)
+        target.getLocationInWindow(loc)
+        var left = loc[0].toFloat()
+        var top = loc[1].toFloat()
+        if (left == 0f && top == 0f && (target.left != 0 || target.top != 0 || target.parent is View)) {
+            var cur: View? = target
+            var accX = 0f
+            var accY = 0f
+            while (cur != null) {
+                accX += cur.left - cur.scrollX
+                accY += cur.top - cur.scrollY
+                cur = cur.parent as? View
+            }
+            left = accX
+            top = accY
+        }
+        return RectF(left, top, left + target.width, top + target.height)
+    }
+
     /**
-     * Hit-tests whether a screen-space tap landed on the GPS-Loss 1-tap Save & Mute prompt banner.
+     * Returns the exact rendered screen-space bounding box of this top-right `SESSION` dock.
+     */
+    fun getRenderedScreenBounds(): RectF = resolveViewScreenBounds(this)
+
+    /**
+     * Hit-tests whether a screen-space tap landed inside the rendered `SESSION` card bounds.
+     */
+    fun hitTestSessionBounds(screenX: Float, screenY: Float): Boolean {
+        if (visibility != View.VISIBLE || width <= 0 || height <= 0) return false
+        val bounds = getRenderedScreenBounds()
+        return screenX in bounds.left..bounds.right && screenY in bounds.top..bounds.bottom
+    }
+
+    /**
+     * Hit-tests whether a screen-space tap landed on the GPS-Loss 1-tap Save & Mute prompt banner,
+     * clamped strictly within this `SESSION` panel's rendered bounds so it never collides with
+     * `AutoRightActionRailView` or `TopRightAlertHudView`.
      */
     fun hitTestGpsLossSaveBanner(screenX: Float, screenY: Float): Boolean {
-        if (gpsLossBannerView.visibility != View.VISIBLE || !lastGpsLossState.shouldPromptSaveZone) {
+        if (visibility != View.VISIBLE ||
+            gpsLossBannerView.visibility != View.VISIBLE ||
+            !lastGpsLossState.shouldPromptSaveZone
+        ) {
             return false
         }
-        val loc = IntArray(2)
-        gpsLossBannerView.getLocationInWindow(loc)
-        val pad = 10f * density
-        return screenX in (loc[0] - pad)..(loc[0] + gpsLossBannerView.width + pad) &&
-            screenY in (loc[1] - pad)..(loc[1] + gpsLossBannerView.height + pad)
+        val sessionBounds = getRenderedScreenBounds()
+        if (screenX !in sessionBounds.left..sessionBounds.right ||
+            screenY !in sessionBounds.top..sessionBounds.bottom
+        ) {
+            return false
+        }
+        val bannerBounds = resolveViewScreenBounds(gpsLossBannerView)
+        val pad = 4f * density
+        val left = maxOf(sessionBounds.left, bannerBounds.left - pad)
+        val right = minOf(sessionBounds.right, bannerBounds.right + pad)
+        val top = maxOf(sessionBounds.top, bannerBounds.top - pad)
+        val bottom = minOf(sessionBounds.bottom, bannerBounds.bottom + pad)
+        return screenX in left..right && screenY in top..bottom
     }
 
     fun updateSession(

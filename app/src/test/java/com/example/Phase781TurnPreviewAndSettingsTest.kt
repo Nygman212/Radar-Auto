@@ -32,6 +32,7 @@ import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
 import com.example.phone.buildDiagnosticsSystemSnapshot
 import com.example.service.DrivingEnvironmentMode
+import com.example.state.ActiveNavigationState
 import com.example.state.ActiveThreatUiState
 import com.example.state.AppThemeMode
 import com.example.state.ClusterTbtMode
@@ -42,6 +43,8 @@ import com.example.state.FilterMode
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
 import com.example.state.NextNavStepPreview
+import com.example.state.OpenRoutePlan
+import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RouteDestination
@@ -289,6 +292,82 @@ class Phase781TurnPreviewAndSettingsTest {
         assertEquals(View.GONE, stack.primaryTurnView.visibility)
         assertEquals(View.GONE, stack.secondaryPillView.visibility)
         assertEquals(0, stack.visibleSecondaryBoxCount)
+
+        // Verify intentional Primary -> NEXT -> THEN stack via bindActiveNavigationState
+        val routeDest = RouteDestination("d_stack", "Midtown", "Fifth Ave", 40.76, -73.97)
+        val activePlan = OpenRoutePlan(
+            destination = routeDest,
+            points = emptyList(),
+            steps = listOf(
+                OpenRouteStep(
+                    instruction = "Exit onto W 79th St",
+                    roadName = "W 79th St",
+                    maneuverLat = 40.785,
+                    maneuverLng = -73.980,
+                    distanceMeters = 650,
+                    durationSeconds = 40,
+                    maneuverDirection = ManeuverDirection.RAMP_RIGHT,
+                    exitNumber = "10"
+                ),
+                OpenRouteStep(
+                    instruction = "Turn right onto Columbus Ave",
+                    roadName = "Columbus Ave",
+                    maneuverLat = 40.783,
+                    maneuverLng = -73.975,
+                    distanceMeters = 420,
+                    durationSeconds = 35,
+                    maneuverDirection = ManeuverDirection.RIGHT
+                ),
+                OpenRouteStep(
+                    instruction = "Turn left onto E 84th St",
+                    roadName = "E 84th St",
+                    maneuverLat = 40.780,
+                    maneuverLng = -73.960,
+                    distanceMeters = 310,
+                    durationSeconds = 25,
+                    maneuverDirection = ManeuverDirection.LEFT
+                )
+            ),
+            totalDistanceMeters = 2_400,
+            totalDurationSeconds = 180
+        )
+        val fullNavState = ActiveNavigationState.fromPreviewAndPlan(
+            destination = routeDest,
+            plan = activePlan,
+            stepIndex = 0,
+            preview = highwayPrimaryStep,
+            currentRoad = "NY-9A"
+        )
+        stack.setCompactLowDpiMode(false)
+        stack.bindActiveNavigationState(navState = fullNavState, isNight = true)
+        assertEquals(View.VISIBLE, stack.visibility)
+        assertEquals(View.VISIBLE, stack.primaryTurnView.visibility)
+        assertFalse(stack.primaryTurnView.isFreeDriveMode)
+        assertEquals(View.VISIBLE, stack.nextPillView.visibility)
+        assertEquals(View.VISIBLE, stack.thenPillView.visibility)
+        assertEquals(2, stack.visibleSecondaryBoxCount)
+        assertEquals("NEXT", stack.nextPillView.badgeText)
+        assertEquals("THEN", stack.thenPillView.badgeText)
+
+        // Verify Free-Drive Status Card stays cleanly mounted when no route is active
+        stack.bindActiveNavigationState(
+            navState = ActiveNavigationState.INACTIVE,
+            isNight = true,
+            bearingDeg = 45.0,
+            fallbackCurrentRoadName = "Broadway",
+            freeDriveCityState = "Tarrytown, NY",
+            altitudeMeters = 74.7,
+            gpsAccuracyMeters = 8.0f
+        )
+        assertEquals(View.VISIBLE, stack.visibility)
+        assertEquals(View.VISIBLE, stack.primaryTurnView.visibility)
+        assertTrue(stack.primaryTurnView.isFreeDriveMode)
+        assertEquals(View.GONE, stack.nextPillView.visibility)
+        assertEquals(View.GONE, stack.thenPillView.visibility)
+        assertEquals("Broadway", stack.primaryTurnView.freeDriveStreetText)
+        assertEquals("NE", stack.primaryTurnView.freeDriveHeadingText)
+        assertEquals("Tarrytown, NY", stack.primaryTurnView.freeDriveCityStateText)
+        assertTrue(stack.primaryTurnView.freeDriveAltitudeWeatherText.contains("ALT 245 ft"))
     }
 
     @Test
@@ -347,26 +426,26 @@ class Phase781TurnPreviewAndSettingsTest {
     }
 
     @Test
-    fun item4_versionBump39_aboutAndSnapshotAndClusterGatingIntact() {
+    fun item4_versionBump44_aboutAndSnapshotAndClusterGatingIntact() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(39, BuildConfig.VERSION_CODE)
-        assertEquals("39.0", BuildConfig.VERSION_NAME)
+        assertEquals(44, BuildConfig.VERSION_CODE)
+        assertEquals("44.0", BuildConfig.VERSION_NAME)
 
-        // Verify AboutScreen renders v39.0 (Build 39) dynamically
+        // Verify AboutScreen renders v44.0 (Build 44) dynamically
         composeRule.setContent {
             RadarHudTheme(appThemeMode = AppThemeMode.NIGHT) {
                 AboutScreen(isExpandedWidth = false)
             }
         }
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("v39.0 (Build 39)", substring = true).fetchSemanticsNodes().let {
-            assertTrue("AboutScreen must display v39.0 (Build 39)", it.isNotEmpty())
+        composeRule.onAllNodesWithText("v44.0 (Build 44)", substring = true).fetchSemanticsNodes().let {
+            assertTrue("AboutScreen must display v44.0 (Build 44)", it.isNotEmpty())
         }
 
-        // Verify "Copy Full System Snapshot" report renders v39.0 (Build 39) dynamically
+        // Verify "Copy Full System Snapshot" report renders v44.0 (Build 44) dynamically
         val snapshot = buildDiagnosticsSystemSnapshot(context = appContext)
         val report = snapshot.formatFullSystemSnapshotReport()
-        assertTrue("Full System Snapshot must display v39.0 (Build 39)", report.contains("v39.0 (Build 39)"))
+        assertTrue("Full System Snapshot must display v44.0 (Build 44)", report.contains("v44.0 (Build 44)"))
 
         // Verify 68dp ActionStrip clearance
         assertEquals(136, RadarNavScreen.computeTopHudActionStripClearancePx(density = 2.0f))

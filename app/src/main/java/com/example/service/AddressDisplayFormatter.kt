@@ -172,6 +172,130 @@ object AddressDisplayFormatter {
         ) ?: cleaned
     }
 
+    private val NEW_YORK_ROUTE_REGEX = Regex(
+        """\bNew\s+York\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val NEW_JERSEY_ROUTE_REGEX = Regex(
+        """\bNew\s+Jersey\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CONNECTICUT_ROUTE_REGEX = Regex(
+        """\bConnecticut\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val INTERSTATE_ROUTE_REGEX = Regex(
+        """\bInterstate\s+(\d{1,3})(?:\s*([A-Za-z]))?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SPACED_ROUTE_LETTER_REGEX = Regex(
+        """\b(NY|NJ|CT|I|US)-(\d{1,3})\s+([A-Za-z])\b(?:\s+(North|South|East|West|N|S|E|W)\b)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ROUTE_TRAILING_CARDINAL_REGEX = Regex(
+        """\b((?:NY|NJ|CT|I|US)-\d{1,3}[A-Za-z]?)\s+(North|South|East|West)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PARKWAY_REGEX = Regex("""\bParkway\b""", RegexOption.IGNORE_CASE)
+    private val EXPRESSWAY_REGEX = Regex("""\bExpressway\b""", RegexOption.IGNORE_CASE)
+    private val TRANSVERSE_REGEX = Regex("""\bTransverse\b""", RegexOption.IGNORE_CASE)
+    private val BOULEVARD_REGEX = Regex("""\bBoulevard\b""", RegexOption.IGNORE_CASE)
+    private val AVENUE_REGEX = Regex("""\bAvenue\b""", RegexOption.IGNORE_CASE)
+    private val TRAILING_CARDINAL_REGEX = Regex(
+        """(?<=[\w\d)])\s+(North|South|East|West)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SEGMENT_CARDINAL_REGEX = Regex(
+        """(?<=[\w\d)])\s+(North|South|East|West)(?=\s*(?:/|,|•|\(|$))""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun abbreviateCardinal(word: String): String = when (word.lowercase()) {
+        "north" -> "N"
+        "south" -> "S"
+        "east" -> "E"
+        "west" -> "W"
+        else -> word.uppercase()
+    }
+
+    /**
+     * Normalizes verbose TomTom / OSM road strings for Tri-State HUD cards and cluster cues:
+     * - `New York <num>` -> `NY-<num>` (e.g., `New York 9 A North` -> `NY-9A N`)
+     * - `New Jersey <num>` -> `NJ-<num>`
+     * - `Connecticut <num>` -> `CT-<num>`
+     * - `Interstate <num>` -> `I-<num>`
+     * - `Parkway` -> `Pkwy`, `Expressway` -> `Expy`, `Transverse` -> `Transv`,
+     *   `Boulevard` -> `Blvd`, `Avenue` -> `Ave`
+     * - Trailing `North/South/East/West` -> `N/S/E/W`
+     */
+    fun normalizeTriStateRoadName(raw: String?): String {
+        var result = normalizeWhitespace(raw)
+        if (result.isEmpty()) return ""
+
+        result = NEW_YORK_ROUTE_REGEX.replace(result) { m ->
+            val num = m.groupValues[1]
+            val suffix = m.groupValues[2].uppercase()
+            "NY-$num$suffix"
+        }
+        result = NEW_JERSEY_ROUTE_REGEX.replace(result) { m ->
+            val num = m.groupValues[1]
+            val suffix = m.groupValues[2].uppercase()
+            "NJ-$num$suffix"
+        }
+        result = CONNECTICUT_ROUTE_REGEX.replace(result) { m ->
+            val num = m.groupValues[1]
+            val suffix = m.groupValues[2].uppercase()
+            "CT-$num$suffix"
+        }
+        result = INTERSTATE_ROUTE_REGEX.replace(result) { m ->
+            val num = m.groupValues[1]
+            val suffix = m.groupValues[2].uppercase()
+            "I-$num$suffix"
+        }
+
+        // Collapse spaced route letters like "NY-9 A North" -> "NY-9A N" while keeping "NY-100 N" -> "NY-100 N"
+        result = SPACED_ROUTE_LETTER_REGEX.replace(result) { m ->
+            val prefix = m.groupValues[1].uppercase()
+            val num = m.groupValues[2]
+            val letter = m.groupValues[3].uppercase()
+            val dir = m.groupValues[4]
+            val isStandaloneCardinalWithoutTrailingDir =
+                dir.isEmpty() && (letter == "N" || letter == "S" || letter == "E" || letter == "W")
+            if (isStandaloneCardinalWithoutTrailingDir) {
+                "$prefix-$num $letter"
+            } else if (dir.isNotEmpty()) {
+                "$prefix-$num$letter ${abbreviateCardinal(dir)}"
+            } else {
+                "$prefix-$num$letter"
+            }
+        }
+
+        result = ROUTE_TRAILING_CARDINAL_REGEX.replace(result) { m ->
+            "${m.groupValues[1]} ${abbreviateCardinal(m.groupValues[2])}"
+        }
+
+        result = PARKWAY_REGEX.replace(result, "Pkwy")
+        result = EXPRESSWAY_REGEX.replace(result, "Expy")
+        result = TRANSVERSE_REGEX.replace(result, "Transv")
+        result = BOULEVARD_REGEX.replace(result, "Blvd")
+        result = AVENUE_REGEX.replace(result, "Ave")
+
+        result = SEGMENT_CARDINAL_REGEX.replace(result) { m ->
+            " ${abbreviateCardinal(m.groupValues[1])}"
+        }
+        result = TRAILING_CARDINAL_REGEX.replace(result) { m ->
+            " ${abbreviateCardinal(m.groupValues[1])}"
+        }
+
+        return normalizeWhitespace(result)
+    }
+
+    /**
+     * Normalizes turn-by-turn maneuver instructions and exit/shield labels using Tri-State rules.
+     */
+    fun normalizeNavigationInstruction(raw: String?): String =
+        normalizeTriStateRoadName(raw)
+
     private fun buildLocalityTail(addr: JSONObject): String {
         val city = normalizeWhitespace(
             addr.optString("municipality", "")

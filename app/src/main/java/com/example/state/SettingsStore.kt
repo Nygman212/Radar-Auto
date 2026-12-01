@@ -610,7 +610,8 @@ class SettingsStore(private val context: Context) {
     suspend fun saveVehicleProfile(profile: VehicleProfile): Map<String, VehicleProfile> {
         val normalized = profile.copy(
             stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle),
-            mapIconScale = profile.effectiveMapIconScale()
+            mapIconScale = profile.effectiveMapIconScale(),
+            hazardIconScale = profile.effectiveHazardIconScale()
         )
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
         var forgottenIds: Set<String> = emptySet()

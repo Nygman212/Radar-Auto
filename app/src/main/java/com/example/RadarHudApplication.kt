@@ -20,6 +20,8 @@ class RadarHudApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.service.CrashRingBuffer.install(this)
+        com.example.service.SelfModeDriveReplayEngine.resetOnProcessStart()
 
         // Load osmdroid config FIRST, then enforce unique User-Agent, durable noBackupFilesDir,
         // 21-day static tile retention, and bounded 500 MB / 400 MB LRU disk cache limits.

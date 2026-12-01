@@ -309,6 +309,11 @@ class TelemetryLogRepository(
      * Non-blocking fire-and-forget enqueue for live 2-second downsampled telemetry samples.
      */
     fun enqueueSample(sample: TelemetryLogSample) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         runCatching {
             writerExecutor.execute {
                 runCatching { appendSampleSync(sample) }
@@ -323,6 +328,11 @@ class TelemetryLogRepository(
         trip1: TelemetryGaugeBucket,
         trip2: TelemetryGaugeBucket
     ) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         val meta1 = TelemetryTripPeakMetadata.fromBucket(TelemetryTripMode.TRIP_1, trip1)
         val meta2 = TelemetryTripPeakMetadata.fromBucket(TelemetryTripMode.TRIP_2, trip2)
         runCatching {
@@ -356,6 +366,11 @@ class TelemetryLogRepository(
      * Appends a batch of ~2-second downsampled samples synchronously with strict FIFO pruning.
      */
     fun appendSamplesSync(samples: List<TelemetryLogSample>): TelemetryLogStorageStats {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return cachedStats
+        }
         if (samples.isEmpty()) return refreshStatsSync()
         val stats = synchronized(ioLock) {
             ensureDir()
@@ -400,6 +415,11 @@ class TelemetryLogRepository(
         trip1: TelemetryTripPeakMetadata,
         trip2: TelemetryTripPeakMetadata
     ) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         val stats = synchronized(ioLock) {
             ensureDir()
             val root = JSONObject().apply {

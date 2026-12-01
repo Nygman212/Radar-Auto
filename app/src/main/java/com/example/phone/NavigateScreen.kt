@@ -85,6 +85,7 @@ fun NavigateScreen(
     val deadReckoningState by viewModel.deadReckoningState.collectAsStateWithLifecycle()
     val filteredSabreAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
     val rawSabreAlerts by viewModel.rawSabreAlerts.collectAsStateWithLifecycle()
+    val isSimulationLoopActive by viewModel.isSimulationLoopActive.collectAsStateWithLifecycle()
     val mapSabreAlerts = remember(filteredSabreAlerts, rawSabreAlerts) {
         if (filteredSabreAlerts.isNotEmpty()) filteredSabreAlerts else rawSabreAlerts
     }
@@ -97,6 +98,12 @@ fun NavigateScreen(
         MapStyleMode.DARK -> true
         MapStyleMode.LIGHT -> false
         MapStyleMode.AUTO -> tc.isDark
+    }
+
+    LaunchedEffect(isSimulationLoopActive) {
+        if (isSimulationLoopActive) {
+            showSearchSheet = false
+        }
     }
 
     LaunchedEffect(showSearchSheet, favorites.size) {
@@ -126,7 +133,9 @@ fun NavigateScreen(
             deadReckoningState = deadReckoningState,
             sabreAlerts = mapSabreAlerts,
             onSelectAlternativeRoute = { idx ->
-                viewModel.selectRouteAlternative(idx)
+                if (!isSimulationLoopActive) {
+                    viewModel.selectRouteAlternative(idx)
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -136,11 +145,18 @@ fun NavigateScreen(
             activeDestinationName = activeDest?.name,
             query = query,
             routeCount = routeAlternatives.size,
-            onOpenSearch = { showSearchSheet = true },
+            isSimulationLoopActive = isSimulationLoopActive,
+            onOpenSearch = {
+                if (!isSimulationLoopActive) {
+                    showSearchSheet = true
+                }
+            },
             onClear = {
-                viewModel.updateSearchQuery("")
-                if (activeDest != null) {
-                    viewModel.clearActiveRouteOverview()
+                if (!isSimulationLoopActive) {
+                    viewModel.updateSearchQuery("")
+                    if (activeDest != null) {
+                        viewModel.clearActiveRouteOverview()
+                    }
                 }
             },
             modifier = Modifier
@@ -152,7 +168,7 @@ fun NavigateScreen(
     }
 
     // 3) Expandable Material 3 Bottom Sheet for Destination Search, Favorites & Recents
-    if (showSearchSheet) {
+    if (showSearchSheet && !isSimulationLoopActive) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = {
@@ -306,7 +322,8 @@ private fun FloatingOverviewSearchBar(
     routeCount: Int,
     onOpenSearch: () -> Unit,
     onClear: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSimulationLoopActive: Boolean = false
 ) {
     val tc = RadarTheme.colors
     val hasActiveDest = !activeDestinationName.isNullOrBlank()
@@ -315,7 +332,7 @@ private fun FloatingOverviewSearchBar(
         query.isNotBlank() -> query
         else -> stringResource(R.string.overview_search_placeholder)
     }
-    val showClear = hasActiveDest || query.isNotBlank()
+    val showClear = !isSimulationLoopActive && (hasActiveDest || query.isNotBlank())
 
     Surface(
         shape = RoundedCornerShape(28.dp),
@@ -327,7 +344,7 @@ private fun FloatingOverviewSearchBar(
         shadowElevation = 6.dp,
         modifier = modifier
             .heightIn(min = 52.dp)
-            .clickable(onClick = onOpenSearch)
+            .clickable(enabled = !isSimulationLoopActive, onClick = onOpenSearch)
             .testTag("floating_destination_search_bar")
     ) {
         Row(

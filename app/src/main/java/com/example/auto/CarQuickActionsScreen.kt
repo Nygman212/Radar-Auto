@@ -216,10 +216,19 @@ class CarQuickActionsScreen(carContext: CarContext) : Screen(carContext) {
                 Row.Builder()
                     .setTitle(if (activeDest != null) "Stop Route: ${activeDest.name}" else "Destination Search")
                     .addText(
-                        if (activeDest != null) "Cancel active turn-by-turn guidance"
+                        if (RadarAppState.isSimulationLoopActive.value) "Locked during Open Headunit Loop (stop in Diagnostics)"
+                        else if (activeDest != null) "Cancel active turn-by-turn guidance"
                         else "Search address, exit, or highway stop"
                     )
                     .setOnClickListener {
+                        if (RadarAppState.isSimulationLoopActive.value) {
+                            CarToast.makeText(
+                                carContext,
+                                "Simulation loop active — stop in Diagnostics tab",
+                                CarToast.LENGTH_SHORT
+                            ).show()
+                            return@setOnClickListener
+                        }
                         if (activeDest != null) {
                             RadarAppState.stopNavigation()
                             CarToast.makeText(carContext, "Route guidance stopped", CarToast.LENGTH_SHORT).show()

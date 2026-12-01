@@ -229,6 +229,9 @@ object RadarAppState {
     private val _activeRouteStepIndex = MutableStateFlow(0)
     val activeRouteStepIndex: StateFlow<Int> = _activeRouteStepIndex.asStateFlow()
 
+    private val _activeNavigationState = MutableStateFlow(ActiveNavigationState.INACTIVE)
+    val activeNavigationState: StateFlow<ActiveNavigationState> = _activeNavigationState.asStateFlow()
+
     val intersectionThumbnails: StateFlow<com.example.phone.IntersectionThumbnailBatch?> =
         com.example.phone.IntersectionThumbnailRenderer.currentBatch
 
@@ -431,6 +434,9 @@ object RadarAppState {
     private val _deadReckoningState = MutableStateFlow(DeadReckoningState())
     val deadReckoningState: StateFlow<DeadReckoningState> = _deadReckoningState.asStateFlow()
 
+    private val _deadReckoningPreviewPath = MutableStateFlow<List<LatLngPoint>>(emptyList())
+    val deadReckoningPreviewPath: StateFlow<List<LatLngPoint>> = _deadReckoningPreviewPath.asStateFlow()
+
     private val _carHardwareSpeedMps = MutableStateFlow<Double?>(null)
     val carHardwareSpeedMps: StateFlow<Double?> = _carHardwareSpeedMps.asStateFlow()
 
@@ -474,6 +480,9 @@ object RadarAppState {
     private val _navStepPreviewLiveData = MutableLiveData<NavStepPreview?>()
     val navStepPreviewLiveData: LiveData<NavStepPreview?> = _navStepPreviewLiveData
 
+    private val _activeNavigationStateLiveData = MutableLiveData(ActiveNavigationState.INACTIVE)
+    val activeNavigationStateLiveData: LiveData<ActiveNavigationState> = _activeNavigationStateLiveData
+
     private val _activeThreatEvent = MutableLiveData<ThreatBanner?>()
     val activeThreatEvent: LiveData<ThreatBanner?> = _activeThreatEvent
 
@@ -509,6 +518,9 @@ object RadarAppState {
 
     private val _deadReckoningStateLiveData = MutableLiveData(DeadReckoningState())
     val deadReckoningStateLiveData: LiveData<DeadReckoningState> = _deadReckoningStateLiveData
+
+    private val _deadReckoningPreviewPathLiveData = MutableLiveData<List<LatLngPoint>>(emptyList())
+    val deadReckoningPreviewPathLiveData: LiveData<List<LatLngPoint>> = _deadReckoningPreviewPathLiveData
 
     private val _clusterHandedOffToExternalNavLiveData = MutableLiveData(false)
     val clusterHandedOffToExternalNavLiveData: LiveData<Boolean> = _clusterHandedOffToExternalNavLiveData
@@ -612,6 +624,34 @@ object RadarAppState {
     private val _telemetryGaugeStateLiveData = MutableLiveData(TelemetryGaugeState())
     val telemetryGaugeStateLiveData: LiveData<TelemetryGaugeState> = _telemetryGaugeStateLiveData
 
+    private val _isSimulationLoopActive = MutableStateFlow(false)
+    val isSimulationLoopActive: StateFlow<Boolean> = _isSimulationLoopActive.asStateFlow()
+    private val _isSimulationLoopActiveLiveData = MutableLiveData(false)
+    val isSimulationLoopActiveLiveData: LiveData<Boolean> = _isSimulationLoopActiveLiveData
+
+    private val _ephemeralSimulationEncounters = MutableStateFlow<List<AlertEncounter>>(emptyList())
+    val ephemeralSimulationEncounters: StateFlow<List<AlertEncounter>> = _ephemeralSimulationEncounters.asStateFlow()
+    private val _ephemeralSimulationEncountersLiveData = MutableLiveData<List<AlertEncounter>>(emptyList())
+    val ephemeralSimulationEncountersLiveData: LiveData<List<AlertEncounter>> = _ephemeralSimulationEncountersLiveData
+
+    fun updateSimulationLoopActive(active: Boolean) {
+        _isSimulationLoopActive.value = active
+        _isSimulationLoopActiveLiveData.setOrPost(active)
+        if (!active) {
+            updateEphemeralSimulationEncounters(emptyList())
+        }
+    }
+
+    fun updateEphemeralSimulationEncounters(encounters: List<AlertEncounter>) {
+        if (_ephemeralSimulationEncounters.value == encounters) return
+        _ephemeralSimulationEncounters.value = encounters
+        _ephemeralSimulationEncountersLiveData.setOrPost(encounters)
+    }
+
+    fun clearDriverReportedAlerts() {
+        _driverReportedAlerts.value = emptyList()
+    }
+
     // Thread-safe typed command bus collected by RadarForegroundService & RadarCarAppService
     private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = 32)
     val commands: SharedFlow<RadarCommand> = _commands.asSharedFlow()
@@ -704,6 +744,7 @@ object RadarAppState {
     }
 
     fun requestAcceptFasterRouteOffer() {
+        if (_isSimulationLoopActive.value) return
         val offer = _fasterRouteOffer.value ?: return
         updateFasterRouteOffer(null)
         dispatch(RadarCommand.AcceptFasterRoute(offer))
@@ -714,6 +755,16 @@ object RadarAppState {
         if (_currentRoadName.value != cleaned) {
             _currentRoadName.value = cleaned
             _currentRoadNameLiveData.setOrPost(cleaned)
+            val currentNav = _activeNavigationState.value
+            if (currentNav.isActive) {
+                val normalized = ActiveNavigationState.normalizeRoadName(cleaned)
+                    .ifBlank { currentNav.currentRoad }
+                if (normalized != currentNav.currentRoad) {
+                    val updated = currentNav.copy(currentRoad = normalized)
+                    _activeNavigationState.value = updated
+                    _activeNavigationStateLiveData.setOrPost(updated)
+                }
+            }
         }
     }
 
@@ -1561,10 +1612,19 @@ object RadarAppState {
 
     fun updateLocation(location: Location) {
         _currentLocation.value = location
-        if (location.hasSpeed()) {
+        val resolvedSpeedMph = if (location.hasSpeed()) {
             val mph = location.speed * 2.23693629
             _currentSpeedMph.value = mph
             _currentSpeedMphLiveData.setOrPost(mph)
+            mph
+        } else {
+            _currentSpeedMph.value
+        }
+        val currentLoss = _gpsLossMuteState.value
+        if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
+            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(location, resolvedSpeedMph)
+        ) {
+            updateGpsLossMuteState(GpsLossMuteState())
         }
     }
 
@@ -1578,6 +1638,11 @@ object RadarAppState {
 
     fun updateActiveDestination(destination: RouteDestination?) {
         _activeDestination.value = destination
+        if (destination == null) {
+            clearActiveNavigationState()
+        } else {
+            syncActiveNavigationSnapshot()
+        }
     }
 
     fun updateRoutePoints(points: List<LatLngPoint>) {
@@ -1596,9 +1661,68 @@ object RadarAppState {
         _selectedRouteIndexLiveData.setOrPost(clamped)
     }
 
+    fun updateActiveNavigationState(state: ActiveNavigationState) {
+        val normalizedState = if (state.isActive && !state.isRerouting) {
+            val clampedSec = com.example.service.NavigatorHolder.clampDisplayedRemainingSeconds(
+                remainingSeconds = state.destinationRemainingSeconds,
+                remainingMeters = state.destinationRemainingMeters.toDouble()
+            )
+            if (clampedSec != state.destinationRemainingSeconds) {
+                state.copy(destinationRemainingSeconds = clampedSec)
+            } else {
+                state
+            }
+        } else {
+            state
+        }
+        _activeNavigationState.value = normalizedState
+        _activeNavigationStateLiveData.setOrPost(normalizedState)
+    }
+
+    fun clearActiveNavigationState() {
+        if (_activeNavigationState.value != ActiveNavigationState.INACTIVE) {
+            _activeNavigationState.value = ActiveNavigationState.INACTIVE
+            _activeNavigationStateLiveData.setOrPost(ActiveNavigationState.INACTIVE)
+        }
+    }
+
+    private fun syncActiveNavigationSnapshot() {
+        val dest = _activeDestination.value
+        if (dest == null) {
+            clearActiveNavigationState()
+            return
+        }
+        val snapshot = ActiveNavigationState.fromPreviewAndPlan(
+            destination = dest,
+            plan = _activeRoutePlan.value,
+            stepIndex = _activeRouteStepIndex.value,
+            preview = _navStepPreview.value,
+            currentRoad = _currentRoadName.value
+        )
+        updateActiveNavigationState(snapshot)
+    }
+
     fun updateNavStepPreview(preview: NavStepPreview?) {
-        _navStepPreview.value = preview
-        _navStepPreviewLiveData.setOrPost(preview)
+        val normalizedPreview = if (preview != null && !preview.isRecalculating) {
+            val clampedSec = com.example.service.NavigatorHolder.clampDisplayedRemainingSeconds(
+                remainingSeconds = preview.remainingSeconds,
+                remainingMeters = preview.remainingMeters.toDouble()
+            )
+            if (clampedSec != preview.remainingSeconds) {
+                preview.copy(remainingSeconds = clampedSec)
+            } else {
+                preview
+            }
+        } else {
+            preview
+        }
+        _navStepPreview.value = normalizedPreview
+        _navStepPreviewLiveData.setOrPost(normalizedPreview)
+        if (_activeDestination.value != null) {
+            syncActiveNavigationSnapshot()
+        } else if (normalizedPreview == null) {
+            clearActiveNavigationState()
+        }
     }
 
     fun resolveCurrentMapThemeDark(
@@ -1621,6 +1745,11 @@ object RadarAppState {
         }
         _activeRoutePlan.value = plan
         _activeRouteStepIndex.value = safeIdx
+        if (plan == null && _activeDestination.value == null) {
+            clearActiveNavigationState()
+        } else if (_activeDestination.value != null) {
+            syncActiveNavigationSnapshot()
+        }
         com.example.phone.IntersectionThumbnailRenderer.onNavigationOrThemeStateChanged(
             plan = plan,
             activeStepIndex = safeIdx,
@@ -1855,9 +1984,18 @@ object RadarAppState {
     }
 
     fun updateDeadReckoningState(state: DeadReckoningState) {
+        if (!state.isActive && _deadReckoningPreviewPath.value.isNotEmpty()) {
+            updateDeadReckoningPreviewPath(emptyList())
+        }
         if (_deadReckoningState.value == state) return
         _deadReckoningState.value = state
         _deadReckoningStateLiveData.setOrPost(state)
+    }
+
+    fun updateDeadReckoningPreviewPath(points: List<LatLngPoint>) {
+        if (_deadReckoningPreviewPath.value == points) return
+        _deadReckoningPreviewPath.value = points
+        _deadReckoningPreviewPathLiveData.setOrPost(points)
     }
 
     fun updateCarHardwareSpeedMps(speedMps: Double?) {
@@ -2230,6 +2368,7 @@ object RadarAppState {
     }
 
     fun sendDestinationToNavigation(context: Context, destination: RouteDestination) {
+        if (_isSimulationLoopActive.value) return
         if (!_serviceRunning.value) {
             RadarForegroundService.start(context.applicationContext)
         }
@@ -2242,6 +2381,7 @@ object RadarAppState {
      * until the user taps "Go" or the 30-second motion auto-start countdown finishes.
      */
     fun openRouteOverviewPreview(context: Context, destination: RouteDestination) {
+        if (_isSimulationLoopActive.value) return
         if (!_serviceRunning.value) {
             RadarForegroundService.start(context.applicationContext)
         }
@@ -2264,6 +2404,7 @@ object RadarAppState {
      * on the currently selected route alternative.
      */
     fun commitRouteOverviewToActiveNavigation() {
+        if (_isSimulationLoopActive.value) return
         if (_routeOverviewPendingDestination.value == null) return
         _routeOverviewPendingDestination.value = null
         _routeOverviewPendingDestinationLiveData.setOrPost(null)
@@ -2274,12 +2415,14 @@ object RadarAppState {
      * Cancels an in-progress Android Auto Route Overview Preview without starting guidance.
      */
     fun cancelRouteOverviewPreview() {
+        if (_isSimulationLoopActive.value) return
         _routeOverviewPendingDestination.value = null
         _routeOverviewPendingDestinationLiveData.setOrPost(null)
         endActiveRouteEarly()
     }
 
     fun startNavigation(destination: RouteDestination) {
+        if (_isSimulationLoopActive.value) return
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         _completedTripSummary.value = null
@@ -2299,7 +2442,8 @@ object RadarAppState {
      * Cleanly terminates the active route early (e.g. side-quest stop before destination)
      * without marking the driving session for app exit or disrupting Uniden R8 radar monitoring.
      */
-    fun endActiveRouteEarly() {
+    fun endActiveRouteEarly(allowDuringSimulationLoop: Boolean = false) {
+        if (_isSimulationLoopActive.value && !allowDuringSimulationLoop) return
         setClusterHandedOffToExternalNav(false)
         _routeOverviewPendingDestination.value = null
         _routeOverviewPendingDestinationLiveData.setOrPost(null)
@@ -2318,12 +2462,14 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
+        clearActiveNavigationState()
         dispatch(RadarCommand.StopGuidance)
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         appendLog("NAV", "Ended active route early — radar monitoring active")
     }
 
-    fun stopNavigation(markTripEnded: Boolean = true) {
+    fun stopNavigation(markTripEnded: Boolean = true, allowDuringSimulationLoop: Boolean = false) {
+        if (_isSimulationLoopActive.value && !allowDuringSimulationLoop) return
         val hadRoute = _activeDestination.value != null
         setClusterHandedOffToExternalNav(false)
         _routeOverviewPendingDestination.value = null
@@ -2343,6 +2489,7 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
+        clearActiveNavigationState()
         dispatch(RadarCommand.StopGuidance)
         if (markTripEnded && hadRoute) {
             markTripCompleted(reason = "Navigation stopped", arrivedAtDestination = false)
@@ -2396,6 +2543,7 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
+        clearActiveNavigationState()
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         dispatch(RadarCommand.StopGuidance)
@@ -2459,6 +2607,7 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
+        clearActiveNavigationState()
         appendLog("TRIP", reason)
         notifyTelemetryTripEnded(
             if (arrivedAtDestination) {
@@ -2472,6 +2621,7 @@ object RadarAppState {
     }
 
     fun requestEndTripAndExit() {
+        if (_isSimulationLoopActive.value) return
         _tripCompleted.value = true
         _tripCompletedLiveData.setOrPost(true)
         _activeDestination.value = null
@@ -2481,6 +2631,7 @@ object RadarAppState {
         _navStepPreview.value = null
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
+        clearActiveNavigationState()
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         dispatch(RadarCommand.StopGuidance)
         dispatch(RadarCommand.FinishCarApp)
@@ -2488,6 +2639,7 @@ object RadarAppState {
     }
 
     private fun evaluateDisconnectAndExit() {
+        if (_isSimulationLoopActive.value) return
         val shouldExit = SessionExitPolicy.shouldDisconnectAndExit(
             carWasConnectedInSession = _carWasConnectedInSession.value,
             carSessionCurrentlyActive = _carSessionActive.value,
@@ -2500,6 +2652,7 @@ object RadarAppState {
     }
 
     private fun triggerDisconnectAndExit() {
+        if (_isSimulationLoopActive.value) return
         _carWasConnectedInSession.value = false
         _shouldExitApp.value = true
         dispatch(RadarCommand.DisconnectAndExit)
@@ -2510,10 +2663,12 @@ object RadarAppState {
     }
 
     fun requestDetourRoute() {
+        if (_isSimulationLoopActive.value) return
         dispatch(RadarCommand.DetourRoute)
     }
 
     fun requestSelectRouteAlternative(index: Int) {
+        if (_isSimulationLoopActive.value) return
         dispatch(RadarCommand.SelectRouteAlternative(index))
     }
 
@@ -2596,6 +2751,8 @@ object RadarAppState {
         _speedSourceSnapshot.value = SpeedSourceSnapshot()
         _deadReckoningState.value = DeadReckoningState()
         _deadReckoningStateLiveData.setOrPost(DeadReckoningState())
+        _deadReckoningPreviewPath.value = emptyList()
+        _deadReckoningPreviewPathLiveData.setOrPost(emptyList())
         _carHardwareSpeedMps.value = null
         _clusterHandedOffToExternalNav.value = false
         _clusterHandedOffToExternalNavLiveData.setOrPost(false)
@@ -2607,6 +2764,10 @@ object RadarAppState {
         _dismissedHotspotIds.value = emptySet()
         _activeThreatUiState.value = ActiveThreatUiState()
         _activeThreatUiStateLiveData.setOrPost(ActiveThreatUiState())
+        _isSimulationLoopActive.value = false
+        _isSimulationLoopActiveLiveData.setOrPost(false)
+        _ephemeralSimulationEncounters.value = emptyList()
+        _ephemeralSimulationEncountersLiveData.setOrPost(emptyList())
         updateActiveRouteStepState(null, 0)
         resetBandDashboardState()
     }
@@ -2723,6 +2884,12 @@ object RadarAppState {
             _speedLimitMphLiveData.setOrPost(speedLimitMph)
         }
         updateSpeedSourceSnapshot(snapshot)
+        val currentLoss = _gpsLossMuteState.value
+        if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
+            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(_currentLocation.value, speedMph)
+        ) {
+            updateGpsLossMuteState(GpsLossMuteState())
+        }
     }
 
     fun triggerSabrePollNow() {

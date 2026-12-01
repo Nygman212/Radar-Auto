@@ -100,6 +100,91 @@ object AutoHudTextFit {
             textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp)
         }
     }
+
+    /**
+     * Computes a guaranteed non-crushing minimum pixel width for exit/shield badges (`Exit 8E`,
+     * `I-287 E`) and sub-turn stage tags (`NEXT`, `THEN`) so horizontal layout compression never
+     * truncates or clips leading/trailing characters.
+     */
+    fun computeMinNonCrushingBadgeWidthPx(
+        paint: Paint,
+        text: String,
+        horizontalPaddingPx: Int,
+        minFloorPx: Int = 0
+    ): Int {
+        if (text.isEmpty()) return minFloorPx.coerceAtLeast(0)
+        val glyphWidth = paint.measureText(text).roundToInt().coerceAtLeast(0)
+        val safetySlackPx = 4
+        return (glyphWidth + horizontalPaddingPx * 2 + safetySlackPx).coerceAtLeast(minFloorPx)
+    }
+
+    /**
+     * Configures an exit or highway shield badge [TextView] (`Exit 8E`, `I-287 E`, `NY-9A N`)
+     * with single-line non-crushing minimum width so the badge never collapses under long road names.
+     */
+    fun applyNonCrushingShieldOrExitBadge(
+        textView: TextView,
+        badgeText: String,
+        baseSp: Float,
+        isCompactLowDpi: Boolean,
+        density: Float,
+        minBadgeDp: Float = 56f
+    ) {
+        textView.setSingleLine(true)
+        textView.maxLines = 1
+        textView.ellipsize = null
+        val targetSp = if (isCompactLowDpi) baseSp * 1.05f else baseSp
+        runCatching {
+            TextViewCompat.setAutoSizeTextTypeWithDefaults(
+                textView,
+                TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
+            )
+        }
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
+        val horizontalPaddingPx = textView.paddingLeft + textView.paddingRight
+        val minFloorPx = (minBadgeDp * density).roundToInt()
+        val requiredWidthPx = computeMinNonCrushingBadgeWidthPx(
+            paint = textView.paint,
+            text = badgeText,
+            horizontalPaddingPx = horizontalPaddingPx / 2,
+            minFloorPx = minFloorPx
+        )
+        textView.minimumWidth = requiredWidthPx
+        textView.minWidth = requiredWidthPx
+    }
+
+    /**
+     * Configures a `NEXT` or `THEN` sub-pill stage badge [TextView] with fixed non-crushing width
+     * so leading letters (`N` in `NEXT`, `T` in `THEN`) can never clip off the left edge (`EXT`).
+     */
+    fun applyNonCrushingTurnStageBadge(
+        textView: TextView,
+        stageLabel: String,
+        baseSp: Float,
+        density: Float,
+        minStageDp: Float = 44f
+    ) {
+        textView.setSingleLine(true)
+        textView.maxLines = 1
+        textView.ellipsize = null
+        runCatching {
+            TextViewCompat.setAutoSizeTextTypeWithDefaults(
+                textView,
+                TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
+            )
+        }
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp)
+        val minFloorPx = (minStageDp * density).roundToInt()
+        val padHalf = ((textView.paddingLeft + textView.paddingRight) / 2).coerceAtLeast((6f * density).roundToInt())
+        val requiredWidthPx = computeMinNonCrushingBadgeWidthPx(
+            paint = textView.paint,
+            text = stageLabel,
+            horizontalPaddingPx = padHalf,
+            minFloorPx = minFloorPx
+        )
+        textView.minimumWidth = requiredWidthPx
+        textView.minWidth = requiredWidthPx
+    }
 }
 
 /**

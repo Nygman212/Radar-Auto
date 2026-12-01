@@ -15,7 +15,7 @@ import com.example.state.TelemetrySlotMode
 import kotlin.math.roundToInt
 
 /**
- * Presentation decision for the single Android Auto telemetry gauge slot beside the speedometer.
+ * Legacy presentation enum retained for compatibility alongside [AutoTelemetryPodTier].
  */
 enum class AutoTelemetrySlotPresentation {
     HIDDEN,
@@ -24,15 +24,131 @@ enum class AutoTelemetrySlotPresentation {
 }
 
 /**
- * Pure layout solver guaranteeing the extra telemetry gauge slot on Android Auto scales down or
- * automatically hides whenever horizontal space is tight on compact/low-DPI displays (such as
- * 800x480 Ford Flex SYNC 3) so the speedometer and bottom HUD bar never crowd or clip.
+ * 3-Tier cascading telemetry gauge layout resolution for the bottom-right pod, honoring all
+ * 4 [TelemetrySlotMode] states (`Both`, `G-force only`, `Altimeter only`, `None`) and available
+ * horizontal + vertical real estate inside `visibleArea`:
+ *
+ * - [TIER_1_DUAL]: Wide / SYNC 4A when setting is `Both` and both fit -> Two-row pod:
+ *   Top row `[SPEED | LIMIT | Circular G-Force]`, bottom row `[Wide Altimeter Graph | Status Pill]`.
+ *   Tap-to-swap is DISABLED (both gauges visible simultaneously).
+ * - [TIER_2_SINGLE_SWAP]: Medium screen when setting is `Both` and only 1 gauge fits ->
+ *   1 shared gauge slot beside `SPEED`/`LIMIT`; tapping swaps between G-Force and Altimeter.
+ * - [TIER_2_SINGLE_FIXED_G_FORCE]: Setting is `G-force only` and 1 gauge fits -> G-Force only (no-op tap).
+ * - [TIER_2_SINGLE_FIXED_ALTIMETER]: Setting is `Altimeter only` and 1 gauge fits -> Altimeter only (no-op tap).
+ * - [TIER_3_HIDDEN]: Tight / SYNC 3 Flex or setting is `None` / disabled on Auto ->
+ *   Neither gauge rendered (strict no-op tap).
+ */
+enum class AutoTelemetryPodTier(
+    val showsGForce: Boolean,
+    val showsAltimeter: Boolean,
+    val isDualDisplay: Boolean,
+    val supportsTapSwap: Boolean
+) {
+    TIER_1_DUAL(showsGForce = true, showsAltimeter = true, isDualDisplay = true, supportsTapSwap = false),
+    TIER_2_SINGLE_SWAP(showsGForce = true, showsAltimeter = true, isDualDisplay = false, supportsTapSwap = true),
+    TIER_2_SINGLE_FIXED_G_FORCE(showsGForce = true, showsAltimeter = false, isDualDisplay = false, supportsTapSwap = false),
+    TIER_2_SINGLE_FIXED_ALTIMETER(showsGForce = false, showsAltimeter = true, isDualDisplay = false, supportsTapSwap = false),
+    TIER_3_HIDDEN(showsGForce = false, showsAltimeter = false, isDualDisplay = false, supportsTapSwap = false)
+}
+
+/**
+ * Render geometry mode for an [AutoTelemetryGaugeView] instance inside the bottom-right pod.
+ */
+enum class AutoTelemetryGaugeRenderMode {
+    /** Single-slot tile beside SPEED/LIMIT (Tier 2 swap or single-gauge mode). */
+    COMPACT_TILE,
+    /** Circular G-Force meter tile matching SPEED/LIMIT height on Tier 1's top row. */
+    TIER1_CIRCULAR_G_FORCE,
+    /** Wide horizontal Altimeter elevation graph bar on Tier 1's bottom row left of the detector pill. */
+    TIER1_WIDE_ALTIMETER_BAR
+}
+
+/**
+ * Pure 3-tier layout solver measuring available horizontal & vertical space inside `visibleArea`
+ * for the bottom-right telemetry pod so SPEED, LIMIT, G-Force, Altimeter, and the detector pill
+ * cascade cleanly from SYNC 4A portrait/wide down to compact 800x480 SYNC 3 with zero clipping.
  */
 object AutoTelemetrySlotLayoutPolicy {
 
-    private const val COMPACT_MIN_REMAINING_DP = 76f
-    private const val STANDARD_MIN_REMAINING_DP = 98f
-    private const val SAFE_HORIZONTAL_BUFFER_DP = 28f
+    private const val TIER2_SINGLE_MIN_REMAINING_DP = 76f
+    private const val TIER1_DUAL_MIN_REMAINING_DP = 84f
+    private const val TIER1_DUAL_MIN_VISIBLE_HEIGHT_DP = 360f
+    private const val STANDARD_MIN_REMAINING_DP = 96f
+    private const val SAFE_HORIZONTAL_BUFFER_DP = 24f
+
+    fun resolvePodTier(
+        slotMode: TelemetrySlotMode,
+        showOnAndroidAuto: Boolean,
+        isCompactLowDpi: Boolean,
+        availableBottomRowWidthPx: Int,
+        bottomLeftWidthPx: Int,
+        speedLimitWidthPx: Int,
+        availableVisibleHeightPx: Int,
+        density: Float
+    ): AutoTelemetryPodTier {
+        if (!slotMode.isEnabled || !showOnAndroidAuto) {
+            return AutoTelemetryPodTier.TIER_3_HIDDEN
+        }
+        val safeDensity = density.coerceAtLeast(1f)
+        val singleFits: Boolean
+        val dualFits: Boolean
+
+        if (availableBottomRowWidthPx <= 0 || speedLimitWidthPx <= 0) {
+            singleFits = !isCompactLowDpi
+            dualFits = !isCompactLowDpi
+        } else {
+            val bufferPx = (SAFE_HORIZONTAL_BUFFER_DP * safeDensity).roundToInt()
+            val remainingW = availableBottomRowWidthPx - bottomLeftWidthPx - speedLimitWidthPx - bufferPx
+            val singleMinPx = (TIER2_SINGLE_MIN_REMAINING_DP * safeDensity).roundToInt()
+            val dualMinW = (TIER1_DUAL_MIN_REMAINING_DP * safeDensity).roundToInt()
+            val minDualHeightPx = (TIER1_DUAL_MIN_VISIBLE_HEIGHT_DP * safeDensity).roundToInt()
+            val heightAllowsTwoRows = availableVisibleHeightPx <= 0 || availableVisibleHeightPx >= minDualHeightPx
+
+            singleFits = remainingW >= singleMinPx
+            // Tight / SYNC 3 Flex displays (isCompactLowDpi) drop to Tier 3 unless generous horizontal
+            // room exists for a single gauge; Tier 1 two-row dual gauges require both width and height.
+            dualFits = !isCompactLowDpi && remainingW >= dualMinW && heightAllowsTwoRows
+        }
+
+        return when (slotMode) {
+            TelemetrySlotMode.NONE -> AutoTelemetryPodTier.TIER_3_HIDDEN
+            TelemetrySlotMode.G_FORCE_ONLY -> {
+                if (singleFits && !isCompactLowDpi) {
+                    AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_G_FORCE
+                } else if (singleFits && availableBottomRowWidthPx > 0) {
+                    val bufferPx = (SAFE_HORIZONTAL_BUFFER_DP * safeDensity).roundToInt()
+                    val remainingW = availableBottomRowWidthPx - bottomLeftWidthPx - speedLimitWidthPx - bufferPx
+                    if (remainingW >= (STANDARD_MIN_REMAINING_DP * safeDensity).roundToInt()) {
+                        AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_G_FORCE
+                    } else {
+                        AutoTelemetryPodTier.TIER_3_HIDDEN
+                    }
+                } else {
+                    AutoTelemetryPodTier.TIER_3_HIDDEN
+                }
+            }
+            TelemetrySlotMode.ALTIMETER_ONLY -> {
+                if (singleFits && !isCompactLowDpi) {
+                    AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_ALTIMETER
+                } else if (singleFits && availableBottomRowWidthPx > 0) {
+                    val bufferPx = (SAFE_HORIZONTAL_BUFFER_DP * safeDensity).roundToInt()
+                    val remainingW = availableBottomRowWidthPx - bottomLeftWidthPx - speedLimitWidthPx - bufferPx
+                    if (remainingW >= (STANDARD_MIN_REMAINING_DP * safeDensity).roundToInt()) {
+                        AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_ALTIMETER
+                    } else {
+                        AutoTelemetryPodTier.TIER_3_HIDDEN
+                    }
+                } else {
+                    AutoTelemetryPodTier.TIER_3_HIDDEN
+                }
+            }
+            TelemetrySlotMode.BOTH -> when {
+                dualFits -> AutoTelemetryPodTier.TIER_1_DUAL
+                singleFits && !isCompactLowDpi -> AutoTelemetryPodTier.TIER_2_SINGLE_SWAP
+                else -> AutoTelemetryPodTier.TIER_3_HIDDEN
+            }
+        }
+    }
 
     fun resolvePresentation(
         slotMode: TelemetrySlotMode,
@@ -43,49 +159,35 @@ object AutoTelemetrySlotLayoutPolicy {
         speedRadarWidthPx: Int,
         density: Float
     ): AutoTelemetrySlotPresentation {
-        if (!slotMode.isEnabled || !showOnAndroidAuto) {
-            return AutoTelemetrySlotPresentation.HIDDEN
-        }
-        val safeDensity = density.coerceAtLeast(1f)
-        if (availableBottomRowWidthPx <= 0 || speedRadarWidthPx <= 0) {
-            return if (isCompactLowDpi) {
-                AutoTelemetrySlotPresentation.COMPACT
-            } else {
-                AutoTelemetrySlotPresentation.STANDARD
-            }
-        }
-
-        val bufferPx = (SAFE_HORIZONTAL_BUFFER_DP * safeDensity).roundToInt()
-        val remainingPx = availableBottomRowWidthPx - bottomLeftWidthPx - speedRadarWidthPx - bufferPx
-        val compactMinPx = (COMPACT_MIN_REMAINING_DP * safeDensity).roundToInt()
-        val standardMinPx = (STANDARD_MIN_REMAINING_DP * safeDensity).roundToInt()
-
-        return if (isCompactLowDpi) {
-            if (remainingPx >= compactMinPx) {
-                AutoTelemetrySlotPresentation.COMPACT
-            } else {
-                AutoTelemetrySlotPresentation.HIDDEN
-            }
-        } else {
-            when {
-                remainingPx >= standardMinPx -> AutoTelemetrySlotPresentation.STANDARD
-                remainingPx >= compactMinPx -> AutoTelemetrySlotPresentation.COMPACT
-                else -> AutoTelemetrySlotPresentation.HIDDEN
+        val tier = resolvePodTier(
+            slotMode = slotMode,
+            showOnAndroidAuto = showOnAndroidAuto,
+            isCompactLowDpi = isCompactLowDpi,
+            availableBottomRowWidthPx = availableBottomRowWidthPx,
+            bottomLeftWidthPx = bottomLeftWidthPx,
+            speedLimitWidthPx = speedRadarWidthPx,
+            availableVisibleHeightPx = if (isCompactLowDpi) 320 else 720,
+            density = density
+        )
+        return when (tier) {
+            AutoTelemetryPodTier.TIER_3_HIDDEN -> AutoTelemetrySlotPresentation.HIDDEN
+            AutoTelemetryPodTier.TIER_1_DUAL -> AutoTelemetrySlotPresentation.STANDARD
+            AutoTelemetryPodTier.TIER_2_SINGLE_SWAP,
+            AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_G_FORCE,
+            AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_ALTIMETER -> {
+                if (isCompactLowDpi) AutoTelemetrySlotPresentation.COMPACT else AutoTelemetrySlotPresentation.STANDARD
             }
         }
     }
 }
 
 /**
- * Live-only hardware-accelerated Android Auto single-slot telemetry gauge view rendered directly
- * beside the speedometer inside the VirtualDisplay HUD card.
- *
- * Performance & SYNC 3 Safety Guarantees:
- * - Offscreen static bitmap caching + zero-allocation dynamic draw loop via [TelemetryGaugeCanvasRenderer].
- * - Strict local-bounds frame invalidation (`postInvalidateOnAnimation`) without disturbing Android Auto's map surface.
- * - Live readout only (zero settings menus, zero `L / 1 / 2` touch buttons, zero long-press gestures).
- * - Single-purpose hit target (`hitTest`) strictly wired in `RadarNavScreen.onClick(x, y)` to swap
- *   between G-Force and Altimeter when `slotMode == TelemetrySlotMode.BOTH` (no-op otherwise).
+ * Live-only hardware-accelerated Android Auto telemetry gauge view supporting:
+ * - Tier 1 Circular G-Force meter with fading comet tail (top row beside `SPEED`/`LIMIT`)
+ * - Tier 1 Wide Altimeter elevation line graph (`ALT 245 ft` / `m` on bottom row left of status pill)
+ * - Tier 2 Single tap-to-swap gauge tile (`G ⇄` / `ALT ⇄`) when only 1 gauge fits in `Both` mode
+ * - Strict no-op hit testing whenever `tapToSwapEnabled == false` (Tier 1 dual, Tier 3 hidden,
+ *   single-gauge modes, or `None`)
  */
 class AutoTelemetryGaugeView @JvmOverloads constructor(
     context: Context,
@@ -97,10 +199,16 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
     private var useMetricUnits: Boolean = false
     private var isNightTheme: Boolean = true
     private var isCompactScaledMode: Boolean = false
+    private var renderMode: AutoTelemetryGaugeRenderMode = AutoTelemetryGaugeRenderMode.COMPACT_TILE
+    private var forcedFace: ActiveTelemetryGauge? = null
+    private var tapSwapEnabled: Boolean = false
+
     private var cachedPrimaryText: String = state.formatPrimaryValue(false)
     private var cachedSecondaryText: String = state.formatSecondarySummary(false)
 
     val isCompactScaled: Boolean get() = isCompactScaledMode
+    val currentRenderMode: AutoTelemetryGaugeRenderMode get() = renderMode
+    val isTapToSwapEnabled: Boolean get() = tapSwapEnabled
 
     private val density = context.resources.displayMetrics.density
     private val renderer = TelemetryGaugeCanvasRenderer(
@@ -110,13 +218,16 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
 
     private val boxRect = RectF()
     private val pillRect = RectF()
-    private val locScratch = IntArray(2)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         textAlign = Paint.Align.LEFT
+    }
+    private val rightLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textAlign = Paint.Align.RIGHT
     }
     private val centerLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
@@ -143,7 +254,6 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
     }
 
     init {
-        // Prefer hardware-accelerated Canvas drawing when supported
         setLayerType(LAYER_TYPE_NONE, null)
     }
 
@@ -164,6 +274,25 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         if (visibility != VISIBLE || !isAttachedToWindow || frameScheduled) return
         frameScheduled = true
         postOnAnimation(frameInvalidator)
+    }
+
+    fun configureDisplayRole(
+        mode: AutoTelemetryGaugeRenderMode,
+        forcedGaugeFace: ActiveTelemetryGauge?,
+        tapToSwapEnabled: Boolean
+    ) {
+        val layoutChanged = this.renderMode != mode
+        val faceChanged = this.forcedFace != forcedGaugeFace
+        this.renderMode = mode
+        this.forcedFace = forcedGaugeFace
+        this.tapSwapEnabled = tapToSwapEnabled
+        if (faceChanged) {
+            refreshCachedLabels()
+        }
+        if (layoutChanged) {
+            requestLayout()
+        }
+        postInvalidateOnAnimation()
     }
 
     fun setCompactScaledMode(enabled: Boolean) {
@@ -187,25 +316,61 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         this.state = nextState
         this.useMetricUnits = useMetricUnits
         this.isNightTheme = isNight
-        this.cachedPrimaryText = nextState.formatPrimaryValue(useMetricUnits)
-        this.cachedSecondaryText = nextState.formatSecondarySummary(useMetricUnits)
+        refreshCachedLabels()
         postInvalidateOnAnimation()
     }
 
+    private fun resolveEffectiveFace(): ActiveTelemetryGauge? = forcedFace ?: state.visibleGauge
+
+    private fun refreshCachedLabels() {
+        val face = resolveEffectiveFace()
+        val effectiveState = if (face != null && face != state.visibleGauge) {
+            state.copy(slotMode = TelemetrySlotMode.BOTH, activeGauge = face)
+        } else {
+            state
+        }
+        cachedPrimaryText = effectiveState.formatPrimaryValue(useMetricUnits)
+        cachedSecondaryText = effectiveState.formatSecondarySummary(useMetricUnits)
+    }
+
+    /**
+     * Exact screen-space hit-test strictly enabled ONLY when [tapToSwapEnabled] is true (Tier 2
+     * single shared gauge slot in `Both` mode). Returns `false` in Tier 1 dual display, Tier 3
+     * hidden state, single-gauge modes, or `None`.
+     */
     fun hitTest(screenX: Float, screenY: Float): Boolean {
-        if (visibility != VISIBLE || width <= 0 || height <= 0) return false
-        getLocationInWindow(locScratch)
+        if (!tapSwapEnabled || visibility != VISIBLE || width <= 0 || height <= 0) return false
+        var absLeft = left
+        var absTop = top
+        var p = parent
+        while (p is View) {
+            if (p.visibility != VISIBLE) return false
+            absLeft += p.left - p.scrollX
+            absTop += p.top - p.scrollY
+            p = p.parent
+        }
         val pad = 6f * density
-        val left = locScratch[0] - pad
-        val top = locScratch[1] - pad
-        val right = locScratch[0] + width + pad
-        val bottom = locScratch[1] + height + pad
-        return screenX in left..right && screenY in top..bottom
+        return screenX in (absLeft - pad)..(absLeft + width + pad) &&
+            screenY in (absTop - pad)..(absTop + height + pad)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desiredW = ((if (isCompactScaledMode) 76f else 98f) * density).roundToInt()
-        val desiredH = ((if (isCompactScaledMode) 76f else 86f) * density).roundToInt()
+        val (desiredW, desiredH) = when (renderMode) {
+            AutoTelemetryGaugeRenderMode.TIER1_CIRCULAR_G_FORCE -> {
+                val size = (74f * density).roundToInt()
+                size to size
+            }
+            AutoTelemetryGaugeRenderMode.TIER1_WIDE_ALTIMETER_BAR -> {
+                val w = ((if (isCompactScaledMode) 128f else 148f) * density).roundToInt()
+                val h = (48f * density).roundToInt()
+                w to h
+            }
+            AutoTelemetryGaugeRenderMode.COMPACT_TILE -> {
+                val w = ((if (isCompactScaledMode) 74f else 84f) * density).roundToInt()
+                val h = (74f * density).roundToInt()
+                w to h
+            }
+        }
         setMeasuredDimension(
             resolveSize(desiredW, widthMeasureSpec),
             resolveSize(desiredH, heightMeasureSpec)
@@ -217,7 +382,97 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val visibleFace = state.visibleGauge ?: return
+        val visibleFace = resolveEffectiveFace() ?: return
+
+        when (renderMode) {
+            AutoTelemetryGaugeRenderMode.TIER1_WIDE_ALTIMETER_BAR -> drawWideAltimeterBar(canvas, w, h)
+            AutoTelemetryGaugeRenderMode.TIER1_CIRCULAR_G_FORCE -> drawCompactGaugeTile(
+                canvas = canvas,
+                w = w,
+                h = h,
+                visibleFace = ActiveTelemetryGauge.G_FORCE,
+                showSwapGlyph = false
+            )
+            AutoTelemetryGaugeRenderMode.COMPACT_TILE -> drawCompactGaugeTile(
+                canvas = canvas,
+                w = w,
+                h = h,
+                visibleFace = visibleFace,
+                showSwapGlyph = tapSwapEnabled
+            )
+        }
+    }
+
+    private fun drawWideAltimeterBar(canvas: Canvas, w: Float, h: Float) {
+        val scale = if (isCompactScaledMode) {
+            AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
+        } else {
+            AutoHudTextFit.STANDARD_TEXT_SCALE
+        }
+        val pad = 1.2f * density
+        val corner = 9f * density
+        boxRect.set(pad, pad, w - pad, h - pad)
+
+        val bgColor = if (isNightTheme) Color.argb(236, 15, 23, 42) else Color.argb(242, 255, 255, 255)
+        val accentColor = if (isNightTheme) Color.rgb(16, 185, 129) else Color.rgb(5, 150, 105)
+        val primaryTextColor = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
+        val secondaryTextColor = if (isNightTheme) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
+
+        fillPaint.color = bgColor
+        canvas.drawRoundRect(boxRect, corner, corner, fillPaint)
+        strokePaint.strokeWidth = 1.4f * density
+        strokePaint.color = accentColor
+        canvas.drawRoundRect(boxRect, corner, corner, strokePaint)
+
+        val innerPad = 5.5f * density
+        val headerBaseline = innerPad + 8.5f * density
+        val altHeader = if (cachedPrimaryText.startsWith("ALT")) {
+            cachedPrimaryText
+        } else {
+            "ALT $cachedPrimaryText"
+        }
+
+        labelPaint.color = primaryTextColor
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = labelPaint,
+            text = altHeader,
+            desiredSizePx = 9.8f * density * scale,
+            minSizePx = 7.5f * density,
+            maxWidthPx = (w * 0.62f - innerPad).coerceAtLeast(24f * density)
+        )
+        canvas.drawText(altHeader, innerPad, headerBaseline, labelPaint)
+
+        rightLabelPaint.color = secondaryTextColor
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = rightLabelPaint,
+            text = cachedSecondaryText,
+            desiredSizePx = 8f * density * scale,
+            minSizePx = 6.5f * density,
+            maxWidthPx = (w * 0.36f - innerPad).coerceAtLeast(18f * density)
+        )
+        canvas.drawText(cachedSecondaryText, w - innerPad, headerBaseline, rightLabelPaint)
+
+        val graphTop = headerBaseline + 3f * density
+        val graphH = (h - graphTop - innerPad * 0.75f).coerceAtLeast(16f * density)
+        renderer.drawAltimeterGraph(
+            canvas = canvas,
+            left = innerPad,
+            top = graphTop,
+            width = (w - innerPad * 2f).coerceAtLeast(24f * density),
+            height = graphH,
+            state = state,
+            useMetricUnits = useMetricUnits,
+            isNight = isNightTheme
+        )
+    }
+
+    private fun drawCompactGaugeTile(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        visibleFace: ActiveTelemetryGauge,
+        showSwapGlyph: Boolean
+    ) {
         val isGForce = visibleFace == ActiveTelemetryGauge.G_FORCE
         val scale = if (isCompactScaledMode) {
             AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
@@ -244,54 +499,54 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         strokePaint.color = accentColor
         canvas.drawRoundRect(boxRect, corner, corner, strokePaint)
 
-        val innerPad = (if (isCompactScaledMode) 4f else 5.5f) * density
+        val innerPad = (if (isCompactScaledMode) 3.8f else 4.5f) * density
         val maxTextW = (w - innerPad * 2f).coerceAtLeast(16f * density)
 
-        // Header row: gauge title left, non-interactive L / 1 / 2 trip badge right
-        val badgeW = (if (isCompactScaledMode) 13.5f else 15.5f) * density
-        val badgeH = (if (isCompactScaledMode) 11f else 12f) * density
+        val badgeW = 13.5f * density
+        val badgeH = 10.5f * density
         val badgeRight = w - innerPad
         val badgeTop = innerPad * 0.72f
         pillRect.set(badgeRight - badgeW, badgeTop, badgeRight, badgeTop + badgeH)
         fillPaint.color = accentColor
-        canvas.drawRoundRect(pillRect, 3.5f * density, 3.5f * density, fillPaint)
+        canvas.drawRoundRect(pillRect, 3.2f * density, 3.2f * density, fillPaint)
 
         centerLabelPaint.color = if (isNightTheme) Color.rgb(11, 17, 30) else Color.WHITE
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = centerLabelPaint,
             text = state.tripMode.code,
-            desiredSizePx = 7.8f * density * scale,
-            minSizePx = 6.2f * density,
+            desiredSizePx = 7.4f * density * scale,
+            minSizePx = 6f * density,
             maxWidthPx = badgeW - 2f * density
         )
         canvas.drawText(
             state.tripMode.code,
             pillRect.centerX(),
-            pillRect.top + badgeH * 0.77f,
+            pillRect.top + badgeH * 0.78f,
             centerLabelPaint
         )
 
         val headerLabel = if (isGForce) {
-            if (state.slotMode == TelemetrySlotMode.BOTH) "G ⇄" else "G-FORCE"
+            if (showSwapGlyph) "G ⇄" else "G-FORCE"
         } else {
-            if (state.slotMode == TelemetrySlotMode.BOTH) "ALT ⇄" else "ALT"
+            if (showSwapGlyph) "ALT ⇄" else "ALT"
         }
         labelPaint.color = accentColor
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = headerLabel,
-            desiredSizePx = 8f * density * scale,
-            minSizePx = 6f * density,
+            desiredSizePx = 7.6f * density * scale,
+            minSizePx = 5.8f * density,
             maxWidthPx = (w - innerPad * 2.5f - badgeW).coerceAtLeast(14f * density)
         )
         canvas.drawText(headerLabel, innerPad, badgeTop + badgeH * 0.80f, labelPaint)
 
         val cx = w * 0.5f
         val nowMs = System.currentTimeMillis()
-        val contentTop = badgeTop + badgeH + 2f * density
+        val contentTop = badgeTop + badgeH + 1.5f * density
 
         if (isGForce) {
-            val dialSize = (if (isCompactScaledMode) 36f else 44f) * density
+            val availDialH = (h - contentTop - innerPad - 13.5f * density).coerceAtLeast(24f * density)
+            val dialSize = minOf(availDialH, w - innerPad * 2f)
             val dialLeft = cx - dialSize * 0.5f
             renderer.drawGForceDial(
                 canvas = canvas,
@@ -304,29 +559,16 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
                 nowMs = nowMs
             )
 
-            val primaryText = cachedPrimaryText
             monoBoldPaint.color = primaryTextColor
             AutoHudTextFit.fitSingleLinePaintTextSize(
                 paint = monoBoldPaint,
-                text = primaryText,
-                desiredSizePx = (if (isCompactScaledMode) 11f else 12.5f) * density * scale,
-                minSizePx = 8.5f * density,
+                text = cachedPrimaryText,
+                desiredSizePx = 10.5f * density * scale,
+                minSizePx = 8f * density,
                 maxWidthPx = maxTextW
             )
-            canvas.drawText(primaryText, cx, h - innerPad * 0.65f - 8.5f * density, monoBoldPaint)
+            canvas.drawText(cachedPrimaryText, cx, h - innerPad * 0.65f, monoBoldPaint)
 
-            val secondaryText = cachedSecondaryText
-            monoSubPaint.color = secondaryTextColor
-            AutoHudTextFit.fitSingleLinePaintTextSize(
-                paint = monoSubPaint,
-                text = secondaryText,
-                desiredSizePx = (if (isCompactScaledMode) 7.5f else 8.2f) * density * scale,
-                minSizePx = 6f * density,
-                maxWidthPx = maxTextW
-            )
-            canvas.drawText(secondaryText, cx, h - innerPad * 0.55f, monoSubPaint)
-
-            // Keep comet tail decaying smoothly at 60 fps ONLY while recent trail points exist
             val tailWindowMs = (state.cometTailSeconds * 1000f).roundToInt().toLong()
             if (tailWindowMs > 0L &&
                 TelemetryRenderDataHub.cometTrail.size() > 0 &&
@@ -335,42 +577,40 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
                 scheduleTightGaugeRedraw()
             }
         } else {
-            val primaryText = cachedPrimaryText
             monoBoldPaint.color = primaryTextColor
             AutoHudTextFit.fitSingleLinePaintTextSize(
                 paint = monoBoldPaint,
-                text = primaryText,
-                desiredSizePx = (if (isCompactScaledMode) 11.5f else 13f) * density * scale,
-                minSizePx = 8.5f * density,
+                text = cachedPrimaryText,
+                desiredSizePx = 10.5f * density * scale,
+                minSizePx = 8f * density,
                 maxWidthPx = maxTextW
             )
-            val valBaseline = contentTop + 10.5f * density
-            canvas.drawText(primaryText, cx, valBaseline, monoBoldPaint)
+            val valBaseline = contentTop + 9.5f * density
+            canvas.drawText(cachedPrimaryText, cx, valBaseline, monoBoldPaint)
 
-            val graphTop = valBaseline + 2.5f * density
-            val bottomLabelReserve = 10.5f * density + innerPad * 0.6f
-            val graphH = (h - graphTop - bottomLabelReserve).coerceAtLeast(18f * density)
+            val graphTop = valBaseline + 2f * density
+            val bottomLabelReserve = 9.5f * density + innerPad * 0.55f
+            val graphH = (h - graphTop - bottomLabelReserve).coerceAtLeast(16f * density)
             renderer.drawAltimeterGraph(
                 canvas = canvas,
                 left = innerPad,
                 top = graphTop,
-                width = w - innerPad * 2f,
+                width = (w - innerPad * 2f).coerceAtLeast(16f * density),
                 height = graphH,
                 state = state,
                 useMetricUnits = useMetricUnits,
                 isNight = isNightTheme
             )
 
-            val secondaryText = cachedSecondaryText
             monoSubPaint.color = secondaryTextColor
             AutoHudTextFit.fitSingleLinePaintTextSize(
                 paint = monoSubPaint,
-                text = secondaryText,
-                desiredSizePx = (if (isCompactScaledMode) 7.5f else 8.2f) * density * scale,
-                minSizePx = 6f * density,
+                text = cachedSecondaryText,
+                desiredSizePx = 7.2f * density * scale,
+                minSizePx = 5.8f * density,
                 maxWidthPx = maxTextW
             )
-            canvas.drawText(secondaryText, cx, h - innerPad * 0.55f, monoSubPaint)
+            canvas.drawText(cachedSecondaryText, cx, h - innerPad * 0.5f, monoSubPaint)
         }
     }
 }

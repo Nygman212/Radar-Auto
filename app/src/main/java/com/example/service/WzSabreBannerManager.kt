@@ -118,6 +118,37 @@ object WzSabreBannerManager {
         )
     }
 
+    private val DEBUG_OR_FONT_LABEL_REGEX = Regex(
+        """(?:\[?\b(?:DEBUG|FONT|SIZE|TEXT_SIZE|SP|DP)\b[:=]?[^\])] *\]?|\b\d+(?:\.\d+)?\s*(?:sp|dp|px)\b)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Strips any debug or font-size diagnostic tokens (`16sp`, `12dp`, `DEBUG`, etc.) and
+     * normalizes Tri-State road designations so the dedicated Waze Hazard Banner below `THEN`
+     * renders clean production copy.
+     */
+    fun sanitizeHazardText(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val stripped = DEBUG_OR_FONT_LABEL_REGEX.replace(raw, "").trim()
+        return AddressDisplayFormatter.normalizeTriStateRoadName(stripped)
+    }
+
+    /**
+     * Canonical category label for the dedicated Waze Hazard Banner slot below `THEN`:
+     * `Police`, `Heavy Traffic`, or `Road Hazard` (plus specialized enforcement subtypes).
+     */
+    fun resolveHazardCategoryTitle(alert: RoadAlert, isTrafficJam: Boolean = LowLevelAlertPolicy.isTrafficJamAlert(alert)): String {
+        val base = ActiveThreatResolver.resolveCleanPrimaryTitleBase(alert, isTrafficJam)
+        return sanitizeHazardText(base).ifBlank {
+            when {
+                isTrafficJam -> "Heavy Traffic"
+                isPoliceOrSpeedTrap(alert.type) -> "Police"
+                else -> "Road Hazard"
+            }
+        }
+    }
+
     fun buildBannerForAlert(
         alert: RoadAlert,
         distanceMeters: Double,
@@ -128,7 +159,7 @@ object WzSabreBannerManager {
         nowMs: Long = System.currentTimeMillis()
     ): ThreatBanner {
         val distFeet = ThreatDistanceFormatter.metersToFeet(distanceMeters)
-        val distLabel = ThreatDistanceFormatter.formatDistanceMeters(distanceMeters)
+        val distLabel = formatDistanceFeet(distanceMeters)
         val isJam = LowLevelAlertPolicy.isTrafficJamAlert(alert)
         val lowLevelSilentReason = LowLevelAlertPolicy.silentReasonForSabre(alert, settings)
         val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(speedMph, speedLimitMph, settings)
@@ -145,13 +176,14 @@ object WzSabreBannerManager {
         }
         val isSilent = suppressReason != null
         val source = ActiveThreatResolver.resolveSourceForAlert(alert)
-        val cleanTitleBase = ActiveThreatResolver.resolveCleanPrimaryTitleBase(alert, isJam)
-        val contextSubtitle = ActiveThreatResolver.buildDirectionalSourceContext(
+        val cleanTitleBase = resolveHazardCategoryTitle(alert, isJam)
+        val rawSubtitle = ActiveThreatResolver.buildDirectionalSourceContext(
             alert = alert,
             source = source,
             carHeadingDeg = null,
             isJam = isJam
         )
+        val contextSubtitle = sanitizeHazardText(rawSubtitle).ifBlank { rawSubtitle }
 
         return ThreatBanner(
             id = alert.id,

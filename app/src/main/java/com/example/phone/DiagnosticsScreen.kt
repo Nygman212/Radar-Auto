@@ -76,7 +76,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.service.ClusterPacketMirrorBus
+import com.example.service.ClusterPacketMirrorSnapshot
+import com.example.service.CrashRingBuffer
+import com.example.service.CrashRingEntry
 import com.example.service.MapTileCacheManager
+import com.example.service.ReplayBogeyPreset
+import com.example.service.SelfModeDriveReplayEngine
+import com.example.service.SelfModeReplayState
 import com.example.state.AircraftTarget
 import com.example.state.EnforcementRiskState
 import com.example.state.PollingModeState
@@ -150,6 +157,9 @@ fun DiagnosticsScreen(
     val tomTomApiHealth by viewModel.tomTomApiHealth.collectAsStateWithLifecycle()
     val aiTriageHealth by viewModel.aiTriageHealth.collectAsStateWithLifecycle()
     val mapTileCacheStats by MapTileCacheManager.stats.collectAsStateWithLifecycle()
+    val replayState by SelfModeDriveReplayEngine.state.collectAsStateWithLifecycle()
+    val clusterPacketMirror by ClusterPacketMirrorBus.latestPacket.collectAsStateWithLifecycle()
+    val crashRingEntries by CrashRingBuffer.entries.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -277,7 +287,20 @@ fun DiagnosticsScreen(
                 testTagPrefix = "diagnostics_telemetry_log",
                 wrapInCard = true
             )
-        }
+        },
+        replayState = replayState,
+        clusterPacketMirror = clusterPacketMirror,
+        crashRingEntries = crashRingEntries,
+        onStartReplay = { SelfModeDriveReplayEngine.startReplay() },
+        onStopReplay = { SelfModeDriveReplayEngine.stopReplay() },
+        onToggleFreeDriveReplay = { SelfModeDriveReplayEngine.toggleFreeDrive() },
+        onTriggerRapidTurnsReplay = { SelfModeDriveReplayEngine.triggerRapidCompoundTurns() },
+        onTriggerBriefRerouteReplay = { SelfModeDriveReplayEngine.triggerBriefReroute() },
+        onTriggerGpsDropoutReplay = { SelfModeDriveReplayEngine.triggerTransverseGpsDropout() },
+        onSelectBogeyPresetReplay = { preset -> SelfModeDriveReplayEngine.applyBogeyPreset(preset) },
+        onToggleOpenHeadunitLoop = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+        onExportCrashLogText = { CrashRingBuffer.formatCrashLogReport(crashRingEntries) },
+        onClearCrashLog = { CrashRingBuffer.clear() }
     )
 }
 
@@ -315,7 +338,20 @@ fun DiagnosticsContent(
     exportStatusMessage: String? = null,
     onExportSessionGpx: () -> Unit = {},
     onExportSessionGeoJson: () -> Unit = {},
-    telemetryLogExportCard: @Composable () -> Unit = {}
+    telemetryLogExportCard: @Composable () -> Unit = {},
+    replayState: SelfModeReplayState = SelfModeReplayState(),
+    clusterPacketMirror: ClusterPacketMirrorSnapshot = ClusterPacketMirrorSnapshot(),
+    crashRingEntries: List<CrashRingEntry> = emptyList(),
+    onStartReplay: () -> Unit = { SelfModeDriveReplayEngine.startReplay() },
+    onStopReplay: () -> Unit = { SelfModeDriveReplayEngine.stopReplay() },
+    onToggleFreeDriveReplay: () -> Unit = { SelfModeDriveReplayEngine.toggleFreeDrive() },
+    onTriggerRapidTurnsReplay: () -> Unit = { SelfModeDriveReplayEngine.triggerRapidCompoundTurns() },
+    onTriggerBriefRerouteReplay: () -> Unit = { SelfModeDriveReplayEngine.triggerBriefReroute() },
+    onTriggerGpsDropoutReplay: () -> Unit = { SelfModeDriveReplayEngine.triggerTransverseGpsDropout() },
+    onSelectBogeyPresetReplay: (ReplayBogeyPreset) -> Unit = { SelfModeDriveReplayEngine.applyBogeyPreset(it) },
+    onToggleOpenHeadunitLoop: () -> Unit = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+    onExportCrashLogText: () -> String = { CrashRingBuffer.formatCrashLogReport(crashRingEntries) },
+    onClearCrashLog: () -> Unit = { CrashRingBuffer.clear() }
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -323,6 +359,7 @@ fun DiagnosticsContent(
     var copiedNotice by remember { mutableStateOf(false) }
     var sabreCopiedNotice by remember { mutableStateOf(false) }
     var fullSnapshotCopiedNotice by remember { mutableStateOf(false) }
+    var crashLogCopiedNotice by remember { mutableStateOf(false) }
     var bleConsoleExpanded by rememberSaveable { mutableStateOf(initialBleConsoleExpanded) }
     var sabreTraceExpanded by rememberSaveable { mutableStateOf(initialSabreTraceExpanded) }
     val clipboard = LocalClipboardManager.current
@@ -569,6 +606,42 @@ fun DiagnosticsContent(
                 onRefreshSnapshot = {
                     fullSnapshotCopiedNotice = false
                     onRefreshSnapshot()
+                }
+            )
+        }
+
+        // Phase 7.9 Step 7.9.0: SYNC 4A Self-Mode Drive Replay Card
+        item(key = "diag_self_mode_replay_card") {
+            DiagnosticsSelfModeReplayCard(
+                replayState = replayState,
+                onStartReplay = onStartReplay,
+                onStopReplay = onStopReplay,
+                onToggleFreeDrive = onToggleFreeDriveReplay,
+                onTriggerRapidTurns = onTriggerRapidTurnsReplay,
+                onTriggerBriefReroute = onTriggerBriefRerouteReplay,
+                onTriggerGpsDropout = onTriggerGpsDropoutReplay,
+                onSelectBogeyPreset = onSelectBogeyPresetReplay,
+                onToggleOpenHeadunitLoop = onToggleOpenHeadunitLoop
+            )
+        }
+
+        // Phase 7.9 Step 7.9.0: Live Cluster TBT Packet Mirror Card
+        item(key = "diag_cluster_packet_mirror_card") {
+            DiagnosticsClusterPacketMirrorCard(snapshot = clusterPacketMirror)
+        }
+
+        // Phase 7.9 Step 7.9.0: 3-Slot Crash & Boundary Exception Ring Buffer Card
+        item(key = "diag_crash_ring_buffer_card") {
+            DiagnosticsCrashRingBufferCard(
+                entries = crashRingEntries,
+                copiedNotice = crashLogCopiedNotice,
+                onCopyCrashLog = {
+                    clipboard.setText(AnnotatedString(onExportCrashLogText()))
+                    crashLogCopiedNotice = true
+                },
+                onClearCrashLog = {
+                    crashLogCopiedNotice = false
+                    onClearCrashLog()
                 }
             )
         }

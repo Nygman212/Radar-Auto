@@ -22,7 +22,33 @@ class GpsSignalLossMonitor {
         const val GPS_LOSS_TIMEOUT_MS: Long = 6_500L
         const val DEGRADED_ACCURACY_METERS: Float = 85f
         const val RECOVERY_ACCURACY_METERS: Float = 38f
+        const val AUTO_DISMISS_ACCURACY_METERS: Float = 20f
+        const val AUTO_DISMISS_MIN_SPEED_MPH: Double = 3.0
         const val DEFAULT_ZONE_RADIUS_METERS: Double = 150.0
+        private const val MPS_TO_MPH: Double = 2.23693629
+
+        /**
+         * Returns true the moment a live (non-dead-reckoned) GNSS fix has valid horizontal
+         * accuracy `< 20m` and vehicle movement `> 3 mph`, signaling immediate auto-dismiss
+         * of any active `GPS SIGNAL LOST` state and HUD banner.
+         */
+        fun shouldAutoDismissGpsLoss(
+            location: Location?,
+            speedMph: Double? = null
+        ): Boolean {
+            if (location == null) return false
+            if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
+            val accuracy = if (location.hasAccuracy()) location.accuracy else 12f
+            if (!accuracy.isFinite() || accuracy <= 0f || accuracy >= AUTO_DISMISS_ACCURACY_METERS) {
+                return false
+            }
+            val resolvedSpeedMph = when {
+                speedMph != null && speedMph.isFinite() -> speedMph
+                location.hasSpeed() && location.speed.isFinite() -> location.speed * MPS_TO_MPH
+                else -> 0.0
+            }
+            return resolvedSpeedMph > AUTO_DISMISS_MIN_SPEED_MPH
+        }
     }
 
     private var lastGoodLocation: Location? = null
@@ -37,10 +63,26 @@ class GpsSignalLossMonitor {
         location: Location,
         roadName: String,
         savedZones: List<GpsLossZone>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        speedMph: Double? = null
     ): Pair<GpsLossMuteState, GpsLossZone?> {
+        if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+            return state to null
+        }
         val accuracy = if (location.hasAccuracy()) location.accuracy else 12f
-        val isDegraded = accuracy > DEGRADED_ACCURACY_METERS
+        val isDegraded = !accuracy.isFinite() || accuracy > DEGRADED_ACCURACY_METERS
+
+        // Immediate auto-dismiss the moment valid GNSS lock (accuracy < 20m) and movement (> 3 mph) resume
+        if (shouldAutoDismissGpsLoss(location, speedMph)) {
+            lastGoodLocation = Location(location)
+            if (roadName.isNotBlank()) lastGoodRoadName = roadName
+            lastGoodFixAtMs = nowMs
+            if (state.isGpsLost || state.shouldPromptSaveZone || state.isMutedForGpsLoss) {
+                dismissedPromptForCurrentOutage = false
+                state = GpsLossMuteState()
+            }
+            return state to null
+        }
 
         if (!isDegraded) {
             lastGoodLocation = Location(location)

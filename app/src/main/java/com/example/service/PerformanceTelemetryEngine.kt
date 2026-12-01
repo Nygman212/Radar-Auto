@@ -320,6 +320,12 @@ class PerformanceTelemetryEngine {
         vehicleName: String = PerformanceRunRecord.UNASSIGNED_VEHICLE_NAME
     ): Pair<List<PerformanceRunRecord>, PerformanceSummaryState> {
         setUseMetricUnits(useMetricUnits)
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            resetActiveTrackers()
+            return emptyList<PerformanceRunRecord>() to buildSummary()
+        }
         val (resolvedVehicleId, resolvedVehicleName) = PerformanceRunRecord.resolveTag(vehicleId, vehicleName)
         val cleanSpeed = speedMph.coerceIn(0.0, 240.0)
         val newRecords = mutableListOf<PerformanceRunRecord>()

@@ -314,8 +314,9 @@ class TelemetryGaugeCanvasRenderer(
             canvas.drawBitmap(staticBmp, left, top, bitmapBlitPaint)
         }
 
-        val padX = 4f * density
-        val padY = 4f * density
+        val isWidePlot = width >= 110f * density
+        val padX = (if (isWidePlot) 5f else 4f) * density
+        val padY = (if (height < 32f * density) 3f else 4f) * density
         val plotL = left + padX
         val plotR = left + width - padX
         val plotT = top + padY
@@ -324,7 +325,7 @@ class TelemetryGaugeCanvasRenderer(
         val plotH = (plotB - plotT).coerceAtLeast(4f * density)
 
         val lineColor = if (isNight) Color.rgb(16, 185, 129) else Color.rgb(5, 150, 105)
-        val fillColor = if (isNight) Color.argb(56, 16, 185, 129) else Color.argb(46, 5, 150, 105)
+        val fillColor = if (isNight) Color.argb(62, 16, 185, 129) else Color.argb(46, 5, 150, 105)
 
         // Cold-start gate: hold off plotting until horizontal GPS accuracy settles < 15m
         if (!state.isAltitudeLocked || state.currentAltitudeMeters == null) {
@@ -347,7 +348,7 @@ class TelemetryGaugeCanvasRenderer(
             // Draw single locked baseline dot at center until second sample arrives
             val midY = plotT + plotH * 0.5f
             elevLinePaint.color = lineColor
-            elevLinePaint.strokeWidth = 1.6f * density
+            elevLinePaint.strokeWidth = (if (isWidePlot) 2.0f else 1.6f) * density
             canvas.drawLine(plotL, midY, plotR, midY, elevLinePaint)
             elevDotPaint.color = lineColor
             canvas.drawCircle(plotR, midY, 2.4f * density, elevDotPaint)

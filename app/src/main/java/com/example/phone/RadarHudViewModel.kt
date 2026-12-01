@@ -238,6 +238,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val telemetryLogStorageStats = RadarAppState.telemetryLogStorageStats
     val activePersistentSabreBanner = RadarAppState.activePersistentSabreBanner
     val activeThreatUiState = RadarAppState.activeThreatUiState
+    val isSimulationLoopActive = RadarAppState.isSimulationLoopActive
     val bleHexPackets = BlePacketLogger.entries
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
@@ -1148,9 +1149,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun saveCurrentLocationAsFavorite(slotType: FavoriteSlotType, customLabel: String = ""): Boolean =
         navSearchDelegate.saveCurrentLocationAsFavorite(slotType, customLabel)
     fun removeFavoriteDestination(id: String) = navSearchDelegate.removeFavoriteDestination(id)
-    fun stopNavigation() = RadarAppState.stopNavigation()
-    fun clearActiveRouteOverview() = RadarAppState.endActiveRouteEarly()
+    fun stopNavigation() {
+        if (RadarAppState.isSimulationLoopActive.value) return
+        RadarAppState.stopNavigation()
+    }
+    fun clearActiveRouteOverview() {
+        if (RadarAppState.isSimulationLoopActive.value) return
+        RadarAppState.endActiveRouteEarly()
+    }
     fun selectRouteAlternative(index: Int) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         if (serviceRunning.value) {
             RadarAppState.requestSelectRouteAlternative(index)
         } else {
@@ -1158,8 +1166,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
     fun togglePoiCategory(category: PoiCategory) = navSearchDelegate.togglePoiCategory(category)
-    fun addPoiPitStop(poi: RoutePoi) = NavigatorHolder.setPitStopWaypoint(poi)
-    fun clearPitStop() = NavigatorHolder.clearPitStopWaypoint()
+    fun addPoiPitStop(poi: RoutePoi) {
+        if (RadarAppState.isSimulationLoopActive.value) return
+        NavigatorHolder.setPitStopWaypoint(poi)
+    }
+    fun clearPitStop() {
+        if (RadarAppState.isSimulationLoopActive.value) return
+        NavigatorHolder.clearPitStopWaypoint()
+    }
     fun dismissTrafficSavingsNotice() = RadarAppState.updateTrafficSavingsNotice(null)
     fun toggleAvoidTolls() = navSearchDelegate.toggleAvoidTolls()
     fun toggleAvoidHighways() = navSearchDelegate.toggleAvoidHighways()
@@ -1167,11 +1181,13 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun enrichSelectedEvPoiAvailability(poi: RoutePoi) = navSearchDelegate.enrichSelectedEvPoiAvailability(poi)
 
     fun endTripAndExit() {
+        if (RadarAppState.isSimulationLoopActive.value) return
         saveCurrentTrip()
         RadarAppState.requestEndTripAndExit()
     }
 
     fun triggerAutoDriveSim() {
+        if (RadarAppState.isSimulationLoopActive.value) return
         RadarAppState.requestAutoDriveSimulation()
     }
 

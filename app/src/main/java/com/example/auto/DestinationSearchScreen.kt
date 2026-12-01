@@ -575,6 +575,14 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     private fun selectSuggestion(suggestion: DestinationSuggestion) {
+        if (RadarAppState.isSimulationLoopActive.value) {
+            CarToast.makeText(
+                carContext,
+                "Route search locked during simulation loop",
+                CarToast.LENGTH_SHORT
+            ).show()
+            return
+        }
         searchDebounceJob?.cancel()
         val selectionSeq = ++searchRequestSeq
         isLoading = true
@@ -613,6 +621,14 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     private fun openRouteOverviewAndClose(destination: RouteDestination) {
+        if (RadarAppState.isSimulationLoopActive.value) {
+            CarToast.makeText(
+                carContext,
+                "Route search locked during simulation loop",
+                CarToast.LENGTH_SHORT
+            ).show()
+            return
+        }
         RadarAppState.openRouteOverviewPreview(carContext, destination)
         CarToast.makeText(
             carContext,

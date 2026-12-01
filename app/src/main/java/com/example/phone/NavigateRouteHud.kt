@@ -39,7 +39,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -650,8 +652,10 @@ internal fun ActiveRouteGuidanceCard(
                                 )
                             }
                         }
+                        val isLoopActive by com.example.state.RadarAppState.isSimulationLoopActive.collectAsStateWithLifecycle()
                         OutlinedButton(
-                            onClick = onClearPitStop,
+                            onClick = { if (!isLoopActive) onClearPitStop() },
+                            enabled = !isLoopActive,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -662,9 +666,11 @@ internal fun ActiveRouteGuidanceCard(
                     }
                 }
             }
+            val isLoopActive by com.example.state.RadarAppState.isSimulationLoopActive.collectAsStateWithLifecycle()
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
-                    onClick = onStopNavigation,
+                    onClick = { if (!isLoopActive) onStopNavigation() },
+                    enabled = !isLoopActive,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("navigate_stop_button")
@@ -674,7 +680,8 @@ internal fun ActiveRouteGuidanceCard(
                     Text(stringResource(R.string.stop_guidance))
                 }
                 FilledTonalButton(
-                    onClick = onSimulateDrive,
+                    onClick = { if (!isLoopActive) onSimulateDrive() },
+                    enabled = !isLoopActive,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("simulate_drive_button")
@@ -694,6 +701,7 @@ internal fun TripCompletedCard(
     onEndTripAndExit: () -> Unit
 ) {
     val tc = RadarTheme.colors
+    val isLoopActive by com.example.state.RadarAppState.isSimulationLoopActive.collectAsStateWithLifecycle()
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, tc.successAccent.copy(alpha = 0.6f)),
@@ -724,7 +732,8 @@ internal fun TripCompletedCard(
             }
             Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(
-                onClick = onEndTripAndExit,
+                onClick = { if (!isLoopActive) onEndTripAndExit() },
+                enabled = !isLoopActive,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("end_trip_exit_button")

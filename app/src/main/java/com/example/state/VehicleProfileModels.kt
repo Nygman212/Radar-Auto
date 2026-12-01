@@ -166,6 +166,7 @@ data class VehicleProfile(
     val mysteryTestAnimationsEnabled: Boolean = false,
     val isRentalGuest: Boolean = false,
     val mapIconScale: Float = defaultMapIconScaleForModel(avatarModel),
+    val hazardIconScale: Float = DEFAULT_HAZARD_ICON_SCALE,
     val sortOrder: Int = 0,
     val lastConnectedAtMs: Long = 0L,
     val lastDetectorUsed: String? = null,
@@ -184,6 +185,8 @@ data class VehicleProfile(
         get() = !isRentalGuest
 
     fun effectiveMapIconScale(): Float = normalizeMapIconScale(mapIconScale, avatarModel)
+
+    fun effectiveHazardIconScale(): Float = normalizeHazardIconScale(hazardIconScale)
 
     fun isGuestExpired(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!isRentalGuest || lastConnectedAtMs <= 0L) return false
@@ -266,6 +269,32 @@ data class VehicleProfile(
             if (!raw.isFinite() || raw <= 0f) return defaultMapIconScaleForModel(fallbackModel)
             return MAP_ICON_SCALE_OPTIONS.minByOrNull { kotlin.math.abs(it - raw) }
                 ?: defaultMapIconScaleForModel(fallbackModel)
+        }
+
+        const val MIN_HAZARD_ICON_SCALE: Float = 1.0f
+        const val MAX_HAZARD_ICON_SCALE: Float = 4.0f
+        const val HAZARD_ICON_SCALE_STEP: Float = 0.25f
+        const val DEFAULT_HAZARD_ICON_SCALE: Float = 2.0f
+        val HAZARD_ICON_SCALE_OPTIONS: List<Float> = listOf(
+            1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f, 4.0f
+        )
+
+        fun normalizeHazardIconScale(raw: Float): Float {
+            if (!raw.isFinite() || raw <= 0f) return DEFAULT_HAZARD_ICON_SCALE
+            val clamped = raw.coerceIn(MIN_HAZARD_ICON_SCALE, MAX_HAZARD_ICON_SCALE)
+            val stepped = (kotlin.math.round(clamped / HAZARD_ICON_SCALE_STEP) * HAZARD_ICON_SCALE_STEP)
+                .coerceIn(MIN_HAZARD_ICON_SCALE, MAX_HAZARD_ICON_SCALE)
+            return HAZARD_ICON_SCALE_OPTIONS.minByOrNull { kotlin.math.abs(it - stepped) } ?: stepped
+        }
+
+        fun formatHazardIconScale(raw: Float): String {
+            val norm = normalizeHazardIconScale(raw)
+            val hundredths = kotlin.math.round(norm * 100f).toInt()
+            return if (hundredths % 25 == 0 && hundredths % 50 != 0) {
+                String.format(Locale.US, "%.2fx", norm)
+            } else {
+                String.format(Locale.US, "%.1fx", norm)
+            }
         }
 
         val BUILT_IN_PRESET_IDS: Set<String> = setOf(
@@ -1013,7 +1042,8 @@ object VehicleProfileClassifier {
         stored.forEach { (id, profile) ->
             if (!isWatchVehicleProfile(profile) && (profile.id == activeProfileId || !profile.isGuestExpired(nowMs))) {
                 combined[id] = profile.copy(
-                    mapIconScale = profile.effectiveMapIconScale()
+                    mapIconScale = profile.effectiveMapIconScale(),
+                    hazardIconScale = profile.effectiveHazardIconScale()
                 )
             }
         }
@@ -1079,6 +1109,7 @@ object VehicleProfileJsonCodec {
             obj.put("mysteryTestAnimationsEnabled", p.mysteryTestAnimationsEnabled)
             obj.put("isRentalGuest", p.isRentalGuest)
             obj.put("mapIconScale", p.effectiveMapIconScale().toDouble())
+            obj.put("hazardIconScale", p.effectiveHazardIconScale().toDouble())
             obj.put("sortOrder", p.sortOrder)
             if (p.lastConnectedAtMs > 0L) {
                 obj.put("lastConnectedAtMs", p.lastConnectedAtMs)
@@ -1134,6 +1165,11 @@ object VehicleProfileJsonCodec {
                 } else {
                     VehicleProfile.defaultMapIconScaleForModel(model)
                 }
+                val rawHazardScale = if (obj.has("hazardIconScale") && !obj.isNull("hazardIconScale")) {
+                    obj.optDouble("hazardIconScale", VehicleProfile.DEFAULT_HAZARD_ICON_SCALE.toDouble()).toFloat()
+                } else {
+                    VehicleProfile.DEFAULT_HAZARD_ICON_SCALE
+                }
                 val sortOrder = if (obj.has("sortOrder") && !obj.isNull("sortOrder")) {
                     obj.optInt("sortOrder", i)
                 } else {
@@ -1168,6 +1204,7 @@ object VehicleProfileJsonCodec {
                     mysteryTestAnimationsEnabled = obj.optBoolean("mysteryTestAnimationsEnabled", false),
                     isRentalGuest = obj.optBoolean("isRentalGuest", false),
                     mapIconScale = VehicleProfile.normalizeMapIconScale(rawScale, model),
+                    hazardIconScale = VehicleProfile.normalizeHazardIconScale(rawHazardScale),
                     sortOrder = sortOrder,
                     lastConnectedAtMs = lastConnectedAtMs,
                     lastDetectorUsed = lastDetectorUsed,

@@ -845,12 +845,37 @@ class RadarForegroundService : Service() {
                 val loc = RadarAppState.currentLocation.value
                 if (loc != null) {
                     val roadName = RadarAppState.navStepPreview.value?.roadName.orEmpty()
-                    val reported = sabreClient.reportNewAlert(command.alertType, loc, roadName)
-                    RadarAppState.addDriverReportedAlert(reported)
-                    serviceScope.launch(Dispatchers.IO) {
-                        runCatching { alertDbRepository.recordSabreAlerts(listOf(reported)) }
+                    val isEphemeralSim = RadarAppState.isSimulationLoopActive.value ||
+                        SelfModeDriveReplayEngine.isSyntheticReplayActive()
+                    val reported = if (isEphemeralSim) {
+                        RoadAlert(
+                            id = "sim_report_${UUID.randomUUID()}",
+                            type = command.alertType,
+                            label = "${command.alertType.label} (Driver Report)",
+                            description = "Driver reported ${command.alertType.label.lowercase()}",
+                            lat = loc.latitude,
+                            lng = loc.longitude,
+                            timestampSec = System.currentTimeMillis() / 1000L,
+                            confidenceThumbs = 1,
+                            distanceMiles = 0.0,
+                            roadName = roadName.ifBlank { "Simulated Route" },
+                            source = "DRIVER",
+                            bearingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else 0.0
+                        )
+                    } else {
+                        sabreClient.reportNewAlert(command.alertType, loc, roadName)
                     }
-                    RadarAppState.appendLog("REPORT", "Logged ${reported.label} at current position")
+                    RadarAppState.addDriverReportedAlert(reported)
+                    if (!isEphemeralSim) {
+                        serviceScope.launch(Dispatchers.IO) {
+                            runCatching { alertDbRepository.recordSabreAlerts(listOf(reported)) }
+                        }
+                    }
+                    RadarAppState.appendLog(
+                        "REPORT",
+                        if (isEphemeralSim) "Logged ephemeral ${reported.label} (Simulation Loop)"
+                        else "Logged ${reported.label} at current position"
+                    )
                 } else {
                     RadarAppState.appendLog("REPORT", "GPS fix required to report hazard", isWarning = true)
                 }
@@ -903,9 +928,13 @@ class RadarForegroundService : Service() {
                     lastGpsLossMuteAnnouncedZoneId = savedZone.id
                     bleManager.sendMuteCommand()
                     RadarAppState.updateActiveRadarAlert(null)
-                    serviceScope.launch(Dispatchers.IO) {
-                        runCatching {
-                            radarDb.gpsLossMuteZoneDao().upsertZone(GpsLossMuteZoneEntity.fromModel(savedZone))
+                    if (!RadarAppState.isSimulationLoopActive.value &&
+                        !SelfModeDriveReplayEngine.isSyntheticReplayActive()
+                    ) {
+                        serviceScope.launch(Dispatchers.IO) {
+                            runCatching {
+                                radarDb.gpsLossMuteZoneDao().upsertZone(GpsLossMuteZoneEntity.fromModel(savedZone))
+                            }
                         }
                     }
                     RadarAppState.appendLog(
@@ -1080,6 +1109,12 @@ class RadarForegroundService : Service() {
     private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val enrichedLocation = enrichLocationSpeed(location)
+        if (!fromSimulation) {
+            SelfModeDriveReplayEngine.onLiveDeviceGnssLocation(enrichedLocation)
+            if (SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+                return
+            }
+        }
         val isDegradedFix = !fromSimulation && deadReckoningEngine.isDegradedAccuracyFix(enrichedLocation)
         if (isDegradedFix) {
             updateImuSensorRegistration(needImu = true, nowMs = nowMs)
@@ -1314,6 +1349,11 @@ class RadarForegroundService : Service() {
         gpsWatchdogJob = serviceScope.launch {
             while (isActive) {
                 delay(2_000L)
+                if (RadarAppState.isSimulationLoopActive.value ||
+                    SelfModeDriveReplayEngine.isSyntheticReplayActive()
+                ) {
+                    continue
+                }
                 val nowMs = System.currentTimeMillis()
                 val (nextState, matchedZone) = gpsSignalLossMonitor.onWatchdogTick(
                     savedZones = cachedGpsLossZones,
@@ -1511,6 +1551,11 @@ class RadarForegroundService : Service() {
     }
 
     private fun feedPerformanceSample(speedMph: Double, nowMs: Long) {
+        if (RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         if (performanceEngine.consumePendingResetIfMoving(speedMph, currentTripSessionId)) {
             RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
         }
@@ -1560,6 +1605,11 @@ class RadarForegroundService : Service() {
         nowMs: Long,
         isDeadReckoned: Boolean = false
     ) {
+        if (RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         if (breadcrumbRefreshJob?.isActive == true) return
         val snapshotLoc = Location(location)
         val tripId = currentTripSessionId
@@ -2239,6 +2289,11 @@ class RadarForegroundService : Service() {
     }
 
     private fun saveCurrentTripAndRestart(forceSave: Boolean) {
+        if (RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         val summary = finishCurrentTripSession(forceSave = forceSave)
         currentTripSessionId = UUID.randomUUID().toString()
         breadcrumbRepository.resetAnchor()
@@ -2349,6 +2404,11 @@ class RadarForegroundService : Service() {
     }
 
     private fun maybePersistValidGpsFix(location: Location) {
+        if (RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         if (!MachEHeadlightController.isValidGpsFix(location)) return
         val prevLat = lastPersistedGpsLat
         val prevLng = lastPersistedGpsLng

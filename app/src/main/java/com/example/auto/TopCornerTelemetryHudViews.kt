@@ -169,14 +169,22 @@ class RiskCircleBadgeView(context: Context) : View(context) {
 
     /**
      * Generous driving-ergonomics touch hit test expanding 12dp beyond the visible circle bounds.
+     * Supports both attached windows and offscreen Android Auto Surface FrameLayouts.
      */
     fun hitTest(screenX: Float, screenY: Float): Boolean {
-        if (visibility != View.VISIBLE) return false
-        val loc = IntArray(2)
-        getLocationInWindow(loc)
+        if (visibility != View.VISIBLE || width <= 0 || height <= 0) return false
+        var absLeft = left
+        var absTop = top
+        var p = parent
+        while (p is View) {
+            if (p.visibility != View.VISIBLE) return false
+            absLeft += p.left - p.scrollX
+            absTop += p.top - p.scrollY
+            p = p.parent
+        }
         val pad = 12f * density
-        return screenX in (loc[0] - pad)..(loc[0] + width + pad) &&
-            screenY in (loc[1] - pad)..(loc[1] + height + pad)
+        return screenX in (absLeft - pad)..(absLeft + width + pad) &&
+            screenY in (absTop - pad)..(absTop + height + pad)
     }
 
     internal fun hitTestLocal(localX: Float, localY: Float, padDp: Float = 12f): Boolean {
@@ -461,6 +469,15 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
             }
         }
         requestLayout()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (bottomBarCompactMode) {
+            val fixedHeightSpec = MeasureSpec.makeMeasureSpec(dp(48f), MeasureSpec.EXACTLY)
+            super.onMeasure(widthMeasureSpec, fixedHeightSpec)
+        } else {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
     }
 
     fun updateTrafficDelay(delaySeconds: Int, isNight: Boolean) {

@@ -476,18 +476,23 @@ class TelemetryGaugeTracker(
             timestampMs = nowMs
         )
 
-        // Fold into ~2-second downsampled persistence window (zero allocations until window completes)
-        accumulateDownsampleGForceLocked(
-            latG = effLatG,
-            longG = effLongG,
-            nowMs = nowMs
-        )
+        val isEphemeralSim = com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+
+        // Fold into ~2-second downsampled persistence window only for real non-simulated driving
+        if (!isEphemeralSim) {
+            accumulateDownsampleGForceLocked(
+                latG = effLatG,
+                longG = effLongG,
+                nowMs = nowMs
+            )
+        }
 
         val nextLive = updateBucketWithGForce(state.liveBucket, effLatG, effLongG, combinedG, nowMs)
-        val nextTrip1 = updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
-        val nextTrip2 = updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
+        val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithGForce(state.trip1Bucket, effLatG, effLongG, combinedG, nowMs)
+        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithGForce(state.trip2Bucket, effLatG, effLongG, combinedG, nowMs)
 
-        if (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket) {
+        if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
             bucketsDirty = true
         }
 
@@ -730,6 +735,9 @@ class TelemetryGaugeTracker(
             0.0
         }
 
+        val isEphemeralSim = com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+
         // Append to zero-allocation auto-compressing elevation profile buffers
         val shouldAppendPlot = forcePlot ||
             lastProfileAppendAltMeters == null ||
@@ -738,17 +746,24 @@ class TelemetryGaugeTracker(
         if (shouldAppendPlot) {
             lastProfileAppendAltMeters = altitudeMeters
             lastProfileAppendMs = nowMs
-            TelemetryRenderDataHub.recordAltitudeAcrossBuckets(altitudeMeters.toFloat())
+            if (isEphemeralSim) {
+                TelemetryRenderDataHub.elevationBufferFor(TelemetryTripMode.LIVE).append(altitudeMeters.toFloat())
+                TelemetryRenderDataHub.notifyListeners()
+            } else {
+                TelemetryRenderDataHub.recordAltitudeAcrossBuckets(altitudeMeters.toFloat())
+            }
         }
 
-        // Update ~2-second downsampled persistence window with locked altitude
-        accumulateDownsampleAltitudeLocked(altitudeMeters = altitudeMeters, nowMs = nowMs)
+        // Update ~2-second downsampled persistence window with locked altitude only for real driving
+        if (!isEphemeralSim) {
+            accumulateDownsampleAltitudeLocked(altitudeMeters = altitudeMeters, nowMs = nowMs)
+        }
 
         val nextLive = updateBucketWithAltitude(state.liveBucket, altitudeMeters, effectiveDelta, nowMs)
-        val nextTrip1 = updateBucketWithAltitude(state.trip1Bucket, altitudeMeters, effectiveDelta, nowMs)
-        val nextTrip2 = updateBucketWithAltitude(state.trip2Bucket, altitudeMeters, effectiveDelta, nowMs)
+        val nextTrip1 = if (isEphemeralSim) state.trip1Bucket else updateBucketWithAltitude(state.trip1Bucket, altitudeMeters, effectiveDelta, nowMs)
+        val nextTrip2 = if (isEphemeralSim) state.trip2Bucket else updateBucketWithAltitude(state.trip2Bucket, altitudeMeters, effectiveDelta, nowMs)
 
-        if (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket) {
+        if (!isEphemeralSim && (nextTrip1 != state.trip1Bucket || nextTrip2 != state.trip2Bucket)) {
             bucketsDirty = true
         }
 
@@ -862,6 +877,11 @@ class TelemetryGaugeTracker(
         force: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): Pair<TelemetryGaugeBucket, TelemetryGaugeBucket>? {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return null
+        }
         if (!bucketsDirty && !force) return null
         if (!force && lastPersistedMs > 0L && (nowMs - lastPersistedMs) < PERSIST_THROTTLE_MS) {
             return null

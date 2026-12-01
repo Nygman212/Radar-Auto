@@ -5,6 +5,7 @@ import com.example.sabre.AheadFilter
 import com.example.state.DeadReckoningState
 import com.example.state.LatLngPoint
 import com.example.state.PoiCategory
+import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
 import java.util.Locale
@@ -28,6 +29,9 @@ import kotlin.math.sin
  * 3. **Tunnel / Garage Eligibility**: Only activates sustained extrapolation after the 4-second
  *    hold when IMU sensors confirm active vehicle movement, or when the current TomTom road
  *    segment is flagged as a tunnel or within 150m of a destination parking garage.
+ * 4. **Ephemeral Projected Preview Path**: Maintains an in-memory projected path strictly for
+ *    dashed HUD preview rendering during active dead-reckoning, clearing it immediately on GNSS
+ *    recovery without ever persisting unverified dead-reckoning coordinates to the 7-day store.
  */
 class TunnelDeadReckoningEngine(
     private val imuTracker: ImuMotionTracker = ImuMotionTracker()
@@ -72,6 +76,7 @@ class TunnelDeadReckoningEngine(
     private var drCapped: Boolean = false
     private var lastIsImuStopped: Boolean = false
     private var lastSpeedSource: String = "GNSS"
+    private val ephemeralPreviewPath = mutableListOf<LatLngPoint>()
 
     // Smooth ~400ms GNSS recovery reconciliation state
     private var reconcileStartMs: Long = 0L
@@ -79,6 +84,13 @@ class TunnelDeadReckoningEngine(
     private var reconcileFromLng: Double = 0.0
     private var reconcileFromBearingDeg: Double = 0.0
     private var reconcileToLocation: Location? = null
+
+    /**
+     * Returns a snapshot of the ephemeral in-memory projected dead-reckoning path.
+     * Empty when live GNSS is active.
+     */
+    @Synchronized
+    fun currentPreviewPath(): List<LatLngPoint> = ephemeralPreviewPath.toList()
 
     @Synchronized
     fun onCarHardwareSpeed(speedMps: Double?, nowMs: Long = System.currentTimeMillis()) {
@@ -167,6 +179,10 @@ class TunnelDeadReckoningEngine(
         holdAnchorRouteSnapped = false
         lastIsImuStopped = false
         lastSpeedSource = "GNSS"
+        if (ephemeralPreviewPath.isNotEmpty()) {
+            ephemeralPreviewPath.clear()
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
         imuTracker.onDropoutStateChanged(inDropout = false, seedSpeedMps = lastSteadySpeedMps, nowMs = nowMs)
 
         if (wasDrActive) {
@@ -313,6 +329,8 @@ class TunnelDeadReckoningEngine(
             drCurrentLat = holdAnchorLat!!
             drCurrentLng = holdAnchorLng!!
             drCurrentBearingDeg = lastKnownBearingDeg
+            ephemeralPreviewPath.clear()
+            ephemeralPreviewPath.add(LatLngPoint(drCurrentLat, drCurrentLng))
         }
 
         // Apply gyroscope z-axis yaw-rate integration during turns under overpasses
@@ -424,6 +442,9 @@ class TunnelDeadReckoningEngine(
             drLastTickMs = (nowMs - TICK_INTERVAL_MS).coerceAtLeast(lossStartedMs + HOLD_GRACE_PERIOD_MS - TICK_INTERVAL_MS)
             drImputedMeters = 0.0
             drCapped = false
+            if (ephemeralPreviewPath.isEmpty()) {
+                ephemeralPreviewPath.add(LatLngPoint(drCurrentLat, drCurrentLng))
+            }
             if (activeRoutePoints.size >= 2 && drRouteCursor == null) {
                 val currentPt = LatLngPoint(drCurrentLat, drCurrentLng)
                 val snapped = snapPointToRoute(currentPt, activeRoutePoints)
@@ -502,6 +523,13 @@ class TunnelDeadReckoningEngine(
             }
         }
 
+        val projectedPt = LatLngPoint(drCurrentLat, drCurrentLng)
+        val lastPreviewPt = ephemeralPreviewPath.lastOrNull()
+        if (lastPreviewPt == null || AheadFilter.haversineMeters(lastPreviewPt, projectedPt) >= 1.5) {
+            ephemeralPreviewPath.add(projectedPt)
+            RadarAppState.updateDeadReckoningPreviewPath(ephemeralPreviewPath.toList())
+        }
+
         if (drImputedMeters >= MAX_DISTANCE_METERS || elapsedDrMs >= MAX_DURATION_MS) {
             drCapped = true
         }
@@ -576,6 +604,10 @@ class TunnelDeadReckoningEngine(
         lastIsImuStopped = false
         lastSpeedSource = "GNSS"
         reconcileToLocation = null
+        if (ephemeralPreviewPath.isNotEmpty()) {
+            ephemeralPreviewPath.clear()
+            RadarAppState.updateDeadReckoningPreviewPath(emptyList())
+        }
         imuTracker.reset()
     }
 

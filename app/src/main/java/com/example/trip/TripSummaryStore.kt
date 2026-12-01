@@ -134,6 +134,11 @@ class TripSummaryStore(private val context: Context) {
     }
 
     suspend fun saveTrip(summary: TripSummary) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         context.tripHistoryDataStore.edit { prefs ->
             val current = deserializeTrips(prefs[Keys.TRIP_HISTORY_JSON])
             val updated = (listOf(summary) + current.filterNot { it.id == summary.id })

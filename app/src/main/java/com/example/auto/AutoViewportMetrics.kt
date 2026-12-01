@@ -82,8 +82,43 @@ data class AutoViewportMetrics(
     val routeOverviewRightMarginPx: Int,
     val routeOverviewHorizontalEdgeMarginPx: Int,
     val vehicleAvatarSizeDp: Float,
-    val vehicleAvatarSizePx: Int
+    val vehicleAvatarSizePx: Int,
+    val rightAlertRightMarginPx: Int = rightRailRightMarginPx + (68f * surfaceDensity).roundToInt(),
+    val rightAlertMaxWidthPx: Int = threatBannerWidthPx
 ) {
+    /**
+     * Computes the exact right margin from the surface right edge so right-side alert overlays
+     * (Multi-Bogey Radar Card and Hotspot Countdown) strictly satisfy `right <= actionRail.left - 8.dp`.
+     */
+    fun computeRightAlertRightMarginPx(actionRailLeftPx: Int): Int {
+        val gapPx = (8f * surfaceDensity.coerceAtLeast(1f)).roundToInt()
+        return if (surfaceWidthPx > 0 && actionRailLeftPx in 1 until surfaceWidthPx) {
+            maxOf(rightAlertRightMarginPx, (surfaceWidthPx - actionRailLeftPx) + gapPx)
+        } else {
+            rightAlertRightMarginPx
+        }
+    }
+
+    /**
+     * Computes the end margin on the top merged HUD row (inside `topRightContainer`, whose right
+     * margin is already `topContainerRightMarginPx = visibleRightInsetPx + 8.dp`) so
+     * `DrivingSessionPanelView` (`SESSION`) strictly satisfies `session.right <= actionRail.left - 8.dp`.
+     */
+    fun computeSessionEndMarginFromRailPx(
+        actionRailLeftPx: Int = 0,
+        actionRailWidthPx: Int = 0
+    ): Int {
+        val gapPx = (8f * surfaceDensity.coerceAtLeast(1f)).roundToInt()
+        val railClearanceFromContainerRight = when {
+            surfaceWidthPx > 0 && actionRailLeftPx in 1 until surfaceWidthPx -> {
+                val containerRightPx = (surfaceWidthPx - topContainerRightMarginPx).coerceAtLeast(0)
+                (containerRightPx - (actionRailLeftPx - gapPx)).coerceAtLeast(0)
+            }
+            actionRailWidthPx > 0 -> actionRailWidthPx + gapPx
+            else -> topActionStripClearancePx
+        }
+        return maxOf(topActionStripClearancePx, railClearanceFromContainerRight)
+    }
     /**
      * Computes 2D `(offsetX, offsetY)` focal padding in pixels for OSMDroid's `setMapCenterOffset`
      * so the vehicle avatar stays centered within the unobstructed region of [visibleRect] /
@@ -204,11 +239,14 @@ data class AutoViewportMetrics(
         private const val ULTRAWIDE_TOP_BAR_MAX_DP = 720f
         private const val THREAT_BANNER_MAX_DP = 328f
         private const val THREAT_BANNER_MIN_DP = 200f
-        private const val RIGHT_RAIL_AND_GAP_DP = 64f
+        private const val RIGHT_RAIL_WIDTH_DP = 60f
+        private const val RIGHT_ALERT_RAIL_GAP_DP = 8f
+        private const val RIGHT_RAIL_AND_GAP_DP = 68f
         private const val FIXED_TOP_ROW_CLEARANCE_DP = 96f
         private const val COMPACT_TOP_ROW_CLEARANCE_DP = 84f
         const val STANDARD_TOP_ROW_GAP_DP: Float = 20f
         const val COMPACT_TOP_ROW_GAP_DP: Float = 8f
+        const val MIN_TURN_SESSION_CLEARANCE_DP: Float = 16f
         private const val STANDARD_BOTTOM_FLOAT_DP = 18f
         private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 10f
         private const val PORTRAIT_CORNER_SAFE_INSET_DP = 18f
@@ -275,7 +313,8 @@ data class AutoViewportMetrics(
 
             val bezelPad = dp(BEZEL_PAD_DP)
             val topContainerLeftMargin = safeLeftInset + bezelPad
-            val topContainerTopMargin = safeTopInset + bezelPad
+            // Strictly anchor top HUD row (and SESSION) to visibleArea.top + 8.dp
+            val topContainerTopMargin = visTopInset + bezelPad
             val topContainerRightMargin = visRightInset + bezelPad
             val topContainerWidth = (safeW - topContainerLeftMargin - topContainerRightMargin)
                 .coerceAtLeast(dp(220f))
@@ -295,37 +334,40 @@ data class AutoViewportMetrics(
                 AutoViewportClass.PORTRAIT -> usableTopBarWidth
             }
 
-            // Explicit top-row separation: guarantee a 16dp-24dp (20dp target) clear map gap on SYNC 4A / standard
-            // displays while preserving compact 8dp clearances on SYNC 3 (isCompactLowDpi).
+            // Explicit top-row separation: guarantee >= 16dp horizontal clearance between the top-left
+            // Turn Card and top-right SESSION dock across all viewports.
             val topRowGapPx = dp(if (isCompactLowDpi) COMPACT_TOP_ROW_GAP_DP else STANDARD_TOP_ROW_GAP_DP)
-            val availableForTopCards = (topMergedBarMaxWidth - topRowGapPx).coerceAtLeast(dp(160f))
+            val minTurnSessionGapPx = maxOf(topRowGapPx, dp(MIN_TURN_SESSION_CLEARANCE_DP))
+            val availableForTopCards = (topMergedBarMaxWidth - minTurnSessionGapPx).coerceAtLeast(dp(160f))
             val topLeftTurnMaxW = if (isCompactLowDpi) {
-                (availableForTopCards * 0.52f).roundToInt().coerceAtLeast(dp(84f))
+                minOf(dp(248f), (availableForTopCards * 0.52f).roundToInt()).coerceAtLeast(dp(84f))
             } else {
                 minOf(dp(258f), (availableForTopCards * 0.53f).roundToInt()).coerceAtLeast(dp(110f))
             }
             val topRightSessionMaxW = if (isCompactLowDpi) {
-                (availableForTopCards - topLeftTurnMaxW).coerceAtLeast(dp(76f))
+                minOf(dp(216f), (availableForTopCards - topLeftTurnMaxW)).coerceAtLeast(dp(76f))
             } else {
                 minOf(dp(224f), (availableForTopCards - topLeftTurnMaxW)).coerceAtLeast(dp(100f))
             }
 
-            // Explicit fixed top offset & right margin for the decoupled 3-button vertical action pill
+            // Explicit fixed top offset & right margin for the decoupled vertical action rail aligned along visibleArea.right - 8.dp
             val fixedTopRowClearance = dp(
                 if (isCompactLowDpi) COMPACT_TOP_ROW_CLEARANCE_DP else FIXED_TOP_ROW_CLEARANCE_DP
             )
             val rightRailTopOffsetPx = topContainerTopMargin + fixedTopRowClearance
-            val rightRailRightMarginPx = maxOf(bezelPad, safeRightInset + bezelPad)
+            val rightRailRightMarginPx = visRightInset + bezelPad
             val transientBannerTopMarginPx = rightRailTopOffsetPx
 
-            // Threat / priority alert banner strictly clamped inside stableArea & beside action rail
+            // Right-side Multi-Bogey Radar & Hotspot alert column: strictly constrained so
+            // `right <= actionRail.left - 8.dp` and never collides with the top-left Turn column.
+            val rightAlertRightMarginPx = rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP)
             val railAndGap = dp(RIGHT_RAIL_AND_GAP_DP)
-            val usableAlertWidth = (topContainerWidth - railAndGap - dp(12f))
+            val usableAlertWidth = (safeW - topContainerLeftMargin - rightAlertRightMarginPx - dp(12f))
                 .coerceAtLeast(dp(THREAT_BANNER_MIN_DP))
             val maxThreatRatio = when (viewportClass) {
                 AutoViewportClass.ULTRAWIDE -> 0.36f
-                AutoViewportClass.STANDARD_LANDSCAPE -> 0.56f
-                AutoViewportClass.PORTRAIT -> 0.78f
+                AutoViewportClass.STANDARD_LANDSCAPE -> 0.52f
+                AutoViewportClass.PORTRAIT -> 0.68f
             }
             val threatBannerWidth = minOf(
                 usableAlertWidth,
@@ -334,6 +376,13 @@ data class AutoViewportMetrics(
                     (topContainerWidth * maxThreatRatio).roundToInt().coerceAtLeast(dp(THREAT_BANNER_MIN_DP))
                 )
             ).coerceAtMost(usableAlertWidth)
+            val rightAlertMaxWidthPx = minOf(
+                usableAlertWidth,
+                maxOf(
+                    topRightSessionMaxW,
+                    minOf(dp(316f), threatBannerWidth)
+                )
+            ).coerceAtLeast(dp(188f)).coerceAtMost(usableAlertWidth)
 
             // Bottom float & corner safe margin: keeps REPORT, +1 min detour pill, and INSTANT MUTE clear of rounded corners
             val visibleHeightDp = visH / density
@@ -448,7 +497,9 @@ data class AutoViewportMetrics(
                 routeOverviewRightMarginPx = routeOverviewRightMargin,
                 routeOverviewHorizontalEdgeMarginPx = symmetricSlackEachSide,
                 vehicleAvatarSizeDp = avatarSizeDp,
-                vehicleAvatarSizePx = avatarSizePx
+                vehicleAvatarSizePx = avatarSizePx,
+                rightAlertRightMarginPx = rightAlertRightMarginPx,
+                rightAlertMaxWidthPx = rightAlertMaxWidthPx
             )
         }
 

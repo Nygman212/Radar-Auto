@@ -112,8 +112,9 @@ class Sync4APortraitRegressionsVerificationTest {
         stack.setCompactLowDpiMode(false)
         stack.applyViewportConstraints(sync4aMetrics, measuredBottomControlsHeightPx = 72)
         assertEquals(sync4aMetrics.topLeftTurnColumnMaxWidthPx, stack.maxConstrainedWidthPx)
-        assertEquals(3, stack.childCount)
+        assertEquals(4, stack.childCount)
         assertEquals(6f, TopLeftCascadingTurnStackView.STACK_GAP_STANDARD_DP, 0.001f)
+        assertEquals(4f, TopLeftCascadingTurnStackView.STACK_GAP_COMPACT_DP, 0.001f)
 
         val primaryStep = NavStepPreview(
             instruction = "Take exit 14 toward Saw Mill River Pkwy",
@@ -189,13 +190,23 @@ class Sync4APortraitRegressionsVerificationTest {
             0.01f
         )
         assertEquals(
-            42f,
+            44f,
             WzSabreMarkerDrawables.recommendedSizeDpFor(SabreAlertType.HAZARD, offCorridor = false),
             0.01f
         )
         assertEquals(
             36f,
             WzSabreMarkerDrawables.recommendedSizeDpFor(SabreAlertType.HAZARD, offCorridor = true),
+            0.01f
+        )
+        assertEquals(
+            22f,
+            WzSabreMarkerDrawables.recommendedSizeDpFor(SabreAlertType.POLICE, offCorridor = false, hazardIconScale = 1.0f),
+            0.01f
+        )
+        assertEquals(
+            88f,
+            WzSabreMarkerDrawables.recommendedSizeDpFor(SabreAlertType.POLICE, offCorridor = false, hazardIconScale = 4.0f),
             0.01f
         )
 
@@ -346,10 +357,11 @@ class Sync4APortraitRegressionsVerificationTest {
             activeVehicleProfile = machEProfile
         )
         assertEquals(0, emittedTrips.last().steps.size)
-        assertFalse(
-            "SYNC 4A cluster session must end after emitting 0-step clear Trip so cluster hides card",
+        assertTrue(
+            "SYNC 4A cluster session must stay open without calling navigationEnded() after emitting 0-step clear Trip",
             controller.isClusterNavigationActive
         )
+        assertTrue(controller.centerHudNavigationState.value.isActive)
         assertTrue(controller.gatedManeuverClearCount >= 1)
 
         // 4) SYNC 3 (Ford Flex) preserves Continuous Full-Trip mode even outside 3.0 mi gate

@@ -53,6 +53,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -951,69 +953,178 @@ internal fun GarageVehicleExpandedEditor(
             onUpdateAppearance = saveAppearanceMutation
         )
 
-        // 6. Per-Vehicle Map Icon Scale [1.0x / 1.25x / 1.5x]
+        // 6. Per-Vehicle Map Icon Scale [1.0x / 1.25x / 1.5x] & Hazard & Police Icon Scale [1.0x – 4.0x]
         val currentScale = profile.effectiveMapIconScale()
         val defaultScale = VehicleProfile.defaultMapIconScaleForModel(profile.avatarModel)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = stringResource(R.string.garage_map_scale_label),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                VehicleProfile.MAP_ICON_SCALE_OPTIONS.forEach { option ->
-                    val selected = kotlin.math.abs(currentScale - option) < 0.01f
-                    val isDefaultOption = kotlin.math.abs(defaultScale - option) < 0.01f
-                    val label = when {
-                        option == VehicleProfile.MAP_ICON_SCALE_STANDARD -> "1.0x"
-                        option == VehicleProfile.MAP_ICON_SCALE_MEDIUM -> "1.25x"
-                        else -> "1.5x"
-                    }
-                    val scaleTag = label.replace(".", "_")
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) colors.accent else colors.outline
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(role = Role.RadioButton) {
-                                onSaveProfile(profile.copy(mapIconScale = option))
-                            }
-                            .testTag("garage_scale_${profile.id}_$scaleTag")
-                    ) {
-                        Column(
+        val currentHazardScale = profile.effectiveHazardIconScale()
+        var hazardSliderPosition by remember(profile.id, currentHazardScale) {
+            mutableFloatStateOf(currentHazardScale)
+        }
+        val formattedHazardScale = VehicleProfile.formatHazardIconScale(hazardSliderPosition)
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.garage_map_scale_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VehicleProfile.MAP_ICON_SCALE_OPTIONS.forEach { option ->
+                        val selected = kotlin.math.abs(currentScale - option) < 0.01f
+                        val isDefaultOption = kotlin.math.abs(defaultScale - option) < 0.01f
+                        val label = when {
+                            option == VehicleProfile.MAP_ICON_SCALE_STANDARD -> "1.0x"
+                            option == VehicleProfile.MAP_ICON_SCALE_MEDIUM -> "1.25x"
+                            else -> "1.5x"
+                        }
+                        val scaleTag = label.replace(".", "_")
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) colors.accent else colors.outline
+                            ),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(role = Role.RadioButton) {
+                                    onSaveProfile(profile.copy(mapIconScale = option))
+                                }
+                                .testTag("garage_scale_${profile.id}_$scaleTag")
                         ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) colors.accent else colors.textPrimary,
-                                maxLines = 1
-                            )
-                            if (isDefaultOption) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
                                 Text(
-                                    text = stringResource(R.string.garage_map_scale_default_hint),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontSize = 10.sp,
-                                    color = if (selected) colors.accent else colors.textMuted,
+                                    text = label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) colors.accent else colors.textPrimary,
                                     maxLines = 1
                                 )
+                                if (isDefaultOption) {
+                                    Text(
+                                        text = stringResource(R.string.garage_map_scale_default_hint),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 10.sp,
+                                        color = if (selected) colors.accent else colors.textMuted,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
+                    }
+                }
+            }
+
+            // 6b. Per-Vehicle Hazard & Police Icon Scale Slider (1.0x – 4.0x, step 0.25x, default 2.0x)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("garage_hazard_scale_container_${profile.id}")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Hazard & Police Icon Scale",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.accent.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = formattedHazardScale,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.accent,
+                                modifier = Modifier
+                                    .padding(horizontal = 10.dp, vertical = 3.dp)
+                                    .testTag("garage_hazard_scale_value_${profile.id}")
+                            )
+                        }
+                    }
+                    Slider(
+                        value = hazardSliderPosition,
+                        onValueChange = { raw ->
+                            val snapped = VehicleProfile.normalizeHazardIconScale(raw)
+                            hazardSliderPosition = snapped
+                            if (kotlin.math.abs(snapped - currentHazardScale) >= 0.01f) {
+                                onSaveProfile(profile.copy(hazardIconScale = snapped))
+                            }
+                        },
+                        onValueChangeFinished = {
+                            val snapped = VehicleProfile.normalizeHazardIconScale(hazardSliderPosition)
+                            hazardSliderPosition = snapped
+                            onSaveProfile(profile.copy(hazardIconScale = snapped))
+                        },
+                        valueRange = VehicleProfile.MIN_HAZARD_ICON_SCALE..VehicleProfile.MAX_HAZARD_ICON_SCALE,
+                        steps = 11,
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accent,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = colors.outline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                contentDescription = "Hazard & Police Icon Scale $formattedHazardScale"
+                            }
+                            .testTag("garage_hazard_scale_slider_${profile.id}")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "1.0x (22dp)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = colors.textMuted
+                        )
+                        Text(
+                            text = "2.0x Default",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = if (kotlin.math.abs(hazardSliderPosition - VehicleProfile.DEFAULT_HAZARD_ICON_SCALE) < 0.01f) {
+                                colors.accent
+                            } else {
+                                colors.textMuted
+                            }
+                        )
+                        Text(
+                            text = "4.0x (88dp)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = colors.textMuted
+                        )
                     }
                 }
             }

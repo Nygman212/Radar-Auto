@@ -61,6 +61,13 @@ internal class NavigationSearchDelegate(
     val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
 
     fun updateSearchQuery(query: String) {
+        if (RadarAppState.isSimulationLoopActive.value) {
+            searchDebounceJob?.cancel()
+            _predictions.value = emptyList()
+            _isSearching.value = false
+            _searchMessage.value = "Route search locked during Open Headunit Loop (stop in Diagnostics)"
+            return
+        }
         _searchQuery.value = query
         searchDebounceJob?.cancel()
         val trimmed = query.trim()
@@ -77,6 +84,13 @@ internal class NavigationSearchDelegate(
     }
 
     fun submitSearchNow() {
+        if (RadarAppState.isSimulationLoopActive.value) {
+            searchDebounceJob?.cancel()
+            _predictions.value = emptyList()
+            _isSearching.value = false
+            _searchMessage.value = "Route search locked during Open Headunit Loop (stop in Diagnostics)"
+            return
+        }
         searchDebounceJob?.cancel()
         val trimmed = _searchQuery.value.trim()
         if (trimmed.length >= 2) {
@@ -85,6 +99,7 @@ internal class NavigationSearchDelegate(
     }
 
     private suspend fun searchPlaces(query: String) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         _isSearching.value = true
         _searchMessage.value = null
 
@@ -114,6 +129,11 @@ internal class NavigationSearchDelegate(
     }
 
     fun selectPlaceAndNavigate(item: PlacePredictionItem) {
+        if (RadarAppState.isSimulationLoopActive.value) {
+            _isSearching.value = false
+            _searchMessage.value = "Route changes locked during Open Headunit Loop (stop in Diagnostics)"
+            return
+        }
         _isSearching.value = true
         _searchMessage.value = null
         scope.launch {
@@ -134,10 +154,12 @@ internal class NavigationSearchDelegate(
     }
 
     fun selectRecentDestination(destination: RouteDestination) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         sendDestinationToNavService(destination)
     }
 
     fun selectFavoriteDestination(favorite: FavoriteDestination) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         sendDestinationToNavService(favorite.destination)
     }
 
@@ -226,6 +248,7 @@ internal class NavigationSearchDelegate(
     }
 
     private fun sendDestinationToNavService(destination: RouteDestination) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         scope.launch { recentDestinationsStore.saveDestination(destination) }
         RadarAppState.sendDestinationToNavigation(application, destination)
         _predictions.value = emptyList()

@@ -259,6 +259,14 @@ class CarSettingsScreen(carContext: CarContext) : Screen(carContext) {
                 Action.Builder()
                     .setIcon(searchIcon)
                     .setOnClickListener {
+                        if (RadarAppState.isSimulationLoopActive.value) {
+                            CarToast.makeText(
+                                carContext,
+                                "Route search locked during simulation loop",
+                                CarToast.LENGTH_SHORT
+                            ).show()
+                            return@setOnClickListener
+                        }
                         screenManager.push(DestinationSearchScreen(carContext))
                     }
                     .build()

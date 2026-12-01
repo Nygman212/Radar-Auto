@@ -172,6 +172,11 @@ class AlertDatabaseRepository(
     }
 
     suspend fun recordRadarEncounter(encounter: AlertEncounter, nowMs: Long = clock()) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         if (!isValidCoordinate(encounter.lat, encounter.lng)) return
         if (encounter.isBsmFlagged || encounter.isMovingFollowSource) return
         withContext(Dispatchers.IO) {
@@ -180,6 +185,11 @@ class AlertDatabaseRepository(
     }
 
     suspend fun updateRadarEncounters(encounters: List<AlertEncounter>) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         if (encounters.isEmpty()) return
         val entities = encounters
             .filter { isValidCoordinate(it.lat, it.lng) }
@@ -195,6 +205,11 @@ class AlertDatabaseRepository(
     }
 
     internal suspend fun recordSabreAlertsDeltaCount(alerts: List<RoadAlert>, nowMs: Long = clock()): Int {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return 0
+        }
         val valid = alerts.filter { isValidCoordinate(it.lat, it.lng) }
         if (valid.isEmpty()) return 0
         val upsertedCount = withContext(Dispatchers.IO) {
@@ -236,6 +251,11 @@ class AlertDatabaseRepository(
     }
 
     suspend fun saveAutoMuteZone(zone: AutoMuteZoneEntity) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         if (!isValidCoordinate(zone.lat, zone.lng)) return
         withContext(Dispatchers.IO) {
             zoneDao.upsertZone(zone)
@@ -284,6 +304,11 @@ class AlertDatabaseRepository(
     }
 
     suspend fun touchAutoMuteZoneMatched(zoneId: String, matchedAtMs: Long = clock()) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         withContext(Dispatchers.IO) {
             zoneDao.touchZoneMatched(zoneId, matchedAtMs)
             cachedAutoMuteZones = zoneDao.getAllZones()

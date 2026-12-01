@@ -379,4 +379,200 @@ object RadarBandMeterRenderer {
             canvas.drawRoundRect(RectF(segLeft, barTop, segLeft + segW, barBottom), 7f, 7f, fillPaint)
         }
     }
+
+    /**
+     * Deterministic Uniden/V1 threat priority order:
+     * Laser (5) > Ka (4) > K (3) > MRCD/POP (2) > X (1) > Unknown (0).
+     */
+    fun radarPriorityRank(band: RadarBand): Int = when (band) {
+        RadarBand.LASER -> 5
+        RadarBand.KA -> 4
+        RadarBand.K -> 3
+        RadarBand.MRCD, RadarBand.POP -> 2
+        RadarBand.X -> 1
+        RadarBand.UNKNOWN -> 0
+    }
+
+    /**
+     * Sorts live tracked bogeys strictly by threat priority (`Laser > Ka > K > MRCD > X`),
+     * then live signal strength descending, then instant-on priority, then frequency/key.
+     */
+    fun sortBogeysByPriority(bogeys: List<com.example.state.TrackedBogey>): List<com.example.state.TrackedBogey> {
+        if (bogeys.size <= 1) return bogeys
+        return bogeys.sortedWith(
+            compareByDescending<com.example.state.TrackedBogey> { radarPriorityRank(it.band) }
+                .thenByDescending { it.signalBars }
+                .thenByDescending { if (it.isInstantOn) 1 else 0 }
+                .thenByDescending { it.frequencyGhz ?: 0.0 }
+                .thenBy { it.key }
+        )
+    }
+
+    /**
+     * Compact single-glyph directional arrow for stacked R8 secondary bogey rows.
+     */
+    fun compactDirectionArrow(direction: RadarDirection): String = when (direction) {
+        RadarDirection.FRONT -> "↑"
+        RadarDirection.SIDE -> "↔"
+        RadarDirection.REAR -> "↓"
+        RadarDirection.UNKNOWN -> "•"
+    }
+
+    /**
+     * Formats Band + exact GHz frequency for the primary threat and stacked multi-bogey rows
+     * (e.g., `"Ka 34.712 GHz"`, `"K 24.150 GHz"`, `"LASER DETECTED"`).
+     */
+    fun formatBogeyBandAndFrequency(
+        band: RadarBand,
+        frequencyGhz: Double?,
+        isPrimaryHeader: Boolean = false
+    ): String = when {
+        band == RadarBand.LASER -> if (isPrimaryHeader) "LASER DETECTED" else "LASER 904 nm"
+        frequencyGhz != null && frequencyGhz > 0.0 -> {
+            val prefix = when (band) {
+                RadarBand.KA -> "Ka"
+                RadarBand.K -> "K"
+                RadarBand.X -> "X"
+                RadarBand.MRCD -> "MRCD"
+                RadarBand.POP -> "POP"
+                else -> bandBadgeLabel(band)
+            }
+            "$prefix ${String.format(Locale.US, "%.3f GHz", frequencyGhz)}"
+        }
+        else -> "${bandBadgeLabel(band)} BAND"
+    }
+
+    /**
+     * Zero-allocation horizontal segmented signal strength meter shared between the primary
+     * threat full-width bar and mini secondary bogey rows.
+     */
+    fun drawSegmentedSignalMeter(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+        activeBars: Int,
+        maxBars: Int,
+        band: RadarBand?,
+        isCritical: Boolean,
+        isSilent: Boolean,
+        isNight: Boolean,
+        density: Float,
+        fillPaint: Paint,
+        scratchRect: RectF
+    ) {
+        val count = maxBars.coerceAtLeast(1)
+        val clampedActive = if (band == RadarBand.LASER) count else activeBars.coerceIn(0, count)
+        val gap = (if (width < 70f * density) 2.0f else 3.2f) * density
+        val totalGap = gap * (count - 1)
+        val segWidth = ((width - totalGap) / count).coerceAtLeast(2.5f * density)
+        val corner = (height * 0.35f).coerceIn(1.5f * density, 3f * density)
+        val unlitColor = if (isNight) Color.argb(105, 71, 85, 105) else Color.argb(85, 148, 163, 184)
+
+        for (i in 0 until count) {
+            val segLeft = left + i * (segWidth + gap)
+            scratchRect.set(segLeft, top, (segLeft + segWidth).coerceAtMost(left + width), top + height)
+            val lit = i < clampedActive
+            fillPaint.color = when {
+                !lit -> unlitColor
+                isSilent -> Color.rgb(148, 163, 184)
+                band == RadarBand.LASER || isCritical && i >= count - 3 -> Color.rgb(239, 68, 68)
+                i >= count - 2 -> Color.rgb(239, 68, 68)
+                i >= count / 2 -> Color.rgb(245, 158, 11)
+                band == RadarBand.KA -> Color.rgb(249, 115, 22)
+                else -> Color.rgb(16, 185, 129)
+            }
+            canvas.drawRoundRect(scratchRect, corner, corner, fillPaint)
+        }
+    }
+
+    /**
+     * Draws a bold Valentine One–style 3-way directional arrow pod (**Front ↑**, **Side ↔**,
+     * **Rear ↓**) illuminating all simultaneously active bogey directions:
+     * - Primary active direction: bright crimson `#EF4444` (critical/Ka/Laser) or amber `#F59E0B`
+     * - Secondary active directions: illuminated amber `#F59E0B`
+     * - Inactive directions: dim slate (`#334155` night / `#CBD5E1` day)
+     */
+    fun drawV1DirectionalArrowPod(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+        primaryDirection: RadarDirection,
+        activeDirections: Set<RadarDirection>,
+        isPrimaryCritical: Boolean,
+        isSilent: Boolean,
+        isNight: Boolean,
+        fillPaint: Paint,
+        scratchPath: android.graphics.Path
+    ) {
+        val cx = left + width * 0.5f
+        val dimColor = if (isNight) Color.argb(120, 71, 85, 105) else Color.argb(135, 148, 163, 184)
+        val primaryColor = when {
+            isSilent -> Color.rgb(148, 163, 184)
+            isPrimaryCritical -> Color.rgb(239, 68, 68)
+            else -> Color.rgb(245, 158, 11)
+        }
+        val secondaryColor = if (isSilent) Color.rgb(148, 163, 184) else Color.rgb(245, 158, 11)
+
+        fun colorFor(dir: RadarDirection): Int = when {
+            primaryDirection == dir && dir in activeDirections -> primaryColor
+            dir in activeDirections -> secondaryColor
+            else -> dimColor
+        }
+
+        val bandH = height / 3f
+        val arrowW = width * 0.68f
+        val halfW = arrowW * 0.5f
+
+        // 1. FRONT (↑) — top chevron triangle
+        val frontTop = top + bandH * 0.08f
+        val frontBottom = top + bandH * 0.90f
+        scratchPath.rewind()
+        scratchPath.moveTo(cx, frontTop)
+        scratchPath.lineTo(cx + halfW, frontBottom)
+        scratchPath.lineTo(cx + halfW * 0.36f, frontBottom)
+        scratchPath.lineTo(cx + halfW * 0.36f, frontBottom + bandH * 0.04f)
+        scratchPath.lineTo(cx - halfW * 0.36f, frontBottom + bandH * 0.04f)
+        scratchPath.lineTo(cx - halfW * 0.36f, frontBottom)
+        scratchPath.lineTo(cx - halfW, frontBottom)
+        scratchPath.close()
+        fillPaint.color = colorFor(RadarDirection.FRONT)
+        canvas.drawPath(scratchPath, fillPaint)
+
+        // 2. SIDE (◀ ▶) — dual opposing horizontal chevrons in middle row
+        val sideCy = top + height * 0.5f
+        val sideHalfH = bandH * 0.34f
+        val sideOuterX = width * 0.46f
+        val sideInnerX = width * 0.10f
+        fillPaint.color = colorFor(RadarDirection.SIDE)
+        // Left-pointing triangle
+        scratchPath.rewind()
+        scratchPath.moveTo(cx - sideOuterX, sideCy)
+        scratchPath.lineTo(cx - sideInnerX, sideCy - sideHalfH)
+        scratchPath.lineTo(cx - sideInnerX, sideCy + sideHalfH)
+        scratchPath.close()
+        canvas.drawPath(scratchPath, fillPaint)
+        // Right-pointing triangle
+        scratchPath.rewind()
+        scratchPath.moveTo(cx + sideOuterX, sideCy)
+        scratchPath.lineTo(cx + sideInnerX, sideCy - sideHalfH)
+        scratchPath.lineTo(cx + sideInnerX, sideCy + sideHalfH)
+        scratchPath.close()
+        canvas.drawPath(scratchPath, fillPaint)
+
+        // 3. REAR (↓) — bottom inverted triangle
+        val rearTop = top + bandH * 2.10f
+        val rearBottom = top + height - bandH * 0.08f
+        scratchPath.rewind()
+        scratchPath.moveTo(cx, rearBottom)
+        scratchPath.lineTo(cx + halfW, rearTop)
+        scratchPath.lineTo(cx - halfW, rearTop)
+        scratchPath.close()
+        fillPaint.color = colorFor(RadarDirection.REAR)
+        canvas.drawPath(scratchPath, fillPaint)
+    }
 }
+

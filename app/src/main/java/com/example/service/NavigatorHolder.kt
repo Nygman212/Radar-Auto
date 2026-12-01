@@ -4,12 +4,14 @@ import android.app.Activity
 import android.app.Application
 import android.location.Location
 import com.example.sabre.AheadFilter
+import com.example.state.ActiveNavigationState
 import com.example.state.FasterRouteOffer
 import com.example.state.LaneGuidanceOption
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavSdkStatus
 import com.example.state.NavStepPreview
+import com.example.state.NextNavStepPreview
 import com.example.state.OpenRoutePlan
 import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
@@ -42,7 +44,12 @@ import kotlin.math.sin
 object NavigatorHolder {
 
     private const val STEP_ADVANCE_RADIUS_METERS = 48.0
-    private const val ARRIVAL_RADIUS_METERS = 65.0
+    internal const val ARRIVAL_RADIUS_MAX_FEET = 150.0
+    internal const val ARRIVAL_RADIUS_METERS = 45.72 // 150.0 ft strict maximum arrival radius
+    internal const val ARRIVAL_PASS_BY_MIN_RADIUS_METERS = 22.86 // 75.0 ft tight pass-by radius at higher speeds
+    internal const val ARRIVAL_MAX_VALID_ACCURACY_METERS = 25.0f // < 25m valid GNSS accuracy required
+    internal const val ZERO_MIN_ETA_MAX_REMAINING_SECONDS = 30
+    internal const val ZERO_MIN_ETA_MAX_REMAINING_METERS = 152.4 // 500.0 ft
     private const val DEFAULT_SIM_SPEED_MPS = 24.5 // ~55 mph
 
     internal const val OFF_ROUTE_THRESHOLD_METERS = 65.0
@@ -160,6 +167,7 @@ object NavigatorHolder {
     }
 
     fun startRoute(destination: RouteDestination, autoSimulate: Boolean = false) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         routeFetchJob?.cancel()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
@@ -221,6 +229,7 @@ object NavigatorHolder {
      * Recalculates the active route silently when the driver toggles Avoid Tolls or Avoid Highways.
      */
     fun recalculateForRoutePreferences() {
+        if (RadarAppState.isSimulationLoopActive.value) return
         val currentDest = RadarAppState.activeDestination.value ?: return
         if (!MapsConfig.hasConfiguredTomTomKey()) return
         val origin = RadarAppState.currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
@@ -273,6 +282,7 @@ object NavigatorHolder {
      * or starts direct navigation to [poi] if currently in Cruise Mode.
      */
     fun setPitStopWaypoint(poi: RoutePoi) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         val currentDest = RadarAppState.activeDestination.value
         if (currentDest == null) {
             RadarAppState.startNavigation(poi.toRouteDestination())
@@ -326,6 +336,7 @@ object NavigatorHolder {
      * Removes the active intermediate pit-stop and silently recalculates the direct fastest route.
      */
     fun clearPitStopWaypoint(reason: String = "Skipped pit-stop") {
+        if (RadarAppState.isSimulationLoopActive.value) return
         val previousStop = RadarAppState.activePitStop.value ?: return
         RadarAppState.updateActivePitStop(null)
         RadarAppState.appendLog("PIT-STOP", "$reason: ${previousStop.name}")
@@ -363,16 +374,18 @@ object NavigatorHolder {
      * Switches to the next fastest TomTom alternative route (1-tap Detour from Android Auto).
      */
     fun requestDetourRoute() {
+        if (RadarAppState.isSimulationLoopActive.value) return
         val currentDest = RadarAppState.activeDestination.value ?: run {
             RadarAppState.appendLog("DETOUR", "No active destination for detour", isWarning = true)
             return
         }
         val currentPlan = activePlan
-        if (alternativePlans.size > 1) {
+        val currentAlternatives = alternativePlans
+        if (currentAlternatives.size > 1) {
             val prevDuration = currentPlan?.totalDurationSeconds ?: 0
-            val nextIdx = (activeAlternativeIndex + 1) % alternativePlans.size
-            val nextPlan = alternativePlans[nextIdx]
-            applyPlan(nextPlan, alternatives = alternativePlans, selectedIndex = nextIdx)
+            val nextIdx = (activeAlternativeIndex + 1) % currentAlternatives.size
+            val nextPlan = currentAlternatives.getOrNull(nextIdx) ?: return
+            applyPlan(nextPlan, alternatives = currentAlternatives, selectedIndex = nextIdx)
             val deltaMin = ((nextPlan.totalDurationSeconds - prevDuration) / 60.0).roundToInt()
             val deltaText = when {
                 deltaMin > 0 -> "+${deltaMin} min"
@@ -452,12 +465,12 @@ object NavigatorHolder {
      * refreshing shared route geometry and turn-by-turn state (automatically synced to Android Auto).
      */
     fun selectRouteAlternative(index: Int): Boolean {
+        if (RadarAppState.isSimulationLoopActive.value) return false
         val currentAlternatives = alternativePlans
-        if (index !in currentAlternatives.indices) return false
-        if (index == activeAlternativeIndex && activePlan === currentAlternatives[index]) {
+        val selectedPlan = currentAlternatives.getOrNull(index) ?: return false
+        if (index == activeAlternativeIndex && activePlan === selectedPlan) {
             return true
         }
-        val selectedPlan = currentAlternatives[index]
         applyPlan(selectedPlan, alternatives = currentAlternatives, selectedIndex = index)
         lastTrafficReevalAtMs = System.currentTimeMillis()
         val viaText = selectedPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
@@ -474,7 +487,8 @@ object NavigatorHolder {
             return
         }
         val clamped = selectedIndex.coerceIn(0, plans.lastIndex)
-        applyPlan(plans[clamped], alternatives = plans, selectedIndex = clamped)
+        val selected = plans.getOrNull(clamped) ?: return
+        applyPlan(selected, alternatives = plans, selectedIndex = clamped)
     }
 
     private fun applyPlan(
@@ -494,7 +508,9 @@ object NavigatorHolder {
         lastMatchedRoutePointIndex = 0
         stepWatchdog.reset()
 
-        val initialIdx = if (cleanedPlan.steps.size > 1 && cleanedPlan.steps[0].maneuverDirection == ManeuverDirection.DEPART) {
+        val initialIdx = if (cleanedPlan.steps.size > 1 &&
+            cleanedPlan.steps.firstOrNull()?.maneuverDirection == ManeuverDirection.DEPART
+        ) {
             1
         } else {
             0
@@ -515,7 +531,7 @@ object NavigatorHolder {
             upcoming?.distanceMeters ?: plan.totalDistanceMeters
         }
         currentStepInitialDistanceMeters = initialStepDistance.coerceAtLeast(150)
-        val clampedDurationSec = EtaStabilizer.clampRemainingSeconds(
+        val clampedDurationSec = clampDisplayedRemainingSeconds(
             remainingSeconds = plan.totalDurationSeconds,
             remainingMeters = plan.totalDistanceMeters.toDouble()
         )
@@ -535,8 +551,8 @@ object NavigatorHolder {
             freeFlowSeconds = plan.noTrafficDurationSeconds,
             reportedDelaySeconds = plan.trafficDelaySeconds
         )
-        val initialNextStep = cleanedPlan.steps.getOrNull(1)?.let { second ->
-            com.example.state.NextNavStepPreview(
+        val initialNextStep = cleanedPlan.steps.getOrNull(initialIdx + 1)?.let { second ->
+            NextNavStepPreview(
                 instruction = second.instruction,
                 roadName = second.roadName,
                 distanceMeters = second.distanceMeters,
@@ -544,42 +560,79 @@ object NavigatorHolder {
                 exitNumber = second.exitNumber
             )
         }
-        RadarAppState.updateNavStepPreview(
-            NavStepPreview(
-                instruction = upcoming?.instruction ?: "Proceed toward ${plan.destination.name}",
-                roadName = upcoming?.roadName.orEmpty(),
-                distanceMeters = initialStepDistance,
-                remainingMeters = plan.totalDistanceMeters,
-                remainingSeconds = clampedDurationSec,
-                maneuverDirection = upcoming?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
-                isRecalculating = false,
+        val initialPreview = NavStepPreview(
+            instruction = upcoming?.instruction ?: "Proceed toward ${plan.destination.name}",
+            roadName = upcoming?.roadName.orEmpty(),
+            distanceMeters = initialStepDistance,
+            remainingMeters = plan.totalDistanceMeters,
+            remainingSeconds = clampedDurationSec,
+            maneuverDirection = upcoming?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
+            isRecalculating = false,
+            trafficDelaySeconds = separatedDelaySec,
+            historicDurationSeconds = plan.historicDurationSeconds,
+            noTrafficDurationSeconds = plan.noTrafficDurationSeconds,
+            routingProvider = plan.routingProvider,
+            stepInitialDistanceMeters = currentStepInitialDistanceMeters,
+            laneGuidance = initialLanes,
+            exitNumber = upcoming?.exitNumber,
+            isHighwayRoad = initialIsHighway,
+            nextStep = initialNextStep
+        )
+        RadarAppState.updateNavStepPreview(initialPreview)
+        RadarAppState.updateActiveNavigationState(
+            ActiveNavigationState.fromRoute(
+                destination = cleanedPlan.destination,
+                steps = cleanedPlan.steps,
+                requestedStepIndex = if (cleanedPlan.steps.isEmpty()) -1 else initialIdx,
+                remainingManeuverDistanceMeters = initialStepDistance,
+                laneGuidance = initialLanes,
+                destinationRemainingMeters = plan.totalDistanceMeters,
+                destinationRemainingSeconds = clampedDurationSec,
                 trafficDelaySeconds = separatedDelaySec,
                 historicDurationSeconds = plan.historicDurationSeconds,
                 noTrafficDurationSeconds = plan.noTrafficDurationSeconds,
-                routingProvider = plan.routingProvider,
-                stepInitialDistanceMeters = currentStepInitialDistanceMeters,
-                laneGuidance = initialLanes,
-                exitNumber = upcoming?.exitNumber,
-                isHighwayRoad = initialIsHighway,
-                nextStep = initialNextStep
+                currentRoad = RadarAppState.currentRoadName.value ?: upcoming?.roadName,
+                isRerouting = false,
+                activeStepPreview = initialPreview
             )
         )
     }
 
     private fun publishRecalculatingPreview(destination: RouteDestination) {
         val prev = RadarAppState.navStepPreview.value
-        RadarAppState.updateNavStepPreview(
-            NavStepPreview(
-                instruction = "Updating TomTom route...",
-                roadName = prev?.roadName.orEmpty().ifBlank { destination.name },
-                distanceMeters = prev?.distanceMeters ?: 0,
-                remainingMeters = prev?.remainingMeters ?: 0,
-                remainingSeconds = prev?.remainingSeconds ?: 0,
-                maneuverDirection = ManeuverDirection.STRAIGHT,
-                isRecalculating = true,
-                trafficDelaySeconds = prev?.trafficDelaySeconds ?: 0,
-                historicDurationSeconds = prev?.historicDurationSeconds ?: 0,
-                noTrafficDurationSeconds = prev?.noTrafficDurationSeconds ?: 0
+        val recalcPreview = NavStepPreview(
+            instruction = "Updating TomTom route...",
+            roadName = prev?.roadName.orEmpty().ifBlank { destination.name },
+            distanceMeters = prev?.distanceMeters ?: 0,
+            remainingMeters = prev?.remainingMeters ?: 0,
+            remainingSeconds = prev?.remainingSeconds ?: 0,
+            maneuverDirection = ManeuverDirection.STRAIGHT,
+            isRecalculating = true,
+            trafficDelaySeconds = prev?.trafficDelaySeconds ?: 0,
+            historicDurationSeconds = prev?.historicDurationSeconds ?: 0,
+            noTrafficDurationSeconds = prev?.noTrafficDurationSeconds ?: 0,
+            laneGuidance = prev?.laneGuidance.orEmpty(),
+            exitNumber = prev?.exitNumber,
+            isHighwayRoad = prev?.isHighwayRoad ?: false,
+            nextStep = prev?.nextStep
+        )
+        RadarAppState.updateNavStepPreview(recalcPreview)
+        val plan = activePlan
+        RadarAppState.updateActiveNavigationState(
+            ActiveNavigationState.fromRoute(
+                destination = destination,
+                steps = plan?.steps.orEmpty(),
+                requestedStepIndex = if (plan == null || plan.steps.isEmpty()) -1 else activeStepIndex.coerceIn(0, plan.steps.lastIndex),
+                remainingManeuverDistanceMeters = recalcPreview.distanceMeters,
+                laneGuidance = recalcPreview.laneGuidance,
+                destinationRemainingMeters = recalcPreview.remainingMeters,
+                destinationRemainingSeconds = recalcPreview.remainingSeconds,
+                trafficDelaySeconds = recalcPreview.trafficDelaySeconds,
+                historicDurationSeconds = recalcPreview.historicDurationSeconds,
+                noTrafficDurationSeconds = recalcPreview.noTrafficDurationSeconds,
+                currentRoad = RadarAppState.currentRoadName.value ?: recalcPreview.roadName,
+                isRerouting = true,
+                activeStepPreview = recalcPreview
             )
         )
     }
@@ -588,11 +641,30 @@ object NavigatorHolder {
         previousStep: NavStepPreview?,
         expectedDestinationPlaceId: String
     ) {
-        if (RadarAppState.activeDestination.value?.placeId != expectedDestinationPlaceId) return
+        val dest = RadarAppState.activeDestination.value
+        if (dest?.placeId != expectedDestinationPlaceId) return
         val restored = previousStep?.copy(isRecalculating = false)
             ?: RadarAppState.navStepPreview.value?.copy(isRecalculating = false)
         if (restored != null) {
             RadarAppState.updateNavStepPreview(restored)
+            val plan = activePlan
+            RadarAppState.updateActiveNavigationState(
+                ActiveNavigationState.fromRoute(
+                    destination = dest,
+                    steps = plan?.steps.orEmpty(),
+                    requestedStepIndex = if (plan == null || plan.steps.isEmpty()) -1 else activeStepIndex.coerceIn(0, plan.steps.lastIndex),
+                    remainingManeuverDistanceMeters = restored.distanceMeters,
+                    laneGuidance = restored.laneGuidance,
+                    destinationRemainingMeters = restored.remainingMeters,
+                    destinationRemainingSeconds = restored.remainingSeconds,
+                    trafficDelaySeconds = restored.trafficDelaySeconds,
+                    historicDurationSeconds = restored.historicDurationSeconds,
+                    noTrafficDurationSeconds = restored.noTrafficDurationSeconds,
+                    currentRoad = RadarAppState.currentRoadName.value ?: restored.roadName,
+                    isRerouting = false,
+                    activeStepPreview = restored
+                )
+            )
         }
     }
 
@@ -604,6 +676,13 @@ object NavigatorHolder {
         routeFetchJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
         val activeStop = RadarAppState.activePitStop.value
+
+        val currentNav = RadarAppState.activeNavigationState.value
+        if (currentNav.isActive) {
+            RadarAppState.updateActiveNavigationState(
+                currentNav.copy(isRerouting = true, updatedAtEpochMs = lastRerouteAtMs)
+            )
+        }
 
         // Silent recalculation: never speak "Recalculating route" and never interrupt live GPS arrow tracking.
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Updating route silently...")
@@ -619,12 +698,17 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                if (resolved.isNotEmpty()) {
-                    applyPlan(resolved.first(), alternatives = resolved, selectedIndex = 0)
+                val primary = resolved.firstOrNull()
+                if (primary != null) {
+                    applyPlan(primary, alternatives = resolved, selectedIndex = 0)
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated -> ${destination.name}")
                     RadarAppState.appendLog("REROUTE", "New TomTom route active toward ${destination.name}")
                 } else {
+                    val latestNav = RadarAppState.activeNavigationState.value
+                    if (latestNav.isActive && latestNav.isRerouting) {
+                        RadarAppState.updateActiveNavigationState(latestNav.copy(isRerouting = false))
+                    }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Continuing guidance -> ${destination.name}")
                     RadarAppState.appendLog("REROUTE", "Silent reroute offline; keeping live guidance", isWarning = true)
                 }
@@ -650,6 +734,7 @@ object NavigatorHolder {
      * (silent — zero TTS or audio chime) and clears the prompt.
      */
     fun acceptFasterRouteOffer(offer: FasterRouteOffer) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         fasterRouteDismissJob?.cancel()
         fasterRouteDismissJob = null
         RadarAppState.updateFasterRouteOffer(null)
@@ -724,7 +809,65 @@ object NavigatorHolder {
         }
     }
 
+    /**
+     * Clamps displayed remaining duration to at least `1 min` (`>= 60s`) until remaining time is
+     * `< 30 seconds` **and** the vehicle is within `<= 500 ft` (`152.4 m`) of the destination.
+     */
+    internal fun clampDisplayedRemainingSeconds(
+        remainingSeconds: Int,
+        remainingMeters: Double
+    ): Int {
+        val rawClamped = EtaStabilizer.clampRemainingSeconds(remainingSeconds, remainingMeters)
+        val safeMeters = if (remainingMeters.isFinite() && remainingMeters >= 0.0) remainingMeters else Double.MAX_VALUE
+        return if (remainingSeconds in 0 until ZERO_MIN_ETA_MAX_REMAINING_SECONDS &&
+            rawClamped < ZERO_MIN_ETA_MAX_REMAINING_SECONDS &&
+            safeMeters <= ZERO_MIN_ETA_MAX_REMAINING_METERS
+        ) {
+            rawClamped.coerceAtLeast(0)
+        } else {
+            maxOf(60, rawClamped)
+        }
+    }
+
+    /**
+     * Computes a tight, speed-aware destination arrival radius (`<= 150 ft` / `45.72 m` at low
+     * approach speeds `<= 15 mph`, tightening linearly to `75 ft` / `22.86 m` at `>= 35 mph`
+     * to prevent premature arrival when passing near a destination block).
+     */
+    internal fun computeSpeedAwareArrivalRadiusMeters(speedMph: Double): Double {
+        val safeSpeed = if (speedMph.isFinite() && speedMph >= 0.0) speedMph else 0.0
+        if (safeSpeed <= 15.0) return ARRIVAL_RADIUS_METERS
+        val fraction = ((safeSpeed - 15.0) / 20.0).coerceIn(0.0, 1.0)
+        return ARRIVAL_RADIUS_METERS - (ARRIVAL_RADIUS_METERS - ARRIVAL_PASS_BY_MIN_RADIUS_METERS) * fraction
+    }
+
+    /**
+     * Strict arrival geofence guard: never auto-triggers `ARRIVED` / ends guidance unless the
+     * vehicle is within a tight, speed-aware destination radius (`<= 150 ft` / `45.72 m`) with
+     * valid live GNSS accuracy `< 25 m` (never during dead-reckoning or GPS signal loss).
+     */
+    internal fun shouldTriggerDestinationArrival(
+        distToDestMeters: Double,
+        location: Location,
+        speedMph: Double,
+        isDeadReckoningActive: Boolean = RadarAppState.deadReckoningState.value.isActive,
+        isGpsLost: Boolean = RadarAppState.gpsLossMuteState.value.isGpsLost
+    ): Boolean {
+        if (!distToDestMeters.isFinite() || distToDestMeters > ARRIVAL_RADIUS_METERS) return false
+        if (isDeadReckoningActive || isGpsLost) return false
+        if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
+        if (location.hasAccuracy()) {
+            val acc = location.accuracy
+            if (!acc.isFinite() || acc <= 0f || acc >= ARRIVAL_MAX_VALID_ACCURACY_METERS) {
+                return false
+            }
+        }
+        val effectiveRadiusMeters = computeSpeedAwareArrivalRadiusMeters(speedMph)
+        return distToDestMeters <= effectiveRadiusMeters
+    }
+
     fun onLocationUpdated(location: Location) {
+        if (RadarAppState.isSimulationLoopActive.value) return
         val plan = activePlan ?: return
         if (RadarAppState.activeDestination.value == null) return
         if (RadarAppState.routeOverviewPendingDestination.value != null) return
@@ -732,8 +875,19 @@ object NavigatorHolder {
         val carPt = LatLngPoint(location.latitude, location.longitude)
         val destPt = LatLngPoint(plan.destination.lat, plan.destination.lng)
         val distToDestMeters = AheadFilter.haversineMeters(carPt, destPt)
+        val nowMs = System.currentTimeMillis()
+        val vehicleBearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
+        val instSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else null
+        val speedMph = instSpeedMps?.let { it * TbtStepWatchdog.MPS_TO_MPH } ?: RadarAppState.currentSpeedMph.value
+        val altitudeMeters = if (location.hasAltitude()) location.altitude else null
+        val horizontalAccuracy = if (location.hasAccuracy()) location.accuracy else null
 
-        if (distToDestMeters <= ARRIVAL_RADIUS_METERS) {
+        if (shouldTriggerDestinationArrival(
+                distToDestMeters = distToDestMeters,
+                location = location,
+                speedMph = speedMph
+            )
+        ) {
             clearActivePlanState()
             RadarAppState.markTripCompleted(
                 reason = "Arrived at ${plan.destination.name}",
@@ -759,13 +913,6 @@ object NavigatorHolder {
                 )
             }
         }
-
-        val nowMs = System.currentTimeMillis()
-        val vehicleBearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
-        val instSpeedMps = if (location.hasSpeed()) location.speed.toDouble() else null
-        val speedMph = instSpeedMps?.let { it * TbtStepWatchdog.MPS_TO_MPH } ?: RadarAppState.currentSpeedMph.value
-        val altitudeMeters = if (location.hasAltitude()) location.altitude else null
-        val horizontalAccuracy = if (location.hasAccuracy()) location.accuracy else null
 
         // Heading-, road-class-, and grade-separation-weighted snap projection (Overpass Snap Guard)
         val guardedProjection = if (plan.points.size >= 2) {
@@ -814,8 +961,17 @@ object NavigatorHolder {
                 1.0
             }
             val rawTrafficDuration = (plan.totalDurationSeconds * remainingRatio).roundToInt()
-            val etaSec = etaStabilizer.stabilizeTrafficAwareSeconds(
+            val stabilizedEmptyStepsSec = etaStabilizer.stabilizeTrafficAwareSeconds(
                 routedRemainingSeconds = rawTrafficDuration,
+                remainingMeters = distToDestMeters
+            )
+            val candidateEmptyEtaSec = if (rawTrafficDuration >= ZERO_MIN_ETA_MAX_REMAINING_SECONDS) {
+                maxOf(stabilizedEmptyStepsSec, rawTrafficDuration)
+            } else {
+                stabilizedEmptyStepsSec
+            }
+            val etaSec = clampDisplayedRemainingSeconds(
+                remainingSeconds = candidateEmptyEtaSec,
                 remainingMeters = distToDestMeters
             )
             val freeFlowSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
@@ -827,214 +983,304 @@ object NavigatorHolder {
                 freeFlowRemainingSec = freeFlowSec
             )
             val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
-            RadarAppState.updateNavStepPreview(
-                NavStepPreview(
-                    instruction = "Continue toward ${plan.destination.name}",
-                    roadName = "",
-                    distanceMeters = distToDestMeters.roundToInt(),
-                    remainingMeters = distToDestMeters.roundToInt(),
-                    remainingSeconds = etaSec,
-                    maneuverDirection = ManeuverDirection.STRAIGHT,
-                    isRecalculating = false,
+            val emptyStepsPreview = NavStepPreview(
+                instruction = "Continue toward ${plan.destination.name}",
+                roadName = "",
+                distanceMeters = distToDestMeters.roundToInt(),
+                remainingMeters = distToDestMeters.roundToInt(),
+                remainingSeconds = etaSec,
+                maneuverDirection = ManeuverDirection.STRAIGHT,
+                isRecalculating = isRecalculatingRoute,
+                trafficDelaySeconds = delaySec,
+                historicDurationSeconds = scaledHistoricSec,
+                noTrafficDurationSeconds = freeFlowSec,
+                routingProvider = plan.routingProvider,
+                stepInitialDistanceMeters = plan.totalDistanceMeters.coerceAtLeast(distToDestMeters.roundToInt()),
+                exitNumber = null,
+                isHighwayRoad = RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
+            )
+            RadarAppState.updateNavStepPreview(emptyStepsPreview)
+            RadarAppState.updateActiveNavigationState(
+                ActiveNavigationState.fromRoute(
+                    destination = plan.destination,
+                    steps = emptyList(),
+                    requestedStepIndex = -1,
+                    remainingManeuverDistanceMeters = distToDestMeters.roundToInt(),
+                    laneGuidance = emptyList(),
+                    destinationRemainingMeters = distToDestMeters.roundToInt(),
+                    destinationRemainingSeconds = etaSec,
                     trafficDelaySeconds = delaySec,
                     historicDurationSeconds = scaledHistoricSec,
                     noTrafficDurationSeconds = freeFlowSec,
-                    routingProvider = plan.routingProvider,
-                    stepInitialDistanceMeters = plan.totalDistanceMeters.coerceAtLeast(distToDestMeters.roundToInt()),
-                    exitNumber = null,
-                    isHighwayRoad = RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
+                    currentRoad = RadarAppState.currentRoadName.value,
+                    isRerouting = isRecalculatingRoute,
+                    activeStepPreview = emptyStepsPreview,
+                    nowEpochMs = nowMs
                 )
             )
             return
         }
 
-        var idx = activeStepIndex.coerceIn(0, steps.lastIndex)
-        if (idx == 0 && steps.size > 1 && steps[0].maneuverDirection == ManeuverDirection.DEPART) {
-            idx = 1
-        }
-        val activeIsRamp = TbtStepWatchdog.isRampManeuver(steps[idx].maneuverDirection)
-        stepWatchdog.updateGradeAndRoadClass(
-            isOnMotorwaySegment = guardedProjection?.isMotorwaySegment
-                ?: (carPointIdx >= 0 && plan.motorwayPointRanges.any { carPointIdx in it }),
-            isOnRampStep = activeIsRamp,
-            speedMph = speedMph,
-            altitudeMeters = altitudeMeters,
-            horizontalAccuracyMeters = horizontalAccuracy
-        )
+        try {
+            val rawStepIndex = activeStepIndex
+            if (rawStepIndex !in steps.indices) {
+                CrashRingBuffer.recordBoundaryException(
+                    source = "NAVIGATOR_STEP_BOUNDS",
+                    throwable = IndexOutOfBoundsException("activeStepIndex=$rawStepIndex outside 0..${steps.lastIndex}"),
+                    extraContext = "dest=${plan.destination.name} steps=${steps.size}"
+                )
+            }
+            var idx = rawStepIndex.coerceIn(0, steps.lastIndex)
+            if (idx == 0 && steps.size > 1 && steps.firstOrNull()?.maneuverDirection == ManeuverDirection.DEPART) {
+                idx = 1
+            }
+            val initialActiveStep = steps.getOrNull(idx) ?: return
+            val activeIsRamp = TbtStepWatchdog.isRampManeuver(initialActiveStep.maneuverDirection)
+            stepWatchdog.updateGradeAndRoadClass(
+                isOnMotorwaySegment = guardedProjection?.isMotorwaySegment
+                    ?: (carPointIdx >= 0 && plan.motorwayPointRanges.any { carPointIdx in it }),
+                isOnRampStep = activeIsRamp,
+                speedMph = speedMph,
+                altitudeMeters = altitudeMeters,
+                horizontalAccuracyMeters = horizontalAccuracy
+            )
 
-        while (idx < steps.lastIndex) {
-            val stepTarget = LatLngPoint(steps[idx].maneuverLat, steps[idx].maneuverLng)
-            val dStep = AheadFilter.haversineMeters(carPt, stepTarget)
-            if (dStep <= STEP_ADVANCE_RADIUS_METERS) {
-                idx++
-            } else {
-                val nextStep = steps[idx + 1]
-                val nextIsHighway = isHighwayRoadForStep(plan = plan, step = nextStep, carPointIndex = carPointIdx)
-                // Overpass Snap Guard: do not skip into a highway "CONTINUE" step while on a surface street without traversing a ramp link
-                if (TbtStepWatchdog.isPrematureHighwayContinueStep(
-                        step = nextStep,
-                        stepIsHighway = nextIsHighway,
-                        currentRoadTier = stepWatchdog.currentRoadTier(),
-                        traversedRampLink = stepWatchdog.hasTraversedRampLink()
-                    )
-                ) {
-                    break
-                }
-                val nextTarget = LatLngPoint(nextStep.maneuverLat, nextStep.maneuverLng)
-                val dNext = AheadFilter.haversineMeters(carPt, nextTarget)
-                val stepToNext = AheadFilter.haversineMeters(stepTarget, nextTarget)
-                if (shouldSkipIntermediateStep(dStep, dNext, stepToNext)) {
+            while (idx < steps.lastIndex) {
+                val iterStep = steps.getOrNull(idx) ?: break
+                val stepTarget = LatLngPoint(iterStep.maneuverLat, iterStep.maneuverLng)
+                val dStep = AheadFilter.haversineMeters(carPt, stepTarget)
+                if (dStep <= STEP_ADVANCE_RADIUS_METERS) {
                     idx++
                 } else {
-                    break
+                    val nextStep = steps.getOrNull(idx + 1) ?: break
+                    val nextIsHighway = isHighwayRoadForStep(plan = plan, step = nextStep, carPointIndex = carPointIdx)
+                    // Overpass Snap Guard: do not skip into a highway "CONTINUE" step while on a surface street without traversing a ramp link
+                    if (TbtStepWatchdog.isPrematureHighwayContinueStep(
+                            step = nextStep,
+                            stepIsHighway = nextIsHighway,
+                            currentRoadTier = stepWatchdog.currentRoadTier(),
+                            traversedRampLink = stepWatchdog.hasTraversedRampLink()
+                        )
+                    ) {
+                        break
+                    }
+                    val nextTarget = LatLngPoint(nextStep.maneuverLat, nextStep.maneuverLng)
+                    val dNext = AheadFilter.haversineMeters(carPt, nextTarget)
+                    val stepToNext = AheadFilter.haversineMeters(stepTarget, nextTarget)
+                    if (shouldSkipIntermediateStep(dStep, dNext, stepToNext)) {
+                        idx++
+                    } else {
+                        break
+                    }
                 }
             }
-        }
 
-        // Step-Completion & Stale TBT Watchdog evaluation
-        val preWatchdogStep = steps[idx]
-        val preWatchdogDist = AheadFilter.haversineMeters(
-            carPt,
-            LatLngPoint(preWatchdogStep.maneuverLat, preWatchdogStep.maneuverLng)
-        )
-        val distToNextStep = steps.getOrNull(idx + 1)?.let { next ->
-            AheadFilter.haversineMeters(carPt, LatLngPoint(next.maneuverLat, next.maneuverLng))
-        }
-        val nextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
-        val currentLegBearing = guardedProjection?.segmentBearingDeg
-
-        when (val action = stepWatchdog.evaluateStep(
-            stepIndex = idx,
-            totalSteps = steps.size,
-            distanceToManeuverMeters = preWatchdogDist,
-            distanceToNextManeuverMeters = distToNextStep,
-            speedMph = speedMph,
-            vehicleBearingDeg = vehicleBearingDeg,
-            nextLegBearingDeg = nextLegBearing,
-            currentLegBearingDeg = currentLegBearing,
-            nowMs = nowMs
-        )) {
-            is TbtWatchdogAction.ForceAdvanceNextStep -> {
-                idx = action.targetStepIndex.coerceIn(0, steps.lastIndex)
-                RadarAppState.appendLog("TBT-WATCHDOG", "Force-advanced step -> #${idx + 1}: ${action.reason}")
-            }
-            is TbtWatchdogAction.TriggerRouteResnap -> {
-                // Local route re-snap first (confirmed strategy), then silent TomTom reroute if off-corridor
-                val resnappedIdx = attemptLocalRouteResnap(
-                    plan = plan,
-                    carPt = carPt,
-                    vehicleBearingDeg = vehicleBearingDeg,
-                    currentStepIndex = idx
-                )
-                if (resnappedIdx != null) {
-                    idx = resnappedIdx
-                    stepWatchdog.resetStepProgress(idx)
-                    RadarAppState.appendLog("TBT-WATCHDOG", "Local route re-snap -> step #${idx + 1}: ${action.reason}")
-                } else if (!isRecalculatingRoute && (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS) {
-                    RadarAppState.appendLog("TBT-WATCHDOG", "Re-snap off-corridor; triggering silent reroute: ${action.reason}")
-                    triggerOffRouteRecalculation(carPt, plan.destination)
-                }
-            }
-            TbtWatchdogAction.None -> Unit
-        }
-        activeStepIndex = idx
-        if (RadarAppState.activeRoutePlan.value !== plan || RadarAppState.activeRouteStepIndex.value != idx) {
-            RadarAppState.updateActiveRouteStepState(plan, idx)
-        }
-
-        val currentStep = steps[idx]
-        val stepDist = AheadFilter.haversineMeters(
-            carPt,
-            LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
-        ).roundToInt()
-        if (idx != trackedStepIndex || currentStepInitialDistanceMeters < stepDist) {
-            trackedStepIndex = idx
-            currentStepInitialDistanceMeters = maxOf(stepDist, currentStep.distanceMeters, 150)
-        }
-        val remainingTailMeters = steps.drop(idx).sumOf { it.distanceMeters }
-        val totalRemainingMeters = (stepDist + remainingTailMeters).coerceAtLeast(distToDestMeters.roundToInt())
-        val remainingRatio = if (plan.totalDistanceMeters > 0) {
-            (totalRemainingMeters.toDouble() / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
-        } else {
-            1.0
-        }
-
-        // Traffic-aware ETA using TomTom's per-step live + historical travel times (separated from free-flow)
-        val rawRoutedRemainingSec = computeTrafficAwareRemainingSeconds(
-            plan = plan,
-            currentStepIndex = idx,
-            distanceToCurrentStepMeters = stepDist,
-            totalRemainingMeters = totalRemainingMeters
-        )
-        val etaSec = etaStabilizer.stabilizeTrafficAwareSeconds(
-            routedRemainingSeconds = rawRoutedRemainingSec,
-            remainingMeters = totalRemainingMeters.toDouble()
-        )
-        val freeFlowRemainingSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
-        val remainingDelaySec = computeRemainingTrafficDelaySeconds(
-            plan = plan,
-            carPointIndex = carPointIdx,
-            remainingRatio = remainingRatio,
-            trafficAdjustedRemainingSec = etaSec,
-            freeFlowRemainingSec = freeFlowRemainingSec
-        )
-        val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
-
-        val rawIsHighway = isHighwayRoadForStep(plan = plan, step = currentStep, carPointIndex = carPointIdx)
-        val isHighway = if (stepWatchdog.currentRoadTier() == OverpassRoadTier.SURFACE &&
-            !stepWatchdog.hasTraversedRampLink() &&
-            !TbtStepWatchdog.isRampManeuver(currentStep.maneuverDirection)
-        ) {
-            false
-        } else {
-            rawIsHighway
-        }
-        val activeLanes = resolveLaneGuidanceForStep(
-            plan = plan,
-            step = currentStep,
-            distanceToStepMeters = stepDist,
-            isHighway = isHighway
-        )
-        val previewNextStep = steps.getOrNull(idx + 1)?.let { following ->
-            com.example.state.NextNavStepPreview(
-                instruction = following.instruction,
-                roadName = following.roadName,
-                distanceMeters = following.distanceMeters,
-                maneuverDirection = following.maneuverDirection,
-                exitNumber = following.exitNumber,
-                isHighwayRoad = isHighwayRoadForStep(plan = plan, step = following, carPointIndex = carPointIdx)
+            // Step-Completion & Stale TBT Watchdog evaluation
+            val preWatchdogStep = steps.getOrNull(idx) ?: return
+            val preWatchdogDist = AheadFilter.haversineMeters(
+                carPt,
+                LatLngPoint(preWatchdogStep.maneuverLat, preWatchdogStep.maneuverLng)
             )
-        }
-        RadarAppState.updateNavStepPreview(
-            NavStepPreview(
-                instruction = currentStep.instruction,
+            val distToNextStep = steps.getOrNull(idx + 1)?.let { next ->
+                AheadFilter.haversineMeters(carPt, LatLngPoint(next.maneuverLat, next.maneuverLng))
+            }
+            val nextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
+            val currentLegBearing = guardedProjection?.segmentBearingDeg
+
+            var clearedPassedFinalStep = false
+            when (val action = stepWatchdog.evaluateStep(
+                stepIndex = idx,
+                totalSteps = steps.size,
+                distanceToManeuverMeters = preWatchdogDist,
+                distanceToNextManeuverMeters = distToNextStep,
+                speedMph = speedMph,
+                vehicleBearingDeg = vehicleBearingDeg,
+                nextLegBearingDeg = nextLegBearing,
+                currentLegBearingDeg = currentLegBearing,
+                nowMs = nowMs
+            )) {
+                is TbtWatchdogAction.ForceAdvanceNextStep -> {
+                    idx = action.targetStepIndex.coerceIn(0, steps.lastIndex)
+                    RadarAppState.appendLog("TBT-WATCHDOG", "Force-advanced step -> #${idx + 1}: ${action.reason}")
+                }
+                is TbtWatchdogAction.ClearPassedManeuver -> {
+                    clearedPassedFinalStep = true
+                    RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
+                }
+                is TbtWatchdogAction.TriggerRouteResnap -> {
+                    // Local route re-snap first (confirmed strategy), then silent TomTom reroute if off-corridor
+                    val resnappedIdx = attemptLocalRouteResnap(
+                        plan = plan,
+                        carPt = carPt,
+                        vehicleBearingDeg = vehicleBearingDeg,
+                        currentStepIndex = idx
+                    )
+                    if (resnappedIdx != null) {
+                        idx = resnappedIdx.coerceIn(0, steps.lastIndex)
+                        stepWatchdog.resetStepProgress(idx)
+                        RadarAppState.appendLog("TBT-WATCHDOG", "Local route re-snap -> step #${idx + 1}: ${action.reason}")
+                    } else if (!isRecalculatingRoute && (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS) {
+                        RadarAppState.appendLog("TBT-WATCHDOG", "Re-snap off-corridor; triggering silent reroute: ${action.reason}")
+                        triggerOffRouteRecalculation(carPt, plan.destination)
+                    }
+                }
+                TbtWatchdogAction.None -> Unit
+            }
+            activeStepIndex = idx
+            if (RadarAppState.activeRoutePlan.value !== plan || RadarAppState.activeRouteStepIndex.value != idx) {
+                RadarAppState.updateActiveRouteStepState(plan, idx)
+            }
+
+            val currentStep = steps.getOrNull(idx) ?: return
+            val rawStepDist = if (clearedPassedFinalStep) {
+                distToDestMeters.roundToInt()
+            } else {
+                AheadFilter.haversineMeters(
+                    carPt,
+                    LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
+                ).roundToInt()
+            }
+            val stepDist = rawStepDist.coerceAtLeast(0)
+            if (idx != trackedStepIndex || currentStepInitialDistanceMeters < stepDist) {
+                trackedStepIndex = idx
+                currentStepInitialDistanceMeters = maxOf(stepDist, currentStep.distanceMeters, 150)
+            }
+            val remainingTailMeters = if (clearedPassedFinalStep) {
+                0
+            } else {
+                steps.drop(idx).sumOf { it.distanceMeters }
+            }
+            val totalRemainingMeters = (stepDist + remainingTailMeters).coerceAtLeast(distToDestMeters.roundToInt())
+            val remainingRatio = if (plan.totalDistanceMeters > 0) {
+                (totalRemainingMeters.toDouble() / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
+            } else {
+                1.0
+            }
+
+            // Traffic-aware ETA using TomTom's per-step live + historical travel times (separated from free-flow)
+            val rawRoutedRemainingSec = computeTrafficAwareRemainingSeconds(
+                plan = plan,
+                currentStepIndex = idx,
+                distanceToCurrentStepMeters = stepDist,
+                totalRemainingMeters = totalRemainingMeters
+            )
+            val stabilizedEtaSec = etaStabilizer.stabilizeTrafficAwareSeconds(
+                routedRemainingSeconds = rawRoutedRemainingSec,
+                remainingMeters = totalRemainingMeters.toDouble()
+            )
+            val candidateEtaSec = if (rawRoutedRemainingSec >= ZERO_MIN_ETA_MAX_REMAINING_SECONDS) {
+                maxOf(stabilizedEtaSec, rawRoutedRemainingSec)
+            } else {
+                stabilizedEtaSec
+            }
+            val etaSec = clampDisplayedRemainingSeconds(
+                remainingSeconds = candidateEtaSec,
+                remainingMeters = distToDestMeters
+            )
+            val freeFlowRemainingSec = computeRemainingFreeFlowSeconds(plan, remainingRatio)
+            val remainingDelaySec = computeRemainingTrafficDelaySeconds(
+                plan = plan,
+                carPointIndex = carPointIdx,
+                remainingRatio = remainingRatio,
+                trafficAdjustedRemainingSec = etaSec,
+                freeFlowRemainingSec = freeFlowRemainingSec
+            )
+            val scaledHistoricSec = (plan.historicDurationSeconds * remainingRatio).roundToInt().coerceAtLeast(0)
+
+            val rawIsHighway = isHighwayRoadForStep(plan = plan, step = currentStep, carPointIndex = carPointIdx)
+            val isHighway = if (stepWatchdog.currentRoadTier() == OverpassRoadTier.SURFACE &&
+                !stepWatchdog.hasTraversedRampLink() &&
+                !TbtStepWatchdog.isRampManeuver(currentStep.maneuverDirection)
+            ) {
+                false
+            } else {
+                rawIsHighway
+            }
+            val activeLanes = if (clearedPassedFinalStep) {
+                emptyList()
+            } else {
+                resolveLaneGuidanceForStep(
+                    plan = plan,
+                    step = currentStep,
+                    distanceToStepMeters = stepDist,
+                    isHighway = isHighway
+                )
+            }
+            val previewNextStep = steps.getOrNull(idx + 1)?.let { following ->
+                NextNavStepPreview(
+                    instruction = following.instruction,
+                    roadName = following.roadName,
+                    distanceMeters = following.distanceMeters,
+                    maneuverDirection = following.maneuverDirection,
+                    exitNumber = following.exitNumber,
+                    isHighwayRoad = isHighwayRoadForStep(plan = plan, step = following, carPointIndex = carPointIdx)
+                )
+            }
+            val resolvedInstruction = if (clearedPassedFinalStep) {
+                "Proceed to ${plan.destination.name}"
+            } else {
+                currentStep.instruction
+            }
+            val resolvedDirection = if (clearedPassedFinalStep) {
+                ManeuverDirection.ARRIVE
+            } else {
+                currentStep.maneuverDirection
+            }
+            val stepPreview = NavStepPreview(
+                instruction = resolvedInstruction,
                 roadName = currentStep.roadName,
                 distanceMeters = stepDist,
                 remainingMeters = totalRemainingMeters,
                 remainingSeconds = etaSec,
-                maneuverDirection = currentStep.maneuverDirection,
-                isRecalculating = false,
+                maneuverDirection = resolvedDirection,
+                isRecalculating = isRecalculatingRoute,
                 trafficDelaySeconds = remainingDelaySec,
                 historicDurationSeconds = scaledHistoricSec,
                 noTrafficDurationSeconds = freeFlowRemainingSec,
                 routingProvider = plan.routingProvider,
                 stepInitialDistanceMeters = currentStepInitialDistanceMeters,
                 laneGuidance = activeLanes,
-                exitNumber = currentStep.exitNumber,
+                exitNumber = if (clearedPassedFinalStep) null else currentStep.exitNumber,
                 isHighwayRoad = isHighway,
                 nextStep = previewNextStep
             )
-        )
+            RadarAppState.updateNavStepPreview(stepPreview)
+            RadarAppState.updateActiveNavigationState(
+                ActiveNavigationState.fromRoute(
+                    destination = plan.destination,
+                    steps = steps,
+                    requestedStepIndex = idx,
+                    remainingManeuverDistanceMeters = stepDist,
+                    laneGuidance = activeLanes,
+                    destinationRemainingMeters = totalRemainingMeters,
+                    destinationRemainingSeconds = etaSec,
+                    trafficDelaySeconds = remainingDelaySec,
+                    historicDurationSeconds = scaledHistoricSec,
+                    noTrafficDurationSeconds = freeFlowRemainingSec,
+                    currentRoad = RadarAppState.currentRoadName.value ?: currentStep.roadName,
+                    isRerouting = isRecalculatingRoute,
+                    activeStepPreview = stepPreview,
+                    nowEpochMs = nowMs
+                )
+            )
 
-        maybeEvaluateFasterTrafficRoute(
-            carPt = carPt,
-            destination = plan.destination,
-            currentRemainingSeconds = etaSec,
-            remainingMeters = totalRemainingMeters.toDouble()
-        )
+            maybeEvaluateFasterTrafficRoute(
+                carPt = carPt,
+                destination = plan.destination,
+                currentRemainingSeconds = etaSec,
+                remainingMeters = totalRemainingMeters.toDouble()
+            )
+        } catch (err: Throwable) {
+            CrashRingBuffer.recordBoundaryException(
+                source = "NAVIGATOR_LOCATION_TICK",
+                throwable = err,
+                extraContext = "dest=${plan.destination.name} activeStepIndex=$activeStepIndex steps=${steps.size}"
+            )
+        }
     }
 
     fun stopGuidance() {
+        if (RadarAppState.isSimulationLoopActive.value) return
         routeRequestSeq.incrementAndGet()
         routeFetchJob?.cancel()
         simulationJob?.cancel()
@@ -1054,7 +1300,7 @@ object NavigatorHolder {
         simulationJob = scope.launch {
             for (i in sampledPoints.indices) {
                 if (!isActive || activePlan == null) break
-                val pt = sampledPoints[i]
+                val pt = sampledPoints.getOrNull(i) ?: continue
                 val next = sampledPoints.getOrNull(i + 1) ?: pt
                 val bearing = if (i < sampledPoints.lastIndex) {
                     AheadFilter.bearingDegrees(pt, next).toFloat()
@@ -1090,6 +1336,7 @@ object NavigatorHolder {
         isTrafficReevaluating = false
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
+        RadarAppState.clearActiveNavigationState()
     }
 
     private fun clearActivePlanState() {
@@ -1113,6 +1360,7 @@ object NavigatorHolder {
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.updateNavStepPreview(null)
+        RadarAppState.clearActiveNavigationState()
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
         RadarAppState.updateFasterRouteOffer(null)
@@ -1153,9 +1401,10 @@ object NavigatorHolder {
         lastMatchedRoutePointIndex = projection.segmentIndex
 
         // Find the first upcoming step whose route projection lies ahead of the car's snapped progress
-        val startSearchIdx = (currentStepIndex + 1).coerceAtMost(plan.steps.lastIndex)
+        val startSearchIdx = (currentStepIndex + 1).coerceIn(0, plan.steps.lastIndex)
         for (i in startSearchIdx..plan.steps.lastIndex) {
-            val stepPt = LatLngPoint(plan.steps[i].maneuverLat, plan.steps[i].maneuverLng)
+            val candidateStep = plan.steps.getOrNull(i) ?: continue
+            val stepPt = LatLngPoint(candidateStep.maneuverLat, candidateStep.maneuverLng)
             val stepProj = AheadFilter.projectOntoRoute(stepPt, plan.points) ?: continue
             if (stepProj.first >= projection.progressMeters - 25.0) {
                 return i
@@ -1279,7 +1528,8 @@ object NavigatorHolder {
         var nearestIdx = -1
         var bestDist = Double.MAX_VALUE
         for (i in points.indices) {
-            val d = AheadFilter.haversineMeters(points[i], targetPt)
+            val pt = points.getOrNull(i) ?: continue
+            val d = AheadFilter.haversineMeters(pt, targetPt)
             if (d < bestDist) {
                 bestDist = d
                 nearestIdx = i
@@ -1334,7 +1584,10 @@ object NavigatorHolder {
         polyline: List<LatLngPoint>
     ): Double {
         if (polyline.isEmpty()) return Double.MAX_VALUE
-        if (polyline.size == 1) return AheadFilter.haversineMeters(point, polyline[0])
+        if (polyline.size == 1) {
+            val onlyPt = polyline.firstOrNull() ?: return Double.MAX_VALUE
+            return AheadFilter.haversineMeters(point, onlyPt)
+        }
 
         val metersPerDegLat = 111_320.0
         val metersPerDegLng = (111_320.0 * cos(Math.toRadians(point.lat))).coerceAtLeast(1.0)
@@ -1344,8 +1597,8 @@ object NavigatorHolder {
         var lngMarginDeg = Double.MAX_VALUE
 
         for (i in 0 until polyline.lastIndex) {
-            val a = polyline[i]
-            val b = polyline[i + 1]
+            val a = polyline.getOrNull(i) ?: continue
+            val b = polyline.getOrNull(i + 1) ?: continue
 
             if (minDist < Double.MAX_VALUE) {
                 val segMinLat = min(a.lat, b.lat)
@@ -1442,11 +1695,12 @@ object NavigatorHolder {
     }
 
     private fun downsamplePoints(points: List<LatLngPoint>, maxPoints: Int): List<LatLngPoint> {
-        if (points.size <= maxPoints) return points
+        if (points.size <= maxPoints || points.isEmpty()) return points
+        val fallbackPt = points.lastOrNull() ?: return emptyList()
         val step = (points.size - 1).toDouble() / (maxPoints - 1).toDouble()
         return List(maxPoints) { idx ->
             val targetIdx = (idx * step).roundToInt().coerceIn(0, points.lastIndex)
-            points[targetIdx]
+            points.getOrNull(targetIdx) ?: fallbackPt
         }
     }
 }

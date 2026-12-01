@@ -26,12 +26,15 @@ class RouteBreadcrumbRepository(
     companion object {
         const val RETENTION_MS: Long = 7L * 24L * 60L * 60L * 1_000L
         const val MIN_SEGMENT_METERS: Double = 25.0
-        const val MAX_GAP_DURATION_MS: Long = 120_000L
-        const val MAX_GAP_DISTANCE_METERS: Double = 2_414.016 // 1.5 miles
+        const val MAX_GAP_DURATION_MS: Long = 30_000L // 30-second time gap split threshold
+        const val MAX_GAP_DISTANCE_METERS: Double = 150.0 // 150-meter distance jump split threshold
+        const val MAX_VALID_ACCURACY_METERS: Float = 35f // 35-meter horizontal GNSS accuracy threshold
         const val MAX_SEGMENT_METERS: Double = MAX_GAP_DISTANCE_METERS
-        const val SUBDIVIDE_STEP_METERS: Double = 220.0
+        const val SUBDIVIDE_STEP_METERS: Double = 75.0
         const val MAX_STITCH_GAP_METERS: Double = 150.0
         const val MIN_RECORD_SPEED_MPH: Double = 5.0
+        const val DEFAULT_SIMPLIFY_TOLERANCE_METERS: Double = 5.5
+        const val ARCHIVED_SESSION_CUTOFF_AGE_MS: Long = 20L * 60L * 1_000L
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
         private const val MAX_RENDERED_SEGMENTS: Int = 900
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
@@ -58,13 +61,19 @@ class RouteBreadcrumbRepository(
 
         /**
          * Determines whether two consecutive points within a trip should be connected
-         * continuously ("connect the dots") or broken into a new polyline segment.
+         * continuously ("connect the dots") or broken into a discrete polyline segment.
+         * Splits whenever:
+         * - Trip session ID changes
+         * - Consecutive points exceed a 30-second time gap ([MAX_GAP_DURATION_MS])
+         * - Consecutive points exceed a 150-meter distance jump ([MAX_GAP_DISTANCE_METERS])
+         * - GNSS horizontal accuracy is worse than 35 meters ([MAX_VALID_ACCURACY_METERS])
          */
         fun shouldConnectGap(
             previousTripSessionId: String?,
             currentTripSessionId: String,
             elapsedMs: Long,
-            distanceMeters: Double
+            distanceMeters: Double,
+            horizontalAccuracyMeters: Float? = null
         ): Boolean {
             if (previousTripSessionId != null &&
                 previousTripSessionId.isNotBlank() &&
@@ -73,9 +82,87 @@ class RouteBreadcrumbRepository(
             ) {
                 return false
             }
+            if (horizontalAccuracyMeters != null &&
+                (!horizontalAccuracyMeters.isFinite() || horizontalAccuracyMeters > MAX_VALID_ACCURACY_METERS)
+            ) {
+                return false
+            }
             if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
             if (!distanceMeters.isFinite() || distanceMeters >= MAX_GAP_DISTANCE_METERS) return false
             return true
+        }
+
+        /**
+         * Ramer-Douglas-Peucker polyline simplification for archived 7-day breadcrumb chains
+         * older than the active driving session so a full 7-day history renders at 60 fps on SYNC 4A.
+         */
+        fun simplifyDouglasPeucker(
+            points: List<LatLngPoint>,
+            toleranceMeters: Double = DEFAULT_SIMPLIFY_TOLERANCE_METERS
+        ): List<LatLngPoint> {
+            if (points.size <= 2 || toleranceMeters <= 0.0) return points
+            val keep = BooleanArray(points.size)
+            keep[0] = true
+            keep[points.lastIndex] = true
+
+            val stack = ArrayDeque<IntRange>()
+            stack.addLast(0..points.lastIndex)
+
+            while (stack.isNotEmpty()) {
+                val range = stack.removeLast()
+                val startIdx = range.first
+                val endIdx = range.last
+                if (endIdx - startIdx <= 1) continue
+
+                val startPt = points[startIdx]
+                val endPt = points[endIdx]
+                var maxDist = -1.0
+                var splitIdx = -1
+
+                for (i in (startIdx + 1) until endIdx) {
+                    val d = perpendicularDistanceMeters(points[i], startPt, endPt)
+                    if (d > maxDist) {
+                        maxDist = d
+                        splitIdx = i
+                    }
+                }
+
+                if (maxDist > toleranceMeters && splitIdx > startIdx && splitIdx < endIdx) {
+                    keep[splitIdx] = true
+                    stack.addLast(startIdx..splitIdx)
+                    stack.addLast(splitIdx..endIdx)
+                }
+            }
+
+            val simplified = ArrayList<LatLngPoint>(points.size)
+            for (i in points.indices) {
+                if (keep[i]) simplified.add(points[i])
+            }
+            return if (simplified.size >= 2) simplified else listOf(points.first(), points.last())
+        }
+
+        internal fun perpendicularDistanceMeters(
+            point: LatLngPoint,
+            lineStart: LatLngPoint,
+            lineEnd: LatLngPoint
+        ): Double {
+            val midLatRad = Math.toRadians((lineStart.lat + lineEnd.lat) * 0.5)
+            val metersPerDegLat = 111_320.0
+            val metersPerDegLng = (111_320.0 * kotlin.math.cos(midLatRad)).coerceAtLeast(1.0)
+
+            val dx = (lineEnd.lng - lineStart.lng) * metersPerDegLng
+            val dy = (lineEnd.lat - lineStart.lat) * metersPerDegLat
+            val px = (point.lng - lineStart.lng) * metersPerDegLng
+            val py = (point.lat - lineStart.lat) * metersPerDegLat
+
+            val lenSq = dx * dx + dy * dy
+            if (lenSq <= 1e-6) {
+                return kotlin.math.hypot(px, py)
+            }
+            val t = ((px * dx + py * dy) / lenSq).coerceIn(0.0, 1.0)
+            val projX = t * dx
+            val projY = t * dy
+            return kotlin.math.hypot(px - projX, py - projY)
         }
 
         /**
@@ -155,7 +242,24 @@ class RouteBreadcrumbRepository(
         enableFreeDriveRoadSnap: Boolean = true,
         freeDriveSnapFn: ((List<TomTomRoadSnapper.RawGpsFix>) -> List<LatLngPoint>?)? = null
     ): Boolean = withContext(Dispatchers.IO) {
-        if (!isDeadReckoned && location.hasAccuracy() && location.accuracy > 55f) return@withContext false
+        // Never persist simulated loop or synthetic replay coordinates to the 7-day Room store.
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            resetAnchor()
+            return@withContext false
+        }
+        // Keep tunnel dead-reckoning strictly ephemeral: never persist dead-reckoned coordinates
+        // to the 7-day Room store, and break the anchor so recovery starts a fresh segment.
+        if (isDeadReckoned || location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+            resetAnchor()
+            return@withContext false
+        }
+        val accuracyMeters = if (location.hasAccuracy()) location.accuracy else null
+        if (accuracyMeters != null && (!accuracyMeters.isFinite() || accuracyMeters > MAX_VALID_ACCURACY_METERS)) {
+            resetAnchor()
+            return@withContext false
+        }
         if (speedMph < MIN_RECORD_SPEED_MPH) return@withContext false
 
         val current = LatLngPoint(location.latitude, location.longitude)
@@ -174,8 +278,8 @@ class RouteBreadcrumbRepository(
         val elapsedMs = (nowMs - prevTs).coerceAtLeast(0L)
         val distMeters = AheadFilter.haversineMeters(prev, current)
 
-        // Start a fresh polyline anchor across separate trips or gaps >= 120s / >= 1.5 miles
-        if (!shouldConnectGap(lastAnchorTripSessionId, tripSessionId, elapsedMs, distMeters)) {
+        // Start a fresh polyline anchor across separate trips or gaps >= 30s / >= 150m / accuracy > 35m
+        if (!shouldConnectGap(lastAnchorTripSessionId, tripSessionId, elapsedMs, distMeters, accuracyMeters)) {
             lastAnchor = current
             lastAnchorTimestampMs = nowMs
             lastAnchorTripSessionId = tripSessionId
