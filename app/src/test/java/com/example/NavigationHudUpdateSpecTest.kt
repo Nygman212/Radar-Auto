@@ -178,15 +178,14 @@ class NavigationHudUpdateSpecTest {
         val highStyle = badge.activeStyle
         assertEquals(92, badge.displayedScore)
 
+        assertEquals(255, lowStyle.fillAlpha)
+        assertEquals(255, midStyle.fillAlpha)
+        assertEquals(255, highStyle.fillAlpha)
         assertTrue(
-            "Fill opacity must intensify as risk climbs (${lowStyle.fillAlpha} < ${midStyle.fillAlpha} < ${highStyle.fillAlpha})",
-            lowStyle.fillAlpha < midStyle.fillAlpha && midStyle.fillAlpha < highStyle.fillAlpha
+            "Ring thickness must scale up with higher risk (${lowStyle.ringWidthDp} < ${midStyle.ringWidthDp} < ${highStyle.ringWidthDp})",
+            lowStyle.ringWidthDp < midStyle.ringWidthDp && midStyle.ringWidthDp < highStyle.ringWidthDp
         )
-        assertTrue(
-            "Ring thickness must scale up with higher risk",
-            lowStyle.ringWidthDp < highStyle.ringWidthDp
-        )
-        assertTrue("Fill hue/color must shift between low and critical risk", lowStyle.fillColor != highStyle.fillColor)
+        assertTrue("Fill hue/color must shift between low, mid, and critical risk", lowStyle.fillColor != midStyle.fillColor && midStyle.fillColor != highStyle.fillColor)
     }
 
     // ── 1.4: NY-Calibrated Traffic Status Box (0-3 Green, 4-10 Yellow, 11+ Red) ──
@@ -500,7 +499,7 @@ class NavigationHudUpdateSpecTest {
             isNight = true
         )
         assertEquals("HOTSPOT AHEAD", view.headerText)
-        assertEquals("2,450 ft", view.countdownText)
+        assertEquals("0.5 mi", view.countdownText)
         assertTrue(view.subtitleText.contains("Ka"))
         assertTrue(view.subtitleText.contains("LIE Eastbound"))
         assertTrue("Flashing animation should run while visible", view.isFlashingActive)

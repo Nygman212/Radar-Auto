@@ -183,13 +183,20 @@ object TelemetryGaugeBucketCodec {
         return obj.toString()
     }
 
+    private fun sanitizePersistedG(raw: Double): Double {
+        if (!raw.isFinite() || raw < TelemetryGaugeState.NEAR_ZERO_G_DEADBAND || raw > TelemetryGaugeState.MAX_PLAUSIBLE_G) {
+            return 0.0
+        }
+        return raw
+    }
+
     fun decode(raw: String?): TelemetryGaugeBucket {
         if (raw.isNullOrBlank()) return TelemetryGaugeBucket()
         return runCatching {
             val obj = JSONObject(raw)
-            val peakLat = obj.optDouble("peakLateralG", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-            val peakLeft = obj.optDouble("peakLeftG", peakLat).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-            val peakRight = obj.optDouble("peakRightG", peakLat).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val peakLat = sanitizePersistedG(obj.optDouble("peakLateralG", 0.0))
+            val peakLeft = sanitizePersistedG(obj.optDouble("peakLeftG", peakLat))
+            val peakRight = sanitizePersistedG(obj.optDouble("peakRightG", peakLat))
             val profile = buildList {
                 val arr = obj.optJSONArray("elevationProfileMeters")
                 if (arr != null) {
@@ -201,12 +208,12 @@ object TelemetryGaugeBucketCodec {
                 }
             }
             TelemetryGaugeBucket(
-                peakCombinedG = obj.optDouble("peakCombinedG", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                peakCombinedG = sanitizePersistedG(obj.optDouble("peakCombinedG", 0.0)),
                 peakLateralG = peakLat,
                 peakLeftG = peakLeft,
                 peakRightG = peakRight,
-                peakAccelG = obj.optDouble("peakAccelG", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
-                peakBrakeG = obj.optDouble("peakBrakeG", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                peakAccelG = sanitizePersistedG(obj.optDouble("peakAccelG", 0.0)),
+                peakBrakeG = sanitizePersistedG(obj.optDouble("peakBrakeG", 0.0)),
                 startAltitudeMeters = if (obj.has("startAltitudeMeters") && !obj.isNull("startAltitudeMeters")) {
                     obj.optDouble("startAltitudeMeters").takeIf { it.isFinite() }
                 } else {
@@ -288,9 +295,38 @@ data class TelemetryGaugeState(
         TelemetryTripMode.TRIP_2 -> trip2Bucket
     }
 
+    /**
+     * Resolves the sanitized effective combined G-force, guaranteeing `0.0` (`0.00G`) whenever
+     * longitudinal and lateral G are near zero (`< 0.015G`) or when any stale/gravity-leaked
+     * value (`> 2.5G`, e.g., `9.78G`) is encountered.
+     */
+    val sanitizedCombinedG: Double
+        get() {
+            val cleanLat = if (currentLateralG.isFinite() && abs(currentLateralG) in NEAR_ZERO_G_DEADBAND..MAX_PLAUSIBLE_G) {
+                currentLateralG
+            } else {
+                0.0
+            }
+            val cleanLong = if (currentLongitudinalG.isFinite() && abs(currentLongitudinalG) in NEAR_ZERO_G_DEADBAND..MAX_PLAUSIBLE_G) {
+                currentLongitudinalG
+            } else {
+                0.0
+            }
+            if (cleanLat == 0.0 && cleanLong == 0.0) {
+                return 0.0
+            }
+            val hypotG = kotlin.math.hypot(cleanLat, cleanLong)
+            val raw = if (currentCombinedG.isFinite() && currentCombinedG in NEAR_ZERO_G_DEADBAND..MAX_PLAUSIBLE_G) {
+                minOf(currentCombinedG, hypotG)
+            } else {
+                hypotG
+            }
+            return if (raw < NEAR_ZERO_G_DEADBAND || raw > MAX_PLAUSIBLE_G) 0.0 else raw
+        }
+
     fun formatPrimaryValue(useMetricUnits: Boolean): String = when (visibleGauge) {
         ActiveTelemetryGauge.G_FORCE -> {
-            String.format(Locale.US, "%.2fg", currentCombinedG.coerceIn(0.0, 9.99))
+            String.format(Locale.US, "%.2fG", sanitizedCombinedG)
         }
         ActiveTelemetryGauge.ALTIMETER -> {
             val altM = currentAltitudeMeters
@@ -324,7 +360,10 @@ data class TelemetryGaugeState(
         val bucket = activeBucket
         return when (visibleGauge) {
             ActiveTelemetryGauge.G_FORCE -> {
-                String.format(Locale.US, "PK %.2fg", bucket.peakCombinedG.coerceIn(0.0, 9.99))
+                val cleanPeak = bucket.peakCombinedG
+                    .takeIf { it.isFinite() && it in NEAR_ZERO_G_DEADBAND..MAX_PLAUSIBLE_G }
+                    ?: 0.0
+                String.format(Locale.US, "PK %.2fG", cleanPeak)
             }
             ActiveTelemetryGauge.ALTIMETER -> {
                 if (!isAltitudeLocked || currentAltitudeMeters == null) {
@@ -345,6 +384,8 @@ data class TelemetryGaugeState(
         const val MAX_COMET_TAIL_SECONDS: Float = 5.0f
         const val G_DIAL_BASE_MAX: Float = 1.0f
         const val G_DIAL_EXPANDED_MAX: Float = 1.5f
+        const val NEAR_ZERO_G_DEADBAND: Double = 0.015
+        const val MAX_PLAUSIBLE_G: Double = 2.5
         const val ALTIMETER_MIN_SPAN_FEET: Double = 100.0
         const val ALTIMETER_MIN_SPAN_METERS: Double = 30.0
     }

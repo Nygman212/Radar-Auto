@@ -63,7 +63,7 @@ class TelemetryGaugeTracker(
 
     // Gravity-vector leveling state (m/s² in device frame)
     private var gravX: Double = 0.0
-    private var gravY: Double = STANDARD_GRAVITY_MPS2
+    private var gravY: Double = 0.0
     private var gravZ: Double = 0.0
     private var hasGravityFix: Boolean = false
 
@@ -111,6 +111,11 @@ class TelemetryGaugeTracker(
     fun startSensors(context: Context) {
         appContext = context.applicationContext
         if (isRegistered || !state.slotMode.isEnabled || isSessionIdle) return
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         val mgr = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
         sensorManager = mgr
         linearAccelSensor = mgr.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
@@ -164,6 +169,14 @@ class TelemetryGaugeTracker(
             runCatching { sensorManager?.unregisterListener(this) }
             isRegistered = false
         }
+        hasGravityFix = false
+        gravX = 0.0
+        gravY = 0.0
+        gravZ = 0.0
+        filteredLatG = 0.0
+        filteredLongG = 0.0
+        filteredUncalLatG = 0.0
+        filteredUncalLongG = 0.0
         lastBaroIsaAltitudeMeters = null
         TelemetryRenderDataHub.clearLiveGForceMotion()
         val next = state.copy(
@@ -171,12 +184,38 @@ class TelemetryGaugeTracker(
             currentLateralG = 0.0,
             currentLongitudinalG = 0.0,
             currentCombinedG = 0.0,
+            hasGForceSignal = false,
             isSessionIdle = isSessionIdle
         )
         if (next != state) {
             state = next
             notifyListener(next)
         }
+    }
+
+    /**
+     * Clears live G-force motion buffers and resets filtered G accumulators cleanly on synthetic
+     * replay start, arrival hold, or session stop so stale hardware accelerometer readings can
+     * never bleed into idle `0.00G` states.
+     */
+    @Synchronized
+    fun clearLiveMotionState(): TelemetryGaugeState {
+        filteredLatG = 0.0
+        filteredLongG = 0.0
+        filteredUncalLatG = 0.0
+        filteredUncalLongG = 0.0
+        TelemetryRenderDataHub.clearLiveGForceMotion()
+        val next = state.copy(
+            currentLateralG = 0.0,
+            currentLongitudinalG = 0.0,
+            currentCombinedG = 0.0,
+            hasGForceSignal = false
+        )
+        if (next != state) {
+            state = next
+            notifyListener(next)
+        }
+        return state
     }
 
     /**
@@ -348,8 +387,9 @@ class TelemetryGaugeTracker(
 
     /**
      * Projects 3D linear acceleration `(ax, ay, az)` onto the gravity-leveled horizontal plane
-     * compensated for current display rotation (`Surface.ROTATION_0/90/180/270`), returning
-     * `(lateralG, longitudinalG)` in units of standard gravity.
+     * compensated for current display rotation (`Surface.ROTATION_0/90/180/270`), strictly
+     * subtracting any Earth gravity component and dividing `m/s²` by `9.80665f` before returning
+     * `(lateralG, longitudinalG)` in units of standard gravity (`G`).
      */
     internal fun projectGravityLeveledHorizontalG(
         axMps2: Double,
@@ -357,24 +397,46 @@ class TelemetryGaugeTracker(
         azMps2: Double,
         displayRotation: Int = resolveDisplayRotation()
     ): Pair<Double, Double> {
+        val gravityDivisor = STANDARD_GRAVITY_MPS2_F.toDouble()
         val gMag = sqrt(gravX * gravX + gravY * gravY + gravZ * gravZ)
         if (!hasGravityFix || gMag < 2.0) {
-            // Fallback before first gravity sample arrives
-            val (rx, ry) = remapScreenAxes(axMps2, ayMps2, displayRotation)
-            val rawLong = if (abs(ry) >= abs(azMps2)) ry else -azMps2
-            return (rx / STANDARD_GRAVITY_MPS2) to (rawLong / STANDARD_GRAVITY_MPS2)
+            // Fallback before first gravity sample arrives: if an un-subtracted Earth gravity
+            // vector (~9.78 - 9.81 m/s²) leaks along a vertical device axis while stationary,
+            // subtract gravity first so 9.78 m/s² never leaks into longitudinal/lateral G.
+            val vecMag = sqrt(axMps2 * axMps2 + ayMps2 * ayMps2 + azMps2 * azMps2)
+            val isUnleveledGravityLeak = vecMag in 9.2..10.4 &&
+                (abs(ayMps2) >= 9.0 || abs(azMps2) >= 9.0) &&
+                abs(axMps2) < 0.6
+            val cleanAx = if (isUnleveledGravityLeak) 0.0 else axMps2
+            val cleanAy = if (isUnleveledGravityLeak && abs(ayMps2) >= 9.0) {
+                ayMps2 - kotlin.math.sign(ayMps2) * gravityDivisor
+            } else {
+                ayMps2
+            }
+            val cleanAz = if (isUnleveledGravityLeak && abs(azMps2) >= 9.0) {
+                azMps2 - kotlin.math.sign(azMps2) * gravityDivisor
+            } else {
+                azMps2
+            }
+            val (rx, ry) = remapScreenAxes(cleanAx, cleanAy, displayRotation)
+            val rawLong = if (abs(ry) >= abs(cleanAz)) ry else -cleanAz
+            return (rx / gravityDivisor) to (rawLong / gravityDivisor)
         }
 
-        // Unit gravity vector pointing "down" in device coordinates
+        // Explicitly subtract any raw gravity vector if the incoming sample still includes (gravX, gravY, gravZ)
         val gx = gravX / gMag
         val gy = gravY / gMag
         val gz = gravZ / gMag
+        val rawDotG = axMps2 * gx + ayMps2 * gy + azMps2 * gz
+        val linAx = if (abs(rawDotG - gMag) < 1.5) axMps2 - gravX else axMps2
+        val linAy = if (abs(rawDotG - gMag) < 1.5) ayMps2 - gravY else ayMps2
+        val linAz = if (abs(rawDotG - gMag) < 1.5) azMps2 - gravZ else azMps2
 
         // Remove vertical (gravity-aligned) acceleration so road bumps/tilt don't bleed into horizontal G
-        val aDotG = axMps2 * gx + ayMps2 * gy + azMps2 * gz
-        val hx = axMps2 - aDotG * gx
-        val hy = ayMps2 - aDotG * gy
-        val hz = azMps2 - aDotG * gz
+        val aDotG = linAx * gx + linAy * gy + linAz * gz
+        val hx = linAx - aDotG * gx
+        val hy = linAy - aDotG * gy
+        val hz = linAz - aDotG * gz
 
         // Choose nominal screen-right vector based on display rotation (handles portrait, landscape, folded/unfolded)
         val (refRx, refRy, refRz) = when (displayRotation) {
@@ -410,8 +472,8 @@ class TelemetryGaugeTracker(
         val fy = gz * rx - gx * rz
         val fz = gx * ry - gy * rx
 
-        val latG = (hx * rx + hy * ry + hz * rz) / STANDARD_GRAVITY_MPS2
-        val longG = (hx * fx + hy * fy + hz * fz) / STANDARD_GRAVITY_MPS2
+        val latG = (hx * rx + hy * ry + hz * rz) / gravityDivisor
+        val longG = (hx * fx + hy * fy + hz * fz) / gravityDivisor
         return latG to longG
     }
 
@@ -785,7 +847,8 @@ class TelemetryGaugeTracker(
     }
 
     /**
-     * Schedules the strict 10-second `L` (Live) auto-clear countdown after a real trip end.
+     * Schedules the strict 10-second `L` (Live) auto-clear countdown after a real trip end,
+     * and immediately clears live G-force motion buffers so arrival hold starts at `0.00G`.
      * NEVER call this for temporary traffic stops (`speed == 0`).
      */
     @Synchronized
@@ -794,8 +857,16 @@ class TelemetryGaugeTracker(
         nowMs: Long = System.currentTimeMillis()
     ): TelemetryGaugeState {
         flushDownsampleWindowLocked(nowMs)
+        filteredLatG = 0.0
+        filteredLongG = 0.0
+        filteredUncalLatG = 0.0
+        filteredUncalLongG = 0.0
+        TelemetryRenderDataHub.clearLiveGForceMotion()
         val deadline = nowMs + TelemetryGaugeState.LIVE_AUTO_CLEAR_DELAY_MS
         val next = state.copy(
+            currentLateralG = 0.0,
+            currentLongitudinalG = 0.0,
+            currentCombinedG = 0.0,
             liveAutoClearDeadlineMs = deadline,
             liveAutoClearReason = reason
         )
@@ -903,6 +974,12 @@ class TelemetryGaugeTracker(
 
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
+        // Suppress live hardware sensor frames whenever synthetic replay or simulation loop is active
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         val nowMs = System.currentTimeMillis()
         when (event.sensor.type) {
             Sensor.TYPE_GRAVITY -> {
@@ -916,10 +993,17 @@ class TelemetryGaugeTracker(
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 if (event.values.size >= 3) {
+                    val ax = event.values[0].toDouble()
+                    val ay = event.values[1].toDouble()
+                    val az = event.values[2].toDouble()
+                    val mag = sqrt(ax * ax + ay * ay + az * az)
+                    if (!hasGravityFix && mag in 8.8..10.8) {
+                        onGravityVectorSample(ax, ay, az)
+                    }
                     onLinearAccelerationSample(
-                        axMps2 = event.values[0].toDouble(),
-                        ayMps2 = event.values[1].toDouble(),
-                        azMps2 = event.values[2].toDouble(),
+                        axMps2 = if (hasGravityFix && mag in 8.8..10.8) ax - gravX else ax,
+                        ayMps2 = if (hasGravityFix && mag in 8.8..10.8) ay - gravY else ay,
+                        azMps2 = if (hasGravityFix && mag in 8.8..10.8) az - gravZ else az,
                         nowMs = nowMs
                     )
                 }
@@ -960,18 +1044,25 @@ class TelemetryGaugeTracker(
         combinedG: Double,
         nowMs: Long
     ): TelemetryGaugeBucket {
-        val absLat = abs(lateralG)
-        val leftG = (-lateralG).coerceAtLeast(0.0)
-        val rightG = lateralG.coerceAtLeast(0.0)
-        val accelG = longitudinalG.coerceAtLeast(0.0)
-        val brakeG = (-longitudinalG).coerceAtLeast(0.0)
+        val cleanLat = if (lateralG.isFinite() && abs(lateralG) in G_NOISE_DEADBAND..MAX_VALID_G) lateralG else 0.0
+        val cleanLong = if (longitudinalG.isFinite() && abs(longitudinalG) in G_NOISE_DEADBAND..MAX_VALID_G) longitudinalG else 0.0
+        val cleanCombined = if (combinedG.isFinite() && combinedG in G_NOISE_DEADBAND..MAX_VALID_G) {
+            combinedG
+        } else {
+            hypot(cleanLat, cleanLong).let { if (it in G_NOISE_DEADBAND..MAX_VALID_G) it else 0.0 }
+        }
+        val absLat = abs(cleanLat)
+        val leftG = (-cleanLat).coerceAtLeast(0.0)
+        val rightG = cleanLat.coerceAtLeast(0.0)
+        val accelG = cleanLong.coerceAtLeast(0.0)
+        val brakeG = (-cleanLong).coerceAtLeast(0.0)
         return bucket.copy(
-            peakCombinedG = max(bucket.peakCombinedG, combinedG),
-            peakLateralG = max(bucket.peakLateralG, absLat),
-            peakLeftG = max(bucket.peakLeftG, leftG),
-            peakRightG = max(bucket.peakRightG, rightG),
-            peakAccelG = max(bucket.peakAccelG, accelG),
-            peakBrakeG = max(bucket.peakBrakeG, brakeG),
+            peakCombinedG = max(bucket.peakCombinedG.takeIf { it <= MAX_VALID_G } ?: 0.0, cleanCombined),
+            peakLateralG = max(bucket.peakLateralG.takeIf { it <= MAX_VALID_G } ?: 0.0, absLat),
+            peakLeftG = max(bucket.peakLeftG.takeIf { it <= MAX_VALID_G } ?: 0.0, leftG),
+            peakRightG = max(bucket.peakRightG.takeIf { it <= MAX_VALID_G } ?: 0.0, rightG),
+            peakAccelG = max(bucket.peakAccelG.takeIf { it <= MAX_VALID_G } ?: 0.0, accelG),
+            peakBrakeG = max(bucket.peakBrakeG.takeIf { it <= MAX_VALID_G } ?: 0.0, brakeG),
             gSampleCount = bucket.gSampleCount + 1,
             lastUpdatedMs = nowMs
         )
@@ -1118,11 +1209,12 @@ class TelemetryGaugeTracker(
         const val IDLE_UNREGISTER_DELAY_MS: Long = 60_000L
         const val PARKED_CALIBRATION_MAX_MPH: Double = 2.0
         const val IDLE_MOVING_THRESHOLD_MPH: Double = 1.5
+        const val STANDARD_GRAVITY_MPS2_F: Float = 9.80665f
         const val STANDARD_GRAVITY_MPS2: Double = 9.80665
         const val GRAVITY_LOW_PASS_ALPHA: Double = 0.08
         const val G_LOW_PASS_ALPHA: Double = 0.22
-        const val G_NOISE_DEADBAND: Double = 0.015
-        const val MAX_VALID_G: Double = 4.0
+        const val G_NOISE_DEADBAND: Double = 0.03
+        const val MAX_VALID_G: Double = 2.5
 
         // Altimeter fusion & spike gate constants
         const val GPS_ALTITUDE_LOCK_ACCURACY_METERS: Float = 15.0f

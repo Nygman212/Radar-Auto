@@ -244,10 +244,14 @@ class RadarForegroundService : Service() {
     }
     private val telemetryGaugeTracker = TelemetryGaugeTracker(
         onStateChanged = { snapshot ->
-            RadarAppState.updateTelemetryGaugeState(snapshot)
+            if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+                RadarAppState.updateTelemetryGaugeState(snapshot)
+            }
         },
         onDownsampledSample = { sample ->
-            telemetryLogRepository.enqueueSample(sample)
+            if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+                telemetryLogRepository.enqueueSample(sample)
+            }
         }
     )
     private val ambientWeatherRepository = AmbientWeatherRepository()
@@ -485,6 +489,16 @@ class RadarForegroundService : Service() {
     }
 
     private fun evaluateTelemetrySensorLifecycle(nowMs: Long = System.currentTimeMillis()) {
+        if (RadarAppState.isSimulationLoopActive.value || SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+            if (telemetryGaugeTracker.isSensorRegistered() ||
+                telemetryGaugeTracker.snapshot().sensorsActive ||
+                telemetryGaugeTracker.snapshot().currentCombinedG != 0.0
+            ) {
+                telemetryGaugeTracker.stopSensors()
+                telemetryGaugeTracker.clearLiveMotionState()
+            }
+            return
+        }
         val isDrivingSessionActive = RadarAppState.carSessionActive.value ||
             RadarAppState.connectedVehicleIdentity.value != null ||
             RadarAppState.activeDestination.value != null
@@ -530,11 +544,13 @@ class RadarForegroundService : Service() {
                 delay(1_000L)
                 val nowMs = System.currentTimeMillis()
                 evaluateTelemetrySensorLifecycle(nowMs)
-                telemetryGaugeTracker.tickAutoClear(nowMs)
-                telemetryGaugeTracker.consumeBucketsToPersist(force = false, nowMs = nowMs)?.let { (t1, t2) ->
-                    telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
-                    launch(Dispatchers.IO) {
-                        runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+                if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+                    telemetryGaugeTracker.tickAutoClear(nowMs)
+                    telemetryGaugeTracker.consumeBucketsToPersist(force = false, nowMs = nowMs)?.let { (t1, t2) ->
+                        telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
+                        launch(Dispatchers.IO) {
+                            runCatching { settingsStore.savePersistedTelemetryBuckets(t1, t2) }
+                        }
                     }
                 }
             }
@@ -545,6 +561,38 @@ class RadarForegroundService : Service() {
         serviceScope.launch {
             RadarAppState.navStepPreview.collect { step ->
                 notificationHelper.updateNavigationNotification(step)
+            }
+        }
+        serviceScope.launch {
+            var prevSimActive = RadarAppState.isSimulationLoopActive.value
+            RadarAppState.isSimulationLoopActive.collect { simActive ->
+                if (simActive) {
+                    telemetryGaugeTracker.stopSensors()
+                    telemetryGaugeTracker.clearLiveMotionState()
+                    com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                } else if (prevSimActive) {
+                    telemetryGaugeTracker.clearLiveMotionState()
+                    com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                    RadarAppState.updateTelemetryGaugeState(telemetryGaugeTracker.snapshot())
+                    evaluateTelemetrySensorLifecycle()
+                }
+                prevSimActive = simActive
+            }
+        }
+        serviceScope.launch {
+            var prevReplayRunning = SelfModeDriveReplayEngine.isRunning.value
+            SelfModeDriveReplayEngine.isRunning.collect { replayRunning ->
+                if (replayRunning) {
+                    telemetryGaugeTracker.stopSensors()
+                    telemetryGaugeTracker.clearLiveMotionState()
+                    com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                } else if (prevReplayRunning) {
+                    telemetryGaugeTracker.clearLiveMotionState()
+                    com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                    RadarAppState.updateTelemetryGaugeState(telemetryGaugeTracker.snapshot())
+                    evaluateTelemetrySensorLifecycle()
+                }
+                prevReplayRunning = replayRunning
             }
         }
         serviceScope.launch {
@@ -627,6 +675,7 @@ class RadarForegroundService : Service() {
         }
         serviceScope.launch {
             RadarAppState.carHardwareSpeedMps.collect { speedMps ->
+                if (isSimulationIsolationActive()) return@collect
                 if (speedMps != null) {
                     deadReckoningEngine.onCarHardwareSpeed(speedMps)
                 }
@@ -634,6 +683,7 @@ class RadarForegroundService : Service() {
         }
         serviceScope.launch {
             RadarAppState.unidenConnectionState.collect { state ->
+                if (isSimulationIsolationActive()) return@collect
                 if (state is UnidenConnectionState.Disconnected) {
                     speedSourceArbitrator.clearR8Telemetry()
                     val resolved = speedSourceArbitrator.resolve(r8Connected = false)
@@ -823,7 +873,11 @@ class RadarForegroundService : Service() {
                     runCatching { recentDestinationsStore.saveDestination(command.destination) }
                 }
             }
-            RadarCommand.StopGuidance -> NavigatorHolder.stopGuidance()
+            RadarCommand.StopGuidance -> {
+                telemetryGaugeTracker.clearLiveMotionState()
+                com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                NavigatorHolder.stopGuidance()
+            }
             RadarCommand.DetourRoute -> NavigatorHolder.requestDetourRoute()
             is RadarCommand.SelectRouteAlternative -> {
                 NavigatorHolder.selectRouteAlternative(command.index)
@@ -831,7 +885,12 @@ class RadarForegroundService : Service() {
             is RadarCommand.AcceptFasterRoute -> {
                 NavigatorHolder.acceptFasterRouteOffer(command.offer)
             }
-            RadarCommand.AutoDriveSimulation -> NavigatorHolder.enableAutoDriveSimulation()
+            RadarCommand.AutoDriveSimulation -> {
+                telemetryGaugeTracker.stopSensors()
+                telemetryGaugeTracker.clearLiveMotionState()
+                com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                NavigatorHolder.enableAutoDriveSimulation()
+            }
             is RadarCommand.RefreshFavoriteEtas -> {
                 pollingCoordinator.refreshFavoriteEtasIfNeeded(force = command.force)
             }
@@ -1041,7 +1100,11 @@ class RadarForegroundService : Service() {
                 )
             }
             is RadarCommand.NotifyTelemetryTripEnded -> {
-                telemetryGaugeTracker.onTripEnded(command.reason)
+                com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
+                val endedState = telemetryGaugeTracker.onTripEnded(command.reason)
+                if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+                    RadarAppState.updateTelemetryGaugeState(endedState)
+                }
                 telemetryGaugeTracker.consumeBucketsToPersist(force = true)?.let { (t1, t2) ->
                     telemetryLogRepository.enqueueTripPeakMetadata(t1, t2)
                     serviceScope.launch(Dispatchers.IO) {
@@ -1106,12 +1169,17 @@ class RadarForegroundService : Service() {
         stopSelf()
     }
 
+    private fun isSimulationIsolationActive(): Boolean =
+        RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isRunning.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+
     private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val enrichedLocation = enrichLocationSpeed(location)
         if (!fromSimulation) {
             SelfModeDriveReplayEngine.onLiveDeviceGnssLocation(enrichedLocation)
-            if (SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
+            if (isSimulationIsolationActive()) {
                 return
             }
         }
@@ -1349,9 +1417,7 @@ class RadarForegroundService : Service() {
         gpsWatchdogJob = serviceScope.launch {
             while (isActive) {
                 delay(2_000L)
-                if (RadarAppState.isSimulationLoopActive.value ||
-                    SelfModeDriveReplayEngine.isSyntheticReplayActive()
-                ) {
+                if (isSimulationIsolationActive()) {
                     continue
                 }
                 val nowMs = System.currentTimeMillis()
@@ -1369,6 +1435,9 @@ class RadarForegroundService : Service() {
         deadReckoningJob = serviceScope.launch {
             while (isActive) {
                 delay(TunnelDeadReckoningEngine.TICK_INTERVAL_MS)
+                if (isSimulationIsolationActive()) {
+                    continue
+                }
                 val nowMs = System.currentTimeMillis()
                 val routePts = RadarAppState.routePoints.value
                 val lastLoc = RadarAppState.currentLocation.value
@@ -1437,6 +1506,7 @@ class RadarForegroundService : Service() {
         if (drReconcileJob?.isActive == true) return
         drReconcileJob = serviceScope.launch {
             while (isActive && deadReckoningEngine.isReconciling()) {
+                if (isSimulationIsolationActive()) break
                 val frame = deadReckoningEngine.sampleReconciliation(System.currentTimeMillis()) ?: break
                 RadarAppState.updateDeadReckoningState(frame.state)
                 RadarAppState.updateLocation(frame.location)
@@ -1479,6 +1549,7 @@ class RadarForegroundService : Service() {
     }
 
     private fun handleR8SpeedTelemetry(r8SpeedMph: Double?, r8SpeedLimitMph: Int?) {
+        if (isSimulationIsolationActive()) return
         val nowMs = System.currentTimeMillis()
         speedSourceArbitrator.onR8Telemetry(r8SpeedMph, r8SpeedLimitMph, nowMs)
         val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
@@ -1517,6 +1588,7 @@ class RadarForegroundService : Service() {
     }
 
     private fun handleTomTomRoadLimitResolved(resolved: ResolvedRoadLimit) {
+        if (isSimulationIsolationActive()) return
         val nowMs = System.currentTimeMillis()
         speedSourceArbitrator.onTomTomSpeedLimit(resolved.limitMph)
         val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected

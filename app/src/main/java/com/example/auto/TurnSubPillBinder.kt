@@ -1,0 +1,1325 @@
+package com.example.auto
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.example.service.AddressDisplayFormatter
+import com.example.service.DrivingEnvironmentMode
+import com.example.state.ActiveNavigationState
+import com.example.state.AmbientWeatherSnapshot
+import com.example.state.DriverMode
+import com.example.state.DriverModeSilo
+import com.example.state.ManeuverDirection
+import com.example.state.NavStepPreview
+import com.example.state.NextNavStepPreview
+import com.example.state.OpenRoutePlan
+import com.example.state.OpenRouteStep
+import com.example.state.RadarHudSettings
+import com.example.state.legDistanceMeters
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Shared fixed-distance formatting, concise action badge labels, and Free-Drive telemetry
+ * formatters used by [TurnManeuverHudView], [CascadingTurnPreviewEvaluator], and the
+ * `NEXT` / `THEN` / Waze hazard sub-pill stack.
+ */
+internal object TurnSubPillBinder {
+    private const val METERS_PER_MILE = 1609.344
+    private const val METERS_PER_KM = 1000.0
+    private const val METRIC_METERS_SWITCH_THRESHOLD = 300
+    private const val FEET_PER_METER = 3.2808399
+
+    fun conciseActionBadgeLabel(direction: ManeuverDirection): String = when (direction) {
+        ManeuverDirection.LEFT -> "LEFT"
+        ManeuverDirection.RIGHT -> "RIGHT"
+        ManeuverDirection.SLIGHT_LEFT -> "SLIGHT L"
+        ManeuverDirection.SLIGHT_RIGHT -> "SLIGHT R"
+        ManeuverDirection.SHARP_LEFT -> "SHARP L"
+        ManeuverDirection.SHARP_RIGHT -> "SHARP R"
+        ManeuverDirection.U_TURN -> "U-TURN"
+        ManeuverDirection.RAMP_LEFT -> "EXIT L"
+        ManeuverDirection.RAMP_RIGHT -> "EXIT R"
+        ManeuverDirection.FORK_LEFT -> "KEEP L"
+        ManeuverDirection.FORK_RIGHT -> "KEEP R"
+        ManeuverDirection.MERGE_LEFT -> "MERGE L"
+        ManeuverDirection.MERGE_RIGHT -> "MERGE R"
+        ManeuverDirection.MERGE -> "MERGE"
+        ManeuverDirection.ROUNDABOUT -> "RNDABOUT"
+        ManeuverDirection.ARRIVE -> "ARRIVE"
+        ManeuverDirection.DEPART -> "DEPART"
+        ManeuverDirection.STRAIGHT -> "STRAIGHT"
+    }
+
+    fun normalizeConciseActionLabel(rawLabel: String): String {
+        return when (val upper = rawLabel.trim().uppercase(Locale.US)) {
+            "TURN LEFT" -> "LEFT"
+            "TURN RIGHT" -> "RIGHT"
+            "BEAR LEFT", "SLIGHT LEFT" -> "SLIGHT L"
+            "BEAR RIGHT", "SLIGHT RIGHT" -> "SLIGHT R"
+            "SHARP LEFT" -> "SHARP L"
+            "SHARP RIGHT" -> "SHARP R"
+            "EXIT LEFT" -> "EXIT L"
+            "EXIT RIGHT" -> "EXIT R"
+            "KEEP LEFT" -> "KEEP L"
+            "KEEP RIGHT" -> "KEEP R"
+            "MERGE LEFT" -> "MERGE L"
+            "MERGE RIGHT" -> "MERGE R"
+            "ROUNDABOUT" -> "RNDABOUT"
+            else -> upper
+        }
+    }
+
+    fun formatCountdownDistance(distanceMeters: Int, useMetricUnits: Boolean = false): String {
+        val meters = distanceMeters.coerceAtLeast(0)
+        if (useMetricUnits) {
+            return if (meters >= METRIC_METERS_SWITCH_THRESHOLD) {
+                val km = meters / METERS_PER_KM
+                String.format(Locale.US, "%.1f km", km)
+            } else {
+                when {
+                    meters < 12 -> "NOW"
+                    meters < 50 -> "${((meters + 2) / 5) * 5} m"
+                    meters < 150 -> "${((meters + 5) / 10) * 10} m"
+                    else -> "${((meters + 12) / 25) * 25} m"
+                }
+            }
+        }
+        val rawFeet = (meters * FEET_PER_METER).roundToInt()
+        return if (rawFeet >= 1_000) {
+            val miles = meters / METERS_PER_MILE
+            String.format(Locale.US, "%.1f mi", miles.coerceAtLeast(0.1))
+        } else {
+            when {
+                rawFeet < 40 -> "NOW"
+                rawFeet < 150 -> "${((rawFeet + 5) / 10) * 10} ft"
+                rawFeet < 500 -> "${((rawFeet + 12) / 25) * 25} ft"
+                else -> "${((rawFeet + 25) / 50) * 50} ft"
+            }
+        }
+    }
+
+    fun formatRemainingTripDistance(remainingMeters: Int, useMetricUnits: Boolean = false): String {
+        if (remainingMeters <= 0) return ""
+        if (useMetricUnits) {
+            return if (remainingMeters < METRIC_METERS_SWITCH_THRESHOLD) {
+                formatCountdownDistance(remainingMeters, useMetricUnits = true)
+            } else {
+                val km = remainingMeters / METERS_PER_KM
+                if (km >= 100.0) {
+                    String.format(Locale.US, "%.0f km", km)
+                } else {
+                    String.format(Locale.US, "%.1f km", km)
+                }
+            }
+        }
+        val rawFeet = (remainingMeters * FEET_PER_METER).roundToInt()
+        return if (rawFeet < 1_000) {
+            formatCountdownDistance(remainingMeters, useMetricUnits = false)
+        } else {
+            val miles = remainingMeters / METERS_PER_MILE
+            if (miles >= 100.0) {
+                String.format(Locale.US, "%.0f mi", miles)
+            } else {
+                String.format(Locale.US, "%.1f mi", miles.coerceAtLeast(0.1))
+            }
+        }
+    }
+
+    fun formatFreeDriveAltitude(
+        altitudeMeters: Double?,
+        gpsAccuracyMeters: Float?,
+        useMetricUnits: Boolean = false
+    ): String {
+        val accuracyLocked = gpsAccuracyMeters != null &&
+            gpsAccuracyMeters.isFinite() &&
+            gpsAccuracyMeters > 0f &&
+            gpsAccuracyMeters < TurnManeuverHudView.HDOP_ALTITUDE_GATE_MAX_ACCURACY_METERS
+        if (!accuracyLocked || altitudeMeters == null || !altitudeMeters.isFinite()) {
+            return "ALT --"
+        }
+        return if (useMetricUnits) {
+            "ALT ${altitudeMeters.roundToInt()} m"
+        } else {
+            "ALT ${(altitudeMeters * FEET_PER_METER).roundToInt()} ft"
+        }
+    }
+
+    fun formatFreeDriveAmbientTemp(
+        ambientWeather: AmbientWeatherSnapshot?,
+        useMetricUnits: Boolean = false
+    ): String {
+        if (ambientWeather == null || !ambientWeather.temperatureF.isFinite()) return ""
+        return if (useMetricUnits) {
+            val c = ((ambientWeather.temperatureF - 32.0) * 5.0 / 9.0).roundToInt()
+            "${c}°C"
+        } else {
+            "${ambientWeather.temperatureF.roundToInt()}°F"
+        }
+    }
+}
+
+/**
+ * Mode for the compact secondary turn preview pills (`NEXT` for `activeStepIndex + 1`,
+ * `THEN` for `activeStepIndex + 2`) rendered directly beneath the top-left primary turn card.
+ */
+enum class SecondaryTurnPillMode(
+    val badgeLabel: String,
+    val borderColorArgb: Int,
+    val badgeBackgroundArgb: Int
+) {
+    /**
+     * Immediate subsequent maneuver (`activeStepIndex + 1`) or pre-gate lookahead preview.
+     */
+    NEXT(
+        badgeLabel = "NEXT",
+        borderColorArgb = Color.rgb(56, 189, 248), // #38BDF8
+        badgeBackgroundArgb = Color.rgb(2, 132, 199)
+    ),
+
+    /**
+     * Second subsequent maneuver (`activeStepIndex + 2`) or compound-turn cascade preview.
+     */
+    THEN(
+        badgeLabel = "THEN",
+        borderColorArgb = Color.rgb(71, 85, 105), // #475569
+        badgeBackgroundArgb = Color.rgb(51, 65, 85)
+    )
+}
+
+/**
+ * Cascading visibility stage for the top-left Android Auto navigation stack.
+ */
+enum class CascadingTurnHudStage {
+    /** Stage 0: Far cruise (> pre-gate lookahead) or no active route. */
+    STAGE_0_HIDDEN,
+
+    /** Stage 1: Within pre-gate lookahead window but outside primary gate. */
+    STAGE_1_PRE_GATE_NEXT,
+
+    /** Stage 2A: Primary Turn Card active without secondary pill. */
+    STAGE_2_PRIMARY_ONLY,
+
+    /** Stage 2B: Primary Turn Card active with secondary `THEN` (or `NEXT` + `THEN`) sub-pills. */
+    STAGE_2_PRIMARY_WITH_THEN
+}
+
+/**
+ * Immutable UI state for a compact secondary turn preview pill (`NEXT` or `THEN`).
+ * Strictly decoupled from Waze IPC hazards so only route steps populate `NEXT` and `THEN`.
+ */
+data class SecondaryTurnPillState(
+    val mode: SecondaryTurnPillMode,
+    val badgeLabel: String = mode.badgeLabel,
+    val maneuverDirection: ManeuverDirection,
+    val distanceText: String,
+    val distanceMeters: Int,
+    val roadOrExitText: String,
+    val exitNumber: String? = null,
+    val isHighwayContext: Boolean = false
+)
+
+/**
+ * Deterministic cascading evaluation result for the top-left Android Auto turn stack.
+ */
+data class CascadingTurnHudDecision(
+    val stage: CascadingTurnHudStage,
+    val showPrimaryBanner: Boolean,
+    val secondaryPill: SecondaryTurnPillState?,
+    val isHighwayContext: Boolean,
+    val primaryGateMeters: Int,
+    val preGateLookaheadMeters: Int,
+    val compoundGapMeters: Int,
+    val nextPill: SecondaryTurnPillState? = secondaryPill,
+    val thenPill: SecondaryTurnPillState? = null
+) {
+    val showSecondaryPill: Boolean get() = secondaryPill != null || nextPill != null || thenPill != null
+    val isAnyBoxVisible: Boolean get() = showPrimaryBanner || showSecondaryPill
+}
+
+/**
+ * Pure, deterministic evaluator for the top-left Android Auto turn stack.
+ */
+object CascadingTurnPreviewEvaluator {
+    private const val METERS_PER_MILE = 1609.344
+    private const val FEET_PER_METER = 3.2808399
+    private const val METERS_PER_KM = 1000.0
+    private const val METRIC_METERS_SWITCH_THRESHOLD = 300
+
+    fun isHighwayManeuverContext(
+        step: NavStepPreview,
+        drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY
+    ): Boolean {
+        if (step.isHighwayRoad) return true
+        if (drivingEnvironmentMode == DrivingEnvironmentMode.HIGHWAY) return true
+        if (!step.exitNumber.isNullOrBlank()) return true
+        return when (step.maneuverDirection) {
+            ManeuverDirection.RAMP_LEFT,
+            ManeuverDirection.RAMP_RIGHT,
+            ManeuverDirection.MERGE,
+            ManeuverDirection.MERGE_LEFT,
+            ManeuverDirection.MERGE_RIGHT -> true
+            else -> false
+        }
+    }
+
+    fun formatGapDistance(distanceMeters: Int, useMetricUnits: Boolean = false): String {
+        val meters = distanceMeters.coerceAtLeast(0)
+        if (useMetricUnits) {
+            return if (meters >= METRIC_METERS_SWITCH_THRESHOLD) {
+                val km = meters / METERS_PER_KM
+                String.format(Locale.US, "in %.1f km", km)
+            } else {
+                val roundedMeters = when {
+                    meters < 20 -> maxOf(10, ((meters + 5) / 10) * 10)
+                    meters < 100 -> ((meters + 5) / 10) * 10
+                    else -> ((meters + 12) / 25) * 25
+                }
+                "in $roundedMeters m"
+            }
+        }
+        return if (meters >= TurnManeuverHudView.FEET_SWITCH_THRESHOLD_METERS) {
+            val miles = meters / METERS_PER_MILE
+            String.format(Locale.US, "in %.1f mi", miles)
+        } else {
+            val rawFeet = (meters * FEET_PER_METER).roundToInt()
+            val roundedFeet = when {
+                rawFeet < 40 -> maxOf(10, ((rawFeet + 5) / 10) * 10)
+                rawFeet < 150 -> ((rawFeet + 5) / 10) * 10
+                rawFeet < 500 -> ((rawFeet + 12) / 25) * 25
+                else -> ((rawFeet + 25) / 50) * 50
+            }
+            "in $roundedFeet ft"
+        }
+    }
+
+    fun formatSecondaryTargetText(
+        roadName: String,
+        instruction: String,
+        exitNumber: String?,
+        maneuverDirection: ManeuverDirection
+    ): String {
+        val cleanExit = exitNumber?.trim()?.takeIf { it.isNotBlank() }
+        val rawRoad = roadName.trim().ifBlank { instruction.trim() }
+        val normalizedRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
+        val cleanRoad = TurnManeuverHudView.deduplicateRoadDisplay(normalizedRoad)
+        return when {
+            cleanRoad.isNotBlank() -> cleanRoad
+            cleanExit != null -> "Exit ${cleanExit.uppercase(Locale.US)}"
+            else -> TurnManeuverHudView.conciseActionBadgeLabel(maneuverDirection)
+        }
+    }
+
+    /**
+     * Builds a dedicated `NEXT` (`activeStepIndex + 1`) or `THEN` (`activeStepIndex + 2`) sub-pill
+     * state strictly from an immutable [OpenRouteStep] and its fixed route leg length
+     * (`step.legDistanceMeters` or [fixedLegDistanceMetersOverride]), completely isolated from
+     * live GPS-to-vertex straight-line jitter and Waze IPC hazards.
+     */
+    fun buildSubPillFromRouteStep(
+        step: OpenRouteStep?,
+        mode: SecondaryTurnPillMode,
+        useMetricUnits: Boolean = false,
+        fixedLegDistanceMetersOverride: Int? = null
+    ): SecondaryTurnPillState? {
+        if (step == null) return null
+        val cleanExit = step.exitNumber?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedFixedLegMeters = (fixedLegDistanceMetersOverride?.takeIf { it > 0 }
+            ?: step.legDistanceMeters).coerceAtLeast(0)
+        val hasRoadOrInstruction =
+            step.roadName.isNotBlank() || step.instruction.isNotBlank() || cleanExit != null
+        if (!hasRoadOrInstruction && resolvedFixedLegMeters <= 0) return null
+        return SecondaryTurnPillState(
+            mode = mode,
+            badgeLabel = mode.badgeLabel,
+            maneuverDirection = step.maneuverDirection,
+            distanceText = TurnManeuverHudView.formatCountdownDistance(resolvedFixedLegMeters, useMetricUnits),
+            distanceMeters = resolvedFixedLegMeters,
+            roadOrExitText = formatSecondaryTargetText(
+                roadName = step.roadName,
+                instruction = step.instruction,
+                exitNumber = cleanExit,
+                maneuverDirection = step.maneuverDirection
+            ),
+            exitNumber = cleanExit,
+            isHighwayContext = step.isHighwayApproach
+        )
+    }
+
+    fun resolveNextStep(
+        step: NavStepPreview,
+        activeRoutePlan: OpenRoutePlan? = null,
+        activeRouteStepIndex: Int = 0
+    ): NextNavStepPreview? {
+        val direct = step.nextStep
+        if (direct != null &&
+            (direct.roadName.isNotBlank() ||
+                direct.instruction.isNotBlank() ||
+                !direct.exitNumber.isNullOrBlank())
+        ) {
+            return direct
+        }
+        val steps = activeRoutePlan?.steps ?: return null
+        val primaryStep = steps.getOrNull(activeRouteStepIndex)
+        val fallbackStep = steps.getOrNull(activeRouteStepIndex + 1)
+            ?.takeIf { it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) }
+            ?: return null
+        if (fallbackStep.roadName.isBlank() &&
+            fallbackStep.instruction.isBlank() &&
+            fallbackStep.exitNumber.isNullOrBlank()
+        ) {
+            return null
+        }
+        val fixedLegMeters = ActiveNavigationState.resolveFixedLegDistanceMeters(
+            steps = steps,
+            stepIndex = activeRouteStepIndex + 1
+        )
+        return NextNavStepPreview(
+            instruction = fallbackStep.instruction,
+            roadName = fallbackStep.roadName,
+            distanceMeters = fixedLegMeters,
+            maneuverDirection = fallbackStep.maneuverDirection,
+            exitNumber = fallbackStep.exitNumber
+        )
+    }
+
+    fun evaluate(
+        step: NavStepPreview?,
+        hasActiveRoute: Boolean = step != null,
+        drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+        driverMode: DriverMode = DriverMode.STANDARD,
+        settings: RadarHudSettings = RadarHudSettings(),
+        highwayPrimaryGateMiles: Float = settings.tbtHighwayAdvanceMiles,
+        cityPrimaryGateFeet: Int = settings.tbtSurfaceAdvanceFeet,
+        activeRoutePlan: OpenRoutePlan? = null,
+        activeRouteStepIndex: Int = 0
+    ): CascadingTurnHudDecision {
+        val tolerances = DriverModeSilo.resolveEffectiveTurnPreviewTolerances(
+            mode = driverMode,
+            settings = settings
+        )
+        val isHighway = if (step != null) {
+            isHighwayManeuverContext(step, drivingEnvironmentMode)
+        } else {
+            drivingEnvironmentMode == DrivingEnvironmentMode.HIGHWAY
+        }
+        val primaryGateMeters = TurnManeuverHudView.laneGuidanceThresholdMeters(
+            isHighwayRoad = isHighway,
+            highwayAdvanceMiles = highwayPrimaryGateMiles,
+            surfaceAdvanceFeet = cityPrimaryGateFeet
+        )
+        val preGateLookaheadMiles = if (isHighway) {
+            tolerances.highwayPreGateLookaheadMiles
+        } else {
+            tolerances.cityPreGateLookaheadMiles
+        }
+        val preGateLookaheadMeters = (preGateLookaheadMiles * METERS_PER_MILE)
+            .roundToInt()
+            .coerceAtLeast(primaryGateMeters)
+        val compoundGapMiles = if (isHighway) {
+            tolerances.highwayCompoundTurnGapMiles
+        } else {
+            tolerances.cityCompoundTurnGapMiles
+        }
+        val compoundGapMeters = (compoundGapMiles * METERS_PER_MILE)
+            .roundToInt()
+            .coerceAtLeast(1)
+
+        if (!hasActiveRoute || step == null) {
+            return CascadingTurnHudDecision(
+                stage = CascadingTurnHudStage.STAGE_0_HIDDEN,
+                showPrimaryBanner = false,
+                secondaryPill = null,
+                isHighwayContext = isHighway,
+                primaryGateMeters = primaryGateMeters,
+                preGateLookaheadMeters = preGateLookaheadMeters,
+                compoundGapMeters = compoundGapMeters
+            )
+        }
+
+        if (step.isRecalculating) {
+            return CascadingTurnHudDecision(
+                stage = CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY,
+                showPrimaryBanner = true,
+                secondaryPill = null,
+                isHighwayContext = isHighway,
+                primaryGateMeters = primaryGateMeters,
+                preGateLookaheadMeters = preGateLookaheadMeters,
+                compoundGapMeters = compoundGapMeters
+            )
+        }
+
+        val distanceMeters = step.distanceMeters.coerceAtLeast(0)
+
+        if (distanceMeters > preGateLookaheadMeters) {
+            return CascadingTurnHudDecision(
+                stage = CascadingTurnHudStage.STAGE_0_HIDDEN,
+                showPrimaryBanner = false,
+                secondaryPill = null,
+                isHighwayContext = isHighway,
+                primaryGateMeters = primaryGateMeters,
+                preGateLookaheadMeters = preGateLookaheadMeters,
+                compoundGapMeters = compoundGapMeters
+            )
+        }
+
+        if (distanceMeters > primaryGateMeters) {
+            val cleanExit = step.exitNumber?.trim()?.takeIf { it.isNotBlank() }
+            val nextPill = SecondaryTurnPillState(
+                mode = SecondaryTurnPillMode.NEXT,
+                badgeLabel = SecondaryTurnPillMode.NEXT.badgeLabel,
+                maneuverDirection = step.maneuverDirection,
+                distanceText = TurnManeuverHudView.formatCountdownDistance(distanceMeters, settings.useMetricUnits),
+                distanceMeters = distanceMeters,
+                roadOrExitText = formatSecondaryTargetText(
+                    roadName = step.roadName,
+                    instruction = step.instruction,
+                    exitNumber = cleanExit,
+                    maneuverDirection = step.maneuverDirection
+                ),
+                exitNumber = cleanExit,
+                isHighwayContext = isHighway
+            )
+            return CascadingTurnHudDecision(
+                stage = CascadingTurnHudStage.STAGE_1_PRE_GATE_NEXT,
+                showPrimaryBanner = false,
+                secondaryPill = nextPill,
+                isHighwayContext = isHighway,
+                primaryGateMeters = primaryGateMeters,
+                preGateLookaheadMeters = preGateLookaheadMeters,
+                compoundGapMeters = compoundGapMeters,
+                nextPill = nextPill,
+                thenPill = null
+            )
+        }
+
+        val nextStep = resolveNextStep(
+            step = step,
+            activeRoutePlan = activeRoutePlan,
+            activeRouteStepIndex = activeRouteStepIndex
+        )
+        if (nextStep != null) {
+            val stepGapMeters = nextStep.distanceMeters.coerceAtLeast(0)
+            if (stepGapMeters <= compoundGapMeters) {
+                val cleanNextExit = nextStep.exitNumber?.trim()?.takeIf { it.isNotBlank() }
+                val thenPill = SecondaryTurnPillState(
+                    mode = SecondaryTurnPillMode.THEN,
+                    badgeLabel = SecondaryTurnPillMode.THEN.badgeLabel,
+                    maneuverDirection = nextStep.maneuverDirection,
+                    distanceText = formatGapDistance(stepGapMeters, settings.useMetricUnits),
+                    distanceMeters = stepGapMeters,
+                    roadOrExitText = formatSecondaryTargetText(
+                        roadName = nextStep.roadName,
+                        instruction = nextStep.instruction,
+                        exitNumber = cleanNextExit,
+                        maneuverDirection = nextStep.maneuverDirection
+                    ),
+                    exitNumber = cleanNextExit,
+                    isHighwayContext = nextStep.isHighwayRoad ?: isHighway
+                )
+                return CascadingTurnHudDecision(
+                    stage = CascadingTurnHudStage.STAGE_2_PRIMARY_WITH_THEN,
+                    showPrimaryBanner = true,
+                    secondaryPill = thenPill,
+                    isHighwayContext = isHighway,
+                    primaryGateMeters = primaryGateMeters,
+                    preGateLookaheadMeters = preGateLookaheadMeters,
+                    compoundGapMeters = compoundGapMeters,
+                    nextPill = thenPill,
+                    thenPill = null
+                )
+            }
+        }
+
+        return CascadingTurnHudDecision(
+            stage = CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY,
+            showPrimaryBanner = true,
+            secondaryPill = null,
+            isHighwayContext = isHighway,
+            primaryGateMeters = primaryGateMeters,
+            preGateLookaheadMeters = preGateLookaheadMeters,
+            compoundGapMeters = compoundGapMeters
+        )
+    }
+}
+
+/**
+ * Compact secondary turn preview pill (`NEXT` for `activeStepIndex + 1`, or `THEN` for
+ * `activeStepIndex + 2`) rendered directly beneath the top-left Primary Turn Card.
+ *
+ * Styling & Isolation:
+ * - Strictly decoupled from Waze IPC hazards (`Heavy Traffic`, `Police`, `Road Hazard`).
+ * - Dedicated directional turn-arrow container (`ManeuverArrowView`) and exact route-step distance.
+ * - Non-crushing stage badge width so `NEXT` never clips off the left edge (`EXT`).
+ */
+class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
+
+    companion object {
+        val BACKGROUND_COLOR_ARGB: Int = Color.argb(230, 15, 23, 42) // rgba(15, 23, 42, 0.90)
+        val NEXT_BORDER_COLOR_ARGB: Int = Color.rgb(56, 189, 248)    // #38BDF8
+        val THEN_BORDER_COLOR_ARGB: Int = Color.rgb(71, 85, 105)     // #475569
+        val ROAD_TEXT_COLOR_ARGB: Int = Color.rgb(241, 245, 249)     // #F1F5F9
+        const val ROAD_TEXT_SIZE_SP: Float = 14f
+        const val BORDER_STROKE_DP: Float = 1f
+    }
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(value: Float): Int = (value * density).roundToInt()
+
+    private val badgeView: TextView
+    private val arrowView: TurnManeuverHudView.ManeuverArrowView
+    private val distanceView: TextView
+    private val exitBadgeView: TextView
+    private val roadView: TextView
+
+    private var currentMode: SecondaryTurnPillMode? = null
+    private var currentDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
+    private var isCompactLowDpiMode: Boolean = false
+    private var appliedBackgroundColorArgb: Int = BACKGROUND_COLOR_ARGB
+    private var appliedBorderColorArgb: Int = NEXT_BORDER_COLOR_ARGB
+    private var appliedBorderStrokeWidthPx: Int = dp(BORDER_STROKE_DP).coerceAtLeast(1)
+
+    private val pillBackgroundDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(12f).toFloat()
+    }
+    private val modeBadgeDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(5f).toFloat()
+    }
+    private val exitBadgeDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(5f).toFloat()
+        setColor(Color.rgb(4, 120, 87))
+        setStroke(dp(1f).coerceAtLeast(1), Color.rgb(167, 243, 208))
+    }
+
+    val pillMode: SecondaryTurnPillMode? get() = currentMode
+    val badgeText: String get() = badgeView.text.toString()
+    val distanceText: String get() = distanceView.text.toString()
+    val exitBadgeText: String get() = exitBadgeView.text.toString()
+    val isExitBadgeVisible: Boolean get() = exitBadgeView.visibility == View.VISIBLE
+    val roadText: String get() = roadView.text.toString()
+    val roadTextSizeSp: Float
+        get() {
+            val dm = context.resources.displayMetrics
+            val fontScale = context.resources.configuration.fontScale.coerceAtLeast(0.5f)
+            return roadView.textSize / (dm.density * fontScale)
+        }
+    val roadTextColorArgb: Int get() = roadView.currentTextColor
+    val roadMaxLines: Int get() = roadView.maxLines
+    val roadEllipsize: TextUtils.TruncateAt? get() = roadView.ellipsize
+    val backgroundColorArgb: Int get() = appliedBackgroundColorArgb
+    val borderColorArgb: Int get() = appliedBorderColorArgb
+    val borderStrokeWidthPx: Int get() = appliedBorderStrokeWidthPx
+    val borderStrokeWidthDp: Float get() = BORDER_STROKE_DP
+    val maneuverDirection: ManeuverDirection get() = currentDirection
+    val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
+
+    init {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(9f), dp(5f), dp(10f), dp(5f))
+        elevation = dp(4f).toFloat()
+
+        badgeView = TextView(context).apply {
+            text = "NEXT"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = null
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            background = modeBadgeDrawable
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6f)
+            }
+        }
+        AutoHudTextFit.applyNonCrushingTurnStageBadge(
+            textView = badgeView,
+            stageLabel = "NEXT",
+            baseSp = 11f,
+            density = density,
+            minStageDp = 44f
+        )
+
+        arrowView = TurnManeuverHudView.ManeuverArrowView(context).apply {
+            layoutParams = LayoutParams(dp(24f), dp(24f)).apply {
+                marginEnd = dp(6f)
+            }
+        }
+
+        distanceView = TextView(context).apply {
+            text = "2.5 mi"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(NEXT_BORDER_COLOR_ARGB)
+            maxLines = 1
+            isSingleLine = true
+            includeFontPadding = false
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6f)
+            }
+        }
+
+        exitBadgeView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = null
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minWidth = dp(52f)
+            minimumWidth = dp(52f)
+            setPadding(dp(6f), dp(1.5f), dp(6f), dp(1.5f))
+            background = exitBadgeDrawable
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6f)
+            }
+        }
+
+        roadView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ROAD_TEXT_COLOR_ARGB)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            layoutParams = LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+
+        background = pillBackgroundDrawable
+        addView(badgeView)
+        addView(arrowView)
+        addView(distanceView)
+        addView(exitBadgeView)
+        addView(roadView)
+
+        applyPillChrome(mode = SecondaryTurnPillMode.NEXT)
+    }
+
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        if (isCompactLowDpiMode == enabled) return
+        isCompactLowDpiMode = enabled
+        if (enabled) {
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            (arrowView.layoutParams as? LayoutParams)?.apply {
+                width = dp(22f)
+                height = dp(22f)
+                marginEnd = dp(5f)
+            }
+            (badgeView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
+            (distanceView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
+            (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
+        } else {
+            setPadding(dp(9f), dp(5f), dp(10f), dp(5f))
+            (arrowView.layoutParams as? LayoutParams)?.apply {
+                width = dp(24f)
+                height = dp(24f)
+                marginEnd = dp(6f)
+            }
+            (badgeView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
+            (distanceView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
+            (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
+        }
+        AutoHudTextFit.applyNonCrushingTurnStageBadge(
+            textView = badgeView,
+            stageLabel = badgeView.text.toString().ifBlank { "NEXT" },
+            baseSp = 11f,
+            density = density,
+            minStageDp = if (enabled) 42f else 44f
+        )
+        roadView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
+        roadView.setTextColor(ROAD_TEXT_COLOR_ARGB)
+        requestLayout()
+    }
+
+    fun updatePill(state: SecondaryTurnPillState) {
+        currentMode = state.mode
+        currentDirection = state.maneuverDirection
+        if (badgeView.text != state.badgeLabel) {
+            badgeView.text = state.badgeLabel
+        }
+        AutoHudTextFit.applyNonCrushingTurnStageBadge(
+            textView = badgeView,
+            stageLabel = state.badgeLabel,
+            baseSp = 11f,
+            density = density,
+            minStageDp = if (isCompactLowDpiMode) 42f else 44f
+        )
+        arrowView.setDirection(state.maneuverDirection)
+        if (distanceView.text != state.distanceText) {
+            distanceView.text = state.distanceText
+        }
+
+        val cleanExit = state.exitNumber?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanExit != null) {
+            val formattedExit = "EXIT ${cleanExit.uppercase(Locale.US)}"
+            if (exitBadgeView.text != formattedExit) {
+                exitBadgeView.text = formattedExit
+            }
+            AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
+                textView = exitBadgeView,
+                badgeText = formattedExit,
+                baseSp = 11f,
+                isCompactLowDpi = isCompactLowDpiMode,
+                density = density,
+                minBadgeDp = 50f
+            )
+            if (exitBadgeView.visibility != View.VISIBLE) {
+                exitBadgeView.visibility = View.VISIBLE
+            }
+        } else {
+            if (exitBadgeView.text.isNotEmpty()) {
+                exitBadgeView.text = ""
+            }
+            if (exitBadgeView.visibility != View.GONE) {
+                exitBadgeView.visibility = View.GONE
+            }
+        }
+
+        val normalizedRoadOrExit = AddressDisplayFormatter.normalizeTriStateRoadName(state.roadOrExitText)
+            .ifBlank { state.roadOrExitText }
+        if (roadView.text != normalizedRoadOrExit) {
+            roadView.text = normalizedRoadOrExit
+        }
+        roadView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
+        roadView.setTextColor(ROAD_TEXT_COLOR_ARGB)
+
+        applyPillChrome(mode = state.mode)
+    }
+
+    private fun applyPillChrome(mode: SecondaryTurnPillMode) {
+        appliedBackgroundColorArgb = BACKGROUND_COLOR_ARGB
+        appliedBorderColorArgb = mode.borderColorArgb
+        appliedBorderStrokeWidthPx = dp(BORDER_STROKE_DP).coerceAtLeast(1)
+
+        pillBackgroundDrawable.setColor(appliedBackgroundColorArgb)
+        pillBackgroundDrawable.setStroke(appliedBorderStrokeWidthPx, appliedBorderColorArgb)
+
+        modeBadgeDrawable.setColor(mode.badgeBackgroundArgb)
+        distanceView.setTextColor(
+            when (mode) {
+                SecondaryTurnPillMode.NEXT -> NEXT_BORDER_COLOR_ARGB
+                SecondaryTurnPillMode.THEN -> Color.rgb(226, 232, 240)
+            }
+        )
+        arrowView.setColors(
+            arrowColor = when (mode) {
+                SecondaryTurnPillMode.NEXT -> NEXT_BORDER_COLOR_ARGB
+                SecondaryTurnPillMode.THEN -> ROAD_TEXT_COLOR_ARGB
+            },
+            bgColor = Color.rgb(22, 33, 52)
+        )
+    }
+}
+
+/**
+ * Locked 4-slot top-left vertical navigation & hazard stack container on Android Auto:
+ * `Primary Card` -> `NEXT` pill -> `THEN` pill -> `Waze Hazard Banner`.
+ *
+ * Anchored to `maxOf(visibleArea.left, stableArea.left) + 22.dp` and `visibleArea.top + 8.dp` with `4.dp–6.dp` spacing
+ * and explicit `maxWidth` constraints so `NEXT` never clips off the left edge (`EXT`):
+ * 1. [primaryTurnView] (`TurnManeuverHudView`) — permanently mounted top primary maneuver card
+ *    in Active Navigation mode, or Free-Drive Status Card when no destination is active.
+ * 2. [nextPillView] (`SecondaryTurnPreviewHudView`) — `NEXT` sub-turn pill strictly bound to
+ *    `activeStepIndex + 1` (never hijacked by Waze IPC hazards).
+ * 3. [thenPillView] (`SecondaryTurnPreviewHudView`) — `THEN` sub-turn pill strictly bound to
+ *    `activeStepIndex + 2` on spacious viewports, automatically capped to 1 sub-pill (`NEXT` only)
+ *    on compact/short screens (`min(visibleArea.width, visibleArea.height) <= 520px || surfaceDpi <= 160`).
+ * 4. [hazardAlertView] (`TopRightAlertHudView`) — single dedicated on-screen home below `THEN` for
+ *    Waze `Heavy Traffic`, `Police`, and `Road Hazard` banners (with R8 radar priority).
+ */
+class TopLeftCascadingTurnStackView(
+    context: Context,
+    val primaryTurnView: TurnManeuverHudView = TurnManeuverHudView(context).apply {
+        setCompactTopBarMode(true)
+        visibility = View.GONE
+    },
+    val secondaryPillView: SecondaryTurnPreviewHudView = SecondaryTurnPreviewHudView(context).apply {
+        visibility = View.GONE
+    },
+    val hazardAlertView: TopRightAlertHudView = TopRightAlertHudView(context).apply {
+        visibility = View.GONE
+    },
+    val thenPillView: SecondaryTurnPreviewHudView = SecondaryTurnPreviewHudView(context).apply {
+        visibility = View.GONE
+    }
+) : LinearLayout(context) {
+
+    companion object {
+        const val BOTTOM_CONTROLS_RESERVE_DP: Float = 56f
+        const val MIN_BOTTOM_CLEARANCE_DP: Float = 12f
+        const val STACK_GAP_STANDARD_DP: Float = 6f
+        const val STACK_GAP_COMPACT_DP: Float = 4f
+    }
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(value: Float): Int = (value * density).roundToInt()
+
+    val nextPillView: SecondaryTurnPreviewHudView get() = secondaryPillView
+
+    var maxConstrainedWidthPx: Int = 0
+        private set
+    var maxConstrainedHeightPx: Int = 0
+        private set
+    var currentStage: CascadingTurnHudStage = CascadingTurnHudStage.STAGE_0_HIDDEN
+        private set
+    private var isCompactLowDpiMode: Boolean = false
+
+    val maxAllowedSubPills: Int
+        get() = if (isCompactLowDpiMode) 1 else 2
+
+    val visibleSecondaryBoxCount: Int
+        get() {
+            var count = 0
+            if (nextPillView.visibility == View.VISIBLE) count++
+            if (thenPillView.visibility == View.VISIBLE) count++
+            return count
+        }
+
+    val isHazardAlertVisible: Boolean
+        get() = hazardAlertView.visibility == View.VISIBLE
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.START or Gravity.TOP
+        setPadding(0, 0, 0, 0)
+        clipChildren = false
+        clipToPadding = false
+
+        addView(
+            primaryTurnView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        addView(
+            nextPillView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        addView(
+            thenPillView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        addView(
+            hazardAlertView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        visibility = View.GONE
+    }
+
+    fun setCompactLowDpiMode(enabled: Boolean) {
+        isCompactLowDpiMode = enabled
+        primaryTurnView.setCompactLowDpiMode(enabled)
+        nextPillView.setCompactLowDpiMode(enabled)
+        thenPillView.setCompactLowDpiMode(enabled)
+        hazardAlertView.setCompactLowDpiMode(enabled)
+        if (enabled && thenPillView.visibility == View.VISIBLE) {
+            thenPillView.visibility = View.GONE
+        }
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    /**
+     * Computes and applies strict width/height ceilings inside [metrics.stableRect] so the
+     * stacked top-left container never overflows into the bottom-left control bar (`REPORT`,
+     * `RISK`, traffic pill) or SYNC 3 low-DPI margins, and matches the top-left Turn Card
+     * column width constraint (`topLeftTurnColumnMaxWidthPx`).
+     */
+    fun applyViewportConstraints(
+        metrics: AutoViewportMetrics,
+        measuredBottomControlsHeightPx: Int = 0
+    ) {
+        val effDensity = metrics.surfaceDensity.coerceAtLeast(1f)
+        val stableW = metrics.stableRect.width()
+        val stableH = metrics.stableRect.height()
+
+        val columnCapPx = if (metrics.topLeftTurnColumnMaxWidthPx > 0) {
+            metrics.topLeftTurnColumnMaxWidthPx
+        } else if (metrics.topMergedBarMaxWidthPx > 0) {
+            metrics.topMergedBarMaxWidthPx.coerceAtLeast((200f * effDensity).roundToInt())
+        } else {
+            0
+        }
+        maxConstrainedWidthPx = if (stableW > 0 && columnCapPx > 0) {
+            columnCapPx.coerceAtMost(stableW)
+        } else {
+            columnCapPx
+        }
+
+        if (stableH > 0) {
+            val topOffsetInsideStable = (metrics.topContainerTopMarginPx - metrics.stableRect.top)
+                .coerceAtLeast((8f * effDensity).roundToInt())
+            val stableBottomInset = (metrics.surfaceHeightPx - metrics.stableRect.bottom).coerceAtLeast(0)
+            val bottomFloatInsideStable = (metrics.bottomSafeMarginPx - stableBottomInset).coerceAtLeast(0)
+            val bottomControlsH = if (measuredBottomControlsHeightPx > 0) {
+                measuredBottomControlsHeightPx
+            } else {
+                (BOTTOM_CONTROLS_RESERVE_DP * effDensity).roundToInt()
+            }
+            val minClearancePx = (MIN_BOTTOM_CLEARANCE_DP * effDensity).roundToInt()
+            val availableAboveBottomControls =
+                stableH - topOffsetInsideStable - bottomFloatInsideStable - bottomControlsH - minClearancePx
+            maxConstrainedHeightPx = availableAboveBottomControls.coerceAtLeast((92f * effDensity).roundToInt())
+        } else {
+            maxConstrainedHeightPx = 0
+        }
+        requestLayout()
+    }
+
+    /**
+     * Binds the locked 4-slot vertical stack (`Primary Card` -> `NEXT` -> `THEN` -> `Waze Hazard`)
+     * directly to the immutable [ActiveNavigationState]:
+     * - Active Navigation (`navState.isActive == true`):
+     *   * Permanently mounts [primaryTurnView] at the top of the stack.
+     *   * Populates [nextPillView] (`NEXT`) strictly from `navState.nextStep` (`activeStepIndex + 1`).
+     *   * Populates [thenPillView] (`THEN`) strictly from `navState.thenStep` (`activeStepIndex + 2`)
+     *     on spacious viewports, capping to 1 sub-pill (`NEXT` only) when [isCompactLowDpiMode] is true.
+     * - Free-Drive (`navState.isActive == false`):
+     *   * Keeps [primaryTurnView] mounted as the **Free-Drive Status Card** (`street` + heading badge,
+     *     `city, state`, `ALT` with `< 15m` HDOP gate + ambient temperature).
+     *   * Hides both `NEXT` and `THEN` sub-pills while keeping [hazardAlertView] available below.
+     */
+    fun bindActiveNavigationState(
+        navState: ActiveNavigationState,
+        isNight: Boolean,
+        bearingDeg: Double? = null,
+        fallbackCurrentRoadName: String? = null,
+        freeDriveCityState: String? = null,
+        altitudeMeters: Double? = null,
+        gpsAccuracyMeters: Float? = null,
+        ambientWeather: AmbientWeatherSnapshot? = null,
+        useMetricUnits: Boolean = false,
+        highwayAdvanceMiles: Float = 1.5f,
+        surfaceAdvanceFeet: Int = 750
+    ) {
+        primaryTurnView.bindActiveNavigationState(
+            navState = navState,
+            isNight = isNight,
+            bearingDeg = bearingDeg,
+            fallbackCurrentRoadName = fallbackCurrentRoadName,
+            freeDriveCityState = freeDriveCityState,
+            altitudeMeters = altitudeMeters,
+            gpsAccuracyMeters = gpsAccuracyMeters,
+            ambientWeather = ambientWeather,
+            useMetricUnits = useMetricUnits,
+            highwayAdvanceMiles = highwayAdvanceMiles,
+            surfaceAdvanceFeet = surfaceAdvanceFeet
+        )
+        if (primaryTurnView.visibility != View.VISIBLE) {
+            primaryTurnView.visibility = View.VISIBLE
+        }
+
+        if (navState.isActive && !navState.isRerouting) {
+            val primaryStep = navState.primaryStep
+                ?: navState.steps.getOrNull(navState.activeStepIndex)
+            val atomicNextStep = navState.nextStep
+                ?.takeIf { it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) }
+            val atomicThenStep = if (atomicNextStep != null) {
+                navState.thenStep?.takeIf {
+                    it != primaryStep &&
+                        it != atomicNextStep &&
+                        !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) &&
+                        !ActiveNavigationState.isDuplicateManeuverSlot(it, atomicNextStep)
+                }
+            } else {
+                null
+            }
+
+            val nextState = CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
+                step = atomicNextStep,
+                mode = SecondaryTurnPillMode.NEXT,
+                useMetricUnits = useMetricUnits,
+                fixedLegDistanceMetersOverride = navState.nextStepLegDistanceMeters
+            )
+            if (nextState != null) {
+                nextPillView.updatePill(nextState)
+                if (nextPillView.visibility != View.VISIBLE) {
+                    nextPillView.visibility = View.VISIBLE
+                }
+            } else if (nextPillView.visibility != View.GONE) {
+                nextPillView.visibility = View.GONE
+            }
+
+            // Hard visibility dependency: if nextStep == null or NEXT pill is not visible,
+            // THEN pill MUST be View.GONE so THEN never renders orphaned directly beneath the primary card.
+            val thenState = if (
+                !isCompactLowDpiMode &&
+                atomicNextStep != null &&
+                nextState != null &&
+                nextPillView.visibility == View.VISIBLE
+            ) {
+                CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
+                    step = atomicThenStep,
+                    mode = SecondaryTurnPillMode.THEN,
+                    useMetricUnits = useMetricUnits,
+                    fixedLegDistanceMetersOverride = navState.thenStepLegDistanceMeters
+                )
+            } else {
+                null
+            }
+
+            if (thenState != null && nextPillView.visibility == View.VISIBLE) {
+                thenPillView.updatePill(thenState)
+                if (thenPillView.visibility != View.VISIBLE) {
+                    thenPillView.visibility = View.VISIBLE
+                }
+            } else if (thenPillView.visibility != View.GONE) {
+                thenPillView.visibility = View.GONE
+            }
+
+            currentStage = if (nextPillView.visibility == View.VISIBLE) {
+                CascadingTurnHudStage.STAGE_2_PRIMARY_WITH_THEN
+            } else {
+                CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY
+            }
+        } else {
+            if (nextPillView.visibility != View.GONE) {
+                nextPillView.visibility = View.GONE
+            }
+            if (thenPillView.visibility != View.GONE) {
+                thenPillView.visibility = View.GONE
+            }
+            currentStage = if (navState.isActive) {
+                CascadingTurnHudStage.STAGE_2_PRIMARY_ONLY
+            } else {
+                CascadingTurnHudStage.STAGE_0_HIDDEN
+            }
+        }
+
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    fun applyCascadingDecision(
+        decision: CascadingTurnHudDecision,
+        step: NavStepPreview?,
+        isNight: Boolean,
+        bearingDeg: Double? = null,
+        currentRoadName: String? = null,
+        highwayAdvanceMiles: Float = 1.5f,
+        surfaceAdvanceFeet: Int = 750
+    ) {
+        currentStage = decision.stage
+
+        if (decision.showPrimaryBanner && step != null) {
+            primaryTurnView.updateManeuver(
+                step = step,
+                isNight = isNight,
+                bearingDeg = bearingDeg,
+                currentRoadName = currentRoadName,
+                highwayAdvanceMiles = highwayAdvanceMiles,
+                surfaceAdvanceFeet = surfaceAdvanceFeet
+            )
+            if (primaryTurnView.visibility != View.VISIBLE) {
+                primaryTurnView.visibility = View.VISIBLE
+            }
+        } else {
+            if (primaryTurnView.visibility != View.GONE) {
+                primaryTurnView.visibility = View.GONE
+            }
+        }
+
+        val firstPillState = decision.nextPill ?: decision.secondaryPill
+        if (firstPillState != null) {
+            nextPillView.updatePill(firstPillState)
+            if (nextPillView.visibility != View.VISIBLE) {
+                nextPillView.visibility = View.VISIBLE
+            }
+        } else {
+            if (nextPillView.visibility != View.GONE) {
+                nextPillView.visibility = View.GONE
+            }
+        }
+
+        // Hard visibility dependency: THEN pill can never be visible if NEXT pill is hidden/null
+        val secondPillState = if (!isCompactLowDpiMode && nextPillView.visibility == View.VISIBLE) {
+            decision.thenPill
+        } else {
+            null
+        }
+        if (secondPillState != null && nextPillView.visibility == View.VISIBLE) {
+            thenPillView.updatePill(secondPillState)
+            if (thenPillView.visibility != View.VISIBLE) {
+                thenPillView.visibility = View.VISIBLE
+            }
+        } else {
+            if (thenPillView.visibility != View.GONE) {
+                thenPillView.visibility = View.GONE
+            }
+        }
+
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    /**
+     * Updates the visibility of the stacked [hazardAlertView] below `THEN` and re-synchronizes
+     * the `4.dp–6.dp` vertical spacing and parent container visibility.
+     */
+    fun setHazardAlertVisible(visible: Boolean) {
+        val targetVis = if (visible) View.VISIBLE else View.GONE
+        if (hazardAlertView.visibility != targetVis) {
+            hazardAlertView.visibility = targetVis
+        }
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    /**
+     * Hides the navigation Turn Card and `NEXT`/`THEN` pills while preserving any active Waze/Radar
+     * hazard banner in the top-left stack unless [includeHazardAlert] is true.
+     */
+    fun hideAll(includeHazardAlert: Boolean = false) {
+        currentStage = CascadingTurnHudStage.STAGE_0_HIDDEN
+        if (primaryTurnView.visibility != View.GONE) {
+            primaryTurnView.visibility = View.GONE
+        }
+        if (nextPillView.visibility != View.GONE) {
+            nextPillView.visibility = View.GONE
+        }
+        if (thenPillView.visibility != View.GONE) {
+            thenPillView.visibility = View.GONE
+        }
+        if (includeHazardAlert && hazardAlertView.visibility != View.GONE) {
+            hazardAlertView.visibility = View.GONE
+        }
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    fun syncStackVisibility() {
+        if (nextPillView.visibility != View.VISIBLE && thenPillView.visibility != View.GONE) {
+            thenPillView.visibility = View.GONE
+        }
+        val anyVisible = primaryTurnView.visibility == View.VISIBLE ||
+            nextPillView.visibility == View.VISIBLE ||
+            thenPillView.visibility == View.VISIBLE ||
+            hazardAlertView.visibility == View.VISIBLE
+        val targetStackVisibility = if (anyVisible) View.VISIBLE else View.GONE
+        if (visibility != targetStackVisibility) {
+            visibility = targetStackVisibility
+        }
+    }
+
+    fun syncChildTopMargins() {
+        val gapPx = dp(if (isCompactLowDpiMode) STACK_GAP_COMPACT_DP else STACK_GAP_STANDARD_DP)
+        (primaryTurnView.layoutParams as? LayoutParams)?.let { lp ->
+            if (lp.topMargin != 0) {
+                lp.topMargin = 0
+                primaryTurnView.layoutParams = lp
+            }
+        }
+        var hasVisibleAbove = primaryTurnView.visibility == View.VISIBLE
+
+        (nextPillView.layoutParams as? LayoutParams)?.let { lp ->
+            val desiredTop = if (nextPillView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                nextPillView.layoutParams = lp
+            }
+        }
+        if (nextPillView.visibility == View.VISIBLE) {
+            hasVisibleAbove = true
+        }
+
+        (thenPillView.layoutParams as? LayoutParams)?.let { lp ->
+            val desiredTop = if (thenPillView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                thenPillView.layoutParams = lp
+            }
+        }
+        if (thenPillView.visibility == View.VISIBLE) {
+            hasVisibleAbove = true
+        }
+
+        (hazardAlertView.layoutParams as? LayoutParams)?.let { lp ->
+            val desiredTop = if (hazardAlertView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                hazardAlertView.layoutParams = lp
+            }
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val constrainedWidthSpec = if (maxConstrainedWidthPx > 0) {
+            val mode = MeasureSpec.getMode(widthMeasureSpec)
+            val size = MeasureSpec.getSize(widthMeasureSpec)
+            when (mode) {
+                MeasureSpec.EXACTLY ->
+                    MeasureSpec.makeMeasureSpec(minOf(size, maxConstrainedWidthPx), MeasureSpec.EXACTLY)
+                MeasureSpec.AT_MOST ->
+                    MeasureSpec.makeMeasureSpec(minOf(size, maxConstrainedWidthPx), MeasureSpec.AT_MOST)
+                else ->
+                    MeasureSpec.makeMeasureSpec(maxConstrainedWidthPx, MeasureSpec.AT_MOST)
+            }
+        } else {
+            widthMeasureSpec
+        }
+
+        val constrainedHeightSpec = if (maxConstrainedHeightPx > 0) {
+            val mode = MeasureSpec.getMode(heightMeasureSpec)
+            val size = MeasureSpec.getSize(heightMeasureSpec)
+            when (mode) {
+                MeasureSpec.EXACTLY ->
+                    MeasureSpec.makeMeasureSpec(minOf(size, maxConstrainedHeightPx), MeasureSpec.EXACTLY)
+                MeasureSpec.AT_MOST ->
+                    MeasureSpec.makeMeasureSpec(minOf(size, maxConstrainedHeightPx), MeasureSpec.AT_MOST)
+                else ->
+                    MeasureSpec.makeMeasureSpec(maxConstrainedHeightPx, MeasureSpec.AT_MOST)
+            }
+        } else {
+            heightMeasureSpec
+        }
+
+        super.onMeasure(constrainedWidthSpec, constrainedHeightSpec)
+
+        if (maxConstrainedHeightPx > 0 && measuredHeight > maxConstrainedHeightPx) {
+            setMeasuredDimension(measuredWidth, maxConstrainedHeightPx)
+        }
+    }
+}

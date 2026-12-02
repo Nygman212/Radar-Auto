@@ -44,33 +44,50 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
 
     companion object {
         const val APPROACH_THRESHOLD_FEET: Int = 2_640 // 0.5 miles
+        const val FULL_CARD_MIN_CLEARANCE_DP: Float = 76f
         const val COMPACT_STRIP_MIN_CLEARANCE_DP: Float = 52f
+        const val MAX_CARD_WIDTH_DP: Float = 224f
+        const val COMPACT_MAX_CARD_WIDTH_DP: Float = 204f
 
         fun formatFeetCountdown(distanceFeet: Int): String =
             ThreatDistanceFormatter.formatDistanceFeet(distanceFeet)
 
         /**
          * Pure placement coordinator resolving whether the Hotspot Countdown should appear full-size
-         * directly below `SESSION`, stack as a compact silent strip beneath the active Radar Card,
-         * or defer cleanly to the Radar Card so nothing overlaps the bottom-right telemetry pod.
+         * directly below `SESSION`, stack as a compact silent strip beneath the active Radar Card
+         * (or below `SESSION` on short viewports), or defer cleanly so nothing overlaps the
+         * bottom-right telemetry pod.
          */
         fun resolveRightSidePlacement(
             hasActiveHotspot: Boolean,
             radarCardVisible: Boolean,
             radarCardBottomPx: Int,
             bottomPodTopPx: Int,
-            density: Float
+            density: Float,
+            sessionBottomPx: Int = 0
         ): HotspotRightSidePlacement {
             if (!hasActiveHotspot) return HotspotRightSidePlacement.DEFERRED_HIDDEN
-            if (!radarCardVisible) return HotspotRightSidePlacement.FULL_BELOW_SESSION
             val safeDensity = density.coerceAtLeast(1f)
-            val minNeededPx = (COMPACT_STRIP_MIN_CLEARANCE_DP * safeDensity).roundToInt()
+            val compactMinPx = (COMPACT_STRIP_MIN_CLEARANCE_DP * safeDensity).roundToInt()
+            if (!radarCardVisible) {
+                val anchorBottomPx = if (sessionBottomPx > 0) sessionBottomPx else radarCardBottomPx
+                if (bottomPodTopPx > 0 && anchorBottomPx > 0) {
+                    val fullMinPx = (FULL_CARD_MIN_CLEARANCE_DP * safeDensity).roundToInt()
+                    val availablePx = bottomPodTopPx - anchorBottomPx
+                    return when {
+                        availablePx >= fullMinPx -> HotspotRightSidePlacement.FULL_BELOW_SESSION
+                        availablePx >= compactMinPx -> HotspotRightSidePlacement.COMPACT_BELOW_RADAR
+                        else -> HotspotRightSidePlacement.DEFERRED_HIDDEN
+                    }
+                }
+                return HotspotRightSidePlacement.FULL_BELOW_SESSION
+            }
             // If layout has not measured bottomPodTopPx yet, allow compact strip unless explicitly tight.
             if (bottomPodTopPx <= 0 || radarCardBottomPx <= 0) {
                 return HotspotRightSidePlacement.COMPACT_BELOW_RADAR
             }
             val verticalClearancePx = bottomPodTopPx - radarCardBottomPx
-            return if (verticalClearancePx >= minNeededPx) {
+            return if (verticalClearancePx >= compactMinPx) {
                 HotspotRightSidePlacement.COMPACT_BELOW_RADAR
             } else {
                 HotspotRightSidePlacement.DEFERRED_HIDDEN
@@ -80,6 +97,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
 
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
+    val maxCardWidthPx: Int
+        get() = dp(if (isCompactLowDpiMode) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
 
     private val cardDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -87,7 +106,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     }
     private val countdownPillDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(10f).toFloat()
+        cornerRadius = dp(9f).toFloat()
     }
 
     private val textCol: LinearLayout
@@ -111,21 +130,21 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+        setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
         elevation = dp(7f).toFloat()
         background = cardDrawable
 
         textCol = LinearLayout(context).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8f)
+                marginEnd = dp(6f)
             }
         }
 
         headerView = TextView(context).apply {
             text = "HOTSPOT AHEAD"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            letterSpacing = 0.05f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            letterSpacing = 0.03f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             includeFontPadding = false
             maxLines = 1
@@ -134,7 +153,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
 
         subtitleView = TextView(context).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             includeFontPadding = false
             maxLines = 1
@@ -152,13 +171,13 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
 
         countdownView = TextView(context).apply {
             text = "0 ft"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             fontFeatureSettings = "tnum"
             includeFontPadding = false
             maxLines = 1
             gravity = Gravity.CENTER
-            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
             background = countdownPillDrawable
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -189,24 +208,36 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         if (compact) {
             cardDrawable.cornerRadius = dp(10f).toFloat()
             countdownPillDrawable.cornerRadius = dp(7f).toFloat()
-            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             subtitleView.visibility = View.GONE
-            AutoHudTextFit.applyScaledSingleLineText(headerView, 11.5f, isCompactLowDpi = lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(countdownView, 13f, isCompactLowDpi = lowDpi)
-            countdownView.setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
+            AutoHudTextFit.applyScaledSingleLineText(headerView, 11f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(countdownView, 12.5f, isCompactLowDpi = lowDpi)
+            countdownView.setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
         } else {
             cardDrawable.cornerRadius = dp(14f).toFloat()
-            countdownPillDrawable.cornerRadius = dp(10f).toFloat()
-            val hPad = if (lowDpi) dp(9f) else dp(12f)
-            val vPad = if (lowDpi) dp(6f) else dp(8f)
+            countdownPillDrawable.cornerRadius = dp(9f).toFloat()
+            val hPad = if (lowDpi) dp(8f) else dp(10f)
+            val vPad = if (lowDpi) dp(6f) else dp(7f)
             setPadding(hPad, vPad, hPad, vPad)
             subtitleView.visibility = View.VISIBLE
-            AutoHudTextFit.applyScaledSingleLineText(headerView, 13.5f, isCompactLowDpi = lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(subtitleView, 12f, isCompactLowDpi = lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(countdownView, 17f, isCompactLowDpi = lowDpi)
-            countdownView.setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            AutoHudTextFit.applyScaledSingleLineText(headerView, 12f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(subtitleView, 11f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(countdownView, 14.5f, isCompactLowDpi = lowDpi)
+            countdownView.setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
         }
         requestLayout()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxW = maxCardWidthPx
+        val mode = MeasureSpec.getMode(widthMeasureSpec)
+        val size = MeasureSpec.getSize(widthMeasureSpec)
+        val constrainedWidthSpec = when (mode) {
+            MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(size, maxW), MeasureSpec.EXACTLY)
+            MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(size, maxW), MeasureSpec.AT_MOST)
+            else -> MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST)
+        }
+        super.onMeasure(constrainedWidthSpec, heightMeasureSpec)
     }
 
     fun updateAlert(

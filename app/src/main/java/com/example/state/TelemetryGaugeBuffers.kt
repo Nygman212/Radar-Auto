@@ -219,12 +219,62 @@ object TelemetryRenderDataHub {
         listeners.remove(listener)
     }
 
+    const val NEAR_ZERO_G_DEADBAND: Float = 0.03f
+    const val MAX_PLAUSIBLE_VEHICLE_G: Float = 2.5f
+
+    fun sanitizeAxisG(value: Float): Float {
+        if (!value.isFinite()) return 0f
+        val absV = abs(value)
+        // Reject raw un-leveled gravity leaks (e.g. ~9.78 - 9.81 m/s²) and sub-deadband (< 0.03G) idle noise
+        if (absV < NEAR_ZERO_G_DEADBAND || absV > MAX_PLAUSIBLE_VEHICLE_G) return 0f
+        return value
+    }
+
+    fun sanitizeCombinedG(latG: Float, longG: Float, rawCombinedG: Float): Float {
+        val cleanLat = sanitizeAxisG(latG)
+        val cleanLong = sanitizeAxisG(longG)
+        if (cleanLat == 0f && cleanLong == 0f) {
+            return if (rawCombinedG.isFinite() && rawCombinedG in NEAR_ZERO_G_DEADBAND..MAX_PLAUSIBLE_VEHICLE_G && latG == 0f && longG == 0f) {
+                rawCombinedG
+            } else {
+                0f
+            }
+        }
+        val computed = kotlin.math.hypot(cleanLat.toDouble(), cleanLong.toDouble()).toFloat()
+        val candidate = if (rawCombinedG.isFinite() && rawCombinedG in 0f..MAX_PLAUSIBLE_VEHICLE_G) {
+            min(rawCombinedG, computed.coerceAtMost(MAX_PLAUSIBLE_VEHICLE_G))
+        } else {
+            computed
+        }
+        return if (candidate < NEAR_ZERO_G_DEADBAND || candidate > MAX_PLAUSIBLE_VEHICLE_G) 0f else candidate
+    }
+
+    fun formatClampedGForceText(
+        latG: Double,
+        longG: Double,
+        combinedG: Double
+    ): String {
+        val cleanG = sanitizeCombinedG(
+            latG = latG.toFloat(),
+            longG = longG.toFloat(),
+            rawCombinedG = combinedG.toFloat()
+        )
+        return String.format(java.util.Locale.US, "%.2fG", cleanG)
+    }
+
     fun recordGForceSample(latG: Float, longG: Float, combinedG: Float, timestampMs: Long) {
-        liveLatG = latG
-        liveLongG = longG
-        liveCombinedG = combinedG
+        val cleanLat = sanitizeAxisG(latG)
+        val cleanLong = sanitizeAxisG(longG)
+        val cleanCombined = if (cleanLat == 0f && cleanLong == 0f) {
+            0f
+        } else {
+            sanitizeCombinedG(cleanLat, cleanLong, combinedG)
+        }
+        liveLatG = cleanLat
+        liveLongG = cleanLong
+        liveCombinedG = cleanCombined
         lastGUpdateMs = timestampMs
-        cometTrail.record(latG, longG, timestampMs)
+        cometTrail.record(cleanLat, cleanLong, timestampMs)
         notifyListeners()
     }
 
@@ -232,6 +282,7 @@ object TelemetryRenderDataHub {
         liveLatG = 0f
         liveLongG = 0f
         liveCombinedG = 0f
+        lastGUpdateMs = 0L
         cometTrail.clear()
         notifyListeners()
     }
@@ -281,13 +332,16 @@ object TelemetryRenderDataHub {
         liveCombinedG: Float,
         bucket: TelemetryGaugeBucket
     ): Float {
+        fun cleanPeak(v: Double): Double =
+            if (v.isFinite() && v in NEAR_ZERO_G_DEADBAND.toDouble()..MAX_PLAUSIBLE_VEHICLE_G.toDouble()) v else 0.0
+        val cleanLive = sanitizeAxisG(liveCombinedG).toDouble()
         val peak = max(
-            abs(liveCombinedG).toDouble(),
+            abs(cleanLive),
             max(
-                bucket.peakCombinedG,
+                cleanPeak(bucket.peakCombinedG),
                 max(
-                    max(bucket.peakLeftG, bucket.peakRightG),
-                    max(bucket.peakAccelG, bucket.peakBrakeG)
+                    max(cleanPeak(bucket.peakLeftG), cleanPeak(bucket.peakRightG)),
+                    max(cleanPeak(bucket.peakAccelG), cleanPeak(bucket.peakBrakeG))
                 )
             )
         )

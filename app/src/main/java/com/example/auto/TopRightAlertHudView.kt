@@ -51,6 +51,8 @@ import kotlin.math.roundToInt
 open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     companion object {
+        const val MAX_CARD_WIDTH_DP: Float = 224f
+        const val COMPACT_MAX_CARD_WIDTH_DP: Float = 204f
         const val MAX_CARD_HEIGHT_DP: Float = 84f
         const val MAX_SECONDARY_BOGEY_ROWS: Int = 2
         const val DEFAULT_DETECTOR_SHORT_NAME: String = "R8"
@@ -134,6 +136,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     // Public inspection getters for layout/state coordination and Step 7.9.5 verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
+    val maxCardWidthPx: Int
+        get() = dp(if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
     val maxCardHeightPx: Int get() = dp(MAX_CARD_HEIGHT_DP)
     open val badgeText: String get() = if (lastIsGhostTail) "IO HIT" else "RADAR"
     val ioHitBadgeText: String get() = ioHitBadgeView.text.toString()
@@ -401,7 +405,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         mutedRemainingSeconds: Int = 0,
         isGhostTail: Boolean = false,
         ghostRemainingSec: Int = 0,
-        driverMode: DriverMode = DriverMode.ENTHUSIAST
+        driverMode: DriverMode = DriverMode.ENTHUSIAST,
+        maxSecondaryRows: Int = MAX_SECONDARY_BOGEY_ROWS
     ) {
         this.supportsArrows = supportsArrows
         this.detectorShortName = detectorShortName.ifBlank { DEFAULT_DETECTOR_SHORT_NAME }
@@ -416,10 +421,11 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             return
         }
 
+        val cappedSecondaryRows = maxSecondaryRows.coerceIn(0, MAX_SECONDARY_BOGEY_ROWS)
         val sorted = RadarBandMeterRenderer.sortBogeysByPriority(activeBogeys)
         val primary = sorted.first()
-        val secondaries = sorted.drop(1).take(MAX_SECONDARY_BOGEY_ROWS)
-        val overflowCount = (sorted.size - (1 + MAX_SECONDARY_BOGEY_ROWS)).coerceAtLeast(0)
+        val secondaries = sorted.drop(1).take(cappedSecondaryRows)
+        val overflowCount = (sorted.size - (1 + secondaries.size)).coerceAtLeast(0)
 
         lastBogeys = sorted
         lastPrimaryBand = primary.band
@@ -761,6 +767,18 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             cardBackgroundDrawable.setStroke(dp(strokeDp).coerceAtLeast(1), borderColor)
             ioHitBadgeDrawable.setColor(Color.rgb(185, 28, 28))
         }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxW = maxCardWidthPx
+        val mode = MeasureSpec.getMode(widthMeasureSpec)
+        val size = MeasureSpec.getSize(widthMeasureSpec)
+        val constrainedWidthSpec = when (mode) {
+            MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(size, maxW), MeasureSpec.EXACTLY)
+            MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(size, maxW), MeasureSpec.AT_MOST)
+            else -> MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST)
+        }
+        super.onMeasure(constrainedWidthSpec, heightMeasureSpec)
     }
 
     private class V1ArrowClusterView(context: Context) : View(context) {

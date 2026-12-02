@@ -38,9 +38,10 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
 
     companion object {
         const val MIN_TILE_WIDTH_DP: Float = 58f
-        const val STANDARD_TILE_WIDTH_DP: Float = 62f
+        const val STANDARD_TILE_WIDTH_DP: Float = 76f
         const val COMPACT_TILE_WIDTH_DP: Float = 58f
-        const val TILE_HEIGHT_DP: Float = 74f
+        const val TILE_HEIGHT_DP: Float = 84f
+        const val COMPACT_TILE_HEIGHT_DP: Float = 72f
         const val STANDARD_TILE_GAP_DP: Float = 8f
         const val COMPACT_TILE_GAP_DP: Float = 6f
         private const val MPH_TO_KMH: Double = 1.609344
@@ -61,6 +62,8 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     val tileWidthDp: Float
         get() = (if (isCompactLowDpiMode) COMPACT_TILE_WIDTH_DP else STANDARD_TILE_WIDTH_DP)
             .coerceAtLeast(MIN_TILE_WIDTH_DP)
+    val tileHeightDp: Float
+        get() = if (isCompactLowDpiMode) COMPACT_TILE_HEIGHT_DP else TILE_HEIGHT_DP
     val effectiveTextScale: Float
         get() = if (isCompactLowDpiMode) {
             AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
@@ -114,10 +117,12 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         bogeyCount: Int = 0,
         useMetricUnits: Boolean = this.useMetricUnits
     ) {
+        // Single source of truth for active radar frequencies is TopRightAlertHudView below SESSION;
+        // bottom-right pod gauge strictly renders SPEED and LIMIT tiles alongside the detector status badge.
         val nextSnapshot = SpeedLimitEvaluator.computeGaugeSnapshot(
             speedMph = speedMph,
             speedLimitMph = speedLimitMph,
-            activeRadar = activeRadar,
+            activeRadar = null,
             unidenState = unidenState,
             isMuted = isMuted
         )
@@ -135,9 +140,10 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val tileW = tileWidthDp
+        val tileH = tileHeightDp
         val gap = if (isCompactLowDpiMode) COMPACT_TILE_GAP_DP else STANDARD_TILE_GAP_DP
         val desiredW = ((tileW * 2f + gap) * density).roundToInt()
-        val desiredH = (TILE_HEIGHT_DP * density).roundToInt()
+        val desiredH = (tileH * density).roundToInt()
         setMeasuredDimension(
             resolveSize(desiredW, widthMeasureSpec),
             resolveSize(desiredH, heightMeasureSpec)
@@ -153,7 +159,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         val gap = (if (isCompactLowDpiMode) COMPACT_TILE_GAP_DP else STANDARD_TILE_GAP_DP) * density
         val minBoxW = MIN_TILE_WIDTH_DP * density
         val boxWidth = maxOf(minBoxW, tileWidthDp * density).coerceAtMost(((w - gap) / 2f).coerceAtLeast(minBoxW))
-        val boxHeight = minOf(h - 2f * density, TILE_HEIGHT_DP * density).coerceAtLeast(48f * density)
+        val boxHeight = minOf(h - 2f * density, tileHeightDp * density).coerceAtLeast(48f * density)
         val topBox = ((h - boxHeight) / 2f).coerceAtLeast(0f)
 
         val totalContentW = boxWidth * 2f + gap
@@ -188,7 +194,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         val scale = effectiveTextScale
         val innerPad = (if (isCompactLowDpiMode) 4.5f else 5f) * density
         val maxTextW = (boxWidth - innerPad * 2f).coerceAtLeast(16f * density)
-        val desiredNumPx = 23f * density * scale
+        val desiredNumPx = 25f * density * scale
         val minNumPx = 13.5f * density
 
         val fittedSpeedPx = AutoHudTextFit.fitSingleLinePaintTextSize(
@@ -268,25 +274,25 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = "SPEED",
-            desiredSizePx = 8f * density * scale,
+            desiredSizePx = 8.5f * density * scale,
             minSizePx = 6.5f * density,
             maxWidthPx = maxTextW
         )
-        canvas.drawText("SPEED", cx, top + 13.5f * density, labelPaint)
+        canvas.drawText("SPEED", cx, top + 14.5f * density, labelPaint)
 
         monoBoldPaint.color = textColor
         monoBoldPaint.textSize = numericTextSizePx
-        canvas.drawText(speedStr, cx, top + height * 0.68f, monoBoldPaint)
+        canvas.drawText(speedStr, cx, top + height * 0.67f, monoBoldPaint)
 
         labelPaint.color = Color.rgb(100, 116, 139)
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = unitStr,
-            desiredSizePx = 7.5f * density * scale,
+            desiredSizePx = 8f * density * scale,
             minSizePx = 6f * density,
             maxWidthPx = maxTextW
         )
-        canvas.drawText(unitStr, cx, top + height - 5.5f * density, labelPaint)
+        canvas.drawText(unitStr, cx, top + height - 6.5f * density, labelPaint)
     }
 
     private fun drawLimitBox(
@@ -316,35 +322,35 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = "LIMIT",
-            desiredSizePx = 8f * density * scale,
+            desiredSizePx = 8.5f * density * scale,
             minSizePx = 6.5f * density,
             maxWidthPx = maxTextW
         )
-        canvas.drawText("LIMIT", cx, top + 13.5f * density, labelPaint)
+        canvas.drawText("LIMIT", cx, top + 14.5f * density, labelPaint)
 
         monoBoldPaint.color = Color.WHITE
         monoBoldPaint.textSize = numericTextSizePx
-        canvas.drawText(limitStr, cx, top + height * 0.68f, monoBoldPaint)
+        canvas.drawText(limitStr, cx, top + height * 0.67f, monoBoldPaint)
 
         labelPaint.color = Color.rgb(148, 163, 184)
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = unitStr,
-            desiredSizePx = 7.5f * density * scale,
+            desiredSizePx = 8f * density * scale,
             minSizePx = 6f * density,
             maxWidthPx = maxTextW
         )
-        canvas.drawText(unitStr, cx, top + height - 5.5f * density, labelPaint)
+        canvas.drawText(unitStr, cx, top + height - 6.5f * density, labelPaint)
     }
 }
 
 /**
- * Crisp single-line (`maxLines = 1`, `softWrap = false`) parameterized detector status badge rendered
- * inside the bottom-right telemetry pod:
- * - Connected: Emerald `#10B981` (`R8 LIVE` / `R4 LIVE` / `R9 LIVE` / `V1 LIVE`)
- * - Disconnected: **ALWAYS high-contrast red `#EF4444`** (`NO R8` / `NO R4` / `NO R9` / `NO V1` / `NO DET`)
- * - Scanning (when disconnected & user taps pill or BLE scanning): **ALWAYS high-contrast red `#EF4444`**
- *   showing `SCANNING`
+ * Compact parameterized 2–3 character detector status badge (`R8` / `R4` / `R9` / `V1` / `DET`)
+ * rendered inside Row 2 of the bottom-right telemetry pod:
+ * - Connected/live: Emerald `#10B981`
+ * - Disconnected/scanning: **ALWAYS high-contrast red `#EF4444`**
+ * - Compact padding (`8.dp` horizontal, `6.dp` vertical, `minWidth = 42.dp`, `maxLines = 1`, `softWrap = false`),
+ *   clickable via [hitTest] to trigger BLE scan/reconnect.
  */
 class DetectorStatusPillView @JvmOverloads constructor(
     context: Context,
@@ -355,10 +361,21 @@ class DetectorStatusPillView @JvmOverloads constructor(
     companion object {
         val CONNECTED_EMERALD_COLOR: Int = Color.rgb(16, 185, 129) // #10B981
         val DISCONNECTED_RED_COLOR: Int = Color.rgb(239, 68, 68)   // #EF4444
+        const val MIN_PILL_WIDTH_DP: Float = 42f
+        const val HORIZONTAL_PADDING_DP: Float = 8f
+        const val VERTICAL_PADDING_DP: Float = 6f
 
         fun normalizeDetectorShortName(raw: String?): String {
             val cleaned = raw?.trim()?.uppercase(Locale.US).orEmpty()
-            return if (cleaned.isBlank()) "DET" else cleaned.take(4)
+            return when {
+                cleaned.isBlank() -> "R8"
+                cleaned.contains("R4") -> "R4"
+                cleaned.contains("R8") -> "R8"
+                cleaned.contains("R9") -> "R9"
+                cleaned.contains("V1") || cleaned.contains("VALENTINE") -> "V1"
+                cleaned.length in 2..3 -> cleaned
+                else -> "DET"
+            }
         }
 
         fun resolveLabel(
@@ -366,12 +383,8 @@ class DetectorStatusPillView @JvmOverloads constructor(
             detectorShortName: String,
             isManualScanFeedbackActive: Boolean = false
         ): String {
-            val shortName = normalizeDetectorShortName(detectorShortName)
-            return when {
-                unidenState is UnidenConnectionState.Connected -> "$shortName LIVE"
-                isManualScanFeedbackActive || unidenState is UnidenConnectionState.Scanning -> "SCANNING"
-                else -> "NO $shortName"
-            }
+            // Always return the compact 2-3 character detector model code (R8, R4, R9, V1, DET)
+            return normalizeDetectorShortName(detectorShortName)
         }
     }
 
@@ -399,12 +412,12 @@ class DetectorStatusPillView @JvmOverloads constructor(
         includeFontPadding = false
         gravity = Gravity.CENTER
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        letterSpacing = 0.04f
+        letterSpacing = 0.03f
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         setTextColor(Color.WHITE)
-        minHeight = dp(38f)
-        minWidth = dp(74f)
-        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+        minHeight = dp(36f)
+        minWidth = dp(MIN_PILL_WIDTH_DP)
+        setPadding(dp(HORIZONTAL_PADDING_DP), dp(VERTICAL_PADDING_DP), dp(HORIZONTAL_PADDING_DP), dp(VERTICAL_PADDING_DP))
         background = pillBackground
         updateStatus(
             unidenState = UnidenConnectionState.Disconnected,
@@ -416,14 +429,9 @@ class DetectorStatusPillView @JvmOverloads constructor(
     fun setCompactLowDpiMode(enabled: Boolean) {
         if (isCompactLowDpiMode == enabled) return
         isCompactLowDpiMode = enabled
-        minHeight = dp(if (enabled) 34f else 38f)
-        minWidth = dp(if (enabled) 66f else 74f)
-        setPadding(
-            dp(if (enabled) 8f else 10f),
-            dp(if (enabled) 5f else 6f),
-            dp(if (enabled) 8f else 10f),
-            dp(if (enabled) 5f else 6f)
-        )
+        minHeight = dp(if (enabled) 34f else 36f)
+        minWidth = dp(MIN_PILL_WIDTH_DP)
+        setPadding(dp(HORIZONTAL_PADDING_DP), dp(VERTICAL_PADDING_DP), dp(HORIZONTAL_PADDING_DP), dp(VERTICAL_PADDING_DP))
         AutoHudTextFit.applyScaledSingleLineText(this, 12f, isCompactLowDpi = enabled)
         requestLayout()
     }
@@ -450,22 +458,23 @@ class DetectorStatusPillView @JvmOverloads constructor(
 
         if (connected) {
             currentBorderColor = CONNECTED_EMERALD_COLOR
-            pillBackground.setColor(Color.argb(238, 6, 78, 59))
-            pillBackground.setStroke(dp(1.6f).coerceAtLeast(1), CONNECTED_EMERALD_COLOR)
-            setTextColor(Color.rgb(209, 250, 229))
+            pillBackground.setColor(CONNECTED_EMERALD_COLOR)
+            pillBackground.setStroke(dp(1.5f).coerceAtLeast(1), Color.rgb(167, 243, 208))
+            setTextColor(Color.WHITE)
             contentDescription = "$label, radar detector connected"
         } else {
             // Disconnected & Scanning states remain ALWAYS high-contrast red (#EF4444)
             currentBorderColor = DISCONNECTED_RED_COLOR
-            pillBackground.setColor(
-                if (scanning) Color.argb(244, 127, 29, 29) else Color.argb(242, 69, 10, 10)
+            pillBackground.setColor(DISCONNECTED_RED_COLOR)
+            pillBackground.setStroke(
+                dp(1.6f).coerceAtLeast(1),
+                if (scanning) Color.rgb(254, 240, 138) else Color.rgb(254, 202, 202)
             )
-            pillBackground.setStroke(dp(1.8f).coerceAtLeast(1), DISCONNECTED_RED_COLOR)
             setTextColor(Color.WHITE)
             contentDescription = if (scanning) {
-                "Scanning for radar detector"
+                "$label, scanning for radar detector"
             } else {
-                "$label. Tap to scan and reconnect radar detector"
+                "$label disconnected. Tap to scan and reconnect radar detector"
             }
         }
     }

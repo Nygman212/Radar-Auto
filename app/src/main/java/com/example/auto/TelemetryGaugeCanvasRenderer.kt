@@ -136,9 +136,17 @@ class TelemetryGaugeCanvasRenderer(
         val wPx = width.roundToInt().coerceAtLeast(1)
         val hPx = height.roundToInt().coerceAtLeast(1)
         val bucket = state.activeBucket
-        val liveLat = TelemetryRenderDataHub.liveLatG
-        val liveLong = TelemetryRenderDataHub.liveLongG
-        val liveCombined = TelemetryRenderDataHub.liveCombinedG
+        val hasLiveHubSample = TelemetryRenderDataHub.lastGUpdateMs > 0L
+        val rawLat = if (hasLiveHubSample) TelemetryRenderDataHub.liveLatG else state.currentLateralG.toFloat()
+        val rawLong = if (hasLiveHubSample) TelemetryRenderDataHub.liveLongG else state.currentLongitudinalG.toFloat()
+        val rawCombined = if (hasLiveHubSample) TelemetryRenderDataHub.liveCombinedG else state.currentCombinedG.toFloat()
+        val liveLat = TelemetryRenderDataHub.sanitizeAxisG(rawLat)
+        val liveLong = TelemetryRenderDataHub.sanitizeAxisG(rawLong)
+        val liveCombined = TelemetryRenderDataHub.sanitizeCombinedG(
+            liveLat,
+            liveLong,
+            rawCombined
+        )
         val scaleMaxG = TelemetryRenderDataHub.resolveAutoScaleMaxG(liveCombined, bucket)
 
         // 1. Blit pre-rendered static dial bitmap (rebuilt strictly on size/DPI/theme/scale change)
@@ -167,11 +175,11 @@ class TelemetryGaugeCanvasRenderer(
                 windowMs = tailWindowMs
             )
             if (count >= 2) {
-                var prevX = mapGX(cx, radius, trailLatBuf[0], trailLongBuf[0], invScale)
-                var prevY = mapGY(cy, radius, trailLatBuf[0], trailLongBuf[0], invScale)
+                var prevX = mapGX(cx, radius, TelemetryRenderDataHub.sanitizeAxisG(trailLatBuf[0]), TelemetryRenderDataHub.sanitizeAxisG(trailLongBuf[0]), invScale)
+                var prevY = mapGY(cy, radius, TelemetryRenderDataHub.sanitizeAxisG(trailLatBuf[0]), TelemetryRenderDataHub.sanitizeAxisG(trailLongBuf[0]), invScale)
                 for (i in 1 until count) {
-                    val curX = mapGX(cx, radius, trailLatBuf[i], trailLongBuf[i], invScale)
-                    val curY = mapGY(cy, radius, trailLatBuf[i], trailLongBuf[i], invScale)
+                    val curX = mapGX(cx, radius, TelemetryRenderDataHub.sanitizeAxisG(trailLatBuf[i]), TelemetryRenderDataHub.sanitizeAxisG(trailLongBuf[i]), invScale)
+                    val curY = mapGY(cy, radius, TelemetryRenderDataHub.sanitizeAxisG(trailLatBuf[i]), TelemetryRenderDataHub.sanitizeAxisG(trailLongBuf[i]), invScale)
                     val freshness = (1f - trailAgeBuf[i]).coerceIn(0f, 1f)
                     val decay = freshness.toDouble().pow(1.55).toFloat()
                     val alpha = (decay * 205f).roundToInt().coerceIn(0, 220)
@@ -187,8 +195,8 @@ class TelemetryGaugeCanvasRenderer(
                 val freshness = (1f - trailAgeBuf[0]).coerceIn(0f, 1f)
                 val alpha = (freshness * 160f).roundToInt().coerceIn(0, 180)
                 if (alpha > 4) {
-                    val px = mapGX(cx, radius, trailLatBuf[0], trailLongBuf[0], invScale)
-                    val py = mapGY(cy, radius, trailLatBuf[0], trailLongBuf[0], invScale)
+                    val px = mapGX(cx, radius, TelemetryRenderDataHub.sanitizeAxisG(trailLatBuf[0]), TelemetryRenderDataHub.sanitizeAxisG(trailLongBuf[0]), invScale)
+                    val py = mapGY(cy, radius, TelemetryRenderDataHub.sanitizeAxisG(trailLatBuf[0]), TelemetryRenderDataHub.sanitizeAxisG(trailLongBuf[0]), invScale)
                     cometDotPaint.color = Color.argb(alpha, accentR, accentG, accentB)
                     canvas.drawCircle(px, py, 2.0f * density, cometDotPaint)
                 }
@@ -231,30 +239,31 @@ class TelemetryGaugeCanvasRenderer(
     ) {
         val tickHalf = (if (radius < 22f * density) 2.5f else 3.5f) * density
         peakMarkerPaint.strokeWidth = 1.8f * density
+        val maxPlausible = TelemetryRenderDataHub.MAX_PLAUSIBLE_VEHICLE_G.toDouble()
 
         // Left peak (-X)
-        if (bucket.peakLeftG >= 0.05) {
+        if (bucket.peakLeftG in 0.05..maxPlausible) {
             val frac = (bucket.peakLeftG.toFloat() * invScale).coerceIn(0f, 1f)
             val x = cx - frac * radius
             peakMarkerPaint.color = peakColorFor(bucket.peakLeftG)
             canvas.drawLine(x, cy - tickHalf, x, cy + tickHalf, peakMarkerPaint)
         }
         // Right peak (+X)
-        if (bucket.peakRightG >= 0.05) {
+        if (bucket.peakRightG in 0.05..maxPlausible) {
             val frac = (bucket.peakRightG.toFloat() * invScale).coerceIn(0f, 1f)
             val x = cx + frac * radius
             peakMarkerPaint.color = peakColorFor(bucket.peakRightG)
             canvas.drawLine(x, cy - tickHalf, x, cy + tickHalf, peakMarkerPaint)
         }
         // Acceleration peak (forward/up -> -Y on screen)
-        if (bucket.peakAccelG >= 0.05) {
+        if (bucket.peakAccelG in 0.05..maxPlausible) {
             val frac = (bucket.peakAccelG.toFloat() * invScale).coerceIn(0f, 1f)
             val y = cy - frac * radius
             peakMarkerPaint.color = peakColorFor(bucket.peakAccelG)
             canvas.drawLine(cx - tickHalf, y, cx + tickHalf, y, peakMarkerPaint)
         }
         // Braking peak (rear/down -> +Y on screen)
-        if (bucket.peakBrakeG >= 0.05) {
+        if (bucket.peakBrakeG in 0.05..maxPlausible) {
             val frac = (bucket.peakBrakeG.toFloat() * invScale).coerceIn(0f, 1f)
             val y = cy + frac * radius
             peakMarkerPaint.color = peakColorFor(bucket.peakBrakeG)

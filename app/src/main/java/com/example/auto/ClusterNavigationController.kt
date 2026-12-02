@@ -40,6 +40,7 @@ import com.example.state.RouteDestination
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
+import com.example.state.legDistanceMeters
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -446,32 +447,49 @@ class ClusterNavigationController(
             step: NavStepPreview?,
             activeRoutePlan: OpenRoutePlan?,
             destination: RouteDestination,
-            heldLastValidStep: NavStepPreview? = null
+            heldLastValidStep: NavStepPreview? = null,
+            activeStepIndex: Int = 0,
+            activeNavigationState: ActiveNavigationState? = null
         ): NavStepPreview? {
+            val planSteps = activeNavigationState?.steps?.takeIf { it.isNotEmpty() }
+                ?: activeRoutePlan?.steps.orEmpty()
+            val safeIdx = if (planSteps.isNotEmpty()) {
+                (activeNavigationState?.activeStepIndex ?: activeStepIndex).coerceIn(0, planSteps.lastIndex)
+            } else {
+                0
+            }
+            val atomicPrimaryStep = activeNavigationState?.primaryStep ?: planSteps.getOrNull(safeIdx)
+            val atomicNextStep = activeNavigationState?.nextStep
+                ?: planSteps.getOrNull(safeIdx + 1)?.takeIf {
+                    it != atomicPrimaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, atomicPrimaryStep)
+                }
+            val atomicNextLegMeters = activeNavigationState?.nextStepLegDistanceMeters?.takeIf { it > 0 }
+                ?: ActiveNavigationState.resolveFixedLegDistanceMeters(planSteps, safeIdx + 1)
+                    .takeIf { it > 0 }
+                ?: atomicNextStep?.legDistanceMeters?.takeIf { it > 0 }
+
             if (step == null) {
                 val plan = activeRoutePlan
                 val totalMeters = plan?.totalDistanceMeters?.coerceAtLeast(0) ?: 0
                 val totalSeconds = plan?.totalDurationSeconds?.coerceAtLeast(0) ?: 0
                 if (plan != null && (totalMeters > 0 || totalSeconds > 0)) {
-                    val firstStep = plan.steps.firstOrNull {
-                        it.distanceMeters > 0 || it.instruction.isNotBlank() || it.roadName.isNotBlank()
-                    }
-                    val nextStep = plan.steps.drop(1).firstOrNull {
-                        it.instruction.isNotBlank() || it.roadName.isNotBlank()
-                    }
-                    val stepMeters = firstStep?.distanceMeters
+                    val primaryRouteStep = atomicPrimaryStep ?: plan.steps.getOrNull(safeIdx)
+                    val nextRouteStep = atomicNextStep
+                    val stepMeters = primaryRouteStep?.legDistanceMeters
                         ?.takeIf { it > 0 }
-                        ?: firstStep?.routeOffsetMeters?.takeIf { it > 0 }
+                        ?: primaryRouteStep?.distanceMeters?.takeIf { it > 0 }
+                        ?: primaryRouteStep?.routeOffsetMeters?.takeIf { it > 0 }
                         ?: totalMeters.coerceAtLeast(10)
-                    val road = firstStep?.roadName?.trim().orEmpty()
+                    val road = primaryRouteStep?.roadName?.trim().orEmpty()
                         .ifBlank { plan.routeSummary.trim() }
-                    val cue = firstStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
+                    val cue = primaryRouteStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
                         ?: if (road.isNotEmpty()) "Continue on $road" else "Continue to ${destination.name.ifBlank { "Destination" }}"
-                    val nextPreview = nextStep?.let { ns ->
+                    val nextPreview = nextRouteStep?.let { ns ->
+                        val fixedLeg = atomicNextLegMeters ?: ns.legDistanceMeters.coerceAtLeast(10)
                         NextNavStepPreview(
                             instruction = ns.instruction.ifBlank { ns.maneuverDirection.shortLabel },
                             roadName = ns.roadName,
-                            distanceMeters = ns.distanceMeters.coerceAtLeast(100),
+                            distanceMeters = fixedLeg,
                             maneuverDirection = ns.maneuverDirection,
                             exitNumber = ns.exitNumber
                         )
@@ -485,9 +503,9 @@ class ClusterNavigationController(
                         distanceMeters = stepMeters,
                         remainingMeters = resolvedTotalMeters,
                         remainingSeconds = resolvedTotalSeconds,
-                        maneuverDirection = firstStep?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
-                        exitNumber = firstStep?.exitNumber,
-                        isHighwayRoad = firstStep?.isHighwayApproach ?: false,
+                        maneuverDirection = primaryRouteStep?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
+                        exitNumber = primaryRouteStep?.exitNumber,
+                        isHighwayRoad = primaryRouteStep?.isHighwayApproach ?: false,
                         nextStep = nextPreview
                     )
                 }
@@ -553,8 +571,7 @@ class ClusterNavigationController(
                 step.distanceMeters > 0 -> step.distanceMeters
                 step.maneuverDirection == ManeuverDirection.ARRIVE -> resolvedRemainingMeters.coerceAtLeast(10)
                 (heldLastValidStep?.distanceMeters ?: 0) > 0 -> heldLastValidStep!!.distanceMeters.coerceAtMost(max(10, resolvedRemainingMeters))
-                else -> activeRoutePlan?.steps?.firstOrNull { it.distanceMeters > 0 }
-                    ?.distanceMeters
+                else -> atomicPrimaryStep?.legDistanceMeters?.takeIf { it > 0 }
                     ?.coerceAtMost(max(10, resolvedRemainingMeters))
                     ?: resolvedRemainingMeters
             }
@@ -565,24 +582,39 @@ class ClusterNavigationController(
                 finalRemainingMeters > 0 -> (finalRemainingMeters / 13.4).roundToInt().coerceAtLeast(1)
                 else -> 0
             }
-            val resolvedRoadName = step.roadName.trim().ifBlank {
-                heldLastValidStep?.roadName?.trim().orEmpty()
-                    .ifBlank {
-                        activeRoutePlan?.steps?.firstOrNull { it.roadName.isNotBlank() }?.roadName?.trim().orEmpty()
-                            .ifBlank { activeRoutePlan?.routeSummary?.trim().orEmpty() }
-                    }
-            }
-            val resolvedInstruction = step.instruction.trim().ifBlank {
-                activeRoutePlan?.steps?.firstOrNull { it.instruction.isNotBlank() }?.instruction?.trim()
-                    ?: heldLastValidStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
-                    ?: if (resolvedRoadName.isNotEmpty()) "Continue on $resolvedRoadName" else step.maneuverDirection.shortLabel
+            val resolvedRoadName = atomicPrimaryStep?.roadName?.trim()?.takeIf { it.isNotBlank() }
+                ?: step.roadName.trim().ifBlank {
+                    heldLastValidStep?.roadName?.trim().orEmpty()
+                        .ifBlank { activeRoutePlan?.routeSummary?.trim().orEmpty() }
+                }
+            val resolvedInstruction = atomicPrimaryStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
+                ?: step.instruction.trim().ifBlank {
+                    heldLastValidStep?.instruction?.trim()?.takeIf { it.isNotBlank() }
+                        ?: if (resolvedRoadName.isNotEmpty()) "Continue on $resolvedRoadName" else step.maneuverDirection.shortLabel
+                }
+            val syncedNextStep = if (planSteps.isNotEmpty()) {
+                atomicNextStep?.let { ns ->
+                    val fixedLeg = atomicNextLegMeters ?: ns.legDistanceMeters.coerceAtLeast(10)
+                    NextNavStepPreview(
+                        instruction = ns.instruction.ifBlank { ns.maneuverDirection.shortLabel },
+                        roadName = ns.roadName,
+                        distanceMeters = fixedLeg,
+                        maneuverDirection = ns.maneuverDirection,
+                        exitNumber = ns.exitNumber
+                    )
+                }
+            } else {
+                step.nextStep
             }
             return step.copy(
                 instruction = resolvedInstruction,
                 roadName = resolvedRoadName,
                 distanceMeters = resolvedStepMeters,
                 remainingMeters = finalRemainingMeters,
-                remainingSeconds = resolvedRemainingSeconds
+                remainingSeconds = resolvedRemainingSeconds,
+                maneuverDirection = atomicPrimaryStep?.maneuverDirection ?: step.maneuverDirection,
+                exitNumber = atomicPrimaryStep?.exitNumber ?: step.exitNumber,
+                nextStep = syncedNextStep
             )
         }
 
@@ -602,9 +634,18 @@ class ClusterNavigationController(
             includeManeuverStep: Boolean = true,
             activeRoutePlan: OpenRoutePlan? = null,
             useMetricUnits: Boolean = false,
-            heldLastValidStep: NavStepPreview? = null
+            heldLastValidStep: NavStepPreview? = null,
+            activeStepIndex: Int = 0,
+            activeNavigationState: ActiveNavigationState? = null
         ): Trip {
-            val effectiveStep = resolveEffectiveStep(step, activeRoutePlan, destination, heldLastValidStep)
+            val effectiveStep = resolveEffectiveStep(
+                step = step,
+                activeRoutePlan = activeRoutePlan,
+                destination = destination,
+                heldLastValidStep = heldLastValidStep,
+                activeStepIndex = activeStepIndex,
+                activeNavigationState = activeNavigationState
+            )
                 ?: NavStepPreview(
                     instruction = "Continue to ${destination.name.ifBlank { "Destination" }}",
                     roadName = currentRoadName.orEmpty(),
@@ -1327,10 +1368,12 @@ class ClusterNavigationController(
                 recalculationStartedAtMs = null
                 useExtendedLoadingTrip = false
                 stepForCluster = resolveEffectiveStep(
-                    step = step,
+                    step = resolvedCenterNavState.activeStepPreview ?: step,
                     activeRoutePlan = activeRoutePlan,
                     destination = destination,
-                    heldLastValidStep = heldSnapshot
+                    heldLastValidStep = heldSnapshot,
+                    activeStepIndex = resolvedCenterNavState.activeStepIndex.coerceAtLeast(0),
+                    activeNavigationState = resolvedCenterNavState
                 )
             }
 
@@ -1473,7 +1516,9 @@ class ClusterNavigationController(
                     includeManeuverStep = includeManeuverStep,
                     activeRoutePlan = activeRoutePlan,
                     useMetricUnits = useMetricUnits,
-                    heldLastValidStep = lastValidStepSnapshot
+                    heldLastValidStep = lastValidStepSnapshot,
+                    activeStepIndex = resolvedCenterNavState.activeStepIndex.coerceAtLeast(0),
+                    activeNavigationState = resolvedCenterNavState
                 )
             }
 

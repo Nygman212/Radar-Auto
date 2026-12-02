@@ -17,6 +17,7 @@ import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
+import com.example.state.legDistanceMeters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,7 +44,7 @@ import kotlin.math.sin
  */
 object NavigatorHolder {
 
-    private const val STEP_ADVANCE_RADIUS_METERS = 48.0
+    private const val STEP_ADVANCE_RADIUS_METERS = 25.0 // ~82 ft deterministic step advance radius
     internal const val ARRIVAL_RADIUS_MAX_FEET = 150.0
     internal const val ARRIVAL_RADIUS_METERS = 45.72 // 150.0 ft strict maximum arrival radius
     internal const val ARRIVAL_PASS_BY_MIN_RADIUS_METERS = 22.86 // 75.0 ft tight pass-by radius at higher speeds
@@ -166,8 +167,13 @@ object NavigatorHolder {
         }
     }
 
+    private fun isSimulationActive(): Boolean =
+        RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isRunning.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+
     fun startRoute(destination: RouteDestination, autoSimulate: Boolean = false) {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         routeFetchJob?.cancel()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
@@ -229,7 +235,7 @@ object NavigatorHolder {
      * Recalculates the active route silently when the driver toggles Avoid Tolls or Avoid Highways.
      */
     fun recalculateForRoutePreferences() {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         val currentDest = RadarAppState.activeDestination.value ?: return
         if (!MapsConfig.hasConfiguredTomTomKey()) return
         val origin = RadarAppState.currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
@@ -282,7 +288,7 @@ object NavigatorHolder {
      * or starts direct navigation to [poi] if currently in Cruise Mode.
      */
     fun setPitStopWaypoint(poi: RoutePoi) {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         val currentDest = RadarAppState.activeDestination.value
         if (currentDest == null) {
             RadarAppState.startNavigation(poi.toRouteDestination())
@@ -336,7 +342,7 @@ object NavigatorHolder {
      * Removes the active intermediate pit-stop and silently recalculates the direct fastest route.
      */
     fun clearPitStopWaypoint(reason: String = "Skipped pit-stop") {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         val previousStop = RadarAppState.activePitStop.value ?: return
         RadarAppState.updateActivePitStop(null)
         RadarAppState.appendLog("PIT-STOP", "$reason: ${previousStop.name}")
@@ -374,7 +380,7 @@ object NavigatorHolder {
      * Switches to the next fastest TomTom alternative route (1-tap Detour from Android Auto).
      */
     fun requestDetourRoute() {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         val currentDest = RadarAppState.activeDestination.value ?: run {
             RadarAppState.appendLog("DETOUR", "No active destination for detour", isWarning = true)
             return
@@ -465,7 +471,7 @@ object NavigatorHolder {
      * refreshing shared route geometry and turn-by-turn state (automatically synced to Android Auto).
      */
     fun selectRouteAlternative(index: Int): Boolean {
-        if (RadarAppState.isSimulationLoopActive.value) return false
+        if (isSimulationActive()) return false
         val currentAlternatives = alternativePlans
         val selectedPlan = currentAlternatives.getOrNull(index) ?: return false
         if (index == activeAlternativeIndex && activePlan === selectedPlan) {
@@ -496,10 +502,14 @@ object NavigatorHolder {
         alternatives: List<OpenRoutePlan> = listOf(plan),
         selectedIndex: Int = 0
     ) {
+        val normalizedSteps = ActiveNavigationState.normalizeStepLegDistances(plan.steps)
         val cleanedPlan = if (plan.points.size >= 4) {
-            plan.copy(points = TomTomRoadSnapper.cleanPlannedRouteGeometry(plan.points))
+            plan.copy(
+                points = TomTomRoadSnapper.cleanPlannedRouteGeometry(plan.points),
+                steps = normalizedSteps
+            )
         } else {
-            plan
+            plan.copy(steps = normalizedSteps)
         }
         activePlan = cleanedPlan
         alternativePlans = alternatives
@@ -526,9 +536,11 @@ object NavigatorHolder {
 
         val upcoming = cleanedPlan.steps.getOrNull(initialIdx) ?: cleanedPlan.steps.firstOrNull()
         val initialStepDistance = if (initialIdx == 1) {
-            plan.steps.firstOrNull()?.distanceMeters ?: upcoming?.distanceMeters ?: plan.totalDistanceMeters
+            cleanedPlan.steps.firstOrNull()?.legDistanceMeters
+                ?: upcoming?.legDistanceMeters
+                ?: plan.totalDistanceMeters
         } else {
-            upcoming?.distanceMeters ?: plan.totalDistanceMeters
+            upcoming?.legDistanceMeters ?: plan.totalDistanceMeters
         }
         currentStepInitialDistanceMeters = initialStepDistance.coerceAtLeast(150)
         val clampedDurationSec = clampDisplayedRemainingSeconds(
@@ -551,15 +563,22 @@ object NavigatorHolder {
             freeFlowSeconds = plan.noTrafficDurationSeconds,
             reportedDelaySeconds = plan.trafficDelaySeconds
         )
-        val initialNextStep = cleanedPlan.steps.getOrNull(initialIdx + 1)?.let { second ->
-            NextNavStepPreview(
-                instruction = second.instruction,
-                roadName = second.roadName,
-                distanceMeters = second.distanceMeters,
-                maneuverDirection = second.maneuverDirection,
-                exitNumber = second.exitNumber
-            )
-        }
+        val initialNextStep = cleanedPlan.steps.getOrNull(initialIdx + 1)
+            ?.takeIf { it != upcoming && !ActiveNavigationState.isDuplicateManeuverSlot(it, upcoming) }
+            ?.let { second ->
+                val fixedNextLegMeters = ActiveNavigationState.resolveFixedLegDistanceMeters(
+                    steps = cleanedPlan.steps,
+                    stepIndex = initialIdx + 1
+                )
+                NextNavStepPreview(
+                    instruction = second.instruction,
+                    roadName = second.roadName,
+                    distanceMeters = fixedNextLegMeters,
+                    maneuverDirection = second.maneuverDirection,
+                    exitNumber = second.exitNumber,
+                    isHighwayRoad = isHighwayRoadForStep(plan = cleanedPlan, step = second, carPointIndex = 0)
+                )
+            }
         val initialPreview = NavStepPreview(
             instruction = upcoming?.instruction ?: "Proceed toward ${plan.destination.name}",
             roadName = upcoming?.roadName.orEmpty(),
@@ -734,7 +753,7 @@ object NavigatorHolder {
      * (silent — zero TTS or audio chime) and clears the prompt.
      */
     fun acceptFasterRouteOffer(offer: FasterRouteOffer) {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         fasterRouteDismissJob?.cancel()
         fasterRouteDismissJob = null
         RadarAppState.updateFasterRouteOffer(null)
@@ -867,7 +886,7 @@ object NavigatorHolder {
     }
 
     fun onLocationUpdated(location: Location) {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         val plan = activePlan ?: return
         if (RadarAppState.activeDestination.value == null) return
         if (RadarAppState.routeOverviewPendingDestination.value != null) return
@@ -937,19 +956,36 @@ object NavigatorHolder {
         if (plan.points.size >= 4 && !isRecalculatingRoute) {
             val crossTrackMeters = guardedProjection?.lateralMeters ?: computeDistanceToPolylineMeters(carPt, plan.points)
             val cooldownElapsed = (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS
-            when {
-                crossTrackMeters > OFF_ROUTE_IMMEDIATE_METERS && cooldownElapsed -> {
-                    triggerOffRouteRecalculation(carPt, plan.destination)
-                }
-                crossTrackMeters > OFF_ROUTE_THRESHOLD_METERS -> {
-                    offRouteStrikeCount++
-                    if (offRouteStrikeCount >= 2 && cooldownElapsed) {
-                        triggerOffRouteRecalculation(carPt, plan.destination)
-                    }
-                }
-                crossTrackMeters <= OFF_ROUTE_RECOVER_METERS -> {
-                    offRouteStrikeCount = 0
-                }
+            val safeStepIdxForHysteresis = if (plan.steps.isNotEmpty()) {
+                activeStepIndex.coerceIn(0, plan.steps.lastIndex)
+            } else {
+                0
+            }
+            val currentTurnStep = plan.steps.getOrNull(safeStepIdxForHysteresis)
+            val nextTurnStep = plan.steps.getOrNull(safeStepIdxForHysteresis + 1)
+            val distToActiveTurnVertex = currentTurnStep?.let {
+                AheadFilter.haversineMeters(carPt, LatLngPoint(it.maneuverLat, it.maneuverLng))
+            }
+            val distToNextTurnVertex = nextTurnStep?.let {
+                AheadFilter.haversineMeters(carPt, LatLngPoint(it.maneuverLat, it.maneuverLng))
+            }
+            val currentLegBearing = guardedProjection?.segmentBearingDeg
+            val nextLegBearingForHysteresis = if (plan.steps.isNotEmpty()) {
+                TbtStepWatchdog.computeNextLegBearingDeg(plan, safeStepIdxForHysteresis)
+            } else {
+                null
+            }
+            val shouldTriggerOffRoute = stepWatchdog.evaluateOffRouteHysteresis(
+                crossTrackMeters = crossTrackMeters,
+                vehicleBearingDeg = vehicleBearingDeg,
+                currentLegBearingDeg = currentLegBearing,
+                nextLegBearingDeg = nextLegBearingForHysteresis,
+                distanceToCurrentStepVertexMeters = distToActiveTurnVertex ?: Double.MAX_VALUE,
+                distanceToNextStepVertexMeters = distToNextTurnVertex
+            )
+            offRouteStrikeCount = stepWatchdog.consecutiveOffRouteTickCount()
+            if (shouldTriggerOffRoute && cooldownElapsed) {
+                triggerOffRouteRecalculation(carPt, plan.destination)
             }
         }
 
@@ -1045,14 +1081,26 @@ object NavigatorHolder {
                 horizontalAccuracyMeters = horizontalAccuracy
             )
 
+            val projectedProgressMeters = guardedProjection?.progressMeters
+                ?: AheadFilter.projectOntoRoute(carPt, plan.points)?.first
             while (idx < steps.lastIndex) {
                 val iterStep = steps.getOrNull(idx) ?: break
                 val stepTarget = LatLngPoint(iterStep.maneuverLat, iterStep.maneuverLng)
                 val dStep = AheadFilter.haversineMeters(carPt, stepTarget)
-                if (dStep <= STEP_ADVANCE_RADIUS_METERS) {
+                val nextStep = steps.getOrNull(idx + 1)
+                val stepTargetOffsetMeters: Double? = when {
+                    iterStep.routeOffsetMeters > 0 ->
+                        iterStep.routeOffsetMeters.toDouble()
+                    else ->
+                        AheadFilter.projectOntoRoute(stepTarget, plan.points)?.first
+                }
+                val passedCumulativeOffset = projectedProgressMeters != null &&
+                    stepTargetOffsetMeters != null &&
+                    projectedProgressMeters >= (stepTargetOffsetMeters - STEP_ADVANCE_RADIUS_METERS)
+                if (dStep < STEP_ADVANCE_RADIUS_METERS || passedCumulativeOffset) {
                     idx++
                 } else {
-                    val nextStep = steps.getOrNull(idx + 1) ?: break
+                    if (nextStep == null) break
                     val nextIsHighway = isHighwayRoadForStep(plan = plan, step = nextStep, carPointIndex = carPointIdx)
                     // Overpass Snap Guard: do not skip into a highway "CONTINUE" step while on a surface street without traversing a ramp link
                     if (TbtStepWatchdog.isPrematureHighwayContinueStep(
@@ -1087,6 +1135,13 @@ object NavigatorHolder {
             val nextLegBearing = TbtStepWatchdog.computeNextLegBearingDeg(plan, idx)
             val currentLegBearing = guardedProjection?.segmentBearingDeg
 
+            val preWatchdogStepOffsetMeters: Double? = preWatchdogStep.routeOffsetMeters
+                .takeIf { it > 0 }
+                ?.toDouble()
+                ?: AheadFilter.projectOntoRoute(
+                    LatLngPoint(preWatchdogStep.maneuverLat, preWatchdogStep.maneuverLng),
+                    plan.points
+                )?.first
             var clearedPassedFinalStep = false
             when (val action = stepWatchdog.evaluateStep(
                 stepIndex = idx,
@@ -1097,7 +1152,9 @@ object NavigatorHolder {
                 vehicleBearingDeg = vehicleBearingDeg,
                 nextLegBearingDeg = nextLegBearing,
                 currentLegBearingDeg = currentLegBearing,
-                nowMs = nowMs
+                nowMs = nowMs,
+                projectedProgressMeters = projectedProgressMeters,
+                stepCumulativeOffsetMeters = preWatchdogStepOffsetMeters
             )) {
                 is TbtWatchdogAction.ForceAdvanceNextStep -> {
                     idx = action.targetStepIndex.coerceIn(0, steps.lastIndex)
@@ -1108,7 +1165,8 @@ object NavigatorHolder {
                     RadarAppState.appendLog("TBT-WATCHDOG", "Cleared passed final step #${idx + 1}: ${action.reason}")
                 }
                 is TbtWatchdogAction.TriggerRouteResnap -> {
-                    // Local route re-snap first (confirmed strategy), then silent TomTom reroute if off-corridor
+                    // Local route re-snap first (confirmed strategy), then silent TomTom reroute only if
+                    // 3-tick off-route hysteresis (>35m cross-track AND >45° heading divergence) is satisfied
                     val resnappedIdx = attemptLocalRouteResnap(
                         plan = plan,
                         carPt = carPt,
@@ -1119,7 +1177,11 @@ object NavigatorHolder {
                         idx = resnappedIdx.coerceIn(0, steps.lastIndex)
                         stepWatchdog.resetStepProgress(idx)
                         RadarAppState.appendLog("TBT-WATCHDOG", "Local route re-snap -> step #${idx + 1}: ${action.reason}")
-                    } else if (!isRecalculatingRoute && (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS) {
+                    } else if (
+                        !isRecalculatingRoute &&
+                        (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS &&
+                        stepWatchdog.consecutiveOffRouteTickCount() >= TbtStepWatchdog.OFF_ROUTE_HYSTERESIS_REQUIRED_TICKS
+                    ) {
                         RadarAppState.appendLog("TBT-WATCHDOG", "Re-snap off-corridor; triggering silent reroute: ${action.reason}")
                         triggerOffRouteRecalculation(carPt, plan.destination)
                     }
@@ -1196,6 +1258,22 @@ object NavigatorHolder {
             } else {
                 rawIsHighway
             }
+            // Lock speed-limit matching to the active route segment (±30° bearing tolerance, <= 25m lateral distance,
+            // and road-class continuity) so parallel limited-access highways cannot hijack a surface street limit.
+            val currentPostedLimit = RadarAppState.speedLimitMph.value
+            val lockedSpeedLimit = resolveActiveRouteSegmentLockedSpeedLimitMph(
+                candidateSpeedLimitMph = currentPostedLimit,
+                candidateRoadName = RadarAppState.currentRoadName.value,
+                activeStepRoadName = currentStep.roadName,
+                activeSegmentIsHighway = isHighway,
+                lateralDistanceMeters = guardedProjection?.lateralMeters ?: 0.0,
+                activeSegmentBearingDeg = guardedProjection?.segmentBearingDeg,
+                candidateBearingDeg = vehicleBearingDeg
+            )
+            if (lockedSpeedLimit != null && lockedSpeedLimit != currentPostedLimit) {
+                RadarAppState.updateSpeedLimitMph(lockedSpeedLimit)
+            }
+
             val activeLanes = if (clearedPassedFinalStep) {
                 emptyList()
             } else {
@@ -1206,16 +1284,22 @@ object NavigatorHolder {
                     isHighway = isHighway
                 )
             }
-            val previewNextStep = steps.getOrNull(idx + 1)?.let { following ->
-                NextNavStepPreview(
-                    instruction = following.instruction,
-                    roadName = following.roadName,
-                    distanceMeters = following.distanceMeters,
-                    maneuverDirection = following.maneuverDirection,
-                    exitNumber = following.exitNumber,
-                    isHighwayRoad = isHighwayRoadForStep(plan = plan, step = following, carPointIndex = carPointIdx)
-                )
-            }
+            val previewNextStep = steps.getOrNull(idx + 1)
+                ?.takeIf { it != currentStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, currentStep) }
+                ?.let { following ->
+                    val fixedFollowingLegMeters = ActiveNavigationState.resolveFixedLegDistanceMeters(
+                        steps = steps,
+                        stepIndex = idx + 1
+                    )
+                    NextNavStepPreview(
+                        instruction = following.instruction,
+                        roadName = following.roadName,
+                        distanceMeters = fixedFollowingLegMeters,
+                        maneuverDirection = following.maneuverDirection,
+                        exitNumber = following.exitNumber,
+                        isHighwayRoad = isHighwayRoadForStep(plan = plan, step = following, carPointIndex = carPointIdx)
+                    )
+                }
             val resolvedInstruction = if (clearedPassedFinalStep) {
                 "Proceed to ${plan.destination.name}"
             } else {
@@ -1280,7 +1364,7 @@ object NavigatorHolder {
     }
 
     fun stopGuidance() {
-        if (RadarAppState.isSimulationLoopActive.value) return
+        if (isSimulationActive()) return
         routeRequestSeq.incrementAndGet()
         routeFetchJob?.cancel()
         simulationJob?.cancel()
@@ -1521,6 +1605,52 @@ object NavigatorHolder {
             return true
         }
         return drivingMode == DrivingEnvironmentMode.HIGHWAY
+    }
+
+    /**
+     * Restricts speed-limit lookups to the currently snapped active route segment using road-class
+     * continuity, a `±30°` bearing tolerance, and lateral corridor distance (`<= 25m`), preventing
+     * parallel limited-access highways (e.g., Henry Hudson Pkwy / NY-9A while driving north on
+     * Columbus Ave) from hijacking `LIMIT` (`50`) on a `25 mph` urban surface street.
+     */
+    internal fun resolveActiveRouteSegmentLockedSpeedLimitMph(
+        candidateSpeedLimitMph: Int?,
+        candidateRoadName: String?,
+        activeStepRoadName: String?,
+        activeSegmentIsHighway: Boolean,
+        lateralDistanceMeters: Double,
+        activeSegmentBearingDeg: Double?,
+        candidateBearingDeg: Double?,
+        fallbackSurfaceLimitMph: Int = 25
+    ): Int? {
+        if (candidateSpeedLimitMph == null || candidateSpeedLimitMph <= 0) {
+            return if (!activeSegmentIsHighway && !activeStepRoadName.isNullOrBlank()) {
+                fallbackSurfaceLimitMph
+            } else {
+                candidateSpeedLimitMph
+            }
+        }
+        val candidateLooksHighway = (!candidateRoadName.isNullOrBlank() &&
+            HIGHWAY_SHIELD_REGEX.containsMatchIn(candidateRoadName)) ||
+            candidateSpeedLimitMph >= 45
+        val activeStepLooksHighway = !activeStepRoadName.isNullOrBlank() &&
+            HIGHWAY_SHIELD_REGEX.containsMatchIn(activeStepRoadName)
+        val effectiveActiveIsHighway = activeSegmentIsHighway || activeStepLooksHighway
+
+        val isLockedToActiveSegment = TbtStepWatchdog.isCandidateLockedToActiveRouteSegment(
+            lateralDistanceMeters = lateralDistanceMeters,
+            vehicleOrCandidateBearingDeg = candidateBearingDeg,
+            activeSegmentBearingDeg = activeSegmentBearingDeg,
+            activeSegmentIsHighway = effectiveActiveIsHighway,
+            candidateIsHighway = candidateLooksHighway
+        )
+        return if (isLockedToActiveSegment) {
+            candidateSpeedLimitMph
+        } else if (!effectiveActiveIsHighway) {
+            fallbackSurfaceLimitMph
+        } else {
+            candidateSpeedLimitMph
+        }
     }
 
     private fun findNearestPointIndex(targetPt: LatLngPoint, points: List<LatLngPoint>): Int {

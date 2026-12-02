@@ -15,8 +15,8 @@ import kotlin.math.floor
 /**
  * Records driven route segments to local Room storage (`route_breadcrumbs`), enforces a strict
  * 7-day rolling retention window, and spatially aggregates repeated passes over the same ~35m
- * road corridor so frequent routes visually thicken and shift from Cyan (1x) to Teal/Gold (2-3x)
- * to Warm Amber (4x+) on the Android Auto map.
+ * road corridor so frequent routes visually thicken and shift from muted slate-blue (1x) to
+ * slate-teal/gold (2-3x) to warm amber (4x+) on the Android Auto map.
  */
 class RouteBreadcrumbRepository(
     private val dao: RouteBreadcrumbDao
@@ -35,6 +35,7 @@ class RouteBreadcrumbRepository(
         const val MIN_RECORD_SPEED_MPH: Double = 5.0
         const val DEFAULT_SIMPLIFY_TOLERANCE_METERS: Double = 5.5
         const val ARCHIVED_SESSION_CUTOFF_AGE_MS: Long = 20L * 60L * 1_000L
+        const val ACTIVE_ROUTE_MASK_RADIUS_METERS: Double = 20.0
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
         private const val MAX_RENDERED_SEGMENTS: Int = 900
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
@@ -163,6 +164,56 @@ class RouteBreadcrumbRepository(
             val projX = t * dx
             val projY = t * dy
             return kotlin.math.hypot(px - projX, py - projY)
+        }
+
+        /**
+         * Returns the minimum perpendicular distance in meters from [point] to any segment of
+         * [routePoints]. Returns [Double.POSITIVE_INFINITY] if [routePoints] has fewer than 2 vertices.
+         */
+        fun distanceToPolylineMeters(
+            point: LatLngPoint,
+            routePoints: List<LatLngPoint>
+        ): Double {
+            if (routePoints.size < 2) return Double.POSITIVE_INFINITY
+            var minDist = Double.POSITIVE_INFINITY
+            for (i in 0 until routePoints.lastIndex) {
+                val d = perpendicularDistanceMeters(point, routePoints[i], routePoints[i + 1])
+                if (d < minDist) {
+                    minDist = d
+                }
+            }
+            return minDist
+        }
+
+        /**
+         * Returns true when any sample point (start, quarter, midpoint, three-quarter, or end)
+         * of [segment] lies within [maskRadiusMeters] (default 20m) of [activeRoutePoints].
+         */
+        fun isSegmentWithinRouteCorridor(
+            segment: RenderedBreadcrumbSegment,
+            activeRoutePoints: List<LatLngPoint>,
+            maskRadiusMeters: Double = ACTIVE_ROUTE_MASK_RADIUS_METERS
+        ): Boolean {
+            if (activeRoutePoints.size < 2 || maskRadiusMeters <= 0.0) return false
+            val startPt = LatLngPoint(segment.startLat, segment.startLng)
+            if (distanceToPolylineMeters(startPt, activeRoutePoints) <= maskRadiusMeters) return true
+            val endPt = LatLngPoint(segment.endLat, segment.endLng)
+            if (distanceToPolylineMeters(endPt, activeRoutePoints) <= maskRadiusMeters) return true
+            val midPt = LatLngPoint(
+                (segment.startLat + segment.endLat) * 0.5,
+                (segment.startLng + segment.endLng) * 0.5
+            )
+            if (distanceToPolylineMeters(midPt, activeRoutePoints) <= maskRadiusMeters) return true
+            val q1Pt = LatLngPoint(
+                segment.startLat + (segment.endLat - segment.startLat) * 0.25,
+                segment.startLng + (segment.endLng - segment.startLng) * 0.25
+            )
+            if (distanceToPolylineMeters(q1Pt, activeRoutePoints) <= maskRadiusMeters) return true
+            val q3Pt = LatLngPoint(
+                segment.startLat + (segment.endLat - segment.startLat) * 0.75,
+                segment.startLng + (segment.endLng - segment.startLng) * 0.75
+            )
+            return distanceToPolylineMeters(q3Pt, activeRoutePoints) <= maskRadiusMeters
         }
 
         /**

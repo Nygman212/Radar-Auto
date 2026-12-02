@@ -1611,6 +1611,12 @@ object RadarAppState {
     }
 
     fun updateLocation(location: Location) {
+        val isSimActive = _isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        if (isSimActive && location.provider != com.example.service.SelfModeDriveReplayEngine.PROVIDER_SIMULATION_REPLAY) {
+            return
+        }
         _currentLocation.value = location
         val resolvedSpeedMph = if (location.hasSpeed()) {
             val mph = location.speed * 2.23693629
@@ -1999,6 +2005,12 @@ object RadarAppState {
     }
 
     fun updateCarHardwareSpeedMps(speedMps: Double?) {
+        if (_isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         val clean = speedMps?.takeIf { it.isFinite() && it >= 0.0 }
         _carHardwareSpeedMps.value = clean
     }
@@ -2877,6 +2889,12 @@ object RadarAppState {
         speedLimitMph: Int?,
         snapshot: SpeedSourceSnapshot
     ) {
+        if (_isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
         _currentSpeedMph.value = speedMph
         _currentSpeedMphLiveData.setOrPost(speedMph)
         if (_speedLimitMph.value != speedLimitMph) {

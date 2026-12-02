@@ -133,7 +133,11 @@ object AutoTelemetrySlotLayoutPolicy {
                 } else if (singleFits && availableBottomRowWidthPx > 0) {
                     val bufferPx = (SAFE_HORIZONTAL_BUFFER_DP * safeDensity).roundToInt()
                     val remainingW = availableBottomRowWidthPx - bottomLeftWidthPx - speedLimitWidthPx - bufferPx
-                    if (remainingW >= (STANDARD_MIN_REMAINING_DP * safeDensity).roundToInt()) {
+                    val minCompactAltRowPx =
+                        ((AutoTelemetryGaugeView.TIER1_WIDE_ALTIMETER_COMPACT_WIDTH_DP + 54f) * safeDensity).roundToInt()
+                    if (remainingW >= (STANDARD_MIN_REMAINING_DP * safeDensity).roundToInt() &&
+                        (speedLimitWidthPx + remainingW) >= minCompactAltRowPx
+                    ) {
                         AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_ALTIMETER
                     } else {
                         AutoTelemetryPodTier.TIER_3_HIDDEN
@@ -329,7 +333,15 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         } else {
             state
         }
-        cachedPrimaryText = effectiveState.formatPrimaryValue(useMetricUnits)
+        cachedPrimaryText = if (face == ActiveTelemetryGauge.G_FORCE) {
+            TelemetryRenderDataHub.formatClampedGForceText(
+                latG = effectiveState.currentLateralG,
+                longG = effectiveState.currentLongitudinalG,
+                combinedG = effectiveState.currentCombinedG
+            )
+        } else {
+            effectiveState.formatPrimaryValue(useMetricUnits)
+        }
         cachedSecondaryText = effectiveState.formatSecondarySummary(useMetricUnits)
     }
 
@@ -354,20 +366,43 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
             screenY in (absTop - pad)..(absTop + height + pad)
     }
 
+    companion object {
+        const val TIER1_CIRCULAR_G_FORCE_SIZE_DP: Float = 84f
+        const val TIER1_CIRCULAR_G_FORCE_COMPACT_SIZE_DP: Float = 72f
+        const val TIER1_WIDE_ALTIMETER_MIN_WIDTH_DP: Float = 204f
+        const val TIER1_WIDE_ALTIMETER_COMPACT_WIDTH_DP: Float = 152f
+        const val TIER1_WIDE_ALTIMETER_HEIGHT_DP: Float = 48f
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val (desiredW, desiredH) = when (renderMode) {
             AutoTelemetryGaugeRenderMode.TIER1_CIRCULAR_G_FORCE -> {
-                val size = (74f * density).roundToInt()
+                val sizeDp = if (isCompactScaledMode) {
+                    TIER1_CIRCULAR_G_FORCE_COMPACT_SIZE_DP
+                } else {
+                    TIER1_CIRCULAR_G_FORCE_SIZE_DP
+                }
+                val size = (sizeDp * density).roundToInt()
                 size to size
             }
             AutoTelemetryGaugeRenderMode.TIER1_WIDE_ALTIMETER_BAR -> {
-                val w = ((if (isCompactScaledMode) 128f else 148f) * density).roundToInt()
-                val h = (48f * density).roundToInt()
+                val minWidthDp = if (isCompactScaledMode) {
+                    TIER1_WIDE_ALTIMETER_COMPACT_WIDTH_DP
+                } else {
+                    TIER1_WIDE_ALTIMETER_MIN_WIDTH_DP
+                }
+                val w = (minWidthDp * density).roundToInt()
+                val h = (TIER1_WIDE_ALTIMETER_HEIGHT_DP * density).roundToInt()
                 w to h
             }
             AutoTelemetryGaugeRenderMode.COMPACT_TILE -> {
-                val w = ((if (isCompactScaledMode) 74f else 84f) * density).roundToInt()
-                val h = (74f * density).roundToInt()
+                val sizeDp = if (isCompactScaledMode) {
+                    TIER1_CIRCULAR_G_FORCE_COMPACT_SIZE_DP
+                } else {
+                    TIER1_CIRCULAR_G_FORCE_SIZE_DP
+                }
+                val w = (sizeDp * density).roundToInt()
+                val h = (sizeDp * density).roundToInt()
                 w to h
             }
         }

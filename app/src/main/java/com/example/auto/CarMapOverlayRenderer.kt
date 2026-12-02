@@ -1,6 +1,8 @@
 package com.example.auto
 
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
@@ -34,14 +36,14 @@ import kotlin.math.roundToInt
  * and Phone Map UI so 1Hz telemetry updates never trigger redundant polyline/marker rebuilds.
  *
  * Manages:
- * - 7-Day Breadcrumb Route Trails (semi-transparent muted cyan/slate-blue -> teal -> warm amber thickening,
- *   Douglas-Peucker simplified for archived sessions, strictly below active routes, hazard markers, and avatar)
+ * - 7-Day Breadcrumb Route Trails (semi-transparent muted slate-blue -> slate-teal -> warm amber thickening,
+ *   Douglas-Peucker simplified for archived sessions, masked within 20m of the active route, and drawn
+ *   strictly below concentric geofence rings, active routes, hazard markers, and the vehicle avatar)
  * - Ephemeral In-Memory Dashed Tunnel Dead-Reckoning Preview (never written to persistent 7-day storage)
- * - Active Navigation Route Corridor & Risk Segments
+ * - Active Navigation Route Corridor & Risk Segments (full-opacity cyan with dark high-contrast outer casing)
  * - Speed & Red-Light Traffic Camera Markers
  * - ADS-B Aircraft Markers
- * - Deterministic persistent layer z-ordering keeping RF & WzSabre heatmaps above base/satellite/traffic
- *   and below active routes, vehicle avatar, and route-overview delta pills.
+ * - Deterministic persistent layer z-ordering from bottom to top on the map canvas.
  */
 class CarMapOverlayRenderer {
 
@@ -89,8 +91,8 @@ class CarMapOverlayRenderer {
         }
 
         if (showBreadcrumbs && segments.isNotEmpty()) {
-            // Suppress breadcrumbs lying along the active navigation corridor (while continuing
-            // to record them in Room for later display) so the active route stays crisp and uncluttered.
+            // Suppress breadcrumbs lying within 20m of the active navigation corridor (while continuing
+            // to record them in Room for later display) so past tracks never compete with upcoming turns.
             val visibleSegments = filterBreadcrumbsOutsideActiveRoute(segments, activeRoutePoints)
             if (visibleSegments.isEmpty()) return true
 
@@ -103,9 +105,10 @@ class CarMapOverlayRenderer {
             val minInsertIndex = (map.overlays.indexOfLast {
                 it is TomTomVectorLabelOverlay || it is TilesOverlay || it is HeatmapOsmdroidOverlay
             } + 1).coerceIn(0, map.overlays.size)
-            val insertIndex = routePolylines.firstOrNull()?.let { firstRoute ->
-                map.overlays.indexOf(firstRoute).takeIf { it >= minInsertIndex }
-            } ?: map.overlays.size.coerceAtLeast(minInsertIndex)
+            val beforeGeofencesOrRoutes = map.overlays.indexOfFirst { ov ->
+                ov is Polygon || ov in routePolylines
+            }.takeIf { it >= minInsertIndex }
+            val insertIndex = beforeGeofencesOrRoutes ?: map.overlays.size.coerceAtLeast(minInsertIndex)
             var cursor = insertIndex
             chains.forEach { chain ->
                 val (colorArgb, widthDp) = styleForBreadcrumbTripCount(chain.tier)
@@ -250,10 +253,10 @@ class CarMapOverlayRenderer {
         val afterBreadcrumbs = breadcrumbPolylines.lastOrNull()?.let { lastCrumb ->
             map.overlays.indexOf(lastCrumb).takeIf { it >= 0 }?.plus(1)
         }
-        val beforeRoutes = routePolylines.firstOrNull()?.let { firstRoute ->
-            map.overlays.indexOf(firstRoute).takeIf { it >= minInsertIndex }
-        }
-        val targetIndex = (afterBreadcrumbs ?: beforeRoutes ?: map.overlays.size)
+        val beforeGeofencesOrRoutes = map.overlays.indexOfFirst { ov ->
+            ov is Polygon || ov in routePolylines
+        }.takeIf { it >= minInsertIndex }
+        val targetIndex = (afterBreadcrumbs ?: beforeGeofencesOrRoutes ?: map.overlays.size)
             .coerceIn(minInsertIndex, map.overlays.size)
         map.overlays.add(targetIndex, poly)
     }
@@ -276,7 +279,7 @@ class CarMapOverlayRenderer {
 
         if (threatSegments.isNotEmpty()) {
             // Draw crisp dark outer casing (#0F172A) first so the route polyline stands out cleanly
-            // over cyan/magenta radar heatmap blobs and bright satellite tiles.
+            // over cyan/magenta radar heatmap blobs, dashed geofence rings, and bright satellite tiles.
             val fullCasingPts = if (routePoints.size >= 2) {
                 TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
             } else {
@@ -311,7 +314,7 @@ class CarMapOverlayRenderer {
                     val poly = Polyline(map).apply {
                         setPoints(snappedSegPts.map { GeoPoint(it.lat, it.lng) })
                         outlinePaint.color = colorArgb
-                        outlinePaint.strokeWidth = 11f
+                        outlinePaint.strokeWidth = ACTIVE_ROUTE_INNER_WIDTH_PX
                         outlinePaint.strokeCap = Paint.Cap.ROUND
                         outlinePaint.strokeJoin = Paint.Join.ROUND
                     }
@@ -518,24 +521,39 @@ class CarMapOverlayRenderer {
     )
 
     companion object {
-        private const val ROUTE_MASK_CELL_DEG = 0.00042 // ~46m quantization cell
+        const val ACTIVE_ROUTE_BREADCRUMB_MASK_METERS: Double =
+            RouteBreadcrumbRepository.ACTIVE_ROUTE_MASK_RADIUS_METERS // 20.0 m
+        private const val ROUTE_MASK_CELL_DEG = 0.00018 // ~20m quantization cell
         const val CHAIN_CONNECT_MAX_METERS: Double = 150.0
         private const val CHAIN_SNAP_DEDUPE_METERS: Double = 3.0
         private const val CHAIN_GRID_CELL_DEG = 0.00145 // ~160m latitude bucket for <=150m bridging
 
-        /** Dark outer casing (#0F172A) and high-contrast cyan (#00E5FF) for the active route polyline. */
-        val ACTIVE_ROUTE_CASING_COLOR_ARGB: Int = Color.argb(238, 15, 23, 42)
-        val ACTIVE_ROUTE_PRIMARY_CYAN_ARGB: Int = Color.argb(245, 0, 229, 255)
-        const val ACTIVE_ROUTE_CASING_WIDTH_PX: Float = 15f
-        const val ACTIVE_ROUTE_INNER_WIDTH_PX: Float = 10.5f
+        /** Thin 1dp, ~25% alpha (64/255) dashed muted geofence / proximity ring styling. */
+        const val GEOFENCE_RING_STROKE_WIDTH_DP: Float = ProximityRingStyle.RING_STROKE_WIDTH_DP // 1f
+        val GEOFENCE_RING_STROKE_ARGB: Int = ProximityRingStyle.RING_STROKE_ARGB // Color.argb(64, 148, 163, 184)
+        val GEOFENCE_RING_FILL_ARGB: Int = ProximityRingStyle.RING_FILL_ARGB
+
+        /** Full-opacity dark outer casing (#0F172A) and high-contrast cyan (#00E5FF) for the active route corridor. */
+        val ACTIVE_ROUTE_CASING_COLOR_ARGB: Int = Color.argb(255, 15, 23, 42)
+        val ACTIVE_ROUTE_PRIMARY_CYAN_ARGB: Int = Color.argb(255, 0, 229, 255)
+        const val ACTIVE_ROUTE_CASING_WIDTH_PX: Float = 15.5f
+        const val ACTIVE_ROUTE_INNER_WIDTH_PX: Float = 11f
+
+        /** Non-route side-street traffic de-emphasis parameters during active navigation. */
+        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_ALPHA: Int = 235
+        const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_ALPHA: Int = 118
+        const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_SCALE: Float = 0.58f
+        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP: Float = 3.4f
+        const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_DP: Float =
+            SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP * SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_SCALE
 
         /** Ephemeral dashed tunnel dead-reckoning preview styling (rendered strictly in memory). */
         val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = Color.argb(175, 125, 211, 252)
         const val DEAD_RECKONING_PREVIEW_WIDTH_DP: Float = 2.6f
 
-        /** Heatmap opacity tiers: lowered during active navigation so cyan/magenta blobs never swallow road lines or markers. */
+        /** Heatmap opacity tiers: lowered during active navigation so cyan/magenta blobs never wash out street turns. */
         const val HEATMAP_FREE_DRIVE_ALPHA: Int = 245
-        const val HEATMAP_ACTIVE_NAV_ALPHA: Int = 180
+        const val HEATMAP_ACTIVE_NAV_ALPHA: Int = 152
 
         fun applyActiveNavigationHeatmapAlpha(
             rfHeatmapOverlay: HeatmapOsmdroidOverlay?,
@@ -558,6 +576,68 @@ class CarMapOverlayRenderer {
             }
         }
 
+        /**
+         * Configures a geofence / proximity [Polygon] as a thin (`1dp`), low-opacity (`~25%` alpha)
+         * dashed muted slate ring so overlapping rings around the Transverse and Columbus Ave never
+         * obscure the cyan active route line.
+         */
+        fun applyThinDashedGeofenceRingStyle(polygon: Polygon, density: Float = 1.5f) {
+            ProximityRingStyle.applyDashedProximityRingStyle(polygon, density)
+        }
+
+        /**
+         * De-emphasizes non-route side-street traffic overlays during active navigation by reducing
+         * tile alpha/saturation on traffic tile layers and reducing stroke width & alpha on any
+         * non-route traffic polylines, while keeping full opacity on the active route's dark-cased
+         * cyan corridor.
+         */
+        fun applyActiveNavigationTrafficContrast(
+            trafficTileOverlay: Overlay?,
+            incidentsTileOverlay: Overlay?,
+            nonRouteTrafficPolylines: Collection<Polyline> = emptyList(),
+            isNavigating: Boolean,
+            density: Float = 1.5f
+        ): Int {
+            val targetAlpha = if (isNavigating) {
+                SIDE_STREET_TRAFFIC_ACTIVE_NAV_ALPHA
+            } else {
+                SIDE_STREET_TRAFFIC_FREE_DRIVE_ALPHA
+            }
+            val safeDensity = density.coerceAtLeast(1f)
+            val targetWidthPx = (if (isNavigating) {
+                SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_DP
+            } else {
+                SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP
+            }) * safeDensity
+
+            val colorFilter = if (isNavigating) {
+                val alphaFactor = targetAlpha / 255f
+                val saturationMatrix = ColorMatrix().apply { setSaturation(0.72f) }
+                val alphaMatrix = ColorMatrix().apply {
+                    setScale(1f, 1f, 1f, alphaFactor)
+                }
+                saturationMatrix.postConcat(alphaMatrix)
+                ColorMatrixColorFilter(saturationMatrix)
+            } else {
+                null
+            }
+
+            (trafficTileOverlay as? TilesOverlay)?.setColorFilter(colorFilter)
+            (incidentsTileOverlay as? TilesOverlay)?.setColorFilter(colorFilter)
+
+            nonRouteTrafficPolylines.forEach { poly ->
+                val baseColor = poly.outlinePaint.color
+                poly.outlinePaint.color = Color.argb(
+                    targetAlpha,
+                    Color.red(baseColor),
+                    Color.green(baseColor),
+                    Color.blue(baseColor)
+                )
+                poly.outlinePaint.strokeWidth = targetWidthPx
+            }
+            return targetAlpha
+        }
+
         fun breadcrumbTier(tripCount: Int): Int = when {
             tripCount >= 4 -> 4
             tripCount == 3 -> 3
@@ -567,38 +647,49 @@ class CarMapOverlayRenderer {
 
         /**
          * Returns `(colorArgb, strokeWidthDp)` for a 7-day breadcrumb corridor based on repeat trips.
-         * Styled as a thinner, semi-transparent muted cyan/slate-blue base ramp so historical trails
-         * never masquerade as the cased active route polyline or an active U-turn leg:
-         * - 1x pass: Semi-transparent muted cyan/slate-blue (`2.2dp`)
-         * - 2x passes: Semi-transparent slate-teal (`3.0dp`)
-         * - 3x passes: Semi-transparent muted seafoam-gold (`3.8dp`)
-         * - 4x+ passes: Semi-transparent muted amber (`4.8dp`)
+         * Restyled from bright coral-orange to a thinner, semi-transparent muted slate-blue base ramp
+         * so past tracks never visually compete with upcoming turns or the cased cyan active route:
+         * - 1x pass: Semi-transparent muted slate-blue (`1.9dp`)
+         * - 2x passes: Semi-transparent muted slate-teal (`2.6dp`)
+         * - 3x passes: Semi-transparent muted seafoam-slate (`3.3dp`)
+         * - 4x+ passes: Semi-transparent muted warm amber (`4.1dp`)
          */
         fun styleForBreadcrumbTripCount(tripCount: Int): Pair<Int, Float> = when {
-            tripCount >= 4 -> Color.argb(188, 214, 158, 72) to 4.8f
-            tripCount == 3 -> Color.argb(168, 118, 196, 182) to 3.8f
-            tripCount == 2 -> Color.argb(148, 86, 198, 212) to 3.0f
-            else -> Color.argb(128, 100, 181, 216) to 2.2f
+            tripCount >= 4 -> Color.argb(164, 198, 148, 76) to 4.1f
+            tripCount == 3 -> Color.argb(148, 110, 174, 178) to 3.3f
+            tripCount == 2 -> Color.argb(132, 96, 158, 194) to 2.6f
+            else -> Color.argb(115, 100, 149, 188) to 1.9f
         }
 
         /**
-         * Filters out breadcrumb segments that lie along the active navigation corridor (~50–65m
-         * half-width spatial grid mask), while leaving off-route historical trails visible and
-         * preserving background recording in Room for post-navigation display.
+         * Masks and suppresses breadcrumb segments within [maskRadiusMeters] (`20m` default) of the
+         * active route polyline whenever active navigation is running, while leaving off-route
+         * historical trails visible and preserving background recording in Room.
          */
         fun filterBreadcrumbsOutsideActiveRoute(
             segments: List<RenderedBreadcrumbSegment>,
-            activeRoutePoints: List<LatLngPoint>
+            activeRoutePoints: List<LatLngPoint>,
+            maskRadiusMeters: Double = ACTIVE_ROUTE_BREADCRUMB_MASK_METERS
         ): List<RenderedBreadcrumbSegment> {
             if (activeRoutePoints.size < 2 || segments.isEmpty()) return segments
             val corridorMask = buildActiveRouteCorridorCells(activeRoutePoints)
-            if (corridorMask.isEmpty()) return segments
             return segments.filterNot { seg ->
-                val midLat = (seg.startLat + seg.endLat) * 0.5
-                val midLng = (seg.startLng + seg.endLng) * 0.5
-                isPointInCellMask(seg.startLat, seg.startLng, corridorMask) ||
-                    isPointInCellMask(midLat, midLng, corridorMask) ||
-                    isPointInCellMask(seg.endLat, seg.endLng, corridorMask)
+                if (RouteBreadcrumbRepository.isSegmentWithinRouteCorridor(
+                        segment = seg,
+                        activeRoutePoints = activeRoutePoints,
+                        maskRadiusMeters = maskRadiusMeters
+                    )
+                ) {
+                    true
+                } else if (corridorMask.isNotEmpty()) {
+                    val midLat = (seg.startLat + seg.endLat) * 0.5
+                    val midLng = (seg.startLng + seg.endLng) * 0.5
+                    isPointInCellMask(seg.startLat, seg.startLng, corridorMask) ||
+                        isPointInCellMask(midLat, midLng, corridorMask) ||
+                        isPointInCellMask(seg.endLat, seg.endLng, corridorMask)
+                } else {
+                    false
+                }
             }
         }
 
@@ -799,7 +890,7 @@ class CarMapOverlayRenderer {
          * Computes the live leading-edge breadcrumb segment connecting the nearest recent visible
          * breadcrumb endpoint (or active-session anchor within [CHAIN_CONNECT_MAX_METERS] = 150 m)
          * directly to [liveAvatarPoint]. Returns null when masked by an active navigation corridor
-         * or when no anchor lies within 150 m.
+         * (within 20m) or when no anchor lies within 150 m.
          */
         fun computeLiveTailSegment(
             liveAvatarPoint: LatLngPoint,
@@ -808,6 +899,9 @@ class CarMapOverlayRenderer {
             sessionAnchorPoint: LatLngPoint? = null
         ): LiveBreadcrumbTail? {
             if (activeRoutePoints.size >= 2) {
+                if (RouteBreadcrumbRepository.distanceToPolylineMeters(liveAvatarPoint, activeRoutePoints) <= ACTIVE_ROUTE_BREADCRUMB_MASK_METERS) {
+                    return null
+                }
                 val corridorMask = buildActiveRouteCorridorCells(activeRoutePoints)
                 if (corridorMask.isNotEmpty() && isPointInCellMask(liveAvatarPoint.lat, liveAvatarPoint.lng, corridorMask)) {
                     return null
@@ -847,6 +941,11 @@ class CarMapOverlayRenderer {
             }
 
             if (sessionAnchorPoint != null) {
+                if (activeRoutePoints.size >= 2 &&
+                    RouteBreadcrumbRepository.distanceToPolylineMeters(sessionAnchorPoint, activeRoutePoints) <= ACTIVE_ROUTE_BREADCRUMB_MASK_METERS
+                ) {
+                    return null
+                }
                 val sessionDist = AheadFilter.haversineMeters(liveAvatarPoint, sessionAnchorPoint)
                 if (sessionDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
                     return LiveBreadcrumbTail(
@@ -860,24 +959,20 @@ class CarMapOverlayRenderer {
         }
 
         private fun buildActiveRouteCorridorCells(routePoints: List<LatLngPoint>): HashSet<Long> {
-            val cells = HashSet<Long>((routePoints.size * 6).coerceAtLeast(64))
-            val stepDeg = ROUTE_MASK_CELL_DEG * 0.75
+            val cells = HashSet<Long>((routePoints.size * 4).coerceAtLeast(64))
+            val stepDeg = ROUTE_MASK_CELL_DEG * 0.5
             for (i in 0 until routePoints.size - 1) {
                 val a = routePoints[i]
                 val b = routePoints[i + 1]
                 val span = maxOf(kotlin.math.abs(b.lat - a.lat), kotlin.math.abs(b.lng - a.lng))
-                val steps = kotlin.math.ceil(span / stepDeg).toInt().coerceIn(1, 200)
+                val steps = kotlin.math.ceil(span / stepDeg).toInt().coerceIn(1, 240)
                 for (s in 0..steps) {
                     val t = s.toDouble() / steps.toDouble()
                     val lat = a.lat + (b.lat - a.lat) * t
                     val lng = a.lng + (b.lng - a.lng) * t
                     val cLat = kotlin.math.floor(lat / ROUTE_MASK_CELL_DEG).toLong()
                     val cLng = kotlin.math.floor(lng / ROUTE_MASK_CELL_DEG).toLong()
-                    for (dLat in -1L..1L) {
-                        for (dLng in -1L..1L) {
-                            cells.add(packGridCell(cLat + dLat, cLng + dLng))
-                        }
-                    }
+                    cells.add(packGridCell(cLat, cLng))
                 }
             }
             return cells
@@ -893,10 +988,10 @@ class CarMapOverlayRenderer {
             (latIdx shl 32) xor (lngIdx and 0xFFFF_FFFFL)
 
         fun colorForRiskTier(tier: RiskTier): Int = when (tier) {
-            RiskTier.LOW -> Color.argb(195, 0, 229, 255)
-            RiskTier.MODERATE -> Color.argb(225, 255, 184, 0)
-            RiskTier.HIGH -> Color.argb(235, 255, 107, 53)
-            RiskTier.CRITICAL -> Color.argb(245, 255, 59, 92)
+            RiskTier.LOW -> ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
+            RiskTier.MODERATE -> Color.argb(255, 255, 184, 0)
+            RiskTier.HIGH -> Color.argb(255, 255, 107, 53)
+            RiskTier.CRITICAL -> Color.argb(255, 255, 59, 92)
         }
 
         fun computeBreadcrumbsSignature(
@@ -988,18 +1083,15 @@ class CarMapOverlayRenderer {
         }
 
         /**
-         * Deterministically enforces the Android Auto map overlay stack order without removing any
-         * existing overlays:
-         * 0. Base upright vector labels & label tiles
-         * 1. Weather radar tiles
-         * 2. Live traffic flow & traffic incident tiles
-         * 3. Persistent RF & WzSabre heatmaps (strictly ABOVE base/satellite/traffic, BELOW routes & avatar)
-         * 4. Dashed geofence/hotspot polygons & 7-day breadcrumb trails
-         * 5. Active route corridor & route-overview polylines
-         * 6. Point markers (cameras, POIs, aircraft, incidents, SABRE, overview pins) & other custom layers
-         * 7. Zone center pill badges
-         * 8. Vehicle avatar
-         * 9. Route-overview delta/ETA pills (3:40 PM baseline preserved strictly on top)
+         * Deterministically enforces the Android Auto map overlay stack order from bottom to top:
+         * 1. Base / Satellite tiles & vector labels + Weather + Traffic tiles + Heatmap tiles
+         *    (reduced heatmap alpha & de-emphasized side-street traffic during active navigation)
+         * 2. Persistent 7-day breadcrumbs (muted slate-blue, masked within 20m of active route)
+         * 3. Concentric geofence / proximity rings (thin 1dp, ~25% alpha dashed muted rings)
+         * 4. Non-route traffic polylines (de-emphasized on non-route side streets during active nav)
+         * 5. Active navigation cyan route polyline (with a dark high-contrast outer casing)
+         * 6. Enlarged upright Hazard / Police / Camera markers (with dark outer stroke/halo) & zone badges
+         * 7. Blue Mach-E vehicle avatar (strictly on top of all map layers, with route-overview delta pills preserved when route-overview mode is active)
          */
         fun enforcePersistentLayerOrder(
             overlays: MutableList<Overlay>,
@@ -1010,18 +1102,34 @@ class CarMapOverlayRenderer {
             incidentsTileOverlay: Overlay? = null,
             rfHeatmapOverlay: HeatmapOsmdroidOverlay? = null,
             sabreHeatmapOverlay: HeatmapOsmdroidOverlay? = null,
+            breadcrumbOverlays: Collection<Overlay> = emptyList(),
+            geofenceOverlays: Collection<Overlay> = emptyList(),
+            trafficPolylineOverlays: Collection<Overlay> = emptyList(),
             routeOverlays: Collection<Overlay> = emptyList(),
             zoneBadgeOverlay: Overlay? = null,
             vehicleMarker: Overlay? = null,
-            routeOverviewPillMarkers: Collection<Overlay> = emptyList()
+            routeOverviewPillMarkers: Collection<Overlay> = emptyList(),
+            isActiveNavigation: Boolean = routeOverlays.isNotEmpty()
         ) {
             applyActiveNavigationHeatmapAlpha(
                 rfHeatmapOverlay = rfHeatmapOverlay,
                 sabreHeatmapOverlay = sabreHeatmapOverlay,
-                isNavigating = routeOverlays.isNotEmpty()
+                isNavigating = isActiveNavigation
+            )
+            applyActiveNavigationTrafficContrast(
+                trafficTileOverlay = trafficTileOverlay,
+                incidentsTileOverlay = incidentsTileOverlay,
+                nonRouteTrafficPolylines = trafficPolylineOverlays.filterIsInstance<Polyline>(),
+                isNavigating = isActiveNavigation
             )
             if (overlays.size <= 1) return
 
+            val breadcrumbSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
+            breadcrumbOverlays.forEach { breadcrumbSet.add(it) }
+            val geofenceSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
+            geofenceOverlays.forEach { geofenceSet.add(it) }
+            val trafficPolySet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
+            trafficPolylineOverlays.forEach { trafficPolySet.add(it) }
             val routeSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
             routeOverlays.forEach { routeSet.add(it) }
             val pillSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
@@ -1029,28 +1137,32 @@ class CarMapOverlayRenderer {
 
             val tier0Labels = ArrayList<Overlay>(2)
             val tier1Weather = ArrayList<Overlay>(1)
-            val tier2Traffic = ArrayList<Overlay>(2)
+            val tier2TrafficTiles = ArrayList<Overlay>(2)
             val tier3Heatmaps = ArrayList<Overlay>(2)
-            val tier4MidLinesAndRings = ArrayList<Overlay>()
-            val tier5Routes = ArrayList<Overlay>()
-            val tier6MarkersAndOther = ArrayList<Overlay>()
-            val tier7ZoneBadges = ArrayList<Overlay>(1)
-            val tier8Vehicle = ArrayList<Overlay>(1)
-            val tier9RoutePills = ArrayList<Overlay>()
+            val tier4Breadcrumbs = ArrayList<Overlay>()
+            val tier5GeofenceRings = ArrayList<Overlay>()
+            val tier6TrafficPolylines = ArrayList<Overlay>()
+            val tier7ActiveRoutes = ArrayList<Overlay>()
+            val tier8MarkersAndHazards = ArrayList<Overlay>()
+            val tier9ZoneBadges = ArrayList<Overlay>(1)
+            val tier10Vehicle = ArrayList<Overlay>(1)
+            val tier11RoutePills = ArrayList<Overlay>()
 
             for (i in overlays.indices) {
                 val ov = overlays[i]
                 when {
                     ov === vectorLabelOverlay || ov === labelTileOverlay -> tier0Labels.add(ov)
                     ov === weatherTileOverlay -> tier1Weather.add(ov)
-                    ov === trafficTileOverlay || ov === incidentsTileOverlay -> tier2Traffic.add(ov)
+                    ov === trafficTileOverlay || ov === incidentsTileOverlay -> tier2TrafficTiles.add(ov)
                     ov === rfHeatmapOverlay || ov === sabreHeatmapOverlay || ov is HeatmapOsmdroidOverlay -> tier3Heatmaps.add(ov)
-                    ov in pillSet -> tier9RoutePills.add(ov)
-                    ov === vehicleMarker -> tier8Vehicle.add(ov)
-                    ov === zoneBadgeOverlay -> tier7ZoneBadges.add(ov)
-                    ov in routeSet -> tier5Routes.add(ov)
-                    ov is Polygon || ov is Polyline -> tier4MidLinesAndRings.add(ov)
-                    else -> tier6MarkersAndOther.add(ov)
+                    ov in pillSet -> tier11RoutePills.add(ov)
+                    ov === vehicleMarker -> tier10Vehicle.add(ov)
+                    ov === zoneBadgeOverlay -> tier9ZoneBadges.add(ov)
+                    ov in routeSet -> tier7ActiveRoutes.add(ov)
+                    ov in trafficPolySet -> tier6TrafficPolylines.add(ov)
+                    ov in geofenceSet || ov is Polygon -> tier5GeofenceRings.add(ov)
+                    ov in breadcrumbSet || ov is Polyline -> tier4Breadcrumbs.add(ov)
+                    else -> tier8MarkersAndHazards.add(ov)
                 }
             }
 
@@ -1058,8 +1170,8 @@ class CarMapOverlayRenderer {
             if (tier0Labels.size == 2 && vectorLabelOverlay != null && tier0Labels[0] !== vectorLabelOverlay) {
                 tier0Labels.reverse()
             }
-            if (tier2Traffic.size == 2 && trafficTileOverlay != null && tier2Traffic[0] !== trafficTileOverlay) {
-                tier2Traffic.reverse()
+            if (tier2TrafficTiles.size == 2 && trafficTileOverlay != null && tier2TrafficTiles[0] !== trafficTileOverlay) {
+                tier2TrafficTiles.reverse()
             }
             if (tier3Heatmaps.size > 1) {
                 tier3Heatmaps.sortBy { ov ->
@@ -1076,14 +1188,16 @@ class CarMapOverlayRenderer {
             val ordered = ArrayList<Overlay>(overlays.size).apply {
                 addAll(tier0Labels)
                 addAll(tier1Weather)
-                addAll(tier2Traffic)
+                addAll(tier2TrafficTiles)
                 addAll(tier3Heatmaps)
-                addAll(tier4MidLinesAndRings)
-                addAll(tier5Routes)
-                addAll(tier6MarkersAndOther)
-                addAll(tier7ZoneBadges)
-                addAll(tier8Vehicle)
-                addAll(tier9RoutePills)
+                addAll(tier4Breadcrumbs)
+                addAll(tier5GeofenceRings)
+                addAll(tier6TrafficPolylines)
+                addAll(tier7ActiveRoutes)
+                addAll(tier8MarkersAndHazards)
+                addAll(tier9ZoneBadges)
+                addAll(tier10Vehicle)
+                addAll(tier11RoutePills)
             }
 
             // Skip mutating OSMDroid's list when already strictly ordered

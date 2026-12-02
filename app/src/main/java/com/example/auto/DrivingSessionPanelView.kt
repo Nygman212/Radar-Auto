@@ -82,6 +82,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
+        const val MAX_CARD_WIDTH_DP: Float = AutoViewportMetrics.UNIFORM_RIGHT_CARD_MAX_WIDTH_DP
+        const val COMPACT_MAX_CARD_WIDTH_DP: Float = 204f
+
         fun formatDistance(distanceMiles: Double): String {
             return String.format(Locale.US, "%.1f mi", distanceMiles.coerceAtLeast(0.0))
         }
@@ -89,6 +92,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
+    val maxCardWidthPx: Int
+        get() = dp(if (isCompactLowDpiMode) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
 
     // 1. Free-Drive Location Status Box (top of Driving Session when no route is active)
     private val freeDriveLocationBox: LinearLayout
@@ -269,10 +274,11 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(8f)
+                bottomMargin = 0
             }
             addView(freeDriveStreetView)
             addView(freeDriveMetaRow)
+            visibility = View.GONE
         }
 
         // ── 2. Header Row: live status dot + DRIVING SESSION + mode + distance ──
@@ -282,7 +288,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            ).apply {
+                topMargin = 0
+            }
         }
 
         headerDotView = View(context).apply {
@@ -553,7 +561,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 setPadding(dp(7.5f), dp(5.5f), dp(7.5f), dp(5.5f))
                 freeDriveLocationBox.setPadding(dp(7f), dp(3.5f), dp(7f), dp(3.5f))
             }
-            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(3.5f)
+            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = 0
+            freeDriveLocationBox.visibility = View.GONE
             AutoHudTextFit.applyScaledSingleLineText(freeDriveStreetView, 13.5f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveCityStateView, 11f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveAltitudeView, 11f, lowDpi)
@@ -615,7 +624,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 nowTravelingBarView.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
                 standaloneLockoutBannerView.setPadding(dp(9f), dp(4.5f), dp(9f), dp(4.5f))
             }
-            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = dp(if (lowDpi) 5f else 8f)
+            (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = 0
+            freeDriveLocationBox.visibility = View.GONE
             AutoHudTextFit.applyScaledSingleLineText(freeDriveStreetView, 17.5f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveCityStateView, 13.5f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveAltitudeView, 13.5f, lowDpi)
@@ -893,24 +903,22 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             )
         }
 
-        // Free-Drive Location Status Box (shown when no destination is set)
-        if (isFreeDrive) {
-            if (freeDriveLocationBox.visibility != View.VISIBLE) {
-                freeDriveLocationBox.visibility = View.VISIBLE
-            }
-            val streetDisplay = freeDriveLocation.streetName.ifBlank {
-                currentRoadName?.takeIf { it.isNotBlank() } ?: "Free Drive"
-            }
-            val cityStateDisplay = listOf(freeDriveLocation.city, freeDriveLocation.state)
-                .filter { it.isNotBlank() }
-                .joinToString(", ")
-                .ifBlank { "Locating city & state..." }
-            val altDisplay = "ALT ${formatAltitudeFeet(freeDriveLocation.altitudeFeet)}"
+        // Populate Free-Drive text fields for internal inspection, but keep freeDriveLocationBox hidden
+        // (View.GONE) so redundant street/city/altitude header lines never appear in the top-right SESSION card
+        // (that location header lives exclusively in the top-left Free-Drive Status Card).
+        val streetDisplay = freeDriveLocation.streetName.ifBlank {
+            currentRoadName?.takeIf { it.isNotBlank() } ?: "Free Drive"
+        }
+        val cityStateDisplay = listOf(freeDriveLocation.city, freeDriveLocation.state)
+            .filter { it.isNotBlank() }
+            .joinToString(", ")
+            .ifBlank { "Locating city & state..." }
+        val altDisplay = "ALT ${formatAltitudeFeet(freeDriveLocation.altitudeFeet)}"
 
-            if (freeDriveStreetView.text != streetDisplay) freeDriveStreetView.text = streetDisplay
-            if (freeDriveCityStateView.text != cityStateDisplay) freeDriveCityStateView.text = cityStateDisplay
-            if (freeDriveAltitudeView.text != altDisplay) freeDriveAltitudeView.text = altDisplay
-        } else if (freeDriveLocationBox.visibility != View.GONE) {
+        if (freeDriveStreetView.text != streetDisplay) freeDriveStreetView.text = streetDisplay
+        if (freeDriveCityStateView.text != cityStateDisplay) freeDriveCityStateView.text = cityStateDisplay
+        if (freeDriveAltitudeView.text != altDisplay) freeDriveAltitudeView.text = altDisplay
+        if (freeDriveLocationBox.visibility != View.GONE) {
             freeDriveLocationBox.visibility = View.GONE
         }
 
@@ -1119,5 +1127,17 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 if (isNight) Color.rgb(71, 85, 105) else Color.rgb(100, 116, 139) // #475569 1dp border
             )
         }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val capPx = maxCardWidthPx
+        val mode = MeasureSpec.getMode(widthMeasureSpec)
+        val size = MeasureSpec.getSize(widthMeasureSpec)
+        val cappedWidthSpec = when (mode) {
+            MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(minOf(size, capPx), MeasureSpec.EXACTLY)
+            MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(minOf(size, capPx), MeasureSpec.AT_MOST)
+            else -> MeasureSpec.makeMeasureSpec(capPx, MeasureSpec.AT_MOST)
+        }
+        super.onMeasure(cappedWidthSpec, heightMeasureSpec)
     }
 }

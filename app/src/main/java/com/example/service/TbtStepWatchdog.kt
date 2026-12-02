@@ -73,6 +73,7 @@ class TbtStepWatchdog {
         const val STALL_MIN_SPEED_MPH: Double = 35.0
         const val CITY_STALL_MIN_SPEED_MPH: Double = 8.0
         const val PASSED_ZERO_DISTANCE_METERS: Double = 0.0
+        const val DETERMINISTIC_ADVANCE_RADIUS_METERS: Double = 25.0 // ~82 ft deterministic step advance radius
         const val NEXT_LEG_BEARING_TOLERANCE_DEG: Double = 25.0
 
         const val REGRESSION_INCREASE_FEET: Double = 50.0
@@ -83,6 +84,14 @@ class TbtStepWatchdog {
         const val GRADE_ALTITUDE_ACCURACY_MAX_METERS: Float = 15f
         const val GRADE_SEPARATION_DELTA_METERS: Double = 4.5
 
+        const val OFF_ROUTE_HYSTERESIS_CROSS_TRACK_METERS: Double = 35.0
+        const val OFF_ROUTE_HYSTERESIS_HEADING_DIVERGENCE_DEG: Double = 45.0
+        const val OFF_ROUTE_HYSTERESIS_REQUIRED_TICKS: Int = 3
+        const val TURN_VERTEX_SUPPRESSION_RADIUS_METERS: Double = 55.0
+
+        const val ACTIVE_SEGMENT_SPEED_LIMIT_BEARING_TOLERANCE_DEG: Double = 30.0
+        const val ACTIVE_SEGMENT_SPEED_LIMIT_MAX_LATERAL_METERS: Double = 25.0
+
         fun isRampManeuver(direction: ManeuverDirection): Boolean = when (direction) {
             ManeuverDirection.RAMP_LEFT,
             ManeuverDirection.RAMP_RIGHT,
@@ -92,6 +101,42 @@ class TbtStepWatchdog {
             ManeuverDirection.FORK_LEFT,
             ManeuverDirection.FORK_RIGHT -> true
             else -> false
+        }
+
+        /**
+         * Validates whether a candidate speed-limit or snapped road-speed observation belongs to
+         * the currently snapped active route segment using road-class continuity, a `±30°` bearing
+         * tolerance, and a `<= 25m` lateral corridor distance.
+         *
+         * Prevents parallel limited-access highways (e.g., Henry Hudson Pkwy / NY-9A while driving
+         * north on Columbus Ave) from hijacking `LIMIT` (`50`) or snapped road speed (`62`).
+         */
+        fun isCandidateLockedToActiveRouteSegment(
+            lateralDistanceMeters: Double,
+            vehicleOrCandidateBearingDeg: Double?,
+            activeSegmentBearingDeg: Double?,
+            activeSegmentIsHighway: Boolean,
+            candidateIsHighway: Boolean
+        ): Boolean {
+            if (!lateralDistanceMeters.isFinite() ||
+                lateralDistanceMeters < 0.0 ||
+                lateralDistanceMeters > ACTIVE_SEGMENT_SPEED_LIMIT_MAX_LATERAL_METERS
+            ) {
+                return false
+            }
+            if (activeSegmentIsHighway != candidateIsHighway) {
+                return false
+            }
+            if (vehicleOrCandidateBearingDeg != null &&
+                activeSegmentBearingDeg != null &&
+                AheadFilter.shortestCircularAngleDiffDeg(
+                    vehicleOrCandidateBearingDeg,
+                    activeSegmentBearingDeg
+                ) > ACTIVE_SEGMENT_SPEED_LIMIT_BEARING_TOLERANCE_DEG
+            ) {
+                return false
+            }
+            return true
         }
 
         /**
@@ -173,6 +218,7 @@ class TbtStepWatchdog {
     private var prevDistanceToNextStepMeters: Double? = null
     private var consecutiveNextStepDecreases: Int = 0
     private var lastResnapAtMs: Long = 0L
+    private var consecutiveOffRouteTicks: Int = 0
 
     private var currentRoadTier: OverpassRoadTier = OverpassRoadTier.UNKNOWN
     private var traversedRampLink: Boolean = false
@@ -186,6 +232,7 @@ class TbtStepWatchdog {
         prevDistanceToNextStepMeters = null
         consecutiveNextStepDecreases = 0
         lastResnapAtMs = 0L
+        consecutiveOffRouteTicks = 0
         currentRoadTier = OverpassRoadTier.UNKNOWN
         traversedRampLink = false
         baselineAltitudeMeters = null
@@ -198,6 +245,65 @@ class TbtStepWatchdog {
         minDistanceToStepMeters = Double.MAX_VALUE
         prevDistanceToNextStepMeters = null
         consecutiveNextStepDecreases = 0
+        consecutiveOffRouteTicks = 0
+    }
+
+    fun consecutiveOffRouteTickCount(): Int = consecutiveOffRouteTicks
+
+    /**
+     * Off-route hysteresis gate before emitting `isRerouting = true` (`REROUTING...`):
+     * - Requires lateral cross-track error `> 35m` AND heading divergence `> 45°` for at least
+     *   `3` consecutive `1 Hz` ticks.
+     * - Suppresses false reroute strikes while turning cleanly onto the active or next step vertex.
+     */
+    fun evaluateOffRouteHysteresis(
+        crossTrackMeters: Double,
+        vehicleBearingDeg: Double?,
+        currentLegBearingDeg: Double?,
+        nextLegBearingDeg: Double?,
+        distanceToCurrentStepVertexMeters: Double,
+        distanceToNextStepVertexMeters: Double? = null
+    ): Boolean {
+        val nearTurnVertex = (distanceToCurrentStepVertexMeters.isFinite() &&
+            distanceToCurrentStepVertexMeters <= TURN_VERTEX_SUPPRESSION_RADIUS_METERS) ||
+            (distanceToNextStepVertexMeters != null &&
+                distanceToNextStepVertexMeters.isFinite() &&
+                distanceToNextStepVertexMeters <= TURN_VERTEX_SUPPRESSION_RADIUS_METERS)
+
+        val currentHeadingDiff = if (vehicleBearingDeg != null && currentLegBearingDeg != null) {
+            AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, currentLegBearingDeg)
+        } else {
+            null
+        }
+        val nextHeadingDiff = if (vehicleBearingDeg != null && nextLegBearingDeg != null) {
+            AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, nextLegBearingDeg)
+        } else {
+            null
+        }
+        val minHeadingDivergenceDeg = when {
+            currentHeadingDiff != null && nextHeadingDiff != null -> minOf(currentHeadingDiff, nextHeadingDiff)
+            currentHeadingDiff != null -> currentHeadingDiff
+            nextHeadingDiff != null -> nextHeadingDiff
+            else -> 0.0
+        }
+
+        // Suppress false reroutes while turning cleanly onto the next active step vertex
+        if (nearTurnVertex && minHeadingDivergenceDeg <= OFF_ROUTE_HYSTERESIS_HEADING_DIVERGENCE_DEG) {
+            consecutiveOffRouteTicks = 0
+            return false
+        }
+
+        val crossTrackExceeded = crossTrackMeters.isFinite() &&
+            crossTrackMeters > OFF_ROUTE_HYSTERESIS_CROSS_TRACK_METERS
+        val headingDiverged = minHeadingDivergenceDeg > OFF_ROUTE_HYSTERESIS_HEADING_DIVERGENCE_DEG
+
+        return if (crossTrackExceeded && headingDiverged) {
+            consecutiveOffRouteTicks++
+            consecutiveOffRouteTicks >= OFF_ROUTE_HYSTERESIS_REQUIRED_TICKS
+        } else {
+            consecutiveOffRouteTicks = 0
+            false
+        }
     }
 
     fun currentRoadTier(): OverpassRoadTier = currentRoadTier
@@ -301,7 +407,9 @@ class TbtStepWatchdog {
         vehicleBearingDeg: Double?,
         nextLegBearingDeg: Double?,
         currentLegBearingDeg: Double?,
-        nowMs: Long
+        nowMs: Long,
+        projectedProgressMeters: Double? = null,
+        stepCumulativeOffsetMeters: Double? = null
     ): TbtWatchdogAction {
         if (totalSteps <= 0 || stepIndex < 0 || stepIndex >= totalSteps) {
             if (totalSteps > 0 && stepIndex != -1) {
@@ -326,15 +434,30 @@ class TbtStepWatchdog {
             resetStepProgress(stepIndex)
         }
 
-        // 0. Immediate Passed-Intersection Check (<= 0 ft / <= 0 m):
-        //    Advance or clear immediately so the cluster never freezes at 0 ft on a passed turn.
-        if (distanceToManeuverMeters <= PASSED_ZERO_DISTANCE_METERS) {
+        val passedCumulativeOffset = projectedProgressMeters != null &&
+            stepCumulativeOffsetMeters != null &&
+            projectedProgressMeters.isFinite() &&
+            stepCumulativeOffsetMeters.isFinite() &&
+            stepCumulativeOffsetMeters > 0.0 &&
+            projectedProgressMeters >= stepCumulativeOffsetMeters
+
+        // 0. Immediate Passed-Intersection / < 25m (~82 ft) Deterministic Advance Check:
+        //    Advance immediately when remaining distance drops below 25 m (~82 ft) on an intermediate
+        //    maneuver or when projected polyline distance passes the step's cumulative route offset.
+        if (distanceToManeuverMeters <= PASSED_ZERO_DISTANCE_METERS ||
+            passedCumulativeOffset ||
+            (stepIndex < totalSteps - 1 && distanceToManeuverMeters < DETERMINISTIC_ADVANCE_RADIUS_METERS)
+        ) {
             return if (stepIndex < totalSteps - 1) {
                 val targetIdx = stepIndex + 1
                 resetStepProgress(targetIdx)
                 TbtWatchdogAction.ForceAdvanceNextStep(
                     targetStepIndex = targetIdx,
-                    reason = "Passed intersection (<= 0 ft) — immediate step advance"
+                    reason = if (passedCumulativeOffset) {
+                        "Projected polyline progress passed step cumulative offset — deterministic step advance"
+                    } else {
+                        "Reached maneuver (< 25 m / ~82 ft) — deterministic step advance"
+                    }
                 )
             } else {
                 resetStepProgress(stepIndex)

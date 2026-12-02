@@ -334,6 +334,8 @@ enum class NyTrafficDelayLevel(val label: String) {
 class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
 
     companion object {
+        const val BOTTOM_LEFT_SAFE_MARGIN_DP: Float = AutoViewportMetrics.LEFT_SAFE_MARGIN_DP
+
         fun computeRoundedDelayMinutes(delaySeconds: Int): Int {
             return ((delaySeconds.coerceAtLeast(0) + 30) / 60).coerceAtLeast(0)
         }
