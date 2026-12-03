@@ -36,6 +36,22 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         val CONTAINER_BG_ARGB: Int = Color.argb(217, 15, 23, 42) // rgba(15, 23, 42, 0.85)
         val CONTAINER_BORDER_NIGHT_ARGB: Int = Color.argb(215, 148, 163, 184)
         val CONTAINER_BORDER_DAY_ARGB: Int = Color.argb(225, 15, 23, 42)
+
+        const val STANDARD_CONTAINER_PAD_DP: Float = 6f
+        const val COMPACT_CONTAINER_PAD_DP: Float = 4f
+        const val STANDARD_BUTTON_SIZE_DP: Float = 48f
+        const val COMPACT_BUTTON_WIDTH_DP: Float = 46f
+        const val COMPACT_BUTTON_HEIGHT_DP: Float = 44f
+        const val STANDARD_BUTTON_GAP_DP: Float = 6f
+        const val COMPACT_BUTTON_GAP_DP: Float = 4f
+        const val MIN_TOUCH_TARGET_DP: Float = 48f
+        const val STANDARD_TOTAL_HEIGHT_DP: Float = 168f
+        const val COMPACT_TOTAL_HEIGHT_DP: Float = 148f
+
+        fun expectedHeightPx(density: Float, isCompactLowDpi: Boolean): Int {
+            val totalDp = if (isCompactLowDpi) COMPACT_TOTAL_HEIGHT_DP else STANDARD_TOTAL_HEIGHT_DP
+            return (totalDp * density.coerceAtLeast(1f)).roundToInt()
+        }
     }
 
     private val density = context.resources.displayMetrics.density
@@ -45,7 +61,8 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         val action: RightRailAction,
         val container: FrameLayout,
         val bg: GradientDrawable,
-        val icon: ImageView
+        val icon: ImageView,
+        val hasBottomGap: Boolean
     )
 
     private val containerBg = GradientDrawable().apply {
@@ -62,6 +79,8 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
 
     private var lastIsNight: Boolean? = null
     private var lastIsNavigating: Boolean? = null
+    var isCompactLowDpiMode: Boolean = false
+        private set
 
     val isNavigatingContext: Boolean get() = lastIsNavigating == true
     val containerBackgroundColorArgb: Int get() = CONTAINER_BG_ARGB
@@ -71,7 +90,7 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         gravity = Gravity.CENTER_HORIZONTAL
         clipToPadding = false
         clipChildren = false
-        val pad = dp(6f)
+        val pad = dp(STANDARD_CONTAINER_PAD_DP)
         setPadding(pad, pad, pad, pad)
         elevation = dp(8f).toFloat()
         background = containerBg
@@ -80,13 +99,13 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
             action = RightRailAction.SEARCH,
             iconRes = R.drawable.ic_route_search,
             description = "Search destination",
-            bottomGapDp = 6f
+            bottomGapDp = STANDARD_BUTTON_GAP_DP
         )
         smartContextSlot = createRailButton(
             action = RightRailAction.SMART_CONTEXT,
             iconRes = R.drawable.ic_radar_telemetry,
             description = "Radar bands dashboard",
-            bottomGapDp = 6f
+            bottomGapDp = STANDARD_BUTTON_GAP_DP
         )
         settingsSlot = createRailButton(
             action = RightRailAction.SETTINGS,
@@ -115,7 +134,7 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = description
         }
-        val sizePx = dp(48f)
+        val sizePx = dp(STANDARD_BUTTON_SIZE_DP)
         val iconSizePx = dp(24f)
         val container = FrameLayout(context).apply {
             minimumWidth = sizePx
@@ -133,7 +152,46 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
                 FrameLayout.LayoutParams(iconSizePx, iconSizePx, Gravity.CENTER)
             )
         }
-        return RailButtonSlot(action = action, container = container, bg = bg, icon = iconView)
+        return RailButtonSlot(
+            action = action,
+            container = container,
+            bg = bg,
+            icon = iconView,
+            hasBottomGap = bottomGapDp > 0f
+        )
+    }
+
+    fun setCompactLowDpiMode(compact: Boolean) {
+        if (isCompactLowDpiMode == compact) return
+        isCompactLowDpiMode = compact
+        val padPx = dp(if (compact) COMPACT_CONTAINER_PAD_DP else STANDARD_CONTAINER_PAD_DP)
+        setPadding(padPx, padPx, padPx, padPx)
+        containerBg.cornerRadius = dp(if (compact) 15f else 18f).toFloat()
+        val btnW = dp(if (compact) COMPACT_BUTTON_WIDTH_DP else STANDARD_BUTTON_SIZE_DP)
+        val btnH = dp(if (compact) COMPACT_BUTTON_HEIGHT_DP else STANDARD_BUTTON_SIZE_DP)
+        val gapPx = dp(if (compact) COMPACT_BUTTON_GAP_DP else STANDARD_BUTTON_GAP_DP)
+        val iconPx = dp(if (compact) 22f else 24f)
+        val btnRadius = dp(if (compact) 11f else 13f).toFloat()
+
+        allSlots.forEach { slot ->
+            slot.bg.cornerRadius = btnRadius
+            slot.container.minimumWidth = btnW
+            slot.container.minimumHeight = btnH
+            val lp = (slot.container.layoutParams as? LayoutParams) ?: LayoutParams(btnW, btnH)
+            lp.width = btnW
+            lp.height = btnH
+            lp.bottomMargin = if (slot.hasBottomGap) gapPx else 0
+            slot.container.layoutParams = lp
+
+            val iconLp = (slot.icon.layoutParams as? FrameLayout.LayoutParams)
+                ?: FrameLayout.LayoutParams(iconPx, iconPx, Gravity.CENTER)
+            iconLp.width = iconPx
+            iconLp.height = iconPx
+            iconLp.gravity = Gravity.CENTER
+            slot.icon.layoutParams = iconLp
+        }
+        requestLayout()
+        invalidate()
     }
 
     fun updateState(isNight: Boolean, isNavigating: Boolean) {
@@ -239,13 +297,33 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
         if (localX !in 0f..width.toFloat() || localY !in 0f..height.toFloat()) {
             return null
         }
+        val visibleSlots = allSlots.filter { it.container.visibility == View.VISIBLE }
+        val minTouchPx = MIN_TOUCH_TARGET_DP * density
         val pad = 3f * density
-        for (slot in allSlots) {
+        for (i in visibleSlots.indices) {
+            val slot = visibleSlots[i]
             val view = slot.container
-            if (view.visibility != View.VISIBLE) continue
-            if (localX in (view.left - pad)..(view.right + pad) &&
-                localY in (view.top - pad)..(view.bottom + pad)
-            ) {
+            val centerX = (view.left + view.right) * 0.5f
+            val halfW = maxOf(view.width * 0.5f + pad, minTouchPx * 0.5f)
+            val hitLeft = (centerX - halfW).coerceAtLeast(0f)
+            val hitRight = (centerX + halfW).coerceAtMost(width.toFloat())
+
+            val centerY = (view.top + view.bottom) * 0.5f
+            val halfH = maxOf(view.height * 0.5f + pad, minTouchPx * 0.5f)
+            val minY = if (i > 0) {
+                (visibleSlots[i - 1].container.bottom + view.top) * 0.5f
+            } else {
+                0f
+            }
+            val maxY = if (i < visibleSlots.lastIndex) {
+                (view.bottom + visibleSlots[i + 1].container.top) * 0.5f
+            } else {
+                height.toFloat()
+            }
+            val hitTop = (centerY - halfH).coerceAtLeast(minY)
+            val hitBottom = (centerY + halfH).coerceAtMost(maxY)
+
+            if (localX in hitLeft..hitRight && localY in hitTop..hitBottom) {
                 return slot.action
             }
         }

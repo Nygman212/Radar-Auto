@@ -413,7 +413,7 @@ object HeatmapSpatialClusterEngine {
     private fun bandSortPriority(band: RadarBand): Int = when (band) {
         RadarBand.LASER -> 0
         RadarBand.KA -> 1
-        RadarBand.MRCD -> 2
+        RadarBand.MRCD, RadarBand.GATSO -> 2
         RadarBand.POP -> 3
         RadarBand.K -> 4
         RadarBand.X -> 5

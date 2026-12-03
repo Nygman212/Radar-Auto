@@ -78,9 +78,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.state.AdapterType
 import com.example.state.RadarAppState
 import com.example.state.SabreStatus
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 
@@ -97,6 +99,7 @@ fun DevicesScreen(
     val isScanningBle by viewModel.isScanningBle.collectAsStateWithLifecycle()
     val scannedBleDevices by viewModel.scannedBleDevices.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
     val sabrePluginPkg by viewModel.sabrePluginPackage.collectAsStateWithLifecycle()
     val sabreDiagnostic by viewModel.sabreDiagnostic.collectAsStateWithLifecycle()
@@ -255,7 +258,7 @@ fun DevicesScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 PermissionCheckRow("Fine Location (GPS & Corridor Filter)", permissions.fineLocationGranted)
-                                PermissionCheckRow("Bluetooth Scan (Uniden R8 BLE)", permissions.bluetoothScanGranted)
+                                PermissionCheckRow("Bluetooth Scan (Radar Detector BLE)", permissions.bluetoothScanGranted)
                                 PermissionCheckRow("Bluetooth Connect (GATT Telemetry)", permissions.bluetoothConnectGranted)
                                 PermissionCheckRow("Post Notifications (Foreground HUD)", permissions.postNotificationsGranted)
                                 PermissionCheckRow("Microphone (Voice Commands)", permissions.recordAudioGranted)
@@ -278,9 +281,12 @@ fun DevicesScreen(
                 }
             }
 
-            // Live BLE Scanner & Telemetry Stream Status Card
+            // Live BLE Scanner, Uniden Model Selector & Telemetry Stream Status Card
             item(key = "r8_scanner_card", contentType = "scanner") {
                 val isConnected = unidenState is UnidenConnectionState.Connected
+                val activeModelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+                val activeShortName = detectorCapabilities.shortName.ifBlank { "DET" }
+                val isAutoDetect = settings.adapterType == AdapterType.AUTO
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
@@ -310,17 +316,18 @@ fun DevicesScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = "Uniden R8 BLE Scanner",
+                                        text = if (isConnected) "$activeModelName BLE Scanner" else "Radar Detector BLE Scanner",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = colors.textPrimary
                                     )
                                     val stateLabel = when (val s = unidenState) {
-                                        is UnidenConnectionState.Connected -> "Streaming from ${s.deviceName}"
+                                        is UnidenConnectionState.Connected ->
+                                            "Streaming from ${s.deviceName} ($activeModelName)"
                                         is UnidenConnectionState.Connecting -> "Connecting to ${s.deviceName}..."
                                         is UnidenConnectionState.Scanning -> "Scanning nearby BLE peripherals..."
                                         is UnidenConnectionState.PairingRequired -> s.message
                                         is UnidenConnectionState.Error -> s.message
-                                        UnidenConnectionState.Disconnected -> "Idle • Tap Scan BLE to discover R8"
+                                        UnidenConnectionState.Disconnected -> "Idle • Tap Scan BLE to discover detector"
                                     }
                                     Text(
                                         text = stateLabel,
@@ -351,6 +358,19 @@ fun DevicesScreen(
                             }
                         }
 
+                        // Uniden Model Selector (Auto-Detect, Uniden R4 / R4w, Uniden R8 / R8w, Uniden R9 / R9w)
+                        UnidenModelSelectorSection(
+                            isAutoDetect = isAutoDetect,
+                            selectedModel = settings.unidenDetectorModel,
+                            activeCapabilities = detectorCapabilities,
+                            onSelectAutoDetect = {
+                                viewModel.selectUnidenDetectorModel(model = null, autoDetect = true)
+                            },
+                            onSelectModel = { model ->
+                                viewModel.selectUnidenDetectorModel(model = model, autoDetect = false)
+                            }
+                        )
+
                         R8TelemetryStatsTextSlot(
                             viewModel = viewModel,
                             isConnected = isConnected
@@ -377,7 +397,8 @@ fun DevicesScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (r8Muted) "Unmute R8" else "Mute R8")
+                                val muteBtnTarget = if (isConnected) activeShortName else "Radar"
+                                Text(if (r8Muted) "Unmute $muteBtnTarget" else "Mute $muteBtnTarget")
                             }
                             OutlinedButton(
                                 onClick = { viewModel.sendUserMarkR8() },
@@ -408,14 +429,14 @@ fun DevicesScreen(
                 }
             }
 
-            // Uniden R8 Raw BLE Hex Packet Console (visible only when Diagnostics is unlocked)
+            // Raw BLE Hex Packet Console (visible only when Diagnostics is unlocked)
             if (diagnosticsUnlocked) {
                 item(key = "ble_hex_console", contentType = "console") {
                     BleRawPacketConsoleSlot(viewModel = viewModel)
                 }
             }
 
-            // Collapsible Unified Bluetooth / Uniden R8 Device Dropdown Selector
+            // Collapsible Unified Bluetooth / Radar Detector Device Dropdown Selector
             item(key = "bluetooth_device_selector_card", contentType = "bt_selector") {
                 val selectedDevice = allBluetoothDevices.firstOrNull {
                     it.address.equals(selectedBtAddress, ignoreCase = true)
@@ -462,7 +483,7 @@ fun DevicesScreen(
                                     )
                                     Text(
                                         text = if (allBluetoothDevices.isEmpty()) {
-                                            "Pair R8 in Android Bluetooth first (1 BLE slot)"
+                                            "Pair detector in Android Bluetooth first (1 BLE slot)"
                                         } else {
                                             "${allBluetoothDevices.size} paired / discovered device${if (allBluetoothDevices.size == 1) "" else "s"}"
                                         },
@@ -547,12 +568,16 @@ fun DevicesScreen(
                                                     modifier = Modifier.weight(1f, fill = false)
                                                 )
                                                 if (selectedDevice?.likelyUnidenR8 == true) {
+                                                    val detectedBadge = UnidenDetectorModel.detectFromAdvertisedName(
+                                                        selectedDevice.name,
+                                                        settings.unidenDetectorModel
+                                                    ).shortCode
                                                     Surface(
                                                         shape = RoundedCornerShape(6.dp),
                                                         color = colors.accentContainer
                                                     ) {
                                                         Text(
-                                                            text = "R8",
+                                                            text = detectedBadge,
                                                             style = MaterialTheme.typography.labelSmall,
                                                             fontWeight = FontWeight.Bold,
                                                             color = colors.onAccentContainer,
@@ -646,12 +671,16 @@ fun DevicesScreen(
                                                             modifier = Modifier.weight(1f, fill = false)
                                                         )
                                                         if (device.likelyUnidenR8) {
+                                                            val detectedBadge = UnidenDetectorModel.detectFromAdvertisedName(
+                                                                device.name,
+                                                                settings.unidenDetectorModel
+                                                            ).shortCode
                                                             Surface(
                                                                 shape = RoundedCornerShape(5.dp),
                                                                 color = colors.accentContainer
                                                             ) {
                                                                 Text(
-                                                                    text = "R8",
+                                                                    text = detectedBadge,
                                                                     style = MaterialTheme.typography.labelSmall,
                                                                     color = colors.onAccentContainer,
                                                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
@@ -1264,6 +1293,140 @@ private fun RssiBarsIndicator(rssiDbm: Int) {
                     .background(
                         if (i <= activeBars) colors.successAccent else colors.textMuted.copy(alpha = 0.4f)
                     )
+            )
+        }
+    }
+}
+
+@Composable
+private fun UnidenModelSelectorSection(
+    isAutoDetect: Boolean,
+    selectedModel: UnidenDetectorModel,
+    activeCapabilities: com.example.state.DetectorCapabilities,
+    onSelectAutoDetect: () -> Unit,
+    onSelectModel: (UnidenDetectorModel) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val capabilityCaption = buildString {
+        append(activeCapabilities.modelName)
+        append(" • ")
+        append(if (activeCapabilities.supportsArrows) "3-Way Arrows" else "Omni 360° Lockouts")
+        if (activeCapabilities.supportsDetectorGps) {
+            append(" • Det GPS")
+        }
+    }
+
+    Surface(
+        color = colors.cardElevated,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.outline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("devices_uniden_model_selector_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Uniden Model Profile",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = capabilityCaption,
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                UnidenModelOptionChip(
+                    label = "Auto-Detect",
+                    selected = isAutoDetect,
+                    onClick = onSelectAutoDetect,
+                    testTag = "uniden_model_chip_auto",
+                    modifier = Modifier.weight(1f)
+                )
+                UnidenModelOptionChip(
+                    label = "Uniden R4 / R4w",
+                    selected = !isAutoDetect && selectedModel == UnidenDetectorModel.R4,
+                    onClick = { onSelectModel(UnidenDetectorModel.R4) },
+                    testTag = "uniden_model_chip_r4",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                UnidenModelOptionChip(
+                    label = "Uniden R8 / R8w",
+                    selected = !isAutoDetect && selectedModel == UnidenDetectorModel.R8,
+                    onClick = { onSelectModel(UnidenDetectorModel.R8) },
+                    testTag = "uniden_model_chip_r8",
+                    modifier = Modifier.weight(1f)
+                )
+                UnidenModelOptionChip(
+                    label = "Uniden R9 / R9w",
+                    selected = !isAutoDetect && selectedModel == UnidenDetectorModel.R9,
+                    onClick = { onSelectModel(UnidenDetectorModel.R9) },
+                    testTag = "uniden_model_chip_r9",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UnidenModelOptionChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) colors.accentContainer else colors.card,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) colors.accent else colors.outline
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) colors.onAccentContainer else colors.textSecondary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

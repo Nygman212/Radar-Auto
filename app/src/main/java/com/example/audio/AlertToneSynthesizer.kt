@@ -52,7 +52,7 @@ object AlertToneSynthesizer {
         return when (band) {
             RadarBand.LASER -> AlertTonePattern.LASER_SIREN_WARBLE
             RadarBand.KA -> AlertTonePattern.KA_DOUBLE_CHIRP
-            RadarBand.MRCD, RadarBand.POP -> AlertTonePattern.MRCD_PULSE
+            RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP -> AlertTonePattern.MRCD_PULSE
             RadarBand.K -> AlertTonePattern.K_SOFT_PIP
             RadarBand.X, RadarBand.UNKNOWN -> AlertTonePattern.X_LOW_CHIRP
         }

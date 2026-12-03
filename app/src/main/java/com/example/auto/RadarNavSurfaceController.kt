@@ -34,7 +34,6 @@ import com.example.service.AddressDisplayFormatter
 import com.example.service.MapsConfig
 import com.example.service.SpeedAutoZoomController
 import com.example.service.WzSabreBannerManager
-import com.example.state.AlertEncounter
 import com.example.state.DriverModeSilo
 import com.example.state.GpsLossMuteState
 import com.example.state.LatLngPoint
@@ -44,7 +43,6 @@ import com.example.state.RadarAppState
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreHistoricalAlert
-import com.example.state.UnidenAlert
 import com.example.state.VehicleAvatarAppearance
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
@@ -67,21 +65,6 @@ object HeadingSmoother {
     internal const val STOP_LOCK_MPS = 1.34112f        // 3.0 mph -> engage stationary heading lock
     internal const val STOP_UNLOCK_MPS = 1.56f         // ~3.5 mph -> release stationary lock
     private const val JITTER_DEADBAND_DEG = 1.5f
-
-    fun smoothBearing(
-        currentDeg: Float?,
-        targetDeg: Float,
-        speedMps: Float,
-        alpha: Float = 0.28f
-    ): Float {
-        val normalizedTarget = normalizeDegrees(targetDeg)
-        if (currentDeg == null) return normalizedTarget
-        if (speedMps < MIN_HEADING_SPEED_MPS) return currentDeg
-        val delta = shortestArcDelta(currentDeg, normalizedTarget)
-        if (kotlin.math.abs(delta) < JITTER_DEADBAND_DEG) return currentDeg
-        val next = currentDeg + delta * alpha.coerceIn(0.05f, 1.0f)
-        return normalizeDegrees(next)
-    }
 
     /**
      * Stateful heading tracker with hysteresis stop-light lock and speed-adaptive smoothing.

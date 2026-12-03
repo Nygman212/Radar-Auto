@@ -685,6 +685,8 @@ internal class RadarNavHudBinder(
 
         mapView.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
         overlay.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
+        actionRail.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
+        unifiedBottomRow.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
         topBarStack.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
         bottomControlsRow.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
         middleTickerSlot.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
@@ -728,6 +730,7 @@ internal class RadarNavHudBinder(
         val lowDpi = screen.viewportMetrics.isCompactLowDpi
         val density = screen.viewportMetrics.surfaceDensity
         screen.hudGaugeView?.setCompactLowDpiMode(lowDpi)
+        screen.rightActionRailView?.setCompactLowDpiMode(lowDpi)
         screen.hudContainer?.let { container ->
             if (lowDpi) {
                 val hPad = (AutoHudTextFit.COMPACT_CARD_PADDING_DP * density).roundToInt()
@@ -847,19 +850,88 @@ internal class RadarNavHudBinder(
         return desiredTop.coerceAtMost(maxSafeTop)
     }
 
+    internal fun resolveBottomRightPodTopPx(metrics: AutoViewportMetrics): Int {
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val pod = screen.hudContainer
+        val bottomRow = screen.bottomHudBarRow
+        if (pod != null && bottomRow != null && bottomRow.bottom > 0 && pod.height > 0) {
+            val rowTop = if (bottomRow.top > 0) {
+                bottomRow.top
+            } else if (metrics.surfaceHeightPx > 0) {
+                val bottomMarginPx = computeBottomSafeMarginPx(
+                    surfaceHeight = metrics.surfaceHeightPx,
+                    stableAreaBottom = metrics.stableRect.bottom,
+                    visibleAreaBottom = metrics.visibleRect.bottom,
+                    density = density
+                )
+                metrics.surfaceHeightPx - bottomMarginPx - bottomRow.height
+            } else {
+                0
+            }
+            if (rowTop > 0) {
+                return rowTop + pod.top
+            }
+        }
+        if (pod != null) {
+            val podLoc = IntArray(2)
+            pod.getLocationInWindow(podLoc)
+            val layerLoc = IntArray(2)
+            screen.persistentHudLayer?.getLocationInWindow(layerLoc)
+            val windowRelTop = podLoc[1] - layerLoc[1]
+            if (windowRelTop > 0) {
+                return windowRelTop
+            }
+        }
+        if (metrics.surfaceHeightPx <= 0) return 0
+        val bottomMarginPx = computeBottomSafeMarginPx(
+            surfaceHeight = metrics.surfaceHeightPx,
+            stableAreaBottom = metrics.stableRect.bottom,
+            visibleAreaBottom = metrics.visibleRect.bottom,
+            density = density
+        )
+        val podHeightPx = when {
+            pod != null && pod.height > 0 -> pod.height
+            pod != null && pod.measuredHeight > 0 -> pod.measuredHeight
+            else -> ((if (metrics.isCompactLowDpi) 128f else 156f) * density).roundToInt()
+        }
+        return (metrics.surfaceHeightPx - bottomMarginPx - podHeightPx).coerceAtLeast(0)
+    }
+
+    internal fun computeRightActionRailTopMarginPx(metrics: AutoViewportMetrics): Int {
+        val desiredTop = computeDynamicTopClearancePx(
+            metrics = metrics,
+            baselineTopPx = metrics.rightRailTopOffsetPx,
+            forRightRailOnly = true
+        )
+        val rail = screen.rightActionRailView
+        val railHeightPx = when {
+            rail != null && rail.height > 0 -> rail.height
+            rail != null && rail.measuredHeight > 0 -> rail.measuredHeight
+            else -> AutoRightActionRailView.expectedHeightPx(
+                density = metrics.surfaceDensity,
+                isCompactLowDpi = metrics.isCompactLowDpi
+            )
+        }
+        val bottomPodTopPx = resolveBottomRightPodTopPx(metrics)
+        return metrics.clampRightRailTopOffsetPx(
+            desiredTopPx = desiredTop,
+            railHeightPx = railHeightPx,
+            bottomPodTopPx = bottomPodTopPx
+        )
+    }
+
     internal fun syncDynamicTopClearance() {
         val metrics = screen.viewportMetrics
         screen.rightActionRailView?.let { rail ->
             val lp = rail.layoutParams as? FrameLayout.LayoutParams ?: return@let
-            val desiredTop = computeDynamicTopClearancePx(
-                metrics = metrics,
-                baselineTopPx = metrics.rightRailTopOffsetPx,
-                forRightRailOnly = true
-            )
+            val desiredTop = computeRightActionRailTopMarginPx(metrics)
             if (lp.topMargin != desiredTop) {
                 lp.topMargin = desiredTop
                 rail.layoutParams = lp
                 rail.requestLayout()
+            }
+            if (rail.height > 0 && rail.top != desiredTop) {
+                rail.offsetTopAndBottom(desiredTop - rail.top)
             }
         }
         screen.rightAlertStackContainer?.let { stack ->
@@ -1606,11 +1678,7 @@ internal class RadarNavHudBinder(
             gravity = Gravity.TOP or Gravity.END
             setMargins(
                 0,
-                computeDynamicTopClearancePx(
-                    metrics = metrics,
-                    baselineTopPx = metrics.rightRailTopOffsetPx,
-                    forRightRailOnly = true
-                ),
+                computeRightActionRailTopMarginPx(metrics),
                 metrics.rightRailRightMarginPx,
                 0
             )
@@ -2015,18 +2083,21 @@ internal class RadarNavHudBinder(
             availForRadarPx < (104f * density).roundToInt() -> 1
             else -> TopRightAlertHudView.MAX_SECONDARY_BOGEY_ROWS
         }
+        val liveCapabilities = screen.activeDetectorCapabilities
         radarCard?.updateRadarBogeys(
             isDetectorConnected = isDetectorConnected,
             activeBogeys = liveBogeys,
             isNight = isNight,
-            supportsArrows = screen.detectorSupportsArrows,
-            detectorShortName = screen.detectorShortName,
+            supportsArrows = liveCapabilities.supportsArrows,
+            detectorShortName = liveCapabilities.shortName,
             isMuted = RadarAppState.r8Muted.value || radarMutedSec > 0,
             mutedRemainingSeconds = radarMutedSec,
             isGhostTail = screen.activeRadar?.isGhostTail == true,
             ghostRemainingSec = screen.activeRadar?.ghostTailRemainingSec ?: 0,
             driverMode = screen.driverMode,
-            maxSecondaryRows = allowedSecondaryRows
+            maxSecondaryRows = allowedSecondaryRows,
+            capabilities = liveCapabilities,
+            normalizedBogeys = screen.activeNormalizedBogeys
         )
 
         // 3. Right-Side Silent Hotspot Countdown Coordination
@@ -2418,7 +2489,7 @@ internal class RadarNavHudBinder(
         val detectorPill = DetectorStatusPillView(context).apply {
             updateStatus(
                 unidenState = screen.unidenState,
-                detectorShortName = screen.detectorShortName,
+                capabilities = screen.activeDetectorCapabilities,
                 isManualScanFeedbackActive = System.currentTimeMillis() < screen.manualBleScanFeedbackUntilMs
             )
         }
@@ -2636,7 +2707,7 @@ internal class RadarNavHudBinder(
         )
         screen.detectorStatusPillView?.updateStatus(
             unidenState = screen.unidenState,
-            detectorShortName = screen.detectorShortName,
+            capabilities = screen.activeDetectorCapabilities,
             isManualScanFeedbackActive = System.currentTimeMillis() < screen.manualBleScanFeedbackUntilMs
         )
         syncAutoTelemetrySlotLayout()

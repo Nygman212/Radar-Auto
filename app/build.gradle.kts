@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.radarhud.v8k2m"
     minSdk = 26
     targetSdk = 36
-    versionCode = 51
-    versionName = "51.0"
+    versionCode = 53
+    versionName = "53.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

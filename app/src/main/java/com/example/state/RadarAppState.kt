@@ -50,6 +50,21 @@ object RadarAppState {
     private val _wasDetectorConnectedThisSession = MutableStateFlow(false)
     val wasDetectorConnectedThisSession: StateFlow<Boolean> = _wasDetectorConnectedThisSession.asStateFlow()
 
+    private val _activeDetectorCapabilities = MutableStateFlow(DetectorCapabilities.UNIDEN_R8)
+    val activeDetectorCapabilities: StateFlow<DetectorCapabilities> = _activeDetectorCapabilities.asStateFlow()
+    private val _activeDetectorCapabilitiesLiveData = MutableLiveData(DetectorCapabilities.UNIDEN_R8)
+    val activeDetectorCapabilitiesLiveData: LiveData<DetectorCapabilities> = _activeDetectorCapabilitiesLiveData
+
+    private val _activeNormalizedBogeys = MutableStateFlow<List<Bogey>>(emptyList())
+    val activeNormalizedBogeys: StateFlow<List<Bogey>> = _activeNormalizedBogeys.asStateFlow()
+    private val _activeNormalizedBogeysLiveData = MutableLiveData<List<Bogey>>(emptyList())
+    val activeNormalizedBogeysLiveData: LiveData<List<Bogey>> = _activeNormalizedBogeysLiveData
+
+    private val _detectorAdapterState = MutableStateFlow(DetectorAdapterState.DISCONNECTED)
+    val detectorAdapterState: StateFlow<DetectorAdapterState> = _detectorAdapterState.asStateFlow()
+    private val _detectorAdapterStateLiveData = MutableLiveData(DetectorAdapterState.DISCONNECTED)
+    val detectorAdapterStateLiveData: LiveData<DetectorAdapterState> = _detectorAdapterStateLiveData
+
     private val _vehicleProfiles = MutableStateFlow(
         VehicleProfileClassifier.ensureBaseProfiles(emptyMap())
     )
@@ -682,6 +697,10 @@ object RadarAppState {
         dispatch(RadarCommand.DisconnectR8)
     }
 
+    fun dispatchDetectorCommand(command: DetectorCommand): Boolean {
+        return dispatch(RadarCommand.SendDetectorCommand(command))
+    }
+
     fun requestAutoDriveSimulation() {
         dispatch(RadarCommand.AutoDriveSimulation)
     }
@@ -929,6 +948,8 @@ object RadarAppState {
         } else if (state is UnidenConnectionState.Disconnected) {
             _activeRadarAlert.value = null
             _activeRadarAlertLiveData.setOrPost(null)
+            updateActiveNormalizedBogeys(emptyList())
+            updateDetectorAdapterState(DetectorAdapterState.DISCONNECTED)
             resetBandDashboardState()
             resetTelemetryStats()
             if (_detectorSessionMode.value != DetectorSessionMode.SCANNING) {
@@ -943,6 +964,33 @@ object RadarAppState {
 
     fun setWasDetectorConnectedThisSession(connected: Boolean) {
         _wasDetectorConnectedThisSession.value = connected
+    }
+
+    fun updateActiveDetectorCapabilities(capabilities: DetectorCapabilities) {
+        if (_activeDetectorCapabilities.value != capabilities) {
+            _activeDetectorCapabilities.value = capabilities
+            _activeDetectorCapabilitiesLiveData.setOrPost(capabilities)
+        }
+    }
+
+    fun updateActiveNormalizedBogeys(bogeys: List<Bogey>) {
+        if (_activeNormalizedBogeys.value != bogeys) {
+            _activeNormalizedBogeys.value = bogeys
+            _activeNormalizedBogeysLiveData.setOrPost(bogeys)
+        }
+    }
+
+    fun updateDetectorAdapterState(state: DetectorAdapterState) {
+        if (_detectorAdapterState.value != state) {
+            _detectorAdapterState.value = state
+            _detectorAdapterStateLiveData.setOrPost(state)
+        }
+        if (state == DetectorAdapterState.DISCONNECTED || state == DetectorAdapterState.STALE) {
+            updateActiveNormalizedBogeys(emptyList())
+        }
+        if (state == DetectorAdapterState.DISCONNECTED && _detectorSessionMode.value != DetectorSessionMode.SCANNING) {
+            _detectorSessionMode.value = DetectorSessionMode.STANDALONE_GPS
+        }
     }
 
     @Volatile
@@ -1436,6 +1484,7 @@ object RadarAppState {
         speedMph: Double,
         nowMs: Long = alert.timestampMs
     ) {
+        if (alert.isJunked) return
         val cutoffMs = nowMs - 600_000L
         val pruned = _recentR8Telemetry.value.filter { it.recordedAtMs >= cutoffMs }.toMutableList()
         val last = pruned.lastOrNull()
@@ -2714,6 +2763,12 @@ object RadarAppState {
         _activeAlertSuppressionReason.value = null
         _activeBogeyCount.value = 0
         _activeTrackedBogeys.value = emptyList()
+        _activeNormalizedBogeys.value = emptyList()
+        _activeNormalizedBogeysLiveData.setOrPost(emptyList())
+        _detectorAdapterState.value = DetectorAdapterState.DISCONNECTED
+        _detectorAdapterStateLiveData.setOrPost(DetectorAdapterState.DISCONNECTED)
+        _activeDetectorCapabilities.value = DetectorCapabilities.UNIDEN_R8
+        _activeDetectorCapabilitiesLiveData.setOrPost(DetectorCapabilities.UNIDEN_R8)
         _activeInstantOn.value = false
         _lastR8CommandFeedback.value = null
         _shouldExitApp.value = false

@@ -95,6 +95,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 RadarBand.K -> if (concise) "K" else "K band"
                 RadarBand.X -> if (concise) "X" else "X band"
                 RadarBand.MRCD -> "M R C D"
+                RadarBand.GATSO -> "Gatso"
                 RadarBand.POP -> if (concise) "Instant on" else "POP radar"
                 RadarBand.UNKNOWN -> if (concise) "Radar" else "Radar alert"
                 RadarBand.LASER -> "Laser"

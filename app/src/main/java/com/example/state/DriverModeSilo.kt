@@ -396,6 +396,7 @@ object DriverModeSilo {
             RadarBand.K -> "K-BAND RADAR"
             RadarBand.X -> "X-BAND RADAR"
             RadarBand.MRCD -> "MRCD RADAR"
+            RadarBand.GATSO -> "GATSO RADAR"
             RadarBand.POP -> "POP RADAR"
             RadarBand.UNKNOWN, null -> item.primaryHeader
         }
@@ -696,7 +697,6 @@ object DriverModeSilo {
         json.put("muteAllAlertsUnderSpeedLimit", settings.muteAllAlertsUnderSpeedLimit)
         json.put("machEHeadlightMode", settings.machEHeadlightMode.name)
         json.put("headlightSolarOffsetMinutes", settings.headlightSolarOffsetMinutes)
-        json.put("clusterTbtMode", settings.clusterTbtMode.name)
         json.put("useMetricUnits", settings.useMetricUnits)
         json.put("telemetrySlotMode", settings.telemetrySlotMode.name)
         json.put("activeTelemetryGauge", settings.activeTelemetryGauge.name)
@@ -836,9 +836,6 @@ object DriverModeSilo {
                     MachEHeadlightMode.entries.firstOrNull { it.name == name } ?: fallback.machEHeadlightMode
                 },
                 headlightSolarOffsetMinutes = json.optInt("headlightSolarOffsetMinutes", fallback.headlightSolarOffsetMinutes).coerceIn(0, 100),
-                clusterTbtMode = json.optString("clusterTbtMode", fallback.clusterTbtMode.name).let { name ->
-                    ClusterTbtMode.entries.firstOrNull { it.name == name } ?: fallback.clusterTbtMode
-                },
                 useMetricUnits = json.optBoolean("useMetricUnits", fallback.useMetricUnits),
                 telemetrySlotMode = json.optString("telemetrySlotMode", fallback.telemetrySlotMode.name).let { name ->
                     TelemetrySlotMode.fromStorageName(name)

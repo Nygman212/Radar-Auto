@@ -77,8 +77,6 @@ class SettingsStore(private val context: Context) {
         val MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT = booleanPreferencesKey("mute_all_alerts_under_speed_limit")
         val MACH_E_HEADLIGHT_MODE = stringPreferencesKey("mach_e_headlight_mode")
         val HEADLIGHT_SOLAR_OFFSET_MIN = intPreferencesKey("headlight_solar_offset_min")
-        val CLUSTER_TBT_MODE = stringPreferencesKey("cluster_tbt_mode")
-        val CLUSTER_TELEMETRY_MODE = stringPreferencesKey("cluster_telemetry_mode")
         val LAST_PERFORMANCE_TRIP_SESSION_ID = stringPreferencesKey("last_performance_trip_session_id")
         val LAST_VALID_GPS_LAT = doublePreferencesKey("last_valid_gps_lat")
         val LAST_VALID_GPS_LNG = doublePreferencesKey("last_valid_gps_lng")
@@ -116,6 +114,9 @@ class SettingsStore(private val context: Context) {
             floatPreferencesKey("enthusiast_highway_compound_turn_gap_miles")
         val ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES =
             floatPreferencesKey("enthusiast_city_compound_turn_gap_miles")
+        val ADAPTER_TYPE = stringPreferencesKey("adapter_type")
+        val LAST_PAIRED_BLE_UUID = stringPreferencesKey("last_paired_ble_uuid")
+        val UNIDEN_DETECTOR_MODEL = stringPreferencesKey("uniden_detector_model")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -228,10 +229,7 @@ class SettingsStore(private val context: Context) {
                 it.name == prefs[Keys.MACH_E_HEADLIGHT_MODE]
             } ?: MachEHeadlightMode.SUNRISE_SUNSET,
             headlightSolarOffsetMinutes = (prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] ?: 60).coerceIn(0, 100),
-            clusterTbtMode = ClusterTbtMode.entries.firstOrNull {
-                it.name == prefs[Keys.CLUSTER_TBT_MODE]
-            } ?: ClusterTbtMode.SMART_HYBRID_GATED,
-            clusterTelemetryMode = ClusterTelemetryMode.fromStorageName(prefs[Keys.CLUSTER_TELEMETRY_MODE]),
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             lastValidGpsLat = prefs[Keys.LAST_VALID_GPS_LAT],
             lastValidGpsLng = prefs[Keys.LAST_VALID_GPS_LNG],
             vehicleAvatarModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
@@ -305,7 +303,10 @@ class SettingsStore(private val context: Context) {
                     prefs[Keys.ENTHUSIAST_CITY_COMPOUND_TURN_GAP_MILES]
                         ?: RadarHudSettings.DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
                 )
-            }
+            },
+            adapterType = AdapterType.fromStorageName(prefs[Keys.ADAPTER_TYPE]),
+            lastPairedBleUuid = prefs[Keys.LAST_PAIRED_BLE_UUID] ?: "",
+            unidenDetectorModel = UnidenDetectorModel.fromStorageName(prefs[Keys.UNIDEN_DETECTOR_MODEL])
         )
     }
 
@@ -464,8 +465,6 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] = settings.muteAllAlertsUnderSpeedLimit
         prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
         prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
-        prefs[Keys.CLUSTER_TBT_MODE] = settings.clusterTbtMode.name
-        prefs[Keys.CLUSTER_TELEMETRY_MODE] = settings.clusterTelemetryMode.name
         val lat = settings.lastValidGpsLat
         val lng = settings.lastValidGpsLng
         if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
@@ -505,6 +504,9 @@ class SettingsStore(private val context: Context) {
             RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT,
             RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT
         )
+        prefs[Keys.ADAPTER_TYPE] = settings.adapterType.storageKey
+        prefs[Keys.LAST_PAIRED_BLE_UUID] = settings.lastPairedBleUuid
+        prefs[Keys.UNIDEN_DETECTOR_MODEL] = settings.unidenDetectorModel.name
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -647,7 +649,6 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.VEHICLE_AVATAR_MODEL] = normalized.avatarModel.name
                 prefs[Keys.VEHICLE_PAINT_COLOR] = normalized.paintColor.name
                 prefs[Keys.VEHICLE_STRIPE_STYLE] = normalized.effectiveStripeStyle.name
-                prefs[Keys.CLUSTER_TELEMETRY_MODE] = normalized.clusterTelemetryMode.name
             }
         }
         RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
@@ -761,11 +762,50 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun savePreferredR8Address(address: String) {
+    suspend fun savePreferredR8Address(
+        address: String,
+        serviceOrCharUuid: String? = null,
+        adapterType: AdapterType? = null
+    ) {
+        com.example.uniden.DetectorAdapterPrefs.saveLastPairedBleEndpoint(
+            context = context,
+            macAddress = address,
+            serviceOrCharUuid = serviceOrCharUuid,
+            adapterType = adapterType
+        )
         context.radarSettingsDataStore.edit { prefs ->
             prefs[Keys.PREFERRED_R8_ADDRESS] = address
+            if (!serviceOrCharUuid.isNullOrBlank()) {
+                prefs[Keys.LAST_PAIRED_BLE_UUID] = serviceOrCharUuid.trim()
+            }
+            if (adapterType != null) {
+                prefs[Keys.ADAPTER_TYPE] = adapterType.storageKey
+            }
         }
-        val updated = RadarAppState.settings.value.copy(preferredR8Address = address)
+        val cur = RadarAppState.settings.value
+        val updated = cur.copy(
+            preferredR8Address = address,
+            lastPairedBleUuid = serviceOrCharUuid?.trim()?.takeIf { it.isNotEmpty() } ?: cur.lastPairedBleUuid,
+            adapterType = adapterType ?: cur.adapterType
+        )
+        RadarAppState.updateSettings(updated)
+    }
+
+    suspend fun saveAdapterType(adapterType: AdapterType) {
+        com.example.uniden.DetectorAdapterPrefs.setAdapterType(context, adapterType)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.ADAPTER_TYPE] = adapterType.storageKey
+        }
+        val updated = RadarAppState.settings.value.copy(adapterType = adapterType)
+        RadarAppState.updateSettings(updated)
+    }
+
+    suspend fun saveUnidenDetectorModel(model: UnidenDetectorModel) {
+        com.example.uniden.DetectorAdapterPrefs.setPersistedUnidenModel(context, model)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.UNIDEN_DETECTOR_MODEL] = model.name
+        }
+        val updated = RadarAppState.settings.value.copy(unidenDetectorModel = model)
         RadarAppState.updateSettings(updated)
     }
 

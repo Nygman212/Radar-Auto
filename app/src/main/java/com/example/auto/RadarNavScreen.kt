@@ -295,8 +295,12 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var detectorStatusPillView: DetectorStatusPillView? = null
     internal var currentTelemetryPodTier: AutoTelemetryPodTier = AutoTelemetryPodTier.TIER_3_HIDDEN
     internal var manualBleScanFeedbackUntilMs: Long = 0L
-    internal var detectorSupportsArrows: Boolean = true
-    internal var detectorShortName: String = TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME
+    internal var activeDetectorCapabilities: com.example.state.DetectorCapabilities =
+        RadarAppState.activeDetectorCapabilities.value
+    internal var activeNormalizedBogeys: List<com.example.state.Bogey> =
+        RadarAppState.activeNormalizedBogeys.value
+    internal var detectorSupportsArrows: Boolean = activeDetectorCapabilities.supportsArrows
+    internal var detectorShortName: String = activeDetectorCapabilities.shortName
     internal var activeTrackedBogeys: List<TrackedBogey> = RadarAppState.activeTrackedBogeys.value
     internal var activeTopLeftWazeKeys: Set<String> = emptySet()
     internal var telemetryGaugeState: TelemetryGaugeState = RadarAppState.telemetryGaugeState.value

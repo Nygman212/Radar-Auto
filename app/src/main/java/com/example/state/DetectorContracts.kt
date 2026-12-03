@@ -1,0 +1,309 @@
+package com.example.state
+
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Hardware-agnostic normalized radar bogey emitted at the [com.example.uniden.RadarDetectorAdapter]
+ * boundary.
+ *
+ * - [frequencyMhz] is strictly normalized to integer MHz (e.g., `34712` for `34.712 GHz`) so
+ *   downstream UI formats uniformly to `34.712 GHz` and `LockoutEngine` matches `±5 MHz` windows
+ *   without floating-point drift across Uniden (R4/R8/R9) and Valentine One Gen2 ESP adapters.
+ * - [signalStrength] is normalized to `1..8`.
+ * - [direction] is normalized to [RadarDirection.UNKNOWN] whenever the active detector's
+ *   [DetectorCapabilities.supportsArrows] is `false` (such as Uniden R4 / R4w).
+ */
+data class Bogey(
+    val id: String,
+    val band: RadarBand,
+    val frequencyMhz: Int?,
+    val signalStrength: Int,
+    val direction: RadarDirection,
+    val isPriority: Boolean = false,
+    val isMuted: Boolean = false,
+    val isJunked: Boolean = false
+) {
+    init {
+        require(signalStrength in 1..8) {
+            "Bogey.signalStrength must be normalized to 1..8 (was $signalStrength)"
+        }
+    }
+
+    /** Convenience GHz projection derived directly from [frequencyMhz] (`34712 -> 34.712`). */
+    val frequencyGhz: Double?
+        get() = frequencyMhz?.takeIf { it > 0 }?.let { it / 1_000.0 }
+
+    /**
+     * Formats [frequencyMhz] as a 3-decimal GHz string (e.g., `"34.712 GHz"`), `"LASER"` for
+     * Laser alerts, or falls back to the band's display name when frequency is absent.
+     */
+    fun formattedFrequency(): String {
+        return when {
+            band == RadarBand.LASER -> "LASER"
+            frequencyMhz != null && frequencyMhz > 0 ->
+                String.format(Locale.US, "%.3f GHz", frequencyMhz / 1_000.0)
+            else -> band.displayName
+        }
+    }
+
+    /**
+     * Integer MHz proximity check (default `±5 MHz`) for hardware-agnostic lockout matching.
+     */
+    fun matchesFrequencyMhz(
+        targetFrequencyMhz: Int?,
+        toleranceMhz: Int = DEFAULT_LOCKOUT_TOLERANCE_MHZ
+    ): Boolean {
+        val own = frequencyMhz ?: return targetFrequencyMhz == null
+        val other = targetFrequencyMhz ?: return false
+        return abs(own - other) <= toleranceMhz.coerceAtLeast(0)
+    }
+
+    /**
+     * Bridges a normalized [Bogey] to a legacy [UnidenAlert] for existing telemetry consumers.
+     */
+    fun toUnidenAlert(
+        timestampMs: Long = System.currentTimeMillis(),
+        isCorrelatedThreat: Boolean = false
+    ): UnidenAlert {
+        return UnidenAlert(
+            id = id,
+            band = band,
+            frequencyGhz = frequencyGhz,
+            signalBars = signalStrength.coerceIn(1, 8),
+            maxBars = 8,
+            direction = direction,
+            isMuted = isMuted,
+            timestampMs = timestampMs,
+            isCorrelatedThreat = isCorrelatedThreat,
+            frequencyMhz = frequencyMhz,
+            isJunked = isJunked
+        )
+    }
+
+    companion object {
+        const val DEFAULT_LOCKOUT_TOLERANCE_MHZ: Int = 5
+        const val MIN_VALID_RADAR_FREQ_MHZ: Int = 9_000
+        const val MAX_VALID_RADAR_FREQ_MHZ: Int = 40_000
+
+        /**
+         * Normalizes a floating-point GHz frequency (e.g., `34.712`) to integer MHz (`34712`).
+         */
+        fun normalizeGhzToMhz(frequencyGhz: Double?): Int? {
+            if (frequencyGhz == null || !frequencyGhz.isFinite() || frequencyGhz <= 0.0) return null
+            val mhz = (frequencyGhz * 1_000.0).roundToInt()
+            return mhz.takeIf { it in MIN_VALID_RADAR_FREQ_MHZ..MAX_VALID_RADAR_FREQ_MHZ }
+        }
+
+        /**
+         * Converts an integer MHz frequency (e.g., `34712`) to floating-point GHz (`34.712`).
+         */
+        fun mhzToGhz(frequencyMhz: Int?): Double? =
+            frequencyMhz?.takeIf { it > 0 }?.let { it / 1_000.0 }
+
+        /**
+         * Normalizes a raw signal strength reading into the canonical `1..8` scale.
+         */
+        fun normalizeSignalStrength(rawBars: Int, maxBars: Int = 8): Int {
+            if (maxBars <= 0 || maxBars == 8) return rawBars.coerceIn(1, 8)
+            return ((rawBars.coerceIn(1, maxBars) * 8.0) / maxBars.toDouble())
+                .roundToInt()
+                .coerceIn(1, 8)
+        }
+
+        /**
+         * Converts a [UnidenAlert] into a capability-normalized [Bogey].
+         * When [capabilities.supportsArrows] is `false`, [Bogey.direction] is forced to
+         * [RadarDirection.UNKNOWN].
+         */
+        fun fromUnidenAlert(
+            alert: UnidenAlert,
+            capabilities: DetectorCapabilities = DetectorCapabilities.UNIDEN_R8,
+            isPriority: Boolean = true,
+            isJunked: Boolean = alert.isJunked
+        ): Bogey {
+            val normalizedDirection = if (capabilities.supportsArrows) {
+                alert.direction
+            } else {
+                RadarDirection.UNKNOWN
+            }
+            val normalizedFreqMhz = if (capabilities.supportsFrequency && alert.band != RadarBand.LASER) {
+                alert.frequencyMhz ?: normalizeGhzToMhz(alert.frequencyGhz)
+            } else {
+                null
+            }
+            val normalizedStrength = if (alert.band == RadarBand.LASER) {
+                8
+            } else {
+                normalizeSignalStrength(alert.signalBars, alert.maxBars)
+            }
+            return Bogey(
+                id = alert.id,
+                band = alert.band,
+                frequencyMhz = normalizedFreqMhz,
+                signalStrength = normalizedStrength,
+                direction = normalizedDirection,
+                isPriority = isPriority,
+                isMuted = alert.isMuted,
+                isJunked = isJunked
+            )
+        }
+    }
+}
+
+/**
+ * Describes the hardware capabilities of the connected radar detector so the pipeline and HUD
+ * adapt automatically without hardcoded model checks.
+ */
+data class DetectorCapabilities(
+    val modelName: String,
+    val shortName: String,
+    val supportsFrequency: Boolean,
+    val supportsArrows: Boolean,
+    val supportsRemoteMute: Boolean,
+    val supportsDetectorGps: Boolean,
+    val supportsUserMark: Boolean
+) {
+    companion object {
+        val UNIDEN_R4 = DetectorCapabilities(
+            modelName = "Uniden R4",
+            shortName = "R4",
+            supportsFrequency = true,
+            supportsArrows = false,
+            supportsRemoteMute = true,
+            supportsDetectorGps = true,
+            supportsUserMark = true
+        )
+
+        val UNIDEN_R8 = DetectorCapabilities(
+            modelName = "Uniden R8",
+            shortName = "R8",
+            supportsFrequency = true,
+            supportsArrows = true,
+            supportsRemoteMute = true,
+            supportsDetectorGps = true,
+            supportsUserMark = true
+        )
+
+        val UNIDEN_R9 = DetectorCapabilities(
+            modelName = "Uniden R9",
+            shortName = "R9",
+            supportsFrequency = true,
+            supportsArrows = true,
+            supportsRemoteMute = true,
+            supportsDetectorGps = true,
+            supportsUserMark = true
+        )
+
+        val VALENTINE_V1_GEN2 = DetectorCapabilities(
+            modelName = "Valentine One Gen2",
+            shortName = "V1",
+            supportsFrequency = true,
+            supportsArrows = true,
+            supportsRemoteMute = true,
+            supportsDetectorGps = false,
+            supportsUserMark = false
+        )
+
+        val GENERIC_DETECTOR = DetectorCapabilities(
+            modelName = "Radar Detector",
+            shortName = "DET",
+            supportsFrequency = true,
+            supportsArrows = false,
+            supportsRemoteMute = false,
+            supportsDetectorGps = false,
+            supportsUserMark = false
+        )
+    }
+}
+
+/**
+ * Typed hardware command dispatched to a [com.example.uniden.RadarDetectorAdapter].
+ * Adapters execute supported commands and cleanly no-op unsupported ones.
+ */
+sealed interface DetectorCommand {
+    data object Mute : DetectorCommand
+    data object Unmute : DetectorCommand
+    data object UserMark : DetectorCommand
+    data class SetSensitivityMode(val mode: UnidenSensitivityMode) : DetectorCommand
+}
+
+/**
+ * Persisted detector adapter family selection (extensible for Phase 9 Valentine One Gen2 ESP).
+ */
+enum class AdapterType(val storageKey: String, val displayName: String) {
+    AUTO("AUTO", "Auto-Detect"),
+    UNIDEN("UNIDEN", "Uniden (R4 / R8 / R9)"),
+    V1_GEN2("V1_GEN2", "Valentine One Gen2");
+
+    companion object {
+        fun fromStorageName(raw: String?): AdapterType {
+            if (raw.isNullOrBlank()) return AUTO
+            return entries.firstOrNull {
+                it.name.equals(raw.trim(), ignoreCase = true) ||
+                    it.storageKey.equals(raw.trim(), ignoreCase = true)
+            } ?: AUTO
+        }
+    }
+}
+
+/**
+ * Deterministic connection & watchdog lifecycle states for [com.example.uniden.RadarDetectorAdapter].
+ */
+enum class DetectorAdapterState {
+    DISCONNECTED,
+    STALE,
+    RECONNECTING,
+    CONNECTED
+}
+
+/**
+ * Supported Uniden BLE detector models and their automatic capability profiles.
+ */
+enum class UnidenDetectorModel(
+    val displayName: String,
+    val shortCode: String,
+    val capabilities: DetectorCapabilities
+) {
+    R4("Uniden R4", "R4", DetectorCapabilities.UNIDEN_R4),
+    R8("Uniden R8", "R8", DetectorCapabilities.UNIDEN_R8),
+    R9("Uniden R9", "R9", DetectorCapabilities.UNIDEN_R9);
+
+    companion object {
+        fun fromStorageName(raw: String?): UnidenDetectorModel {
+            if (raw.isNullOrBlank()) return R8
+            val normalized = raw.trim().uppercase(Locale.US)
+            return when {
+                normalized.contains("R4") -> R4
+                normalized.contains("R9") -> R9
+                normalized.contains("R8") -> R8
+                else -> entries.firstOrNull { it.name.equals(normalized, ignoreCase = true) } ?: R8
+            }
+        }
+
+        /**
+         * Auto-detects the connected Uniden model from a BLE advertised peripheral name
+         * (e.g. `R4@0123`, `Uniden R4w`, `R8@9A1F`, `R8w`, `R9@0042`, `R9w`), falling back
+         * to [persistedModel] when the BLE name is blank or generic.
+         */
+        fun detectFromAdvertisedName(
+            advertisedName: String?,
+            persistedModel: UnidenDetectorModel = R8
+        ): UnidenDetectorModel {
+            val clean = advertisedName?.trim().orEmpty()
+            if (clean.isEmpty()) return persistedModel
+            val upper = clean.uppercase(Locale.US)
+            return when {
+                Regex("""\bR4W?\b|^R4[@_\-\s]|UNIDEN\s*R4""").containsMatchIn(upper) -> R4
+                Regex("""\bR9W?\b|^R9[@_\-\s]|UNIDEN\s*R9""").containsMatchIn(upper) -> R9
+                Regex("""\bR8W?\b|^R8[@_\-\s]|UNIDEN\s*R8""").containsMatchIn(upper) -> R8
+                else -> persistedModel
+            }
+        }
+    }
+}
+
+typealias RadarDetectorAdapter = com.example.uniden.RadarDetectorAdapter
+typealias UnidenAdapter = com.example.uniden.UnidenAdapter
+typealias DetectorAdapterPrefs = com.example.uniden.DetectorAdapterPrefs

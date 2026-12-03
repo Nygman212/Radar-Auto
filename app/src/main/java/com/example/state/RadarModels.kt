@@ -8,8 +8,15 @@ enum class RadarBand(val displayName: String) {
     X("X"),
     LASER("Laser"),
     MRCD("MRCD"),
+    GATSO("Gatso"),
     POP("POP"),
-    UNKNOWN("Radar")
+    UNKNOWN("Radar");
+
+    companion object {
+        val Ka: RadarBand get() = KA
+        val Laser: RadarBand get() = LASER
+        val Gatso: RadarBand get() = GATSO
+    }
 }
 
 enum class RadarDirection(val displayName: String, val shortLabel: String) {
@@ -31,12 +38,17 @@ data class UnidenAlert(
     val isCorrelatedThreat: Boolean = false,
     val isInstantOnHit: Boolean = false,
     val isGhostTail: Boolean = false,
-    val ghostTailRemainingSec: Int = 0
+    val ghostTailRemainingSec: Int = 0,
+    val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
+    val isJunked: Boolean = false
 ) {
     fun formattedFrequency(): String {
         return when {
             band == RadarBand.LASER -> "LASER"
-            frequencyGhz != null && frequencyGhz > 0.0 -> String.format(java.util.Locale.US, "%.3f GHz", frequencyGhz)
+            frequencyMhz != null && frequencyMhz > 0 ->
+                String.format(java.util.Locale.US, "%.3f GHz", frequencyMhz / 1_000.0)
+            frequencyGhz != null && frequencyGhz > 0.0 ->
+                String.format(java.util.Locale.US, "%.3f GHz", frequencyGhz)
             else -> band.displayName
         }
     }
@@ -536,19 +548,6 @@ enum class MachEHeadlightMode(
     }
 }
 
-enum class ClusterTbtMode(
-    val label: String,
-    val shortLabel: String
-) {
-    SMART_HYBRID_GATED("Smart Hybrid Gated", "Smart Gated"),
-    ALWAYS_ON("Always On", "Always On");
-
-    fun next(): ClusterTbtMode = when (this) {
-        SMART_HYBRID_GATED -> ALWAYS_ON
-        ALWAYS_ON -> SMART_HYBRID_GATED
-    }
-}
-
 /**
  * Automotive K-band Blind Spot Monitor (BSM) platforms mapped to observed narrowband
  * sub-windows within 24.050–24.250 GHz.
@@ -646,8 +645,7 @@ data class RadarHudSettings(
     val muteAllAlertsUnderSpeedLimit: Boolean = false,
     val machEHeadlightMode: MachEHeadlightMode = MachEHeadlightMode.SUNRISE_SUNSET,
     val headlightSolarOffsetMinutes: Int = 60,
-    val clusterTbtMode: ClusterTbtMode = ClusterTbtMode.SMART_HYBRID_GATED,
-    val clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.AUTO,
+    val clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
     val lastValidGpsLat: Double? = null,
     val lastValidGpsLng: Double? = null,
     val vehicleAvatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
@@ -679,7 +677,10 @@ data class RadarHudSettings(
     val highwayPreGateLookaheadMiles: Float = DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
     val cityPreGateLookaheadMiles: Float = DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES,
     val highwayCompoundTurnGapMiles: Float = DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-    val cityCompoundTurnGapMiles: Float = DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+    val cityCompoundTurnGapMiles: Float = DEFAULT_CITY_COMPOUND_TURN_GAP_MILES,
+    val adapterType: AdapterType = AdapterType.AUTO,
+    val lastPairedBleUuid: String = "",
+    val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8
 ) {
     val clampedCockpitUpcomingStepsCount: Int
         get() = cockpitUpcomingStepsCount.coerceIn(
@@ -721,7 +722,7 @@ data class RadarHudSettings(
 
     fun autoMuteDelaySecondsForBand(band: RadarBand): Int = when (band) {
         RadarBand.X, RadarBand.K -> xKAutoMuteDelaySec.coerceIn(0, 20)
-        RadarBand.KA, RadarBand.MRCD, RadarBand.POP, RadarBand.LASER, RadarBand.UNKNOWN ->
+        RadarBand.KA, RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP, RadarBand.LASER, RadarBand.UNKNOWN ->
             kaMrcdOtherAutoMuteDelaySec.coerceIn(0, 20)
     }
 
@@ -992,7 +993,8 @@ enum class UnidenSensitivityMode(
 ) {
     CITY("City", "CITY", "CITY\r\n", 0x01),
     AUTO("Auto", "AUTO", "AUTO\r\n", 0x02),
-    HIGHWAY("Highway", "HWY", "HWY\r\n", 0x03)
+    HIGHWAY("Highway", "HWY", "HWY\r\n", 0x03),
+    ADVANCED("Advanced", "ADV", "ADV\r\n", 0x04)
 }
 
 data class UnidenAutomationState(
@@ -1318,7 +1320,7 @@ enum class HeatmapBandQuickFilter(
     KA("Ka", setOf(RadarBand.KA)),
     K("K", setOf(RadarBand.K)),
     X("X", setOf(RadarBand.X)),
-    MRCD("MRCD", setOf(RadarBand.MRCD, RadarBand.POP)),
+    MRCD("MRCD", setOf(RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP)),
     LASER("Laser", setOf(RadarBand.LASER));
 
     fun matches(band: RadarBand): Boolean = band in bands
@@ -1331,7 +1333,7 @@ enum class RadarBandFilterGroup(
     KA_BAND("Ka-Band", setOf(RadarBand.KA)),
     K_BAND("K-Band", setOf(RadarBand.K)),
     LASER("Laser", setOf(RadarBand.LASER)),
-    MRCD_POP("MRCD / POP", setOf(RadarBand.MRCD, RadarBand.POP)),
+    MRCD_POP("MRCD / POP", setOf(RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP)),
     X_OTHER("X / Other", setOf(RadarBand.X, RadarBand.UNKNOWN));
 
     companion object {
@@ -1340,6 +1342,7 @@ enum class RadarBandFilterGroup(
             RadarBand.KA,
             RadarBand.LASER,
             RadarBand.MRCD,
+            RadarBand.GATSO,
             RadarBand.POP
         )
     }
@@ -1377,7 +1380,9 @@ data class AlertEncounter(
     val excludedWeakSignal: Boolean = false,
     val isBsmFlagged: Boolean = false,
     val telemetryTickCount: Int = 1,
-    val tripSessionId: String = ""
+    val tripSessionId: String = "",
+    val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
+    val isJunked: Boolean = false
 ) {
     companion object {
         fun computePeakStrengthTen(peakBars: Int, maxBars: Int = 8): Int {
@@ -1392,7 +1397,7 @@ data class AlertEncounter(
         get() = if (tags.isNotEmpty()) {
             tags.any { it.isThreat }
         } else {
-            band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.MRCD || band == RadarBand.POP
+            band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.MRCD || band == RadarBand.GATSO || band == RadarBand.POP
         }
 
     val threatWeight: Double
@@ -1400,7 +1405,7 @@ data class AlertEncounter(
             val base = when (band) {
                 RadarBand.LASER -> 3.5
                 RadarBand.KA -> 3.0
-                RadarBand.MRCD, RadarBand.POP -> 2.4
+                RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP -> 2.4
                 RadarBand.K -> if (tags.any { !it.isThreat }) 0.45 else 1.2
                 RadarBand.X, RadarBand.UNKNOWN -> 0.5
             }
@@ -1479,7 +1484,7 @@ data class GeoLockoutRule(
     val radiusMeters: Double = 120.0,
     val band: RadarBand,
     val frequencyGhz: Double? = null,
-    val frequencyToleranceGhz: Double = 0.008,
+    val frequencyToleranceGhz: Double = 0.005,
     val bearingDeg: Double? = null,
     val headingToleranceDeg: Double = 45.0,
     val matchHeading: Boolean = false,
@@ -1487,7 +1492,8 @@ data class GeoLockoutRule(
     val isAutoLearned: Boolean = false,
     val passCount: Int = 1,
     val enabled: Boolean = true,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz)
 )
 
 enum class CrowdVoteType(val label: String) {

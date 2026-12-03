@@ -38,10 +38,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.state.AdapterType
+import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
+import com.example.state.UnidenConnectionState
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import com.example.uniden.BsmFilterAndModeController
 import java.util.Locale
@@ -62,7 +66,10 @@ internal fun SettingsAutoLockoutsSection(
     val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
     val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val quietLabel = if (settings.lowSpeedQuietMph > 0) "<${settings.lowSpeedQuietMph} mph" else "Off"
+    val isConnected = unidenState is UnidenConnectionState.Connected
 
     CollapsibleSectionCard(
         title = "Auto-Lockouts & Quiet Ride",
@@ -73,6 +80,46 @@ internal fun SettingsAutoLockoutsSection(
         badgeContentColor = if (settings.autoLockoutsEnabled) colors.onSuccess else colors.onWarning,
         testTag = "section_lockouts"
     ) {
+        val profileModeText = if (settings.adapterType == AdapterType.AUTO) "Auto-Detect" else "Manual"
+        val lockoutGeometryText = if (detectorCapabilities.supportsArrows) {
+            "Directional Cone"
+        } else {
+            "Omni 360° Radius"
+        }
+        val detectorStatusSummary = if (uiPolicy.mode == DriverMode.STANDARD) {
+            if (isConnected) {
+                "${detectorCapabilities.modelName} • Connected"
+            } else {
+                "No Detector • Standalone GPS"
+            }
+        } else {
+            if (isConnected) {
+                "${detectorCapabilities.modelName} ($profileModeText) • $lockoutGeometryText"
+            } else {
+                "Standalone GPS • Configured: ${detectorCapabilities.modelName} ($profileModeText • $lockoutGeometryText)"
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_detector_capability_summary_row"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Detector Profile",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textSecondary
+            )
+            Text(
+                text = detectorStatusSummary,
+                fontFamily = MonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isConnected) colors.successAccent else colors.accent,
+                modifier = Modifier.padding(start = 8.dp)
+            )
+        }
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.GpsFixed,
             title = "GPS + Frequency Auto-Lockouts",

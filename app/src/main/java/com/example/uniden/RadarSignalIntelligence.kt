@@ -2,6 +2,7 @@ package com.example.uniden
 
 import android.location.Location
 import com.example.sabre.AheadFilter
+import com.example.state.Bogey
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
@@ -10,6 +11,7 @@ import com.example.state.UnidenAlert
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -23,6 +25,7 @@ object RadarSignalIntelligence {
 
     const val CORRELATION_MAX_DISTANCE_METERS: Double = 804.672 // 0.5 miles
     const val CORRELATION_MAX_HEADING_DELTA_DEG: Double = 30.0
+    const val DEFAULT_LOCKOUT_TOLERANCE_MHZ: Int = 5
 
     data class SabreCorrelationResult(
         val isCorrelated: Boolean,
@@ -31,25 +34,39 @@ object RadarSignalIntelligence {
         val headingDeltaDeg: Double? = null
     )
 
-    fun identifyGunFamilyHint(band: RadarBand, frequencyGhz: Double?): String? {
-        if (frequencyGhz == null || frequencyGhz <= 0.0) return null
+    fun identifyGunFamilyHintMhz(band: RadarBand, frequencyMhz: Int?): String? {
+        if (frequencyMhz == null || frequencyMhz <= 0) {
+            return when (band) {
+                RadarBand.MRCD -> "MRCD Photo"
+                RadarBand.GATSO -> "Gatso Photo"
+                RadarBand.LASER -> "LIDAR Gun"
+                RadarBand.POP -> "POP Burst"
+                else -> null
+            }
+        }
         return when (band) {
-            RadarBand.KA -> when (frequencyGhz) {
-                in 33.700..33.900 -> "MPH Bee III"
-                in 34.200..34.480 -> "Stalker / Multa"
-                in 34.600..34.820 -> "Stalker DSR"
-                in 35.400..35.620 -> "Kustom Eagle"
+            RadarBand.KA -> when (frequencyMhz) {
+                in 33_700..33_900 -> "MPH Bee III"
+                in 34_200..34_480 -> "Stalker / Multa"
+                in 34_600..34_820 -> "Stalker DSR"
+                in 35_400..35_620 -> "Kustom Eagle"
                 else -> "Ka Wide"
             }
-            RadarBand.K -> when (frequencyGhz) {
-                in 24.050..24.250 -> "K / BSM Band"
+            RadarBand.K -> when (frequencyMhz) {
+                in 24_050..24_250 -> "K / BSM Band"
                 else -> "K-Band"
             }
             RadarBand.MRCD -> "MRCD Photo"
+            RadarBand.GATSO -> "Gatso Photo"
             RadarBand.LASER -> "LIDAR Gun"
             RadarBand.POP -> "POP Burst"
             else -> null
         }
+    }
+
+    fun identifyGunFamilyHint(band: RadarBand, frequencyGhz: Double?): String? {
+        if (frequencyGhz == null || frequencyGhz <= 0.0) return null
+        return identifyGunFamilyHintMhz(band, Bogey.normalizeGhzToMhz(frequencyGhz))
     }
 
     /**
@@ -68,7 +85,7 @@ object RadarSignalIntelligence {
                     else -> null
                 }
             }
-            RadarBand.MRCD -> "photo radar"
+            RadarBand.MRCD, RadarBand.GATSO -> "photo radar"
             RadarBand.POP -> "instant on"
             RadarBand.LASER -> "lidar"
             else -> null
@@ -80,6 +97,15 @@ object RadarSignalIntelligence {
         return (previousBars <= 1 && newBars >= 5) || (newBars - previousBars >= 4)
     }
 
+    fun frequencyKeyMhz(band: RadarBand, frequencyMhz: Int?): String {
+        val bucket = frequencyMhz?.takeIf { it > 0 }?.let { mhz ->
+            // Bucket to 10 MHz (0.01 GHz) for key consistency
+            val roundedTenMhz = ((mhz + 5) / 10) * 10
+            String.format(java.util.Locale.US, "%.2f", roundedTenMhz / 1_000.0)
+        } ?: "any"
+        return "${band.name}_$bucket"
+    }
+
     fun frequencyKey(band: RadarBand, frequencyGhz: Double?): String {
         val bucket = frequencyGhz?.takeIf { it > 0.0 }?.let {
             String.format(java.util.Locale.US, "%.2f", it)
@@ -87,9 +113,27 @@ object RadarSignalIntelligence {
         return "${band.name}_$bucket"
     }
 
-    fun frequenciesMatch(a: Double?, b: Double?, toleranceGhz: Double = 0.008): Boolean {
+    /**
+     * Integer MHz frequency comparison with a default ±5 MHz tolerance across Uniden and V1 Gen2 ESP adapters.
+     */
+    fun frequenciesMatchMhz(
+        freqAMhz: Int?,
+        freqBMhz: Int?,
+        toleranceMhz: Int = DEFAULT_LOCKOUT_TOLERANCE_MHZ
+    ): Boolean {
+        if (freqAMhz == null || freqBMhz == null) return freqAMhz == null && freqBMhz == null
+        return abs(freqAMhz - freqBMhz) <= toleranceMhz.coerceAtLeast(0)
+    }
+
+    fun frequenciesMatch(a: Double?, b: Double?, toleranceGhz: Double = 0.005): Boolean {
         if (a == null || b == null) return a == null && b == null
-        return abs(a - b) <= toleranceGhz
+        val aMhz = Bogey.normalizeGhzToMhz(a)
+        val bMhz = Bogey.normalizeGhzToMhz(b)
+        val tolMhz = (toleranceGhz * 1_000.0).roundToInt().coerceAtLeast(1)
+        if (aMhz != null && bMhz != null && abs(aMhz - bMhz) <= tolMhz) {
+            return true
+        }
+        return abs(a - b) <= toleranceGhz + 1e-9
     }
 
     fun countActiveBogeys(
@@ -98,10 +142,28 @@ object RadarSignalIntelligence {
         windowMs: Long = 6_000L
     ): Int {
         return recentAlerts
-            .filter { (nowMs - it.timestampMs) <= windowMs }
-            .map { frequencyKey(it.band, it.frequencyGhz) }
+            .filter { !it.isJunked && (nowMs - it.timestampMs) <= windowMs }
+            .map {
+                val freqMhz = it.frequencyMhz ?: Bogey.normalizeGhzToMhz(it.frequencyGhz)
+                if (freqMhz != null) frequencyKeyMhz(it.band, freqMhz) else frequencyKey(it.band, it.frequencyGhz)
+            }
             .distinct()
             .size
+    }
+
+    fun correlateWithSabrePolice(
+        bogey: Bogey,
+        isLikelyBsm: Boolean,
+        carLocation: Location?,
+        aheadSabreAlerts: List<RoadAlert>
+    ): SabreCorrelationResult {
+        if (bogey.isJunked) return SabreCorrelationResult(isCorrelated = false)
+        return correlateWithSabrePolice(
+            alert = bogey.toUnidenAlert(),
+            isLikelyBsm = isLikelyBsm,
+            carLocation = carLocation,
+            aheadSabreAlerts = aheadSabreAlerts
+        )
     }
 
     /**
@@ -115,8 +177,9 @@ object RadarSignalIntelligence {
         carLocation: Location?,
         aheadSabreAlerts: List<RoadAlert>
     ): SabreCorrelationResult {
+        if (alert.isJunked) return SabreCorrelationResult(isCorrelated = false)
         val eligibleBand = when (alert.band) {
-            RadarBand.KA, RadarBand.MRCD, RadarBand.POP, RadarBand.LASER -> true
+            RadarBand.KA, RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP, RadarBand.LASER -> true
             RadarBand.K -> !isLikelyBsm
             else -> false
         }

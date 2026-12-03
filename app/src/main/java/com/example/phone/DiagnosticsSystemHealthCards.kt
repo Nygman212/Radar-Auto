@@ -146,6 +146,7 @@ data class DiagnosticsSystemSnapshot(
     val tileCacheSummaryItem: DiagnosticsHealthItem,
     val tileCacheTtlSavingsItem: DiagnosticsHealthItem,
     // 5. BLE & SABRE IPC Summary lines for Full System Snapshot clipboard export
+    val detectorSummaryLine: String = "None [STANDALONE_GPS]",
     val bleSummaryLine: String,
     val sabreSummaryLine: String
 ) {
@@ -193,6 +194,7 @@ data class DiagnosticsSystemSnapshot(
             appendLine("Build / Version: v$versionName (Build $versionCode) • Phase 6")
             appendLine("Package: $applicationId")
             appendLine("Driver Mode: ${driverMode.name}")
+            appendLine("Detector: $detectorSummaryLine")
             appendLine()
             appendLine("[Permissions & Power Health]")
             permissionsAndPowerItems.forEach { item ->
@@ -205,7 +207,8 @@ data class DiagnosticsSystemSnapshot(
             }
             appendLine()
             appendLine("[BLE & SABRE IPC Summary]")
-            appendLine("- Uniden R8 BLE: $bleSummaryLine")
+            appendLine("- Detector: $detectorSummaryLine")
+            appendLine("- Radar BLE: $bleSummaryLine")
             appendLine("- WzSabre IPC: $sabreSummaryLine")
             appendLine()
             appendLine("[Phase 5 Sensors & 25 MB FIFO Buffer]")
@@ -246,6 +249,7 @@ fun buildDiagnosticsSystemSnapshot(
     aiTriageHealth: AiTriageHealthState = AiTriageHealthState(),
     mapTileCacheStats: MapTileCacheStats = MapTileCacheStats(),
     unidenState: UnidenConnectionState = UnidenConnectionState.Disconnected,
+    detectorCapabilities: com.example.state.DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
     telemetryStats: TelemetryStats = TelemetryStats(),
     totalBlePacketsCaptured: Long = 0L,
     unmappedBlePacketsCount: Int = 0,
@@ -395,12 +399,7 @@ fun buildDiagnosticsSystemSnapshot(
         shortEdgePx <= AutoViewportMetrics.COMPACT_LOW_DPI_SHORT_EDGE_PX ||
             effectiveDpi <= AutoViewportMetrics.COMPACT_LOW_DPI_MAX_DPI
     } else {
-        VehicleProfileClassifier.resolveEffectiveClusterMode(
-            activeVehicleProfile.clusterTelemetryMode,
-            activeVehicleProfile,
-            connectedVehicleIdentity
-        ) == EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP &&
-            activeVehicleProfile.id == VehicleProfile.PRESET_FORD_FLEX_ID
+        activeVehicleProfile.id == VehicleProfile.PRESET_FORD_FLEX_ID
     }
     val aaSurfaceText = if (hasSurfaceDims) {
         "${autoSurfaceWidthPx}×${autoSurfaceHeightPx}px @ ${effectiveDpi}dpi • " +
@@ -429,29 +428,9 @@ fun buildDiagnosticsSystemSnapshot(
         isOk = true
     )
 
-    val effectiveClusterMode = VehicleProfileClassifier.resolveEffectiveClusterMode(
-        telemetryMode = activeVehicleProfile.clusterTelemetryMode,
-        profile = activeVehicleProfile,
-        identity = connectedVehicleIdentity
-    )
-    val clusterShortMode = when (effectiveClusterMode) {
-        EffectiveClusterEmissionMode.GATED -> "Gated"
-        EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> "Full-Trip"
-    }
-    val clusterPrefLabel = activeVehicleProfile.clusterTelemetryMode.shortLabel
-    val clusterThresholds = if (effectiveClusterMode == EffectiveClusterEmissionMode.GATED) {
-        String.format(
-            Locale.US,
-            "Hwy %.1f mi / Surf %d ft",
-            settings.tbtHighwayAdvanceMiles,
-            settings.tbtSurfaceAdvanceFeet
-        )
-    } else {
-        "1 Hz Continuous Stream"
-    }
     val clusterTbtModeItem = DiagnosticsHealthItem(
         label = "Cluster TBT Mode",
-        value = "$clusterShortMode ($clusterPrefLabel -> ${effectiveClusterMode.label} • $clusterThresholds)",
+        value = "Continuous Full-Trip (1 Hz Continuous Stream)",
         isOk = true
     )
 
@@ -623,6 +602,11 @@ fun buildDiagnosticsSystemSnapshot(
     )
 
     // 5. BLE & SABRE IPC summaries
+    val detectorSummaryLine = if (unidenState is UnidenConnectionState.Connected) {
+        "${detectorCapabilities.modelName.ifBlank { "Uniden R8" }} [BLE]"
+    } else {
+        "None [STANDALONE_GPS]"
+    }
     val bleConnLabel = when (unidenState) {
         is UnidenConnectionState.Connected -> "Connected (${unidenState.deviceName} ${unidenState.deviceAddress})"
         is UnidenConnectionState.Connecting -> "Connecting (${unidenState.deviceName})"
@@ -669,6 +653,7 @@ fun buildDiagnosticsSystemSnapshot(
         firebaseAppCheckItem = firebaseAppCheckItem,
         tileCacheSummaryItem = tileCacheSummaryItem,
         tileCacheTtlSavingsItem = tileCacheTtlSavingsItem,
+        detectorSummaryLine = detectorSummaryLine,
         bleSummaryLine = bleSummaryLine,
         sabreSummaryLine = sabreSummaryLine
     )
@@ -1364,8 +1349,7 @@ fun DiagnosticsClusterPacketMirrorCard(
     } else {
         "--:--:--"
     }
-    val gateActive = snapshot.gateState == ClusterPacketMirrorGateState.GATED_ACTIVE ||
-        snapshot.gateState == ClusterPacketMirrorGateState.FULL_TRIP
+    val gateActive = snapshot.gateState == ClusterPacketMirrorGateState.FULL_TRIP
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),

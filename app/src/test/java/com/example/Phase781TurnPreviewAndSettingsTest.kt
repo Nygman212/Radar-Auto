@@ -35,7 +35,6 @@ import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveNavigationState
 import com.example.state.ActiveThreatUiState
 import com.example.state.AppThemeMode
-import com.example.state.ClusterTbtMode
 import com.example.state.DriverMode
 import com.example.state.DriverModeProfilesState
 import com.example.state.DriverModeSilo
@@ -426,31 +425,31 @@ class Phase781TurnPreviewAndSettingsTest {
     }
 
     @Test
-    fun item4_versionBump44_aboutAndSnapshotAndClusterGatingIntact() {
+    fun item4_versionBump53_aboutAndSnapshotAndContinuousClusterProjectionIntact() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(44, BuildConfig.VERSION_CODE)
-        assertEquals("44.0", BuildConfig.VERSION_NAME)
+        assertEquals(53, BuildConfig.VERSION_CODE)
+        assertEquals("53.0", BuildConfig.VERSION_NAME)
 
-        // Verify AboutScreen renders v44.0 (Build 44) dynamically
+        // Verify AboutScreen renders v53.0 (Build 53) dynamically
         composeRule.setContent {
             RadarHudTheme(appThemeMode = AppThemeMode.NIGHT) {
                 AboutScreen(isExpandedWidth = false)
             }
         }
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("v44.0 (Build 44)", substring = true).fetchSemanticsNodes().let {
-            assertTrue("AboutScreen must display v44.0 (Build 44)", it.isNotEmpty())
+        composeRule.onAllNodesWithText("v53.0 (Build 53)", substring = true).fetchSemanticsNodes().let {
+            assertTrue("AboutScreen must display v53.0 (Build 53)", it.isNotEmpty())
         }
 
-        // Verify "Copy Full System Snapshot" report renders v44.0 (Build 44) dynamically
+        // Verify "Copy Full System Snapshot" report renders v53.0 (Build 53) dynamically
         val snapshot = buildDiagnosticsSystemSnapshot(context = appContext)
         val report = snapshot.formatFullSystemSnapshotReport()
-        assertTrue("Full System Snapshot must display v44.0 (Build 44)", report.contains("v44.0 (Build 44)"))
+        assertTrue("Full System Snapshot must display v53.0 (Build 53)", report.contains("v53.0 (Build 53)"))
 
         // Verify 68dp ActionStrip clearance
         assertEquals(136, RadarNavScreen.computeTopHudActionStripClearancePx(density = 2.0f))
 
-        // Verify NavigationManager.updateTrip() cluster gating (1.5 mi highway / 750 ft surface)
+        // Verify NavigationManager.updateTrip() Continuous Full-Trip cluster projection
         val emittedTrips = mutableListOf<Trip>()
         val clusterController = ClusterNavigationController(
             carContext = allocateCarContext(),
@@ -461,14 +460,13 @@ class Phase781TurnPreviewAndSettingsTest {
         val farHighwayStep = NavStepPreview(
             instruction = "Take exit 12",
             roadName = "I-95 N",
-            distanceMeters = 4_000, // ~2.48 mi > 1.5 mi & > 120s at 20 m/s
+            distanceMeters = 4_000, // ~2.48 mi
             remainingMeters = 12_000,
             remainingSeconds = 600,
             maneuverDirection = ManeuverDirection.RAMP_RIGHT,
             isHighwayRoad = true
         )
         clusterController.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = farHighwayStep,
             currentRoadName = "I-95 N",
@@ -477,15 +475,16 @@ class Phase781TurnPreviewAndSettingsTest {
             isTripCompleted = false,
             nowEpochMs = 10_000L
         )
+        assertTrue(clusterController.isClusterNavigationActive)
         assertTrue(emittedTrips.isNotEmpty())
-        assertTrue(
-            "Far highway step outside 1.5 mi / 120s must suppress cluster step in Smart Hybrid Gated mode",
-            emittedTrips.last().steps.isEmpty()
+        assertEquals(
+            "Continuous Full-Trip mode must emit live maneuver step even for far highway steps",
+            1,
+            emittedTrips.last().steps.size
         )
         clusterController.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
-            step = farHighwayStep.copy(distanceMeters = 1_800), // <= 1.5 mi (2414 m)
+            step = farHighwayStep.copy(distanceMeters = 1_800),
             currentRoadName = "I-95 N",
             currentSpeedMps = 20.0,
             drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,

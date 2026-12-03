@@ -26,8 +26,6 @@ import com.example.service.ClusterPacketMirrorBus
 import com.example.service.CrashRingBuffer
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveNavigationState
-import com.example.state.ClusterTbtMode
-import com.example.state.ClusterTelemetryMode
 import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
@@ -37,9 +35,6 @@ import com.example.state.NextNavStepPreview
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
-import com.example.state.VehicleIdentity
-import com.example.state.VehicleProfile
-import com.example.state.VehicleProfileClassifier
 import com.example.state.legDistanceMeters
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,230 +45,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Snapshot passed to [ClusterGatingStateMachine] to evaluate whether Android Auto's native
- * instrument cluster turn-by-turn display should be active right now.
- */
-data class ClusterGatingInput(
-    val mode: ClusterTbtMode,
-    val hasActiveDestination: Boolean,
-    val isTripCompleted: Boolean,
-    val step: NavStepPreview?,
-    val currentSpeedMps: Double,
-    val drivingEnvironmentMode: DrivingEnvironmentMode,
-    val highwayTriggerMeters: Double = ClusterGatingStateMachine.HIGHWAY_TRIGGER_METERS,
-    val surfaceTriggerMeters: Double = ClusterGatingStateMachine.SURFACE_TRIGGER_METERS
-)
-
-/**
- * Result of a [ClusterGatingStateMachine.evaluate] cycle.
- */
-data class ClusterGatingDecision(
-    val shouldBeActive: Boolean,
-    val triggerReason: String,
-    val isHighwayContext: Boolean,
-    val maneuverKey: String?
-)
-
-/**
- * Pure, deterministic Smart Hybrid Gating state machine with maneuver-level hysteresis for
- * Android Auto instrument cluster turn-by-turn (e.g. Ford SYNC 4A driver display).
- *
- * Rules when [ClusterTbtMode.SMART_HYBRID_GATED] is selected:
- * - **Highway / Controlled-Access Roads:** Activates when EITHER `distanceToNextManeuver <= 3.0 miles`
- *   (15,840 ft / 4,828.032 m) OR `timeToNextManeuver <= 120 seconds` (using live speed, whichever comes first).
- * - **Non-Highway / Surface Streets:** Activates when EITHER `distanceToNextManeuver <= 750 feet`
- *   (228.6 m) OR `timeToNextManeuver <= 25 seconds` (using live GPS speed, whichever comes first).
- * - **Hysteresis:** Once triggered for a maneuver, stays latched active until that maneuver is
- *   completed so GPS speed dips around 25s/120s never cause cluster flapping. When the maneuver
- *   completes and the *next* maneuver is outside its trigger window, deactivates cleanly.
- */
-class ClusterGatingStateMachine {
-
-    companion object {
-        const val HIGHWAY_TRIGGER_METERS: Double = 2_414.016 // 1.5 miles (7,920 ft)
-        const val HIGHWAY_TRIGGER_SECONDS: Double = 120.0    // 2 minutes at highway pacing
-        const val SURFACE_TRIGGER_METERS: Double = 228.6     // 750 feet
-        const val SURFACE_TRIGGER_SECONDS: Double = 25.0
-        private const val MIN_SPEED_FOR_TIME_TRIGGER_MPS: Double = 1.0 // ~2.2 mph
-        private const val STEP_RESET_DISTANCE_JUMP_METERS: Int = 150
-        private const val PASSED_NODE_ARM_MAX_METERS: Int = 100 // ~328 ft close approach
-        private const val PASSED_NODE_RECEDE_DELTA_METERS: Int = 15 // ~50 ft receding after pass
-    }
-
-    private var latchedManeuverKey: String? = null
-    private var lastObservedManeuverKey: String? = null
-    private var lastObservedDistanceMeters: Int? = null
-    private var minObservedDistanceMeters: Int? = null
-
-    fun reset() {
-        latchedManeuverKey = null
-        lastObservedManeuverKey = null
-        lastObservedDistanceMeters = null
-        minObservedDistanceMeters = null
-    }
-
-    fun evaluate(input: ClusterGatingInput): ClusterGatingDecision {
-        if (!input.hasActiveDestination ||
-            input.isTripCompleted ||
-            input.step == null ||
-            input.step.isRecalculating
-        ) {
-            if (!input.hasActiveDestination || input.isTripCompleted || input.step == null) {
-                reset()
-            }
-            return ClusterGatingDecision(
-                shouldBeActive = false,
-                triggerReason = if (input.step?.isRecalculating == true) "recalculating_clear_stale" else "no_active_trip",
-                isHighwayContext = false,
-                maneuverKey = null
-            )
-        }
-
-        val step = input.step
-        val hasActionableManeuver = step.instruction.isNotBlank() || step.roadName.isNotBlank()
-        if (!hasActionableManeuver) {
-            reset()
-            return ClusterGatingDecision(
-                shouldBeActive = false,
-                triggerReason = "no_active_maneuver",
-                isHighwayContext = false,
-                maneuverKey = null
-            )
-        }
-        val maneuverKey = buildManeuverKey(step)
-        val isHighway = isHighwayManeuver(step, input.drivingEnvironmentMode)
-        val rawDistanceMeters = step.distanceMeters
-        val distanceMeters = rawDistanceMeters.coerceAtLeast(0)
-
-        // Detect maneuver completion / advance to a new step
-        val prevKey = lastObservedManeuverKey
-        val prevDist = lastObservedDistanceMeters
-        val maneuverAdvanced = when {
-            prevKey == null -> false
-            prevKey != maneuverKey -> true
-            // Same-named consecutive step (e.g. "Turn Left" onto another street or reset):
-            // distance jumps significantly upward once the prior maneuver passes.
-            prevDist != null && distanceMeters - prevDist >= STEP_RESET_DISTANCE_JUMP_METERS -> true
-            else -> false
-        }
-        if (maneuverAdvanced || prevKey != maneuverKey) {
-            latchedManeuverKey = null
-            minObservedDistanceMeters = distanceMeters
-        } else {
-            val currentMin = minObservedDistanceMeters
-            minObservedDistanceMeters = if (currentMin == null) distanceMeters else minOf(currentMin, distanceMeters)
-        }
-
-        lastObservedManeuverKey = maneuverKey
-        lastObservedDistanceMeters = distanceMeters
-
-        // Immediate passed-turn unlatch (<= 0 ft) or receding +50 ft past recorded minimum:
-        // prevents SYNC 4A instrument cluster from freezing on a passed street maneuver.
-        val minDist = minObservedDistanceMeters
-        val passedAtZero = input.mode == ClusterTbtMode.SMART_HYBRID_GATED &&
-            rawDistanceMeters <= 0 &&
-            (prevDist != null && prevDist > 0)
-        val passedAndReceding = input.mode == ClusterTbtMode.SMART_HYBRID_GATED &&
-            minDist != null &&
-            minDist <= PASSED_NODE_ARM_MAX_METERS &&
-            (distanceMeters - minDist) >= PASSED_NODE_RECEDE_DELTA_METERS
-        if (passedAtZero || passedAndReceding) {
-            latchedManeuverKey = null
-            return ClusterGatingDecision(
-                shouldBeActive = false,
-                triggerReason = if (passedAtZero) "maneuver_passed_zero" else "maneuver_passed_receding",
-                isHighwayContext = isHighway,
-                maneuverKey = maneuverKey
-            )
-        }
-
-        // Always On fallback mode keeps cluster active continuously during an active trip
-        if (input.mode == ClusterTbtMode.ALWAYS_ON) {
-            latchedManeuverKey = maneuverKey
-            return ClusterGatingDecision(
-                shouldBeActive = true,
-                triggerReason = "always_on",
-                isHighwayContext = isHighway,
-                maneuverKey = maneuverKey
-            )
-        }
-
-        // Hysteresis: once triggered for this maneuver, remain active until it completes
-        if (latchedManeuverKey == maneuverKey) {
-            return ClusterGatingDecision(
-                shouldBeActive = true,
-                triggerReason = "hysteresis_latched",
-                isHighwayContext = isHighway,
-                maneuverKey = maneuverKey
-            )
-        }
-
-        // Evaluate Smart Hybrid trigger thresholds
-        val timeSeconds = if (input.currentSpeedMps > MIN_SPEED_FOR_TIME_TRIGGER_MPS) {
-            distanceMeters.toDouble() / input.currentSpeedMps
-        } else {
-            Double.POSITIVE_INFINITY
-        }
-        val triggeredReason: String? = if (isHighway) {
-            val hwyMeters = input.highwayTriggerMeters.coerceAtLeast(100.0)
-            val withinHighwayDistance = distanceMeters.toDouble() <= hwyMeters
-            val withinHighwayTime = timeSeconds <= HIGHWAY_TRIGGER_SECONDS
-            when {
-                withinHighwayDistance -> "highway_distance"
-                withinHighwayTime -> "highway_time_120s"
-                else -> null
-            }
-        } else {
-            val surfaceMeters = input.surfaceTriggerMeters.coerceAtLeast(50.0)
-            val withinSurfaceDistance = distanceMeters.toDouble() <= surfaceMeters
-            val withinSurfaceTime = timeSeconds <= SURFACE_TRIGGER_SECONDS
-            when {
-                withinSurfaceDistance -> "surface_distance"
-                withinSurfaceTime -> "surface_time_25s"
-                else -> null
-            }
-        }
-
-        return if (triggeredReason != null) {
-            latchedManeuverKey = maneuverKey
-            ClusterGatingDecision(
-                shouldBeActive = true,
-                triggerReason = triggeredReason,
-                isHighwayContext = isHighway,
-                maneuverKey = maneuverKey
-            )
-        } else {
-            ClusterGatingDecision(
-                shouldBeActive = false,
-                triggerReason = "outside_trigger_window",
-                isHighwayContext = isHighway,
-                maneuverKey = maneuverKey
-            )
-        }
-    }
-
-    internal fun isHighwayManeuver(
-        step: NavStepPreview,
-        drivingEnvironmentMode: DrivingEnvironmentMode
-    ): Boolean {
-        if (step.isHighwayRoad) return true
-        if (drivingEnvironmentMode == DrivingEnvironmentMode.HIGHWAY) return true
-        return step.maneuverDirection == ManeuverDirection.RAMP_LEFT ||
-            step.maneuverDirection == ManeuverDirection.RAMP_RIGHT ||
-            step.maneuverDirection == ManeuverDirection.MERGE ||
-            step.maneuverDirection == ManeuverDirection.MERGE_LEFT ||
-            step.maneuverDirection == ManeuverDirection.MERGE_RIGHT
-    }
-
-    internal fun buildManeuverKey(step: NavStepPreview): String {
-        return "${step.maneuverDirection.name}|${step.roadName.trim()}|${step.instruction.trim()}|${step.exitNumber.orEmpty().trim()}"
-    }
-}
-
-/**
  * Bridges RadarHUD active navigation state to Android Auto's native [NavigationManager] API
- * so the vehicle's digital instrument cluster (e.g. Ford SYNC 4A) displays turn-by-turn
- * directions according to [ClusterTbtMode] (Smart Hybrid Gated or Always On).
+ * so every vehicle's digital instrument cluster displays Continuous Full-Trip turn-by-turn
+ * directions (`navigationStarted()` -> 1 Hz `updateTrip()` -> `navigationEnded()`).
  */
 class ClusterNavigationController(
     private val carContext: CarContext,
@@ -295,6 +69,10 @@ class ClusterNavigationController(
         private val maneuverIconCache = HashMap<ManeuverDirection, CarIcon>()
         private val laneGuidanceIconCache = LinkedHashMap<String, CarIcon>(32, 0.75f, true)
         private const val MAX_LANE_ICON_CACHE_ENTRIES = 24
+
+        internal fun buildManeuverKey(step: NavStepPreview): String {
+            return "${step.maneuverDirection.name}|${step.roadName.trim()}|${step.instruction.trim()}|${step.exitNumber.orEmpty().trim()}"
+        }
 
         /**
          * Maps RadarHUD's [LaneDirection] to Android Auto's native [CarLaneDirection] shape constant.
@@ -1071,7 +849,6 @@ class ClusterNavigationController(
     }
 
     private data class CachedClusterSyncParams(
-        val mode: ClusterTbtMode,
         val destination: RouteDestination,
         val step: NavStepPreview?,
         val currentRoadName: String?,
@@ -1079,17 +856,11 @@ class ClusterNavigationController(
         val drivingEnvironmentMode: DrivingEnvironmentMode,
         val isTripCompleted: Boolean,
         val isHandedOffToExternalNav: Boolean,
-        val highwayAdvanceMiles: Float,
-        val surfaceAdvanceFeet: Int,
-        val telemetryMode: ClusterTelemetryMode?,
-        val activeVehicleProfile: VehicleProfile?,
-        val connectedVehicleIdentity: VehicleIdentity?,
         val activeRoutePlan: OpenRoutePlan?,
         val useMetricUnits: Boolean,
         val activeNavigationState: ActiveNavigationState?
     )
 
-    private val gatingStateMachine = ClusterGatingStateMachine()
     private val navigationManager: NavigationManager? = when {
         navigationManagerOverride != null -> navigationManagerOverride
         tripSinkOverride != null -> null
@@ -1103,15 +874,12 @@ class ClusterNavigationController(
 
     /**
      * Always-on center HUD navigation state flow exposing live `activeStep`, `nextStep`,
-     * `thenStep`, and `destinationTravelEstimate` for the full duration of an active route,
-     * completely decoupled from Smart Hybrid Gated cluster suppression.
+     * `thenStep`, and `destinationTravelEstimate` for the full duration of an active route.
      */
     private val _centerHudNavigationState = MutableStateFlow(ActiveNavigationState.INACTIVE)
     val centerHudNavigationState: StateFlow<ActiveNavigationState> = _centerHudNavigationState.asStateFlow()
 
     internal var isClusterNavigationActive: Boolean = false
-        private set
-    internal var gatedManeuverClearCount: Int = 0
         private set
     private var lastTripPushAtMs: Long = 0L
     private var lastPushedManeuverKey: String? = null
@@ -1152,7 +920,6 @@ class ClusterNavigationController(
                     ?: RadarAppState.currentRoadName.value
                     ?: cached.currentRoadName
                 syncState(
-                    mode = cached.mode,
                     destination = cached.destination,
                     step = liveStep,
                     currentRoadName = liveRoad,
@@ -1160,13 +927,8 @@ class ClusterNavigationController(
                     drivingEnvironmentMode = cached.drivingEnvironmentMode,
                     isTripCompleted = false,
                     isHandedOffToExternalNav = false,
-                    highwayAdvanceMiles = cached.highwayAdvanceMiles,
-                    surfaceAdvanceFeet = cached.surfaceAdvanceFeet,
                     forceUpdate = false,
                     nowEpochMs = System.currentTimeMillis(),
-                    telemetryMode = cached.telemetryMode,
-                    activeVehicleProfile = cached.activeVehicleProfile,
-                    connectedVehicleIdentity = cached.connectedVehicleIdentity,
                     activeRoutePlan = cached.activeRoutePlan,
                     useMetricUnits = cached.useMetricUnits,
                     activeNavigationState = liveNav
@@ -1197,7 +959,6 @@ class ClusterNavigationController(
             lastValidStepSnapshot = null
             recalculationStartedAtMs = null
             lastCachedSyncParams = null
-            gatingStateMachine.reset()
             _centerHudNavigationState.value = ActiveNavigationState.INACTIVE
             ClusterPacketMirrorBus.resetToIdle()
             onStopNavigationFromCar()
@@ -1231,8 +992,7 @@ class ClusterNavigationController(
     }
 
     /**
-     * Evaluates the active cluster projection mode (Smart Hybrid Gated for SYNC 4A / Mach-E vs
-     * Continuous Full-Trip at 1 Hz for SYNC 3 / Ford Flex & default vehicles) and drives
+     * Drives Continuous Full-Trip projection at 1 Hz for every vehicle across
      * [NavigationManager.navigationStarted], [NavigationManager.updateTrip], and
      * [NavigationManager.navigationEnded].
      *
@@ -1241,13 +1001,12 @@ class ClusterNavigationController(
      *   `thenStep`, and `destinationTravelEstimate` for the entire duration of an active route.
      * - Calls `navigationStarted()` once when an active route begins and calls `navigationEnded()`
      *   strictly on final arrival, explicit `END TRIP` cancellation, external-navigation handoff,
-     *   or controller release — never during off-route recalculations or gated highway stretches.
+     *   or controller release — never during off-route recalculations or highway stretches.
      * - Streams `updateTrip()` on a steady `1 Hz` cadence with unit-synced (`Imperial` / `Metric`)
-     *   `destinationTravelEstimate` and normalized `currentRoad`, updating [ClusterPacketMirrorBus]
-     *   on every emission.
+     *   `destinationTravelEstimate`, upcoming maneuver `Step`, and normalized `currentRoad`,
+     *   updating [ClusterPacketMirrorBus] on every emission.
      */
     fun syncState(
-        mode: ClusterTbtMode,
         destination: RouteDestination?,
         step: NavStepPreview?,
         currentRoadName: String?,
@@ -1255,13 +1014,8 @@ class ClusterNavigationController(
         drivingEnvironmentMode: DrivingEnvironmentMode,
         isTripCompleted: Boolean,
         isHandedOffToExternalNav: Boolean = false,
-        highwayAdvanceMiles: Float = 1.5f,
-        surfaceAdvanceFeet: Int = 750,
         forceUpdate: Boolean = false,
         nowEpochMs: Long = System.currentTimeMillis(),
-        telemetryMode: ClusterTelemetryMode? = null,
-        activeVehicleProfile: VehicleProfile? = null,
-        connectedVehicleIdentity: VehicleIdentity? = null,
         activeRoutePlan: OpenRoutePlan? = null,
         useMetricUnits: Boolean = false,
         activeNavigationState: ActiveNavigationState? = null
@@ -1269,7 +1023,7 @@ class ClusterNavigationController(
         if (isReleased) return
 
         try {
-            // 1. Always-On Center HUD State Flow — completely decoupled from cluster gating.
+            // 1. Always-On Center HUD State Flow
             val resolvedCenterNavState = if (destination != null && !isTripCompleted) {
                 val supplied = activeNavigationState?.takeIf { it.isActive }
                     ?: RadarAppState.activeNavigationState.value.takeIf {
@@ -1290,7 +1044,6 @@ class ClusterNavigationController(
             _centerHudNavigationState.value = resolvedCenterNavState
 
             if (isHandedOffToExternalNav) {
-                gatingStateMachine.reset()
                 recalculationStartedAtMs = null
                 lastCachedSyncParams = null
                 if (isClusterNavigationActive) {
@@ -1301,7 +1054,6 @@ class ClusterNavigationController(
 
             if (destination == null || isTripCompleted) {
                 // End cluster session strictly on final arrival or explicit END TRIP cancellation
-                gatingStateMachine.reset()
                 recalculationStartedAtMs = null
                 lastValidDestinationKey = null
                 lastValidStepSnapshot = null
@@ -1319,7 +1071,6 @@ class ClusterNavigationController(
                 .takeIf { it.isNotEmpty() }
 
             lastCachedSyncParams = CachedClusterSyncParams(
-                mode = mode,
                 destination = destination,
                 step = step,
                 currentRoadName = normalizedRoad,
@@ -1327,11 +1078,6 @@ class ClusterNavigationController(
                 drivingEnvironmentMode = drivingEnvironmentMode,
                 isTripCompleted = isTripCompleted,
                 isHandedOffToExternalNav = isHandedOffToExternalNav,
-                highwayAdvanceMiles = highwayAdvanceMiles,
-                surfaceAdvanceFeet = surfaceAdvanceFeet,
-                telemetryMode = telemetryMode,
-                activeVehicleProfile = activeVehicleProfile,
-                connectedVehicleIdentity = connectedVehicleIdentity,
                 activeRoutePlan = activeRoutePlan,
                 useMetricUnits = useMetricUnits,
                 activeNavigationState = resolvedCenterNavState
@@ -1342,7 +1088,6 @@ class ClusterNavigationController(
                 lastValidDestinationKey = destKey
                 lastValidStepSnapshot = null
                 recalculationStartedAtMs = null
-                gatingStateMachine.reset()
             }
 
             val heldSnapshot = lastValidStepSnapshot
@@ -1387,37 +1132,7 @@ class ClusterNavigationController(
                 lastValidStepSnapshot = stepForCluster
             }
 
-            val effectiveEmissionMode = if (telemetryMode != null) {
-                VehicleProfileClassifier.resolveEffectiveClusterMode(
-                    telemetryMode = telemetryMode,
-                    profile = activeVehicleProfile,
-                    identity = connectedVehicleIdentity
-                )
-            } else {
-                if (mode == ClusterTbtMode.ALWAYS_ON) {
-                    EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
-                } else {
-                    EffectiveClusterEmissionMode.GATED
-                }
-            }
-
-            val gatingMode = when (effectiveEmissionMode) {
-                EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> ClusterTbtMode.ALWAYS_ON
-                EffectiveClusterEmissionMode.GATED -> ClusterTbtMode.SMART_HYBRID_GATED
-            }
-
-            val decision = gatingStateMachine.evaluate(
-                ClusterGatingInput(
-                    mode = gatingMode,
-                    hasActiveDestination = true,
-                    isTripCompleted = false,
-                    step = stepForCluster,
-                    currentSpeedMps = currentSpeedMps,
-                    drivingEnvironmentMode = drivingEnvironmentMode,
-                    highwayTriggerMeters = highwayAdvanceMiles.coerceIn(0.5f, 3.0f).toDouble() * METERS_PER_MILE,
-                    surfaceTriggerMeters = surfaceAdvanceFeet.coerceIn(300, 1500).toDouble() * METERS_PER_FOOT
-                )
-            )
+            val effectiveEmissionMode = EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
 
             // If no valid route estimate exists yet and we are not in loading-reroute mode,
             // emit a native loading trip once the session begins instead of a blank/null packet.
@@ -1440,7 +1155,7 @@ class ClusterNavigationController(
                     startOneHzTickerIfNeeded()
                     Log.d(
                         TAG,
-                        "Cluster navigationStarted (mode=$effectiveEmissionMode, loading=$emitLoadingTrip, reason=${decision.triggerReason}, hwy=${decision.isHighwayContext})"
+                        "Cluster navigationStarted (mode=$effectiveEmissionMode, loading=$emitLoadingTrip)"
                     )
                 } else {
                     return
@@ -1449,37 +1164,17 @@ class ClusterNavigationController(
                 startOneHzTickerIfNeeded()
             }
 
-            val includeManeuverStep = if (emitLoadingTrip) {
-                false
-            } else {
-                when (effectiveEmissionMode) {
-                    EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> true
-                    EffectiveClusterEmissionMode.GATED -> decision.shouldBeActive
-                }
-            }
+            val includeManeuverStep = !emitLoadingTrip
+            val currentManeuverKey = stepForCluster?.let(::buildManeuverKey)
 
-            // Track cleared gated turn transitions cleanly without calling navigationEnded()
-            val clearedFromActiveToQuiet = effectiveEmissionMode == EffectiveClusterEmissionMode.GATED &&
-                lastPushedStepIncluded == true &&
-                !includeManeuverStep
-            val gatedStepChanged = effectiveEmissionMode == EffectiveClusterEmissionMode.GATED &&
-                lastPushedStepIncluded == true &&
-                includeManeuverStep &&
-                lastPushedManeuverKey != null &&
-                decision.maneuverKey != null &&
-                decision.maneuverKey != lastPushedManeuverKey
-            if (clearedFromActiveToQuiet || gatedStepChanged) {
-                gatedManeuverClearCount++
-            }
-
-            // Stream updates on a steady 1 Hz cadence (or immediately on start, mode switch,
-            // loading state flip, gated step visibility toggle, maneuver change, unit change, or distance shift)
+            // Stream updates on a steady 1 Hz cadence (or immediately on start,
+            // loading state flip, step visibility toggle, maneuver change, unit change, or distance shift)
             val elapsedMs = nowEpochMs - lastTripPushAtMs
             val emissionModeChanged = lastEffectiveEmissionMode != effectiveEmissionMode
             val stepVisibilityChanged = lastPushedStepIncluded != includeManeuverStep
             val unitsChanged = lastPushedUseMetricUnits != useMetricUnits
             val loadingChanged = lastPushedIsLoading != emitLoadingTrip
-            val maneuverChanged = includeManeuverStep && decision.maneuverKey != lastPushedManeuverKey
+            val maneuverChanged = includeManeuverStep && currentManeuverKey != lastPushedManeuverKey
             val currentStepMeters = stepForCluster?.distanceMeters ?: 0
             val stepDistanceDelta = lastPushedDistanceMeters?.let { abs(it - currentStepMeters) } ?: Int.MAX_VALUE
             val remainingDistanceDelta = lastPushedRemainingMeters?.let { abs(it - safeRemainingMeters) } ?: Int.MAX_VALUE
@@ -1535,7 +1230,7 @@ class ClusterNavigationController(
                     nowEpochMs = nowEpochMs
                 )
                 lastTripPushAtMs = nowEpochMs
-                lastPushedManeuverKey = if (includeManeuverStep) decision.maneuverKey else null
+                lastPushedManeuverKey = if (includeManeuverStep) currentManeuverKey else null
                 lastPushedDistanceMeters = if (emitLoadingTrip) null else currentStepMeters
                 lastPushedRemainingMeters = if (safeRemainingMeters > 0) safeRemainingMeters else lastPushedRemainingMeters
                 lastPushedStepIncluded = includeManeuverStep
@@ -1560,7 +1255,7 @@ class ClusterNavigationController(
                             nowEpochMs = nowEpochMs
                         )
                         lastTripPushAtMs = nowEpochMs
-                        lastPushedManeuverKey = if (includeManeuverStep) decision.maneuverKey else null
+                        lastPushedManeuverKey = if (includeManeuverStep) currentManeuverKey else null
                         lastPushedDistanceMeters = if (emitLoadingTrip) null else currentStepMeters
                         lastPushedRemainingMeters = if (safeRemainingMeters > 0) safeRemainingMeters else lastPushedRemainingMeters
                         lastPushedStepIncluded = includeManeuverStep
@@ -1585,7 +1280,7 @@ class ClusterNavigationController(
             CrashRingBuffer.recordBoundaryException(
                 source = "CLUSTER_SYNC_STATE",
                 throwable = err,
-                extraContext = "dest=${destination?.name ?: "none"} mode=$mode"
+                extraContext = "dest=${destination?.name ?: "none"}"
             )
         }
     }
@@ -1596,7 +1291,6 @@ class ClusterNavigationController(
      * RadarHUD's internal route and background radar/WzSabre alerts uninterrupted.
      */
     fun releaseForExternalNavigation() {
-        gatingStateMachine.reset()
         recalculationStartedAtMs = null
         lastCachedSyncParams = null
         endClusterSessionInternal(reason = "external_nav_handoff")
@@ -1606,7 +1300,6 @@ class ClusterNavigationController(
      * Immediately ends active cluster navigation (e.g. when the user taps END TRIP or arrives).
      */
     fun endTrip() {
-        gatingStateMachine.reset()
         recalculationStartedAtMs = null
         lastValidDestinationKey = null
         lastValidStepSnapshot = null
@@ -1635,9 +1328,6 @@ class ClusterNavigationController(
 
     private fun endClusterSessionInternal(reason: String) {
         stopOneHzTicker()
-        if (isClusterNavigationActive || lastPushedStepIncluded == true) {
-            gatedManeuverClearCount++
-        }
         isClusterNavigationActive = false
         lastTripPushAtMs = 0L
         lastPushedManeuverKey = null

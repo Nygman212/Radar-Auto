@@ -2,8 +2,11 @@ package com.example.auto
 
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.service.AddressDisplayFormatter
@@ -23,6 +26,35 @@ internal object TurnManeuverArrowRenderer {
         """^(?:continue|stay|keep|follow|proceed|head\s+(?:north|south|east|west|northeast|northwest|southeast|southwest)|turn\s+(?:slight\s+|sharp\s+)?(?:left|right)|bear\s+(?:left|right)|merge|take\s+exit\s+\S+)\s+(?:on|onto|toward|towards|via)\s+""",
         RegexOption.IGNORE_CASE
     )
+    private val NON_ALNUM_REGEX = Regex("""[^a-z0-9]+""")
+    private val DEFAULT_STRAIGHT_DIRECTIONS = listOf(LaneDirection.STRAIGHT)
+
+    // Pre-allocated object-level scratch drawing primitives for zero per-frame onDraw allocations
+    private val scratchBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val scratchDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val scratchArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val scratchHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val scratchTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val scratchFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val scratchStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val scratchPath = Path()
+    private val scratchHeadPath = Path()
+    private val scratchRect = RectF()
+    private val scratchMatrix = Matrix()
+
+    // Cached shader/urgency state so gradients are only rebuilt when dimensions or urgency state change
+    private var cachedShaderWidthPx: Int = -1
+    private var cachedShaderHeightPx: Int = -1
+    private var cachedShaderColorArgb: Int = 0
+    private var cachedShader: Shader? = null
 
     /**
      * Normalizes road strings so identical or redundant primary/current road labels
@@ -35,7 +67,7 @@ internal object TurnManeuverArrowRenderer {
         val stripped = normalizedTriState.trim().replace(MANEUVER_PREFIX_REGEX, "")
         return stripped
             .lowercase(Locale.US)
-            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .replace(NON_ALNUM_REGEX, " ")
             .trim()
     }
 
@@ -420,20 +452,22 @@ internal object TurnManeuverArrowRenderer {
         lanes: List<LaneGuidanceOption>,
         isNight: Boolean,
         imminent: Boolean,
-        bgPaint: Paint,
-        dividerPaint: Paint,
-        arrowPaint: Paint,
-        headPaint: Paint,
-        path: Path,
-        headPath: Path
+        bgPaint: Paint = scratchBgPaint,
+        dividerPaint: Paint = scratchDividerPaint,
+        arrowPaint: Paint = scratchArrowPaint,
+        headPaint: Paint = scratchHeadPaint,
+        path: Path = scratchPath,
+        headPath: Path = scratchHeadPath
     ) {
         if (lanes.isEmpty()) return
         val w = widthPx.toFloat().coerceAtLeast(1f)
         val h = heightPx.toFloat().coerceAtLeast(1f)
         val padH = 4f * density
+        val cornerRadius = 7f * density
 
         bgPaint.color = if (isNight) Color.argb(215, 18, 29, 48) else Color.argb(235, 226, 232, 240)
-        canvas.drawRoundRect(0f, 0f, w, h, 7f * density, 7f * density, bgPaint)
+        scratchRect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(scratchRect, cornerRadius, cornerRadius, bgPaint)
 
         val slotW = (w - padH * 2f) / lanes.size
         dividerPaint.color = if (isNight) Color.argb(80, 148, 163, 184) else Color.argb(95, 100, 116, 139)
@@ -445,7 +479,8 @@ internal object TurnManeuverArrowRenderer {
         }
         val dimColor = if (isNight) Color.argb(95, 148, 163, 184) else Color.argb(115, 100, 116, 139)
 
-        lanes.forEachIndexed { idx, lane ->
+        for (idx in 0 until lanes.size) {
+            val lane = lanes[idx]
             val left = padH + idx * slotW
             if (idx > 0) {
                 canvas.drawLine(left, h * 0.22f, left, h * 0.78f, dividerPaint)
@@ -455,8 +490,9 @@ internal object TurnManeuverArrowRenderer {
             val chosenColor = if (recommended) activeColor else dimColor
             arrowPaint.strokeWidth = (if (recommended) 2.2f else 1.5f) * density
 
-            val dirsToDraw = lane.directions.ifEmpty { listOf(LaneDirection.STRAIGHT) }
-            dirsToDraw.forEach { dir ->
+            val dirsToDraw = if (lane.directions.isEmpty()) DEFAULT_STRAIGHT_DIRECTIONS else lane.directions
+            for (dirIdx in 0 until dirsToDraw.size) {
+                val dir = dirsToDraw[dirIdx]
                 arrowPaint.color = chosenColor
                 headPaint.color = chosenColor
                 drawMiniLaneArrow(canvas, cx, h, slotW, density, dir, arrowPaint, headPaint, path, headPath)
@@ -482,7 +518,7 @@ internal object TurnManeuverArrowRenderer {
         val dx = (slotW * 0.30f).coerceAtLeast(3.5f * density)
         val headSize = 3.8f * density
 
-        path.reset()
+        path.rewind()
         when (dir) {
             LaneDirection.LEFT, LaneDirection.SHARP_LEFT -> {
                 path.moveTo(cx, baseY)
@@ -547,18 +583,28 @@ internal object TurnManeuverArrowRenderer {
         progress: Float,
         isNight: Boolean,
         fillColorArgb: Int,
-        trackPaint: Paint,
-        fillPaint: Paint
+        trackPaint: Paint = scratchTrackPaint,
+        fillPaint: Paint = scratchFillPaint
     ) {
         val w = widthPx.toFloat().coerceAtLeast(1f)
         val h = heightPx.toFloat().coerceAtLeast(1f)
         val radius = h * 0.5f
         trackPaint.color = if (isNight) Color.rgb(51, 65, 85) else Color.rgb(203, 213, 225) // #334155 track
-        canvas.drawRoundRect(0f, 0f, w, h, radius, radius, trackPaint)
+        scratchRect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(scratchRect, radius, radius, trackPaint)
+        if (cachedShaderWidthPx != widthPx || cachedShaderHeightPx != heightPx || cachedShaderColorArgb != fillColorArgb) {
+            cachedShaderWidthPx = widthPx
+            cachedShaderHeightPx = heightPx
+            cachedShaderColorArgb = fillColorArgb
+            cachedShader = null
+            scratchMatrix.reset()
+        }
+        fillPaint.shader = cachedShader
         fillPaint.color = fillColorArgb
         if (progress > 0f) {
             val fillWidth = (w * progress).coerceIn(minOf(h, w * progress), w)
-            canvas.drawRoundRect(0f, 0f, fillWidth, h, radius, radius, fillPaint)
+            scratchRect.set(0f, 0f, fillWidth, h)
+            canvas.drawRoundRect(scratchRect, radius, radius, fillPaint)
         }
     }
 
@@ -572,18 +618,19 @@ internal object TurnManeuverArrowRenderer {
         direction: ManeuverDirection,
         arrowColor: Int,
         bgColor: Int,
-        bgPaint: Paint,
-        strokePaint: Paint,
-        headPaint: Paint,
-        strokePath: Path,
-        headPath: Path
+        bgPaint: Paint = scratchBgPaint,
+        strokePaint: Paint = scratchStrokePaint,
+        headPaint: Paint = scratchHeadPaint,
+        strokePath: Path = scratchPath,
+        headPath: Path = scratchHeadPath
     ) {
         val w = widthPx.toFloat().coerceAtLeast(1f)
         val h = heightPx.toFloat().coerceAtLeast(1f)
         val r = minOf(w, h) * 0.24f
 
         bgPaint.color = bgColor
-        canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
+        scratchRect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(scratchRect, r, r, bgPaint)
 
         strokePaint.color = arrowColor
         strokePaint.strokeWidth = minOf(w, h) * 0.11f
@@ -591,7 +638,7 @@ internal object TurnManeuverArrowRenderer {
 
         val cx = w * 0.5f
         val cy = h * 0.5f
-        strokePath.reset()
+        strokePath.rewind()
 
         when (direction) {
             ManeuverDirection.LEFT, ManeuverDirection.SHARP_LEFT -> {
@@ -679,7 +726,7 @@ internal object TurnManeuverArrowRenderer {
         val baseY = tipY - dirY * size
         val perpX = -dirY * (size * wingRatio)
         val perpY = dirX * (size * wingRatio)
-        headPath.reset()
+        headPath.rewind()
         headPath.moveTo(tipX, tipY)
         headPath.lineTo(baseX + perpX, baseY + perpY)
         headPath.lineTo(baseX - perpX, baseY - perpY)

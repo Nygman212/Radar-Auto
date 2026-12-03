@@ -1,16 +1,17 @@
 package com.example
 
 import android.graphics.Color
+import androidx.car.app.CarContext
 import androidx.car.app.model.Distance
 import androidx.car.app.navigation.model.Maneuver
+import androidx.car.app.navigation.model.Trip
 import com.example.auto.CarClusterAndHeadlightSettingsScreen
-import com.example.auto.ClusterGatingInput
-import com.example.auto.ClusterGatingStateMachine
 import com.example.auto.ClusterNavigationController
 import com.example.overlays.MachEHeadlightController
 import com.example.overlays.MachEVehicleDrawable
+import com.example.service.ClusterPacketMirrorBus
 import com.example.service.DrivingEnvironmentMode
-import com.example.state.ClusterTbtMode
+import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.MachEHeadlightMode
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
@@ -42,7 +43,10 @@ class MachEHeadlightAndClusterTbtTest {
         val defaults = RadarHudSettings()
         assertEquals(MachEHeadlightMode.SUNRISE_SUNSET, defaults.machEHeadlightMode)
         assertEquals(60, defaults.headlightSolarOffsetMinutes)
-        assertEquals(ClusterTbtMode.SMART_HYBRID_GATED, defaults.clusterTbtMode)
+        assertEquals(3.0f, defaults.highwayPreGateLookaheadMiles, 0.001f)
+        assertEquals(0.5f, defaults.cityPreGateLookaheadMiles, 0.001f)
+        assertEquals(0.5f, defaults.highwayCompoundTurnGapMiles, 0.001f)
+        assertEquals(0.15f, defaults.cityCompoundTurnGapMiles, 0.001f)
     }
 
     @Test
@@ -190,15 +194,27 @@ class MachEHeadlightAndClusterTbtTest {
         assertEquals(2, MachEVehicleDrawable.cachedEntryCount())
     }
 
-    // ── 4. Smart Hybrid Gating State Machine & Hysteresis ────────────────────────────────
+    // ── 4. Continuous Full-Trip Cluster Projection Across Highway & Surface Legs ─────────
 
     @Test
-    fun highwayGatingTriggersAtThreeMilesOr120SecondsAndClearsAfterCompletion() {
-        val sm = ClusterGatingStateMachine()
+    fun continuousFullTripProjectsHighwayManeuversAcrossAllDistancesAt1Hz() {
+        val emittedTrips = mutableListOf<Trip>()
+        val controller = ClusterNavigationController(
+            carContext = allocateCarContext(),
+            tripSinkOverride = { emittedTrips.add(it) },
+            onStopNavigationFromCar = {}
+        )
+        val dest = RouteDestination(
+            placeId = "ford-whq-hwy",
+            name = "Ford World Headquarters",
+            address = "1 American Rd, Dearborn, MI",
+            lat = 42.3174,
+            lng = -83.2104
+        )
         val highwayExit = NavStepPreview(
             instruction = "Take exit 42A toward I-94 East",
             roadName = "I-94 E",
-            distanceMeters = 6_000, // ~3.73 mi and at 31 m/s (~194s) -> outside 3.0 mi / 120s window
+            distanceMeters = 6_000, // ~3.73 mi out -> Continuous Full-Trip still projects live Step
             remainingMeters = 25_000,
             remainingSeconds = 900,
             maneuverDirection = ManeuverDirection.RAMP_RIGHT,
@@ -206,146 +222,134 @@ class MachEHeadlightAndClusterTbtTest {
             isHighwayRoad = true
         )
 
-        // 3.73 mi & 194s out -> OFF
-        val farDecision = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = highwayExit,
-                currentSpeedMps = 31.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
+        // Far highway leg (3.73 mi out) -> immediately active with full maneuver step + travel estimate
+        controller.syncState(
+            destination = dest,
+            step = highwayExit,
+            currentRoadName = "I-94 E",
+            currentSpeedMps = 31.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 1_000L
         )
-        assertFalse(farDecision.shouldBeActive)
-
-        // 1.4 mi out (2,250 m <= 2,414.016 m default 1.5 mi) -> ON via highway distance trigger
-        val triggerDecision = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = highwayExit.copy(distanceMeters = 2_250),
-                currentSpeedMps = 15.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(1, emittedTrips.size)
+        assertEquals(1, emittedTrips.last().steps.size)
+        assertEquals(
+            com.example.service.ClusterPacketMirrorGateState.FULL_TRIP,
+            ClusterPacketMirrorBus.latestPacket.value.gateState
         )
-        assertTrue(triggerDecision.shouldBeActive)
-        assertEquals("highway_distance", triggerDecision.triggerReason)
 
-        // Completed exit -> next highway step is 6 miles away (~311s at 31 m/s) -> OFF
+        // Closer highway approach (1.4 mi out) at t=2s -> 1 Hz updateTrip() with updated distance
+        controller.syncState(
+            destination = dest,
+            step = highwayExit.copy(distanceMeters = 2_250),
+            currentRoadName = "I-94 E",
+            currentSpeedMps = 30.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 2_000L
+        )
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(2, emittedTrips.size)
+        assertEquals(1, emittedTrips.last().steps.size)
+
+        // Next long highway leg (6 miles away) -> keeps session open and projects new maneuver continuously
         val nextLongStep = NavStepPreview(
             instruction = "Take exit 50 toward M-39",
             roadName = "M-39 S",
-            distanceMeters = 9650,
+            distanceMeters = 9_650,
             remainingMeters = 22_000,
             remainingSeconds = 780,
             maneuverDirection = ManeuverDirection.RAMP_RIGHT,
             exitNumber = "50",
             isHighwayRoad = true
         )
-        val afterTurnDecision = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = nextLongStep,
-                currentSpeedMps = 31.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
+        controller.syncState(
+            destination = dest,
+            step = nextLongStep,
+            currentRoadName = "M-39 S",
+            currentSpeedMps = 31.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 3_000L
         )
-        assertFalse(afterTurnDecision.shouldBeActive)
-
-        // Time-based highway trigger: 5,200 m (~3.23 mi) at 45 m/s (~115.6s <= 120s) -> ON
-        val smTime = ClusterGatingStateMachine()
-        val timeDecision = smTime.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = highwayExit.copy(distanceMeters = 5_200),
-                currentSpeedMps = 45.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
-        )
-        assertTrue(timeDecision.shouldBeActive)
-        assertEquals("highway_time_120s", timeDecision.triggerReason)
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(3, emittedTrips.size)
+        assertEquals(1, emittedTrips.last().steps.size)
+        controller.release()
     }
 
     @Test
-    fun surfaceStreetTriggersByTimeOrDistanceAndHoldsHysteresisLatch() {
-        val sm = ClusterGatingStateMachine()
+    fun continuousFullTripProjectsSurfaceStreetsAndHoldsDuringBriefReroute() {
+        val emittedTrips = mutableListOf<Trip>()
+        val controller = ClusterNavigationController(
+            carContext = allocateCarContext(),
+            tripSinkOverride = { emittedTrips.add(it) },
+            onStopNavigationFromCar = {}
+        )
+        val dest = RouteDestination("dearborn_downtown", "Dearborn", "Michigan Ave", 42.308, -83.245)
         val surfaceTurn = NavStepPreview(
             instruction = "Turn left onto Michigan Ave",
             roadName = "Michigan Ave",
-            distanceMeters = 500, // 1,640 ft (> 750 ft)
-            remainingMeters = 4500,
+            distanceMeters = 500, // 1,640 ft
+            remainingMeters = 4_500,
             remainingSeconds = 360,
             maneuverDirection = ManeuverDirection.LEFT,
             isHighwayRoad = false
         )
 
-        // 500m at 15 m/s (~33.5 mph) -> 33.3s (> 25s) and > 750 ft -> OFF
-        val farSurface = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = surfaceTurn,
-                currentSpeedMps = 15.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
+        // Surface street turn at 500m -> active immediately in Continuous Full-Trip mode
+        controller.syncState(
+            destination = dest,
+            step = surfaceTurn,
+            currentRoadName = "Telegraph Rd",
+            currentSpeedMps = 15.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            isTripCompleted = false,
+            nowEpochMs = 10_000L
         )
-        assertFalse(farSurface.shouldBeActive)
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(1, emittedTrips.last().steps.size)
 
-        // 500m at 22 m/s (~49 mph) -> 22.7s <= 25s -> ON (time trigger)
-        val timeTriggered = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = surfaceTurn,
-                currentSpeedMps = 22.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
+        // Brief reroute (< 3.0s) -> holds last valid Step without dropping session or zeroing estimate
+        controller.syncState(
+            destination = dest,
+            step = surfaceTurn.copy(distanceMeters = 0, remainingMeters = 0, remainingSeconds = 0, isRecalculating = true),
+            currentRoadName = "Telegraph Rd",
+            currentSpeedMps = 10.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            isTripCompleted = false,
+            nowEpochMs = 11_500L
         )
-        assertTrue(timeTriggered.shouldBeActive)
-        assertEquals("surface_time_25s", timeTriggered.triggerReason)
+        assertTrue(controller.isClusterNavigationActive)
+        assertFalse(emittedTrips.last().isLoading)
+        assertEquals(1, emittedTrips.last().steps.size)
 
-        // Driver slows down to 10 m/s (~22 mph) at 420m (now 42s and >750 ft):
-        // Hysteresis latch MUST keep cluster active without flapping off!
-        val slowedHysteresis = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = surfaceTurn.copy(distanceMeters = 420),
-                currentSpeedMps = 10.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
+        // Extended reroute (>= 3.0s) -> emits loading Trip while keeping navigationStarted() open
+        controller.syncState(
+            destination = dest,
+            step = surfaceTurn.copy(distanceMeters = 0, remainingMeters = 0, remainingSeconds = 0, isRecalculating = true),
+            currentRoadName = "Telegraph Rd",
+            currentSpeedMps = 10.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            isTripCompleted = false,
+            nowEpochMs = 14_500L
         )
-        assertTrue(slowedHysteresis.shouldBeActive)
-        assertEquals("hysteresis_latched", slowedHysteresis.triggerReason)
-
-        // Separate surface turn at slow speed (5 m/s = 11 mph) triggers by 750 ft (228.6 m) distance
-        val sm2 = ClusterGatingStateMachine()
-        val distTriggered = sm2.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = surfaceTurn.copy(distanceMeters = 220),
-                currentSpeedMps = 5.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
-        )
-        assertTrue(distTriggered.shouldBeActive)
-        assertEquals("surface_distance", distTriggered.triggerReason)
+        assertTrue(controller.isClusterNavigationActive)
+        assertTrue(emittedTrips.last().isLoading)
+        controller.release()
     }
 
     @Test
-    fun alwaysOnModeStaysActiveAndClearsOnArrivalOrEndTrip() {
-        val sm = ClusterGatingStateMachine()
+    fun continuousFullTripStaysActiveAndClearsStrictlyOnArrivalOrEndTrip() {
+        val emittedTrips = mutableListOf<Trip>()
+        val controller = ClusterNavigationController(
+            carContext = allocateCarContext(),
+            tripSinkOverride = { emittedTrips.add(it) },
+            onStopNavigationFromCar = {}
+        )
+        val dest = RouteDestination("us12_dest", "Saline", "US-12 W", 42.166, -83.78)
         val farStep = NavStepPreview(
             instruction = "Continue on US-12",
             roadName = "US-12",
@@ -356,44 +360,56 @@ class MachEHeadlightAndClusterTbtTest {
             isHighwayRoad = true
         )
 
-        val activeDecision = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.ALWAYS_ON,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = farStep,
-                currentSpeedMps = 25.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
+        controller.syncState(
+            destination = dest,
+            step = farStep,
+            currentRoadName = "US-12",
+            currentSpeedMps = 25.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 1_000L
         )
-        assertTrue(activeDecision.shouldBeActive)
-        assertEquals("always_on", activeDecision.triggerReason)
+        assertTrue(controller.isClusterNavigationActive)
+        assertTrue(controller.centerHudNavigationState.value.isActive)
+        assertEquals(1, emittedTrips.last().steps.size)
 
-        // Arrival -> OFF
-        val arrivedDecision = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.ALWAYS_ON,
-                hasActiveDestination = true,
-                isTripCompleted = true,
-                step = farStep,
-                currentSpeedMps = 0.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
+        // Arrival -> ends cluster session
+        controller.syncState(
+            destination = dest,
+            step = farStep,
+            currentRoadName = "US-12",
+            currentSpeedMps = 0.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            isTripCompleted = true,
+            nowEpochMs = 2_000L
         )
-        assertFalse(arrivedDecision.shouldBeActive)
+        assertFalse(controller.isClusterNavigationActive)
+        assertFalse(controller.centerHudNavigationState.value.isActive)
 
-        // No destination (END TRIP) -> OFF
-        val endedDecision = sm.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.ALWAYS_ON,
-                hasActiveDestination = false,
-                isTripCompleted = false,
-                step = null,
-                currentSpeedMps = 0.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
+        // Restart route then explicit END TRIP (destination = null) -> ends cluster session
+        controller.syncState(
+            destination = dest,
+            step = farStep,
+            currentRoadName = "US-12",
+            currentSpeedMps = 25.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 3_000L
         )
-        assertFalse(endedDecision.shouldBeActive)
+        assertTrue(controller.isClusterNavigationActive)
+
+        controller.syncState(
+            destination = null,
+            step = null,
+            currentRoadName = null,
+            currentSpeedMps = 0.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            isTripCompleted = false,
+            nowEpochMs = 4_000L
+        )
+        assertFalse(controller.isClusterNavigationActive)
+        assertFalse(controller.centerHudNavigationState.value.isActive)
+        controller.release()
     }
 
     // ── 5. Native Android Auto Trip & Maneuver Mapping ───────────────────────────────────
@@ -444,4 +460,14 @@ class MachEHeadlightAndClusterTbtTest {
         assertEquals(Distance.UNIT_FEET, ClusterNavigationController.buildCarDistance(180).displayUnit)
         assertEquals(Distance.UNIT_MILES_P1, ClusterNavigationController.buildCarDistance(2414).displayUnit)
     }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun allocateCarContext(): CarContext {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val field = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = field.get(null)
+        val allocMethod = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        return allocMethod.invoke(unsafe, CarContext::class.java) as CarContext
+    }
 }
+

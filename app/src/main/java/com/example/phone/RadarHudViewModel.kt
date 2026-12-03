@@ -210,6 +210,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val instantMuteUntilMs = RadarAppState.instantMuteUntilMs
     val activeBogeyCount = RadarAppState.activeBogeyCount
     val activeTrackedBogeys = RadarAppState.activeTrackedBogeys
+    val activeNormalizedBogeys = RadarAppState.activeNormalizedBogeys
+    val activeDetectorCapabilities = RadarAppState.activeDetectorCapabilities
     val activeInstantOn = RadarAppState.activeInstantOn
     val activeAlertSuppressionReason = RadarAppState.activeAlertSuppressionReason
     val aircraftTargets = RadarAppState.aircraftTargets
@@ -1056,7 +1058,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         val connState = RadarAppState.unidenConnectionState.value
         val connectedDetector = connState as? com.example.state.UnidenConnectionState.Connected
-        val detectorName = connectedDetector?.deviceName?.trim()?.ifEmpty { "Uniden R8" }
+        val fallbackDetectorName = RadarAppState.activeDetectorCapabilities.value.modelName
+        val detectorName = connectedDetector?.deviceName?.trim()?.ifEmpty { fallbackDetectorName }
         val detectorAddr = connectedDetector?.deviceAddress?.trim()?.takeIf { it.isNotEmpty() }
 
         val established = com.example.state.VehicleProfileClassifier.establishVehicleFromBluetooth(
@@ -1078,6 +1081,49 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
+     * Persists the selected Uniden detector model (or Auto-Detect) and reconfigures
+     * the live [com.example.uniden.UnidenAdapter] capability contract.
+     */
+    fun selectUnidenDetectorModel(
+        model: com.example.state.UnidenDetectorModel?,
+        autoDetect: Boolean = (model == null)
+    ) {
+        val currentSettings = RadarAppState.settings.value
+        val connectedDeviceName =
+            (RadarAppState.unidenConnectionState.value as? com.example.state.UnidenConnectionState.Connected)?.deviceName
+        val resolvedModel = when {
+            model != null -> model
+            !connectedDeviceName.isNullOrBlank() ->
+                com.example.state.UnidenDetectorModel.detectFromAdvertisedName(
+                    advertisedName = connectedDeviceName,
+                    persistedModel = currentSettings.unidenDetectorModel
+                )
+            else -> currentSettings.unidenDetectorModel
+        }
+        val nextAdapterType = if (autoDetect) {
+            com.example.state.AdapterType.AUTO
+        } else {
+            com.example.state.AdapterType.UNIDEN
+        }
+        val updatedSettings = currentSettings.copy(
+            adapterType = nextAdapterType,
+            unidenDetectorModel = resolvedModel
+        )
+        RadarAppState.updateSettings(updatedSettings)
+        RadarAppState.updateActiveDetectorCapabilities(resolvedModel.capabilities)
+        RadarAppState.dispatch(
+            RadarCommand.SetUnidenDetectorModel(
+                model = resolvedModel,
+                autoDetect = autoDetect
+            )
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveAdapterType(nextAdapterType)
+            settingsStore.saveUnidenDetectorModel(resolvedModel)
+        }
+    }
+
+    /**
      * Creates a new custom Garage vehicle appended first-come-first-served and returns its ID.
      */
     fun addCustomGarageVehicle(): String {
@@ -1094,7 +1140,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             avatarModel = com.example.state.VehicleAvatarModel.GENERIC_SEDAN,
             paintColor = com.example.state.VehiclePaintColor.VELOCITY_BLUE,
             stripeStyle = com.example.state.VehicleStripeStyle.NONE,
-            clusterTelemetryMode = com.example.state.ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = com.example.state.ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             isBuiltInPreset = false,
             isRentalGuest = false,
             mapIconScale = VehicleProfile.MAP_ICON_SCALE_STANDARD,

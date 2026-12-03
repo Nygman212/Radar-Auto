@@ -11,7 +11,6 @@ import androidx.car.app.model.Template
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.example.overlays.MachEHeadlightController
-import com.example.state.ClusterTbtMode
 import com.example.state.MachEHeadlightMode
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
@@ -23,10 +22,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Dedicated 3-row Android Auto screen (strictly <= 6 rows) controlling:
+ * Dedicated Android Auto screen (strictly <= 6 rows) controlling:
  * 1. Blue Mach-E Icon Headlight Mode (Sunrise / Sunset vs Auto Android Auto Dark Mode)
  * 2. Sunrise / Sunset Offset (0–100 min, default 60 min)
- * 3. Instrument Cluster Turn-by-Turn Mode (Smart Hybrid Gated vs Always On)
  */
 class CarClusterAndHeadlightSettingsScreen(carContext: CarContext) : Screen(carContext) {
 
@@ -108,13 +106,6 @@ class CarClusterAndHeadlightSettingsScreen(carContext: CarContext) : Screen(carC
             "Current: ${current.headlightSolarOffsetMinutes} min (applies in Sunrise / Sunset mode)"
         }
 
-        val clusterSubtitle = when (current.clusterTbtMode) {
-            ClusterTbtMode.SMART_HYBRID_GATED ->
-                "Active: Smart Hybrid Gated (3.0 mi / 120s hwy • 750 ft / 25s surface)"
-            ClusterTbtMode.ALWAYS_ON ->
-                "Active: Always On (continuous instrument cluster TBT)"
-        }
-
         val listBuilder = ItemList.Builder()
             // Row 1: Mach-E Headlight Mode selector
             .addItem(
@@ -140,20 +131,6 @@ class CarClusterAndHeadlightSettingsScreen(carContext: CarContext) : Screen(carC
                         persistSettings(
                             current.copy(headlightSolarOffsetMinutes = nextOffset),
                             "Sunrise / Sunset Offset: $nextOffset min"
-                        )
-                    }
-                    .build()
-            )
-            // Row 3: Instrument Cluster TBT Mode toggle
-            .addItem(
-                Row.Builder()
-                    .setTitle("Cluster TBT Mode: ${current.clusterTbtMode.shortLabel}")
-                    .addText(clusterSubtitle)
-                    .setOnClickListener {
-                        val nextClusterMode = current.clusterTbtMode.next()
-                        persistSettings(
-                            current.copy(clusterTbtMode = nextClusterMode),
-                            "Cluster TBT: ${nextClusterMode.label}"
                         )
                     }
                     .build()

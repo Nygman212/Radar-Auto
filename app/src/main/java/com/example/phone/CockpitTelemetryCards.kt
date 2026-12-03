@@ -78,9 +78,11 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.AverageSpeedZoneState
+import com.example.state.DetectorCapabilities
 import com.example.state.DetectorSessionMode
 import com.example.state.EnforcementRiskState
 import com.example.state.NavSdkStatus
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RiskTier
@@ -115,6 +117,7 @@ internal fun HeroTelemetryBanner(
     serviceRunning: Boolean,
     drivingMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
     detectorSessionMode: DetectorSessionMode = DetectorSessionMode.STANDALONE_GPS,
+    detectorCapabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
     onToggleService: () -> Unit,
     onScanForDetector: () -> Unit = {}
 ) {
@@ -267,20 +270,20 @@ internal fun HeroTelemetryBanner(
                     active = navStatus == NavSdkStatus.READY || navStatus == NavSdkStatus.NAVIGATING,
                     activeColor = ElectricCyan
                 )
-                val isR8Active = unidenState is UnidenConnectionState.Connected ||
+                val isDetectorActive = unidenState is UnidenConnectionState.Connected ||
                     detectorSessionMode == DetectorSessionMode.R8_ACTIVE
                 val isScanningDetector = unidenState is UnidenConnectionState.Scanning ||
                     detectorSessionMode == DetectorSessionMode.SCANNING
                 val detectorPillLabel = when {
-                    isR8Active -> "R8"
+                    isDetectorActive -> detectorCapabilities.shortName.ifBlank { "DET" }
                     isScanningDetector -> stringResource(R.string.detector_scanning_pill)
                     else -> stringResource(R.string.detector_standalone_gps_pill)
                 }
                 StatusDotPill(
                     label = detectorPillLabel,
-                    active = isR8Active || isScanningDetector,
+                    active = isDetectorActive || isScanningDetector,
                     activeColor = when {
-                        isR8Active -> SignalEmerald
+                        isDetectorActive -> SignalEmerald
                         isScanningDetector -> ElectricCyan
                         else -> ElectricCyan
                     },
@@ -780,6 +783,7 @@ internal fun UnidenTelemetryCard(
     suppressionReason: String? = null,
     automationState: UnidenAutomationState = UnidenAutomationState(),
     activeMuteRemainingSec: Int = 0,
+    detectorCapabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
     onMuteActiveAlert: () -> Unit = {},
     onCycleR8Mode: (UnidenSensitivityMode) -> Unit = {},
     onLockoutActive: () -> Unit = {},
@@ -789,6 +793,8 @@ internal fun UnidenTelemetryCard(
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
+    val modelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+    val supportsArrows = detectorCapabilities.supportsArrows
     val targetAccent = when {
         activeAlert?.band == RadarBand.LASER -> tc.dangerAccent
         activeAlert != null -> tc.warningAccent
@@ -834,14 +840,14 @@ internal fun UnidenTelemetryCard(
                     }
                     Column {
                         Text(
-                            text = "Uniden R8 Receiver",
+                            text = if (isConnected) "$modelName Receiver" else "Radar Receiver",
                             style = MaterialTheme.typography.titleMedium
                         )
                         val sub = when (connectionState) {
                             is UnidenConnectionState.Connected -> "${connectionState.deviceName} • ${if (isMuted) "MUTED" else "ARMED"}"
                             is UnidenConnectionState.Connecting -> "Connecting to ${connectionState.deviceName}..."
                             is UnidenConnectionState.PairingRequired -> "System Bluetooth pairing required"
-                            is UnidenConnectionState.Scanning -> "Scanning for R8..."
+                            is UnidenConnectionState.Scanning -> "Scanning for $modelName..."
                             is UnidenConnectionState.Error -> connectionState.message
                             UnidenConnectionState.Disconnected -> "Disconnected • Tap Pair / Link"
                         }
@@ -863,6 +869,7 @@ internal fun UnidenTelemetryCard(
                         UnidenSensitivityMode.AUTO -> UnidenSensitivityMode.HIGHWAY
                         UnidenSensitivityMode.HIGHWAY -> UnidenSensitivityMode.CITY
                         UnidenSensitivityMode.CITY -> UnidenSensitivityMode.AUTO
+                        UnidenSensitivityMode.ADVANCED -> UnidenSensitivityMode.AUTO
                     }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -1012,7 +1019,9 @@ internal fun UnidenTelemetryCard(
                                 horizontalAlignment = Alignment.End,
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                DirectionBadge(direction = alert.direction, accent = accent, enlarged = true)
+                                if (supportsArrows && alert.direction != RadarDirection.UNKNOWN) {
+                                    DirectionBadge(direction = alert.direction, accent = accent, enlarged = true)
+                                }
                                 if (canLockOut && suppressionReason == null) {
                                     OutlinedButton(
                                         onClick = onLockoutActive,

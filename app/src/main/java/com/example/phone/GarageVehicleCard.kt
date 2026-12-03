@@ -88,7 +88,6 @@ import com.example.R
 import com.example.overlays.MachEVehicleDrawable
 import com.example.service.VehicleProfileMonitor
 import com.example.state.AmbientWeatherSnapshot
-import com.example.state.ClusterTelemetryMode
 import com.example.state.ConvertibleInteriorColor
 import com.example.state.ConvertibleRoofMode
 import com.example.state.ModelPaintCatalog
@@ -1130,94 +1129,7 @@ internal fun GarageVehicleExpandedEditor(
             }
         }
 
-        // 7. Per-Vehicle Instrument Cluster Telemetry Mode (Auto / Gated / Full-Trip)
-        val resolvedClusterCaption = VehicleProfileClassifier.describeResolution(
-            telemetryMode = profile.clusterTelemetryMode,
-            profile = profile,
-            identity = if (isActiveVehicle) connectedIdentity else null
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Navigation,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.cluster_telemetry_mode_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary
-                    )
-                }
-                SolidStatusBadge(
-                    text = profile.clusterTelemetryMode.shortLabel,
-                    containerColor = colors.accentContainer,
-                    contentColor = colors.onAccentContainer
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("garage_cluster_mode_row_${profile.id}"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ClusterTelemetryMode.entries.forEach { mode ->
-                    val selected = profile.clusterTelemetryMode == mode
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) colors.accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) colors.accent else colors.outline
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(role = Role.RadioButton) {
-                                onSaveProfile(profile.copy(clusterTelemetryMode = mode))
-                            }
-                            .testTag("garage_cluster_mode_${profile.id}_${mode.name.lowercase()}")
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = mode.shortLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) colors.accent else colors.textPrimary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-            Text(
-                text = resolvedClusterCaption,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary,
-                modifier = Modifier.testTag("garage_cluster_mode_caption_${profile.id}")
-            )
-        }
-
-        // 8. Garage / Guest Pin Toggle
+        // 7. Garage / Guest Pin Toggle
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = stringResource(R.string.garage_pin_section_label),

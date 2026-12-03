@@ -44,7 +44,8 @@ object EnforcementRiskEngine {
         aircraftTargets: List<AircraftTarget>,
         nowMs: Long = System.currentTimeMillis(),
         routePoints: List<LatLngPoint> = emptyList(),
-        vehicleBearingDeg: Double? = null
+        vehicleBearingDeg: Double? = null,
+        activeBogeys: List<com.example.state.Bogey> = emptyList()
     ): EnforcementRiskState {
         val factors = mutableListOf<String>()
         val syncedAheadAlerts = com.example.state.ActiveThreatResolver.synchronizeAlerts(
@@ -105,25 +106,37 @@ object EnforcementRiskEngine {
             factors.add("${closest?.label ?: "Police"} $distText")
         }
 
-        // 3. Active or recent R8 Ka/Laser/MRCD/POP alerts (0-20 pts)
+        // 3. Active or recent R8 Ka/Laser/MRCD/POP alerts (0-20 pts) — strictly ignoring any bogey where isJunked == true
+        val nonJunkedBogeys = activeBogeys.filterNot { it.isJunked }
+        val primaryBogeyAlert = nonJunkedBogeys
+            .firstOrNull { it.isPriority }
+            ?.toUnidenAlert(timestampMs = nowMs)
+            ?: nonJunkedBogeys.firstOrNull()?.toUnidenAlert(timestampMs = nowMs)
+        val effectiveRadar = activeRadar?.takeUnless { it.isJunked } ?: primaryBogeyAlert
+
         val recentThreats = recentR8Telemetry.filter { rec ->
-            (nowMs - rec.recordedAtMs) <= RECENT_R8_WINDOW_MS &&
+            !rec.alert.isJunked &&
+                (nowMs - rec.recordedAtMs) <= RECENT_R8_WINDOW_MS &&
                 (rec.alert.band == RadarBand.KA ||
                     rec.alert.band == RadarBand.LASER ||
                     rec.alert.band == RadarBand.MRCD ||
+                    rec.alert.band == RadarBand.GATSO ||
                     rec.alert.band == RadarBand.POP)
         }
         val radarPts = when {
-            activeRadar?.band == RadarBand.LASER -> 20
-            activeRadar?.band == RadarBand.KA || activeRadar?.band == RadarBand.MRCD || activeRadar?.band == RadarBand.POP ->
-                if (activeRadar.signalBars >= 5) 20 else 16
-            activeRadar?.band == RadarBand.K && activeRadar.isCorrelatedThreat -> 16
+            effectiveRadar?.band == RadarBand.LASER -> 20
+            effectiveRadar?.band == RadarBand.KA ||
+                effectiveRadar?.band == RadarBand.MRCD ||
+                effectiveRadar?.band == RadarBand.GATSO ||
+                effectiveRadar?.band == RadarBand.POP ->
+                if (effectiveRadar.signalBars >= 5) 20 else 16
+            effectiveRadar?.band == RadarBand.K && effectiveRadar.isCorrelatedThreat -> 16
             recentThreats.isNotEmpty() -> 11
             else -> 0
         }
         if (radarPts > 0) {
-            val label = activeRadar?.band?.displayName ?: recentThreats.last().alert.band.displayName
-            factors.add(if (activeRadar != null) "Live $label Hit" else "Recent $label Hit")
+            val label = effectiveRadar?.band?.displayName ?: recentThreats.last().alert.band.displayName
+            factors.add(if (effectiveRadar != null) "Live $label Hit" else "Recent $label Hit")
         }
 
         // 4. Confirmed Law Enforcement / Orbiting Aircraft overhead (0-20 pts)
@@ -140,7 +153,7 @@ object EnforcementRiskEngine {
         }
 
         // 5. Uniden R8 + WzSabre Cross-Correlated Confidence Boost (+25 pts, capped at 100)
-        val correlatedBoost = if (activeRadar?.isCorrelatedThreat == true) {
+        val correlatedBoost = if (effectiveRadar?.isCorrelatedThreat == true) {
             factors.add(0, "CONFIRMED THREAT")
             CORRELATED_THREAT_RISK_BOOST
         } else {

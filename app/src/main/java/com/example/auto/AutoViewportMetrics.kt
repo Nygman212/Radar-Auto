@@ -119,6 +119,27 @@ data class AutoViewportMetrics(
             defaultEndMarginPx
         }
     }
+
+    /**
+     * Clamps the top margin of [AutoRightActionRailView] so its bottom edge (the Settings gear
+     * button) stays at least `8.dp` above [bottomPodTopPx] (the top border of
+     * [HudSpeedRadarGaugeView] / bottom-right telemetry pod) while keeping its top edge at least
+     * `8.dp` below `visibleArea.top` (`topContainerTopMarginPx`).
+     */
+    fun clampRightRailTopOffsetPx(
+        desiredTopPx: Int,
+        railHeightPx: Int,
+        bottomPodTopPx: Int
+    ): Int {
+        val minClearancePx = (8f * surfaceDensity.coerceAtLeast(1f)).roundToInt()
+        val minTopPx = maxOf(topContainerTopMarginPx, visibleTopInsetPx + minClearancePx)
+        if (bottomPodTopPx <= 0 || railHeightPx <= 0) {
+            return maxOf(desiredTopPx, minTopPx)
+        }
+        val maxAllowedTopPx = (bottomPodTopPx - minClearancePx - railHeightPx)
+            .coerceAtLeast(minTopPx)
+        return desiredTopPx.coerceIn(minTopPx, maxAllowedTopPx)
+    }
     /**
      * Computes 2D `(offsetX, offsetY)` focal padding in pixels for OSMDroid's `setMapCenterOffset`
      * so the vehicle avatar stays centered within the unobstructed region of [visibleRect] /
@@ -367,13 +388,34 @@ data class AutoViewportMetrics(
                 AutoViewportClass.PORTRAIT -> usableTopBarWidth
             }
 
-            // Explicitfixed top offset & right margin for the decoupled vertical action rail aligned along safeRightInset + 8.dp
+            // Bottom float & corner safe margin: keeps REPORT, RISK, +N min detour pill, and INSTANT MUTE clear of rounded corners
+            val visibleHeightDp = visH / density
+            val bottomFloatDp = if (isCompactLowDpi || visibleHeightDp < 440f) {
+                COMPACT_VERTICAL_BOTTOM_FLOAT_DP
+            } else {
+                STANDARD_BOTTOM_FLOAT_DP
+            }
+            val bottomSafeMargin = safeBottomInset + dp(bottomFloatDp)
+
+            // Explicit top offset & right margin for the decoupled vertical action rail aligned along safeRightInset + 8.dp
             val fixedTopRowClearance = dp(
                 if (isCompactLowDpi) COMPACT_TOP_ROW_CLEARANCE_DP else FIXED_TOP_ROW_CLEARANCE_DP
             )
-            val rightRailTopOffsetPx = topContainerTopMargin + fixedTopRowClearance
+            val rawRightRailTopOffsetPx = topContainerTopMargin + fixedTopRowClearance
+            val rightRailTopOffsetPx = if (isCompactLowDpi && safeH > 0) {
+                val expectedRailH = AutoRightActionRailView.expectedHeightPx(density, isCompactLowDpi = true)
+                val estimatedCompactPodH = dp(128f)
+                val estimatedPodTop = safeH - bottomSafeMargin - estimatedCompactPodH
+                val minClearancePx = dp(8f)
+                val minTopPx = maxOf(topContainerTopMargin, visTopInset + minClearancePx)
+                val maxAllowedTopPx = (estimatedPodTop - minClearancePx - expectedRailH)
+                    .coerceAtLeast(minTopPx)
+                rawRightRailTopOffsetPx.coerceIn(minTopPx, maxAllowedTopPx)
+            } else {
+                rawRightRailTopOffsetPx
+            }
             val rightRailRightMarginPx = safeRightInset + bezelPad
-            val transientBannerTopMarginPx = rightRailTopOffsetPx
+            val transientBannerTopMarginPx = rawRightRailTopOffsetPx
 
             // Right-side column (SESSION + Multi-Bogey Radar + Hotspot alert): strictly constrained to uniform
             // max width (<= 224.dp, <= 204.dp compact) and aligned clear of AutoRightActionRailView
@@ -408,15 +450,6 @@ data class AutoViewportMetrics(
                 usableAlertWidth,
                 minOf(uniformRightMaxPx, topRightSessionMaxW)
             ).coerceAtLeast(minOf(usableAlertWidth, dp(168f)))
-
-            // Bottom float & corner safe margin: keeps REPORT, RISK, +N min detour pill, and INSTANT MUTE clear of rounded corners
-            val visibleHeightDp = visH / density
-            val bottomFloatDp = if (isCompactLowDpi || visibleHeightDp < 440f) {
-                COMPACT_VERTICAL_BOTTOM_FLOAT_DP
-            } else {
-                STANDARD_BOTTOM_FLOAT_DP
-            }
-            val bottomSafeMargin = safeBottomInset + dp(bottomFloatDp)
 
             val cornerSidePadDp = if (isCompactLowDpi) 10f else PORTRAIT_CORNER_SAFE_INSET_DP
             val bottomLeftMargin = safeLeftInset + dp(if (isCompactLowDpi) 16f else 22f)

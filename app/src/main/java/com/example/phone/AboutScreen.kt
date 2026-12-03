@@ -165,7 +165,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_garage",
         bullets = listOf(
             "Garage vs. Guest Profiles" to "Garage vehicles are pinned permanently in custom order, while unrecognized rental or guest vehicles land in Guest and auto-prune after 45 days without connection.",
-            "Avatar, Map Scale & Cluster TBT" to "Customize per-vehicle 3D-styled map avatars, factory paint, stripes, map icon scale, and Gated (SYNC 4A) vs. Full-Trip (SYNC 3) instrument cluster turn-by-turn modes.",
+            "Avatar, Map Scale & Cluster TBT" to "Customize per-vehicle 3D-styled map avatars, factory paint, stripes, map icon scale, and Continuous Full-Trip instrument cluster turn-by-turn projection.",
             "BLE Radar Detector Pairing" to "Use Devices to scan, bond, and auto-reconnect your Uniden R8 over Bluetooth Low Energy, or drive in standalone GPS-only mode.",
             "WzSabre Plugin Status" to "Verify WzSabre companion status, trigger a manual poll, or wake the companion receiver directly from Devices."
         )

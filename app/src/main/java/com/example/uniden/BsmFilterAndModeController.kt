@@ -3,6 +3,7 @@ package com.example.uniden
 import android.location.Location
 import com.example.sabre.AheadFilter
 import com.example.service.DrivingEnvironmentMode
+import com.example.state.Bogey
 import com.example.state.BsmManufacturer
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
@@ -67,9 +68,31 @@ class BsmFilterAndModeController {
     val lastSwitchTimestampMs: Long get() = lastModeSwitchMs
 
     /**
+     * Evaluates whether an incoming normalized [Bogey] should be suppressed as a K-band BSM or
+     * detector-rejected junk (`isJunked == true`) false alert.
+     */
+    fun evaluateBsm(
+        bogey: Bogey,
+        location: Location?,
+        speedMph: Double,
+        settings: RadarHudSettings,
+        sabreAlerts: List<RoadAlert>,
+        nowMs: Long = System.currentTimeMillis()
+    ): BsmEvaluation {
+        return evaluateBsm(
+            alert = bogey.toUnidenAlert(timestampMs = nowMs),
+            location = location,
+            speedMph = speedMph,
+            settings = settings,
+            sabreAlerts = sabreAlerts,
+            nowMs = nowMs
+        )
+    }
+
+    /**
      * Evaluates whether an incoming Uniden alert should be suppressed as a K-band BSM false alert.
      * Protected bands (Ka, Laser, MRCD, POP) and Police K-Band Safeguard frequencies
-     * (24.125 GHz & 24.150 GHz ± 0.002 GHz) are NEVER suppressed.
+     * (24.125 GHz & 24.150 GHz ± 0.002 GHz / 24125 & 24150 ± 2 MHz) are NEVER suppressed.
      */
     fun evaluateBsm(
         alert: UnidenAlert,
@@ -79,6 +102,17 @@ class BsmFilterAndModeController {
         sabreAlerts: List<RoadAlert>,
         nowMs: Long = System.currentTimeMillis()
     ): BsmEvaluation {
+        if (alert.isJunked) {
+            val freqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+            val key = RadarSignalIntelligence.frequencyKeyMhz(alert.band, freqMhz)
+            val reason = "Detector Junk/BSM Rejected (${alert.band.displayName})"
+            recordFilteredHit(key = key, reason = reason, nowMs = nowMs)
+            return BsmEvaluation(
+                isLikelyBsm = true,
+                shouldSuppressAudio = true,
+                reason = reason
+            )
+        }
         if (!settings.bsmFilterEnabled) {
             return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
         }
@@ -90,8 +124,11 @@ class BsmFilterAndModeController {
             return BsmEvaluation(isLikelyBsm = false, shouldSuppressAudio = false)
         }
 
+        val freqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val freq = alert.frequencyGhz ?: Bogey.mhzToGhz(freqMhz)
+
         // Police K-Band Safeguard: unconditionally bypass BSM suppression for 24.125 & 24.150 GHz
-        if (isPoliceSafeguardedKFrequency(alert.frequencyGhz)) {
+        if (isPoliceSafeguardedKFrequencyMhz(freqMhz) || isPoliceSafeguardedKFrequency(freq)) {
             return BsmEvaluation(
                 isLikelyBsm = false,
                 shouldSuppressAudio = false,
@@ -105,9 +142,8 @@ class BsmFilterAndModeController {
         )
         val crawlBoostActive = isCrawlBoostActive(speedMph)
 
-        val freq = alert.frequencyGhz
-        if (freq != null) {
-            if (freq !in BSM_WINDOW_MIN_GHZ..BSM_WINDOW_MAX_GHZ) {
+        if (freqMhz != null && freq != null) {
+            if (freqMhz !in BSM_WINDOW_MIN_MHZ..BSM_WINDOW_MAX_MHZ && freq !in BSM_WINDOW_MIN_GHZ..BSM_WINDOW_MAX_GHZ) {
                 return BsmEvaluation(
                     isLikelyBsm = false,
                     shouldSuppressAudio = false,
@@ -115,9 +151,10 @@ class BsmFilterAndModeController {
                 )
             }
 
-            val matchedManufacturer = matchingEnabledManufacturer(freq, settings.enabledBsmManufacturers)
+            val matchedManufacturer = matchingEnabledManufacturerMhz(freqMhz, settings.enabledBsmManufacturers)
+                ?: matchingEnabledManufacturer(freq, settings.enabledBsmManufacturers)
             if (matchedManufacturer != null && alert.signalBars <= effectiveThreshold) {
-                val key = RadarSignalIntelligence.frequencyKey(alert.band, freq)
+                val key = RadarSignalIntelligence.frequencyKeyMhz(alert.band, freqMhz)
                 val freqLabel = String.format(Locale.US, "%.3f", freq)
                 val boostTag = if (crawlBoostActive) " +3 Crawl" else ""
                 val reason = "BSM Filtered (${matchedManufacturer.displayName} $freqLabel GHz • Lvl ${alert.signalBars}/$effectiveThreshold$boostTag)"
@@ -331,8 +368,12 @@ class BsmFilterAndModeController {
         const val CRAWL_BOOST_BARS: Int = 3
         const val BSM_WINDOW_MIN_GHZ: Double = 24.050
         const val BSM_WINDOW_MAX_GHZ: Double = 24.250
+        const val BSM_WINDOW_MIN_MHZ: Int = 24_050
+        const val BSM_WINDOW_MAX_MHZ: Int = 24_250
         const val POLICE_K_SAFEGUARD_TOLERANCE_GHZ: Double = 0.002
+        const val POLICE_K_SAFEGUARD_TOLERANCE_MHZ: Int = 2
         val POLICE_K_SAFEGUARD_FREQS_GHZ: DoubleArray = doubleArrayOf(24.125, 24.150)
+        val POLICE_K_SAFEGUARD_FREQS_MHZ: IntArray = intArrayOf(24_125, 24_150)
 
         internal const val SPEED_HYSTERESIS_MPH = 4.0
         internal const val MODE_SWITCH_COOLDOWN_MS = 15_000L
@@ -349,11 +390,29 @@ class BsmFilterAndModeController {
             }
         }
 
+        fun isPoliceSafeguardedKFrequencyMhz(frequencyMhz: Int?): Boolean {
+            val freqMhz = frequencyMhz ?: return false
+            return POLICE_K_SAFEGUARD_FREQS_MHZ.any { targetMhz ->
+                abs(freqMhz - targetMhz) <= POLICE_K_SAFEGUARD_TOLERANCE_MHZ
+            }
+        }
+
         fun isPoliceSafeguardedKFrequency(frequencyGhz: Double?): Boolean {
             val freq = frequencyGhz ?: return false
             if (!freq.isFinite()) return false
             return POLICE_K_SAFEGUARD_FREQS_GHZ.any { target ->
                 abs(freq - target) <= POLICE_K_SAFEGUARD_TOLERANCE_GHZ + 1e-9
+            }
+        }
+
+        fun matchingEnabledManufacturerMhz(
+            frequencyMhz: Int?,
+            enabledManufacturers: Set<BsmManufacturer>
+        ): BsmManufacturer? {
+            val freqMhz = frequencyMhz ?: return null
+            if (enabledManufacturers.isEmpty()) return null
+            return BsmManufacturer.entries.firstOrNull { mfr ->
+                mfr in enabledManufacturers && mfr.containsFrequency(freqMhz / 1_000.0)
             }
         }
 

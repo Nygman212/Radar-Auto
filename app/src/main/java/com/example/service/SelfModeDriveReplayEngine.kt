@@ -4,8 +4,6 @@ import android.location.Location
 import androidx.car.app.model.Distance
 import androidx.car.app.navigation.model.Maneuver
 import androidx.car.app.navigation.model.Trip
-import com.example.auto.ClusterGatingInput
-import com.example.auto.ClusterGatingStateMachine
 import com.example.auto.ClusterNavigationController
 import com.example.heatmap.AlertEncounterTracker
 import com.example.state.ActiveNavigationState
@@ -58,8 +56,6 @@ import kotlin.math.sin
  */
 enum class ClusterPacketMirrorGateState(val label: String) {
     IDLE("IDLE"),
-    GATED_QUIET("GATED_QUIET"),
-    GATED_ACTIVE("GATED_ACTIVE"),
     FULL_TRIP("FULL_TRIP")
 }
 
@@ -98,14 +94,7 @@ object ClusterPacketMirrorBus {
         nowEpochMs: Long = System.currentTimeMillis(),
         sourceLabel: String = "AA NavigationManager"
     ) {
-        val gateState = when (effectiveEmissionMode) {
-            EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> ClusterPacketMirrorGateState.FULL_TRIP
-            EffectiveClusterEmissionMode.GATED -> if (includeManeuverStep) {
-                ClusterPacketMirrorGateState.GATED_ACTIVE
-            } else {
-                ClusterPacketMirrorGateState.GATED_QUIET
-            }
-        }
+        val gateState = ClusterPacketMirrorGateState.FULL_TRIP
         val firstStep = trip.steps.firstOrNull()
         val firstStepEstimate = trip.stepTravelEstimates.firstOrNull()
         val firstDestEstimate = trip.destinationTravelEstimates.firstOrNull()
@@ -115,12 +104,7 @@ object ClusterPacketMirrorBus {
         val normalizedStreet = normalizeStreetName(rawStreet)
             .ifBlank { normalizeStreetName(trip.currentRoad?.toString().orEmpty()) }
             .ifBlank { "--" }
-        val stepCue = firstStep?.cue?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            ?: if (gateState == ClusterPacketMirrorGateState.GATED_QUIET) {
-                "Quiet (outside lookahead window)"
-            } else {
-                "--"
-            }
+        val stepCue = firstStep?.cue?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: "--"
         val stepDistText = firstStepEstimate?.remainingDistance?.let(::formatCarDistance) ?: "--"
         val destDistText = firstDestEstimate?.remainingDistance?.let(::formatCarDistance)
         val destSec = firstDestEstimate?.remainingTimeSeconds ?: -1L
@@ -266,7 +250,6 @@ object SelfModeDriveReplayEngine {
     internal const val LOOP_ARRIVAL_MAX_WAIT_MS = 20_500L
 
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    internal val benchGatingStateMachine = ClusterGatingStateMachine()
 
     internal val _state = MutableStateFlow(SelfModeReplayState())
     val state: StateFlow<SelfModeReplayState> = _state.asStateFlow()
@@ -349,7 +332,6 @@ object SelfModeDriveReplayEngine {
         RadarAppState.updateSimulationLoopActive(false)
         RadarAppState.updateEphemeralSimulationEncounters(emptyList())
         resetEphemeralLiveGaugeAndMotion()
-        benchGatingStateMachine.reset()
         updateReplayState(SelfModeReplayState())
     }
 
@@ -617,34 +599,8 @@ object SelfModeDriveReplayEngine {
     ) {
         runCatching {
             val settings = RadarAppState.settings.value
-            val profile = RadarAppState.activeVehicleProfile.value
-            val identity = RadarAppState.connectedVehicleIdentity.value
-            val effectiveMode = VehicleProfileClassifier.resolveEffectiveClusterMode(
-                telemetryMode = profile.clusterTelemetryMode,
-                profile = profile,
-                identity = identity
-            )
-            val gatingMode = when (effectiveMode) {
-                EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> com.example.state.ClusterTbtMode.ALWAYS_ON
-                EffectiveClusterEmissionMode.GATED -> com.example.state.ClusterTbtMode.SMART_HYBRID_GATED
-            }
-            val envMode = if (step.isHighwayRoad) DrivingEnvironmentMode.HIGHWAY else DrivingEnvironmentMode.CITY
-            val decision = benchGatingStateMachine.evaluate(
-                ClusterGatingInput(
-                    mode = gatingMode,
-                    hasActiveDestination = true,
-                    isTripCompleted = false,
-                    step = step,
-                    currentSpeedMps = speedMps,
-                    drivingEnvironmentMode = envMode,
-                    highwayTriggerMeters = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f).toDouble() * 1609.344,
-                    surfaceTriggerMeters = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500).toDouble() * 0.3048
-                )
-            )
-            val includeManeuver = when (effectiveMode) {
-                EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> !step.isRecalculating
-                EffectiveClusterEmissionMode.GATED -> decision.shouldBeActive && !step.isRecalculating
-            }
+            val effectiveMode = EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
+            val includeManeuver = !step.isRecalculating
             val trip = ClusterNavigationController.buildNativeTrip(
                 destination = destination,
                 step = step,

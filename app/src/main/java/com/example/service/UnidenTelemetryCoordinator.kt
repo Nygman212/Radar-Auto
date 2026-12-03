@@ -8,12 +8,16 @@ import com.example.heatmap.AlertEncounterTracker
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.lockout.LockoutEngine
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
+import com.example.state.DetectorCapabilities
+import com.example.state.DetectorCommand
 import com.example.state.GeoLockoutRule
 import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarAppState.R8CommandFeedback
 import com.example.state.RadarBand
+import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
 import com.example.state.ThreatBanner
 import com.example.state.TrackedBogey
@@ -135,10 +139,60 @@ class UnidenTelemetryCoordinator(
     val currentSessionState: RadarSessionState
         get() = sessionManager.currentState
 
+    /**
+     * Processes a normalized [Bogey] frame from a [com.example.uniden.RadarDetectorAdapter],
+     * filtering out any `isJunked == true` bogey before Heatmap logging, Risk Score, or AutoMute
+     * candidate generation, and routing the priority bogey through the capability-aware pipeline.
+     */
+    fun handleBogeyFrame(
+        bogeys: List<Bogey>,
+        cachedAutoMuteZones: List<AutoMuteZoneEntity>,
+        cachedLockoutRules: List<GeoLockoutRule> = emptyList(),
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        nowMs: Long = System.currentTimeMillis(),
+        onCompletedEncounter: (AlertEncounter) -> Unit
+    ) {
+        RadarAppState.updateActiveNormalizedBogeys(bogeys)
+        val junked = bogeys.filter { it.isJunked }
+        for (junk in junked) {
+            encounterTracker.markActiveSessionAsBsm(junk.band)
+            RadarAppState.upsertTrackedBogey(
+                bogey = TrackedBogey(
+                    key = RadarSignalIntelligence.frequencyKeyMhz(junk.band, junk.frequencyMhz),
+                    alertId = junk.id,
+                    band = junk.band,
+                    frequencyGhz = junk.frequencyGhz,
+                    direction = if (capabilities.supportsArrows) junk.direction else RadarDirection.UNKNOWN,
+                    signalBars = junk.signalStrength,
+                    maxBars = 8,
+                    status = BogeyTelemetryStatus.BSM,
+                    detailLabel = "Detector Junk/BSM Rejected",
+                    lastSeenMs = nowMs
+                ),
+                nowMs = nowMs
+            )
+        }
+        val validBogeys = bogeys.filterNot { it.isJunked }
+        val primary = validBogeys.firstOrNull { it.isPriority } ?: validBogeys.firstOrNull()
+        val normalizedAlert = primary?.let { b ->
+            val dir = if (capabilities.supportsArrows) b.direction else RadarDirection.UNKNOWN
+            b.copy(direction = dir).toUnidenAlert(timestampMs = nowMs)
+        }
+        handleAlert(
+            alert = normalizedAlert,
+            cachedAutoMuteZones = cachedAutoMuteZones,
+            cachedLockoutRules = cachedLockoutRules,
+            capabilities = capabilities,
+            nowMs = nowMs,
+            onCompletedEncounter = onCompletedEncounter
+        )
+    }
+
     fun handleAlert(
         alert: UnidenAlert?,
         cachedAutoMuteZones: List<AutoMuteZoneEntity>,
         cachedLockoutRules: List<GeoLockoutRule> = emptyList(),
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
         nowMs: Long = System.currentTimeMillis(),
         onCompletedEncounter: (AlertEncounter) -> Unit
     ) {
@@ -150,15 +204,64 @@ class UnidenTelemetryCoordinator(
 
         RadarAppState.enforceMuteExpirations(nowMs)
 
+        // Normalize arrow direction against active DetectorCapabilities (e.g. R4/R4w -> UNKNOWN)
+        val capabilityNormalizedAlert = alert?.let { a ->
+            if (!capabilities.supportsArrows && a.direction != RadarDirection.UNKNOWN) {
+                a.copy(direction = RadarDirection.UNKNOWN)
+            } else {
+                a
+            }
+        }
+
+        // Reject detector-flagged junk (isJunked == true) immediately before Heatmap, Risk Score, or AutoMute
+        if (capabilityNormalizedAlert != null && capabilityNormalizedAlert.isJunked) {
+            encounterTracker.markActiveSessionAsBsm(capabilityNormalizedAlert.band)
+            controller.evaluateBsm(
+                alert = capabilityNormalizedAlert,
+                location = loc,
+                speedMph = speedMph,
+                settings = settings,
+                sabreAlerts = RadarAppState.rawSabreAlerts.value,
+                nowMs = nowMs
+            )
+            publishAutomationState()
+            RadarAppState.upsertTrackedBogey(
+                bogey = TrackedBogey(
+                    key = RadarSignalIntelligence.frequencyKeyMhz(
+                        capabilityNormalizedAlert.band,
+                        capabilityNormalizedAlert.frequencyMhz
+                    ),
+                    alertId = capabilityNormalizedAlert.id,
+                    band = capabilityNormalizedAlert.band,
+                    frequencyGhz = capabilityNormalizedAlert.frequencyGhz,
+                    direction = capabilityNormalizedAlert.direction,
+                    signalBars = capabilityNormalizedAlert.signalBars,
+                    maxBars = capabilityNormalizedAlert.maxBars,
+                    status = BogeyTelemetryStatus.BSM,
+                    detailLabel = "Detector Junk/BSM Rejected",
+                    lastSeenMs = nowMs
+                ),
+                nowMs = nowMs
+            )
+            if (RadarAppState.activeRadarAlert.value?.band == capabilityNormalizedAlert.band) {
+                RadarAppState.updateActiveRadarAlert(null)
+                onActiveRadarVisualChanged()
+            }
+            return
+        }
+
         // 0. GPS-Loss Dead Zone / Parking Garage Mute (silences ALL radar bands until GPS lock recovers)
-        if (alert != null && RadarAppState.isGpsLossRadarMuteActive()) {
+        if (capabilityNormalizedAlert != null && RadarAppState.isGpsLossRadarMuteActive()) {
             val zoneLabel = RadarAppState.gpsLossMuteState.value.matchedZoneLabel ?: "GPS Dead Zone"
-            if (!alert.isMuted && (nowMs - lastGpsLossMuteTxAtMs) > 10_000L) {
+            if (!capabilityNormalizedAlert.isMuted &&
+                capabilities.supportsRemoteMute &&
+                (nowMs - lastGpsLossMuteTxAtMs) > 10_000L
+            ) {
                 lastGpsLossMuteTxAtMs = nowMs
-                bleManager.sendMuteCommand()
+                bleManager.sendDetectorCommand(DetectorCommand.Mute)
                 RadarAppState.appendLog(
                     "GPS-LOSS MUTE",
-                    "Muted ${alert.band.displayName} in $zoneLabel until GPS lock recovers"
+                    "Muted ${capabilityNormalizedAlert.band.displayName} in $zoneLabel until GPS lock recovers"
                 )
             }
             if (RadarAppState.activeRadarAlert.value != null) {
@@ -168,9 +271,9 @@ class UnidenTelemetryCoordinator(
         }
 
         // 1. K-Band Moving Blind Spot Monitor (BSM) Classifier (never suppresses Ka/Laser/MRCD/POP)
-        val bsmEval = if (alert != null) {
+        val bsmEval = if (capabilityNormalizedAlert != null) {
             controller.evaluateBsm(
-                alert = alert,
+                alert = capabilityNormalizedAlert,
                 location = loc,
                 speedMph = speedMph,
                 settings = settings,
@@ -182,18 +285,18 @@ class UnidenTelemetryCoordinator(
         }
 
         // BSM-filtered K-band hit: drop any active K-band encounter so it is NEVER logged to the heatmap
-        if (bsmEval?.isLikelyBsm == true && alert != null) {
+        if (bsmEval?.isLikelyBsm == true && capabilityNormalizedAlert != null) {
             encounterTracker.markActiveSessionAsBsm(RadarBand.K)
             publishAutomationState()
             RadarAppState.upsertTrackedBogey(
                 bogey = TrackedBogey(
-                    key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz),
-                    alertId = alert.id,
-                    band = alert.band,
-                    frequencyGhz = alert.frequencyGhz,
-                    direction = alert.direction,
-                    signalBars = alert.signalBars,
-                    maxBars = alert.maxBars,
+                    key = RadarSignalIntelligence.frequencyKey(capabilityNormalizedAlert.band, capabilityNormalizedAlert.frequencyGhz),
+                    alertId = capabilityNormalizedAlert.id,
+                    band = capabilityNormalizedAlert.band,
+                    frequencyGhz = capabilityNormalizedAlert.frequencyGhz,
+                    direction = capabilityNormalizedAlert.direction,
+                    signalBars = capabilityNormalizedAlert.signalBars,
+                    maxBars = capabilityNormalizedAlert.maxBars,
                     status = BogeyTelemetryStatus.BSM,
                     detailLabel = bsmEval.matchedManufacturer?.displayName?.let { "$it BSM" } ?: "K-Band BSM",
                     lastSeenMs = nowMs
@@ -217,9 +320,9 @@ class UnidenTelemetryCoordinator(
         val candidateSabreAlerts = RadarAppState.filteredSabreAlerts.value.ifEmpty {
             RadarAppState.rawSabreAlerts.value
         }
-        val correlation = if (alert != null) {
+        val correlation = if (capabilityNormalizedAlert != null) {
             RadarSignalIntelligence.correlateWithSabrePolice(
-                alert = alert,
+                alert = capabilityNormalizedAlert,
                 isLikelyBsm = false,
                 carLocation = loc,
                 aheadSabreAlerts = candidateSabreAlerts
@@ -228,10 +331,10 @@ class UnidenTelemetryCoordinator(
             RadarSignalIntelligence.SabreCorrelationResult(isCorrelated = false)
         }
         val isCorrelatedThreat = correlation.isCorrelated
-        val effectiveAlert = if (alert != null && isCorrelatedThreat) {
-            alert.copy(isCorrelatedThreat = true)
+        val effectiveAlert = if (capabilityNormalizedAlert != null && isCorrelatedThreat) {
+            capabilityNormalizedAlert.copy(isCorrelatedThreat = true)
         } else {
-            alert
+            capabilityNormalizedAlert
         }
 
         // 3. Geofenced Auto-Mute Zone suppression for K, X, and geofenced MRCD
@@ -240,7 +343,8 @@ class UnidenTelemetryCoordinator(
             val matchedZone = AutoMuteIntelligenceEngine.findMatchingRadarMuteZone(
                 alert = effectiveAlert,
                 location = loc,
-                zones = cachedAutoMuteZones
+                zones = cachedAutoMuteZones,
+                capabilities = capabilities
             )
             if (matchedZone != null) {
                 RadarAppState.upsertTrackedBogey(
@@ -258,14 +362,19 @@ class UnidenTelemetryCoordinator(
                     ),
                     nowMs = nowMs
                 )
-                if (!effectiveAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+                if (!effectiveAlert.isMuted &&
+                    capabilities.supportsRemoteMute &&
+                    (nowMs - lastAutoLockoutMuteAtMs) > 15_000L
+                ) {
                     lastAutoLockoutMuteAtMs = nowMs
                     RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
-                    bleManager.sendMuteCommand()
-                    val dirNote = if (matchedZone.matchHeading && matchedZone.bearingDeg != null) {
-                        " [${AutoMuteIntelligenceEngine.formatCardinalHeading(matchedZone.bearingDeg)} ±${matchedZone.headingToleranceDeg.toInt()}°]"
-                    } else {
-                        ""
+                    bleManager.sendDetectorCommand(DetectorCommand.Mute)
+                    val omniFallback = !capabilities.supportsArrows || effectiveAlert.direction == RadarDirection.UNKNOWN
+                    val dirNote = when {
+                        omniFallback -> " [360° Omni]"
+                        matchedZone.matchHeading && matchedZone.bearingDeg != null ->
+                            " [${AutoMuteIntelligenceEngine.formatCardinalHeading(matchedZone.bearingDeg)} ±${matchedZone.headingToleranceDeg.toInt()}°]"
+                        else -> ""
                     }
                     RadarAppState.appendLog(
                         "AUTO-MUTE",
@@ -305,7 +414,8 @@ class UnidenTelemetryCoordinator(
                 speedMph = speedMph,
                 speedLimitMph = speedLimit,
                 settings = settings,
-                lockouts = cachedLockoutRules
+                lockouts = cachedLockoutRules,
+                capabilities = capabilities
             )
             if (earlyLockout.matchedLockout != null) {
                 RadarAppState.updateRfIntelligence(
@@ -328,10 +438,13 @@ class UnidenTelemetryCoordinator(
                     ),
                     nowMs = nowMs
                 )
-                if (!effectiveAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+                if (!effectiveAlert.isMuted &&
+                    capabilities.supportsRemoteMute &&
+                    (nowMs - lastAutoLockoutMuteAtMs) > 15_000L
+                ) {
                     lastAutoLockoutMuteAtMs = nowMs
                     RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
-                    bleManager.sendMuteCommand()
+                    bleManager.sendDetectorCommand(DetectorCommand.Mute)
                     RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${earlyLockout.reason} (max 30s)")
                 }
                 return
@@ -423,7 +536,8 @@ class UnidenTelemetryCoordinator(
                 speedMph = speedMph,
                 speedLimitMph = speedLimit,
                 settings = settings,
-                lockouts = cachedLockoutRules
+                lockouts = cachedLockoutRules,
+                capabilities = capabilities
             )
         }
         val isInstantOn = isIoJump ||
@@ -533,13 +647,17 @@ class UnidenTelemetryCoordinator(
         )
         publishAutomationState()
 
-        if (suppression.matchedLockout != null && !promotedAlert.isMuted && (nowMs - lastAutoLockoutMuteAtMs) > 15_000L) {
+        if (suppression.matchedLockout != null &&
+            !promotedAlert.isMuted &&
+            capabilities.supportsRemoteMute &&
+            (nowMs - lastAutoLockoutMuteAtMs) > 15_000L
+        ) {
             lastAutoLockoutMuteAtMs = nowMs
             RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
-            bleManager.sendMuteCommand()
+            bleManager.sendDetectorCommand(DetectorCommand.Mute)
             RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${suppression.reason} (max 30s)")
-        } else if (timedAutoMute.shouldSendBleMute && !promotedAlert.isMuted) {
-            bleManager.sendMuteCommand()
+        } else if (timedAutoMute.shouldSendBleMute && !promotedAlert.isMuted && capabilities.supportsRemoteMute) {
+            bleManager.sendDetectorCommand(DetectorCommand.Mute)
             RadarAppState.appendLog(
                 "AUTO-MUTE",
                 "${promotedAlert.band.displayName} auto-muted after ${timedAutoMute.delaySec}s (BLE TX)"
@@ -560,7 +678,12 @@ class UnidenTelemetryCoordinator(
 
         val barsText = "${promotedAlert.signalBars}/${promotedAlert.maxBars}"
         val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(promotedAlert.band, promotedAlert.frequencyGhz)
-        val title = "${promotedAlert.band.displayName} ${promotedAlert.formattedFrequency()} • ${promotedAlert.direction.displayName}"
+        val dirSegment = if (capabilities.supportsArrows && promotedAlert.direction != RadarDirection.UNKNOWN) {
+            " • ${promotedAlert.direction.displayName}"
+        } else {
+            ""
+        }
+        val title = "${promotedAlert.band.displayName} ${promotedAlert.formattedFrequency()}".trim() + dirSegment
         val subtitle = buildString {
             append("Signal $barsText")
             if (gunHint != null) append(" • $gunHint")
@@ -641,10 +764,11 @@ class UnidenTelemetryCoordinator(
             val switched = controller.evaluateLocationAwareModeSwitch(drivingMode, settings, nowMs)
                 ?: controller.evaluateAutoModeSwitch(speedMph, settings, nowMs)
             if (switched != null) {
-                val sent = bleManager.sendSensitivityModeCommand(switched)
+                val sent = bleManager.sendDetectorCommand(DetectorCommand.SetSensitivityMode(switched))
+                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
                 RadarAppState.appendLog(
                     "R8 MODE",
-                    "Auto-switched R8 mode to ${switched.displayName} (${drivingMode.displayName}, ${speedMph.toInt()} mph, ${if (sent) "BLE TX" else "queued"})"
+                    "Auto-switched $modelName mode to ${switched.displayName} (${drivingMode.displayName}, ${speedMph.toInt()} mph, ${if (sent) "BLE TX" else "queued"})"
                 )
             }
         }
@@ -653,12 +777,14 @@ class UnidenTelemetryCoordinator(
 
     fun setManualSensitivityMode(mode: UnidenSensitivityMode): Boolean {
         controller.forceSetMode(mode)
-        val sent = bleManager.sendSensitivityModeCommand(mode)
+        val sent = bleManager.sendDetectorCommand(DetectorCommand.SetSensitivityMode(mode))
         publishAutomationState()
+        val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
+        val shortName = RadarAppState.activeDetectorCapabilities.value.shortName
         val msg = if (sent) {
-            "R8 sensitivity set to ${mode.displayName}"
+            "$modelName sensitivity set to ${mode.displayName}"
         } else {
-            "R8 mode set to ${mode.displayName} locally (link R8 in Devices)"
+            "$shortName mode set to ${mode.displayName} locally (link $shortName in Devices)"
         }
         RadarAppState.publishR8CommandFeedback(
             R8CommandFeedback(
@@ -673,6 +799,13 @@ class UnidenTelemetryCoordinator(
             isWarning = !sent
         )
         return sent
+    }
+
+    fun sendDetectorCommand(command: DetectorCommand): Boolean {
+        return when (command) {
+            is DetectorCommand.SetSensitivityMode -> setManualSensitivityMode(command.mode)
+            else -> bleManager.sendDetectorCommand(command)
+        }
     }
 
     fun syncAutomationState() {

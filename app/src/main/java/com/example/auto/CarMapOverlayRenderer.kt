@@ -4,7 +4,10 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.DashPathEffect
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.overlays.ProximityRingStyle
@@ -28,8 +31,16 @@ import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Signature-gated OSMDroid map overlay helper shared between Android Auto [RadarNavScreen]
@@ -51,6 +62,8 @@ class CarMapOverlayRenderer {
     private var liveBreadcrumbTailPolyline: Polyline? = null
     private var deadReckoningPreviewPolyline: Polyline? = null
     private val routePolylines = mutableListOf<Polyline>()
+    private val readOnlyRouteOverlays: List<Overlay> = Collections.unmodifiableList(routePolylines)
+    private val breadcrumbOverlayScratch = ArrayList<Overlay>(16)
     private val cameraMarkers = mutableListOf<Marker>()
     private val aircraftMarkers = mutableListOf<Marker>()
     private var lastBreadcrumbSig: Int? = null
@@ -59,12 +72,78 @@ class CarMapOverlayRenderer {
     private var lastCameraSig: Int? = null
     private var lastAircraftSig: Int? = null
 
-    fun routeOverlayList(): List<Overlay> = routePolylines.toList()
+    // Reusable per-instance drawing primitives & scratch buffers for 60fps camera/location ticks
+    private val scratchPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val scratchPath = Path()
+    private val scratchRect = RectF()
+    private val scratchMatrix = Matrix()
 
-    fun breadcrumbOverlayList(): List<Overlay> = buildList(breadcrumbPolylines.size + 2) {
-        addAll(breadcrumbPolylines)
-        liveBreadcrumbTailPolyline?.let { add(it) }
-        deadReckoningPreviewPolyline?.let { add(it) }
+    private val liveTailStartGeo = GeoPoint(0.0, 0.0)
+    private val liveTailEndGeo = GeoPoint(0.0, 0.0)
+    private val liveTailPointsScratch = ArrayList<GeoPoint>(2).apply {
+        add(liveTailStartGeo)
+        add(liveTailEndGeo)
+    }
+    private var lastLiveTailAnchorLat: Double = Double.NaN
+    private var lastLiveTailAnchorLng: Double = Double.NaN
+    private var lastLiveTailAvatarLat: Double = Double.NaN
+    private var lastLiveTailAvatarLng: Double = Double.NaN
+    private var lastLiveTailTier: Int = -1
+    private var lastLiveTailDensity: Float = Float.NaN
+
+    // Resolved live-tail scratch outputs (avoids Pair/LatLngPoint/LiveBreadcrumbTail heap churn)
+    private var scratchLiveTailAnchorLat: Double = 0.0
+    private var scratchLiveTailAnchorLng: Double = 0.0
+    private var scratchLiveTailTier: Int = 1
+
+    private val deadReckoningGeoPool = ArrayList<GeoPoint>(64)
+    private val deadReckoningGeoScratch = ArrayList<GeoPoint>(64)
+    private var cachedDeadReckoningDashDensity: Float = Float.NaN
+    private var cachedDeadReckoningDashEffect: DashPathEffect? = null
+
+    private val visibleCamerasScratch = ArrayList<TrafficCamera>(60)
+    private val visibleCameraAlphasScratch = FloatArray(60)
+    private var lastCameraMapRef: WeakReference<MapView>? = null
+    private val cameraMarkerPool = HashMap<String, Marker>(64)
+    private var lastCameraIconScale: Float = Float.NaN
+    private var lastCameraIconDensity: Float = Float.NaN
+
+    private var lastAircraftMapRef: WeakReference<MapView>? = null
+    private val aircraftMarkerPool = HashMap<String, Marker>(32)
+
+    fun routeOverlayList(): List<Overlay> = readOnlyRouteOverlays
+
+    fun breadcrumbOverlayList(): List<Overlay> {
+        breadcrumbOverlayScratch.clear()
+        breadcrumbOverlayScratch.addAll(breadcrumbPolylines)
+        liveBreadcrumbTailPolyline?.let { breadcrumbOverlayScratch.add(it) }
+        deadReckoningPreviewPolyline?.let { breadcrumbOverlayScratch.add(it) }
+        return breadcrumbOverlayScratch
+    }
+
+    private fun acquireDeadReckoningDashEffect(density: Float): DashPathEffect {
+        val existing = cachedDeadReckoningDashEffect
+        if (existing != null && cachedDeadReckoningDashDensity == density) {
+            return existing
+        }
+        return DashPathEffect(floatArrayOf(10f * density, 7f * density), 0f).also {
+            cachedDeadReckoningDashDensity = density
+            cachedDeadReckoningDashEffect = it
+        }
+    }
+
+    private fun populateDeadReckoningGeoScratch(points: List<LatLngPoint>) {
+        deadReckoningGeoScratch.clear()
+        val count = points.size
+        while (deadReckoningGeoPool.size < count) {
+            deadReckoningGeoPool.add(GeoPoint(0.0, 0.0))
+        }
+        for (i in 0 until count) {
+            val src = points[i]
+            val geo = deadReckoningGeoPool[i]
+            geo.setCoords(src.lat, src.lng)
+            deadReckoningGeoScratch.add(geo)
+        }
     }
 
     fun renderBreadcrumbs7Day(
@@ -87,6 +166,7 @@ class CarMapOverlayRenderer {
             liveBreadcrumbTailPolyline?.let { tail ->
                 map.overlays.remove(tail)
                 liveBreadcrumbTailPolyline = null
+                lastLiveTailTier = -1
             }
         }
 
@@ -110,10 +190,17 @@ class CarMapOverlayRenderer {
             }.takeIf { it >= minInsertIndex }
             val insertIndex = beforeGeofencesOrRoutes ?: map.overlays.size.coerceAtLeast(minInsertIndex)
             var cursor = insertIndex
-            chains.forEach { chain ->
-                val (colorArgb, widthDp) = styleForBreadcrumbTripCount(chain.tier)
+            for (cIdx in 0 until chains.size) {
+                val chain = chains[cIdx]
+                val colorArgb = breadcrumbColorForTier(chain.tier)
+                val widthDp = breadcrumbWidthDpForTier(chain.tier)
+                val geoPoints = ArrayList<GeoPoint>(chain.points.size)
+                for (pIdx in 0 until chain.points.size) {
+                    val pt = chain.points[pIdx]
+                    geoPoints.add(GeoPoint(pt.lat, pt.lng))
+                }
                 val poly = Polyline(map).apply {
-                    setPoints(chain.points.map { GeoPoint(it.lat, it.lng) })
+                    setPoints(geoPoints)
                     outlinePaint.color = colorArgb
                     outlinePaint.strokeWidth = widthDp * density
                     outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -144,37 +231,66 @@ class CarMapOverlayRenderer {
         sessionAnchorPoint: LatLngPoint? = null,
         isDeadReckoningActive: Boolean = false
     ): Boolean {
-        val tail = if (showBreadcrumbs && !isDeadReckoningActive && liveAvatarPoint != null) {
-            computeLiveTailSegment(
+        val hasTail = if (showBreadcrumbs && !isDeadReckoningActive && liveAvatarPoint != null) {
+            resolveLiveTailIntoScratch(
                 liveAvatarPoint = liveAvatarPoint,
                 segments = segments,
                 activeRoutePoints = activeRoutePoints,
                 sessionAnchorPoint = sessionAnchorPoint
             )
         } else {
-            null
+            false
         }
 
-        if (tail == null) {
+        if (!hasTail || liveAvatarPoint == null) {
+            lastLiveTailTier = -1
             val existing = liveBreadcrumbTailPolyline ?: return false
             map.overlays.remove(existing)
             liveBreadcrumbTailPolyline = null
             return true
         }
 
-        val (colorArgb, widthDp) = styleForBreadcrumbTripCount(tail.tier)
-        val geoPoints = tail.points.map { GeoPoint(it.lat, it.lng) }
+        val anchorLat = scratchLiveTailAnchorLat
+        val anchorLng = scratchLiveTailAnchorLng
+        val avatarLat = liveAvatarPoint.lat
+        val avatarLng = liveAvatarPoint.lng
+        val tier = scratchLiveTailTier
         val existing = liveBreadcrumbTailPolyline
+
+        if (existing != null &&
+            lastLiveTailTier == tier &&
+            lastLiveTailDensity == density &&
+            lastLiveTailAnchorLat == anchorLat &&
+            lastLiveTailAnchorLng == anchorLng &&
+            lastLiveTailAvatarLat == avatarLat &&
+            lastLiveTailAvatarLng == avatarLng &&
+            map.overlays.contains(existing)
+        ) {
+            return false
+        }
+
+        lastLiveTailTier = tier
+        lastLiveTailDensity = density
+        lastLiveTailAnchorLat = anchorLat
+        lastLiveTailAnchorLng = anchorLng
+        lastLiveTailAvatarLat = avatarLat
+        lastLiveTailAvatarLng = avatarLng
+
+        val colorArgb = breadcrumbColorForTier(tier)
+        val widthDp = breadcrumbWidthDpForTier(tier)
+        liveTailStartGeo.setCoords(anchorLat, anchorLng)
+        liveTailEndGeo.setCoords(avatarLat, avatarLng)
+
         if (existing != null) {
-            existing.setPoints(geoPoints)
+            existing.setPoints(liveTailPointsScratch)
             existing.outlinePaint.color = colorArgb
             existing.outlinePaint.strokeWidth = widthDp * density
-            if (existing !in map.overlays) {
+            if (!map.overlays.contains(existing)) {
                 insertLiveTailOverlay(map, existing)
             }
         } else {
             val poly = Polyline(map).apply {
-                setPoints(geoPoints)
+                setPoints(liveTailPointsScratch)
                 outlinePaint.color = colorArgb
                 outlinePaint.strokeWidth = widthDp * density
                 outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -184,6 +300,94 @@ class CarMapOverlayRenderer {
             insertLiveTailOverlay(map, poly)
         }
         return true
+    }
+
+    private fun resolveLiveTailIntoScratch(
+        liveAvatarPoint: LatLngPoint,
+        segments: List<RenderedBreadcrumbSegment>,
+        activeRoutePoints: List<LatLngPoint>,
+        sessionAnchorPoint: LatLngPoint?
+    ): Boolean {
+        val hasActiveRoute = activeRoutePoints.size >= 2
+        val corridorMask = if (hasActiveRoute) {
+            if (RouteBreadcrumbRepository.distanceToPolylineMeters(liveAvatarPoint, activeRoutePoints) <= ACTIVE_ROUTE_BREADCRUMB_MASK_METERS) {
+                return false
+            }
+            val mask = getOrBuildActiveRouteCorridorCells(activeRoutePoints)
+            if (mask.isNotEmpty() && isPointInCellMask(liveAvatarPoint.lat, liveAvatarPoint.lng, mask)) {
+                return false
+            }
+            mask
+        } else {
+            null
+        }
+
+        val avatarLat = liveAvatarPoint.lat
+        val avatarLng = liveAvatarPoint.lng
+        var foundBestAnchor = false
+        var bestAnchorLat = 0.0
+        var bestAnchorLng = 0.0
+        var bestTier = 1
+        var bestDistMeters = CHAIN_CONNECT_MAX_METERS
+        var bestRecordedAtMs = Long.MIN_VALUE
+
+        for (i in 0 until segments.size) {
+            val seg = segments[i]
+            if (hasActiveRoute && isSegmentMaskedByActiveRoute(seg, activeRoutePoints, corridorMask, ACTIVE_ROUTE_BREADCRUMB_MASK_METERS)) {
+                continue
+            }
+            val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
+            val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
+            val candLat: Double
+            val candLng: Double
+            val candDist: Double
+            if (dStart <= dEnd) {
+                candLat = seg.startLat
+                candLng = seg.startLng
+                candDist = dStart
+            } else {
+                candLat = seg.endLat
+                candLng = seg.endLng
+                candDist = dEnd
+            }
+            if (candDist > CHAIN_CONNECT_MAX_METERS) continue
+
+            val isClearlyCloser = candDist + 8.0 < bestDistMeters
+            val isSimilarDistanceAndNewer = kotlin.math.abs(candDist - bestDistMeters) <= 8.0 &&
+                seg.lastRecordedAtMs > bestRecordedAtMs
+            if (!foundBestAnchor || isClearlyCloser || isSimilarDistanceAndNewer) {
+                foundBestAnchor = true
+                bestAnchorLat = candLat
+                bestAnchorLng = candLng
+                bestTier = breadcrumbTier(seg.tripCount)
+                bestDistMeters = candDist
+                bestRecordedAtMs = seg.lastRecordedAtMs
+            }
+        }
+
+        if (foundBestAnchor && bestDistMeters >= 0.5) {
+            scratchLiveTailAnchorLat = bestAnchorLat
+            scratchLiveTailAnchorLng = bestAnchorLng
+            scratchLiveTailTier = bestTier
+            return true
+        }
+
+        if (sessionAnchorPoint != null) {
+            if (hasActiveRoute &&
+                RouteBreadcrumbRepository.distanceToPolylineMeters(sessionAnchorPoint, activeRoutePoints) <= ACTIVE_ROUTE_BREADCRUMB_MASK_METERS
+            ) {
+                return false
+            }
+            val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
+            if (sessionDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
+                scratchLiveTailAnchorLat = sessionAnchorPoint.lat
+                scratchLiveTailAnchorLng = sessionAnchorPoint.lng
+                scratchLiveTailTier = 1
+                return true
+            }
+        }
+
+        return false
     }
 
     /**
@@ -203,14 +407,22 @@ class CarMapOverlayRenderer {
         } else {
             var hash = previewPoints.size
             val first = previewPoints.first()
+            val mid = previewPoints[previewPoints.size / 2]
             val last = previewPoints.last()
+            hash = 31 * hash + (density * 100f).roundToInt()
             hash = 31 * hash + (first.lat * 100000).toInt()
             hash = 31 * hash + (first.lng * 100000).toInt()
+            hash = 31 * hash + (mid.lat * 100000).toInt()
+            hash = 31 * hash + (mid.lng * 100000).toInt()
             hash = 31 * hash + (last.lat * 100000).toInt()
             hash = 31 * hash + (last.lng * 100000).toInt()
             hash
         }
-        if (lastDeadReckoningSig == nextSig) return false
+        if (lastDeadReckoningSig == nextSig) {
+            if (!shouldRender || (deadReckoningPreviewPolyline != null && map.overlays.contains(deadReckoningPreviewPolyline))) {
+                return false
+            }
+        }
         lastDeadReckoningSig = nextSig
 
         if (!shouldRender) {
@@ -220,20 +432,20 @@ class CarMapOverlayRenderer {
             return true
         }
 
-        val geoPoints = previewPoints.map { GeoPoint(it.lat, it.lng) }
-        val dashEffect = DashPathEffect(floatArrayOf(10f * density, 7f * density), 0f)
+        populateDeadReckoningGeoScratch(previewPoints)
+        val dashEffect = acquireDeadReckoningDashEffect(density)
         val existing = deadReckoningPreviewPolyline
         if (existing != null) {
-            existing.setPoints(geoPoints)
+            existing.setPoints(deadReckoningGeoScratch)
             existing.outlinePaint.color = DEAD_RECKONING_PREVIEW_COLOR_ARGB
             existing.outlinePaint.strokeWidth = DEAD_RECKONING_PREVIEW_WIDTH_DP * density
             existing.outlinePaint.pathEffect = dashEffect
-            if (existing !in map.overlays) {
+            if (!map.overlays.contains(existing)) {
                 insertLiveTailOverlay(map, existing)
             }
         } else {
             val poly = Polyline(map).apply {
-                setPoints(geoPoints)
+                setPoints(deadReckoningGeoScratch)
                 outlinePaint.color = DEAD_RECKONING_PREVIEW_COLOR_ARGB
                 outlinePaint.strokeWidth = DEAD_RECKONING_PREVIEW_WIDTH_DP * density
                 outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -287,7 +499,7 @@ class CarMapOverlayRenderer {
             }
             if (fullCasingPts.size >= 2) {
                 val casingPoly = Polyline(map).apply {
-                    setPoints(fullCasingPts.map { GeoPoint(it.lat, it.lng) })
+                    setPoints(toGeoPointsList(fullCasingPts))
                     outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
                     outlinePaint.strokeWidth = ACTIVE_ROUTE_CASING_WIDTH_PX
                     outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -296,12 +508,14 @@ class CarMapOverlayRenderer {
                 routePolylines.add(casingPoly)
                 map.overlays.add(casingPoly)
             }
-            threatSegments.forEach { seg ->
+            for (sIdx in 0 until threatSegments.size) {
+                val seg = threatSegments[sIdx]
                 val snappedSegPts = TomTomRoadSnapper.cleanPlannedRouteGeometry(seg.points)
                 if (snappedSegPts.size >= 2) {
+                    val segGeoPoints = toGeoPointsList(snappedSegPts)
                     if (fullCasingPts.size < 2) {
                         val segCasing = Polyline(map).apply {
-                            setPoints(snappedSegPts.map { GeoPoint(it.lat, it.lng) })
+                            setPoints(segGeoPoints)
                             outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
                             outlinePaint.strokeWidth = ACTIVE_ROUTE_CASING_WIDTH_PX
                             outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -312,7 +526,7 @@ class CarMapOverlayRenderer {
                     }
                     val colorArgb = colorForRiskTier(seg.riskTier)
                     val poly = Polyline(map).apply {
-                        setPoints(snappedSegPts.map { GeoPoint(it.lat, it.lng) })
+                        setPoints(segGeoPoints)
                         outlinePaint.color = colorArgb
                         outlinePaint.strokeWidth = ACTIVE_ROUTE_INNER_WIDTH_PX
                         outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -324,7 +538,7 @@ class CarMapOverlayRenderer {
             }
         } else if (routePoints.size >= 2) {
             val snappedRoutePts = TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
-            val geoPoints = snappedRoutePts.map { GeoPoint(it.lat, it.lng) }
+            val geoPoints = toGeoPointsList(snappedRoutePts)
             val casingPoly = Polyline(map).apply {
                 setPoints(geoPoints)
                 outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
@@ -347,6 +561,15 @@ class CarMapOverlayRenderer {
         return true
     }
 
+    private fun toGeoPointsList(points: List<LatLngPoint>): ArrayList<GeoPoint> {
+        val out = ArrayList<GeoPoint>(points.size)
+        for (i in 0 until points.size) {
+            val p = points[i]
+            out.add(GeoPoint(p.lat, p.lng))
+        }
+        return out
+    }
+
     fun renderTrafficCameras(
         map: MapView,
         cameras: List<TrafficCamera>,
@@ -360,54 +583,27 @@ class CarMapOverlayRenderer {
         activeRoutePoints: List<LatLngPoint> = emptyList()
     ): Boolean {
         val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
-        val visible = cameras.filter { cam ->
+        visibleCamerasScratch.clear()
+        var fadeHash = 1
+        for (i in 0 until cameras.size) {
+            val cam = cameras[i]
             val enabledForType = when (cam.type) {
                 TrafficCameraType.SPEED_CAMERA -> speedCamEnabled
                 TrafficCameraType.RED_LIGHT_CAMERA -> redLightCamEnabled
                 TrafficCameraType.COMBINED -> speedCamEnabled || redLightCamEnabled
             }
-            enabledForType && !WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                eventLat = cam.lat,
-                eventLng = cam.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = activeRoutePoints
-            )
-        }.take(60)
-        val fadeSteps = visible.map { cam ->
-            (WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = cam.lat,
-                eventLng = cam.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = activeRoutePoints
-            ) * 20f).roundToInt()
-        }
-        val nextSig = computeCameraSignature(
-            speedCamEnabled = speedCamEnabled,
-            redLightCamEnabled = redLightCamEnabled,
-            cameras = visible,
-            hazardIconScale = normalizedScale,
-            fadeSignature = fadeSteps.hashCode()
-        )
-        if (lastCameraSig == nextSig) return false
-        lastCameraSig = nextSig
-
-        if (cameraMarkers.isNotEmpty()) {
-            map.overlays.removeAll(cameraMarkers)
-            cameraMarkers.clear()
-        }
-
-        val sizeDp = WzSabreMarkerDrawables.recommendedCameraSizeDp(normalizedScale)
-        val sizePx = WzSabreMarkerDrawables.recommendedCameraSizePx(normalizedScale, density)
-        val ctx = map.context
-
-        visible.forEach { cam ->
-            val fill = when (cam.type) {
-                TrafficCameraType.SPEED_CAMERA -> Color.rgb(168, 85, 247) // Vivid Violet
-                TrafficCameraType.RED_LIGHT_CAMERA -> Color.rgb(239, 68, 68) // Crimson Red
-                TrafficCameraType.COMBINED -> Color.rgb(245, 158, 11) // Warm Amber
+            if (!enabledForType) continue
+            if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                    eventLat = cam.lat,
+                    eventLng = cam.lng,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = activeRoutePoints
+                )
+            ) {
+                continue
             }
+            val idx = visibleCamerasScratch.size
             val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                 eventLat = cam.lat,
                 eventLng = cam.lng,
@@ -415,19 +611,93 @@ class CarMapOverlayRenderer {
                 carHeadingDeg = carHeadingDeg,
                 routePoints = activeRoutePoints
             )
-            if (fadeAlpha <= 0.01f) return@forEach
-            val limitPart = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
-            val roadPart = cam.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-            val marker = Marker(map).apply {
-                position = GeoPoint(cam.lat, cam.lng)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            visibleCamerasScratch.add(cam)
+            visibleCameraAlphasScratch[idx] = fadeAlpha
+            fadeHash = 31 * fadeHash + (fadeAlpha * 20f).roundToInt()
+            if (visibleCamerasScratch.size >= 60) break
+        }
+        val nextSig = computeCameraSignature(
+            speedCamEnabled = speedCamEnabled,
+            redLightCamEnabled = redLightCamEnabled,
+            cameras = visibleCamerasScratch,
+            hazardIconScale = normalizedScale,
+            fadeSignature = fadeHash
+        )
+        if (lastCameraSig == nextSig) return false
+        lastCameraSig = nextSig
+
+        if (lastCameraMapRef?.get() !== map) {
+            cameraMarkerPool.clear()
+            lastCameraMapRef = WeakReference(map)
+        }
+
+        val sizeDp = WzSabreMarkerDrawables.recommendedCameraSizeDp(normalizedScale)
+        val sizePx = WzSabreMarkerDrawables.recommendedCameraSizePx(normalizedScale, density)
+        val iconStyleChanged = lastCameraIconScale != normalizedScale || lastCameraIconDensity != density
+        lastCameraIconScale = normalizedScale
+        lastCameraIconDensity = density
+        val ctx = map.context
+
+        // Fast path: if the exact same markers are already attached, update alpha/position in-place
+        var canUpdateInPlace = true
+        var activeCount = 0
+        for (i in 0 until visibleCamerasScratch.size) {
+            if (visibleCameraAlphasScratch[i] > 0.01f) activeCount++
+        }
+        if (cameraMarkers.size != activeCount) {
+            canUpdateInPlace = false
+        } else {
+            var markerIdx = 0
+            for (i in 0 until visibleCamerasScratch.size) {
+                if (visibleCameraAlphasScratch[i] <= 0.01f) continue
+                val cam = visibleCamerasScratch[i]
+                val pooled = cameraMarkerPool[cam.id]
+                if (pooled == null || cameraMarkers[markerIdx] !== pooled || !map.overlays.contains(pooled)) {
+                    canUpdateInPlace = false
+                    break
+                }
+                markerIdx++
+            }
+        }
+
+        if (!canUpdateInPlace && cameraMarkers.isNotEmpty()) {
+            map.overlays.removeAll(cameraMarkers)
+            cameraMarkers.clear()
+        }
+
+        var markerCursor = 0
+        for (i in 0 until visibleCamerasScratch.size) {
+            val fadeAlpha = visibleCameraAlphasScratch[i]
+            if (fadeAlpha <= 0.01f) continue
+            val cam = visibleCamerasScratch[i]
+            val existingMarker = cameraMarkerPool[cam.id]
+            val marker = existingMarker ?: Marker(map).also { created ->
+                created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                 // Upright viewport lock regardless of heading-up map rotation (iconRotate = 0f)
-                isFlat = false
-                rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                alpha = fadeAlpha
-                title = cam.type.label
-                snippet = "${cam.source}$limitPart$roadPart"
-                icon = if (ctx != null) {
+                created.isFlat = false
+                created.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                cameraMarkerPool[cam.id] = created
+            }
+            val pos = marker.position
+            if (pos == null || pos.latitude != cam.lat || pos.longitude != cam.lng) {
+                if (pos != null) {
+                    pos.setCoords(cam.lat, cam.lng)
+                } else {
+                    marker.position = GeoPoint(cam.lat, cam.lng)
+                }
+            }
+            marker.alpha = fadeAlpha
+            if (existingMarker == null || marker.relatedObject !== cam.type || iconStyleChanged) {
+                val fill = when (cam.type) {
+                    TrafficCameraType.SPEED_CAMERA -> Color.rgb(168, 85, 247) // Vivid Violet
+                    TrafficCameraType.RED_LIGHT_CAMERA -> Color.rgb(239, 68, 68) // Crimson Red
+                    TrafficCameraType.COMBINED -> Color.rgb(245, 158, 11) // Warm Amber
+                }
+                val limitPart = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
+                val roadPart = cam.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                marker.title = cam.type.label
+                marker.snippet = "${cam.source}$limitPart$roadPart"
+                marker.icon = if (ctx != null) {
                     WzSabreMarkerDrawables.createCameraMarkerDrawable(
                         context = ctx,
                         cameraType = cam.type,
@@ -437,9 +707,23 @@ class CarMapOverlayRenderer {
                 } else {
                     circleIconFactory(fill, WzSabreMarkerDrawables.OUTER_CONTRAST_HALO_COLOR_ARGB, sizePx)
                 }
+                marker.relatedObject = cam.type
             }
-            cameraMarkers.add(marker)
-            map.overlays.add(marker)
+            if (!canUpdateInPlace) {
+                cameraMarkers.add(marker)
+                map.overlays.add(marker)
+            } else {
+                markerCursor++
+            }
+        }
+        if (cameraMarkerPool.size > 160) {
+            cameraMarkerPool.clear()
+            var k = 0
+            for (j in 0 until visibleCamerasScratch.size) {
+                if (visibleCameraAlphasScratch[j] > 0.01f && k < cameraMarkers.size) {
+                    cameraMarkerPool[visibleCamerasScratch[j].id] = cameraMarkers[k++]
+                }
+            }
         }
         return true
     }
@@ -454,41 +738,59 @@ class CarMapOverlayRenderer {
         if (lastAircraftSig == nextSig) return false
         lastAircraftSig = nextSig
 
+        if (lastAircraftMapRef?.get() !== map) {
+            aircraftMarkerPool.clear()
+            lastAircraftMapRef = WeakReference(map)
+        }
+
         if (aircraftMarkers.isNotEmpty()) {
             map.overlays.removeAll(aircraftMarkers)
             aircraftMarkers.clear()
         }
 
         if (showAircraft) {
-            targets.forEach { target ->
-                val fill = when {
-                    target.orbitDetected -> Color.rgb(255, 59, 92)
-                    target.isLikelyLawEnforcementOrbit -> Color.rgb(255, 184, 0)
-                    else -> Color.rgb(0, 229, 255)
+            for (i in 0 until targets.size) {
+                val target = targets[i]
+                val styleCode = (if (target.orbitDetected) 2 else 0) or
+                    (if (target.isLikelyLawEnforcementOrbit) 1 else 0)
+                val existingMarker = aircraftMarkerPool[target.icao24]
+                val marker = existingMarker ?: Marker(map).also { created ->
+                    created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    aircraftMarkerPool[target.icao24] = created
                 }
-                val stroke = if (target.orbitDetected) Color.rgb(255, 214, 102) else Color.WHITE
-                val reasonSuffix = target.lawEnforcementMatchReason?.let { " • $it" }.orEmpty()
-                val turnSuffix = if (target.orbitDetected) " • Orbit ${target.cumulativeTurnDeg.toInt()}°" else ""
-                val marker = Marker(map).apply {
-                    position = GeoPoint(target.lat, target.lng)
-                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    title = if (target.isLikelyLawEnforcementOrbit) {
+                val pos = marker.position
+                if (pos == null) {
+                    marker.position = GeoPoint(target.lat, target.lng)
+                } else if (pos.latitude != target.lat || pos.longitude != target.lng) {
+                    pos.setCoords(target.lat, target.lng)
+                }
+                marker.rotation = -target.headingDeg.toFloat()
+                if (existingMarker == null || (marker.relatedObject as? Int) != styleCode) {
+                    val fill = when {
+                        target.orbitDetected -> Color.rgb(255, 59, 92)
+                        target.isLikelyLawEnforcementOrbit -> Color.rgb(255, 184, 0)
+                        else -> Color.rgb(0, 229, 255)
+                    }
+                    val stroke = if (target.orbitDetected) Color.rgb(255, 214, 102) else Color.WHITE
+                    marker.title = if (target.isLikelyLawEnforcementOrbit) {
                         "✈ ${target.callsign} (LE)"
                     } else {
                         "✈ ${target.callsign}"
                     }
-                    snippet = String.format(
-                        Locale.US,
-                        "%d ft • %d kt • %s%s%s",
-                        target.altitudeFeet,
-                        target.speedKnots,
-                        target.feedSource,
-                        reasonSuffix,
-                        turnSuffix
-                    )
-                    rotation = -target.headingDeg.toFloat()
-                    icon = circleIconFactory(fill, stroke, if (target.isLikelyLawEnforcementOrbit) 24 else 18)
+                    marker.icon = circleIconFactory(fill, stroke, if (target.isLikelyLawEnforcementOrbit) 24 else 18)
+                    marker.relatedObject = styleCode
                 }
+                val reasonSuffix = target.lawEnforcementMatchReason?.let { " • $it" }.orEmpty()
+                val turnSuffix = if (target.orbitDetected) " • Orbit ${target.cumulativeTurnDeg.toInt()}°" else ""
+                marker.snippet = String.format(
+                    Locale.US,
+                    "%d ft • %d kt • %s%s%s",
+                    target.altitudeFeet,
+                    target.speedKnots,
+                    target.feedSource,
+                    reasonSuffix,
+                    turnSuffix
+                )
                 aircraftMarkers.add(marker)
                 map.overlays.add(marker)
             }
@@ -501,13 +803,35 @@ class CarMapOverlayRenderer {
         liveBreadcrumbTailPolyline = null
         deadReckoningPreviewPolyline = null
         routePolylines.clear()
+        breadcrumbOverlayScratch.clear()
         cameraMarkers.clear()
         aircraftMarkers.clear()
+        cameraMarkerPool.clear()
+        aircraftMarkerPool.clear()
+        lastCameraMapRef = null
+        lastAircraftMapRef = null
+        lastCameraIconScale = Float.NaN
+        lastCameraIconDensity = Float.NaN
+        deadReckoningGeoScratch.clear()
+        deadReckoningGeoPool.clear()
+        cachedDeadReckoningDashEffect = null
+        cachedDeadReckoningDashDensity = Float.NaN
+        visibleCamerasScratch.clear()
+        lastLiveTailTier = -1
+        lastLiveTailDensity = Float.NaN
+        lastLiveTailAnchorLat = Double.NaN
+        lastLiveTailAnchorLng = Double.NaN
+        lastLiveTailAvatarLat = Double.NaN
+        lastLiveTailAvatarLng = Double.NaN
         lastBreadcrumbSig = null
         lastDeadReckoningSig = null
         lastRouteSig = null
         lastCameraSig = null
         lastAircraftSig = null
+        scratchPaint.reset()
+        scratchPath.rewind()
+        scratchRect.setEmpty()
+        scratchMatrix.reset()
     }
 
     data class BatchedBreadcrumbChain(
@@ -612,13 +936,88 @@ class CarMapOverlayRenderer {
             return targetAlpha
         }
 
+        private val heatmapBitmapPaintField: Field? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            runCatching {
+                HeatmapOsmdroidOverlay::class.java.getDeclaredField("bitmapPaint").apply {
+                    isAccessible = true
+                }
+            }.getOrNull()
+        }
+
+        private class LayerOrderScratch {
+            val breadcrumbSet: MutableSet<Overlay> = Collections.newSetFromMap(IdentityHashMap())
+            val geofenceSet: MutableSet<Overlay> = Collections.newSetFromMap(IdentityHashMap())
+            val trafficPolySet: MutableSet<Overlay> = Collections.newSetFromMap(IdentityHashMap())
+            val routeSet: MutableSet<Overlay> = Collections.newSetFromMap(IdentityHashMap())
+            val pillSet: MutableSet<Overlay> = Collections.newSetFromMap(IdentityHashMap())
+            val tier0Labels = ArrayList<Overlay>(2)
+            val tier1Weather = ArrayList<Overlay>(1)
+            val tier2TrafficTiles = ArrayList<Overlay>(2)
+            val tier3Heatmaps = ArrayList<Overlay>(2)
+            val tier4Breadcrumbs = ArrayList<Overlay>(16)
+            val tier5GeofenceRings = ArrayList<Overlay>(16)
+            val tier6TrafficPolylines = ArrayList<Overlay>(16)
+            val tier7ActiveRoutes = ArrayList<Overlay>(8)
+            val tier8MarkersAndHazards = ArrayList<Overlay>(64)
+            val tier9ZoneBadges = ArrayList<Overlay>(1)
+            val tier10Vehicle = ArrayList<Overlay>(1)
+            val tier11RoutePills = ArrayList<Overlay>(8)
+            val ordered = ArrayList<Overlay>(128)
+            val trafficPolylinesScratch = ArrayList<Polyline>(16)
+
+            fun clear() {
+                breadcrumbSet.clear()
+                geofenceSet.clear()
+                trafficPolySet.clear()
+                routeSet.clear()
+                pillSet.clear()
+                tier0Labels.clear()
+                tier1Weather.clear()
+                tier2TrafficTiles.clear()
+                tier3Heatmaps.clear()
+                tier4Breadcrumbs.clear()
+                tier5GeofenceRings.clear()
+                tier6TrafficPolylines.clear()
+                tier7ActiveRoutes.clear()
+                tier8MarkersAndHazards.clear()
+                tier9ZoneBadges.clear()
+                tier10Vehicle.clear()
+                tier11RoutePills.clear()
+                ordered.clear()
+                trafficPolylinesScratch.clear()
+            }
+        }
+
+        private val layerOrderScratchLocal = ThreadLocal.withInitial { LayerOrderScratch() }
+
+        private class CorridorMaskCacheEntry(
+            val routeSignature: Long,
+            val routeSize: Int,
+            val cells: HashSet<Long>
+        )
+
+        @Volatile
+        private var cachedCorridorMask: CorridorMaskCacheEntry? = null
+
+        private fun haversineMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+            val dLat = Math.toRadians(lat2 - lat1)
+            val dLng = Math.toRadians(lng2 - lng1)
+            val sinHalfLat = sin(dLat * 0.5)
+            val sinHalfLng = sin(dLng * 0.5)
+            val h = sinHalfLat * sinHalfLat +
+                cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sinHalfLng * sinHalfLng
+            return 2.0 * 6_371_000.0 * atan2(sqrt(h), sqrt((1.0 - h).coerceAtLeast(0.0)))
+        }
+
         private fun setHeatmapOverlayAlpha(overlay: HeatmapOsmdroidOverlay?, alpha: Int) {
             if (overlay == null) return
             val clamped = alpha.coerceIn(64, 255)
+            val field = heatmapBitmapPaintField ?: return
             runCatching {
-                val field = HeatmapOsmdroidOverlay::class.java.getDeclaredField("bitmapPaint")
-                field.isAccessible = true
-                (field.get(overlay) as? Paint)?.alpha = clamped
+                val paint = field.get(overlay) as? Paint
+                if (paint != null && paint.alpha != clamped) {
+                    paint.alpha = clamped
+                }
             }
         }
 
@@ -683,6 +1082,20 @@ class CarMapOverlayRenderer {
             else -> 1
         }
 
+        fun breadcrumbColorForTier(tripCount: Int): Int = when {
+            tripCount >= 4 -> Color.argb(164, 198, 148, 76)
+            tripCount == 3 -> Color.argb(148, 110, 174, 178)
+            tripCount == 2 -> Color.argb(132, 96, 158, 194)
+            else -> Color.argb(115, 100, 149, 188)
+        }
+
+        fun breadcrumbWidthDpForTier(tripCount: Int): Float = when {
+            tripCount >= 4 -> 4.1f
+            tripCount == 3 -> 3.3f
+            tripCount == 2 -> 2.6f
+            else -> 1.9f
+        }
+
         /**
          * Returns `(colorArgb, strokeWidthDp)` for a 7-day breadcrumb corridor based on repeat trips.
          * Restyled from bright coral-orange to a thinner, semi-transparent muted slate-blue base ramp
@@ -692,12 +1105,8 @@ class CarMapOverlayRenderer {
          * - 3x passes: Semi-transparent muted seafoam-slate (`3.3dp`)
          * - 4x+ passes: Semi-transparent muted warm amber (`4.1dp`)
          */
-        fun styleForBreadcrumbTripCount(tripCount: Int): Pair<Int, Float> = when {
-            tripCount >= 4 -> Color.argb(164, 198, 148, 76) to 4.1f
-            tripCount == 3 -> Color.argb(148, 110, 174, 178) to 3.3f
-            tripCount == 2 -> Color.argb(132, 96, 158, 194) to 2.6f
-            else -> Color.argb(115, 100, 149, 188) to 1.9f
-        }
+        fun styleForBreadcrumbTripCount(tripCount: Int): Pair<Int, Float> =
+            breadcrumbColorForTier(tripCount) to breadcrumbWidthDpForTier(tripCount)
 
         /**
          * Masks and suppresses breadcrumb segments within [maskRadiusMeters] (`20m` default) of the
@@ -710,25 +1119,39 @@ class CarMapOverlayRenderer {
             maskRadiusMeters: Double = ACTIVE_ROUTE_BREADCRUMB_MASK_METERS
         ): List<RenderedBreadcrumbSegment> {
             if (activeRoutePoints.size < 2 || segments.isEmpty()) return segments
-            val corridorMask = buildActiveRouteCorridorCells(activeRoutePoints)
-            return segments.filterNot { seg ->
-                if (RouteBreadcrumbRepository.isSegmentWithinRouteCorridor(
-                        segment = seg,
-                        activeRoutePoints = activeRoutePoints,
-                        maskRadiusMeters = maskRadiusMeters
-                    )
-                ) {
-                    true
-                } else if (corridorMask.isNotEmpty()) {
-                    val midLat = (seg.startLat + seg.endLat) * 0.5
-                    val midLng = (seg.startLng + seg.endLng) * 0.5
-                    isPointInCellMask(seg.startLat, seg.startLng, corridorMask) ||
-                        isPointInCellMask(midLat, midLng, corridorMask) ||
-                        isPointInCellMask(seg.endLat, seg.endLng, corridorMask)
-                } else {
-                    false
+            val corridorMask = getOrBuildActiveRouteCorridorCells(activeRoutePoints)
+            val result = ArrayList<RenderedBreadcrumbSegment>(segments.size)
+            for (i in 0 until segments.size) {
+                val seg = segments[i]
+                if (!isSegmentMaskedByActiveRoute(seg, activeRoutePoints, corridorMask, maskRadiusMeters)) {
+                    result.add(seg)
                 }
             }
+            return result
+        }
+
+        private fun isSegmentMaskedByActiveRoute(
+            seg: RenderedBreadcrumbSegment,
+            activeRoutePoints: List<LatLngPoint>,
+            corridorMask: HashSet<Long>?,
+            maskRadiusMeters: Double
+        ): Boolean {
+            if (RouteBreadcrumbRepository.isSegmentWithinRouteCorridor(
+                    segment = seg,
+                    activeRoutePoints = activeRoutePoints,
+                    maskRadiusMeters = maskRadiusMeters
+                )
+            ) {
+                return true
+            }
+            if (corridorMask != null && corridorMask.isNotEmpty()) {
+                val midLat = (seg.startLat + seg.endLat) * 0.5
+                val midLng = (seg.startLng + seg.endLng) * 0.5
+                return isPointInCellMask(seg.startLat, seg.startLng, corridorMask) ||
+                    isPointInCellMask(midLat, midLng, corridorMask) ||
+                    isPointInCellMask(seg.endLat, seg.endLng, corridorMask)
+            }
+            return false
         }
 
         private data class ChainSegmentMatch(
@@ -936,55 +1359,77 @@ class CarMapOverlayRenderer {
             activeRoutePoints: List<LatLngPoint> = emptyList(),
             sessionAnchorPoint: LatLngPoint? = null
         ): LiveBreadcrumbTail? {
-            if (activeRoutePoints.size >= 2) {
+            val hasActiveRoute = activeRoutePoints.size >= 2
+            val corridorMask = if (hasActiveRoute) {
                 if (RouteBreadcrumbRepository.distanceToPolylineMeters(liveAvatarPoint, activeRoutePoints) <= ACTIVE_ROUTE_BREADCRUMB_MASK_METERS) {
                     return null
                 }
-                val corridorMask = buildActiveRouteCorridorCells(activeRoutePoints)
-                if (corridorMask.isNotEmpty() && isPointInCellMask(liveAvatarPoint.lat, liveAvatarPoint.lng, corridorMask)) {
+                val mask = getOrBuildActiveRouteCorridorCells(activeRoutePoints)
+                if (mask.isNotEmpty() && isPointInCellMask(liveAvatarPoint.lat, liveAvatarPoint.lng, mask)) {
                     return null
                 }
+                mask
+            } else {
+                null
             }
 
-            val visibleSegments = filterBreadcrumbsOutsideActiveRoute(segments, activeRoutePoints)
-            var bestAnchor: LatLngPoint? = null
+            val avatarLat = liveAvatarPoint.lat
+            val avatarLng = liveAvatarPoint.lng
+            var foundBestAnchor = false
+            var bestAnchorLat = 0.0
+            var bestAnchorLng = 0.0
             var bestTier = 1
             var bestDistMeters = CHAIN_CONNECT_MAX_METERS
             var bestRecordedAtMs = Long.MIN_VALUE
 
-            for (seg in visibleSegments) {
-                val sPt = LatLngPoint(seg.startLat, seg.startLng)
-                val ePt = LatLngPoint(seg.endLat, seg.endLng)
-                val dStart = AheadFilter.haversineMeters(liveAvatarPoint, sPt)
-                val dEnd = AheadFilter.haversineMeters(liveAvatarPoint, ePt)
-                val (candPt, candDist) = if (dStart <= dEnd) sPt to dStart else ePt to dEnd
+            for (i in 0 until segments.size) {
+                val seg = segments[i]
+                if (hasActiveRoute && isSegmentMaskedByActiveRoute(seg, activeRoutePoints, corridorMask, ACTIVE_ROUTE_BREADCRUMB_MASK_METERS)) {
+                    continue
+                }
+                val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
+                val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
+                val candLat: Double
+                val candLng: Double
+                val candDist: Double
+                if (dStart <= dEnd) {
+                    candLat = seg.startLat
+                    candLng = seg.startLng
+                    candDist = dStart
+                } else {
+                    candLat = seg.endLat
+                    candLng = seg.endLng
+                    candDist = dEnd
+                }
                 if (candDist > CHAIN_CONNECT_MAX_METERS) continue
 
                 val isClearlyCloser = candDist + 8.0 < bestDistMeters
                 val isSimilarDistanceAndNewer = kotlin.math.abs(candDist - bestDistMeters) <= 8.0 &&
                     seg.lastRecordedAtMs > bestRecordedAtMs
-                if (bestAnchor == null || isClearlyCloser || isSimilarDistanceAndNewer) {
-                    bestAnchor = candPt
+                if (!foundBestAnchor || isClearlyCloser || isSimilarDistanceAndNewer) {
+                    foundBestAnchor = true
+                    bestAnchorLat = candLat
+                    bestAnchorLng = candLng
                     bestTier = breadcrumbTier(seg.tripCount)
                     bestDistMeters = candDist
                     bestRecordedAtMs = seg.lastRecordedAtMs
                 }
             }
 
-            if (bestAnchor != null && bestDistMeters >= 0.5) {
+            if (foundBestAnchor && bestDistMeters >= 0.5) {
                 return LiveBreadcrumbTail(
                     tier = bestTier,
-                    points = listOf(bestAnchor, liveAvatarPoint)
+                    points = listOf(LatLngPoint(bestAnchorLat, bestAnchorLng), liveAvatarPoint)
                 )
             }
 
             if (sessionAnchorPoint != null) {
-                if (activeRoutePoints.size >= 2 &&
+                if (hasActiveRoute &&
                     RouteBreadcrumbRepository.distanceToPolylineMeters(sessionAnchorPoint, activeRoutePoints) <= ACTIVE_ROUTE_BREADCRUMB_MASK_METERS
                 ) {
                     return null
                 }
-                val sessionDist = AheadFilter.haversineMeters(liveAvatarPoint, sessionAnchorPoint)
+                val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
                 if (sessionDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
                     return LiveBreadcrumbTail(
                         tier = 1,
@@ -994,6 +1439,27 @@ class CarMapOverlayRenderer {
             }
 
             return null
+        }
+
+        private fun computeCorridorRouteSignature(routePoints: List<LatLngPoint>): Long {
+            var hash = routePoints.size.toLong()
+            for (i in 0 until routePoints.size) {
+                val p = routePoints[i]
+                hash = 31L * hash + p.lat.toRawBits()
+                hash = 31L * hash + p.lng.toRawBits()
+            }
+            return hash
+        }
+
+        private fun getOrBuildActiveRouteCorridorCells(routePoints: List<LatLngPoint>): HashSet<Long> {
+            val sig = computeCorridorRouteSignature(routePoints)
+            val cached = cachedCorridorMask
+            if (cached != null && cached.routeSignature == sig && cached.routeSize == routePoints.size) {
+                return cached.cells
+            }
+            val built = buildActiveRouteCorridorCells(routePoints)
+            cachedCorridorMask = CorridorMaskCacheEntry(sig, routePoints.size, built)
+            return built
         }
 
         private fun buildActiveRouteCorridorCells(routePoints: List<LatLngPoint>): HashSet<Long> {
@@ -1076,7 +1542,8 @@ class CarMapOverlayRenderer {
             hash = 31 * hash + (hazardIconScale * 100f).roundToInt()
             hash = 31 * hash + fadeSignature
             hash = 31 * hash + cameras.size
-            cameras.forEach { cam ->
+            for (i in 0 until cameras.size) {
+                val cam = cameras[i]
                 hash = 31 * hash + cam.id.hashCode()
                 hash = 31 * hash + cam.type.ordinal
             }
@@ -1097,7 +1564,8 @@ class CarMapOverlayRenderer {
                 hash = 31 * hash + (last.lng * 10000).toInt()
             }
             hash = 31 * hash + threatSegments.size
-            threatSegments.forEach { seg ->
+            for (i in 0 until threatSegments.size) {
+                val seg = threatSegments[i]
                 hash = 31 * hash + seg.riskTier.ordinal
                 hash = 31 * hash + seg.points.size
             }
@@ -1110,7 +1578,8 @@ class CarMapOverlayRenderer {
         ): Int {
             if (!showAircraft) return -1
             var hash = targets.size
-            targets.forEach { t ->
+            for (i in 0 until targets.size) {
+                val t = targets[i]
                 hash = 31 * hash + t.icao24.hashCode()
                 hash = 31 * hash + (t.lat * 1000).toInt()
                 hash = 31 * hash + (t.lng * 1000).toInt()
@@ -1154,110 +1623,143 @@ class CarMapOverlayRenderer {
                 sabreHeatmapOverlay = sabreHeatmapOverlay,
                 isNavigating = isActiveNavigation
             )
-            applyActiveNavigationTrafficContrast(
-                trafficTileOverlay = trafficTileOverlay,
-                incidentsTileOverlay = incidentsTileOverlay,
-                nonRouteTrafficPolylines = trafficPolylineOverlays.filterIsInstance<Polyline>(),
-                isNavigating = isActiveNavigation
-            )
-            if (overlays.size <= 1) return
 
-            val breadcrumbSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
-            breadcrumbOverlays.forEach { breadcrumbSet.add(it) }
-            val geofenceSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
-            geofenceOverlays.forEach { geofenceSet.add(it) }
-            val trafficPolySet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
-            trafficPolylineOverlays.forEach { trafficPolySet.add(it) }
-            val routeSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
-            routeOverlays.forEach { routeSet.add(it) }
-            val pillSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Overlay, Boolean>())
-            routeOverviewPillMarkers.forEach { pillSet.add(it) }
-
-            val tier0Labels = ArrayList<Overlay>(2)
-            val tier1Weather = ArrayList<Overlay>(1)
-            val tier2TrafficTiles = ArrayList<Overlay>(2)
-            val tier3Heatmaps = ArrayList<Overlay>(2)
-            val tier4Breadcrumbs = ArrayList<Overlay>()
-            val tier5GeofenceRings = ArrayList<Overlay>()
-            val tier6TrafficPolylines = ArrayList<Overlay>()
-            val tier7ActiveRoutes = ArrayList<Overlay>()
-            val tier8MarkersAndHazards = ArrayList<Overlay>()
-            val tier9ZoneBadges = ArrayList<Overlay>(1)
-            val tier10Vehicle = ArrayList<Overlay>(1)
-            val tier11RoutePills = ArrayList<Overlay>()
-
-            for (i in overlays.indices) {
-                val ov = overlays[i]
-                when {
-                    ov === vectorLabelOverlay || ov === labelTileOverlay -> tier0Labels.add(ov)
-                    ov === weatherTileOverlay -> tier1Weather.add(ov)
-                    ov === trafficTileOverlay || ov === incidentsTileOverlay -> tier2TrafficTiles.add(ov)
-                    ov === rfHeatmapOverlay || ov === sabreHeatmapOverlay || ov is HeatmapOsmdroidOverlay -> tier3Heatmaps.add(ov)
-                    ov in pillSet -> tier11RoutePills.add(ov)
-                    ov === vehicleMarker -> tier10Vehicle.add(ov)
-                    ov === zoneBadgeOverlay -> tier9ZoneBadges.add(ov)
-                    ov in routeSet -> tier7ActiveRoutes.add(ov)
-                    ov in trafficPolySet -> tier6TrafficPolylines.add(ov)
-                    ov in geofenceSet || ov is Polygon -> {
-                        if (ov is Polygon && ov.fillPaint.alpha != 0) {
-                            ov.fillPaint.color = Color.TRANSPARENT
-                            ov.fillPaint.alpha = 0
-                        }
-                        tier5GeofenceRings.add(ov)
+            val scratch = layerOrderScratchLocal.get()!!
+            scratch.clear()
+            try {
+                if (trafficPolylineOverlays.isNotEmpty()) {
+                    for (ov in trafficPolylineOverlays) {
+                        if (ov is Polyline) scratch.trafficPolylinesScratch.add(ov)
                     }
-                    ov in breadcrumbSet || ov is Polyline -> tier4Breadcrumbs.add(ov)
-                    else -> tier8MarkersAndHazards.add(ov)
                 }
-            }
+                applyActiveNavigationTrafficContrast(
+                    trafficTileOverlay = trafficTileOverlay,
+                    incidentsTileOverlay = incidentsTileOverlay,
+                    nonRouteTrafficPolylines = scratch.trafficPolylinesScratch,
+                    isNavigating = isActiveNavigation
+                )
+                if (overlays.size <= 1) return
 
-            // Guarantee deterministic internal order within pinned tiers
-            if (tier0Labels.size == 2 && vectorLabelOverlay != null && tier0Labels[0] !== vectorLabelOverlay) {
-                tier0Labels.reverse()
-            }
-            if (tier2TrafficTiles.size == 2 && trafficTileOverlay != null && tier2TrafficTiles[0] !== trafficTileOverlay) {
-                tier2TrafficTiles.reverse()
-            }
-            if (tier3Heatmaps.size > 1) {
-                tier3Heatmaps.sortBy { ov ->
+                scratch.breadcrumbSet.addAll(breadcrumbOverlays)
+                scratch.geofenceSet.addAll(geofenceOverlays)
+                scratch.trafficPolySet.addAll(trafficPolylineOverlays)
+                scratch.routeSet.addAll(routeOverlays)
+                scratch.pillSet.addAll(routeOverviewPillMarkers)
+
+                val breadcrumbSet = scratch.breadcrumbSet
+                val geofenceSet = scratch.geofenceSet
+                val trafficPolySet = scratch.trafficPolySet
+                val routeSet = scratch.routeSet
+                val pillSet = scratch.pillSet
+
+                val tier0Labels = scratch.tier0Labels
+                val tier1Weather = scratch.tier1Weather
+                val tier2TrafficTiles = scratch.tier2TrafficTiles
+                val tier3Heatmaps = scratch.tier3Heatmaps
+                val tier4Breadcrumbs = scratch.tier4Breadcrumbs
+                val tier5GeofenceRings = scratch.tier5GeofenceRings
+                val tier6TrafficPolylines = scratch.tier6TrafficPolylines
+                val tier7ActiveRoutes = scratch.tier7ActiveRoutes
+                val tier8MarkersAndHazards = scratch.tier8MarkersAndHazards
+                val tier9ZoneBadges = scratch.tier9ZoneBadges
+                val tier10Vehicle = scratch.tier10Vehicle
+                val tier11RoutePills = scratch.tier11RoutePills
+
+                for (i in 0 until overlays.size) {
+                    val ov = overlays[i]
                     when {
-                        ov === rfHeatmapOverlay -> 0
-                        ov === sabreHeatmapOverlay -> 1
-                        ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_RADAR_RF -> 0
-                        ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_SABRE_TRAP -> 1
-                        else -> 2
+                        ov === vectorLabelOverlay || ov === labelTileOverlay -> tier0Labels.add(ov)
+                        ov === weatherTileOverlay -> tier1Weather.add(ov)
+                        ov === trafficTileOverlay || ov === incidentsTileOverlay -> tier2TrafficTiles.add(ov)
+                        ov === rfHeatmapOverlay || ov === sabreHeatmapOverlay || ov is HeatmapOsmdroidOverlay -> tier3Heatmaps.add(ov)
+                        ov in pillSet -> tier11RoutePills.add(ov)
+                        ov === vehicleMarker -> tier10Vehicle.add(ov)
+                        ov === zoneBadgeOverlay -> tier9ZoneBadges.add(ov)
+                        ov in routeSet -> tier7ActiveRoutes.add(ov)
+                        ov in trafficPolySet -> tier6TrafficPolylines.add(ov)
+                        ov in geofenceSet || ov is Polygon -> {
+                            if (ov is Polygon && ov.fillPaint.alpha != 0) {
+                                ov.fillPaint.color = Color.TRANSPARENT
+                                ov.fillPaint.alpha = 0
+                            }
+                            tier5GeofenceRings.add(ov)
+                        }
+                        ov in breadcrumbSet || ov is Polyline -> tier4Breadcrumbs.add(ov)
+                        else -> tier8MarkersAndHazards.add(ov)
                     }
                 }
-            }
 
-            val ordered = ArrayList<Overlay>(overlays.size).apply {
-                addAll(tier0Labels)
-                addAll(tier1Weather)
-                addAll(tier2TrafficTiles)
-                addAll(tier3Heatmaps)
-                addAll(tier4Breadcrumbs)
-                addAll(tier5GeofenceRings)
-                addAll(tier6TrafficPolylines)
-                addAll(tier7ActiveRoutes)
-                addAll(tier8MarkersAndHazards)
-                addAll(tier9ZoneBadges)
-                addAll(tier10Vehicle)
-                addAll(tier11RoutePills)
-            }
-
-            // Skip mutating OSMDroid's list when already strictly ordered
-            var identical = ordered.size == overlays.size
-            if (identical) {
-                for (i in ordered.indices) {
-                    if (ordered[i] !== overlays[i]) {
-                        identical = false
-                        break
+                // Guarantee deterministic internal order within pinned tiers
+                if (tier0Labels.size == 2 && vectorLabelOverlay != null && tier0Labels[0] !== vectorLabelOverlay) {
+                    tier0Labels.reverse()
+                }
+                if (tier2TrafficTiles.size == 2 && trafficTileOverlay != null && tier2TrafficTiles[0] !== trafficTileOverlay) {
+                    tier2TrafficTiles.reverse()
+                }
+                if (tier3Heatmaps.size == 2) {
+                    val r0 = heatmapRank(tier3Heatmaps[0], rfHeatmapOverlay, sabreHeatmapOverlay)
+                    val r1 = heatmapRank(tier3Heatmaps[1], rfHeatmapOverlay, sabreHeatmapOverlay)
+                    if (r0 > r1) {
+                        val tmp = tier3Heatmaps[0]
+                        tier3Heatmaps[0] = tier3Heatmaps[1]
+                        tier3Heatmaps[1] = tmp
+                    }
+                } else if (tier3Heatmaps.size > 2) {
+                    for (i in 1 until tier3Heatmaps.size) {
+                        val keyOv = tier3Heatmaps[i]
+                        val keyRank = heatmapRank(keyOv, rfHeatmapOverlay, sabreHeatmapOverlay)
+                        var j = i - 1
+                        while (j >= 0 && heatmapRank(tier3Heatmaps[j], rfHeatmapOverlay, sabreHeatmapOverlay) > keyRank) {
+                            tier3Heatmaps[j + 1] = tier3Heatmaps[j]
+                            j--
+                        }
+                        tier3Heatmaps[j + 1] = keyOv
                     }
                 }
+
+                val ordered = scratch.ordered
+                ordered.addAll(tier0Labels)
+                ordered.addAll(tier1Weather)
+                ordered.addAll(tier2TrafficTiles)
+                ordered.addAll(tier3Heatmaps)
+                ordered.addAll(tier4Breadcrumbs)
+                ordered.addAll(tier5GeofenceRings)
+                ordered.addAll(tier6TrafficPolylines)
+                ordered.addAll(tier7ActiveRoutes)
+                ordered.addAll(tier8MarkersAndHazards)
+                ordered.addAll(tier9ZoneBadges)
+                ordered.addAll(tier10Vehicle)
+                ordered.addAll(tier11RoutePills)
+
+                // Skip mutating OSMDroid's list when already strictly ordered
+                var identical = ordered.size == overlays.size
+                if (identical) {
+                    for (i in 0 until ordered.size) {
+                        if (ordered[i] !== overlays[i]) {
+                            identical = false
+                            break
+                        }
+                    }
+                }
+                if (!identical) {
+                    overlays.clear()
+                    overlays.addAll(ordered)
+                }
+            } finally {
+                scratch.clear()
             }
-            if (!identical) {
-                overlays.clear()
-                overlays.addAll(ordered)
-            }
+        }
+
+        private fun heatmapRank(
+            ov: Overlay,
+            rfHeatmapOverlay: HeatmapOsmdroidOverlay?,
+            sabreHeatmapOverlay: HeatmapOsmdroidOverlay?
+        ): Int = when {
+            ov === rfHeatmapOverlay -> 0
+            ov === sabreHeatmapOverlay -> 1
+            ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_RADAR_RF -> 0
+            ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_SABRE_TRAP -> 1
+            else -> 2
         }
     }
 }

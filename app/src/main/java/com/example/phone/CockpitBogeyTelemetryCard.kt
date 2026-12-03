@@ -61,10 +61,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.auto.RadarBandMeterRenderer
+import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.BsmManufacturer
+import com.example.state.DetectorCapabilities
 import com.example.state.DetectorSessionMode
 import com.example.state.R8TelemetryRecord
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
@@ -81,7 +85,7 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 /**
- * Live passenger co-pilot telemetry card consolidating Uniden R8 receiver controls,
+ * Live passenger co-pilot telemetry card consolidating radar receiver controls,
  * band segmentation, dynamic BSM filter status, last-hit summary, and real-time
  * multi-bogey frequency/arrow/meter/status rows.
  */
@@ -102,21 +106,47 @@ internal fun ActiveBandBogeyTelemetryCard(
     onOpenDevices: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     detectorSessionMode: DetectorSessionMode = DetectorSessionMode.STANDALONE_GPS,
+    detectorCapabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+    normalizedBogeys: List<Bogey> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
-    val hasLiveThreat = trackedBogeys.any { it.status == BogeyTelemetryStatus.LIVE_THREAT }
-    val hasLaserThreat = trackedBogeys.any {
+    val supportsArrows = detectorCapabilities.supportsArrows
+    val modelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+    val shortName = detectorCapabilities.shortName.ifBlank { "DET" }
+
+    val prioritySortedBogeys = remember(trackedBogeys, normalizedBogeys, supportsArrows) {
+        val sorted = RadarBandMeterRenderer.sortBogeysByPriority(trackedBogeys)
+        sorted.map { bogey ->
+            val bogeyMhz = Bogey.normalizeGhzToMhz(bogey.frequencyGhz)
+            val matchingNorm = normalizedBogeys.firstOrNull { norm ->
+                norm.band == bogey.band && (
+                    norm.id == bogey.key ||
+                        (norm.frequencyMhz != null && bogeyMhz != null &&
+                            kotlin.math.abs(norm.frequencyMhz - bogeyMhz) <= 2)
+                    )
+            }
+            val normalizedFreqGhz = matchingNorm?.frequencyMhz?.let { Bogey.mhzToGhz(it) } ?: bogey.frequencyGhz
+            val effectiveDir = if (supportsArrows) bogey.direction else RadarDirection.UNKNOWN
+            bogey.copy(
+                frequencyGhz = normalizedFreqGhz,
+                direction = effectiveDir
+            )
+        }
+    }
+
+    val hasLiveThreat = prioritySortedBogeys.any { it.status == BogeyTelemetryStatus.LIVE_THREAT }
+    val hasLaserThreat = prioritySortedBogeys.any {
         it.status == BogeyTelemetryStatus.LIVE_THREAT && it.band == RadarBand.LASER
     }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(trackedBogeys.isNotEmpty(), lastHitRecord != null) {
-        while (trackedBogeys.isNotEmpty() || lastHitRecord != null) {
-            delay(if (trackedBogeys.isNotEmpty()) 1_500L else 10_000L)
+    LaunchedEffect(prioritySortedBogeys.isNotEmpty(), lastHitRecord != null) {
+        while (prioritySortedBogeys.isNotEmpty() || lastHitRecord != null) {
+            delay(if (prioritySortedBogeys.isNotEmpty()) 1_500L else 10_000L)
             nowMs = System.currentTimeMillis()
-            if (trackedBogeys.isNotEmpty()) {
+            if (prioritySortedBogeys.isNotEmpty()) {
                 onPruneStaleBogeys()
             }
         }
@@ -125,7 +155,7 @@ internal fun ActiveBandBogeyTelemetryCard(
     val targetAccent = when {
         hasLaserThreat -> tc.dangerAccent
         hasLiveThreat -> tc.warningAccent
-        trackedBogeys.isNotEmpty() -> tc.accent
+        prioritySortedBogeys.isNotEmpty() -> tc.accent
         isConnected -> tc.successAccent
         else -> tc.textMuted
     }
@@ -186,20 +216,20 @@ internal fun ActiveBandBogeyTelemetryCard(
                         )
                         val receiverStatus = when (connectionState) {
                             is UnidenConnectionState.Connected ->
-                                "Uniden R8 • ${if (isMuted) "Muted" else "Armed"}"
+                                "$modelName • ${if (isMuted) "Muted" else "Armed"}"
                             is UnidenConnectionState.Connecting ->
-                                "Uniden R8 • Connecting…"
+                                "$modelName • Connecting…"
                             is UnidenConnectionState.PairingRequired ->
-                                "Uniden R8 • Pairing Required"
+                                "$modelName • Pairing Required"
                             is UnidenConnectionState.Scanning ->
-                                "Uniden R8 • Scanning…"
+                                "$modelName • Scanning…"
                             is UnidenConnectionState.Error ->
-                                "Uniden R8 • ${connectionState.message}"
+                                "$modelName • ${connectionState.message}"
                             UnidenConnectionState.Disconnected ->
                                 if (detectorSessionMode == DetectorSessionMode.STANDALONE_GPS) {
                                     "No Detector • GPS Only"
                                 } else {
-                                    "Uniden R8 • Standby"
+                                    "RADAR • Standby"
                                 }
                         }
                         Text(
@@ -213,8 +243,8 @@ internal fun ActiveBandBogeyTelemetryCard(
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 val headerBadge = when {
-                    trackedBogeys.isNotEmpty() ->
-                        if (trackedBogeys.size == 1) "1 BOGEY" else "${trackedBogeys.size} BOGEYS"
+                    prioritySortedBogeys.isNotEmpty() ->
+                        if (prioritySortedBogeys.size == 1) "1 BOGEY" else "${prioritySortedBogeys.size} BOGEYS"
                     isConnected && isMuted -> "MUTED"
                     isConnected -> "CLEAR"
                     connectionState is UnidenConnectionState.Scanning -> "SCANNING"
@@ -223,7 +253,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                 }
                 val (badgeBg, badgeFg) = when {
                     hasLiveThreat -> tc.dangerBg to tc.onDanger
-                    trackedBogeys.isNotEmpty() -> tc.accentContainer to tc.onAccentContainer
+                    prioritySortedBogeys.isNotEmpty() -> tc.accentContainer to tc.onAccentContainer
                     isConnected && isMuted -> tc.warningBg to tc.onWarning
                     isConnected -> tc.successBg to tc.onSuccess
                     else -> tc.cardElevated to tc.textSecondary
@@ -235,7 +265,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                 )
             }
 
-            // Consolidated Uniden R8 quick controls row (no truncation, >= 48dp touch targets)
+            // Consolidated detector quick controls row (no truncation, >= 48dp touch targets)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -245,6 +275,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                     UnidenSensitivityMode.AUTO -> UnidenSensitivityMode.HIGHWAY
                     UnidenSensitivityMode.HIGHWAY -> UnidenSensitivityMode.CITY
                     UnidenSensitivityMode.CITY -> UnidenSensitivityMode.AUTO
+                    UnidenSensitivityMode.ADVANCED -> UnidenSensitivityMode.AUTO
                 }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -262,7 +293,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "R8 ${automationState.activeMode.shortCode}",
+                            text = "${if (isConnected) shortName else "RADAR"} ${automationState.activeMode.shortCode}",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
@@ -316,7 +347,7 @@ internal fun ActiveBandBogeyTelemetryCard(
             HorizontalDivider(thickness = 1.dp, color = tc.divider)
 
             AnimatedContent(
-                targetState = trackedBogeys.isNotEmpty(),
+                targetState = prioritySortedBogeys.isNotEmpty(),
                 label = "bogeyTelemetryBodyTransition"
             ) { hasActiveBogeys ->
                 if (hasActiveBogeys) {
@@ -324,9 +355,10 @@ internal fun ActiveBandBogeyTelemetryCard(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.testTag("cockpit_active_bogeys_list")
                     ) {
-                        trackedBogeys.forEach { bogey ->
+                        prioritySortedBogeys.forEach { bogey ->
                             TrackedBogeyRow(
                                 bogey = bogey,
+                                supportsArrows = supportsArrows,
                                 activeMuteRemainingSec = if (bogey.status == BogeyTelemetryStatus.LIVE_THREAT) {
                                     activeMuteRemainingSec
                                 } else {
@@ -340,6 +372,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                 } else {
                     ClearTelemetryStandbyPanel(
                         isConnected = isConnected,
+                        supportsArrows = supportsArrows,
                         settings = settings,
                         automationState = automationState,
                         currentSpeedMph = currentSpeedMph,
@@ -355,6 +388,7 @@ internal fun ActiveBandBogeyTelemetryCard(
 @Composable
 private fun ClearTelemetryStandbyPanel(
     isConnected: Boolean,
+    supportsArrows: Boolean,
     settings: RadarHudSettings,
     automationState: UnidenAutomationState,
     currentSpeedMph: Double,
@@ -547,8 +581,13 @@ private fun ClearTelemetryStandbyPanel(
                             ageSec < 3600 -> "${ageSec / 60}m ago"
                             else -> "${ageSec / 3600}h ago"
                         }
+                        val dirSegment = if (supportsArrows && hit.direction != RadarDirection.UNKNOWN) {
+                            " • ${hit.direction.displayName}"
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = "${hit.band.displayName} $freqText • ${hit.direction.displayName} • ${hit.signalBars}/${hit.maxBars} • $ageLabel",
+                            text = "${hit.band.displayName} $freqText$dirSegment • ${hit.signalBars}/${hit.maxBars} • $ageLabel",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelMedium,
                             color = tc.textPrimary,
@@ -571,6 +610,7 @@ private fun ClearTelemetryStandbyPanel(
 @Composable
 private fun TrackedBogeyRow(
     bogey: TrackedBogey,
+    supportsArrows: Boolean,
     activeMuteRemainingSec: Int,
     onTapBogey: () -> Unit,
     onLockoutActive: () -> Unit
@@ -658,7 +698,7 @@ private fun TrackedBogeyRow(
                 )
             }
 
-            // Middle row: Front/Side/Rear direction arrow + signal bar readout + optional I/O or Lock Out
+            // Middle row: Front/Side/Rear direction arrow (when supportsArrows) + signal bar readout + optional I/O or Lock Out
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -669,7 +709,9 @@ private fun TrackedBogeyRow(
                     horizontalSpacing = 6.dp,
                     verticalSpacing = 6.dp
                 ) {
-                    BogeyDirectionPill(direction = bogey.direction, accent = rowAccent)
+                    if (supportsArrows && bogey.direction != RadarDirection.UNKNOWN) {
+                        BogeyDirectionPill(direction = bogey.direction, accent = rowAccent)
+                    }
                     Text(
                         text = "${bogey.signalBars}/${bogey.maxBars} BARS",
                         fontFamily = MonoFontFamily,

@@ -50,7 +50,6 @@ import com.example.auto.MapThemeResolver
 import com.example.overlays.MachEHeadlightController
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.AppThemeMode
-import com.example.state.ClusterTbtMode
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
 import com.example.state.MachEHeadlightMode
@@ -646,62 +645,6 @@ internal fun SettingsAppearanceCard(
                 onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
                 testTag = "settings_toggle_breadcrumbs_7day"
             )
-
-            if (uiPolicy.showGranularNavigationSliders) {
-                HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-                // Smart Hybrid Gated TBT Thresholds (Highway mi + Surface ft)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Navigation,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.smart_hybrid_tbt_thresholds_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.accent
-                    )
-                }
-                SliderSettingRow(
-                    title = stringResource(R.string.tbt_highway_advance_title),
-                    value = settings.tbtHighwayAdvanceMiles.coerceIn(0.5f, 3.0f),
-                    valueRange = 0.5f..3.0f,
-                    steps = 9,
-                    valueFormatter = { raw ->
-                        val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
-                        if (snapped % 0.5f == 0f) {
-                            String.format(Locale.US, "%.1f mi", snapped)
-                        } else {
-                            String.format(Locale.US, "%.2f mi", snapped)
-                        }
-                    },
-                    onValueCommitted = { raw ->
-                        val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.5f, 3.0f)
-                        onSaveSettings(settings.copy(tbtHighwayAdvanceMiles = snapped))
-                    },
-                    testTag = "slider_tbt_highway_advance"
-                )
-                SliderSettingRow(
-                    title = stringResource(R.string.tbt_surface_advance_title),
-                    value = settings.tbtSurfaceAdvanceFeet.coerceIn(300, 1500).toFloat(),
-                    valueRange = 300f..1500f,
-                    steps = 23,
-                    valueFormatter = { raw ->
-                        val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
-                        "$snapped ft"
-                    },
-                    onValueCommitted = { raw ->
-                        val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(300, 1500)
-                        onSaveSettings(settings.copy(tbtSurfaceAdvanceFeet = snapped))
-                    },
-                    testTag = "slider_tbt_surface_advance"
-                )
-            }
         }
     }
 }
@@ -741,7 +684,7 @@ internal fun SettingsMapStyleSection(
 
     CollapsibleSectionCard(
         title = "TomTom Map Style & Overlays",
-        subtitle = "Active: ${normalizedMapTheme.shortLabel} (${if (resolvedMap.isDark) "Night" else "Day"}) • Cluster: ${settings.clusterTbtMode.shortLabel}",
+        subtitle = "Active: ${normalizedMapTheme.shortLabel} (${if (resolvedMap.isDark) "Night" else "Day"}) • Cluster: Full-Trip",
         icon = Icons.Default.Layers,
         badgeText = normalizedMapTheme.shortLabel,
         testTag = "section_map_style"
@@ -872,60 +815,6 @@ internal fun SettingsMapStyleSection(
                 color = colors.textSecondary
             )
         }
-
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-        // Instrument Cluster (Dashboard) Turn-by-Turn Mode
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Navigation,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = stringResource(R.string.cluster_tbt_section_title),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accent
-                )
-            }
-            SolidStatusBadge(
-                text = settings.clusterTbtMode.shortLabel,
-                containerColor = colors.accentContainer,
-                contentColor = colors.onAccentContainer
-            )
-        }
-        FlowWrapRow(
-            horizontalSpacing = 8.dp,
-            verticalSpacing = 6.dp
-        ) {
-            ClusterTbtMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = settings.clusterTbtMode == mode,
-                    onClick = { viewModel.saveSettings(settings.copy(clusterTbtMode = mode)) },
-                    label = { Text(mode.label) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("cluster_tbt_mode_${mode.name.lowercase()}")
-                )
-            }
-        }
-        Text(
-            text = stringResource(R.string.cluster_tbt_gated_desc),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary
-        )
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 

@@ -6,20 +6,28 @@ import com.example.db.AutoMuteZoneEntity
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.sabre.AheadFilter
 import com.example.service.VoiceAlertPolicy
+import com.example.state.Bogey
+import com.example.state.DetectorCapabilities
 import com.example.state.GeoLockoutRule
 import com.example.state.LatLngPoint
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
 import com.example.state.StandaloneLockoutCue
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * Highway Radar-style GPS + Frequency Auto-Lockout and Speed-Based Quiet Ride evaluator.
  * - Never auto-locks Ka, Laser, MRCD, or POP alerts (safety invariant).
  * - Automatically learns stationary K / X false-alert rules after 3 consistent passes
- *   within ~120 m & +-0.008 GHz.
+ *   within ~120 m & +-5 MHz (+-0.005 GHz).
+ * - When `DetectorCapabilities.supportsArrows == false` (`R4/R4w`) or `bogey.direction == UNKNOWN`,
+ *   falls back cleanly to omnidirectional radius matching (`360°` azimuth) instead of requiring a
+ *   directional heading cone match.
  * - Evaluates whether an alert should be audio-suppressed by a lockout or low-speed threshold.
  */
 object LockoutEngine {
@@ -27,6 +35,8 @@ object LockoutEngine {
     const val MIN_AUTO_LEARN_PASSES = 2
     const val DEFAULT_AUTO_LEARN_PASSES = 3
     const val MAX_AUTO_LEARN_PASSES = 8
+    const val DEFAULT_FREQ_TOLERANCE_MHZ: Int = 5
+    const val DEFAULT_FREQ_TOLERANCE_GHZ: Double = 0.005
     private const val CANDIDATE_RADIUS_METERS = 120.0
     private const val PASSED_CENTER_DEADZONE_METERS = 35.0
     private const val PASSED_BEARING_CUTOFF_DEG = 110.0
@@ -39,7 +49,8 @@ object LockoutEngine {
         val bearingDeg: Double?,
         val roadName: String,
         var passCount: Int,
-        var lastPassMs: Long
+        var lastPassMs: Long,
+        val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz)
     )
 
     data class AudioSuppressionDecision(
@@ -53,7 +64,7 @@ object LockoutEngine {
     }
 
     fun isEligibleForGeofenceMute(band: RadarBand): Boolean {
-        return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD
+        return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD || band == RadarBand.GATSO
     }
 
     /**
@@ -61,7 +72,11 @@ object LockoutEngine {
      * is currently active for the vehicle's position ([carLat], [carLng]) and directional
      * [vehicleHeadingDeg].
      *
-     * Strictly rejects:
+     * When [omnidirectionalFallback] is true (e.g., `DetectorCapabilities.supportsArrows == false`
+     * on Uniden R4/R4w or `bogey.direction == UNKNOWN`), directional heading cone and passed-bearing
+     * checks are bypassed in favor of `360°` omnidirectional radius matching (`dist <= safeRadius`).
+     *
+     * Otherwise strictly rejects:
      * 1. Positions outside [radiusMeters].
      * 2. Opposite-direction or cross-street approaches outside the directional heading cone when
      *    the lockout has a recorded [zoneBearingDeg].
@@ -76,7 +91,8 @@ object LockoutEngine {
         zoneLng: Double,
         radiusMeters: Double,
         zoneBearingDeg: Double?,
-        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+        omnidirectionalFallback: Boolean = false
     ): Boolean {
         if (!carLat.isFinite() || !carLng.isFinite() || !zoneLat.isFinite() || !zoneLng.isFinite()) {
             return false
@@ -86,6 +102,10 @@ object LockoutEngine {
         val zonePt = LatLngPoint(zoneLat, zoneLng)
         val dist = AheadFilter.haversineMeters(carPt, zonePt)
         if (!dist.isFinite() || dist > safeRadius) return false
+
+        if (omnidirectionalFallback) {
+            return true
+        }
 
         val cleanVehicleHeading = vehicleHeadingDeg?.takeIf { it.isFinite() }
         val cleanZoneBearing = zoneBearingDeg?.takeIf { it.isFinite() }
@@ -206,12 +226,33 @@ object LockoutEngine {
     }
 
     fun evaluateSuppression(
+        bogey: Bogey,
+        location: Location?,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        settings: RadarHudSettings,
+        lockouts: List<GeoLockoutRule>,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+    ): AudioSuppressionDecision {
+        return evaluateSuppression(
+            alert = bogey.toUnidenAlert(),
+            location = location,
+            speedMph = speedMph,
+            speedLimitMph = speedLimitMph,
+            settings = settings,
+            lockouts = lockouts,
+            capabilities = capabilities
+        )
+    }
+
+    fun evaluateSuppression(
         alert: UnidenAlert,
         location: Location?,
         speedMph: Double,
         speedLimitMph: Int?,
         settings: RadarHudSettings,
-        lockouts: List<GeoLockoutRule>
+        lockouts: List<GeoLockoutRule>,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): AudioSuppressionDecision {
         // Ka, Laser, and POP are NEVER suppressed by lockouts or low-speed quiet ride
         if (!isEligibleForGeofenceMute(alert.band)) {
@@ -219,12 +260,17 @@ object LockoutEngine {
         }
 
         val matched = if (settings.autoLockoutsEnabled && location != null) {
-            findMatchingLockout(alert, location, lockouts)
+            findMatchingLockout(alert, location, lockouts, capabilities)
         } else {
             null
         }
         if (matched != null) {
-            val dirSuffix = if (matched.bearingDeg != null) " • Directional" else ""
+            val omniFallback = !capabilities.supportsArrows || alert.direction == RadarDirection.UNKNOWN
+            val dirSuffix = when {
+                omniFallback -> " • 360° Omni"
+                matched.bearingDeg != null -> " • Directional"
+                else -> ""
+            }
             return AudioSuppressionDecision(
                 shouldMuteAudio = true,
                 matchedLockout = matched,
@@ -232,7 +278,7 @@ object LockoutEngine {
             )
         }
 
-        // Low-speed quiet ride applies ONLY to K/X (never globally mutes MRCD)
+        // Low-speed quiet ride applies ONLY to K/X (never globally mutes MRCD/Gatso)
         if (!isEligibleForAutoLockout(alert.band)) {
             return AudioSuppressionDecision(shouldMuteAudio = false)
         }
@@ -261,12 +307,53 @@ object LockoutEngine {
     }
 
     fun findMatchingLockout(
+        bogey: Bogey,
+        location: Location,
+        lockouts: List<GeoLockoutRule>,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+    ): GeoLockoutRule? {
+        if (bogey.isJunked || !isEligibleForGeofenceMute(bogey.band)) return null
+        val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        val omniFallback = !capabilities.supportsArrows || bogey.direction == RadarDirection.UNKNOWN
+
+        return lockouts.firstOrNull { rule ->
+            if (!rule.enabled || rule.band != bogey.band) return@firstOrNull false
+            if (!isLockoutActiveForVehiclePositionAndHeading(
+                    carLat = location.latitude,
+                    carLng = location.longitude,
+                    vehicleHeadingDeg = bearing,
+                    zoneLat = rule.lat,
+                    zoneLng = rule.lng,
+                    radiusMeters = rule.radiusMeters,
+                    zoneBearingDeg = rule.bearingDeg,
+                    headingToleranceDeg = rule.headingToleranceDeg,
+                    omnidirectionalFallback = omniFallback
+                )
+            ) {
+                return@firstOrNull false
+            }
+            val ruleFreqMhz = rule.frequencyMhz ?: Bogey.normalizeGhzToMhz(rule.frequencyGhz)
+            val bogeyFreqMhz = bogey.frequencyMhz
+            if (ruleFreqMhz != null && bogeyFreqMhz != null) {
+                val tolMhz = (rule.frequencyToleranceGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
+                if (!RadarSignalIntelligence.frequenciesMatchMhz(ruleFreqMhz, bogeyFreqMhz, tolMhz)) {
+                    return@firstOrNull false
+                }
+            }
+            true
+        }
+    }
+
+    fun findMatchingLockout(
         alert: UnidenAlert,
         location: Location,
-        lockouts: List<GeoLockoutRule>
+        lockouts: List<GeoLockoutRule>,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): GeoLockoutRule? {
-        if (!isEligibleForGeofenceMute(alert.band)) return null
+        if (alert.isJunked || !isEligibleForGeofenceMute(alert.band)) return null
         val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        val omniFallback = !capabilities.supportsArrows || alert.direction == RadarDirection.UNKNOWN
+        val alertFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
 
         return lockouts.firstOrNull { rule ->
             if (!rule.enabled || rule.band != alert.band) return@firstOrNull false
@@ -278,18 +365,57 @@ object LockoutEngine {
                     zoneLng = rule.lng,
                     radiusMeters = rule.radiusMeters,
                     zoneBearingDeg = rule.bearingDeg,
-                    headingToleranceDeg = rule.headingToleranceDeg
+                    headingToleranceDeg = rule.headingToleranceDeg,
+                    omnidirectionalFallback = omniFallback
                 )
             ) {
                 return@firstOrNull false
             }
-            if (rule.frequencyGhz != null && alert.frequencyGhz != null &&
+            val ruleFreqMhz = rule.frequencyMhz ?: Bogey.normalizeGhzToMhz(rule.frequencyGhz)
+            if (ruleFreqMhz != null && alertFreqMhz != null) {
+                val tolMhz = (rule.frequencyToleranceGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
+                if (!RadarSignalIntelligence.frequenciesMatchMhz(ruleFreqMhz, alertFreqMhz, tolMhz)) {
+                    return@firstOrNull false
+                }
+            } else if (rule.frequencyGhz != null && alert.frequencyGhz != null &&
                 !RadarSignalIntelligence.frequenciesMatch(rule.frequencyGhz, alert.frequencyGhz, rule.frequencyToleranceGhz)
             ) {
                 return@firstOrNull false
             }
             true
         }
+    }
+
+    fun recordCandidatePass(
+        candidates: MutableList<LockoutCandidate>,
+        lat: Double,
+        lng: Double,
+        bogey: Bogey,
+        bearingDeg: Double?,
+        roadName: String,
+        sabreCorroborated: Boolean,
+        existingRules: List<GeoLockoutRule>,
+        requiredPassCount: Int = DEFAULT_AUTO_LEARN_PASSES,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        nowMs: Long = System.currentTimeMillis()
+    ): GeoLockoutRule? {
+        if (bogey.isJunked) return null
+        return recordCandidatePass(
+            candidates = candidates,
+            lat = lat,
+            lng = lng,
+            band = bogey.band,
+            frequencyGhz = bogey.frequencyGhz,
+            bearingDeg = if (!capabilities.supportsArrows || bogey.direction == RadarDirection.UNKNOWN) null else bearingDeg,
+            roadName = roadName,
+            sabreCorroborated = sabreCorroborated,
+            existingRules = existingRules,
+            requiredPassCount = requiredPassCount,
+            nowMs = nowMs,
+            frequencyMhz = bogey.frequencyMhz,
+            isJunked = bogey.isJunked,
+            capabilities = capabilities
+        )
     }
 
     /**
@@ -308,28 +434,37 @@ object LockoutEngine {
         sabreCorroborated: Boolean,
         existingRules: List<GeoLockoutRule>,
         requiredPassCount: Int = DEFAULT_AUTO_LEARN_PASSES,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
+        isJunked: Boolean = false,
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): GeoLockoutRule? {
-        if (!isEligibleForAutoLockout(band) || sabreCorroborated) return null
+        if (isJunked || !isEligibleForAutoLockout(band) || sabreCorroborated) return null
         val pt = LatLngPoint(lat, lng)
+        val omniFallback = !capabilities.supportsArrows
+        val effectiveFreqMhz = frequencyMhz ?: Bogey.normalizeGhzToMhz(frequencyGhz)
+        val effectiveFreqGhz = frequencyGhz ?: Bogey.mhzToGhz(effectiveFreqMhz)
 
-        // Skip if already covered by an existing rule in the same direction
+        // Skip if already covered by an existing rule in the same direction (or omnidirectionally on arrowless detectors)
         val alreadyExists = existingRules.any { r ->
+            val rFreqMhz = r.frequencyMhz ?: Bogey.normalizeGhzToMhz(r.frequencyGhz)
+            val rTolMhz = (r.frequencyToleranceGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
             r.band == band &&
                 AheadFilter.haversineMeters(pt, LatLngPoint(r.lat, r.lng)) <= r.radiusMeters &&
-                (r.frequencyGhz == null || frequencyGhz == null ||
-                    RadarSignalIntelligence.frequenciesMatch(r.frequencyGhz, frequencyGhz, r.frequencyToleranceGhz)) &&
-                (r.bearingDeg == null || bearingDeg == null ||
+                (rFreqMhz == null || effectiveFreqMhz == null ||
+                    RadarSignalIntelligence.frequenciesMatchMhz(rFreqMhz, effectiveFreqMhz, rTolMhz)) &&
+                (omniFallback || r.bearingDeg == null || bearingDeg == null ||
                     AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(r.bearingDeg, bearingDeg) <= r.headingToleranceDeg.coerceIn(15.0, 90.0))
         }
         if (alreadyExists) return null
 
         val match = candidates.firstOrNull { c ->
+            val cFreqMhz = c.frequencyMhz ?: Bogey.normalizeGhzToMhz(c.frequencyGhz)
             c.band == band &&
                 AheadFilter.haversineMeters(pt, LatLngPoint(c.lat, c.lng)) <= CANDIDATE_RADIUS_METERS &&
-                (c.frequencyGhz == null || frequencyGhz == null ||
-                    RadarSignalIntelligence.frequenciesMatch(c.frequencyGhz, frequencyGhz, 0.008)) &&
-                (c.bearingDeg == null || bearingDeg == null ||
+                (cFreqMhz == null || effectiveFreqMhz == null ||
+                    RadarSignalIntelligence.frequenciesMatchMhz(cFreqMhz, effectiveFreqMhz, DEFAULT_FREQ_TOLERANCE_MHZ)) &&
+                (omniFallback || c.bearingDeg == null || bearingDeg == null ||
                     AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(c.bearingDeg, bearingDeg) <= AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG)
         }
 
@@ -339,11 +474,12 @@ object LockoutEngine {
                     lat = lat,
                     lng = lng,
                     band = band,
-                    frequencyGhz = frequencyGhz,
-                    bearingDeg = bearingDeg,
+                    frequencyGhz = effectiveFreqGhz,
+                    bearingDeg = if (omniFallback) null else bearingDeg,
                     roadName = roadName,
                     passCount = 1,
-                    lastPassMs = nowMs
+                    lastPassMs = nowMs,
+                    frequencyMhz = effectiveFreqMhz
                 )
             )
             return null
@@ -356,7 +492,7 @@ object LockoutEngine {
         }
 
         val targetPasses = requiredPassCount.coerceIn(MIN_AUTO_LEARN_PASSES, MAX_AUTO_LEARN_PASSES)
-        val resolvedBearing = bearingDeg ?: match.bearingDeg
+        val resolvedBearing = if (omniFallback) null else (bearingDeg ?: match.bearingDeg)
         if (match.passCount >= targetPasses) {
             candidates.remove(match)
             return GeoLockoutRule(
@@ -365,15 +501,17 @@ object LockoutEngine {
                 lng = match.lng,
                 radiusMeters = CANDIDATE_RADIUS_METERS,
                 band = band,
-                frequencyGhz = frequencyGhz,
+                frequencyGhz = effectiveFreqGhz,
+                frequencyToleranceGhz = DEFAULT_FREQ_TOLERANCE_GHZ,
                 bearingDeg = resolvedBearing,
                 headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
-                matchHeading = resolvedBearing != null,
+                matchHeading = !omniFallback && resolvedBearing != null,
                 roadName = roadName,
                 isAutoLearned = true,
                 passCount = match.passCount,
                 enabled = true,
-                createdAtMs = nowMs
+                createdAtMs = nowMs,
+                frequencyMhz = effectiveFreqMhz
             )
         }
         return null

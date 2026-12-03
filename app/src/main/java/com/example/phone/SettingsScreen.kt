@@ -467,7 +467,7 @@ internal fun resolveSettingsVehicleContext(
     val isDetectorLive = liveDetector != null
 
     val effectiveClusterMode = VehicleProfileClassifier.resolveEffectiveClusterMode(
-        telemetryMode = resolvedProfile?.clusterTelemetryMode ?: ClusterTelemetryMode.AUTO,
+        telemetryMode = resolvedProfile?.clusterTelemetryMode ?: ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
         profile = resolvedProfile,
         identity = if (isConnected) connectedIdentity else null
     )
@@ -484,7 +484,7 @@ internal fun resolveSettingsVehicleContext(
 /**
  * Compact, strictly non-tappable read-only summary card showing the active or last-selected
  * vehicle context at the top of Settings (avatar, vehicle name, attached/last detector,
- * Connected/Last Selected dot, and effective Gated/Full-Trip cluster pill).
+ * Connected/Last Selected dot, and Continuous Full-Trip cluster pill).
  */
 @Composable
 internal fun SettingsActiveVehicleSummaryCard(
@@ -512,10 +512,7 @@ internal fun SettingsActiveVehicleSummaryCard(
         }
     }
 
-    val clusterPillText = when (summary.effectiveClusterMode) {
-        EffectiveClusterEmissionMode.GATED -> stringResource(R.string.settings_vehicle_summary_pill_gated)
-        EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP -> stringResource(R.string.settings_vehicle_summary_pill_full_trip)
-    }
+    val clusterPillText = stringResource(R.string.settings_vehicle_summary_pill_full_trip)
     val statusText = when {
         summary.isConnected -> stringResource(R.string.settings_vehicle_summary_connected)
         profile != null -> stringResource(R.string.settings_vehicle_summary_last_selected)

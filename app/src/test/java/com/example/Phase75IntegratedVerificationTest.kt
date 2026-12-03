@@ -556,15 +556,15 @@ class Phase75IntegratedVerificationTest {
     }
 
     @Test
-    fun item5_versionBump36_andCrossPhaseRegressionGuard() {
+    fun item5_versionBump52_andCrossPhaseRegressionGuard() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(36, BuildConfig.VERSION_CODE)
-        assertEquals("36.7.5.5", BuildConfig.VERSION_NAME)
+        assertEquals(53, BuildConfig.VERSION_CODE)
+        assertEquals("53.0", BuildConfig.VERSION_NAME)
 
-        // AboutScreen & Diagnostics Full System Snapshot reflect 36.7.5.5 dynamically
+        // AboutScreen & Diagnostics Full System Snapshot reflect 53.0 dynamically
         val snapshotReport = buildDiagnosticsSystemSnapshot(context = appContext).formatFullSystemSnapshotReport()
-        assertTrue(snapshotReport.contains("36.7.5.5"))
-        assertTrue(snapshotReport.contains("Build 36"))
+        assertTrue(snapshotReport.contains("53.0"))
+        assertTrue(snapshotReport.contains("Build 53"))
 
         var stage by mutableIntStateOf(0)
         composeRule.setContent {
@@ -579,7 +579,7 @@ class Phase75IntegratedVerificationTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("v36.7.5.5 (Build 36) • Phase 6").assertIsDisplayed()
+        composeRule.onNodeWithText("v53.0 (Build 53) • Phase 6").assertIsDisplayed()
 
         // NavigateScreen composes cleanly
         composeRule.runOnUiThread { stage = 1 }

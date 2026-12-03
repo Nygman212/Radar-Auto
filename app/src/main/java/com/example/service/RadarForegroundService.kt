@@ -388,7 +388,7 @@ class RadarForegroundService : Service() {
                 .map { encounters ->
                     val weakThreshold = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
                     val clean = encounters.filter {
-                        !it.isBsmFlagged && !it.isMovingFollowSource && it.peakStrengthTen > weakThreshold
+                        !it.isBsmFlagged && !it.isJunked && !it.isMovingFollowSource && it.peakStrengthTen > weakThreshold
                     }
                     val unmuted = AutoMuteIntelligenceEngine.filterUnmutedRadarEncounters(
                         clean,
@@ -438,6 +438,21 @@ class RadarForegroundService : Service() {
             tripTracker = tripTracker,
             onActiveRadarVisualChanged = { refreshEnforcementRiskState() }
         )
+        bleManager.unidenAdapter.onStateChange { adapterState ->
+            RadarAppState.updateDetectorAdapterState(adapterState)
+            if (adapterState == com.example.uniden.DetectorAdapterState.DISCONNECTED ||
+                adapterState == com.example.uniden.DetectorAdapterState.STALE
+            ) {
+                unidenCoordinator.handleAlert(
+                    alert = null,
+                    cachedAutoMuteZones = cachedAutoMuteZones,
+                    cachedLockoutRules = cachedLockoutRules
+                ) { completed ->
+                    handleCompletedEncounter(completed)
+                }
+                evaluateAndPublishStandaloneLockoutCue()
+            }
+        }
 
         startCommandCollector()
         RadarAppState.setServiceRunning(true)
@@ -686,7 +701,10 @@ class RadarForegroundService : Service() {
                 if (isSimulationIsolationActive()) return@collect
                 if (state is UnidenConnectionState.Disconnected) {
                     speedSourceArbitrator.clearR8Telemetry()
-                    val resolved = speedSourceArbitrator.resolve(r8Connected = false)
+                    val resolved = speedSourceArbitrator.resolve(
+                        r8Connected = false,
+                        supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
+                    )
                     RadarAppState.updateResolvedSpeedAndLimit(
                         speedMph = resolved.speedMph,
                         speedLimitMph = resolved.speedLimitMph,
@@ -694,6 +712,24 @@ class RadarForegroundService : Service() {
                     )
                 }
                 evaluateAndPublishStandaloneLockoutCue()
+            }
+        }
+        serviceScope.launch {
+            RadarAppState.activeDetectorCapabilities.collect { capabilities ->
+                if (isSimulationIsolationActive()) return@collect
+                if (!capabilities.supportsDetectorGps) {
+                    speedSourceArbitrator.clearR8Telemetry()
+                }
+                val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+                val resolved = speedSourceArbitrator.resolve(
+                    r8Connected = r8Connected,
+                    supportsDetectorGps = capabilities.supportsDetectorGps
+                )
+                RadarAppState.updateResolvedSpeedAndLimit(
+                    speedMph = resolved.speedMph,
+                    speedLimitMph = resolved.speedLimitMph,
+                    snapshot = resolved.snapshot
+                )
             }
         }
         serviceScope.launch {
@@ -800,6 +836,7 @@ class RadarForegroundService : Service() {
         when (command) {
             is RadarCommand.MuteR8 -> {
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
                 val sent = bleManager.sendMuteCommand()
                 if (connected) {
                     RadarAppState.publishR8CommandFeedback(
@@ -807,9 +844,9 @@ class RadarForegroundService : Service() {
                             command = "MUTE",
                             deliveredToHardware = sent,
                             message = if (sent) {
-                                "MUTE sent to Uniden R8"
+                                "MUTE sent to $modelName"
                             } else {
-                                "Uniden R8 BLE write busy — try again"
+                                "$modelName BLE write busy — try again"
                             }
                         )
                     )
@@ -817,6 +854,7 @@ class RadarForegroundService : Service() {
             }
             RadarCommand.UserMarkR8 -> {
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
                 val sent = bleManager.sendUserMarkCommand()
                 if (connected) {
                     RadarAppState.publishR8CommandFeedback(
@@ -824,9 +862,9 @@ class RadarForegroundService : Service() {
                             command = "USER MARK",
                             deliveredToHardware = sent,
                             message = if (sent) {
-                                "USER MARK sent to Uniden R8"
+                                "USER MARK sent to $modelName"
                             } else {
-                                "Uniden R8 BLE write busy — try again"
+                                "$modelName BLE write busy — try again"
                             }
                         )
                     )
@@ -857,6 +895,17 @@ class RadarForegroundService : Service() {
             RadarCommand.DisconnectR8 -> bleManager.disconnect()
             is RadarCommand.SetR8SensitivityMode -> {
                 unidenCoordinator.setManualSensitivityMode(command.mode)
+            }
+            is RadarCommand.SetUnidenDetectorModel -> {
+                if (command.autoDetect) {
+                    val connected = RadarAppState.unidenConnectionState.value as? UnidenConnectionState.Connected
+                    bleManager.unidenAdapter.onAdvertisedDeviceName(
+                        advertisedName = connected?.deviceName,
+                        macAddress = connected?.deviceAddress
+                    )
+                } else {
+                    bleManager.unidenAdapter.setUserSelectedModel(command.model)
+                }
             }
             is RadarCommand.NavigateToDestination -> {
                 val dest = command.destination
@@ -1133,6 +1182,9 @@ class RadarForegroundService : Service() {
                     RadarAppState.appendLog("GAUGE", feedback)
                 }
             }
+            is RadarCommand.SendDetectorCommand -> {
+                unidenCoordinator.sendDetectorCommand(command.command)
+            }
             RadarCommand.DisconnectAndExit -> disconnectAndExitService()
             RadarCommand.FinishCarApp -> {
                 // Handled directly by RadarCarAppService's session-bound command collector
@@ -1246,7 +1298,12 @@ class RadarForegroundService : Service() {
             RadarAppState.currentSpeedMph.value
         }
         speedSourceArbitrator.onGpsSpeed(gpsSpeedMph)
-        val resolvedSpeedTelemetry = speedSourceArbitrator.resolve(r8Connected = r8Connected, nowMs = nowMs)
+        val supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
+        val resolvedSpeedTelemetry = speedSourceArbitrator.resolve(
+            r8Connected = r8Connected,
+            nowMs = nowMs,
+            supportsDetectorGps = supportsDetectorGps
+        )
         RadarAppState.updateResolvedSpeedAndLimit(
             speedMph = resolvedSpeedTelemetry.speedMph,
             speedLimitMph = resolvedSpeedTelemetry.speedLimitMph,
@@ -1442,6 +1499,7 @@ class RadarForegroundService : Service() {
                 val routePts = RadarAppState.routePoints.value
                 val lastLoc = RadarAppState.currentLocation.value
                 val currentPt = lastLoc?.let { LatLngPoint(it.latitude, it.longitude) }
+                val gpsMuteState = RadarAppState.gpsLossMuteState.value
                 val drContext = TunnelDeadReckoningEngine.DeadReckoningContext(
                     isInTomTomTunnel = TunnelDeadReckoningEngine.isPointInTomTomTunnel(
                         point = currentPt,
@@ -1452,7 +1510,8 @@ class RadarForegroundService : Service() {
                         point = currentPt,
                         activeDestination = RadarAppState.activeDestination.value,
                         routePois = RadarAppState.routePois.value
-                    )
+                    ),
+                    isGarageMuteActive = gpsMuteState.isMutedForGpsLoss || gpsMuteState.matchedZoneId != null
                 )
                 val needImu = drContext.isInTomTomTunnel ||
                     drContext.isNearDestinationParkingGarage ||
@@ -1551,9 +1610,19 @@ class RadarForegroundService : Service() {
     private fun handleR8SpeedTelemetry(r8SpeedMph: Double?, r8SpeedLimitMph: Int?) {
         if (isSimulationIsolationActive()) return
         val nowMs = System.currentTimeMillis()
-        speedSourceArbitrator.onR8Telemetry(r8SpeedMph, r8SpeedLimitMph, nowMs)
+        val supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
+        speedSourceArbitrator.onR8Telemetry(
+            speedMph = r8SpeedMph,
+            speedLimitMph = r8SpeedLimitMph,
+            nowMs = nowMs,
+            supportsDetectorGps = supportsDetectorGps
+        )
         val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-        val resolved = speedSourceArbitrator.resolve(r8Connected = r8Connected, nowMs = nowMs)
+        val resolved = speedSourceArbitrator.resolve(
+            r8Connected = r8Connected,
+            nowMs = nowMs,
+            supportsDetectorGps = supportsDetectorGps
+        )
         RadarAppState.updateResolvedSpeedAndLimit(
             speedMph = resolved.speedMph,
             speedLimitMph = resolved.speedLimitMph,
@@ -1592,7 +1661,12 @@ class RadarForegroundService : Service() {
         val nowMs = System.currentTimeMillis()
         speedSourceArbitrator.onTomTomSpeedLimit(resolved.limitMph)
         val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-        val arbitrated = speedSourceArbitrator.resolve(r8Connected = r8Connected, nowMs = nowMs)
+        val supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
+        val arbitrated = speedSourceArbitrator.resolve(
+            r8Connected = r8Connected,
+            nowMs = nowMs,
+            supportsDetectorGps = supportsDetectorGps
+        )
         RadarAppState.updateResolvedSpeedAndLimit(
             speedMph = arbitrated.speedMph,
             speedLimitMph = arbitrated.speedLimitMph,
@@ -2101,9 +2175,9 @@ class RadarForegroundService : Service() {
     }
 
     private fun handleCompletedEncounter(encounter: AlertEncounter) {
-        if (encounter.isBsmFlagged || encounter.isMovingFollowSource) {
+        if (encounter.isBsmFlagged || encounter.isJunked || encounter.isMovingFollowSource) {
             val miles = encounter.travelDistanceMeters / 1609.344
-            val tag = if (encounter.isBsmFlagged) "BSM FILTER" else "PACE FILTER"
+            val tag = if (encounter.isBsmFlagged || encounter.isJunked) "BSM FILTER" else "PACE FILTER"
             RadarAppState.appendLog(
                 tag,
                 "Dropped moving/BSM ${encounter.band.displayName} session (${String.format(Locale.US, "%.2f", miles)} mi)"
@@ -2130,7 +2204,10 @@ class RadarForegroundService : Service() {
                         lng = encounter.lng,
                         band = encounter.band,
                         frequencyGhz = encounter.frequencyGhz,
+                        frequencyMhz = encounter.frequencyMhz,
+                        isJunked = encounter.isJunked,
                         bearingDeg = encounter.bearingDeg,
+                        capabilities = RadarAppState.activeDetectorCapabilities.value,
                         roadName = encounter.roadName,
                         sabreCorroborated = encounter.sabreCorroborated,
                         existingRules = cachedLockoutRules,
@@ -2212,13 +2289,24 @@ class RadarForegroundService : Service() {
             RadarAppState.appendLog("LOCKOUT", "Ka/Laser alerts cannot be locked out for safety", isWarning = true)
             return
         }
-        val alreadyLocked = LockoutEngine.findMatchingLockout(alert, loc, cachedLockoutRules) != null
+        val capabilities = RadarAppState.activeDetectorCapabilities.value
+        val alreadyLocked = LockoutEngine.findMatchingLockout(
+            alert = alert,
+            location = loc,
+            lockouts = cachedLockoutRules,
+            capabilities = capabilities
+        ) != null
         if (alreadyLocked) {
             if (!alert.isMuted) bleManager.sendMuteCommand()
             RadarAppState.appendLog("LOCKOUT", "${alert.band.displayName} ${alert.formattedFrequency()} is already locked out here")
             return
         }
-        val bearing = loc.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val useDirectionalHeading = capabilities.supportsArrows && alert.direction != com.example.state.RadarDirection.UNKNOWN
+        val bearing = if (useDirectionalHeading) {
+            loc.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        } else {
+            null
+        }
         val isMrcd = alert.band == RadarBand.MRCD
         val rule = GeoLockoutRule(
             id = java.util.UUID.randomUUID().toString(),
@@ -2226,7 +2314,8 @@ class RadarForegroundService : Service() {
             lng = loc.longitude,
             band = alert.band,
             frequencyGhz = alert.frequencyGhz,
-            frequencyToleranceGhz = if (isMrcd) AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ else 0.008,
+            frequencyMhz = alert.frequencyMhz,
+            frequencyToleranceGhz = if (isMrcd) AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ else LockoutEngine.DEFAULT_FREQ_TOLERANCE_GHZ,
             bearingDeg = bearing,
             headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
             matchHeading = bearing != null,
@@ -2255,7 +2344,8 @@ class RadarForegroundService : Service() {
     private fun evaluateAndPublishStandaloneLockoutCue(
         location: Location? = RadarAppState.currentLocation.value
     ) {
-        val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+        val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected &&
+            RadarAppState.detectorAdapterState.value != com.example.uniden.DetectorAdapterState.DISCONNECTED
         val cue = LockoutEngine.evaluateStandaloneGpsLockoutCue(
             location = location,
             vehicleHeadingDeg = location?.takeIf { it.hasBearing() }?.bearing?.toDouble(),

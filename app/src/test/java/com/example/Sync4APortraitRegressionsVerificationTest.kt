@@ -10,20 +10,18 @@ import com.example.auto.AutoViewportClass
 import com.example.auto.AutoViewportMetrics
 import com.example.auto.CascadingTurnHudStage
 import com.example.auto.CascadingTurnPreviewEvaluator
-import com.example.auto.ClusterGatingInput
-import com.example.auto.ClusterGatingStateMachine
 import com.example.auto.ClusterNavigationController
 import com.example.auto.TopLeftCascadingTurnStackView
 import com.example.overlays.WzSabreMarkerDrawables
+import com.example.service.ClusterPacketMirrorBus
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.LocationDrivingModeClassifier
 import com.example.service.ResolvedRoadLimit
 import com.example.service.SpeedLimitProvider
 import com.example.service.TbtStepWatchdog
 import com.example.service.TbtWatchdogAction
-import com.example.state.ClusterTbtMode
-import com.example.state.ClusterTelemetryMode
 import com.example.state.DriverMode
+import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
@@ -225,9 +223,7 @@ class Sync4APortraitRegressionsVerificationTest {
     }
 
     @Test
-    fun regression3_clusterManeuverClearsOnPassedRecedingAndOutside3MileGateWhileSync3StaysContinuous() {
-        // 1) Receding maneuver pass unlatches frozen turn (e.g. 235 ft NY-9A S / 225 ft Saw Mill River Pkwy)
-        val gating = ClusterGatingStateMachine()
+    fun regression3_watchdogForcesStepAdvanceOnPassedRecedingAndClusterStaysContinuousAcrossSync4aAndSync3() {
         val sawMillStep = NavStepPreview(
             instruction = "Take ramp onto Saw Mill River Pkwy",
             roadName = "Saw Mill River Parkw",
@@ -237,38 +233,8 @@ class Sync4APortraitRegressionsVerificationTest {
             maneuverDirection = ManeuverDirection.RAMP_RIGHT,
             isHighwayRoad = true
         )
-        val approached = gating.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = sawMillStep,
-                currentSpeedMps = 22.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
-                highwayTriggerMeters = ClusterGatingStateMachine.HIGHWAY_TRIGGER_METERS
-            )
-        )
-        assertTrue(approached.shouldBeActive)
 
-        // Vehicle passes the ramp apex and distance recedes from 70m (~230 ft) to 95m (~312 ft)
-        val receded = gating.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = sawMillStep.copy(distanceMeters = 95),
-                currentSpeedMps = 22.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
-                highwayTriggerMeters = ClusterGatingStateMachine.HIGHWAY_TRIGGER_METERS
-            )
-        )
-        assertFalse(
-            "Receding passed maneuver must immediately unlatch and clear cluster TBT",
-            receded.shouldBeActive
-        )
-        assertEquals("maneuver_passed_receding", receded.triggerReason)
-
-        // 2) TbtStepWatchdog forces step advance when receding from <= 95m (~310 ft) by >= 15.24m (+50 ft)
+        // 1) TbtStepWatchdog forces step advance when receding from <= 95m (~310 ft) by >= 15.24m (+50 ft)
         val watchdog = TbtStepWatchdog()
         val actionApproach = watchdog.evaluateStep(
             stepIndex = 0,
@@ -299,7 +265,7 @@ class Sync4APortraitRegressionsVerificationTest {
             actionReceded is TbtWatchdogAction.ForceAdvanceNextStep
         )
 
-        // 3) ClusterNavigationController completely clears and hides SYNC 4A cluster when next step is outside 3.0 mi gate
+        // 2) ClusterNavigationController projects Continuous Full-Trip across SYNC 4A (Mach-E) and SYNC 3 (Flex)
         val emittedTrips = mutableListOf<Trip>()
         val controller = ClusterNavigationController(
             carContext = allocateCarContext(),
@@ -307,18 +273,9 @@ class Sync4APortraitRegressionsVerificationTest {
             onStopNavigationFromCar = {}
         )
         val dest = RouteDestination("hudson_dest", "Midtown", "NY-9A S", 40.76, -73.99)
-        val machEProfile = VehicleProfile(
-            id = VehicleProfile.PRESET_MACH_E_ID,
-            displayName = "2024 Mustang Mach-E",
-            avatarModel = VehicleAvatarModel.MACH_E,
-            carMake = "Ford",
-            carModel = "Mustang Mach-E",
-            carYear = 2024
-        )
 
-        // Step 1 inside gate -> active cluster maneuver
+        // Step 1 -> active cluster maneuver
         controller.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = sawMillStep,
             currentRoadName = "Saw Mill River Pkwy",
@@ -326,14 +283,16 @@ class Sync4APortraitRegressionsVerificationTest {
             drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
             isTripCompleted = false,
             isHandedOffToExternalNav = false,
-            highwayAdvanceMiles = 3.0f,
-            telemetryMode = ClusterTelemetryMode.AUTO,
-            activeVehicleProfile = machEProfile
+            nowEpochMs = 1_000L
         )
         assertTrue(controller.isClusterNavigationActive)
         assertEquals(1, emittedTrips.last().steps.size)
+        assertEquals(
+            com.example.service.ClusterPacketMirrorGateState.FULL_TRIP,
+            ClusterPacketMirrorBus.latestPacket.value.gateState
+        )
 
-        // Step 2 is 4.2 miles away (6,760m > 3.0 mi and 281s > 120s) -> completely clear & hide cluster card
+        // Step 2 is 4.2 miles away (6,760m) -> Continuous Full-Trip keeps session open and projects upcoming step
         val farNextStep = NavStepPreview(
             instruction = "Take exit toward W 79th St",
             roadName = "W 79th St",
@@ -344,7 +303,6 @@ class Sync4APortraitRegressionsVerificationTest {
             isHighwayRoad = true
         )
         controller.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = farNextStep,
             currentRoadName = "Henry Hudson Pkwy",
@@ -352,27 +310,16 @@ class Sync4APortraitRegressionsVerificationTest {
             drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
             isTripCompleted = false,
             isHandedOffToExternalNav = false,
-            highwayAdvanceMiles = 3.0f,
-            telemetryMode = ClusterTelemetryMode.AUTO,
-            activeVehicleProfile = machEProfile
+            nowEpochMs = 2_000L
         )
-        assertEquals(0, emittedTrips.last().steps.size)
         assertTrue(
-            "SYNC 4A cluster session must stay open without calling navigationEnded() after emitting 0-step clear Trip",
+            "Cluster session must stay open and continuously project full trip",
             controller.isClusterNavigationActive
         )
+        assertEquals(1, emittedTrips.last().steps.size)
         assertTrue(controller.centerHudNavigationState.value.isActive)
-        assertTrue(controller.gatedManeuverClearCount >= 1)
 
-        // 4) SYNC 3 (Ford Flex) preserves Continuous Full-Trip mode even outside 3.0 mi gate
-        val flexProfile = VehicleProfile(
-            id = VehicleProfile.PRESET_FORD_FLEX_ID,
-            displayName = "2018 Ford Flex",
-            avatarModel = VehicleAvatarModel.FLEX,
-            carMake = "Ford",
-            carModel = "Flex",
-            carYear = 2018
-        )
+        // 3) SYNC 3 (Ford Flex) route plan with multi-step lookahead also projects Continuous Full-Trip
         val flexPlan = OpenRoutePlan(
             destination = dest,
             points = listOf(LatLngPoint(40.85, -73.94), LatLngPoint(40.76, -73.99)),
@@ -400,7 +347,6 @@ class Sync4APortraitRegressionsVerificationTest {
             totalDurationSeconds = 350
         )
         controller.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = farNextStep,
             currentRoadName = "Henry Hudson Pkwy",
@@ -408,13 +354,12 @@ class Sync4APortraitRegressionsVerificationTest {
             drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
             isTripCompleted = false,
             isHandedOffToExternalNav = false,
-            highwayAdvanceMiles = 3.0f,
-            telemetryMode = ClusterTelemetryMode.AUTO,
-            activeVehicleProfile = flexProfile,
-            activeRoutePlan = flexPlan
+            activeRoutePlan = flexPlan,
+            nowEpochMs = 3_000L
         )
         assertTrue(controller.isClusterNavigationActive)
         assertTrue(emittedTrips.last().steps.isNotEmpty())
+        controller.release()
     }
 
     @Test

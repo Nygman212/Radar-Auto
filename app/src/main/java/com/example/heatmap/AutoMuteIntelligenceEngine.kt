@@ -221,11 +221,11 @@ object AutoMuteIntelligenceEngine {
     }
 
     /**
-     * K, X, and geofenced MRCD are eligible for manual location-based geofence muting.
+     * K, X, and geofenced MRCD/Gatso are eligible for manual location-based geofence muting.
      * Ka, Laser, and POP always return false.
      */
     fun isRadarBandEligibleForGeofenceMute(band: RadarBand): Boolean {
-        return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD
+        return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD || band == RadarBand.GATSO
     }
 
     /**
@@ -243,26 +243,54 @@ object AutoMuteIntelligenceEngine {
         return band == RadarBand.K || band == RadarBand.X
     }
 
+    fun findMatchingRadarMuteZone(
+        bogey: com.example.state.Bogey,
+        location: Location?,
+        zones: List<AutoMuteZoneEntity>,
+        capabilities: com.example.state.DetectorCapabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value
+    ): AutoMuteZoneEntity? {
+        if (bogey.isJunked || location == null || zones.isEmpty()) return null
+        if (!isRadarBandEligibleForGeofenceMute(bogey.band)) return null
+        val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        val omniFallback = !capabilities.supportsArrows || bogey.direction == com.example.state.RadarDirection.UNKNOWN
+        return findMatchingRadarZoneInternal(
+            lat = location.latitude,
+            lng = location.longitude,
+            band = bogey.band,
+            frequencyGhz = bogey.frequencyGhz,
+            frequencyMhz = bogey.frequencyMhz,
+            bearingDeg = bearing,
+            zones = zones,
+            omnidirectionalFallback = omniFallback
+        )
+    }
+
     /**
      * Checks whether a live Uniden R8 alert matches an active geofenced Auto-Mute Zone.
-     * Supports K, X, and geofenced MRCD (respecting directional heading tolerance when enabled).
+     * Supports K, X, and geofenced MRCD (respecting directional heading tolerance when enabled,
+     * or falling back to `360°` omnidirectional radius matching when `capabilities.supportsArrows == false`
+     * or `alert.direction == UNKNOWN`).
      * Ka, Laser, and POP always return null (never suppressed).
      */
     fun findMatchingRadarMuteZone(
         alert: UnidenAlert,
         location: Location?,
-        zones: List<AutoMuteZoneEntity>
+        zones: List<AutoMuteZoneEntity>,
+        capabilities: com.example.state.DetectorCapabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value
     ): AutoMuteZoneEntity? {
-        if (location == null || zones.isEmpty()) return null
+        if (alert.isJunked || location == null || zones.isEmpty()) return null
         if (!isRadarBandEligibleForGeofenceMute(alert.band)) return null
         val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        val omniFallback = !capabilities.supportsArrows || alert.direction == com.example.state.RadarDirection.UNKNOWN
         return findMatchingRadarZoneInternal(
             lat = location.latitude,
             lng = location.longitude,
             band = alert.band,
             frequencyGhz = alert.frequencyGhz,
+            frequencyMhz = alert.frequencyMhz,
             bearingDeg = bearing,
-            zones = zones
+            zones = zones,
+            omnidirectionalFallback = omniFallback
         )
     }
 
@@ -277,19 +305,21 @@ object AutoMuteIntelligenceEngine {
             lng = encounter.lng,
             band = encounter.band,
             frequencyGhz = encounter.frequencyGhz,
+            frequencyMhz = encounter.frequencyMhz,
             bearingDeg = encounter.bearingDeg,
-            zones = zones
+            zones = zones,
+            omnidirectionalFallback = false
         )
     }
 
     /**
      * O(N) fast-fail geofenced lockout matching algorithm:
-     * 1. Band safety gate (K, X, MRCD only; Ka/Laser/POP always rejected)
+     * 1. Band safety gate (K, X, MRCD/Gatso only; Ka/Laser/POP always rejected)
      * 2. Enabled + source + band exact match
      * 3. O(1) padded bounding-box pre-filter
      * 4. Exact Haversine distance <= radiusMeters
-     * 5. Frequency window (|f1 - f2| <= frequencyToleranceGhz when both specified)
-     * 6. Circular heading match (when matchHeading == true && zone.bearingDeg != null)
+     * 5. Frequency window (|f1 - f2| <= frequencyToleranceGhz / ±5 MHz when both specified)
+     * 6. Circular heading match (when !omnidirectionalFallback && zone.bearingDeg != null)
      * 7. Best-match tie-breaking (closest distance, frequency-specific > wildcard, directional > omni)
      */
     private fun findMatchingRadarZoneInternal(
@@ -298,7 +328,9 @@ object AutoMuteIntelligenceEngine {
         band: RadarBand,
         frequencyGhz: Double?,
         bearingDeg: Double?,
-        zones: List<AutoMuteZoneEntity>
+        zones: List<AutoMuteZoneEntity>,
+        frequencyMhz: Int? = com.example.state.Bogey.normalizeGhzToMhz(frequencyGhz),
+        omnidirectionalFallback: Boolean = false
     ): AutoMuteZoneEntity? {
         if (!isRadarBandEligibleForGeofenceMute(band)) return null
         val radarSourceName = AlertSource.RADAR.name
@@ -307,6 +339,7 @@ object AutoMuteIntelligenceEngine {
         var bestMatch: AutoMuteZoneEntity? = null
         var bestDist = Double.POSITIVE_INFINITY
         var bestSpecificity = -1
+        val targetFreqMhz = frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(frequencyGhz)
 
         for (i in zones.indices) {
             val zone = zones[i]
@@ -316,27 +349,35 @@ object AutoMuteIntelligenceEngine {
             val dist = AheadFilter.haversineMeters(origin, LatLngPoint(zone.lat, zone.lng))
             if (dist > zone.radiusMeters) continue
 
-            if (zone.frequencyGhz != null && frequencyGhz != null) {
+            val zoneFreqMhz = com.example.state.Bogey.normalizeGhzToMhz(zone.frequencyGhz)
+            if (zoneFreqMhz != null && targetFreqMhz != null) {
+                val tolMhz = (zone.frequencyToleranceGhz.coerceAtLeast(0.005) * 1_000.0).roundToInt().coerceAtLeast(5)
+                if (!RadarSignalIntelligence.frequenciesMatchMhz(zoneFreqMhz, targetFreqMhz, tolMhz)) {
+                    continue
+                }
+            } else if (zone.frequencyGhz != null && frequencyGhz != null) {
                 val tol = zone.frequencyToleranceGhz.coerceAtLeast(0.005)
                 if (!RadarSignalIntelligence.frequenciesMatch(zone.frequencyGhz, frequencyGhz, tol)) {
                     continue
                 }
             }
 
-            if (zone.bearingDeg != null && zone.bearingDeg.isFinite()) {
-                if (bearingDeg == null || !bearingDeg.isFinite()) {
-                    // Conservative safety: directional zone does not mute when heading is unavailable
-                    continue
+            if (!omnidirectionalFallback) {
+                if (zone.bearingDeg != null && zone.bearingDeg.isFinite()) {
+                    if (bearingDeg == null || !bearingDeg.isFinite()) {
+                        // Conservative safety: directional zone does not mute when heading is unavailable
+                        continue
+                    }
+                    val tolDeg = zone.headingToleranceDeg.coerceIn(15.0, 90.0)
+                    if (circularHeadingDeltaDeg(bearingDeg, zone.bearingDeg) > tolDeg) {
+                        continue
+                    }
                 }
-                val tolDeg = zone.headingToleranceDeg.coerceIn(15.0, 90.0)
-                if (circularHeadingDeltaDeg(bearingDeg, zone.bearingDeg) > tolDeg) {
-                    continue
-                }
-            }
-            if (bearingDeg != null && bearingDeg.isFinite() && dist > 35.0) {
-                val bearingToZone = AheadFilter.bearingDegrees(origin, LatLngPoint(zone.lat, zone.lng))
-                if (circularHeadingDeltaDeg(bearingDeg, bearingToZone) > 110.0) {
-                    continue
+                if (bearingDeg != null && bearingDeg.isFinite() && dist > 35.0) {
+                    val bearingToZone = AheadFilter.bearingDegrees(origin, LatLngPoint(zone.lat, zone.lng))
+                    if (circularHeadingDeltaDeg(bearingDeg, bearingToZone) > 110.0) {
+                        continue
+                    }
                 }
             }
 
@@ -545,22 +586,24 @@ object AutoMuteIntelligenceEngine {
      *
      * Strictly excludes:
      * - Ka, Laser, MRCD, and POP bands
-     * - BSM-flagged or moving co-travel sources
+     * - BSM-flagged, junked (`isJunked == true`), or moving co-travel sources
      * - Any encounter with Instant-On jump or SABRE police/speed-trap corroboration
      * - Strong signals above weak/low-value thresholds
      * - Spots already covered by an active auto-mute zone
      * - Spots previously rejected by the user
      */
     /**
-     * Explicit guard ensuring Instant-On (`isInstantOnHit`) and `GHOST_TAIL` sessions — along
-     * with protected bands (Ka, Laser, MRCD, POP), BSM, moving sources, and SABRE-corroborated
-     * enforcement traps — can NEVER become AutoMuteCandidates for GPS lockout.
+     * Explicit guard ensuring Instant-On (`isInstantOnHit`), `GHOST_TAIL` sessions, and
+     * detector-rejected junk (`isJunked == true`) — along with protected bands (Ka, Laser, MRCD, POP),
+     * BSM, moving sources, and SABRE-corroborated enforcement traps — can NEVER become
+     * AutoMuteCandidates for GPS lockout.
      */
     fun isEligibleAutoMuteCandidate(
         encounter: AlertEncounter,
         isGhostTailSession: Boolean = false
     ): Boolean {
         if (isGhostTailSession) return false
+        if (encounter.isJunked) return false
         if (encounter.isInstantOn) return false
         if (AlertClassTag.INSTANT_ON_TRAP in encounter.tags) return false
         if (!isRadarBandEligibleForAutoMuteSuggestion(encounter.band)) return false

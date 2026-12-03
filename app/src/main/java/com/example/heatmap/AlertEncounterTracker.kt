@@ -4,6 +4,7 @@ import android.location.Location
 import com.example.sabre.AheadFilter
 import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
@@ -18,7 +19,7 @@ import java.util.UUID
  * Aggregates raw high-frequency Uniden R8 alert packets into geo-stamped unique-session
  * [AlertEncounter]s pinned at peak-signal GPS coordinates, with:
  * - Instant-On detection & pass-by direction tracking
- * - 2-tier Moving-BSM Detection (hard-drops BSM-flagged and moving K-band co-travel sessions)
+ * - 2-tier Moving-BSM Detection (hard-drops BSM-flagged, `isJunked == true`, and moving K-band co-travel sessions)
  * - Normalized 1..10 peak signal strength classification & weak-signal filtering
  * - Per-trip session IDs so repeat passes on separate trips feed Auto-Mute Suggestions
  */
@@ -31,6 +32,7 @@ class AlertEncounterTracker(
         val tripSessionId: String,
         val band: RadarBand,
         val frequencyGhz: Double?,
+        val frequencyMhz: Int?,
         val startLat: Double,
         val startLng: Double,
         var peakLat: Double,
@@ -46,6 +48,7 @@ class AlertEncounterTracker(
         var maxBars: Int,
         var telemetryTickCount: Int,
         var wasBsmFlagged: Boolean,
+        var wasJunked: Boolean,
         var isInstantOn: Boolean,
         val startDirection: RadarDirection,
         var endDirection: RadarDirection,
@@ -97,6 +100,37 @@ class AlertEncounterTracker(
         }
     }
 
+    /**
+     * Consumes a normalized [Bogey] frame packet. Any bogey with `isJunked == true` is dropped
+     * immediately and invalidates any open session on the same band so detector-rejected false
+     * alarms never pollute map data.
+     */
+    fun onBogeyPacket(
+        bogey: Bogey?,
+        location: Location?,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        roadName: String,
+        sabreAlerts: List<RoadAlert>,
+        nowMs: Long = System.currentTimeMillis(),
+        weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
+    ): AlertEncounter? = synchronized(trackerLock) {
+        if (bogey != null && bogey.isJunked) {
+            markActiveSessionAsBsm(bogey.band)
+            return null
+        }
+        return onAlertPacket(
+            alert = bogey?.toUnidenAlert(timestampMs = nowMs),
+            location = location,
+            speedMph = speedMph,
+            speedLimitMph = speedLimitMph,
+            roadName = roadName,
+            sabreAlerts = sabreAlerts,
+            nowMs = nowMs,
+            weakSignalThresholdTen = weakSignalThresholdTen
+        )
+    }
+
     fun onAlertPacket(
         alert: UnidenAlert?,
         location: Location?,
@@ -109,6 +143,11 @@ class AlertEncounterTracker(
     ): AlertEncounter? = synchronized(trackerLock) {
         if (lastActivityMs > 0L && (nowMs - lastActivityMs) >= TRIP_IDLE_SPLIT_MS && active == null) {
             currentTripSessionId = UUID.randomUUID().toString()
+        }
+
+        if (alert != null && alert.isJunked) {
+            markActiveSessionAsBsm(alert.band)
+            return null
         }
 
         if (alert == null) {
@@ -140,10 +179,21 @@ class AlertEncounterTracker(
         lastActivityMs = nowMs
         val current = active
         val corroborated = hasNearbyPoliceSabre(validLocation, sabreAlerts)
+        val alertFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+
+        val freqContinuous = if (current != null) {
+            if (current.frequencyMhz != null && alertFreqMhz != null) {
+                RadarSignalIntelligence.frequenciesMatchMhz(current.frequencyMhz, alertFreqMhz, 10)
+            } else {
+                RadarSignalIntelligence.frequenciesMatch(current.frequencyGhz, alert.frequencyGhz, 0.010)
+            }
+        } else {
+            false
+        }
 
         if (current != null &&
             current.band == alert.band &&
-            RadarSignalIntelligence.frequenciesMatch(current.frequencyGhz, alert.frequencyGhz, 0.010) &&
+            freqContinuous &&
             (nowMs - current.lastSeenAtMs) <= 6_000L
         ) {
             val dt = (nowMs - current.lastSeenAtMs).coerceAtLeast(1L)
@@ -200,7 +250,8 @@ class AlertEncounterTracker(
             id = UUID.randomUUID().toString(),
             tripSessionId = currentTripSessionId,
             band = alert.band,
-            frequencyGhz = alert.frequencyGhz,
+            frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(alertFreqMhz),
+            frequencyMhz = alertFreqMhz,
             startLat = lat,
             startLng = lng,
             peakLat = lat,
@@ -216,6 +267,7 @@ class AlertEncounterTracker(
             maxBars = alert.maxBars.coerceAtLeast(1),
             telemetryTickCount = 1,
             wasBsmFlagged = false,
+            wasJunked = alert.isJunked,
             isInstantOn = alert.isInstantOnHit || alert.signalBars >= 5 || alert.band == RadarBand.POP,
             startDirection = alert.direction,
             endDirection = alert.direction,
@@ -253,8 +305,8 @@ class AlertEncounterTracker(
         p: PendingEncounter,
         weakSignalThresholdTen: Int
     ): AlertEncounter? {
-        // Tier 1 BSM exclusion: never emit BSM-flagged sessions
-        if (p.wasBsmFlagged) return null
+        // Tier 1 BSM & junk exclusion: never emit BSM-flagged or detector-junked sessions
+        if (p.wasBsmFlagged || p.wasJunked) return null
 
         val rawActiveRfDurationMs = (p.lastSeenAtMs - p.startedAtMs).coerceAtLeast(0L)
         val durationMs = rawActiveRfDurationMs.coerceAtLeast(500L)
@@ -323,7 +375,9 @@ class AlertEncounterTracker(
             excludedWeakSignal = excludedWeak,
             isBsmFlagged = isUnflaggedMovingBsm,
             telemetryTickCount = p.telemetryTickCount,
-            tripSessionId = p.tripSessionId
+            tripSessionId = p.tripSessionId,
+            frequencyMhz = p.frequencyMhz,
+            isJunked = p.wasJunked
         )
     }
 
@@ -344,10 +398,11 @@ class AlertEncounterTracker(
 
         /**
          * Returns true when a finalized [AlertEncounter] is valid for heatmap commit
-         * (non-BSM, non-moving-follow, above weak-signal cutoff, finite GPS coordinates).
+         * (non-BSM, non-junked, non-moving-follow, above weak-signal cutoff, finite GPS coordinates).
          */
         fun isHeatmapEligible(encounter: AlertEncounter): Boolean {
             return !encounter.isBsmFlagged &&
+                !encounter.isJunked &&
                 !encounter.isMovingFollowSource &&
                 !encounter.excludedWeakSignal &&
                 encounter.lat.isFinite() &&
@@ -446,7 +501,7 @@ class AlertEncounterTracker(
                     if (isInstantOn) tags.add(AlertClassTag.INSTANT_ON_TRAP)
                 }
                 RadarBand.LASER -> tags.add(AlertClassTag.LASER_SCATTER_ZONE)
-                RadarBand.MRCD, RadarBand.POP -> tags.add(AlertClassTag.INSTANT_ON_TRAP)
+                RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP -> tags.add(AlertClassTag.INSTANT_ON_TRAP)
                 RadarBand.K -> {
                     if (sabreCorroborated) {
                         tags.add(AlertClassTag.STATIONARY_SPEED_TRAP)

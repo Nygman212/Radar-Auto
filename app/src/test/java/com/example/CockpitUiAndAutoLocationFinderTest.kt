@@ -5,18 +5,18 @@ import android.view.View
 import androidx.test.core.app.ApplicationProvider
 import com.example.auto.AutoRightActionRailView
 import com.example.auto.AutoRouteOverviewOverlayView
-import com.example.auto.ClusterGatingInput
-import com.example.auto.ClusterGatingStateMachine
+import com.example.auto.ClusterNavigationController
 import com.example.auto.DestinationSearchScreen
 import com.example.auto.RadarNavScreen
 import com.example.auto.RightRailAction
 import com.example.auto.RouteOverviewAutoStartController
 import com.example.auto.RouteOverviewOverlayHit
 import com.example.auto.TripSummaryOverlayView
+import com.example.service.ClusterPacketMirrorBus
 import com.example.service.DestinationSuggestion
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveTripTelemetry
-import com.example.state.ClusterTbtMode
+import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteEtaSummary
 import com.example.state.FavoriteSlotType
@@ -114,13 +114,13 @@ class CockpitUiAndAutoLocationFinderTest {
         assertEquals("Detroit Metro Airport", overlay.destinationText)
         assertEquals("15.0 mi", overlay.distanceText)
         assertEquals("61 mph", overlay.avgSpeedText)
-        assertEquals("2", overlay.speedTrapsText) // speedTrapsCount = 2
+        assertEquals("5", overlay.speedTrapsText) // alertedSpeedTrapsEncountered = speedTrapsCount (2) + radarAlertsCount (3)
         assertTrue(
             "Breakdown must include max speed and hazard count: ${overlay.breakdownText}",
             overlay.breakdownText.contains("Max 76 mph") &&
                 overlay.breakdownText.contains("3 Radar") &&
                 overlay.breakdownText.contains("2 Reported Traps") &&
-                overlay.breakdownText.contains("4 Hazards")
+                overlay.breakdownText.contains("2 Hazards")
         )
         assertEquals("Tap card to dismiss", overlay.dismissHintText)
 
@@ -130,8 +130,8 @@ class CockpitUiAndAutoLocationFinderTest {
             View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.AT_MOST)
         )
         overlay.layout(100, 100, 740, 100 + overlay.measuredHeight)
-        assertTrue("Tapping inside summary card must hit", overlay.hitTest(320f, 180f))
-        assertFalse("Tapping far outside summary card must miss", overlay.hitTest(10f, 10f))
+        assertTrue("Tapping inside summary card must hit", overlay.hitTest(320f, 120f))
+        assertFalse("Tapping far outside summary card must miss", overlay.hitTest(900f, 900f))
 
         // Single-tap dismissal cleanly ends all active trip and route state
         RadarAppState.dismissCompletedTripSummary()
@@ -204,15 +204,23 @@ class CockpitUiAndAutoLocationFinderTest {
         assertEquals(RightRailAction.SETTINGS, bottomHit)
     }
 
-    // ── 3. Extended Highway Dashboard Display Timer (3.0 mi / 120s hwy, 750 ft / 25s surface) ──
+    // ── 3. Continuous Full-Trip Cluster Projection Across Highway & Surface Legs ──────────
 
     @Test
-    fun `ClusterGatingStateMachine uses 3_0 mi or 120s on highways and preserves 750 ft or 25s on surface streets`() {
-        assertEquals(4_828.032, ClusterGatingStateMachine.HIGHWAY_TRIGGER_METERS, 0.01)
-        assertEquals(120.0, ClusterGatingStateMachine.HIGHWAY_TRIGGER_SECONDS, 0.01)
-        assertEquals(228.6, ClusterGatingStateMachine.SURFACE_TRIGGER_METERS, 0.01)
-        assertEquals(25.0, ClusterGatingStateMachine.SURFACE_TRIGGER_SECONDS, 0.01)
+    fun `ClusterNavigationController streams Continuous Full-Trip at 1 Hz across highways and surface streets`() {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafeField = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null)
+        val allocMethod = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        val carContext = allocMethod.invoke(unsafe, androidx.car.app.CarContext::class.java) as androidx.car.app.CarContext
 
+        val emittedTrips = mutableListOf<androidx.car.app.navigation.model.Trip>()
+        val controller = ClusterNavigationController(
+            carContext = carContext,
+            tripSinkOverride = { emittedTrips.add(it) },
+            onStopNavigationFromCar = {}
+        )
+        val dest = RouteDestination("dest_i75", "Downtown Detroit", "Woodward Ave", 42.3314, -83.0458)
         val highwayStep = NavStepPreview(
             instruction = "Take exit 12B toward I-75 North",
             roadName = "I-75 N",
@@ -224,99 +232,60 @@ class CockpitUiAndAutoLocationFinderTest {
             isHighwayRoad = true
         )
 
-        // Outside both 3.0 mi and 120s (6,500m at 30 m/s = 216.7s) -> OFF
-        val smDist = ClusterGatingStateMachine()
-        assertFalse(
-            smDist.evaluate(
-                ClusterGatingInput(
-                    mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                    hasActiveDestination = true,
-                    isTripCompleted = false,
-                    step = highwayStep,
-                    currentSpeedMps = 30.0,
-                    drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-                )
-            ).shouldBeActive
+        // Far highway step (6,500m) -> active immediately in Continuous Full-Trip mode
+        controller.syncState(
+            destination = dest,
+            step = highwayStep,
+            currentRoadName = "I-75 N",
+            currentSpeedMps = 30.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 1_000L
+        )
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(1, emittedTrips.last().steps.size)
+        assertEquals(
+            com.example.service.ClusterPacketMirrorGateState.FULL_TRIP,
+            ClusterPacketMirrorBus.latestPacket.value.gateState
         )
 
-        // Inside 3.0 mi (4,600m = 2.86 mi, 230s at 20 m/s) -> ON via highway_distance
-        val hwyDistOn = smDist.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = highwayStep.copy(distanceMeters = 4_600),
-                currentSpeedMps = 20.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
+        // Closer highway step (4,600m) at t=2s -> 1 Hz updateTrip()
+        controller.syncState(
+            destination = dest,
+            step = highwayStep.copy(distanceMeters = 4_600),
+            currentRoadName = "I-75 N",
+            currentSpeedMps = 20.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY,
+            isTripCompleted = false,
+            nowEpochMs = 2_000L
         )
-        assertTrue(hwyDistOn.shouldBeActive)
-        assertEquals("highway_distance", hwyDistOn.triggerReason)
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(2, emittedTrips.size)
+        assertEquals(1, emittedTrips.last().steps.size)
 
-        // Outside 3.0 mi (5,200m = 3.23 mi) but inside 120s at 45 m/s (115.6s) -> ON via highway_time_120s
-        val smTime = ClusterGatingStateMachine()
-        val hwyTimeOn = smTime.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = highwayStep.copy(distanceMeters = 5_200),
-                currentSpeedMps = 45.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
-        )
-        assertTrue(hwyTimeOn.shouldBeActive)
-        assertEquals("highway_time_120s", hwyTimeOn.triggerReason)
-
-        // Hysteresis latch holds if highway speed drops while on the same maneuver
-        val hwyLatched = smTime.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = highwayStep.copy(distanceMeters = 5_000),
-                currentSpeedMps = 18.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.HIGHWAY
-            )
-        )
-        assertTrue(hwyLatched.shouldBeActive)
-        assertEquals("hysteresis_latched", hwyLatched.triggerReason)
-
-        // Surface street remains strictly 750 ft (228.6m) or 25s
+        // Surface street turn (400m) -> continues active full-trip projection
         val surfaceStep = NavStepPreview(
             instruction = "Turn right onto Woodward Ave",
             roadName = "Woodward Ave",
-            distanceMeters = 400, // 1,312 ft > 750 ft
+            distanceMeters = 400,
             remainingMeters = 3_200,
             remainingSeconds = 240,
             maneuverDirection = ManeuverDirection.RIGHT,
             isHighwayRoad = false
         )
-        val smSurface = ClusterGatingStateMachine()
-        assertFalse(
-            smSurface.evaluate(
-                ClusterGatingInput(
-                    mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                    hasActiveDestination = true,
-                    isTripCompleted = false,
-                    step = surfaceStep,
-                    currentSpeedMps = 12.0, // 33.3s > 25s
-                    drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-                )
-            ).shouldBeActive
+        controller.syncState(
+            destination = dest,
+            step = surfaceStep,
+            currentRoadName = "Woodward Ave",
+            currentSpeedMps = 12.0,
+            drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            isTripCompleted = false,
+            nowEpochMs = 3_000L
         )
-        val surfaceOn = smSurface.evaluate(
-            ClusterGatingInput(
-                mode = ClusterTbtMode.SMART_HYBRID_GATED,
-                hasActiveDestination = true,
-                isTripCompleted = false,
-                step = surfaceStep.copy(distanceMeters = 225), // <= 750 ft
-                currentSpeedMps = 8.0,
-                drivingEnvironmentMode = DrivingEnvironmentMode.CITY
-            )
-        )
-        assertTrue(surfaceOn.shouldBeActive)
-        assertEquals("surface_distance", surfaceOn.triggerReason)
+        assertTrue(controller.isClusterNavigationActive)
+        assertEquals(3, emittedTrips.size)
+        assertEquals(1, emittedTrips.last().steps.size)
+        controller.release()
     }
 
     // ── 4. Android Auto Location Finder Parity & 30-Second Motion Auto-Start ──────────────

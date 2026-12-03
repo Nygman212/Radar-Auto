@@ -337,6 +337,7 @@ class ZoneLabelBadgeOverlay(
                 }
                 RadarBand.K -> "K"
                 RadarBand.MRCD -> "MRCD"
+                RadarBand.GATSO -> "GATSO"
                 RadarBand.LASER -> "LASER"
                 RadarBand.POP -> "POP"
                 RadarBand.X -> "X"
@@ -346,7 +347,7 @@ class ZoneLabelBadgeOverlay(
 
         fun styleForRadarBand(band: RadarBand): BadgeStyle = when (band) {
             RadarBand.LASER, RadarBand.KA -> BadgeStyle.RADAR_HIGH_THREAT
-            RadarBand.MRCD, RadarBand.POP -> BadgeStyle.RADAR_MEDIUM_THREAT
+            RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP -> BadgeStyle.RADAR_MEDIUM_THREAT
             RadarBand.K, RadarBand.X, RadarBand.UNKNOWN -> BadgeStyle.RADAR_STANDARD
         }
 

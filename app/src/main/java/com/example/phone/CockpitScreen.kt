@@ -385,6 +385,7 @@ private fun CockpitHeroBannerSlot(
     val activeDest by viewModel.activeDestination.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorSessionMode by viewModel.detectorSessionMode.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
     val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
     val drivingMode by viewModel.drivingEnvironmentMode.collectAsStateWithLifecycle()
@@ -394,6 +395,7 @@ private fun CockpitHeroBannerSlot(
         navStatus = navStatus,
         unidenState = unidenState,
         detectorSessionMode = detectorSessionMode,
+        detectorCapabilities = detectorCapabilities,
         sabreStatus = sabreStatus,
         serviceRunning = serviceRunning,
         drivingMode = drivingMode,
@@ -945,8 +947,10 @@ private fun CockpitActiveBandBogeySlot(
 ) {
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorSessionMode by viewModel.detectorSessionMode.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
     val trackedBogeys by viewModel.activeTrackedBogeys.collectAsStateWithLifecycle()
+    val normalizedBogeys by viewModel.activeNormalizedBogeys.collectAsStateWithLifecycle()
     val recentR8Telemetry by viewModel.recentR8Telemetry.collectAsStateWithLifecycle()
     val unidenAutomation by viewModel.unidenAutomation.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -964,6 +968,8 @@ private fun CockpitActiveBandBogeySlot(
     ActiveBandBogeyTelemetryCard(
         connectionState = unidenState,
         detectorSessionMode = detectorSessionMode,
+        detectorCapabilities = detectorCapabilities,
+        normalizedBogeys = normalizedBogeys,
         isMuted = r8Muted,
         trackedBogeys = trackedBogeys,
         lastHitRecord = recentR8Telemetry.lastOrNull(),

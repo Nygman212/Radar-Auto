@@ -13,6 +13,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.TextView
+import com.example.state.DetectorCapabilities
 import com.example.state.HudGaugeSnapshot
 import com.example.state.SpeedLimitEvaluator
 import com.example.state.SpeedZone
@@ -57,6 +58,8 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     private var useMetricUnits: Boolean = false
     private var isNightTheme: Boolean = true
     private var isCompactLowDpiMode: Boolean = false
+    internal var lastObservedBogeyCount: Int = 0
+        private set
 
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
     val tileWidthDp: Float
@@ -110,7 +113,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     fun updateTelemetry(
         speedMph: Double,
         speedLimitMph: Int?,
-        activeRadar: UnidenAlert?,
+        activeRadar: UnidenAlert? = null,
         unidenState: UnidenConnectionState,
         isMuted: Boolean,
         isNight: Boolean,
@@ -119,19 +122,27 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
     ) {
         // Single source of truth for active radar frequencies is TopRightAlertHudView below SESSION;
         // bottom-right pod gauge strictly renders SPEED and LIMIT tiles alongside the detector status badge.
+        val normalizedBogeyCount = if (unidenState is UnidenConnectionState.Connected && (activeRadar != null || bogeyCount > 0)) {
+            bogeyCount.coerceAtLeast(if (activeRadar != null) 1 else 0)
+        } else {
+            0
+        }
+        val suppressedRadar: UnidenAlert? = if (normalizedBogeyCount >= 0 && activeRadar == null) null else null
         val nextSnapshot = SpeedLimitEvaluator.computeGaugeSnapshot(
             speedMph = speedMph,
             speedLimitMph = speedLimitMph,
-            activeRadar = null,
+            activeRadar = suppressedRadar,
             unidenState = unidenState,
             isMuted = isMuted
         )
         if (nextSnapshot == snapshot &&
+            normalizedBogeyCount == lastObservedBogeyCount &&
             isNight == this.isNightTheme &&
             useMetricUnits == this.useMetricUnits
         ) {
             return
         }
+        this.lastObservedBogeyCount = normalizedBogeyCount
         this.useMetricUnits = useMetricUnits
         this.isNightTheme = isNight
         this.snapshot = nextSnapshot
@@ -383,8 +394,16 @@ class DetectorStatusPillView @JvmOverloads constructor(
             detectorShortName: String,
             isManualScanFeedbackActive: Boolean = false
         ): String {
-            // Always return the compact 2-3 character detector model code (R8, R4, R9, V1, DET)
-            return normalizeDetectorShortName(detectorShortName)
+            val preferred = detectorShortName.trim()
+            val candidate = when {
+                preferred.isNotEmpty() -> preferred
+                unidenState is UnidenConnectionState.Connected && unidenState.deviceName.isNotBlank() ->
+                    unidenState.deviceName
+                isManualScanFeedbackActive || unidenState is UnidenConnectionState.Scanning ->
+                    TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME
+                else -> TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME
+            }
+            return normalizeDetectorShortName(candidate)
         }
     }
 
@@ -434,6 +453,18 @@ class DetectorStatusPillView @JvmOverloads constructor(
         setPadding(dp(HORIZONTAL_PADDING_DP), dp(VERTICAL_PADDING_DP), dp(HORIZONTAL_PADDING_DP), dp(VERTICAL_PADDING_DP))
         AutoHudTextFit.applyScaledSingleLineText(this, 12f, isCompactLowDpi = enabled)
         requestLayout()
+    }
+
+    fun updateStatus(
+        unidenState: UnidenConnectionState,
+        capabilities: DetectorCapabilities,
+        isManualScanFeedbackActive: Boolean = false
+    ) {
+        updateStatus(
+            unidenState = unidenState,
+            detectorShortName = capabilities.shortName,
+            isManualScanFeedbackActive = isManualScanFeedbackActive
+        )
     }
 
     fun updateStatus(

@@ -18,7 +18,9 @@ import android.widget.TextView
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatItem
 import com.example.state.ActiveThreatUiState
+import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
+import com.example.state.DetectorCapabilities
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
 import com.example.state.RadarBand
@@ -44,7 +46,7 @@ import kotlin.math.roundToInt
  *   `activeBogeys.size > 1`. When [supportsArrows] is `false` (e.g., R4 omni), omits the arrows cleanly
  *   with zero blank padding gap while retaining the multi-bogey count badge when `> 1`.
  * - **Right Primary Threat + Stacked R8 Multi-Bogey Rows:** Highest-priority threat
- *   (`Laser > Ka > K > MRCD > X`) shows bold Band + exact GHz above a full-width segmented bar meter,
+ *   (`Laser > Ka > K > MRCD > Gatso > X`) shows bold Band + exact GHz above a full-width segmented bar meter,
  *   with up to 2 secondary bogey rows underneath (Band + GHz, mini arrow if [supportsArrows], mini bar
  *   meter) plus a `+N MORE` pill whenever `> 3` bogeys are simultaneously active.
  */
@@ -58,7 +60,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         const val DEFAULT_DETECTOR_SHORT_NAME: String = "R8"
 
         /**
-         * Lightweight Phase 8-ready capability helper (no BLE refactor):
+         * Resolves default directional-arrow support from a detector short code:
          * R4 is omni-directional (`false`); R8, R9, and V1 support directional arrows (`true`).
          */
         fun resolveDefaultSupportsArrows(detectorShortName: String): Boolean {
@@ -70,9 +72,17 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     protected val density: Float = context.resources.displayMetrics.density
     protected fun dp(value: Float): Int = (value * density).roundToInt()
 
-    // Phase 8-ready lightweight UI/state properties (zero BLE churn)
-    var supportsArrows: Boolean = true
-    var detectorShortName: String = DEFAULT_DETECTOR_SHORT_NAME
+    // Live capability-driven state synchronized from DetectorCapabilities
+    var activeCapabilities: DetectorCapabilities = DetectorCapabilities.UNIDEN_R8
+        private set
+    var supportsArrows: Boolean = activeCapabilities.supportsArrows
+    var detectorShortName: String = activeCapabilities.shortName
+
+    fun applyCapabilities(capabilities: DetectorCapabilities) {
+        activeCapabilities = capabilities
+        supportsArrows = capabilities.supportsArrows
+        detectorShortName = capabilities.shortName.ifBlank { DEFAULT_DETECTOR_SHORT_NAME }
+    }
 
     private val radarRootRow: LinearLayout
     private val leftArrowPodColumn: LinearLayout
@@ -134,7 +144,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastIlluminatedDirections: Set<RadarDirection> = emptySet()
     private var lastPrimaryDirection: RadarDirection = RadarDirection.UNKNOWN
 
-    // Public inspection getters for layout/state coordination and Step 7.9.5 verification
+    // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
     val maxCardWidthPx: Int
         get() = dp(if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
@@ -393,7 +403,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
      * Primary multi-bogey radar binding API.
      *
      * Strictly hides the card (`View.GONE`) whenever [isDetectorConnected] is `false` OR
-     * [activeBogeys] is empty so zero map canvas is obscured during clear/disconnected driving.
+     * both [activeBogeys] and [normalizedBogeys] are empty so zero map canvas is obscured during
+     * clear/disconnected driving.
      */
     fun updateRadarBogeys(
         isDetectorConnected: Boolean,
@@ -406,12 +417,69 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         isGhostTail: Boolean = false,
         ghostRemainingSec: Int = 0,
         driverMode: DriverMode = DriverMode.ENTHUSIAST,
-        maxSecondaryRows: Int = MAX_SECONDARY_BOGEY_ROWS
+        maxSecondaryRows: Int = MAX_SECONDARY_BOGEY_ROWS,
+        capabilities: DetectorCapabilities? = null,
+        normalizedBogeys: List<Bogey> = emptyList()
     ) {
-        this.supportsArrows = supportsArrows
-        this.detectorShortName = detectorShortName.ifBlank { DEFAULT_DETECTOR_SHORT_NAME }
+        if (capabilities != null) {
+            activeCapabilities = capabilities
+            this.supportsArrows = capabilities.supportsArrows
+            this.detectorShortName = capabilities.shortName.ifBlank { DEFAULT_DETECTOR_SHORT_NAME }
+        } else {
+            this.supportsArrows = supportsArrows
+            this.detectorShortName = detectorShortName.ifBlank { DEFAULT_DETECTOR_SHORT_NAME }
+        }
+        val effectiveSupportsArrows = this.supportsArrows
+        val supportsFrequency = capabilities?.supportsFrequency ?: activeCapabilities.supportsFrequency
 
-        if (!isDetectorConnected || activeBogeys.isEmpty()) {
+        val cleanNormalized = normalizedBogeys.filter { !it.isJunked }
+        val resolvedBogeys: List<TrackedBogey> = when {
+            activeBogeys.isNotEmpty() && cleanNormalized.isNotEmpty() -> {
+                val byId = cleanNormalized.associateBy { it.id }
+                activeBogeys.mapIndexed { idx, tb ->
+                    val matched = byId[tb.key] ?: byId[tb.alertId] ?: cleanNormalized.getOrNull(idx)
+                    val normalizedGhz = if (!supportsFrequency || tb.band == RadarBand.LASER) {
+                        null
+                    } else {
+                        Bogey.mhzToGhz(matched?.frequencyMhz) ?: tb.frequencyGhz
+                    }
+                    val normalizedDir = if (effectiveSupportsArrows) {
+                        matched?.direction?.takeIf { it != RadarDirection.UNKNOWN } ?: tb.direction
+                    } else {
+                        RadarDirection.UNKNOWN
+                    }
+                    tb.copy(
+                        frequencyGhz = normalizedGhz,
+                        direction = normalizedDir
+                    )
+                }
+            }
+            activeBogeys.isNotEmpty() -> {
+                activeBogeys.map { tb ->
+                    tb.copy(
+                        frequencyGhz = if (supportsFrequency && tb.band != RadarBand.LASER) tb.frequencyGhz else null,
+                        direction = if (effectiveSupportsArrows) tb.direction else RadarDirection.UNKNOWN
+                    )
+                }
+            }
+            cleanNormalized.isNotEmpty() -> {
+                cleanNormalized.map { b ->
+                    TrackedBogey(
+                        key = b.id,
+                        alertId = b.id,
+                        band = b.band,
+                        frequencyGhz = if (supportsFrequency && b.band != RadarBand.LASER) Bogey.mhzToGhz(b.frequencyMhz) else null,
+                        direction = if (effectiveSupportsArrows) b.direction else RadarDirection.UNKNOWN,
+                        signalBars = b.signalStrength.coerceIn(1, 8),
+                        maxBars = 8,
+                        status = if (b.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT
+                    )
+                }
+            }
+            else -> emptyList()
+        }
+
+        if (!isDetectorConnected || resolvedBogeys.isEmpty()) {
             lastBogeys = emptyList()
             lastIlluminatedDirections = emptySet()
             lastPrimaryDirection = RadarDirection.UNKNOWN
@@ -422,18 +490,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         val cappedSecondaryRows = maxSecondaryRows.coerceIn(0, MAX_SECONDARY_BOGEY_ROWS)
-        val sorted = RadarBandMeterRenderer.sortBogeysByPriority(activeBogeys)
+        val sorted = RadarBandMeterRenderer.sortBogeysByPriority(resolvedBogeys)
         val primary = sorted.first()
         val secondaries = sorted.drop(1).take(cappedSecondaryRows)
         val overflowCount = (sorted.size - (1 + secondaries.size)).coerceAtLeast(0)
 
         lastBogeys = sorted
         lastPrimaryBand = primary.band
-        lastPrimaryDirection = primary.direction
-        lastIlluminatedDirections = sorted
-            .map { it.direction }
-            .filter { it != RadarDirection.UNKNOWN }
-            .toSet()
+        lastPrimaryDirection = if (effectiveSupportsArrows) primary.direction else RadarDirection.UNKNOWN
+        lastIlluminatedDirections = if (effectiveSupportsArrows) {
+            sorted
+                .map { it.direction }
+                .filter { it != RadarDirection.UNKNOWN }
+                .toSet()
+        } else {
+            emptySet()
+        }
         lastMutedSeconds = mutedRemainingSeconds.coerceAtLeast(0)
         lastIsGhostTail = isGhostTail
         lastGhostRemainingSec = ghostRemainingSec.coerceAtLeast(0)
@@ -453,7 +525,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         // 1. Left V1 Directional Arrow Pod + Circular Bogey Counter
         val showBogeyCount = sorted.size > 1
-        if (supportsArrows) {
+        if (effectiveSupportsArrows) {
             v1ArrowClusterView.visibility = View.VISIBLE
             v1ArrowClusterView.updateDirections(
                 primaryDirection = primary.direction,

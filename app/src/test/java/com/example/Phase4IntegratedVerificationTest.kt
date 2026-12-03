@@ -19,8 +19,6 @@ import com.example.service.SpeedAutoZoomController
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatItem
 import com.example.state.ActiveThreatSource
-import com.example.state.ClusterTbtMode
-import com.example.state.ClusterTelemetryMode
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
@@ -328,7 +326,6 @@ class Phase4IntegratedVerificationTest {
 
         // 1. Imperial emission -> non-zero Destination TravelEstimate in miles
         controller.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = liveStep,
             currentRoadName = "Jericho Tpke",
@@ -336,8 +333,6 @@ class Phase4IntegratedVerificationTest {
             drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
             isTripCompleted = false,
             nowEpochMs = 1_000L,
-            telemetryMode = ClusterTelemetryMode.AUTO,
-            activeVehicleProfile = flexProfile,
             useMetricUnits = false
         )
         assertEquals(1, emittedTrips.size)
@@ -348,7 +343,6 @@ class Phase4IntegratedVerificationTest {
 
         // 2. Metric emission -> non-zero Destination TravelEstimate in kilometers
         controller.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = liveStep.copy(remainingMeters = 7_500, remainingSeconds = 560),
             currentRoadName = "Jericho Tpke",
@@ -356,8 +350,6 @@ class Phase4IntegratedVerificationTest {
             drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
             isTripCompleted = false,
             nowEpochMs = 2_500L,
-            telemetryMode = ClusterTelemetryMode.AUTO,
-            activeVehicleProfile = flexProfile,
             useMetricUnits = true
         )
         val metEst = emittedTrips.last().destinationTravelEstimates.single()
@@ -365,9 +357,8 @@ class Phase4IntegratedVerificationTest {
         assertEquals(Distance.UNIT_KILOMETERS_P1, metEst.remainingDistance!!.displayUnit)
         assertEquals(560L, metEst.remainingTimeSeconds)
 
-        // 3. Brief recalculation -> holds last valid non-zero TravelEstimate while setting loading state
+        // 3. Brief recalculation -> holds last valid non-zero TravelEstimate while preserving step
         controller.syncState(
-            mode = ClusterTbtMode.SMART_HYBRID_GATED,
             destination = dest,
             step = liveStep.copy(remainingMeters = 0, remainingSeconds = 0, isRecalculating = true),
             currentRoadName = "Jericho Tpke",
@@ -375,8 +366,6 @@ class Phase4IntegratedVerificationTest {
             drivingEnvironmentMode = DrivingEnvironmentMode.CITY,
             isTripCompleted = false,
             nowEpochMs = 4_000L,
-            telemetryMode = ClusterTelemetryMode.AUTO,
-            activeVehicleProfile = flexProfile,
             useMetricUnits = true
         )
         val recalcTrip = emittedTrips.last()

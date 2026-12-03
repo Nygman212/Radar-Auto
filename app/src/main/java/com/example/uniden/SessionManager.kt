@@ -1,5 +1,7 @@
 package com.example.uniden
 
+import com.example.state.Bogey
+import com.example.state.DetectorCapabilities
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.UnidenAlert
@@ -72,6 +74,7 @@ class SessionManager {
         const val IO_KA_MIN_STRENGTH_TEN: Int = 3
         private const val POLICE_KA_TOLERANCE_MHZ: Int = 50
         private const val RETRIGGER_FREQ_TOLERANCE_GHZ: Double = 0.015
+        private const val RETRIGGER_FREQ_TOLERANCE_MHZ: Int = 15
         private const val DEBOUNCE_GAP_RESET_MS: Long = 2_000L
 
         val POLICE_KA_CENTERS_GHZ: List<Double> = listOf(33.800, 34.700, 35.500)
@@ -89,6 +92,17 @@ class SessionManager {
         }
 
         /**
+         * Returns true when integer [frequencyMhz] lies inside `±50 MHz` (strictly `< 50 MHz`) of a
+         * standard US police Ka center (`33,800`, `34,700`, or `35,500 MHz`).
+         */
+        fun isNearStandardPoliceKaMhz(frequencyMhz: Int?): Boolean {
+            if (frequencyMhz == null || frequencyMhz <= 0) return false
+            return POLICE_KA_CENTERS_MHZ.any { centerMhz ->
+                abs(frequencyMhz - centerMhz) < POLICE_KA_TOLERANCE_MHZ
+            }
+        }
+
+        /**
          * Returns true when [frequencyGhz] lies inside `±0.050 GHz` (strictly `< 50 MHz`) of a
          * standard US police Ka center (`33.800`, `34.700`, or `35.500 GHz`).
          * Off-center automotive interference at `33.750 GHz` (`delta == 50 MHz`) returns false.
@@ -96,17 +110,22 @@ class SessionManager {
         fun isNearStandardPoliceKa(frequencyGhz: Double?): Boolean {
             if (frequencyGhz == null || !frequencyGhz.isFinite() || frequencyGhz <= 0.0) return false
             val freqMhz = (frequencyGhz * 1_000.0).roundToInt()
-            return POLICE_KA_CENTERS_MHZ.any { centerMhz ->
-                abs(freqMhz - centerMhz) < POLICE_KA_TOLERANCE_MHZ
-            }
+            return isNearStandardPoliceKaMhz(freqMhz)
+        }
+
+        fun isInstantOnKaFastPath(bogey: Bogey): Boolean {
+            if (bogey.isJunked || bogey.band != RadarBand.KA) return false
+            if (isNearStandardPoliceKaMhz(bogey.frequencyMhz)) return true
+            return normalizedStrengthTen(bogey.signalStrength, 8) >= IO_KA_MIN_STRENGTH_TEN
         }
 
         /**
          * Returns true when a Ka-band packet qualifies for the zero-debounce IO Ka fast-path.
          */
         fun isInstantOnKaFastPath(alert: UnidenAlert): Boolean {
-            if (alert.band != RadarBand.KA) return false
-            if (isNearStandardPoliceKa(alert.frequencyGhz)) return true
+            if (alert.isJunked || alert.band != RadarBand.KA) return false
+            val freqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+            if (isNearStandardPoliceKaMhz(freqMhz)) return true
             return normalizedStrengthTen(alert.signalBars, alert.maxBars) >= IO_KA_MIN_STRENGTH_TEN
         }
 
@@ -115,10 +134,22 @@ class SessionManager {
          * immediately (`0 ms` delay) to `ACTIVE`.
          */
         fun shouldBypassDebounce(alert: UnidenAlert): Boolean {
+            if (alert.isJunked) return false
             if (isInstantOnKaFastPath(alert)) return true
             return alert.band == RadarBand.LASER ||
                 alert.band == RadarBand.POP ||
                 alert.isCorrelatedThreat
+        }
+
+        fun matchesSameSourceMhz(
+            bandA: RadarBand,
+            freqAMhz: Int?,
+            bandB: RadarBand,
+            freqBMhz: Int?
+        ): Boolean {
+            if (bandA != bandB) return false
+            if (freqAMhz == null || freqBMhz == null) return freqAMhz == freqBMhz
+            return RadarSignalIntelligence.frequenciesMatchMhz(freqAMhz, freqBMhz, RETRIGGER_FREQ_TOLERANCE_MHZ)
         }
 
         /**
@@ -133,6 +164,15 @@ class SessionManager {
             if (bandA != bandB) return false
             if (freqA == null || freqB == null) return freqA == freqB
             return RadarSignalIntelligence.frequenciesMatch(freqA, freqB, RETRIGGER_FREQ_TOLERANCE_GHZ)
+        }
+
+        fun isSameKaFrequencyMhz(ghostFreqMhz: Int?, incomingFreqMhz: Int?): Boolean {
+            if (ghostFreqMhz == null || incomingFreqMhz == null) return true
+            return RadarSignalIntelligence.frequenciesMatchMhz(
+                ghostFreqMhz,
+                incomingFreqMhz,
+                RETRIGGER_FREQ_TOLERANCE_MHZ
+            )
         }
 
         /**
@@ -230,10 +270,56 @@ class SessionManager {
     }
 
     /**
+     * Processes a normalized [Bogey] (or `null` when RF signal clears) taking [capabilities] into account.
+     * Any bogey with `isJunked == true` is rejected.
+     */
+    fun onBogey(
+        bogey: Bogey?,
+        capabilities: DetectorCapabilities = DetectorCapabilities.UNIDEN_R8,
+        isCorrelatedThreat: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): SessionUpdate {
+        if (bogey == null || bogey.isJunked) {
+            return onPacket(null, nowMs)
+        }
+        val normalizedBogey = if (!capabilities.supportsArrows && bogey.direction != RadarDirection.UNKNOWN) {
+            bogey.copy(direction = RadarDirection.UNKNOWN)
+        } else {
+            bogey
+        }
+        return onPacket(
+            alert = normalizedBogey.toUnidenAlert(
+                timestampMs = nowMs,
+                isCorrelatedThreat = isCorrelatedThreat
+            ),
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Processes a normalized [Bogey] frame (selecting the highest-priority non-junked bogey).
+     */
+    fun onBogeyFrame(
+        bogeys: List<Bogey>,
+        capabilities: DetectorCapabilities = DetectorCapabilities.UNIDEN_R8,
+        isCorrelatedThreat: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): SessionUpdate {
+        val validBogeys = bogeys.filterNot { it.isJunked }
+        val primary = validBogeys.firstOrNull { it.isPriority } ?: validBogeys.firstOrNull()
+        return onBogey(
+            bogey = primary,
+            capabilities = capabilities,
+            isCorrelatedThreat = isCorrelatedThreat,
+            nowMs = nowMs
+        )
+    }
+
+    /**
      * Processes an incoming Uniden R8 packet (or `null` when RF signal clears) at [nowMs].
      */
     fun onPacket(alert: UnidenAlert?, nowMs: Long = System.currentTimeMillis()): SessionUpdate {
-        if (alert == null) {
+        if (alert == null || alert.isJunked) {
             return handleSignalLoss(nowMs)
         }
 

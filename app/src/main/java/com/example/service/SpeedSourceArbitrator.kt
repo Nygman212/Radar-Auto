@@ -29,8 +29,13 @@ class SpeedSourceArbitrator {
     fun onR8Telemetry(
         speedMph: Double?,
         speedLimitMph: Int?,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        supportsDetectorGps: Boolean = true
     ) {
+        if (!supportsDetectorGps) {
+            clearR8Telemetry()
+            return
+        }
         if (speedMph != null && speedMph.isFinite() && speedMph in 0.0..240.0) {
             r8SpeedMph = speedMph
             r8SpeedAtMs = nowMs
@@ -60,14 +65,16 @@ class SpeedSourceArbitrator {
 
     fun resolve(
         r8Connected: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        supportsDetectorGps: Boolean = true
     ): ResolvedSpeedTelemetry {
-        val freshR8Speed = if (r8Connected && r8SpeedMph != null && (nowMs - r8SpeedAtMs) <= R8_SPEED_TTL_MS) {
+        val detectorGpsEligible = r8Connected && supportsDetectorGps
+        val freshR8Speed = if (detectorGpsEligible && r8SpeedMph != null && (nowMs - r8SpeedAtMs) <= R8_SPEED_TTL_MS) {
             r8SpeedMph
         } else {
             null
         }
-        val freshR8Limit = if (r8Connected && r8SpeedLimitMph != null && (nowMs - r8LimitAtMs) <= R8_LIMIT_TTL_MS) {
+        val freshR8Limit = if (detectorGpsEligible && r8SpeedLimitMph != null && (nowMs - r8LimitAtMs) <= R8_LIMIT_TTL_MS) {
             r8SpeedLimitMph
         } else {
             null
@@ -115,7 +122,7 @@ class SpeedSourceArbitrator {
                 speedLimitSource = limitSource,
                 r8SpeedMph = freshR8Speed,
                 r8SpeedLimitMph = freshR8Limit,
-                r8UpdatedAtMs = maxOf(r8SpeedAtMs, r8LimitAtMs)
+                r8UpdatedAtMs = if (detectorGpsEligible) maxOf(r8SpeedAtMs, r8LimitAtMs) else 0L
             )
         )
     }

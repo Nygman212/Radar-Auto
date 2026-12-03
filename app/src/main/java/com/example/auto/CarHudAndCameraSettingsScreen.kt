@@ -161,7 +161,7 @@ class CarHudAndCameraSettingsScreen(carContext: CarContext) : Screen(carContext)
                     .setTitle("Headlights & Cluster TBT")
                     .addText(
                         "Mach-E: ${current.machEHeadlightMode.shortLabel} (${current.headlightSolarOffsetMinutes}m) • " +
-                            "Cluster: ${current.clusterTbtMode.shortLabel}"
+                            "Cluster: Continuous Full-Trip"
                     )
                     .setBrowsable(true)
                     .setOnClickListener {

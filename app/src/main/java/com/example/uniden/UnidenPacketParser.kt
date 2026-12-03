@@ -1,6 +1,8 @@
 package com.example.uniden
 
 import android.bluetooth.BluetoothGattCharacteristic
+import com.example.state.Bogey
+import com.example.state.DetectorCapabilities
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.UnidenAlert
@@ -8,6 +10,7 @@ import com.example.state.UnidenSensitivityMode
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * Decodes Uniden R8 / R8w BLE GATT packets across both:
@@ -225,6 +228,15 @@ object UnidenPacketParser {
     }
 
     /**
+     * Builds the command frame to explicitly UNMUTE on the Uniden R4/R8/R9.
+     */
+    fun buildUnmuteCommand(): ByteArray {
+        val payload = byteArrayOf(FRAME_HEADER_0, FRAME_HEADER_1, CMD_MUTE, 0x00, 0x00)
+        val checksum = computeChecksum(payload)
+        return payload + checksum
+    }
+
+    /**
      * Builds protocol-matched MUTE command payloads for the connected GATT profile.
      * - Native Uniden R8w / R4w (`6EB675AB`): sends ASCII `MUTE\r\n` plus the checksummed
      *   binary `0xAA 0x55 0x10` frame for firmware compatibility.
@@ -239,6 +251,20 @@ object UnidenPacketParser {
             lower.contains("r8w") || lower.contains("6eb675ab") -> listOf(asciiMute, binaryMute)
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryMute, asciiMute)
             else -> listOf(binaryMute)
+        }
+    }
+
+    /**
+     * Builds protocol-matched UNMUTE command payloads for the connected GATT profile.
+     */
+    fun buildUnmuteCommandsForProfile(profileLabel: String): List<ByteArray> {
+        val lower = profileLabel.lowercase(Locale.US)
+        val asciiUnmute = "UNMUTE\r\n".toByteArray(StandardCharsets.US_ASCII)
+        val binaryUnmute = buildUnmuteCommand()
+        return when {
+            lower.contains("r8w") || lower.contains("6eb675ab") -> listOf(asciiUnmute, binaryUnmute)
+            lower.contains("uart") || lower.contains("nus") -> listOf(binaryUnmute, asciiUnmute)
+            else -> listOf(binaryUnmute)
         }
     }
 
@@ -282,12 +308,125 @@ object UnidenPacketParser {
         }
     }
 
-    private fun computeChecksum(bytes: ByteArray): Byte {
+    fun computeChecksum(bytes: ByteArray, length: Int = bytes.size): Byte {
         var sum = 0
-        for (b in bytes) {
-            sum = (sum + (b.toInt() and 0xFF)) and 0xFF
+        val bound = length.coerceIn(0, bytes.size)
+        for (i in 0 until bound) {
+            sum = (sum + (bytes[i].toInt() and 0xFF)) and 0xFF
         }
         return sum.toByte()
+    }
+
+    /**
+     * Builds a checksummed 10-byte Uniden B6xx binary alert frame for testing or replay.
+     */
+    fun buildChecksummedAlertFrame(
+        bandByte: Int = 0x03,
+        signalBars: Int = 6,
+        directionByte: Int = 0x01,
+        isMuted: Boolean = false,
+        frequencyMhz: Int = 34_712
+    ): ByteArray {
+        val payload = byteArrayOf(
+            FRAME_HEADER_0,
+            FRAME_HEADER_1,
+            0x01,
+            bandByte.toByte(),
+            signalBars.coerceIn(1, 8).toByte(),
+            directionByte.toByte(),
+            if (isMuted) 0x01 else 0x00,
+            ((frequencyMhz ushr 8) and 0xFF).toByte(),
+            (frequencyMhz and 0xFF).toByte()
+        )
+        return payload + computeChecksum(payload)
+    }
+
+    /**
+     * Validates a raw Uniden BLE frame (binary `0xAA 0x55` or ASCII CSV / telemetry) for framing
+     * integrity and checksum correctness. Returns `false` for malformed or corrupted frames.
+     */
+    fun validateUnidenFrame(raw: ByteArray): Boolean {
+        if (raw.isEmpty()) return false
+
+        // 1. Binary framed packet (0xAA 0x55)
+        if (raw.size >= 2 && raw[0] == FRAME_HEADER_0 && raw[1] == FRAME_HEADER_1) {
+            if (raw.size < 6) return false
+            if (raw.size == 6) {
+                val expectedSum = computeChecksum(raw, 5)
+                val expectedXor = RadarDetectorAdapter.computeXorChecksum(raw, 0, 5)
+                return raw[5] == expectedSum || raw[5] == expectedXor
+            }
+            val packetType = raw[2].toInt() and 0xFF
+            val bandByte = raw[3].toInt() and 0xFF
+            val signalByte = raw[4].toInt() and 0xFF
+            val directionByte = raw[5].toInt() and 0xFF
+            if (packetType != 0x00) {
+                if (bandByte !in 0x00..0x07) return false
+                if (signalByte !in 0..100) return false
+                if ((directionByte and 0xFC) != 0) return false
+            }
+            return when (raw.size) {
+                7 -> true
+                8 -> {
+                    val expectedSum = computeChecksum(raw, 7)
+                    val expectedXor = RadarDetectorAdapter.computeXorChecksum(raw, 0, 7)
+                    raw[7] == expectedSum || raw[7] == expectedXor
+                }
+                9 -> {
+                    val mhz = ((raw[7].toInt() and 0xFF) shl 8) or (raw[8].toInt() and 0xFF)
+                    mhz == 0 || mhz in Bogey.MIN_VALID_RADAR_FREQ_MHZ..Bogey.MAX_VALID_RADAR_FREQ_MHZ
+                }
+                10 -> {
+                    val mhz = ((raw[7].toInt() and 0xFF) shl 8) or (raw[8].toInt() and 0xFF)
+                    val freqOk = mhz == 0 || mhz in Bogey.MIN_VALID_RADAR_FREQ_MHZ..Bogey.MAX_VALID_RADAR_FREQ_MHZ
+                    val expectedSum = computeChecksum(raw, 9)
+                    val expectedXor = RadarDetectorAdapter.computeXorChecksum(raw, 0, 9)
+                    freqOk && (raw[9] == expectedSum || raw[9] == expectedXor)
+                }
+                else -> {
+                    val last = raw.lastIndex
+                    val expectedSum = computeChecksum(raw, last)
+                    val expectedXor = RadarDetectorAdapter.computeXorChecksum(raw, 0, last)
+                    raw[last] == expectedSum || raw[last] == expectedXor
+                }
+            }
+        }
+
+        // 2. Printable ASCII CSV alert or GPS/POI telemetry frame
+        var printable = 0
+        var meaningfulLen = 0
+        for (b in raw) {
+            val code = b.toInt() and 0xFF
+            if (code == 0x00 || code == 0x0A || code == 0x0D) continue
+            meaningfulLen++
+            if (code in 0x20..0x7E) printable++
+        }
+        if (meaningfulLen < 4 || printable != meaningfulLen) return false
+
+        val text = String(raw, StandardCharsets.US_ASCII)
+            .replace("\u0000", "")
+            .trim()
+        val starIdx = text.lastIndexOf('*')
+        if (starIdx > 0 && starIdx < text.length - 1) {
+            val hexTail = text.substring(starIdx + 1).trim()
+            val expectedCs = hexTail.toIntOrNull(16) ?: return false
+            val bodyBytes = text.substring(0, starIdx).toByteArray(StandardCharsets.US_ASCII)
+            val xorCs = RadarDetectorAdapter.computeXorChecksum(bodyBytes).toInt() and 0xFF
+            val sumCs = computeChecksum(bodyBytes).toInt() and 0xFF
+            if (expectedCs != xorCs && expectedCs != sumCs) return false
+        }
+
+        if (looksLikeAsciiCsvFrame(raw)) {
+            val cleanText = if (starIdx > 0) text.substring(0, starIdx) else text
+            val tokens = cleanText.split(',').map { it.trim() }
+            if (tokens.size < 3) return false
+            val firstInt = tokens.firstOrNull()?.toIntOrNull()
+            val hasKnownPrefix = tokens.firstOrNull()?.uppercase(Locale.US) in setOf("GPS", "STS", "STATUS", "POI", "SPD")
+            val hasBand = tokens.any { parseAsciiBandToken(it) != null }
+            return firstInt == 0 || firstInt == 1 || hasKnownPrefix || hasBand
+        }
+
+        return parseSpeedAndLimitTelemetry(raw) != null
     }
 
     /**
@@ -341,13 +480,14 @@ object UnidenPacketParser {
             return ParsedR8Packet.Heartbeat(isMuted = isMuted)
         }
 
-        val band = when (bandByte) {
+         val band = when (bandByte) {
             0x01 -> RadarBand.X
             0x02 -> RadarBand.K
             0x03 -> RadarBand.KA
             0x04 -> RadarBand.LASER
             0x05 -> RadarBand.POP
             0x06 -> RadarBand.MRCD
+            0x07 -> RadarBand.GATSO
             else -> RadarBand.UNKNOWN
         }
 
@@ -360,12 +500,13 @@ object UnidenPacketParser {
 
         val bars = signalByte.coerceIn(1, 8)
 
-        val freqGhz: Double? = if (raw.size - offset >= 7) {
+        val freqMhz: Int? = if (raw.size - offset >= 7) {
             val mhz = ((raw[offset + 5].toInt() and 0xFF) shl 8) or (raw[offset + 6].toInt() and 0xFF)
-            if (mhz in 9000..40000) mhz / 1000.0 else null
+            if (mhz in Bogey.MIN_VALID_RADAR_FREQ_MHZ..Bogey.MAX_VALID_RADAR_FREQ_MHZ) mhz else null
         } else {
             null
         }
+        val freqGhz: Double? = freqMhz?.let { it / 1000.0 }
 
         val alertId = "r8_${band.name}_${freqGhz?.let { String.format(Locale.US, "%.3f", it) } ?: "any"}_${direction.name}"
         return ParsedR8Packet.Alert(
@@ -377,7 +518,8 @@ object UnidenPacketParser {
                 maxBars = 8,
                 direction = direction,
                 isMuted = isMuted
-            )
+            ),
+            frequencyMhz = freqMhz
         )
     }
 
@@ -388,9 +530,11 @@ object UnidenPacketParser {
      * - `0,00,00,0,00,...` (idle / clear heartbeat)
      */
     internal fun parseAsciiCsvAlertPacket(raw: ByteArray): ParsedR8Packet {
-        val text = String(raw, StandardCharsets.US_ASCII)
+        val rawText = String(raw, StandardCharsets.US_ASCII)
             .replace("\u0000", "")
             .trim()
+        val starIdx = rawText.lastIndexOf('*')
+        val text = if (starIdx > 0) rawText.substring(0, starIdx).trim() else rawText
         val tokens = text.split(',').map { it.trim() }
         if (tokens.size < 3) {
             return ParsedR8Packet.Heartbeat(isMuted = false, rawSummary = text)
@@ -476,6 +620,7 @@ object UnidenPacketParser {
 
         val resolvedDirection = direction ?: RadarDirection.FRONT
         val bars = normalizeR8wSignalBars(rawStrength, parsedBand)
+        val freqMhz = Bogey.normalizeGhzToMhz(freqGhz)
 
         val alertId = "r8w_${parsedBand.name}_${freqGhz?.let { String.format(Locale.US, "%.3f", it) } ?: "any"}_${resolvedDirection.name}"
         return ParsedR8Packet.Alert(
@@ -488,8 +633,56 @@ object UnidenPacketParser {
                 direction = resolvedDirection,
                 isMuted = hasMuteFlag
             ),
-            rawStrength = rawStrength
+            rawStrength = rawStrength,
+            frequencyMhz = freqMhz
         )
+    }
+
+    /**
+     * Parses a validated Uniden packet directly into capability-normalized [Bogey] objects
+     * with integer [Bogey.frequencyMhz] (`34712`) and capability-gated [Bogey.direction].
+     */
+    fun parseNormalizedBogeyFrame(
+        raw: ByteArray,
+        capabilities: DetectorCapabilities = DetectorCapabilities.UNIDEN_R8
+    ): List<Bogey> {
+        return when (val parsed = parseAlertPacket(raw)) {
+            is ParsedR8Packet.Alert -> {
+                if (parsed.alert.band == RadarBand.UNKNOWN) {
+                    emptyList()
+                } else {
+                    val direction = if (capabilities.supportsArrows) {
+                        parsed.alert.direction
+                    } else {
+                        RadarDirection.UNKNOWN
+                    }
+                    val freqMhz = if (capabilities.supportsFrequency && parsed.alert.band != RadarBand.LASER) {
+                        parsed.frequencyMhz ?: Bogey.normalizeGhzToMhz(parsed.alert.frequencyGhz)
+                    } else {
+                        null
+                    }
+                    val strength = if (parsed.alert.band == RadarBand.LASER) {
+                        8
+                    } else {
+                        parsed.alert.signalBars.coerceIn(1, 8)
+                    }
+                    val bogeyId = "uniden_${capabilities.shortName.lowercase(Locale.US)}_${parsed.alert.band.name}_${freqMhz ?: "any"}_${direction.name}"
+                    listOf(
+                        Bogey(
+                            id = bogeyId,
+                            band = parsed.alert.band,
+                            frequencyMhz = freqMhz,
+                            signalStrength = strength,
+                            direction = direction,
+                            isPriority = true,
+                            isMuted = parsed.alert.isMuted,
+                            isJunked = false
+                        )
+                    )
+                }
+            }
+            is ParsedR8Packet.Heartbeat -> emptyList()
+        }
     }
 
     private fun parseAsciiBandToken(token: String): RadarBand? {
@@ -498,7 +691,8 @@ object UnidenPacketParser {
             "K", "K-BAND", "KBAND" -> RadarBand.K
             "X", "X-BAND", "XBAND" -> RadarBand.X
             "LA", "L", "LASER", "LSR", "LIDAR" -> RadarBand.LASER
-            "MRCD", "MRCT", "MULTARADAR", "GATSO" -> RadarBand.MRCD
+            "MRCD", "MRCT", "MULTARADAR" -> RadarBand.MRCD
+            "GATSO" -> RadarBand.GATSO
             "POP" -> RadarBand.POP
             else -> null
         }
@@ -543,7 +737,8 @@ object UnidenPacketParser {
     sealed interface ParsedR8Packet {
         data class Alert(
             val alert: UnidenAlert,
-            val rawStrength: Int? = null
+            val rawStrength: Int? = null,
+            val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(alert.frequencyGhz)
         ) : ParsedR8Packet
 
         data class Heartbeat(

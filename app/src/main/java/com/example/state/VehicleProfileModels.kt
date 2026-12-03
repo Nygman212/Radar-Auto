@@ -5,36 +5,23 @@ import org.json.JSONObject
 import java.util.Locale
 
 /**
- * Per-vehicle instrument cluster telemetry projection preference stored inside each [VehicleProfile]
- * and configurable from Phone Settings -> Appearance.
- *
- * Kept separate from legacy Android Auto [ClusterTbtMode] so existing Android Auto settings
- * screens remain completely untouched.
+ * Per-vehicle instrument cluster telemetry projection mode stored inside each [VehicleProfile].
+ * Every vehicle runs Continuous Full-Trip projection at 1 Hz.
  */
 enum class ClusterTelemetryMode(
     val label: String,
     val shortLabel: String,
     val description: String
 ) {
-    AUTO(
-        label = "Auto (Per-Vehicle)",
-        shortLabel = "Auto",
-        description = "Auto-detects SYNC 4A / Mach-E (Gated) vs SYNC 3 / Flex & others (Full-Trip)"
-    ),
-    GATED(
-        label = "Gated",
-        shortLabel = "Gated",
-        description = "Smart Hybrid Gated TBT (1.5 mi highway / 750 ft or 25s surface)"
-    ),
     CONTINUOUS_FULL_TRIP(
         label = "Continuous Full-Trip",
         shortLabel = "Full-Trip",
-        description = "Streams street, miles to go, ETA & next turn continuously at 1 Hz (SYNC 3)"
+        description = "Streams street, miles to go, ETA & next turn continuously at 1 Hz"
     );
 
     companion object {
         fun fromStorageName(raw: String?): ClusterTelemetryMode {
-            return entries.firstOrNull { it.name == raw } ?: AUTO
+            return CONTINUOUS_FULL_TRIP
         }
     }
 }
@@ -43,7 +30,6 @@ enum class ClusterTelemetryMode(
  * Resolved runtime cluster projection mode actually executed by [com.example.auto.ClusterNavigationController].
  */
 enum class EffectiveClusterEmissionMode(val label: String) {
-    GATED("Smart Hybrid Gated"),
     CONTINUOUS_FULL_TRIP("Continuous Full-Trip")
 }
 
@@ -146,7 +132,7 @@ data class VehicleProfile(
     val avatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
     val paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
     val stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
-    val clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.AUTO,
+    val clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
     val bluetoothAddress: String? = null,
     val bluetoothName: String? = null,
     val carMake: String? = null,
@@ -310,7 +296,7 @@ data class VehicleProfile(
             avatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
             paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
             stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
-            clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.AUTO
+            clusterTelemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP
         ): VehicleProfile = VehicleProfile(
             id = DEFAULT_STANDALONE_ID,
             displayName = DEFAULT_STANDALONE_LABEL,
@@ -332,7 +318,7 @@ data class VehicleProfile(
             avatarModel = VehicleAvatarModel.MACH_E,
             paintColor = paintColor,
             stripeStyle = VehicleStripeStyle.normalizeForModel(VehicleAvatarModel.MACH_E, stripeStyle),
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             carMake = "Ford",
             carModel = "Mustang Mach-E",
             isBuiltInPreset = true,
@@ -349,7 +335,7 @@ data class VehicleProfile(
             avatarModel = VehicleAvatarModel.MUSTANG,
             paintColor = paintColor,
             stripeStyle = VehicleStripeStyle.normalizeForModel(VehicleAvatarModel.MUSTANG, stripeStyle),
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             carMake = "Ford",
             carModel = "Mustang",
             isBuiltInPreset = true,
@@ -365,7 +351,7 @@ data class VehicleProfile(
             avatarModel = VehicleAvatarModel.FLEX,
             paintColor = paintColor,
             stripeStyle = VehicleStripeStyle.NONE,
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             carMake = "Ford",
             carModel = "Flex",
             carYear = 2018,
@@ -382,7 +368,7 @@ data class VehicleProfile(
             avatarModel = VehicleAvatarModel.BMW_E93,
             paintColor = paintColor,
             stripeStyle = VehicleStripeStyle.NONE,
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             carMake = "BMW",
             carModel = "335i E93",
             convertibleInteriorColor = ConvertibleInteriorColor.defaultForModel(VehicleAvatarModel.BMW_E93),
@@ -399,7 +385,7 @@ data class VehicleProfile(
             avatarModel = VehicleAvatarModel.LUCID_AIR,
             paintColor = ModelPaintCatalog.normalizePaintForModel(VehicleAvatarModel.LUCID_AIR, paintColor),
             stripeStyle = VehicleStripeStyle.NONE,
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             carMake = "Lucid",
             carModel = "Air",
             isBuiltInPreset = true,
@@ -411,11 +397,7 @@ data class VehicleProfile(
 
 /**
  * Pure deterministic classifier for vehicle auto-detection and cluster emission mode resolution.
- *
- * Auto-detect rules:
- * - Mustang Mach-E / SYNC 4 / SYNC 4A -> [EffectiveClusterEmissionMode.GATED]
- * - Ford Flex / SYNC 3 -> [EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP]
- * - Unrecognized vehicles / Standalone default -> [EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP]
+ * Every vehicle runs [EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP] (1 Hz continuous stream).
  */
 object VehicleProfileClassifier {
 
@@ -514,42 +496,19 @@ object VehicleProfileClassifier {
     }
 
     fun resolveEffectiveClusterMode(
-        telemetryMode: ClusterTelemetryMode,
+        telemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
         profile: VehicleProfile? = null,
         identity: VehicleIdentity? = null
     ): EffectiveClusterEmissionMode {
-        return when (telemetryMode) {
-            ClusterTelemetryMode.GATED -> EffectiveClusterEmissionMode.GATED
-            ClusterTelemetryMode.CONTINUOUS_FULL_TRIP -> EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
-            ClusterTelemetryMode.AUTO -> when {
-                isMustangMachEOrSync4(profile, identity) -> EffectiveClusterEmissionMode.GATED
-                isFordFlexOrSync3(profile, identity) -> EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
-                // Confirmed default: unrecognized vehicles use Continuous Full-Trip
-                else -> EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
-            }
-        }
+        return EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
     }
 
     fun describeResolution(
-        telemetryMode: ClusterTelemetryMode,
+        telemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
         profile: VehicleProfile? = null,
         identity: VehicleIdentity? = null
     ): String {
-        val effective = resolveEffectiveClusterMode(telemetryMode, profile, identity)
-        return when (telemetryMode) {
-            ClusterTelemetryMode.GATED ->
-                "Override: Smart Hybrid Gated (1.5 mi hwy • 750 ft / 25s surface)"
-            ClusterTelemetryMode.CONTINUOUS_FULL_TRIP ->
-                "Override: Continuous Full-Trip (1 Hz street, miles, ETA & turn)"
-            ClusterTelemetryMode.AUTO -> when {
-                isMustangMachEOrSync4(profile, identity) ->
-                    "Auto -> ${effective.label} (SYNC 4A / Mustang Mach-E)"
-                isFordFlexOrSync3(profile, identity) ->
-                    "Auto -> ${effective.label} (SYNC 3 / Ford Flex)"
-                else ->
-                    "Auto -> ${effective.label} (Default for SYNC 3 & other vehicles)"
-            }
-        }
+        return "Continuous Full-Trip (1 Hz street, miles, ETA & turn)"
     }
 
     /**
@@ -673,7 +632,7 @@ object VehicleProfileClassifier {
                 avatarModel = familyModel,
                 paintColor = ModelPaintCatalog.normalizePaintForModel(familyModel, defaultFamilyPaint),
                 stripeStyle = VehicleStripeStyle.NONE,
-                clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+                clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
                 bluetoothAddress = cleanMac,
                 bluetoothName = cleanBtName,
                 carMake = identity.carMake?.trim()?.takeIf { it.isNotEmpty() },
@@ -852,7 +811,7 @@ object VehicleProfileClassifier {
             avatarModel = suggestedModel,
             paintColor = ModelPaintCatalog.normalizePaintForModel(suggestedModel, defaultPaint),
             stripeStyle = VehicleStripeStyle.NONE,
-            clusterTelemetryMode = ClusterTelemetryMode.AUTO,
+            clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             bluetoothAddress = cleanMac,
             bluetoothName = cleanName,
             isBuiltInPreset = false,

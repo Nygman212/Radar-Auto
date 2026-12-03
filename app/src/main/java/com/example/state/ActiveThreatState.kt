@@ -231,63 +231,65 @@ object ActiveThreatResolver {
 
         val synchronizedAlertsForRisk = normalizedAheadAlerts.map { it.first }
 
-        // 2. Active Uniden R8 Radar Lock (Priority Tier 4)
-        val hasActiveRadarLock = activeRadar != null
-        if (activeRadar != null) {
-            val bandPrefix = when (activeRadar.band) {
+        // 2. Active Uniden R8 Radar Lock (Priority Tier 4) — strictly ignoring isJunked bogeys
+        val cleanActiveRadar = activeRadar?.takeUnless { it.isJunked }
+        val hasActiveRadarLock = cleanActiveRadar != null
+        if (cleanActiveRadar != null) {
+            val bandPrefix = when (cleanActiveRadar.band) {
                 RadarBand.KA -> "Ka"
                 RadarBand.K -> "K"
                 RadarBand.X -> "X"
                 RadarBand.LASER -> "LASER"
                 RadarBand.MRCD -> "MRCD"
+                RadarBand.GATSO -> "Gatso"
                 RadarBand.POP -> "POP"
                 RadarBand.UNKNOWN -> "Radar"
             }
             val primaryHeader = when {
-                activeRadar.band == RadarBand.LASER -> "LASER DETECTED"
-                activeRadar.frequencyGhz != null && activeRadar.frequencyGhz > 0.0 ->
-                    "$bandPrefix ${String.format(Locale.US, "%.3f GHz", activeRadar.frequencyGhz)}"
+                cleanActiveRadar.band == RadarBand.LASER -> "LASER DETECTED"
+                cleanActiveRadar.frequencyGhz != null && cleanActiveRadar.frequencyGhz > 0.0 ->
+                    "$bandPrefix ${String.format(Locale.US, "%.3f GHz", cleanActiveRadar.frequencyGhz)}"
                 else -> "$bandPrefix Radar"
             }
             val gunFamily = RadarSignalIntelligence.identifyGunFamilyHint(
-                band = activeRadar.band,
-                frequencyGhz = activeRadar.frequencyGhz
+                band = cleanActiveRadar.band,
+                frequencyGhz = cleanActiveRadar.frequencyGhz
             )
-            val dirLabel = when (activeRadar.direction) {
+            val dirLabel = when (cleanActiveRadar.direction) {
                 RadarDirection.FRONT -> "Front"
                 RadarDirection.REAR -> "Rear"
                 RadarDirection.SIDE -> "Side"
                 RadarDirection.UNKNOWN -> null
             }
-            val mutedSec = mutedRemainingProvider(activeRadar.id, true)
-            val isRadarSilent = activeRadar.isGhostTail || activeRadar.isMuted || mutedSec > 0 ||
+            val mutedSec = mutedRemainingProvider(cleanActiveRadar.id, true)
+            val isRadarSilent = cleanActiveRadar.isGhostTail || cleanActiveRadar.isMuted || mutedSec > 0 ||
                 LowLevelAlertPolicy.isSilentRadarAlert(
-                    alert = activeRadar,
+                    alert = cleanActiveRadar,
                     settings = settings,
-                    isInstantOn = activeRadar.isInstantOnHit
+                    isInstantOn = cleanActiveRadar.isInstantOnHit
                 )
-            val maxBars = activeRadar.maxBars.coerceAtLeast(1)
+            val maxBars = cleanActiveRadar.maxBars.coerceAtLeast(1)
             val contextSubtitle = buildList {
-                if (activeRadar.isGhostTail) add("IO Hold")
+                if (cleanActiveRadar.isGhostTail) add("IO Hold")
                 if (dirLabel != null) add(dirLabel)
                 if (!gunFamily.isNullOrBlank()) add(gunFamily)
-                if (activeRadar.signalBars > 0) {
-                    val label = if (activeRadar.isGhostTail) "Peak" else "Signal"
-                    add("$label ${activeRadar.signalBars}/$maxBars")
+                if (cleanActiveRadar.signalBars > 0) {
+                    val label = if (cleanActiveRadar.isGhostTail) "Peak" else "Signal"
+                    add("$label ${cleanActiveRadar.signalBars}/$maxBars")
                 }
-                if (activeRadar.isCorrelatedThreat) add("Confirmed Threat")
+                if (cleanActiveRadar.isCorrelatedThreat) add("Confirmed Threat")
             }.joinToString(" • ").ifBlank { "Uniden R8 Active" }
 
             val shortLabel = when {
-                activeRadar.band == RadarBand.LASER -> "Laser"
-                activeRadar.frequencyGhz != null && activeRadar.frequencyGhz > 0.0 ->
-                    "$bandPrefix ${String.format(Locale.US, "%.1f", activeRadar.frequencyGhz)}"
-                else -> activeRadar.band.displayName
+                cleanActiveRadar.band == RadarBand.LASER -> "Laser"
+                cleanActiveRadar.frequencyGhz != null && cleanActiveRadar.frequencyGhz > 0.0 ->
+                    "$bandPrefix ${String.format(Locale.US, "%.1f", cleanActiveRadar.frequencyGhz)}"
+                else -> cleanActiveRadar.band.displayName
             }
 
             candidates.add(
                 ActiveThreatItem(
-                    id = activeRadar.id,
+                    id = cleanActiveRadar.id,
                     category = ActiveThreatCategory.RADAR,
                     badgeLabel = ActiveThreatCategory.RADAR.badgeLabel,
                     shortLabel = shortLabel,
@@ -300,23 +302,23 @@ object ActiveThreatResolver {
                     formattedDistance = null,
                     isRadar = true,
                     isSilent = isRadarSilent,
-                    isCritical = activeRadar.isGhostTail ||
-                        activeRadar.isInstantOnHit ||
-                        activeRadar.isCorrelatedThreat ||
-                        activeRadar.band == RadarBand.LASER ||
-                        activeRadar.band == RadarBand.KA ||
-                        activeRadar.signalBars >= 5,
-                    isCorrelatedThreat = activeRadar.isCorrelatedThreat,
-                    radarBand = activeRadar.band,
-                    radarFrequencyGhz = activeRadar.frequencyGhz,
-                    radarSignalBars = activeRadar.signalBars,
+                    isCritical = cleanActiveRadar.isGhostTail ||
+                        cleanActiveRadar.isInstantOnHit ||
+                        cleanActiveRadar.isCorrelatedThreat ||
+                        cleanActiveRadar.band == RadarBand.LASER ||
+                        cleanActiveRadar.band == RadarBand.KA ||
+                        cleanActiveRadar.signalBars >= 5,
+                    isCorrelatedThreat = cleanActiveRadar.isCorrelatedThreat,
+                    radarBand = cleanActiveRadar.band,
+                    radarFrequencyGhz = cleanActiveRadar.frequencyGhz,
+                    radarSignalBars = cleanActiveRadar.signalBars,
                     radarMaxBars = maxBars,
-                    radarDirection = activeRadar.direction,
+                    radarDirection = cleanActiveRadar.direction,
                     radarGunFamily = gunFamily,
                     mutedRemainingSeconds = mutedSec,
-                    isInstantOnHit = activeRadar.isInstantOnHit,
-                    isGhostTail = activeRadar.isGhostTail,
-                    ghostTailRemainingSec = activeRadar.ghostTailRemainingSec
+                    isInstantOnHit = cleanActiveRadar.isInstantOnHit,
+                    isGhostTail = cleanActiveRadar.isGhostTail,
+                    ghostTailRemainingSec = cleanActiveRadar.ghostTailRemainingSec
                 )
             )
         }

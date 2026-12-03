@@ -753,7 +753,7 @@ object VoiceAlertPolicy {
     fun shouldSuppressRearRadarVoice(alert: UnidenAlert): Boolean {
         if (alert.direction != RadarDirection.REAR) return false
         return when (alert.band) {
-            RadarBand.KA, RadarBand.LASER, RadarBand.MRCD, RadarBand.POP -> false
+            RadarBand.KA, RadarBand.LASER, RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP -> false
             RadarBand.K, RadarBand.X, RadarBand.UNKNOWN -> true
         }
     }

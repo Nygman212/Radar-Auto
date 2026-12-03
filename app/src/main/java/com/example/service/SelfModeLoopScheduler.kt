@@ -46,7 +46,6 @@ internal object SelfModeLoopScheduler {
         SelfModeDriveReplayEngine.loopJob?.cancel()
         SelfModeDriveReplayEngine.faultExpiresAtMs = 0L
         SelfModeDriveReplayEngine.hasSyntheticThreatOverride = true
-        SelfModeDriveReplayEngine.benchGatingStateMachine.reset()
 
         val nowMs = System.currentTimeMillis()
         RadarAppState.updateSimulationLoopActive(true)
@@ -149,7 +148,6 @@ internal object SelfModeLoopScheduler {
         SelfModeDriveReplayEngine.faultResetJob = null
         SelfModeDriveReplayEngine.faultExpiresAtMs = 0L
         SelfModeDriveReplayEngine.hasSyntheticThreatOverride = false
-        SelfModeDriveReplayEngine.benchGatingStateMachine.reset()
 
         synchronized(SelfModeDriveReplayEngine.loopTrailPoints) {
             SelfModeDriveReplayEngine.loopTrailPoints.clear()
@@ -217,7 +215,6 @@ internal object SelfModeLoopScheduler {
         SelfModeDriveReplayEngine.loopActiveStepIndex = 0
         SelfModeDriveReplayEngine.loopWatchdog.reset()
         SelfModeDriveReplayEngine.faultExpiresAtMs = 0L
-        SelfModeDriveReplayEngine.benchGatingStateMachine.reset()
         SelfModeDriveReplayEngine.resetEphemeralLiveGaugeAndMotion()
         SelfModeDriveReplayEngine.updateReplayState(
             SelfModeDriveReplayEngine._state.value.copy(
@@ -269,7 +266,6 @@ internal object SelfModeLoopScheduler {
         SelfModeDriveReplayEngine.loopActiveStepIndex = 0
         SelfModeDriveReplayEngine.loopWatchdog.reset()
         SelfModeDriveReplayEngine.hasSyntheticThreatOverride = false
-        SelfModeDriveReplayEngine.benchGatingStateMachine.reset()
 
         // Clear all synthetic navigation, threat, GPS-loss, and radar overrides cleanly
         RadarAppState.updateActiveDestination(null)

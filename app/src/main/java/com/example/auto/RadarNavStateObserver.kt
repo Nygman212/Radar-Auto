@@ -519,29 +519,6 @@ internal class RadarNavStateObserver(
             screen.unidenState = state
             if (state is UnidenConnectionState.Connected) {
                 screen.manualBleScanFeedbackUntilMs = 0L
-                val upperName = state.deviceName.uppercase(Locale.US)
-                when {
-                    upperName.contains("R4") -> {
-                        screen.detectorShortName = "R4"
-                        screen.detectorSupportsArrows = false
-                    }
-                    upperName.contains("R9") -> {
-                        screen.detectorShortName = "R9"
-                        screen.detectorSupportsArrows = true
-                    }
-                    upperName.contains("V1") || upperName.contains("VALENTINE") -> {
-                        screen.detectorShortName = "V1"
-                        screen.detectorSupportsArrows = true
-                    }
-                    upperName.contains("R8") || upperName.contains("UNIDEN") -> {
-                        screen.detectorShortName = "R8"
-                        screen.detectorSupportsArrows = true
-                    }
-                }
-                screen.topRightAlertView?.let { hud ->
-                    hud.detectorShortName = screen.detectorShortName
-                    hud.supportsArrows = screen.detectorSupportsArrows
-                }
             }
             screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
             screen.hudBinder.updateHudOverlay()
@@ -559,6 +536,23 @@ internal class RadarNavStateObserver(
             screen.surfaceController.applyAutomaticMapStyle()
             screen.surfaceController.refreshVehicleMarkerHeadlights()
             screen.hudBinder.updateHudOverlay()
+        }
+        screen.screenScope.launch {
+            RadarAppState.activeDetectorCapabilities.collect { capabilities ->
+                screen.activeDetectorCapabilities = capabilities
+                screen.detectorSupportsArrows = capabilities.supportsArrows
+                screen.detectorShortName = capabilities.shortName
+                screen.topRightAlertView?.applyCapabilities(capabilities)
+                screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
+                screen.hudBinder.updateHudOverlay()
+                screen.invalidateTemplateIfChanged()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.activeNormalizedBogeys.collect { normalized ->
+                screen.activeNormalizedBogeys = normalized
+                screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
+            }
         }
         screen.screenScope.launch {
             RadarAppState.activeBogeyCount.collect {
@@ -614,9 +608,10 @@ internal class RadarNavStateObserver(
                 status.summary.generatedAtMs > lastThreatSummaryToastAtMs
             ) {
                 lastThreatSummaryToastAtMs = status.summary.generatedAtMs
+                val badge = screen.activeDetectorCapabilities.shortName
                 CarToast.makeText(
                     screen.carContext,
-                    "R8 ${status.summary.threatLevel}: ${status.summary.headline}",
+                    "$badge ${status.summary.threatLevel}: ${status.summary.headline}",
                     CarToast.LENGTH_SHORT
                 ).show()
             }
@@ -797,7 +792,6 @@ internal class RadarNavStateObserver(
             }
         }
         screen.clusterNavController.syncState(
-            mode = currentSettings.clusterTbtMode,
             destination = if (screen.isRouteOverviewMode) null else RadarAppState.activeDestination.value,
             step = normalizedStep,
             currentRoadName = normalizedCurrentRoad,
@@ -805,12 +799,7 @@ internal class RadarNavStateObserver(
             drivingEnvironmentMode = screen.drivingEnvironmentMode,
             isTripCompleted = screen.completedTripSummary != null || RadarAppState.tripCompleted.value,
             isHandedOffToExternalNav = RadarAppState.clusterHandedOffToExternalNav.value,
-            highwayAdvanceMiles = maxOf(3.0f, currentSettings.tbtHighwayAdvanceMiles),
-            surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
             forceUpdate = forceUpdate,
-            telemetryMode = currentSettings.clusterTelemetryMode,
-            activeVehicleProfile = RadarAppState.activeVehicleProfile.value,
-            connectedVehicleIdentity = RadarAppState.connectedVehicleIdentity.value,
             activeRoutePlan = activePlan,
             useMetricUnits = currentSettings.useMetricUnits
         )

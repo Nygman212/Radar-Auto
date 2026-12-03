@@ -9,14 +9,14 @@
     <string name="nav_settings">Settings</string>
     <string name="nav_diagnostics">Diagnostics</string>
     <string name="status_nav_sdk">TomTom Nav</string>
-    <string name="status_uniden_r8">Uniden R8</string>
+    <string name="status_uniden_r8">Radar Detector</string>
     <string name="status_sabre">SABRE</string>
     <string name="accept_nav_terms">Initialize TomTom Nav</string>
     <string name="start_telemetry_service">Start HUD Service</string>
     <string name="stop_telemetry_service">Stop HUD Service</string>
-    <string name="mute_r8">Mute R8</string>
-    <string name="unmute_r8">Unmute R8</string>
-    <string name="connect_r8">Connect R8</string>
+    <string name="mute_r8">Mute Radar</string>
+    <string name="unmute_r8">Unmute Radar</string>
+    <string name="connect_r8">Connect Detector</string>
     <string name="disconnect_r8">Disconnect</string>
     <string name="search_destination_hint">Search address, highway exit, or place</string>
     <string name="push_to_auto">Start Route &amp; Push to Auto</string>
@@ -51,7 +51,7 @@
     <string name="band_tones_title">Band-Distinct Alert Tones</string>
     <string name="geiger_ticks_title">Bar-Scaled Geiger Ticks</string>
     <string name="bsm_filter_title">K-Band BSM Filter</string>
-    <string name="auto_r8_mode_title">Speed-Based R8 Modes</string>
+    <string name="auto_r8_mode_title">Speed-Based Radar Modes</string>
     <string name="adaptive_polling_title">Speed-Adaptive Polling</string>
     <string name="risk_score_toggle_title">Live 0–100 Risk Score &amp; Route Tint</string>
     <string name="avg_speed_toggle_title">Average Speed Zones Tracker</string>
@@ -95,7 +95,7 @@
     <string name="perf_distance_runs">Distance Runs (Time &amp; Trap Speed)</string>
     <string name="perf_recent_runs">Recent Runs</string>
     <string name="perf_recent_runs_toggle_cd">Toggle Recent Runs history</string>
-    <string name="perf_empty_runs">Stop for standing and distance runs, or roll through mid-range speed thresholds using GPS / R8 telemetry.</string>
+    <string name="perf_empty_runs">Stop for standing and distance runs, or roll through mid-range speed thresholds using GPS / radar telemetry.</string>
     <string name="perf_hold_reset_hint">Hold any recorded high score for 2s to reset</string>
     <string name="perf_holding_reset_label">Hold 2s to reset…</string>
     <string name="perf_reset_metric_title">Reset %1$s High Score?</string>
@@ -135,8 +135,6 @@
     <string name="mache_headlight_section_title">Mach-E Map Icon Headlights</string>
     <string name="mache_headlight_auto_dark_note">Requires Android Auto Day/Night mode set to Automatic, not Always Dark</string>
     <string name="mache_headlight_offset_title">Sunrise / Sunset Offset</string>
-    <string name="cluster_tbt_section_title">Instrument Cluster Turn-by-Turn</string>
-    <string name="cluster_tbt_gated_desc">Smart Hybrid Gated activates turn-by-turn within your configured Highway and Surface thresholds (or 120s / 25s). Switch to Always On if your head unit stutters on gated transitions.</string>
     <string name="overview_search_placeholder">Search destination…</string>
     <string name="overview_fit_route">Fit Route</string>
     <string name="overview_recenter">Recenter</string>
@@ -144,7 +142,7 @@
     <string name="overview_search_sheet_title">Choose Destination</string>
     <string name="overview_routes_count_format">%1$d routes</string>
     <string name="diagnostics_session_export_title">SESSION EXPORT (LAST 24H)</string>
-    <string name="diagnostics_session_export_subtitle">Export 24-hour route breadcrumbs, Uniden R8 encounters, and active WzSabre alerts via Android Share.</string>
+    <string name="diagnostics_session_export_subtitle">Export 24-hour route breadcrumbs, radar detector encounters, and active WzSabre alerts via Android Share.</string>
     <string name="diagnostics_export_gpx">Export GPX</string>
     <string name="diagnostics_export_geojson">Export GeoJSON</string>
     <string name="sabre_wake_alt_startup_button">Wake WZSabre (Alt Startup)</string>
@@ -166,14 +164,11 @@
     <string name="audio_ducking_threat_only_subtitle">Duck music strictly for spoken radar &amp; SABRE threat alerts (silent route updates never duck)</string>
     <string name="auto_mute_xk_title">X &amp; K Band Auto-Mute Delay</string>
     <string name="auto_mute_ka_other_title">Ka, MRCD &amp; Other Bands Auto-Mute Delay</string>
-    <string name="auto_mute_split_caption">After delay expires, silences app audio &amp; sends R8 BLE mute while keeping the visual HUD card active (0s = Off)</string>
+    <string name="auto_mute_split_caption">After delay expires, silences app audio &amp; sends BLE detector mute while keeping the visual HUD card active (0s = Off)</string>
     <string name="auto_lockout_pass_count_title">Auto-Lockout Pass Count</string>
     <string name="auto_lockout_pass_count_caption">Consistent passes required before a stationary K/X false source is auto-locked</string>
     <string name="arrival_debrief_duration_title">North-Up Arrival Debrief Duration</string>
     <string name="arrival_debrief_duration_caption">0s (Off) skips the arrival debrief card and North-Up full-route zoom</string>
-    <string name="smart_hybrid_tbt_thresholds_title">Smart Hybrid Gated TBT Thresholds</string>
-    <string name="tbt_highway_advance_title">Highway Advance Distance</string>
-    <string name="tbt_surface_advance_title">Surface Street Advance Distance</string>
     <string name="system_health_title">System &amp; API Health</string>
     <string name="system_health_sabre_label">WzSabre IPC</string>
     <string name="system_health_tomtom_label">TomTom API</string>
@@ -193,23 +188,21 @@
     <string name="nav_more">More</string>
     <string name="more_menu_title">More Tools</string>
     <string name="more_menu_perf_desc">0-60, quarter-mile &amp; telemetry timers</string>
-    <string name="more_menu_devices_desc">Uniden R8 BLE link &amp; sensor permissions</string>
+    <string name="more_menu_devices_desc">Radar detector BLE link &amp; sensor permissions</string>
     <string name="more_menu_copilot_desc">AI drive brief, threat triage &amp; Q&amp;A</string>
     <string name="more_menu_diagnostics_desc">Live BLE hex stream, IPC &amp; session export</string>
     <string name="heatmap_legend_low">Low</string>
     <string name="heatmap_legend_high">High</string>
     <string name="heatmap_legend_cd">Heatmap thermal intensity scale from low to high</string>
-    <string name="cluster_telemetry_mode_title">Cluster Telemetry Mode</string>
-    <string name="cluster_telemetry_mode_subtitle">Auto-detects SYNC 4A (Gated) vs SYNC 3 (Continuous Full-Trip)</string>
     <string name="vehicle_profile_connected_badge">Connected: %1$s</string>
     <string name="vehicle_profile_standalone_badge">Default / Standalone</string>
     <string name="vehicle_profile_selector_label">Saved Vehicle Profiles (Offline Editable)</string>
     <string name="vehicle_profile_editing_caption">Editing profile: %1$s</string>
     <string name="detector_standalone_gps_label">NO DETECTOR</string>
     <string name="detector_standalone_gps_pill">GPS ONLY</string>
-    <string name="detector_scanning_pill">SCAN R8</string>
+    <string name="detector_scanning_pill">SCANNING</string>
     <string name="detector_scan_chip_action">Scan for Detector</string>
-    <string name="detector_scan_chip_cd">Scan for nearby Uniden R8 radar detector</string>
+    <string name="detector_scan_chip_cd">Scan for nearby radar detector</string>
     <string name="avatar_lucid_roof_style_label">Roof Style</string>
     <string name="avatar_lucid_roof_arch_label">Roof Arch Trim</string>
     <string name="avatar_flex_roof_finish_label">Roof Finish</string>
@@ -243,7 +236,7 @@
     <string name="units_distance_subtitle">Imperial (mi, ft, mph) default; syncs Performance, Cockpit trip info &amp; Android Auto</string>
     <string name="units_imperial_label">Imperial</string>
     <string name="units_metric_label">Metric</string>
-    <string name="devices_bt_selector_title">Bluetooth &amp; Uniden R8 Selector</string>
+    <string name="devices_bt_selector_title">Bluetooth &amp; Radar Detector Selector</string>
     <string name="devices_bt_selector_placeholder">Select a Bluetooth device</string>
     <string name="devices_bt_selector_empty">No Bluetooth devices found</string>
     <string name="devices_bt_dropdown_cd">Toggle Bluetooth device selector</string>
@@ -348,7 +341,6 @@
     <string name="settings_vehicle_summary_no_vehicle">No Vehicle Selected</string>
     <string name="settings_vehicle_summary_no_vehicle_hint">Select a vehicle in Garage</string>
     <string name="settings_vehicle_summary_no_detector">No detector</string>
-    <string name="settings_vehicle_summary_pill_gated">Gated</string>
     <string name="settings_vehicle_summary_pill_full_trip">Full-Trip</string>
     <string name="settings_micro_trip_title">Micro-Trip Auto-Save Filter</string>
     <string name="settings_micro_trip_caption">Auto-saved trips below either minimum distance or duration are skipped. Manual Save &amp; Reset always saves.</string>
@@ -414,7 +406,7 @@
     <string name="diagnostics_aa_cluster_title">ANDROID AUTO &amp; CLUSTER SNAPSHOT</string>
     <string name="diagnostics_phase5_sensors_title">PHASE 5 SENSORS &amp; 25 MB FIFO BUFFER</string>
     <string name="diagnostics_api_tile_cache_title">API &amp; 21-DAY TILE CACHE HEALTH</string>
-    <string name="diagnostics_raw_ble_console_header">RAW UNIDEN R8 BLE HEX CONSOLE</string>
+    <string name="diagnostics_raw_ble_console_header">RAW RADAR DETECTOR BLE HEX CONSOLE</string>
     <string name="diagnostics_raw_sabre_trace_header">RAW SABRE v1.2 IPC PAYLOAD TRACE</string>
     <string name="settings_driver_mode_title">Driver Mode</string>
     <string name="settings_driver_mode_enthusiast">Enthusiast</string>

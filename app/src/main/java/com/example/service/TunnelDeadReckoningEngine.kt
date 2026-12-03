@@ -44,7 +44,8 @@ class TunnelDeadReckoningEngine(
 
     data class DeadReckoningContext(
         val isInTomTomTunnel: Boolean = false,
-        val isNearDestinationParkingGarage: Boolean = false
+        val isNearDestinationParkingGarage: Boolean = false,
+        val isGarageMuteActive: Boolean = false
     )
 
     private data class RouteCursor(
@@ -72,6 +73,7 @@ class TunnelDeadReckoningEngine(
     private var drCurrentLat: Double = 0.0
     private var drCurrentLng: Double = 0.0
     private var drCurrentBearingDeg: Double = 0.0
+    private var drAccumulatedYawDeltaDeg: Double = 0.0
     private var drRouteCursor: RouteCursor? = null
     private var drCapped: Boolean = false
     private var lastIsImuStopped: Boolean = false
@@ -177,6 +179,7 @@ class TunnelDeadReckoningEngine(
         holdAnchorLat = null
         holdAnchorLng = null
         holdAnchorRouteSnapped = false
+        drAccumulatedYawDeltaDeg = 0.0
         lastIsImuStopped = false
         lastSpeedSource = "GNSS"
         if (ephemeralPreviewPath.isNotEmpty()) {
@@ -329,13 +332,68 @@ class TunnelDeadReckoningEngine(
             drCurrentLat = holdAnchorLat!!
             drCurrentLng = holdAnchorLng!!
             drCurrentBearingDeg = lastKnownBearingDeg
+            drAccumulatedYawDeltaDeg = 0.0
             ephemeralPreviewPath.clear()
             ephemeralPreviewPath.add(LatLngPoint(drCurrentLat, drCurrentLng))
         }
 
         // Apply gyroscope z-axis yaw-rate integration during turns under overpasses
-        if (abs(imuSnapshot.pendingYawDeltaDeg) > 0.01) {
+        val stepYawAbsDeg = abs(imuSnapshot.pendingYawDeltaDeg)
+        if (stepYawAbsDeg > 0.01) {
             drCurrentBearingDeg = normalizeBearing(drCurrentBearingDeg + imuSnapshot.pendingYawDeltaDeg)
+            drAccumulatedYawDeltaDeg += stepYawAbsDeg
+        }
+
+        val imuAdjustedSpeed = when {
+            imuSnapshot.isBrakingOrStopped -> 0.0
+            imuSnapshot.estimatedSpeedMps != null && baseSpeedSource != "CarHardware" ->
+                minOf(baseSpeedMps, imuSnapshot.estimatedSpeedMps)
+            else -> baseSpeedMps
+        }
+        val effectiveSpeedMps = if (imuAdjustedSpeed < STOP_SPEED_MPS) 0.0 else imuAdjustedSpeed
+
+        // 0. Immediate Freeze (0s dead reckoning) when GARAGE MUTE ON (saved garage / dead zone)
+        //    is active, near a destination parking garage, OR speed drops below 15 mph during a GPS dropout.
+        val gpsLossMute = RadarAppState.gpsLossMuteState.value
+        val garageMuteActive = context.isGarageMuteActive ||
+            gpsLossMute.isMutedForGpsLoss ||
+            gpsLossMute.matchedZoneId != null ||
+            context.isNearDestinationParkingGarage
+        val isBelowMinDrSpeed = effectiveSpeedMps < MIN_DEAD_RECKONING_SPEED_MPS
+
+        if (garageMuteActive || isBelowMinDrSpeed) {
+            drActive = false
+            drCapped = false
+            drLastTickMs = nowMs
+            val freezeSource = when {
+                garageMuteActive -> "Garage Hold"
+                imuSnapshot.isBrakingOrStopped -> "IMU Stopped"
+                else -> "Low-Speed Hold (<15 mph)"
+            }
+            lastIsImuStopped = true
+            lastSpeedSource = freezeSource
+            val frozenLoc = buildImputedLocation(
+                lat = drCurrentLat,
+                lng = drCurrentLng,
+                bearingDeg = drCurrentBearingDeg,
+                speedMps = 0.0,
+                nowMs = nowMs
+            )
+            return TickResult(
+                location = frozenLoc,
+                state = DeadReckoningState(
+                    isActive = false,
+                    isReconciling = false,
+                    isRouteSnapped = drRouteCursor != null || holdAnchorRouteSnapped,
+                    elapsedMs = lossElapsedMs,
+                    imputedDistanceMeters = drImputedMeters,
+                    speedMps = 0.0,
+                    speedSource = freezeSource,
+                    isCapped = false,
+                    isHoldingGracePeriod = lossElapsedMs < HOLD_GRACE_PERIOD_MS,
+                    isImuStopped = true
+                )
+            )
         }
 
         // 1. Mandatory 4-Second Hold Grace Period: freeze vehicle marker at last valid road-snapped coordinate
@@ -366,19 +424,10 @@ class TunnelDeadReckoningEngine(
             )
         }
 
-        // 2. IMU & Speed Stop Gating: immediately zero velocity if braking/stopped (< 2 mph)
-        val imuAdjustedSpeed = when {
-            imuSnapshot.isBrakingOrStopped -> 0.0
-            imuSnapshot.estimatedSpeedMps != null && baseSpeedSource != "CarHardware" ->
-                minOf(baseSpeedMps, imuSnapshot.estimatedSpeedMps)
-            else -> baseSpeedMps
-        }
-        val effectiveSpeedMps = if (imuAdjustedSpeed < STOP_SPEED_MPS) 0.0 else imuAdjustedSpeed
-        val isStopped = effectiveSpeedMps <= 0.0 || imuSnapshot.isBrakingOrStopped
-
-        if (isStopped) {
+        // 2. IMU & Speed Stop Gating: immediately zero velocity if braking/stopped
+        if (imuSnapshot.isBrakingOrStopped) {
             drLastTickMs = nowMs
-            val stoppedSource = if (imuSnapshot.isBrakingOrStopped) "IMU Stopped" else baseSpeedSource
+            val stoppedSource = "IMU Stopped"
             lastIsImuStopped = true
             lastSpeedSource = stoppedSource
             val stoppedLoc = buildImputedLocation(
@@ -405,10 +454,9 @@ class TunnelDeadReckoningEngine(
             )
         }
 
-        // 3. Tunnel / Garage / Active-IMU-Motion Eligibility Gate after 4-second grace window
-        val isEligibleToExtrapolate = imuSnapshot.isMotionConfirmed ||
-            context.isInTomTomTunnel ||
-            context.isNearDestinationParkingGarage
+        // 3. Tunnel / Active-IMU-Motion Eligibility Gate after 4-second grace window
+        //    (destination parking garages are intentionally excluded so spiral ramps never extrapolate)
+        val isEligibleToExtrapolate = imuSnapshot.isMotionConfirmed || context.isInTomTomTunnel
 
         if (!drActive && !isEligibleToExtrapolate) {
             val heldLoc = buildImputedLocation(
@@ -461,7 +509,22 @@ class TunnelDeadReckoningEngine(
         val deltaSec = ((nowMs - drLastTickMs).coerceIn(0L, 5_000L)) / 1000.0
         drLastTickMs = nowMs
 
-        if (elapsedDrMs > MAX_DURATION_MS || drImputedMeters >= MAX_DISTANCE_METERS) {
+        // Tiered Dead-Reckoning Duration Limits (after the 4-second hold-position grace window):
+        // - TomTom-flagged tunnel segments: 120 seconds (or 1.5 miles)
+        // - Highway-speed (> 35 mph, non-tunnel): 90 seconds
+        // - Non-tunnel / urban / under-bridge (15–35 mph): 6 seconds (and halt immediately on gyro/yaw turning or hard braking)
+        val maxAllowedDurationMs = when {
+            context.isInTomTomTunnel -> MAX_DURATION_MS
+            effectiveSpeedMps > HIGHWAY_DEAD_RECKONING_SPEED_MPS -> HIGHWAY_NON_TUNNEL_MAX_DURATION_MS
+            else -> URBAN_UNDER_BRIDGE_MAX_DURATION_MS
+        }
+        val isUrbanNonTunnel = !context.isInTomTomTunnel && effectiveSpeedMps <= HIGHWAY_DEAD_RECKONING_SPEED_MPS
+        val urbanTurnDetected = isUrbanNonTunnel && (
+            stepYawAbsDeg >= URBAN_TURN_HALT_STEP_YAW_DEG ||
+                drAccumulatedYawDeltaDeg >= URBAN_TURN_HALT_TOTAL_YAW_DEG
+            )
+
+        if (drCapped || urbanTurnDetected || elapsedDrMs > maxAllowedDurationMs || drImputedMeters >= MAX_DISTANCE_METERS) {
             drCapped = true
             val heldLocation = buildImputedLocation(
                 lat = drCurrentLat,
@@ -476,13 +539,13 @@ class TunnelDeadReckoningEngine(
                     isActive = true,
                     isReconciling = false,
                     isRouteSnapped = drRouteCursor != null,
-                    elapsedMs = elapsedDrMs.coerceAtMost(MAX_DURATION_MS),
+                    elapsedMs = elapsedDrMs.coerceAtMost(maxAllowedDurationMs),
                     imputedDistanceMeters = drImputedMeters.coerceAtMost(MAX_DISTANCE_METERS),
                     speedMps = 0.0,
-                    speedSource = baseSpeedSource,
+                    speedSource = if (urbanTurnDetected) "Turn Halt" else baseSpeedSource,
                     isCapped = true,
                     isHoldingGracePeriod = false,
-                    isImuStopped = false
+                    isImuStopped = urbanTurnDetected
                 )
             )
         }
@@ -530,7 +593,7 @@ class TunnelDeadReckoningEngine(
             RadarAppState.updateDeadReckoningPreviewPath(ephemeralPreviewPath.toList())
         }
 
-        if (drImputedMeters >= MAX_DISTANCE_METERS || elapsedDrMs >= MAX_DURATION_MS) {
+        if (drImputedMeters >= MAX_DISTANCE_METERS || elapsedDrMs >= maxAllowedDurationMs) {
             drCapped = true
         }
 
@@ -599,6 +662,7 @@ class TunnelDeadReckoningEngine(
         drStartedMs = 0L
         drLastTickMs = 0L
         drImputedMeters = 0.0
+        drAccumulatedYawDeltaDeg = 0.0
         drRouteCursor = null
         drCapped = false
         lastIsImuStopped = false
@@ -747,6 +811,14 @@ class TunnelDeadReckoningEngine(
         const val STALE_FIX_TRIGGER_MS: Long = 1_500L
         const val HOLD_GRACE_PERIOD_MS: Long = 4_000L
         const val STOP_SPEED_MPS: Double = ImuMotionTracker.STOP_SPEED_MPS // 2.0 mph (0.89408 m/s)
+        const val MIN_DEAD_RECKONING_SPEED_MPH: Double = 15.0
+        const val MIN_DEAD_RECKONING_SPEED_MPS: Double = 15.0 * 0.44704 // 6.7056 m/s
+        const val HIGHWAY_DEAD_RECKONING_SPEED_MPH: Double = 35.0
+        const val HIGHWAY_DEAD_RECKONING_SPEED_MPS: Double = 35.0 * 0.44704 // 15.6464 m/s
+        const val URBAN_UNDER_BRIDGE_MAX_DURATION_MS: Long = 6_000L
+        const val HIGHWAY_NON_TUNNEL_MAX_DURATION_MS: Long = 90_000L
+        const val URBAN_TURN_HALT_STEP_YAW_DEG: Double = 4.5
+        const val URBAN_TURN_HALT_TOTAL_YAW_DEG: Double = 10.0
         const val PARKING_GARAGE_PROXIMITY_METERS: Double = 150.0
         const val MAX_ROUTE_SNAP_ANCHOR_METERS: Double = 65.0
         const val DROPOUT_TRIGGER_MS: Long = STALE_FIX_TRIGGER_MS + HOLD_GRACE_PERIOD_MS

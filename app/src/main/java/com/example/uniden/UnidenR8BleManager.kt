@@ -35,8 +35,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Manages Bluetooth Low Energy (BLE) scanning, GATT connection, and live telemetry streaming
- * with a Uniden R8 / R8w / R4 radar detector across Uniden B6xx, Nordic UART (NUS), and custom
- * vendor GATT profiles, supporting both WRITE_TYPE_DEFAULT and WRITE_TYPE_NO_RESPONSE commands.
+ * with a Uniden R4 / R4w / R8 / R8w / R9 / R9w radar detector across Uniden B6xx, Nordic UART (NUS),
+ * and custom vendor GATT profiles, supporting both WRITE_TYPE_DEFAULT and WRITE_TYPE_NO_RESPONSE commands.
  */
 class UnidenR8BleManager(
     private val context: Context,
@@ -78,6 +78,7 @@ class UnidenR8BleManager(
         private fun isLikelyUnidenName(name: String): Boolean {
             return name.contains("R8", ignoreCase = true) ||
                 name.contains("R4", ignoreCase = true) ||
+                name.contains("R9", ignoreCase = true) ||
                 name.contains("Uniden", ignoreCase = true)
         }
 
@@ -157,6 +158,37 @@ class UnidenR8BleManager(
 
     private val bleScanner: BluetoothLeScanner?
         get() = bluetoothAdapter?.bluetoothLeScanner
+
+    val unidenAdapter: UnidenAdapter = UnidenAdapter(
+        context = context,
+        scope = scope,
+        bleCommandTransport = { frames, label ->
+            enqueueCommandFrames(frames, label)
+        },
+        onConnectRequested = {
+            val preferred = RadarAppState.settings.value.preferredR8Address
+            autoConnectPreferredOrR8(preferred, scanIfUnpaired = true)
+        },
+        onDisconnectRequested = {
+            closeGattOnly()
+        },
+        onLegacyAlertReceived = { alert ->
+            onAlertReceived(alert)
+        },
+        onMuteStateUpdated = { muted ->
+            onMuteStateUpdated(muted)
+        },
+        onR8SpeedTelemetry = { speedMph, limitMph ->
+            onR8SpeedTelemetry(speedMph, limitMph)
+        },
+        onR8AltitudeTelemetry = { altMeters ->
+            onR8AltitudeTelemetry(altMeters)
+        }
+    ).also { adapter ->
+        adapter.onBogeyFrame { bogeys ->
+            RadarAppState.updateActiveNormalizedBogeys(bogeys)
+        }
+    }
 
     fun hasBluetoothPermissions(): Boolean = hasBluetoothPermissions(context)
 
@@ -576,6 +608,7 @@ class UnidenR8BleManager(
         reconnectJob?.cancel()
         targetDevice = null
         closeGattOnly()
+        unidenAdapter.onGattDisconnected(unexpected = false)
         onAlertReceived(null)
         RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
@@ -583,21 +616,33 @@ class UnidenR8BleManager(
     }
 
     @SuppressLint("MissingPermission")
+    fun sendDetectorCommand(command: com.example.state.DetectorCommand): Boolean {
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        return unidenAdapter.sendCommand(command)
+    }
+
+    @SuppressLint("MissingPermission")
     fun sendMuteCommand(): Boolean {
-        val frames = UnidenPacketParser.buildMuteCommandsForProfile(activeProfileLabel)
-        return enqueueCommandFrames(frames, "MUTE")
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.Mute)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendUnmuteCommand(): Boolean {
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.Unmute)
     }
 
     @SuppressLint("MissingPermission")
     fun sendUserMarkCommand(): Boolean {
-        val frames = UnidenPacketParser.buildUserMarkCommandsForProfile(activeProfileLabel)
-        return enqueueCommandFrames(frames, "USER_MARK")
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.UserMark)
     }
 
     @SuppressLint("MissingPermission")
     fun sendSensitivityModeCommand(mode: com.example.state.UnidenSensitivityMode): Boolean {
-        val frames = UnidenPacketParser.buildModeCommandsForProfile(activeProfileLabel, mode)
-        return enqueueCommandFrames(frames, "MODE_${mode.shortCode}")
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.SetSensitivityMode(mode))
     }
 
     @SuppressLint("MissingPermission")
@@ -926,6 +971,9 @@ class UnidenR8BleManager(
                 commandCharacteristic = null
                 allWritableVendorCharacteristics = emptyList()
                 notifyCharacteristic = null
+                unidenAdapter.onGattDisconnected(
+                    unexpected = wasDetectorConnectedThisSession && !manualDisconnect
+                )
                 onAlertReceived(null)
                 BlePacketLogger.logEvent(
                     summary = "GATT disconnected (status=$status, manual=$manualDisconnect, wasConnected=$wasDetectorConnectedThisSession)",
@@ -1051,6 +1099,12 @@ class UnidenR8BleManager(
             sessionDiscoveryDeadlineJob = null
             wasDetectorConnectedThisSession = true
             RadarAppState.setWasDetectorConnectedThisSession(true)
+            unidenAdapter.setGattProfileLabel(resolved.profileLabel)
+            unidenAdapter.onGattConnected(
+                deviceName = deviceName,
+                deviceAddress = addr,
+                characteristicUuid = foundNotify?.uuid?.toString()
+            )
             RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
             RadarAppState.updateUnidenConnectionState(
                 UnidenConnectionState.Connected(
@@ -1061,7 +1115,7 @@ class UnidenR8BleManager(
             )
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Linked $deviceName via ${resolved.profileLabel} (cmd=${foundCmd != null}, notify=${foundNotify != null})"
+                "Linked $deviceName (${unidenAdapter.capabilities.modelName}) via ${resolved.profileLabel} (cmd=${foundCmd != null}, notify=${foundNotify != null})"
             )
         }
 
@@ -1271,54 +1325,9 @@ class UnidenR8BleManager(
             runCatching { g?.readRemoteRssi() }
         }
 
-        UnidenPacketParser.parseSpeedAndLimitTelemetry(value)?.let { speedTelemetry ->
-            onR8SpeedTelemetry(speedTelemetry.speedMph, speedTelemetry.speedLimitMph)
-            speedTelemetry.altitudeMeters?.let { onR8AltitudeTelemetry(it) }
-        }
-
-        when (val parsed = UnidenPacketParser.parseAlertPacket(value)) {
-            is UnidenPacketParser.ParsedR8Packet.Alert -> {
-                val unknownBand = parsed.alert.band == com.example.state.RadarBand.UNKNOWN
-                val rawTag = parsed.rawStrength?.let { " (raw $it)" } ?: ""
-                val protoTag = if (isAsciiCsv) "R8w CSV" else "R8 Bin"
-                BlePacketLogger.logPacket(
-                    direction = BlePacketDirection.RX_NOTIFY,
-                    characteristicUuid = characteristic.uuid,
-                    bytes = value,
-                    parseSummary = if (unknownBand) {
-                        "Unknown band byte | S${parsed.alert.signalBars} (${value.size}B)"
-                    } else {
-                        "$protoTag Alert: ${parsed.alert.band.displayName} ${parsed.alert.formattedFrequency()} • ${parsed.alert.direction.displayName} • S${parsed.alert.signalBars}/8$rawTag"
-                    },
-                    isParserMatch = !unknownBand
-                )
-                RadarAppState.recordTelemetryPacket(isAlert = true)
-                onMuteStateUpdated(parsed.alert.isMuted)
-                onAlertReceived(parsed.alert)
-            }
-            is UnidenPacketParser.ParsedR8Packet.Heartbeat -> {
-                val hasAa55 = value.size >= 2 &&
-                    value[0] == 0xAA.toByte() &&
-                    value[1] == 0x55.toByte()
-                val recognized = value.isNotEmpty() && (hasAa55 || isAsciiCsv || value.size <= 5)
-                BlePacketLogger.logPacket(
-                    direction = BlePacketDirection.RX_NOTIFY,
-                    characteristicUuid = characteristic.uuid,
-                    bytes = value,
-                    parseSummary = when {
-                        value.isEmpty() -> "Empty frame (0B)"
-                        isAsciiCsv -> "R8w CSV Idle/Clear (muted=${parsed.isMuted})"
-                        hasAa55 -> "Heartbeat 0xAA55 (muted=${parsed.isMuted})"
-                        recognized -> "Status Heartbeat (muted=${parsed.isMuted})"
-                        else -> "Unrecognized frame format (${value.size}B — missed by active parser)"
-                    },
-                    isParserMatch = recognized
-                )
-                RadarAppState.recordTelemetryPacket(isAlert = false)
-                onMuteStateUpdated(parsed.isMuted)
-                onAlertReceived(null)
-            }
-        }
+        // Delegate frame checksum validation, model capability normalization (R4/R8/R9),
+        // detector internal GPS speed/altitude extraction, raw hex logging, and bogey emission to UnidenAdapter.
+        unidenAdapter.onBleNotification(characteristic.uuid, value)
     }
 
     @SuppressLint("MissingPermission")

@@ -30,6 +30,55 @@ object RadarBandMeterRenderer {
     private const val ROW_HEIGHT = 128
     private const val DASH_SIZE = 560
 
+    private val renderLock = Any()
+
+    private val monoBoldTypeface: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    private val sansBoldTypeface: Typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+
+    private val darkDashGradient: LinearGradient = LinearGradient(
+        0f,
+        0f,
+        0f,
+        DASH_SIZE.toFloat(),
+        Color.rgb(9, 14, 26),
+        Color.rgb(15, 23, 42),
+        Shader.TileMode.CLAMP
+    )
+    private val lightDashGradient: LinearGradient = LinearGradient(
+        0f,
+        0f,
+        0f,
+        DASH_SIZE.toFloat(),
+        Color.rgb(248, 250, 252),
+        Color.rgb(226, 232, 240),
+        Shader.TileMode.CLAMP
+    )
+
+    private val sharedBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sharedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sharedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val sharedTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = sansBoldTypeface
+        textAlign = Paint.Align.LEFT
+    }
+    private val sharedMonoLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = monoBoldTypeface
+        textAlign = Paint.Align.LEFT
+    }
+    private val sharedMonoCenterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = monoBoldTypeface
+        textAlign = Paint.Align.CENTER
+    }
+    private val sharedMonoRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = monoBoldTypeface
+        textAlign = Paint.Align.RIGHT
+    }
+
+    private val sharedCardRect = RectF()
+    private val sharedPillRect = RectF()
+    private val sharedSegRect = RectF()
+    private val sharedBadgeRect = RectF()
+
     fun bandAccentColor(band: RadarBand, isDark: Boolean): Int = when (band) {
         RadarBand.KA -> if (isDark) Color.rgb(255, 59, 92) else Color.rgb(220, 38, 38)
         RadarBand.K -> if (isDark) Color.rgb(255, 184, 0) else Color.rgb(217, 119, 6)
@@ -43,6 +92,8 @@ object RadarBandMeterRenderer {
         RadarBand.K -> "K"
         RadarBand.X -> "X"
         RadarBand.LASER -> "LSR"
+        RadarBand.MRCD -> "MRCD"
+        RadarBand.GATSO -> "GATSO"
         else -> band.displayName
     }
 
@@ -60,7 +111,7 @@ object RadarBandMeterRenderer {
     fun renderBandRowBarBitmap(
         snapshot: BandIntensitySnapshot,
         isDark: Boolean = true
-    ): Bitmap {
+    ): Bitmap = synchronized(renderLock) {
         val bmp = Bitmap.createBitmap(ROW_WIDTH, ROW_HEIGHT, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
 
@@ -73,37 +124,29 @@ object RadarBandMeterRenderer {
             Color.rgb(148, 163, 184)
         }
 
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
+        val fillPaint = sharedFillPaint
+        val strokePaint = sharedStrokePaint.apply {
             strokeWidth = if (snapshot.isActive) 4f else 2.5f
         }
-        val boldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textAlign = Paint.Align.LEFT
-        }
-        val rightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textAlign = Paint.Align.RIGHT
-        }
+        val centerPaint = sharedMonoCenterPaint
+        val rightPaint = sharedMonoRightPaint
 
-        val cardRect = RectF(3f, 3f, ROW_WIDTH - 3f, ROW_HEIGHT - 3f)
+        sharedCardRect.set(3f, 3f, ROW_WIDTH - 3f, ROW_HEIGHT - 3f)
         fillPaint.color = bg
-        canvas.drawRoundRect(cardRect, 18f, 18f, fillPaint)
+        canvas.drawRoundRect(sharedCardRect, 18f, 18f, fillPaint)
         strokePaint.color = borderColor
-        canvas.drawRoundRect(cardRect, 18f, 18f, strokePaint)
+        canvas.drawRoundRect(sharedCardRect, 18f, 18f, strokePaint)
 
         val accent = bandAccentColor(snapshot.band, isDark)
 
         // Top row: Band Pill + Bar Score ("7/8" or "CLR")
-        val pillRect = RectF(14f, 12f, 74f, 44f)
+        sharedPillRect.set(14f, 12f, 74f, 44f)
         fillPaint.color = if (snapshot.isActive) accent else Color.argb(65, Color.red(accent), Color.green(accent), Color.blue(accent))
-        canvas.drawRoundRect(pillRect, 10f, 10f, fillPaint)
+        canvas.drawRoundRect(sharedPillRect, 10f, 10f, fillPaint)
 
-        boldPaint.textAlign = Paint.Align.CENTER
-        boldPaint.textSize = 21f
-        boldPaint.color = if (snapshot.isActive) Color.WHITE else accent
-        canvas.drawText(bandBadgeLabel(snapshot.band), pillRect.centerX(), 35f, boldPaint)
+        centerPaint.textSize = 21f
+        centerPaint.color = if (snapshot.isActive) Color.WHITE else accent
+        canvas.drawText(bandBadgeLabel(snapshot.band), sharedPillRect.centerX(), 35f, centerPaint)
 
         rightPaint.textSize = 20f
         rightPaint.color = if (snapshot.isActive) {
@@ -140,7 +183,8 @@ object RadarBandMeterRenderer {
                 isPeak -> Color.argb(180, Color.red(accent), Color.green(accent), Color.blue(accent))
                 else -> inactiveColor
             }
-            canvas.drawRoundRect(RectF(left, top, left + segW, barsBottom), 4f, 4f, fillPaint)
+            sharedSegRect.set(left, top, left + segW, barsBottom)
+            canvas.drawRoundRect(sharedSegRect, 4f, 4f, fillPaint)
         }
 
         return bmp
@@ -157,43 +201,26 @@ object RadarBandMeterRenderer {
         speedMph: Double,
         speedLimitMph: Int?,
         isMuted: Boolean,
-        isDark: Boolean = true
-    ): Bitmap {
+        isDark: Boolean = true,
+        supportsArrows: Boolean = com.example.state.RadarAppState.activeDetectorCapabilities.value.supportsArrows,
+        detectorShortName: String = com.example.state.RadarAppState.activeDetectorCapabilities.value.shortName
+    ): Bitmap = synchronized(renderLock) {
         val bmp = Bitmap.createBitmap(DASH_SIZE, DASH_SIZE, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
 
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f,
-                0f,
-                0f,
-                DASH_SIZE.toFloat(),
-                if (isDark) Color.rgb(9, 14, 26) else Color.rgb(248, 250, 252),
-                if (isDark) Color.rgb(15, 23, 42) else Color.rgb(226, 232, 240),
-                Shader.TileMode.CLAMP
-            )
+        val bgPaint = sharedBgPaint.apply {
+            shader = if (isDark) darkDashGradient else lightDashGradient
         }
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.5f
-        }
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textAlign = Paint.Align.LEFT
-        }
-        val monoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textAlign = Paint.Align.LEFT
-        }
-        val monoRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textAlign = Paint.Align.RIGHT
-        }
+        val fillPaint = sharedFillPaint
+        val strokePaint = sharedStrokePaint
+        val titlePaint = sharedTitlePaint
+        val monoPaint = sharedMonoLeftPaint
+        val monoCenterPaint = sharedMonoCenterPaint
+        val monoRightPaint = sharedMonoRightPaint
 
         // Outer cockpit card
-        val outer = RectF(6f, 6f, DASH_SIZE - 6f, DASH_SIZE - 6f)
-        canvas.drawRoundRect(outer, 28f, 28f, bgPaint)
+        sharedCardRect.set(6f, 6f, DASH_SIZE - 6f, DASH_SIZE - 6f)
+        canvas.drawRoundRect(sharedCardRect, 28f, 28f, bgPaint)
         strokePaint.color = when {
             dashboard.laserActive -> Color.rgb(255, 23, 68)
             dashboard.kaBand.isActive -> Color.rgb(255, 59, 92)
@@ -203,7 +230,7 @@ object RadarBandMeterRenderer {
             else -> Color.rgb(148, 163, 184)
         }
         strokePaint.strokeWidth = if (dashboard.hasAnyActiveBand) 4f else 2.5f
-        canvas.drawRoundRect(outer, 28f, 28f, strokePaint)
+        canvas.drawRoundRect(sharedCardRect, 28f, 28f, strokePaint)
 
         // Header bar
         val primaryText = if (isDark) Color.rgb(241, 245, 249) else Color.rgb(15, 23, 42)
@@ -213,10 +240,11 @@ object RadarBandMeterRenderer {
         titlePaint.color = if (isDark) Color.rgb(0, 229, 255) else Color.rgb(2, 132, 199)
         canvas.drawText("RADAR SPECTRUM", 26f, 48f, titlePaint)
 
+        val cleanShort = detectorShortName.trim().ifEmpty { "DET" }.uppercase(Locale.US)
         val statusLabel = when {
             dashboard.laserActive -> "LASER!"
             isMuted -> "MUTED"
-            connectionState is UnidenConnectionState.Connected -> "R8 LIVE"
+            connectionState is UnidenConnectionState.Connected -> "$cleanShort LIVE"
             connectionState is UnidenConnectionState.Scanning -> "SCANNING"
             else -> "STANDBY"
         }
@@ -227,15 +255,12 @@ object RadarBandMeterRenderer {
             isDark -> Color.rgb(51, 65, 85)
             else -> Color.rgb(71, 85, 105)
         }
-        val statusPillRect = RectF(DASH_SIZE - 156f, 20f, DASH_SIZE - 22f, 54f)
+        sharedPillRect.set(DASH_SIZE - 156f, 20f, DASH_SIZE - 22f, 54f)
         fillPaint.color = statusPillBg
-        canvas.drawRoundRect(statusPillRect, 14f, 14f, fillPaint)
-        val statusCenterPaint = Paint(monoPaint).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 18f
-            color = Color.WHITE
-        }
-        canvas.drawText(statusLabel, statusPillRect.centerX(), 43f, statusCenterPaint)
+        canvas.drawRoundRect(sharedPillRect, 14f, 14f, fillPaint)
+        monoCenterPaint.textSize = 18f
+        monoCenterPaint.color = Color.WHITE
+        canvas.drawText(statusLabel, sharedPillRect.centerX(), 43f, monoCenterPaint)
 
         // Three dedicated Band Cards: Ka, K, X
         val bands = listOf(dashboard.kaBand, dashboard.kBand, dashboard.xBand)
@@ -245,20 +270,22 @@ object RadarBandMeterRenderer {
         val cardGap = 14f
         var topY = 68f
 
-        bands.forEach { snap ->
+        for (i in bands.indices) {
             drawBandDashboardRow(
                 canvas = canvas,
-                snap = snap,
+                snap = bands[i],
                 left = cardLeft,
                 top = topY,
                 right = cardRight,
                 bottom = topY + cardH,
                 isDark = isDark,
+                supportsArrows = supportsArrows,
                 primaryText = primaryText,
                 secondaryText = secondaryText,
                 fillPaint = fillPaint,
                 strokePaint = strokePaint,
                 monoPaint = monoPaint,
+                monoCenterPaint = monoCenterPaint,
                 monoRightPaint = monoRightPaint
             )
             topY += cardH + cardGap
@@ -267,7 +294,8 @@ object RadarBandMeterRenderer {
         // Footer bar: Speed, Posted Limit, Bogeys
         val footerTop = DASH_SIZE - 58f
         fillPaint.color = if (isDark) Color.rgb(20, 30, 50) else Color.rgb(226, 232, 240)
-        canvas.drawRoundRect(RectF(22f, footerTop, DASH_SIZE - 22f, DASH_SIZE - 18f), 14f, 14f, fillPaint)
+        sharedCardRect.set(22f, footerTop, DASH_SIZE - 22f, DASH_SIZE - 18f)
+        canvas.drawRoundRect(sharedCardRect, 14f, 14f, fillPaint)
 
         monoPaint.textSize = 21f
         monoPaint.color = primaryText
@@ -294,61 +322,63 @@ object RadarBandMeterRenderer {
         right: Float,
         bottom: Float,
         isDark: Boolean,
+        supportsArrows: Boolean,
         primaryText: Int,
         secondaryText: Int,
         fillPaint: Paint,
         strokePaint: Paint,
         monoPaint: Paint,
+        monoCenterPaint: Paint,
         monoRightPaint: Paint
     ) {
         val accent = bandAccentColor(snap.band, isDark)
-        val rowCard = RectF(left, top, right, bottom)
+        sharedCardRect.set(left, top, right, bottom)
         fillPaint.color = if (snap.isActive) {
             if (isDark) Color.argb(235, 22, 33, 56) else Color.WHITE
         } else {
             if (isDark) Color.argb(180, 15, 23, 42) else Color.rgb(241, 245, 249)
         }
-        canvas.drawRoundRect(rowCard, 18f, 18f, fillPaint)
+        canvas.drawRoundRect(sharedCardRect, 18f, 18f, fillPaint)
 
         strokePaint.color = if (snap.isActive) accent else if (isDark) Color.rgb(38, 52, 74) else Color.rgb(203, 213, 225)
         strokePaint.strokeWidth = if (snap.isActive) 3f else 1.5f
-        canvas.drawRoundRect(rowCard, 18f, 18f, strokePaint)
+        canvas.drawRoundRect(sharedCardRect, 18f, 18f, strokePaint)
 
         // Band Pill (left)
-        val pill = RectF(left + 14f, top + 14f, left + 84f, top + 54f)
+        sharedPillRect.set(left + 14f, top + 14f, left + 84f, top + 54f)
         fillPaint.color = if (snap.isActive) accent else Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent))
-        canvas.drawRoundRect(pill, 12f, 12f, fillPaint)
+        canvas.drawRoundRect(sharedPillRect, 12f, 12f, fillPaint)
 
-        val centerPaint = Paint(monoPaint).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 26f
-            color = if (snap.isActive) Color.WHITE else accent
-        }
-        canvas.drawText(bandBadgeLabel(snap.band), pill.centerX(), top + 43f, centerPaint)
+        monoCenterPaint.textSize = 26f
+        monoCenterPaint.color = if (snap.isActive) Color.WHITE else accent
+        canvas.drawText(bandBadgeLabel(snap.band), sharedPillRect.centerX(), top + 43f, monoCenterPaint)
 
         // Clear Frequency Label
         monoPaint.textSize = 26f
         monoPaint.color = if (snap.isActive) primaryText else secondaryText
         canvas.drawText(snap.formattedFrequencyLabel(), left + 98f, top + 43f, monoPaint)
 
-        // Right-aligned Direction + Signal readout (crisp white on solid pill when active)
+        // Right-aligned Direction + Signal readout (omits direction glyph when supportsArrows == false)
         if (snap.isActive) {
             val muteSuffix = if (snap.isMuted) " MUTE" else ""
-            val rightLabel = "${directionGlyph(snap.direction)} ${snap.signalBars}/${snap.maxBars}$muteSuffix"
-            val pillW = (monoRightPaint.measureText(rightLabel) + 22f).coerceAtLeast(124f)
-            val badgeRect = RectF(right - pillW - 10f, top + 16f, right - 10f, top + 50f)
+            val dirPrefix = if (supportsArrows && snap.direction != RadarDirection.UNKNOWN) {
+                "${directionGlyph(snap.direction)} "
+            } else {
+                ""
+            }
+            val rightLabel = "$dirPrefix${snap.signalBars}/${snap.maxBars}$muteSuffix"
+            monoRightPaint.textSize = 18f
+            val pillW = (monoRightPaint.measureText(rightLabel) + 22f).coerceAtLeast(if (dirPrefix.isEmpty()) 88f else 124f)
+            sharedBadgeRect.set(right - pillW - 10f, top + 16f, right - 10f, top + 50f)
             fillPaint.color = when {
                 snap.band == RadarBand.KA || snap.band == RadarBand.LASER -> Color.rgb(198, 40, 40)
                 snap.band == RadarBand.K -> Color.rgb(194, 94, 0)
                 else -> Color.rgb(3, 105, 161)
             }
-            canvas.drawRoundRect(badgeRect, 10f, 10f, fillPaint)
-            val badgeTextPaint = Paint(monoPaint).apply {
-                textAlign = Paint.Align.CENTER
-                textSize = 18f
-                color = Color.WHITE
-            }
-            canvas.drawText(rightLabel, badgeRect.centerX(), top + 40f, badgeTextPaint)
+            canvas.drawRoundRect(sharedBadgeRect, 10f, 10f, fillPaint)
+            monoCenterPaint.textSize = 18f
+            monoCenterPaint.color = Color.WHITE
+            canvas.drawText(rightLabel, sharedBadgeRect.centerX(), top + 40f, monoCenterPaint)
         } else {
             monoRightPaint.textSize = 20f
             monoRightPaint.color = secondaryText
@@ -376,25 +406,27 @@ object RadarBandMeterRenderer {
                 isPeak -> Color.argb(175, Color.red(accent), Color.green(accent), Color.blue(accent))
                 else -> inactiveColor
             }
-            canvas.drawRoundRect(RectF(segLeft, barTop, segLeft + segW, barBottom), 7f, 7f, fillPaint)
+            sharedSegRect.set(segLeft, barTop, segLeft + segW, barBottom)
+            canvas.drawRoundRect(sharedSegRect, 7f, 7f, fillPaint)
         }
     }
 
     /**
      * Deterministic Uniden/V1 threat priority order:
-     * Laser (5) > Ka (4) > K (3) > MRCD/POP (2) > X (1) > Unknown (0).
+     * Laser (6) > Ka (5) > K (4) > MRCD (3) > Gatso / POP (2) > X (1) > Unknown (0).
      */
     fun radarPriorityRank(band: RadarBand): Int = when (band) {
-        RadarBand.LASER -> 5
-        RadarBand.KA -> 4
-        RadarBand.K -> 3
-        RadarBand.MRCD, RadarBand.POP -> 2
+        RadarBand.LASER -> 6
+        RadarBand.KA -> 5
+        RadarBand.K -> 4
+        RadarBand.MRCD -> 3
+        RadarBand.GATSO, RadarBand.POP -> 2
         RadarBand.X -> 1
         RadarBand.UNKNOWN -> 0
     }
 
     /**
-     * Sorts live tracked bogeys strictly by threat priority (`Laser > Ka > K > MRCD > X`),
+     * Sorts live tracked bogeys strictly by threat priority (`Laser > Ka > K > MRCD > Gatso > X`),
      * then live signal strength descending, then instant-on priority, then frequency/key.
      */
     fun sortBogeysByPriority(bogeys: List<com.example.state.TrackedBogey>): List<com.example.state.TrackedBogey> {
@@ -409,13 +441,46 @@ object RadarBandMeterRenderer {
     }
 
     /**
-     * Compact single-glyph directional arrow for stacked R8 secondary bogey rows.
+     * Sorts normalized hardware-agnostic [com.example.state.Bogey] frames strictly by threat
+     * priority (`Laser > Ka > K > MRCD > Gatso > X`), then signal strength descending, then
+     * priority flag, then frequency MHz.
+     */
+    fun sortNormalizedBogeysByPriority(bogeys: List<com.example.state.Bogey>): List<com.example.state.Bogey> {
+        if (bogeys.size <= 1) return bogeys
+        return bogeys.sortedWith(
+            compareByDescending<com.example.state.Bogey> { radarPriorityRank(it.band) }
+                .thenByDescending { it.signalStrength }
+                .thenByDescending { if (it.isPriority) 1 else 0 }
+                .thenByDescending { it.frequencyMhz ?: 0 }
+                .thenBy { it.id }
+        )
+    }
+
+    /**
+     * Compact single-glyph directional arrow for stacked secondary bogey rows.
      */
     fun compactDirectionArrow(direction: RadarDirection): String = when (direction) {
         RadarDirection.FRONT -> "↑"
         RadarDirection.SIDE -> "↔"
         RadarDirection.REAR -> "↓"
         RadarDirection.UNKNOWN -> "•"
+    }
+
+    /**
+     * Formats Band + exact GHz frequency from normalized integer [frequencyMhz]
+     * (e.g., `34712` -> `"Ka 34.712 GHz"`, `24150` -> `"K 24.150 GHz"`).
+     */
+    fun formatBogeyBandAndFrequencyFromMhz(
+        band: RadarBand,
+        frequencyMhz: Int?,
+        isPrimaryHeader: Boolean = false
+    ): String {
+        val frequencyGhz = com.example.state.Bogey.mhzToGhz(frequencyMhz)
+        return formatBogeyBandAndFrequency(
+            band = band,
+            frequencyGhz = frequencyGhz,
+            isPrimaryHeader = isPrimaryHeader
+        )
     }
 
     /**
@@ -434,6 +499,7 @@ object RadarBandMeterRenderer {
                 RadarBand.K -> "K"
                 RadarBand.X -> "X"
                 RadarBand.MRCD -> "MRCD"
+                RadarBand.GATSO -> "GATSO"
                 RadarBand.POP -> "POP"
                 else -> bandBadgeLabel(band)
             }
