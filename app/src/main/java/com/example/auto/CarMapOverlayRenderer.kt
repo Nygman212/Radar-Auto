@@ -528,10 +528,10 @@ class CarMapOverlayRenderer {
         private const val CHAIN_SNAP_DEDUPE_METERS: Double = 3.0
         private const val CHAIN_GRID_CELL_DEG = 0.00145 // ~160m latitude bucket for <=150m bridging
 
-        /** Thin 1dp, ~25% alpha (64/255) dashed muted geofence / proximity ring styling. */
+        /** Hollow 1dp, ~25% alpha (64/255) dashed neutral slate geofence / proximity ring styling (zero fill). */
         const val GEOFENCE_RING_STROKE_WIDTH_DP: Float = ProximityRingStyle.RING_STROKE_WIDTH_DP // 1f
         val GEOFENCE_RING_STROKE_ARGB: Int = ProximityRingStyle.RING_STROKE_ARGB // Color.argb(64, 148, 163, 184)
-        val GEOFENCE_RING_FILL_ARGB: Int = ProximityRingStyle.RING_FILL_ARGB
+        val GEOFENCE_RING_FILL_ARGB: Int = ProximityRingStyle.RING_FILL_ARGB // Color.TRANSPARENT
 
         /** Full-opacity dark outer casing (#0F172A) and high-contrast cyan (#00E5FF) for the active route corridor. */
         val ACTIVE_ROUTE_CASING_COLOR_ARGB: Int = Color.argb(255, 15, 23, 42)
@@ -539,13 +539,59 @@ class CarMapOverlayRenderer {
         const val ACTIVE_ROUTE_CASING_WIDTH_PX: Float = 15.5f
         const val ACTIVE_ROUTE_INNER_WIDTH_PX: Float = 11f
 
-        /** Non-route side-street traffic de-emphasis parameters during active navigation. */
-        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_ALPHA: Int = 235
+        /**
+         * Non-primary side-street traffic de-emphasis parameters:
+         * - Free-Drive: moderate softening (~56% alpha = 143/255, 0.78 saturation, 0.72x stroke width)
+         *   so dense urban cross-street grids never wash out thermal heatmap clouds or the vehicle avatar.
+         * - Active Navigation: stronger softening (~46% alpha = 118/255, 0.72 saturation, 0.58x stroke width)
+         *   so the dark-cased cyan active route corridor remains unmistakable.
+         */
+        const val SIDE_STREET_TRAFFIC_BASE_WIDTH_DP: Float = 3.4f
+        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_ALPHA: Int = 143
+        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_SATURATION: Float = 0.78f
+        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_SCALE: Float = 0.72f
+        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP: Float =
+            SIDE_STREET_TRAFFIC_BASE_WIDTH_DP * SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_SCALE
+
         const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_ALPHA: Int = 118
+        const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_SATURATION: Float = 0.72f
         const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_SCALE: Float = 0.58f
-        const val SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP: Float = 3.4f
         const val SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_DP: Float =
-            SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP * SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_SCALE
+            SIDE_STREET_TRAFFIC_BASE_WIDTH_DP * SIDE_STREET_TRAFFIC_ACTIVE_NAV_WIDTH_SCALE
+
+        private var cachedFreeDriveTrafficFilter: ColorMatrixColorFilter? = null
+        private var cachedActiveNavTrafficFilter: ColorMatrixColorFilter? = null
+
+        private fun trafficColorFilterFor(isNavigating: Boolean): ColorMatrixColorFilter {
+            if (isNavigating) {
+                cachedActiveNavTrafficFilter?.let { return it }
+            } else {
+                cachedFreeDriveTrafficFilter?.let { return it }
+            }
+            val targetAlpha = if (isNavigating) {
+                SIDE_STREET_TRAFFIC_ACTIVE_NAV_ALPHA
+            } else {
+                SIDE_STREET_TRAFFIC_FREE_DRIVE_ALPHA
+            }
+            val targetSaturation = if (isNavigating) {
+                SIDE_STREET_TRAFFIC_ACTIVE_NAV_SATURATION
+            } else {
+                SIDE_STREET_TRAFFIC_FREE_DRIVE_SATURATION
+            }
+            val alphaFactor = targetAlpha / 255f
+            val saturationMatrix = ColorMatrix().apply { setSaturation(targetSaturation) }
+            val alphaMatrix = ColorMatrix().apply {
+                setScale(1f, 1f, 1f, alphaFactor)
+            }
+            saturationMatrix.postConcat(alphaMatrix)
+            return ColorMatrixColorFilter(saturationMatrix).also { filter ->
+                if (isNavigating) {
+                    cachedActiveNavTrafficFilter = filter
+                } else {
+                    cachedFreeDriveTrafficFilter = filter
+                }
+            }
+        }
 
         /** Ephemeral dashed tunnel dead-reckoning preview styling (rendered strictly in memory). */
         val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = Color.argb(175, 125, 211, 252)
@@ -577,19 +623,21 @@ class CarMapOverlayRenderer {
         }
 
         /**
-         * Configures a geofence / proximity [Polygon] as a thin (`1dp`), low-opacity (`~25%` alpha)
-         * dashed muted slate ring so overlapping rings around the Transverse and Columbus Ave never
-         * obscure the cyan active route line.
+         * Configures a geofence / proximity [Polygon] as a strictly hollow (`0%` fill), thin (`1dp`),
+         * low-opacity (`~25%` alpha) dashed neutral slate (`#94A3B8`) outline so ambient rings never
+         * compete with thermal radar heatmap clouds or the cyan active route line.
          */
         fun applyThinDashedGeofenceRingStyle(polygon: Polygon, density: Float = 1.5f) {
             ProximityRingStyle.applyDashedProximityRingStyle(polygon, density)
+            polygon.fillPaint.color = Color.TRANSPARENT
+            polygon.fillPaint.alpha = 0
         }
 
         /**
-         * De-emphasizes non-route side-street traffic overlays during active navigation by reducing
-         * tile alpha/saturation on traffic tile layers and reducing stroke width & alpha on any
-         * non-route traffic polylines, while keeping full opacity on the active route's dark-cased
-         * cyan corridor.
+         * Softens non-primary / side-street traffic overlays across both Free-Drive (56% alpha,
+         * 0.78 saturation, 0.72x width) and Active Navigation (46% alpha, 0.72 saturation,
+         * 0.58x width) so cross-street congestion grids never wash out thermal heatmaps, upright
+         * police markers, or the vehicle avatar.
          */
         fun applyActiveNavigationTrafficContrast(
             trafficTileOverlay: Overlay?,
@@ -610,17 +658,7 @@ class CarMapOverlayRenderer {
                 SIDE_STREET_TRAFFIC_FREE_DRIVE_WIDTH_DP
             }) * safeDensity
 
-            val colorFilter = if (isNavigating) {
-                val alphaFactor = targetAlpha / 255f
-                val saturationMatrix = ColorMatrix().apply { setSaturation(0.72f) }
-                val alphaMatrix = ColorMatrix().apply {
-                    setScale(1f, 1f, 1f, alphaFactor)
-                }
-                saturationMatrix.postConcat(alphaMatrix)
-                ColorMatrixColorFilter(saturationMatrix)
-            } else {
-                null
-            }
+            val colorFilter = trafficColorFilterFor(isNavigating)
 
             (trafficTileOverlay as? TilesOverlay)?.setColorFilter(colorFilter)
             (incidentsTileOverlay as? TilesOverlay)?.setColorFilter(colorFilter)
@@ -1160,7 +1198,13 @@ class CarMapOverlayRenderer {
                     ov === zoneBadgeOverlay -> tier9ZoneBadges.add(ov)
                     ov in routeSet -> tier7ActiveRoutes.add(ov)
                     ov in trafficPolySet -> tier6TrafficPolylines.add(ov)
-                    ov in geofenceSet || ov is Polygon -> tier5GeofenceRings.add(ov)
+                    ov in geofenceSet || ov is Polygon -> {
+                        if (ov is Polygon && ov.fillPaint.alpha != 0) {
+                            ov.fillPaint.color = Color.TRANSPARENT
+                            ov.fillPaint.alpha = 0
+                        }
+                        tier5GeofenceRings.add(ov)
+                    }
                     ov in breadcrumbSet || ov is Polyline -> tier4Breadcrumbs.add(ov)
                     else -> tier8MarkersAndHazards.add(ov)
                 }

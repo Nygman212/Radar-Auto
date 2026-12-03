@@ -275,6 +275,8 @@ internal class RadarNavSurfaceController(
             screen.lastRenderedPitStopId = null
             screen.lastHudSabreKey = null
             screen.overlayRenderer.reset()
+            screen.heatmapOverlay.invalidateTiles(mapView)
+            screen.sabreHeatmapOverlay.invalidateTiles(mapView)
             applyAutomaticMapStyle()
             renderBreadcrumbs7Day()
             renderRouteCorridor()
@@ -828,39 +830,22 @@ internal class RadarNavSurfaceController(
         }
     }
 
-    internal fun appendLiveRadarAlertToHeatmap(alert: UnidenAlert) {
-        if (alert.isMuted || alert.isGhostTail) return
-        val loc = RadarAppState.currentLocation.value ?: return
-        if (!loc.latitude.isFinite() || !loc.longitude.isFinite()) return
-        val bucketLat = kotlin.math.round(loc.latitude * 2000.0).toLong()
-        val bucketLng = kotlin.math.round(loc.longitude * 2000.0).toLong()
-        val liveEncounter = AlertEncounter(
-            id = "live_rf_${alert.band.name}_${bucketLat}_$bucketLng",
-            lat = loc.latitude,
-            lng = loc.longitude,
-            bearingDeg = screen.smoothedHeadingDeg?.toDouble()
-                ?: loc.takeIf { it.hasBearing() }?.bearing?.toDouble(),
-            roadName = screen.currentRoadName.orEmpty(),
-            band = alert.band,
-            frequencyGhz = alert.frequencyGhz,
-            initialBars = alert.signalBars.coerceAtLeast(1),
-            peakBars = alert.signalBars.coerceAtLeast(1),
-            isInstantOn = alert.isInstantOnHit,
-            direction = alert.direction,
-            speedMph = screen.speedMph,
-            speedLimitMph = screen.speedLimitMph,
-            sabreCorroborated = alert.isCorrelatedThreat
-        )
-        if (screen.heatmapTileProvider.appendLiveEncounters(listOf(liveEncounter))) {
-            val map = screen.osmMapView
-            if (map != null && screen.completedTripSummary == null && RadarAppState.settings.value.showHeatmapLayer) {
-                screen.heatmapOverlay.isEnabled = true
-                if (!map.overlays.contains(screen.heatmapOverlay)) {
-                    map.overlays.add(screen.heatmapOverlay)
-                    screen.enforceOverlayLayerStack(map, screen.vehicleMarker)
-                }
-                screen.heatmapOverlay.invalidateTiles(map)
-            }
+    /**
+     * Explicitly bumps cache generation and flushes all in-memory visible and neighboring tiles
+     * for both RF and SABRE heatmap overlays, triggering a clean map redraw.
+     */
+    internal fun flushHeatmapTileCaches(
+        flushRadar: Boolean = true,
+        flushSabre: Boolean = false
+    ) {
+        val map = screen.osmMapView
+        if (flushRadar) {
+            screen.heatmapTileProvider.bumpCacheGeneration()
+            screen.heatmapOverlay.invalidateTiles(map)
+        }
+        if (flushSabre) {
+            screen.sabreHeatmapTileProvider.bumpCacheGeneration()
+            screen.sabreHeatmapOverlay.invalidateTiles(map)
         }
     }
 
@@ -1531,13 +1516,17 @@ internal class RadarNavSurfaceController(
         }
     }
 
-    internal fun renderMapOverlays() {
+    internal fun renderMapOverlays(
+        allowClearHeatmap: Boolean = false,
+        forceHeatmapCacheFlush: Boolean = false
+    ) {
         val map = screen.osmMapView ?: return
         val settings = RadarAppState.settings.value
 
         if (screen.completedTripSummary != null) {
             if (map.overlays.contains(screen.heatmapOverlay) || screen.lastRenderedEncounters != null) {
                 screen.heatmapOverlay.isEnabled = false
+                screen.heatmapOverlay.invalidateTiles(map)
                 map.overlays.remove(screen.heatmapOverlay)
                 screen.lastRenderedEncounters = null
             }
@@ -1549,6 +1538,7 @@ internal class RadarNavSurfaceController(
             }
             if (map.overlays.contains(screen.sabreHeatmapOverlay) || screen.lastRenderedSabreHistory != null) {
                 screen.sabreHeatmapOverlay.isEnabled = false
+                screen.sabreHeatmapOverlay.invalidateTiles(map)
                 map.overlays.remove(screen.sabreHeatmapOverlay)
                 screen.lastRenderedSabreHistory = null
             }
@@ -1590,27 +1580,51 @@ internal class RadarNavSurfaceController(
             return
         }
 
-        if (settings.showHeatmapLayer && (screen.filteredEncounters.isNotEmpty() || screen.heatmapTileProvider.hasData())) {
-            val encountersChanged = screen.filteredEncounters.isNotEmpty() &&
-                screen.lastRenderedEncounters !== screen.filteredEncounters &&
+        val shouldEvaluateRadarHeatmap = settings.showHeatmapLayer &&
+            (screen.filteredEncounters.isNotEmpty() || (!allowClearHeatmap && screen.heatmapTileProvider.hasData()))
+        if (shouldEvaluateRadarHeatmap) {
+            val encountersChanged = screen.lastRenderedEncounters !== screen.filteredEncounters &&
                 screen.lastRenderedEncounters != screen.filteredEncounters
-            if (encountersChanged || !map.overlays.contains(screen.heatmapOverlay) || !screen.heatmapOverlay.isEnabled) {
-                val datasetChanged = if (screen.filteredEncounters.isNotEmpty()) {
+            if (encountersChanged ||
+                forceHeatmapCacheFlush ||
+                !map.overlays.contains(screen.heatmapOverlay) ||
+                !screen.heatmapOverlay.isEnabled
+            ) {
+                val datasetChanged = if (screen.filteredEncounters.isNotEmpty() || allowClearHeatmap) {
                     screen.lastRenderedEncounters = screen.filteredEncounters
-                    screen.heatmapTileProvider.updateEncounters(screen.filteredEncounters, allowClear = false)
+                    screen.heatmapTileProvider.updateEncounters(
+                        updated = screen.filteredEncounters,
+                        allowClear = allowClearHeatmap
+                    )
                 } else {
                     false
                 }
-                screen.heatmapOverlay.isEnabled = true
-                if (!map.overlays.contains(screen.heatmapOverlay)) {
-                    map.overlays.add(screen.heatmapOverlay)
-                }
-                if (datasetChanged) {
+                if (screen.heatmapTileProvider.hasData()) {
+                    screen.heatmapOverlay.isEnabled = true
+                    if (!map.overlays.contains(screen.heatmapOverlay)) {
+                        map.overlays.add(screen.heatmapOverlay)
+                    }
+                    if (datasetChanged || forceHeatmapCacheFlush) {
+                        if (!datasetChanged) {
+                            screen.heatmapTileProvider.bumpCacheGeneration()
+                        }
+                        screen.heatmapOverlay.invalidateTiles(map)
+                    }
+                } else {
+                    screen.heatmapOverlay.isEnabled = false
                     screen.heatmapOverlay.invalidateTiles(map)
+                    map.overlays.remove(screen.heatmapOverlay)
                 }
             }
-        } else if (map.overlays.contains(screen.heatmapOverlay) || screen.lastRenderedEncounters != null) {
+        } else if (map.overlays.contains(screen.heatmapOverlay) ||
+            screen.lastRenderedEncounters != null ||
+            allowClearHeatmap
+        ) {
+            if (allowClearHeatmap) {
+                screen.heatmapTileProvider.updateEncounters(emptyList(), allowClear = true)
+            }
             screen.heatmapOverlay.isEnabled = false
+            screen.heatmapOverlay.invalidateTiles(map)
             map.overlays.remove(screen.heatmapOverlay)
             screen.lastRenderedEncounters = null
         }
@@ -1642,7 +1656,11 @@ internal class RadarNavSurfaceController(
             val sabreChanged = screen.sabreHistoricalAlerts.isNotEmpty() &&
                 screen.lastRenderedSabreHistory !== screen.sabreHistoricalAlerts &&
                 screen.lastRenderedSabreHistory != screen.sabreHistoricalAlerts
-            if (sabreChanged || !map.overlays.contains(screen.sabreHeatmapOverlay) || !screen.sabreHeatmapOverlay.isEnabled) {
+            if (sabreChanged ||
+                forceHeatmapCacheFlush ||
+                !map.overlays.contains(screen.sabreHeatmapOverlay) ||
+                !screen.sabreHeatmapOverlay.isEnabled
+            ) {
                 val datasetChanged = if (screen.sabreHistoricalAlerts.isNotEmpty()) {
                     screen.lastRenderedSabreHistory = screen.sabreHistoricalAlerts
                     screen.sabreHeatmapTileProvider.updateSabreAlerts(screen.sabreHistoricalAlerts, allowClear = false)
@@ -1653,12 +1671,16 @@ internal class RadarNavSurfaceController(
                 if (!map.overlays.contains(screen.sabreHeatmapOverlay)) {
                     map.overlays.add(screen.sabreHeatmapOverlay)
                 }
-                if (datasetChanged) {
+                if (datasetChanged || forceHeatmapCacheFlush) {
+                    if (!datasetChanged) {
+                        screen.sabreHeatmapTileProvider.bumpCacheGeneration()
+                    }
                     screen.sabreHeatmapOverlay.invalidateTiles(map)
                 }
             }
         } else if (map.overlays.contains(screen.sabreHeatmapOverlay) || screen.lastRenderedSabreHistory != null) {
             screen.sabreHeatmapOverlay.isEnabled = false
+            screen.sabreHeatmapOverlay.invalidateTiles(map)
             map.overlays.remove(screen.sabreHeatmapOverlay)
             screen.lastRenderedSabreHistory = null
         }
@@ -1736,6 +1758,16 @@ internal class RadarNavSurfaceController(
                 }
                 screen.incidentsTileOverlay = null
             }
+            val isNavigatingNow = screen.completedTripSummary == null && (
+                screen.overlayRenderer.routeOverlayList().isNotEmpty() ||
+                    (RadarAppState.activeDestination.value != null && screen.routePoints.size >= 2)
+            )
+            CarMapOverlayRenderer.applyActiveNavigationTrafficContrast(
+                trafficTileOverlay = screen.trafficTileOverlay,
+                incidentsTileOverlay = screen.incidentsTileOverlay,
+                isNavigating = isNavigatingNow,
+                density = ringDensity
+            )
         } else if (screen.trafficTileOverlay != null || screen.incidentsTileOverlay != null) {
             screen.trafficTileOverlay?.let { existing ->
                 runCatching { existing.onDetach(map) }

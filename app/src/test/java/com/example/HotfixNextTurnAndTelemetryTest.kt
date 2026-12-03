@@ -1,6 +1,11 @@
 package com.example
 
+import android.content.Context
+import android.view.View
+import androidx.test.core.app.ApplicationProvider
+import com.example.auto.TopLeftCascadingTurnStackView
 import com.example.service.NavigatorHolder
+import com.example.service.SelfModeCorridorFixtures
 import com.example.service.TbtStepWatchdog
 import com.example.service.TelemetryGaugeTracker
 import com.example.state.ActiveNavigationState
@@ -11,12 +16,18 @@ import com.example.state.TelemetryRenderDataHub
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class HotfixNextTurnAndTelemetryTest {
 
     private val testDestination = RouteDestination(
@@ -118,22 +129,38 @@ class HotfixNextTurnAndTelemetryTest {
 
     @Test
     fun `fromRoute deduplicates nextStep against primaryStep and enforces nextStep null implies thenStep null`() {
-        val dupNextSteps = listOf(
+        val onlyDupNextSteps = listOf(
             sampleSteps[0],
-            sampleSteps[0].copy(routeOffsetMeters = 640), // duplicates primaryStep
-            sampleSteps[2]
+            sampleSteps[0].copy(routeOffsetMeters = 640) // duplicates primaryStep with no distinct turn after
         )
         val dedupedState = ActiveNavigationState.fromRoute(
             destination = testDestination,
-            steps = dupNextSteps,
+            steps = onlyDupNextSteps,
             requestedStepIndex = 0,
             remainingManeuverDistanceMeters = 120
         )
         assertNotNull(dedupedState.primaryStep)
-        assertNull("Duplicate next step must be suppressed", dedupedState.nextStep)
+        assertNull("Duplicate next step with no distinct subsequent turn must be suppressed", dedupedState.nextStep)
         assertNull("nextStep == null must force thenStep == null (orphan guard)", dedupedState.thenStep)
         assertEquals(0, dedupedState.nextStepLegDistanceMeters)
         assertEquals(0, dedupedState.thenStepLegDistanceMeters)
+
+        // When a distinct turn follows a duplicate step, global deduplication skips the duplicate and advances
+        val dupNextWithFollowup = listOf(
+            sampleSteps[0],
+            sampleSteps[0].copy(routeOffsetMeters = 640), // duplicates primaryStep
+            sampleSteps[2]
+        )
+        val advancedState = ActiveNavigationState.fromRoute(
+            destination = testDestination,
+            steps = dupNextWithFollowup,
+            requestedStepIndex = 0,
+            remainingManeuverDistanceMeters = 120
+        )
+        assertEquals("Columbus Ave", advancedState.primaryStep?.roadName)
+        assertEquals("Central Park West", advancedState.nextStep?.roadName)
+        assertNull(advancedState.thenStep)
+        assertEquals(0, advancedState.thenStepLegDistanceMeters)
 
         val dupThenSteps = listOf(
             sampleSteps[0],
@@ -149,6 +176,69 @@ class HotfixNextTurnAndTelemetryTest {
         assertEquals("W 72nd St", dedupedThenState.nextStep?.roadName)
         assertNull("Duplicate then step must be suppressed", dedupedThenState.thenStep)
         assertEquals(0, dedupedThenState.thenStepLegDistanceMeters)
+    }
+
+    @Test
+    fun `global consecutive turn label deduplication covers live routes arrival disambiguation and orphan guard`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val liveDest = RouteDestination(
+            placeId = "live_dedup_dest",
+            name = "W 84th St",
+            address = "W 84th St, New York, NY",
+            lat = 40.7850,
+            lng = -73.9720
+        )
+        val liveSteps = listOf(
+            OpenRouteStep("Turn left onto Broadway", "Broadway", 40.7810, -73.9800, 200, 25, ManeuverDirection.LEFT, routeOffsetMeters = 200),
+            OpenRouteStep("Continue on Broadway", "Broadway", 40.7820, -73.9790, 150, 20, ManeuverDirection.STRAIGHT, routeOffsetMeters = 350),
+            OpenRouteStep("Turn right onto W 84th St", "W 84th St", 40.7840, -73.9760, 260, 35, ManeuverDirection.RIGHT, routeOffsetMeters = 610),
+            OpenRouteStep("Continue on W 84th St", "W 84th St", 40.7845, -73.9740, 140, 20, ManeuverDirection.STRAIGHT, routeOffsetMeters = 750),
+            OpenRouteStep("Arrive at W 84th St", "W 84th St", 40.7850, -73.9720, 120, 18, ManeuverDirection.ARRIVE, routeOffsetMeters = 870)
+        )
+
+        val liveState = ActiveNavigationState.fromRoute(
+            destination = liveDest,
+            steps = liveSteps,
+            requestedStepIndex = 0,
+            remainingManeuverDistanceMeters = 180
+        )
+        val stack = TopLeftCascadingTurnStackView(context)
+        stack.bindActiveNavigationState(liveState, isNight = true)
+
+        assertEquals(View.VISIBLE, stack.nextPillView.visibility)
+        assertEquals(View.VISIBLE, stack.thenPillView.visibility)
+        assertEquals("Broadway", stack.primaryTurnView.roadText)
+        assertEquals("W 84th St", stack.nextPillView.roadText)
+        assertEquals("Destination", stack.thenPillView.roadText)
+        assertNotEquals(stack.primaryTurnView.roadText, stack.nextPillView.roadText)
+        assertNotEquals(stack.nextPillView.roadText, stack.thenPillView.roadText)
+
+        // Updated Madison Ave replay fixture preserves distinct Primary/NEXT and hides THEN when null
+        val replayPlan = SelfModeCorridorFixtures.corridorRoutePlan
+        val replayStep2State = ActiveNavigationState.fromRoute(
+            destination = replayPlan.destination,
+            steps = replayPlan.steps,
+            requestedStepIndex = 2,
+            remainingManeuverDistanceMeters = 210
+        )
+        stack.bindActiveNavigationState(replayStep2State, isNight = true)
+        assertEquals("E 84th St", stack.primaryTurnView.roadText)
+        assertEquals(View.VISIBLE, stack.nextPillView.visibility)
+        assertEquals("Madison Ave", stack.nextPillView.roadText)
+        assertEquals(View.GONE, stack.thenPillView.visibility)
+
+        // Hard orphan guard: when nextStep == null, THEN pill must remain View.GONE
+        val terminalState = ActiveNavigationState.fromRoute(
+            destination = liveDest,
+            steps = liveSteps.take(2), // Primary = Broadway, step[1] = redundant Broadway -> nextStep == null
+            requestedStepIndex = 0,
+            remainingManeuverDistanceMeters = 90
+        )
+        assertNull(terminalState.nextStep)
+        assertNull(terminalState.thenStep)
+        stack.bindActiveNavigationState(terminalState, isNight = true)
+        assertEquals(View.GONE, stack.nextPillView.visibility)
+        assertEquals(View.GONE, stack.thenPillView.visibility)
     }
 
     @Test

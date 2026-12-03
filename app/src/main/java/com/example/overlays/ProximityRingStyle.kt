@@ -2,6 +2,7 @@ package com.example.overlays
 
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.Paint
 import com.example.sabre.AheadFilter
 import com.example.service.VoiceAlertPolicy
 import com.example.state.LatLngPoint
@@ -9,8 +10,8 @@ import org.osmdroid.views.overlay.Polygon
 
 /**
  * Shared map overlay visual constants and spatial helpers for Phase 3 map legibility:
- * - Concentric proximity & geofence rings: thin 1dp, 25%-opacity dashed neutral (#94A3B8)
- *   so cyan route polylines and threat heatmaps stand out cleanly on satellite imagery.
+ * - Concentric proximity & geofence rings: hollow 1dp, 25%-opacity dashed neutral slate (#94A3B8)
+ *   with zero interior fill so cyan route polylines and thermal heatmaps stand out cleanly.
  * - Viewport-locked symbol alignment metadata (`viewport`, `0f`) for labels and hazard markers.
  * - 36dp screen-space exclusion radius around the blue Mustang Mach-E avatar.
  * - Auto-dismiss check for passed hazards more than 150 ft behind the vehicle.
@@ -33,16 +34,18 @@ object ProximityRingStyle {
     /** Neutral slate #94A3B8 at 25% opacity (alpha = 64 / 255). */
     val RING_STROKE_ARGB: Int = Color.argb(64, 148, 163, 184)
 
-    /** Whisper-light neutral fill (~5.5% alpha) preserving satellite & heatmap legibility. */
-    val RING_FILL_ARGB: Int = Color.argb(14, 148, 163, 184)
+    /** Strictly hollow interior fill (0% alpha) so rings never compete with thermal heatmap clouds. */
+    val RING_FILL_ARGB: Int = Color.TRANSPARENT
 
     /**
-     * Configures an OSMDroid circular [Polygon] as a thin 1dp, 25%-opacity dashed #94A3B8 ring.
+     * Configures an OSMDroid circular [Polygon] as a hollow 1dp, 25%-opacity dashed #94A3B8 ring
+     * with zero interior fill.
      */
     fun applyDashedProximityRingStyle(polygon: Polygon, density: Float) {
         val safeDensity = density.coerceAtLeast(1f)
         polygon.outlinePaint.apply {
             isAntiAlias = true
+            style = Paint.Style.STROKE
             color = RING_STROKE_ARGB
             strokeWidth = RING_STROKE_WIDTH_DP * safeDensity
             pathEffect = DashPathEffect(
@@ -51,8 +54,10 @@ object ProximityRingStyle {
             )
         }
         polygon.fillPaint.apply {
-            isAntiAlias = true
+            isAntiAlias = false
+            style = Paint.Style.FILL
             color = RING_FILL_ARGB
+            alpha = 0
         }
     }
 

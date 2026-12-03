@@ -67,6 +67,16 @@ internal class RadarNavStateObserver(
         }
     }
 
+    private data class FilteredEncounterEmission(
+        val filtered: List<com.example.state.AlertEncounter>,
+        val clusters: List<com.example.state.HeatMapCluster>,
+        val filterKey: Pair<com.example.state.HeatmapFilterMode, Set<com.example.state.RadarBand>>,
+        val mergedHasAny: Boolean
+    )
+
+    private var lastHeatmapFilterKey: Pair<com.example.state.HeatmapFilterMode, Set<com.example.state.RadarBand>>? = null
+    private var hadNonEmptyRadarEncounters: Boolean = false
+
     internal fun startObserving() {
         registerCarHardwareSpeedListener()
 
@@ -82,14 +92,29 @@ internal class RadarNavStateObserver(
                 val unmuted = AutoMuteIntelligenceEngine.filterUnmutedRadarEncounters(merged, zones)
                 val filtered = HeatmapClusterEngine.filterEncounters(unmuted, mode, bands)
                 val clusters = HeatmapClusterEngine.buildClusters(filtered).take(15)
-                filtered to clusters
+                FilteredEncounterEmission(
+                    filtered = filtered,
+                    clusters = clusters,
+                    filterKey = mode to bands,
+                    mergedHasAny = merged.isNotEmpty()
+                )
             }
                 .distinctUntilChanged()
                 .flowOn(Dispatchers.Default)
-                .collect { (filtered, clusters) ->
-                    screen.filteredEncounters = filtered
-                    screen.hotspotClusters = clusters
-                    screen.surfaceController.renderMapOverlays()
+                .collect { emission ->
+                    val filterChanged = lastHeatmapFilterKey != null && lastHeatmapFilterKey != emission.filterKey
+                    lastHeatmapFilterKey = emission.filterKey
+                    val allowClear = emission.filtered.isEmpty() &&
+                        (emission.mergedHasAny || hadNonEmptyRadarEncounters || filterChanged)
+                    if (emission.filtered.isNotEmpty() || emission.mergedHasAny) {
+                        hadNonEmptyRadarEncounters = true
+                    }
+                    screen.filteredEncounters = emission.filtered
+                    screen.hotspotClusters = emission.clusters
+                    screen.surfaceController.renderMapOverlays(
+                        allowClearHeatmap = allowClear,
+                        forceHeatmapCacheFlush = filterChanged
+                    )
                     screen.hudBinder.updateHudOverlay()
                 }
         }
@@ -476,9 +501,8 @@ internal class RadarNavStateObserver(
         }
         RadarAppState.activeRadarAlertLiveData.observe(screen) { alert ->
             screen.activeRadar = alert
-            if (alert != null) {
-                screen.surfaceController.appendLiveRadarAlertToHeatmap(alert)
-            }
+            // Active in-progress alerts are intentionally held in AlertEncounterTracker until
+            // session close at peak-signal GPS — never push raw per-tick telemetry into the heatmap.
             if (alert == null && screen.activeTopRightBanner?.isRadar == true) {
                 val queuedSabre = screen.activePersistentSabreBanner
                 if (queuedSabre != null) {

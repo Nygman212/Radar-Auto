@@ -359,35 +359,62 @@ object CascadingTurnPreviewEvaluator {
         activeRoutePlan: OpenRoutePlan? = null,
         activeRouteStepIndex: Int = 0
     ): NextNavStepPreview? {
+        val primaryRoadText = step.roadName.ifBlank { step.instruction }
+        val primaryRoadKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
+        val destinationName = activeRoutePlan?.destination?.name
+
         val direct = step.nextStep
         if (direct != null &&
             (direct.roadName.isNotBlank() ||
                 direct.instruction.isNotBlank() ||
                 !direct.exitNumber.isNullOrBlank())
         ) {
-            return direct
+            val directRoadText = direct.roadName.ifBlank { direct.instruction }
+            if (ActiveNavigationState.isSameRoadName(directRoadText, primaryRoadText)) {
+                if (direct.maneuverDirection == ManeuverDirection.ARRIVE) {
+                    val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
+                        roadName = direct.roadName,
+                        instruction = direct.instruction,
+                        destinationName = destinationName,
+                        precedingRoadKeys = setOfNotNull(primaryRoadKey.ifEmpty { null })
+                    )
+                    return direct.copy(roadName = disambiguated)
+                }
+                // Redundant continuation on the same street: try advancing via activeRoutePlan
+            } else {
+                return direct
+            }
         }
         val steps = activeRoutePlan?.steps ?: return null
-        val primaryStep = steps.getOrNull(activeRouteStepIndex)
-        val fallbackStep = steps.getOrNull(activeRouteStepIndex + 1)
-            ?.takeIf { it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) }
-            ?: return null
+        val normalizedSteps = ActiveNavigationState.normalizeStepLegDistances(steps)
+        val primaryStep = normalizedSteps.getOrNull(activeRouteStepIndex)
+        val resolved = ActiveNavigationState.resolveDistinctLookaheadStep(
+            steps = normalizedSteps,
+            anchorIndex = activeRouteStepIndex,
+            anchorStep = primaryStep,
+            immediatePrecedingRoadKey = primaryRoadKey.ifEmpty {
+                ActiveNavigationState.roadNameComparisonKey(primaryStep?.roadName?.ifBlank { primaryStep.instruction })
+            },
+            forbiddenArrivalRoadKeys = setOfNotNull(
+                primaryRoadKey.ifEmpty { null },
+                ActiveNavigationState.roadNameComparisonKey(primaryStep?.roadName).ifEmpty { null }
+            ),
+            destinationName = destinationName
+        ) ?: return null
+        val fallbackStep = resolved.second
         if (fallbackStep.roadName.isBlank() &&
             fallbackStep.instruction.isBlank() &&
             fallbackStep.exitNumber.isNullOrBlank()
         ) {
             return null
         }
-        val fixedLegMeters = ActiveNavigationState.resolveFixedLegDistanceMeters(
-            steps = steps,
-            stepIndex = activeRouteStepIndex + 1
-        )
         return NextNavStepPreview(
             instruction = fallbackStep.instruction,
             roadName = fallbackStep.roadName,
-            distanceMeters = fixedLegMeters,
+            distanceMeters = fallbackStep.legDistanceMeters,
             maneuverDirection = fallbackStep.maneuverDirection,
-            exitNumber = fallbackStep.exitNumber
+            exitNumber = fallbackStep.exitNumber,
+            isHighwayRoad = fallbackStep.isHighwayApproach
         )
     }
 
@@ -510,32 +537,58 @@ object CascadingTurnPreviewEvaluator {
             val stepGapMeters = nextStep.distanceMeters.coerceAtLeast(0)
             if (stepGapMeters <= compoundGapMeters) {
                 val cleanNextExit = nextStep.exitNumber?.trim()?.takeIf { it.isNotBlank() }
-                val thenPill = SecondaryTurnPillState(
-                    mode = SecondaryTurnPillMode.THEN,
-                    badgeLabel = SecondaryTurnPillMode.THEN.badgeLabel,
-                    maneuverDirection = nextStep.maneuverDirection,
-                    distanceText = formatGapDistance(stepGapMeters, settings.useMetricUnits),
-                    distanceMeters = stepGapMeters,
-                    roadOrExitText = formatSecondaryTargetText(
-                        roadName = nextStep.roadName,
-                        instruction = nextStep.instruction,
-                        exitNumber = cleanNextExit,
-                        maneuverDirection = nextStep.maneuverDirection
-                    ),
+                val primaryTargetText = formatSecondaryTargetText(
+                    roadName = step.roadName,
+                    instruction = step.instruction,
+                    exitNumber = step.exitNumber?.trim()?.takeIf { it.isNotBlank() },
+                    maneuverDirection = step.maneuverDirection
+                )
+                val rawThenTargetText = formatSecondaryTargetText(
+                    roadName = nextStep.roadName,
+                    instruction = nextStep.instruction,
                     exitNumber = cleanNextExit,
-                    isHighwayContext = nextStep.isHighwayRoad ?: isHighway
+                    maneuverDirection = nextStep.maneuverDirection
                 )
-                return CascadingTurnHudDecision(
-                    stage = CascadingTurnHudStage.STAGE_2_PRIMARY_WITH_THEN,
-                    showPrimaryBanner = true,
-                    secondaryPill = thenPill,
-                    isHighwayContext = isHighway,
-                    primaryGateMeters = primaryGateMeters,
-                    preGateLookaheadMeters = preGateLookaheadMeters,
-                    compoundGapMeters = compoundGapMeters,
-                    nextPill = thenPill,
-                    thenPill = null
-                )
+                val resolvedThenTargetText = if (
+                    ActiveNavigationState.isSameRoadName(rawThenTargetText, primaryTargetText)
+                ) {
+                    if (nextStep.maneuverDirection == ManeuverDirection.ARRIVE) {
+                        val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryTargetText)
+                        ActiveNavigationState.disambiguateArrivalRoadName(
+                            roadName = nextStep.roadName,
+                            instruction = nextStep.instruction,
+                            destinationName = activeRoutePlan?.destination?.name,
+                            precedingRoadKeys = setOfNotNull(primaryKey.ifEmpty { null })
+                        )
+                    } else {
+                        null
+                    }
+                } else {
+                    rawThenTargetText
+                }
+                if (resolvedThenTargetText != null) {
+                    val thenPill = SecondaryTurnPillState(
+                        mode = SecondaryTurnPillMode.THEN,
+                        badgeLabel = SecondaryTurnPillMode.THEN.badgeLabel,
+                        maneuverDirection = nextStep.maneuverDirection,
+                        distanceText = formatGapDistance(stepGapMeters, settings.useMetricUnits),
+                        distanceMeters = stepGapMeters,
+                        roadOrExitText = resolvedThenTargetText,
+                        exitNumber = cleanNextExit,
+                        isHighwayContext = nextStep.isHighwayRoad ?: isHighway
+                    )
+                    return CascadingTurnHudDecision(
+                        stage = CascadingTurnHudStage.STAGE_2_PRIMARY_WITH_THEN,
+                        showPrimaryBanner = true,
+                        secondaryPill = thenPill,
+                        isHighwayContext = isHighway,
+                        primaryGateMeters = primaryGateMeters,
+                        preGateLookaheadMeters = preGateLookaheadMeters,
+                        compoundGapMeters = compoundGapMeters,
+                        nextPill = thenPill,
+                        thenPill = null
+                    )
+                }
             }
         }
 
@@ -1055,25 +1108,68 @@ class TopLeftCascadingTurnStackView(
         if (navState.isActive && !navState.isRerouting) {
             val primaryStep = navState.primaryStep
                 ?: navState.steps.getOrNull(navState.activeStepIndex)
-            val atomicNextStep = navState.nextStep
-                ?.takeIf { it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) }
-            val atomicThenStep = if (atomicNextStep != null) {
-                navState.thenStep?.takeIf {
-                    it != primaryStep &&
-                        it != atomicNextStep &&
-                        !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) &&
-                        !ActiveNavigationState.isDuplicateManeuverSlot(it, atomicNextStep)
-                }
+            val destinationName = navState.destination?.name
+            val primaryTargetText = if (primaryStep != null) {
+                CascadingTurnPreviewEvaluator.formatSecondaryTargetText(
+                    roadName = primaryStep.roadName,
+                    instruction = primaryStep.instruction,
+                    exitNumber = primaryStep.exitNumber?.trim()?.takeIf { it.isNotBlank() },
+                    maneuverDirection = primaryStep.maneuverDirection
+                )
             } else {
-                null
+                navState.currentRoad
             }
+            val primaryRoadKey = ActiveNavigationState.roadNameComparisonKey(primaryTargetText)
 
-            val nextState = CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
-                step = atomicNextStep,
+            val candidateNextStep = navState.nextStep
+                ?.takeIf { it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) }
+            var resolvedNextStep: OpenRouteStep? = candidateNextStep
+            var resolvedNextIndex: Int = if (candidateNextStep != null && navState.activeStepIndex >= 0) {
+                val matchedIdx = navState.steps.indexOfFirst { it == candidateNextStep }
+                if (matchedIdx > navState.activeStepIndex) matchedIdx else navState.activeStepIndex + 1
+            } else {
+                -1
+            }
+            var nextLegMetersOverride: Int? = navState.nextStepLegDistanceMeters
+
+            var nextState = CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
+                step = resolvedNextStep,
                 mode = SecondaryTurnPillMode.NEXT,
                 useMetricUnits = useMetricUnits,
-                fixedLegDistanceMetersOverride = navState.nextStepLegDistanceMeters
+                fixedLegDistanceMetersOverride = nextLegMetersOverride
             )
+            if (nextState != null && resolvedNextStep != null &&
+                ActiveNavigationState.isSameRoadName(nextState.roadOrExitText, primaryTargetText)
+            ) {
+                if (resolvedNextStep.maneuverDirection == ManeuverDirection.ARRIVE) {
+                    val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
+                        roadName = resolvedNextStep.roadName,
+                        instruction = resolvedNextStep.instruction,
+                        destinationName = destinationName,
+                        precedingRoadKeys = setOfNotNull(primaryRoadKey.ifEmpty { null })
+                    )
+                    nextState = nextState.copy(roadOrExitText = disambiguated)
+                } else {
+                    val advanced = ActiveNavigationState.resolveDistinctLookaheadStep(
+                        steps = navState.steps,
+                        anchorIndex = navState.activeStepIndex,
+                        anchorStep = primaryStep,
+                        immediatePrecedingRoadKey = primaryRoadKey,
+                        forbiddenArrivalRoadKeys = setOfNotNull(primaryRoadKey.ifEmpty { null }),
+                        destinationName = destinationName
+                    )
+                    resolvedNextIndex = advanced?.first ?: -1
+                    resolvedNextStep = advanced?.second
+                    nextLegMetersOverride = resolvedNextStep?.legDistanceMeters
+                    nextState = CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
+                        step = resolvedNextStep,
+                        mode = SecondaryTurnPillMode.NEXT,
+                        useMetricUnits = useMetricUnits,
+                        fixedLegDistanceMetersOverride = nextLegMetersOverride
+                    )
+                }
+            }
+
             if (nextState != null) {
                 nextPillView.updatePill(nextState)
                 if (nextPillView.visibility != View.VISIBLE) {
@@ -1085,20 +1181,100 @@ class TopLeftCascadingTurnStackView(
 
             // Hard visibility dependency: if nextStep == null or NEXT pill is not visible,
             // THEN pill MUST be View.GONE so THEN never renders orphaned directly beneath the primary card.
-            val thenState = if (
+            val nextTargetText = nextState?.roadOrExitText.orEmpty()
+            val nextRoadKey = ActiveNavigationState.roadNameComparisonKey(nextTargetText)
+            val rawThenStep = if (resolvedNextStep != null) {
+                val stateThen = navState.thenStep?.takeIf {
+                    it != primaryStep &&
+                        it != resolvedNextStep &&
+                        !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep) &&
+                        !ActiveNavigationState.isDuplicateManeuverSlot(it, resolvedNextStep)
+                }
+                if (stateThen != null && resolvedNextStep == candidateNextStep) {
+                    stateThen
+                } else if (resolvedNextIndex >= 0) {
+                    ActiveNavigationState.resolveDistinctLookaheadStep(
+                        steps = navState.steps,
+                        anchorIndex = resolvedNextIndex,
+                        anchorStep = resolvedNextStep,
+                        immediatePrecedingRoadKey = nextRoadKey,
+                        forbiddenArrivalRoadKeys = setOfNotNull(
+                            nextRoadKey.ifEmpty { null },
+                            primaryRoadKey.ifEmpty { null }
+                        ),
+                        destinationName = destinationName
+                    )?.second?.takeIf {
+                        it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep)
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            var thenState = if (
                 !isCompactLowDpiMode &&
-                atomicNextStep != null &&
+                resolvedNextStep != null &&
                 nextState != null &&
                 nextPillView.visibility == View.VISIBLE
             ) {
+                val thenLegOverride = if (rawThenStep == navState.thenStep) {
+                    navState.thenStepLegDistanceMeters
+                } else {
+                    rawThenStep?.legDistanceMeters
+                }
                 CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
-                    step = atomicThenStep,
+                    step = rawThenStep,
                     mode = SecondaryTurnPillMode.THEN,
                     useMetricUnits = useMetricUnits,
-                    fixedLegDistanceMetersOverride = navState.thenStepLegDistanceMeters
+                    fixedLegDistanceMetersOverride = thenLegOverride
                 )
             } else {
                 null
+            }
+
+            if (thenState != null && rawThenStep != null &&
+                ActiveNavigationState.isSameRoadName(thenState.roadOrExitText, nextTargetText)
+            ) {
+                if (rawThenStep.maneuverDirection == ManeuverDirection.ARRIVE) {
+                    val disambiguated = ActiveNavigationState.disambiguateArrivalRoadName(
+                        roadName = rawThenStep.roadName,
+                        instruction = rawThenStep.instruction,
+                        destinationName = destinationName,
+                        precedingRoadKeys = setOfNotNull(
+                            nextRoadKey.ifEmpty { null },
+                            primaryRoadKey.ifEmpty { null }
+                        )
+                    )
+                    thenState = thenState.copy(roadOrExitText = disambiguated)
+                } else {
+                    val advancedThen = if (resolvedNextIndex >= 0) {
+                        ActiveNavigationState.resolveDistinctLookaheadStep(
+                            steps = navState.steps,
+                            anchorIndex = resolvedNextIndex,
+                            anchorStep = resolvedNextStep,
+                            immediatePrecedingRoadKey = nextRoadKey,
+                            forbiddenArrivalRoadKeys = setOfNotNull(
+                                nextRoadKey.ifEmpty { null },
+                                primaryRoadKey.ifEmpty { null }
+                            ),
+                            destinationName = destinationName
+                        )?.second?.takeIf {
+                            it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep)
+                        }
+                    } else {
+                        null
+                    }
+                    thenState = CascadingTurnPreviewEvaluator.buildSubPillFromRouteStep(
+                        step = advancedThen,
+                        mode = SecondaryTurnPillMode.THEN,
+                        useMetricUnits = useMetricUnits,
+                        fixedLegDistanceMetersOverride = advancedThen?.legDistanceMeters
+                    )?.takeUnless {
+                        ActiveNavigationState.isSameRoadName(it.roadOrExitText, nextTargetText)
+                    }
+                }
             }
 
             if (thenState != null && nextPillView.visibility == View.VISIBLE) {
@@ -1162,7 +1338,39 @@ class TopLeftCascadingTurnStackView(
             }
         }
 
-        val firstPillState = decision.nextPill ?: decision.secondaryPill
+        val primaryRoadText = if (decision.showPrimaryBanner && step != null) {
+            CascadingTurnPreviewEvaluator.formatSecondaryTargetText(
+                roadName = step.roadName,
+                instruction = step.instruction,
+                exitNumber = step.exitNumber?.trim()?.takeIf { it.isNotBlank() },
+                maneuverDirection = step.maneuverDirection
+            )
+        } else {
+            ""
+        }
+        val rawFirstPill = decision.nextPill ?: decision.secondaryPill
+        val firstPillState = if (
+            rawFirstPill != null &&
+            primaryRoadText.isNotBlank() &&
+            ActiveNavigationState.isSameRoadName(rawFirstPill.roadOrExitText, primaryRoadText)
+        ) {
+            if (rawFirstPill.maneuverDirection == ManeuverDirection.ARRIVE) {
+                val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
+                rawFirstPill.copy(
+                    roadOrExitText = ActiveNavigationState.disambiguateArrivalRoadName(
+                        roadName = rawFirstPill.roadOrExitText,
+                        instruction = null,
+                        destinationName = null,
+                        precedingRoadKeys = setOfNotNull(primaryKey.ifEmpty { null })
+                    )
+                )
+            } else {
+                null
+            }
+        } else {
+            rawFirstPill
+        }
+
         if (firstPillState != null) {
             nextPillView.updatePill(firstPillState)
             if (nextPillView.visibility != View.VISIBLE) {
@@ -1175,11 +1383,37 @@ class TopLeftCascadingTurnStackView(
         }
 
         // Hard visibility dependency: THEN pill can never be visible if NEXT pill is hidden/null
-        val secondPillState = if (!isCompactLowDpiMode && nextPillView.visibility == View.VISIBLE) {
+        val rawSecondPill = if (!isCompactLowDpiMode && nextPillView.visibility == View.VISIBLE) {
             decision.thenPill
         } else {
             null
         }
+        val secondPillState = if (
+            rawSecondPill != null &&
+            firstPillState != null &&
+            ActiveNavigationState.isSameRoadName(rawSecondPill.roadOrExitText, firstPillState.roadOrExitText)
+        ) {
+            if (rawSecondPill.maneuverDirection == ManeuverDirection.ARRIVE) {
+                val firstKey = ActiveNavigationState.roadNameComparisonKey(firstPillState.roadOrExitText)
+                val primaryKey = ActiveNavigationState.roadNameComparisonKey(primaryRoadText)
+                rawSecondPill.copy(
+                    roadOrExitText = ActiveNavigationState.disambiguateArrivalRoadName(
+                        roadName = rawSecondPill.roadOrExitText,
+                        instruction = null,
+                        destinationName = null,
+                        precedingRoadKeys = setOfNotNull(
+                            firstKey.ifEmpty { null },
+                            primaryKey.ifEmpty { null }
+                        )
+                    )
+                )
+            } else {
+                null
+            }
+        } else {
+            rawSecondPill
+        }
+
         if (secondPillState != null && nextPillView.visibility == View.VISIBLE) {
             thenPillView.updatePill(secondPillState)
             if (thenPillView.visibility != View.VISIBLE) {

@@ -225,7 +225,7 @@ internal object SelfModeCorridorFixtures {
                 LaneGuidanceOption(listOf(LaneDirection.STRAIGHT), isRecommended = false),
                 LaneGuidanceOption(listOf(LaneDirection.STRAIGHT, LaneDirection.RIGHT), isRecommended = true)
             ),
-            nextStep = NextNavStepPreview("Arrive at East 84th St & Madison Ave", "E 84th St", 910, ManeuverDirection.ARRIVE)
+            nextStep = NextNavStepPreview("Arrive at East 84th St & Madison Ave", "Madison Ave", 910, ManeuverDirection.ARRIVE)
         ),
         CorridorKeyframe(
             segmentLabel = "Columbus Ave • 80 ft to E 84th",
@@ -239,7 +239,7 @@ internal object SelfModeCorridorFixtures {
                 LaneGuidanceOption(listOf(LaneDirection.STRAIGHT), isRecommended = false),
                 LaneGuidanceOption(listOf(LaneDirection.RIGHT), isRecommended = true)
             ),
-            nextStep = NextNavStepPreview("Arrive at East 84th St & Madison Ave", "E 84th St", 910, ManeuverDirection.ARRIVE)
+            nextStep = NextNavStepPreview("Arrive at East 84th St & Madison Ave", "Madison Ave", 910, ManeuverDirection.ARRIVE)
         ),
         // 10-11: East 84th St -> Arrival approach, alt 218 -> 165 ft (urban surface street 15-30 mph, LIMIT 25)
         CorridorKeyframe(
@@ -248,7 +248,7 @@ internal object SelfModeCorridorFixtures {
             lat = 40.7818, lng = -73.9665, bearingDeg = 118f,
             speedMph = 22.0, speedLimitMph = 25, altitudeFeet = 218,
             stepIndex = 3, stepDistanceMeters = 490, remainingMeters = 490, remainingSeconds = 58,
-            instruction = "Arrive at East 84th St & Madison Ave", maneuverRoad = "E 84th St",
+            instruction = "Arrive at East 84th St & Madison Ave", maneuverRoad = "Madison Ave",
             maneuverDirection = ManeuverDirection.ARRIVE, exitNumber = null, isHighway = false,
             laneGuidance = listOf(
                 LaneGuidanceOption(listOf(LaneDirection.STRAIGHT), isRecommended = true),
@@ -262,7 +262,7 @@ internal object SelfModeCorridorFixtures {
             lat = 40.7796, lng = -73.9606, bearingDeg = 118f,
             speedMph = 15.0, speedLimitMph = 25, altitudeFeet = 165,
             stepIndex = 3, stepDistanceMeters = 24, remainingMeters = 24, remainingSeconds = 8,
-            instruction = "Arrive at East 84th St & Madison Ave", maneuverRoad = "E 84th St",
+            instruction = "Arrive at East 84th St & Madison Ave", maneuverRoad = "Madison Ave",
             maneuverDirection = ManeuverDirection.ARRIVE, exitNumber = null, isHighway = false,
             laneGuidance = listOf(
                 LaneGuidanceOption(listOf(LaneDirection.STRAIGHT), isRecommended = true)
@@ -383,7 +383,7 @@ internal object SelfModeCorridorFixtures {
             ),
             OpenRouteStep(
                 instruction = "Arrive at East 84th St & Madison Ave",
-                roadName = "E 84th St",
+                roadName = "Madison Ave",
                 maneuverLat = ny9aDestination.lat,
                 maneuverLng = ny9aDestination.lng,
                 distanceMeters = (totalCorridorDistanceMeters - step2OffsetMeters).coerceAtLeast(100),

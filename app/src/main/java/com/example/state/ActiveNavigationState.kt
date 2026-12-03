@@ -1,6 +1,8 @@
 package com.example.state
 
+import com.example.service.AddressDisplayFormatter
 import com.example.service.CrashRingBuffer
+import java.util.Locale
 
 /**
  * Immutable destination ETA/distance/time snapshot carried inside [ActiveNavigationState]
@@ -116,6 +118,178 @@ data class ActiveNavigationState(
             }
         }
 
+        private val LEADING_CARDINAL_REGEX =
+            Regex("^(north|south|east|west)\\b", RegexOption.IGNORE_CASE)
+        private val STREET_SUFFIX_REGEX = Regex(
+            "\\b(street|st\\.|avenue|ave\\.|boulevard|blvd\\.|road|rd\\.|drive|dr\\.|lane|ln\\.|parkway|pkwy\\.|expressway|expy\\.|place|pl\\.|court|ct\\.|terrace|ter\\.|transverse|transv\\.)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val ARRIVE_PREFIX_REGEX = Regex(
+            "^(?:you have arrived at|arriving at|arrive at|arrive on|destination at|destination on|destination:?|arrive:?)\\s+",
+            RegexOption.IGNORE_CASE
+        )
+        private val INTERSECTION_SPLIT_REGEX =
+            Regex("\\s*(?:&|/|\\band\\b|@)\\s*", RegexOption.IGNORE_CASE)
+        private val GENERIC_ARRIVAL_PHRASE_REGEX = Regex(
+            "^(?:your\\s+)?destination(?:\\s+(?:is\\s+)?on\\s+the\\s+(?:left|right))?$",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Canonical comparison key for street/highway names across live TomTom and replay routes
+         * so `"East 84th St"`, `"E 84th St"`, and `"East 84th Street"` normalize to the same key.
+         */
+        fun roadNameComparisonKey(raw: String?): String {
+            val triState = AddressDisplayFormatter.normalizeTriStateRoadName(raw)
+                .ifBlank { normalizeRoadName(raw) }
+            if (triState.isBlank()) return ""
+            var key = triState.lowercase(Locale.US)
+                .replace(Regex("[.,]+"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            key = LEADING_CARDINAL_REGEX.replace(key) { m ->
+                when (m.groupValues[1].lowercase(Locale.US)) {
+                    "north" -> "n"
+                    "south" -> "s"
+                    "east" -> "e"
+                    "west" -> "w"
+                    else -> m.value
+                }
+            }
+            key = STREET_SUFFIX_REGEX.replace(key) { m ->
+                when (m.groupValues[1].lowercase(Locale.US).trimEnd('.')) {
+                    "street", "st" -> "st"
+                    "avenue", "ave" -> "ave"
+                    "boulevard", "blvd" -> "blvd"
+                    "road", "rd" -> "rd"
+                    "drive", "dr" -> "dr"
+                    "lane", "ln" -> "ln"
+                    "parkway", "pkwy" -> "pkwy"
+                    "expressway", "expy" -> "expy"
+                    "place", "pl" -> "pl"
+                    "court", "ct" -> "ct"
+                    "terrace", "ter" -> "ter"
+                    "transverse", "transv" -> "transv"
+                    else -> m.value
+                }
+            }
+            return key.replace(Regex("\\s+"), " ").trim()
+        }
+
+        fun isSameRoadName(first: String?, second: String?): Boolean {
+            val keyA = roadNameComparisonKey(first)
+            val keyB = roadNameComparisonKey(second)
+            return keyA.isNotEmpty() && keyA == keyB
+        }
+
+        /**
+         * Disambiguates an [ManeuverDirection.ARRIVE] label whose raw street name matches a
+         * preceding visible turn pill (`Primary` or `NEXT`) by extracting a distinct cross-street
+         * or destination name, falling back to `"Destination"`.
+         */
+        fun disambiguateArrivalRoadName(
+            roadName: String?,
+            instruction: String?,
+            destinationName: String?,
+            precedingRoadKeys: Set<String>
+        ): String {
+            fun pickDistinctPart(candidate: String?): String? {
+                val cleaned = ARRIVE_PREFIX_REGEX.replace(normalizeRoadName(candidate), "").trim()
+                if (cleaned.isBlank() || GENERIC_ARRIVAL_PHRASE_REGEX.matches(cleaned)) return null
+                val parts = INTERSECTION_SPLIT_REGEX.split(cleaned)
+                    .map { normalizeRoadName(it) }
+                    .filter { it.isNotBlank() }
+                if (parts.size >= 2) {
+                    parts.firstOrNull { part ->
+                        val key = roadNameComparisonKey(part)
+                        key.isNotEmpty() && key !in precedingRoadKeys
+                    }?.let { distinct ->
+                        return AddressDisplayFormatter.normalizeTriStateRoadName(distinct)
+                            .ifBlank { distinct }
+                    }
+                    return null
+                }
+                val singleKey = roadNameComparisonKey(cleaned)
+                if (singleKey.isNotEmpty() && singleKey !in precedingRoadKeys) {
+                    return AddressDisplayFormatter.normalizeTriStateRoadName(cleaned)
+                        .ifBlank { cleaned }
+                }
+                return null
+            }
+
+            pickDistinctPart(instruction)?.let { return it }
+            pickDistinctPart(destinationName)?.let { return it }
+            pickDistinctPart(roadName)?.let { return it }
+            return "Destination"
+        }
+
+        /**
+         * Scans forward from `anchorIndex + 1` to pick the next non-duplicate lookahead step:
+         * - If a candidate shares the exact same normalized street name as the immediately
+         *   preceding visible pill:
+         *   * For [ManeuverDirection.ARRIVE], keeps the step and disambiguates its `roadName` to
+         *     the distinct cross-street, destination name, or `"Destination"`.
+         *   * For non-arrival redundant continuations on the same street, advances to the next
+         *     distinct turn (aggregating accurate leg distance) or returns `null` if none exists.
+         */
+        fun resolveDistinctLookaheadStep(
+            steps: List<OpenRouteStep>,
+            anchorIndex: Int,
+            anchorStep: OpenRouteStep?,
+            immediatePrecedingRoadKey: String,
+            forbiddenArrivalRoadKeys: Set<String>,
+            destinationName: String?
+        ): Pair<Int, OpenRouteStep>? {
+            if (anchorIndex < 0 || anchorIndex >= steps.lastIndex) return null
+            for (idx in (anchorIndex + 1)..steps.lastIndex) {
+                val cand = steps[idx]
+                if (cand == anchorStep || isDuplicateManeuverSlot(cand, anchorStep)) continue
+
+                val legMeters = if (
+                    anchorStep != null &&
+                    anchorStep.routeOffsetMeters > 0 &&
+                    cand.routeOffsetMeters > anchorStep.routeOffsetMeters
+                ) {
+                    cand.routeOffsetMeters - anchorStep.routeOffsetMeters
+                } else {
+                    var sum = 0
+                    for (k in (anchorIndex + 1)..idx) {
+                        sum += steps[k].legDistanceMeters
+                    }
+                    sum.coerceAtLeast(cand.legDistanceMeters)
+                }
+
+                val candRoadKey = roadNameComparisonKey(cand.roadName.ifBlank { cand.instruction })
+                val collidesWithImmediate = immediatePrecedingRoadKey.isNotEmpty() &&
+                    candRoadKey == immediatePrecedingRoadKey
+
+                if (collidesWithImmediate) {
+                    if (cand.maneuverDirection == ManeuverDirection.ARRIVE) {
+                        val disambiguatedRoad = disambiguateArrivalRoadName(
+                            roadName = cand.roadName,
+                            instruction = cand.instruction,
+                            destinationName = destinationName,
+                            precedingRoadKeys = forbiddenArrivalRoadKeys
+                        )
+                        return idx to cand.copy(
+                            roadName = disambiguatedRoad,
+                            distanceMeters = legMeters
+                        )
+                    }
+                    // Redundant continuation on the same street: advance to next distinct turn
+                    continue
+                }
+
+                val adjustedStep = if (cand.distanceMeters == legMeters) {
+                    cand
+                } else {
+                    cand.copy(distanceMeters = legMeters)
+                }
+                return idx to adjustedStep
+            }
+            return null
+        }
+
         fun isDuplicateManeuverSlot(candidate: OpenRouteStep, reference: OpenRouteStep?): Boolean {
             if (reference == null) return false
             if (candidate == reference) return true
@@ -129,8 +303,8 @@ data class ActiveNavigationState(
 
         /**
          * Builds a bounds-guarded immutable [ActiveNavigationState] from route steps and telemetry.
-         * Derives `primaryStep`, `nextStep` (`+1`), and `thenStep` (`+2`) strictly from one immutable
-         * `activeStepIndex` so secondary pills can never bind to `activeStepIndex` or render orphaned.
+         * Derives `primaryStep`, `nextStep`, and `thenStep` strictly from one immutable
+         * `activeStepIndex` while preventing consecutive pills from displaying identical street names.
          */
         fun fromRoute(
             destination: RouteDestination?,
@@ -178,19 +352,40 @@ data class ActiveNavigationState(
             }
 
             val primaryStep = if (safeIndex >= 0) immutableSteps.getOrNull(safeIndex) else null
-            val nextStep = if (safeIndex >= 0) {
-                immutableSteps.getOrNull(safeIndex + 1)?.takeIf {
-                    it != primaryStep && !isDuplicateManeuverSlot(it, primaryStep)
-                }
+            val primaryRoadKey = roadNameComparisonKey(
+                primaryStep?.roadName?.ifBlank { primaryStep.instruction }
+            )
+            val nextResolved = if (safeIndex >= 0 && primaryStep != null) {
+                resolveDistinctLookaheadStep(
+                    steps = immutableSteps,
+                    anchorIndex = safeIndex,
+                    anchorStep = primaryStep,
+                    immediatePrecedingRoadKey = primaryRoadKey,
+                    forbiddenArrivalRoadKeys = setOfNotNull(primaryRoadKey.ifEmpty { null }),
+                    destinationName = destination.name
+                )
             } else {
                 null
             }
-            val thenStep = if (safeIndex >= 0 && nextStep != null) {
-                immutableSteps.getOrNull(safeIndex + 2)?.takeIf {
-                    it != primaryStep &&
-                        it != nextStep &&
-                        !isDuplicateManeuverSlot(it, primaryStep) &&
-                        !isDuplicateManeuverSlot(it, nextStep)
+            val nextStepIndex = nextResolved?.first ?: -1
+            val nextStep = nextResolved?.second
+
+            val nextRoadKey = roadNameComparisonKey(
+                nextStep?.roadName?.ifBlank { nextStep.instruction }
+            )
+            val thenStep = if (nextStepIndex >= 0 && nextStep != null) {
+                resolveDistinctLookaheadStep(
+                    steps = immutableSteps,
+                    anchorIndex = nextStepIndex,
+                    anchorStep = nextStep,
+                    immediatePrecedingRoadKey = nextRoadKey,
+                    forbiddenArrivalRoadKeys = setOfNotNull(
+                        nextRoadKey.ifEmpty { null },
+                        primaryRoadKey.ifEmpty { null }
+                    ),
+                    destinationName = destination.name
+                )?.second?.takeIf {
+                    it != primaryStep && !isDuplicateManeuverSlot(it, primaryStep)
                 }
             } else {
                 null

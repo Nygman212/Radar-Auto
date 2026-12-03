@@ -538,5 +538,132 @@ class HeatmapLockoutAndParityTest {
         assertTrue(clusters.isNotEmpty())
         assertEquals(400, clusters.sumOf { it.encounterCount })
     }
+
+    @Test
+    fun `RadarHeatmapTileProvider bleeds 2_0x padded kernel across tile boundaries and balances zoom curve`() {
+        assertEquals(22, RadarHeatmapTileProvider.resolveKernelRadiusPx(13))
+        assertEquals(24, RadarHeatmapTileProvider.resolveKernelRadiusPx(14))
+        assertEquals(26, RadarHeatmapTileProvider.resolveKernelRadiusPx(15))
+        assertEquals(34, RadarHeatmapTileProvider.resolveKernelRadiusPx(17))
+        assertEquals(38, RadarHeatmapTileProvider.resolveKernelRadiusPx(18))
+        assertTrue(RadarHeatmapTileProvider.resolveKernelRadiusPx(0) > 0)
+        assertTrue(RadarHeatmapTileProvider.resolveKernelRadiusPx(22) > 0)
+
+        val zoom = 14
+        val n = 1 shl zoom
+        val tileSize = 256.0
+        val targetTx = 2810
+        val targetTy = 6540
+        // Position encounter 8px west of targetTx's strict left edge (strictly inside neighbor tile targetTx - 1,
+        // well within the 2.0x max kernel margin radius).
+        val wxOutsideLeft = (targetTx * tileSize - 8.0) / (n * tileSize)
+        val wyMid = (targetTy * tileSize + 128.0) / (n * tileSize)
+        val lngOutsideLeft = (wxOutsideLeft - 0.5) * 360.0
+        val latRad = kotlin.math.atan(kotlin.math.sinh(kotlin.math.PI * (1.0 - 2.0 * wyMid)))
+        val latMid = Math.toDegrees(latRad)
+
+        val provider = RadarHeatmapTileProvider(
+            listOf(
+                AlertEncounter(
+                    id = "boundary_bleed_1",
+                    lat = latMid,
+                    lng = lngOutsideLeft,
+                    band = RadarBand.KA,
+                    frequencyGhz = 34.712,
+                    peakBars = 7
+                )
+            )
+        )
+
+        val edgeTileBitmap = provider.getTileBitmap(targetTx, targetTy, zoom)
+        assertNotNull("Encounter within 2.0x neighbor margin must bleed into adjacent tile", edgeTileBitmap)
+        edgeTileBitmap!!
+        var maxEdgeAlpha = 0
+        for (px in 0 until 24) {
+            val a = android.graphics.Color.alpha(edgeTileBitmap.getPixel(px, 128))
+            if (a > maxEdgeAlpha) maxEdgeAlpha = a
+        }
+        assertTrue("Expected non-zero bleed alpha near adjacent tile edge, got $maxEdgeAlpha", maxEdgeAlpha > 0)
+        edgeTileBitmap.recycle()
+    }
+
+    @Test
+    fun `AlertEncounterTracker holds unclosed alert out of heatmap until close and updateEncounters bumps cache generation`() {
+        val tracker = AlertEncounterTracker()
+        val provider = RadarHeatmapTileProvider()
+        val overlay = com.example.heatmap.HeatmapOsmdroidOverlay(provider)
+        val initialGen = provider.cacheGeneration
+
+        val locStart = makeLocation(40.7810, -73.9770, speedMph = 24.0)
+        val locPeak = makeLocation(40.7821, -73.9766, speedMph = 24.0)
+        val locTail = makeLocation(40.7830, -73.9755, speedMph = 24.0)
+        val t0 = 2_000_000L
+
+        assertNull(
+            tracker.onAlertPacket(
+                alert = UnidenAlert("live_1", RadarBand.KA, 34.712, 3, 8, RadarDirection.FRONT, false, t0),
+                location = locStart,
+                speedMph = 24.0,
+                speedLimitMph = 25,
+                roadName = "W 79th St Transverse",
+                sabreAlerts = emptyList(),
+                nowMs = t0
+            )
+        )
+        assertNull(
+            tracker.onAlertPacket(
+                alert = UnidenAlert("live_2", RadarBand.KA, 34.712, 8, 8, RadarDirection.FRONT, false, t0 + 1_000L),
+                location = locPeak,
+                speedMph = 24.0,
+                speedLimitMph = 25,
+                roadName = "W 79th St Transverse",
+                sabreAlerts = emptyList(),
+                nowMs = t0 + 1_000L
+            )
+        )
+        assertNull(
+            tracker.onAlertPacket(
+                alert = UnidenAlert("live_3", RadarBand.KA, 34.712, 4, 8, RadarDirection.REAR, false, t0 + 2_000L),
+                location = locTail,
+                speedMph = 24.0,
+                speedLimitMph = 25,
+                roadName = "W 79th St Transverse",
+                sabreAlerts = emptyList(),
+                nowMs = t0 + 2_000L
+            )
+        )
+
+        // While active, alert must stay out of committed heatmap dataset
+        assertTrue(tracker.hasActiveSession())
+        assertFalse(provider.hasData())
+        assertEquals(0, provider.pointCount)
+        assertEquals(initialGen, provider.cacheGeneration)
+
+        // Close session -> emits encounter pinned at peak-signal GPS coordinate
+        val closed = tracker.onAlertPacket(
+            alert = null,
+            location = locTail,
+            speedMph = 24.0,
+            speedLimitMph = 25,
+            roadName = "W 79th St Transverse",
+            sabreAlerts = emptyList(),
+            nowMs = t0 + 3_600L
+        )
+        assertNotNull(closed)
+        closed!!
+        assertFalse(tracker.hasActiveSession())
+        assertEquals(40.7821, closed.lat, 0.0001)
+        assertEquals(-73.9766, closed.lng, 0.0001)
+
+        assertTrue(provider.updateEncounters(listOf(closed)))
+        assertEquals(1, provider.pointCount)
+        assertTrue(provider.cacheGeneration > initialGen)
+        assertTrue(
+            "Overlay must detect cacheGeneration bump and flush visible + neighboring tiles",
+            overlay.syncProviderGenerationIfChanged(null)
+        )
+        assertFalse(overlay.syncProviderGenerationIfChanged(null))
+    }
 }
+
 

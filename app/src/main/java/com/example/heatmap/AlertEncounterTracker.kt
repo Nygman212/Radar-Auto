@@ -57,19 +57,39 @@ class AlertEncounterTracker(
         var lastSeenAtMs: Long
     )
 
+    private val trackerLock = Any()
     private var active: PendingEncounter? = null
     private var currentTripSessionId: String = initialTripSessionId
     private var lastActivityMs: Long = 0L
 
-    fun startNewTrip(tripSessionId: String = UUID.randomUUID().toString()) {
+    fun startNewTrip(tripSessionId: String = UUID.randomUUID().toString()) = synchronized(trackerLock) {
         currentTripSessionId = tripSessionId
+    }
+
+    /**
+     * Returns true while an in-progress radar alert session is open and being held out of
+     * the heatmap dataset until it closes at its peak-signal coordinate.
+     */
+    fun hasActiveSession(): Boolean = synchronized(trackerLock) { active != null }
+
+    /**
+     * Returns the band of the currently open in-progress alert session, or null when idle.
+     */
+    fun activeSessionBand(): RadarBand? = synchronized(trackerLock) { active?.band }
+
+    /**
+     * Discards any open in-progress session without committing it (used on replay/service reset).
+     */
+    fun reset() = synchronized(trackerLock) {
+        active = null
+        lastActivityMs = 0L
     }
 
     /**
      * Marks any in-flight K-band encounter as BSM-flagged and discards it immediately so
      * earlier packets from the same vehicle's blind-spot radar can never flush to the heatmap.
      */
-    fun markActiveSessionAsBsm(band: RadarBand = RadarBand.K) {
+    fun markActiveSessionAsBsm(band: RadarBand = RadarBand.K) = synchronized(trackerLock) {
         val current = active ?: return
         if (current.band == band) {
             current.wasBsmFlagged = true
@@ -86,7 +106,7 @@ class AlertEncounterTracker(
         sabreAlerts: List<RoadAlert>,
         nowMs: Long = System.currentTimeMillis(),
         weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
-    ): AlertEncounter? {
+    ): AlertEncounter? = synchronized(trackerLock) {
         if (lastActivityMs > 0L && (nowMs - lastActivityMs) >= TRIP_IDLE_SPLIT_MS && active == null) {
             currentTripSessionId = UUID.randomUUID().toString()
         }
@@ -110,9 +130,16 @@ class AlertEncounterTracker(
             return null
         }
 
+        val validLocation = location?.takeIf {
+            it.latitude.isFinite() &&
+                it.longitude.isFinite() &&
+                it.latitude in -90.0..90.0 &&
+                it.longitude in -180.0..180.0
+        }
+
         lastActivityMs = nowMs
         val current = active
-        val corroborated = hasNearbyPoliceSabre(location, sabreAlerts)
+        val corroborated = hasNearbyPoliceSabre(validLocation, sabreAlerts)
 
         if (current != null &&
             current.band == alert.band &&
@@ -132,24 +159,24 @@ class AlertEncounterTracker(
             }
             if (alert.signalBars >= current.peakBars) {
                 current.peakBars = alert.signalBars
-                if (location != null) {
-                    current.peakLat = location.latitude
-                    current.peakLng = location.longitude
-                    if (location.hasBearing()) {
-                        current.bearingDeg = location.bearing.toDouble()
+                if (validLocation != null) {
+                    current.peakLat = validLocation.latitude
+                    current.peakLng = validLocation.longitude
+                    if (validLocation.hasBearing()) {
+                        current.bearingDeg = validLocation.bearing.toDouble()
                     }
                 }
             }
-            if (location != null) {
+            if (validLocation != null) {
                 val stepMeters = AheadFilter.haversineMeters(
                     LatLngPoint(current.endLat, current.endLng),
-                    LatLngPoint(location.latitude, location.longitude)
+                    LatLngPoint(validLocation.latitude, validLocation.longitude)
                 )
                 if (stepMeters in 0.5..5_000.0) {
                     current.travelDistanceMeters += stepMeters
                 }
-                current.endLat = location.latitude
-                current.endLng = location.longitude
+                current.endLat = validLocation.latitude
+                current.endLng = validLocation.longitude
             }
             if (isPassByTransition(current.startDirection, alert.direction) ||
                 isPassByTransition(current.endDirection, alert.direction)
@@ -161,13 +188,14 @@ class AlertEncounterTracker(
             if (speedLimitMph != null) current.speedLimitMph = speedLimitMph
             if (corroborated) current.sabreCorroborated = true
             current.lastSeenAtMs = nowMs
+            // Strictly hold active in-progress sessions out of the heatmap until close.
             return null
         }
 
-        // Different band/freq or expired gap -> finalize previous if present, start new
+        // Different band/freq or expired gap -> finalize previous at its peak-signal GPS, start new
         val completed = current?.let { finalizeEncounter(it, weakSignalThresholdTen) }
-        val lat = location?.latitude ?: return completed
-        val lng = location.longitude
+        val lat = validLocation?.latitude ?: return completed
+        val lng = validLocation.longitude
         active = PendingEncounter(
             id = UUID.randomUUID().toString(),
             tripSessionId = currentTripSessionId,
@@ -180,7 +208,7 @@ class AlertEncounterTracker(
             endLat = lat,
             endLng = lng,
             travelDistanceMeters = 0.0,
-            bearingDeg = location.takeIf { it.hasBearing() }?.bearing?.toDouble(),
+            bearingDeg = validLocation.takeIf { it.hasBearing() }?.bearing?.toDouble(),
             roadName = roadName,
             initialBars = alert.signalBars,
             minBars = alert.signalBars,
@@ -204,7 +232,7 @@ class AlertEncounterTracker(
     fun flushIfIdle(
         nowMs: Long = System.currentTimeMillis(),
         weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
-    ): AlertEncounter? {
+    ): AlertEncounter? = synchronized(trackerLock) {
         val current = active ?: return null
         if (nowMs - current.lastSeenAtMs >= 4_000L) {
             active = null
@@ -215,7 +243,7 @@ class AlertEncounterTracker(
 
     fun forceFlush(
         weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
-    ): AlertEncounter? {
+    ): AlertEncounter? = synchronized(trackerLock) {
         val current = active ?: return null
         active = null
         return finalizeEncounter(current, weakSignalThresholdTen)
@@ -313,6 +341,20 @@ class AlertEncounterTracker(
     companion object {
         const val DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN: Int = 2
         const val TRIP_IDLE_SPLIT_MS: Long = 15L * 60L * 1_000L
+
+        /**
+         * Returns true when a finalized [AlertEncounter] is valid for heatmap commit
+         * (non-BSM, non-moving-follow, above weak-signal cutoff, finite GPS coordinates).
+         */
+        fun isHeatmapEligible(encounter: AlertEncounter): Boolean {
+            return !encounter.isBsmFlagged &&
+                !encounter.isMovingFollowSource &&
+                !encounter.excludedWeakSignal &&
+                encounter.lat.isFinite() &&
+                encounter.lng.isFinite() &&
+                encounter.lat in -90.0..90.0 &&
+                encounter.lng in -180.0..180.0
+        }
 
         internal fun isPassByTransition(from: RadarDirection, to: RadarDirection): Boolean {
             return (from == RadarDirection.FRONT && to == RadarDirection.REAR) ||

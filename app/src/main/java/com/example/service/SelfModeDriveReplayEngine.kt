@@ -7,9 +7,11 @@ import androidx.car.app.navigation.model.Trip
 import com.example.auto.ClusterGatingInput
 import com.example.auto.ClusterGatingStateMachine
 import com.example.auto.ClusterNavigationController
+import com.example.heatmap.AlertEncounterTracker
 import com.example.state.ActiveNavigationState
 import com.example.state.ActiveThreatResolver
 import com.example.state.ActiveTripTelemetry
+import com.example.state.AlertEncounter
 import com.example.state.DeadReckoningState
 import com.example.state.DetectorSessionMode
 import com.example.state.EffectiveClusterEmissionMode
@@ -313,6 +315,10 @@ object SelfModeDriveReplayEngine {
     internal var loopActiveStepIndex: Int = 0
 
     internal val loopWatchdog = TbtStepWatchdog()
+    internal val syntheticEncounterTracker = AlertEncounterTracker(
+        initialTripSessionId = "self_mode_replay_session"
+    )
+    private val ephemeralEncounterCommitLock = Any()
 
     fun isSyntheticReplayActive(): Boolean =
         _state.value.isRunning ||
@@ -336,6 +342,7 @@ object SelfModeDriveReplayEngine {
         lastValidReplayLocation = null
         lastSimulatedSpeedMph = 0.0
         hasSyntheticThreatOverride = false
+        syntheticEncounterTracker.reset()
         synchronized(loopTrailPoints) {
             loopTrailPoints.clear()
         }
@@ -401,6 +408,7 @@ object SelfModeDriveReplayEngine {
             ?: buildReplayLocation(SelfModeCorridorFixtures.corridorKeyframes.first(), nowMs, 6.5f)
         val anchorPt = LatLngPoint(anchor.latitude, anchor.longitude)
         val headingDeg = if (anchor.hasBearing()) anchor.bearing.toDouble() else 28.0
+        val wasReplayOrThreatActive = isSyntheticReplayActive()
         hasSyntheticThreatOverride = preset != ReplayBogeyPreset.CLEAR_0
 
         SelfModeCorridorFixtures.applyBogeyPresetPayload(
@@ -409,6 +417,12 @@ object SelfModeDriveReplayEngine {
             headingDeg = headingDeg,
             nowMs = nowMs
         )
+        // Closing an active synthetic preset commits its finalized peak-signal encounter once.
+        if (preset == ReplayBogeyPreset.CLEAR_0 && wasReplayOrThreatActive && syntheticEncounterTracker.hasActiveSession()) {
+            val weakThreshold = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+            syntheticEncounterTracker.forceFlush(weakSignalThresholdTen = weakThreshold)
+                ?.let(::commitFinalizedSyntheticEncounter)
+        }
         _state.value = _state.value.copy(bogeyPreset = preset)
     }
 
@@ -663,6 +677,14 @@ object SelfModeDriveReplayEngine {
 
     internal fun clearSyntheticRadarAndThreats(disconnectDetector: Boolean) {
         val nowMs = System.currentTimeMillis()
+        if (disconnectDetector) {
+            // Replay is stopping completely: discard any in-progress session without polluting heatmap.
+            syntheticEncounterTracker.reset()
+        } else if (syntheticEncounterTracker.hasActiveSession()) {
+            val weakThreshold = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+            syntheticEncounterTracker.forceFlush(weakSignalThresholdTen = weakThreshold)
+                ?.let(::commitFinalizedSyntheticEncounter)
+        }
         RadarAppState.updateActiveRadarAlert(null)
         RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 60_000L, ttlMs = 0L)
         RadarAppState.updateRfIntelligence(bogeys = 0, instantOn = false, suppressionReason = null)
@@ -672,6 +694,20 @@ object SelfModeDriveReplayEngine {
             RadarAppState.setWasDetectorConnectedThisSession(false)
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
             RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
+        }
+    }
+
+    /**
+     * Commits a single finalized synthetic encounter (pinned at its peak-signal coordinate after
+     * its alert session closes) into [RadarAppState.ephemeralSimulationEncounters].
+     */
+    internal fun commitFinalizedSyntheticEncounter(completed: AlertEncounter) {
+        if (!AlertEncounterTracker.isHeatmapEligible(completed)) return
+        synchronized(ephemeralEncounterCommitLock) {
+            val current = RadarAppState.ephemeralSimulationEncounters.value
+            if (current.any { it.id == completed.id }) return
+            val updated = (current + completed).takeLast(64)
+            RadarAppState.updateEphemeralSimulationEncounters(updated)
         }
     }
 
@@ -1025,6 +1061,29 @@ object SelfModeDriveReplayEngine {
         nowMs: Long
     ) {
         val settings = RadarAppState.settings.value
+        val synthLocation = Location(PROVIDER_SIMULATION_REPLAY).apply {
+            latitude = carPoint.lat
+            longitude = carPoint.lng
+            bearing = headingDeg.toFloat()
+            speed = (lastSimulatedSpeedMph * MPH_TO_MPS).toFloat()
+            time = nowMs
+        }
+        // Hold active synthetic Ka/K/MRCD alert sessions in AlertEncounterTracker until close,
+        // committing only the finalized peak-signal encounter once the threat window ends.
+        val finalizedSynthetic = syntheticEncounterTracker.onAlertPacket(
+            alert = activeRadar?.takeIf { !it.isMuted },
+            location = synthLocation,
+            speedMph = lastSimulatedSpeedMph,
+            speedLimitMph = RadarAppState.speedLimitMph.value,
+            roadName = RadarAppState.currentRoadName.value.orEmpty(),
+            sabreAlerts = aheadAlerts,
+            nowMs = nowMs,
+            weakSignalThresholdTen = settings.heatmapWeakSignalThresholdTen
+        )
+        if (finalizedSynthetic != null) {
+            commitFinalizedSyntheticEncounter(finalizedSynthetic)
+        }
+
         val state = ActiveThreatResolver.resolve(
             carPoint = carPoint,
             carHeadingDeg = headingDeg,
