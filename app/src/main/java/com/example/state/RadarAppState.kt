@@ -2022,6 +2022,13 @@ object RadarAppState {
                 liveAutoClearReason = reason
             )
         )
+        _performanceSummary.update { perf ->
+            if (perf.tripBests.isNotEmpty() && !perf.isHoldingLastTrip) {
+                perf.copy(isHoldingLastTrip = true)
+            } else {
+                perf
+            }
+        }
         dispatch(RadarCommand.NotifyTelemetryTripEnded(reason))
     }
 
@@ -2446,10 +2453,24 @@ object RadarAppState {
         if (!_serviceRunning.value) {
             RadarForegroundService.start(context.applicationContext)
         }
+        val wasCompletedOrHolding = _tripCompleted.value || _performanceSummary.value.isHoldingLastTrip
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         _completedTripSummary.value = null
         _completedTripSummaryLiveData.setOrPost(null)
+        if (wasCompletedOrHolding) {
+            _performanceSummary.update { perf ->
+                if (perf.isHoldingLastTrip || perf.tripBests.isNotEmpty()) {
+                    perf.copy(tripBests = emptyMap(), isHoldingLastTrip = false)
+                } else {
+                    perf
+                }
+            }
+            _activeTrip.value = ActiveTripTelemetry(
+                startedAtMs = System.currentTimeMillis(),
+                destinationName = destination.name
+            )
+        }
         updateFasterRouteOffer(null)
         _shouldExitApp.value = false
         _routeOverviewPendingDestination.value = destination
@@ -2484,10 +2505,24 @@ object RadarAppState {
 
     fun startNavigation(destination: RouteDestination) {
         if (_isSimulationLoopActive.value) return
+        val wasCompletedOrHolding = _tripCompleted.value || _performanceSummary.value.isHoldingLastTrip
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
         _completedTripSummary.value = null
         _completedTripSummaryLiveData.setOrPost(null)
+        if (wasCompletedOrHolding) {
+            _performanceSummary.update { perf ->
+                if (perf.isHoldingLastTrip || perf.tripBests.isNotEmpty()) {
+                    perf.copy(tripBests = emptyMap(), isHoldingLastTrip = false)
+                } else {
+                    perf
+                }
+            }
+            _activeTrip.value = ActiveTripTelemetry(
+                startedAtMs = System.currentTimeMillis(),
+                destinationName = destination.name
+            )
+        }
         _routeOverviewPendingDestination.value = null
         _routeOverviewPendingDestinationLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
@@ -2551,6 +2586,13 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        _performanceSummary.update { perf ->
+            if (perf.tripBests.isNotEmpty() && !perf.isHoldingLastTrip) {
+                perf.copy(isHoldingLastTrip = true)
+            } else {
+                perf
+            }
+        }
         dispatch(RadarCommand.StopGuidance)
         if (markTripEnded && hadRoute) {
             markTripCompleted(reason = "Navigation stopped", arrivedAtDestination = false)
@@ -2915,6 +2957,13 @@ object RadarAppState {
     }
 
     fun requestResetPerformanceTrip() {
+        _performanceSummary.update { perf ->
+            if (perf.tripBests.isNotEmpty() || perf.isHoldingLastTrip) {
+                perf.copy(tripBests = emptyMap(), isHoldingLastTrip = false)
+            } else {
+                perf
+            }
+        }
         dispatch(RadarCommand.ResetPerformanceTrip)
     }
 

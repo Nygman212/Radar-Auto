@@ -2,6 +2,7 @@ package com.example.phone
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,9 +47,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -55,12 +59,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.overlays.MachEVehicleDrawable
+import com.example.state.AmbientWeatherSnapshot
 import com.example.state.PerformanceBenchmarkCategory
 import com.example.state.PerformanceMetricType
 import com.example.state.PerformanceRunRecord
 import com.example.state.PerformanceSummaryState
 import com.example.state.SpeedSourceSnapshot
 import com.example.state.TelemetrySpeedSource
+import com.example.state.VehicleAvatarAppearance
+import com.example.state.VehicleAvatarModel
+import com.example.state.VehiclePaintColor
+import com.example.state.VehicleProfile
+import com.example.state.VehicleStripeStyle
 import com.example.ui.theme.DisplayFontFamily
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
@@ -71,6 +82,78 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 internal const val PERF_HOLD_RESET_DURATION_MS = 2_000L
+internal const val TABULAR_NUMS_FEATURE = "tnum"
+
+/**
+ * Clean neutral generic top-down car silhouette used for legacy untagged (`unassigned`)
+ * performance records or records whose Guest vehicle has been deleted/pruned.
+ */
+internal val NEUTRAL_FALLBACK_VEHICLE_APPEARANCE = VehicleAvatarAppearance(
+    model = VehicleAvatarModel.GENERIC_SEDAN,
+    paintColor = VehiclePaintColor.ICONIC_SILVER,
+    stripeStyle = VehicleStripeStyle.NONE
+)
+
+/**
+ * Resolves the top-down vehicle avatar appearance strictly from the winning record's stored
+ * [PerformanceRunRecord.vehicleId] against [vehicleProfiles] (reflecting saved model, paint color,
+ * roof finish/rails, and stripes such as Mach-E, Ford Flex, or BMW E93)—never from the currently
+ * connected or active vehicle unless it owns that record.
+ *
+ * Falls back to [NEUTRAL_FALLBACK_VEHICLE_APPEARANCE] for legacy untagged records or deleted
+ * Guest vehicles.
+ */
+internal fun resolveRecordOwnerAvatarAppearance(
+    record: PerformanceRunRecord,
+    vehicleProfiles: Map<String, VehicleProfile>
+): VehicleAvatarAppearance {
+    if (record.isUnassigned) {
+        return NEUTRAL_FALLBACK_VEHICLE_APPEARANCE
+    }
+    val ownerProfile = vehicleProfiles[record.vehicleId]?.takeIf { !it.isStandaloneDefault }
+    return ownerProfile?.toAvatarAppearance() ?: NEUTRAL_FALLBACK_VEHICLE_APPEARANCE
+}
+
+/**
+ * Compact (`22dp`, `shrink-0`) top-down vehicle avatar resolved strictly from [record]'s
+ * stored `vehicleId` using [MachEVehicleDrawable].
+ */
+@Composable
+internal fun RecordOwnerVehicleAvatar(
+    record: PerformanceRunRecord,
+    vehicleProfiles: Map<String, VehicleProfile>,
+    vehicleNamesById: Map<String, String>,
+    ambientWeather: AmbientWeatherSnapshot? = null,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val appearance = remember(record.vehicleId, vehicleProfiles) {
+        resolveRecordOwnerAvatarAppearance(record, vehicleProfiles)
+    }
+    val ownerName = remember(record.vehicleId, record.vehicleName, vehicleNamesById) {
+        record.resolvedVehicleDisplayName(vehicleNamesById)
+    }
+    val topDown = remember(appearance, ambientWeather) {
+        appearance.isConvertibleTopDown(ambientWeather)
+    }
+    val bitmap = remember(appearance, topDown) {
+        MachEVehicleDrawable.createBitmap(
+            sizePx = 96,
+            headlightsOn = false,
+            appearance = appearance,
+            convertibleTopDown = topDown,
+            normalizePadding = true
+        ).asImageBitmap()
+    }
+    Image(
+        bitmap = bitmap,
+        contentDescription = stringResource(R.string.perf_record_owner_avatar_cd, ownerName),
+        contentScale = ContentScale.Fit,
+        modifier = modifier
+            .requiredSize(22.dp)
+            .testTag(testTag)
+    )
+}
 
 @Composable
 internal fun SpeedSourcePill(speedSource: SpeedSourceSnapshot) {
@@ -137,14 +220,20 @@ internal fun LivePerformanceBannerCard(
                             text = displaySpeed.toString(),
                             fontFamily = DisplayFontFamily,
                             fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.displayLarge,
-                            color = colors.textPrimary
+                            style = MaterialTheme.typography.displayLarge.copy(
+                                fontFeatureSettings = TABULAR_NUMS_FEATURE
+                            ),
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = speedUnitLabel,
                             style = MaterialTheme.typography.titleSmall,
                             color = colors.accent,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(bottom = 6.dp)
                         )
                     }
@@ -161,8 +250,12 @@ internal fun LivePerformanceBannerCard(
                     Text(
                         text = "Limit: $limitText (${speedSource.speedLimitSource.shortBadge})",
                         fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.textSecondary
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFeatureSettings = TABULAR_NUMS_FEATURE
+                        ),
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -181,7 +274,9 @@ internal fun AllTimeRecordsHeroCard(
     useMetricUnits: Boolean,
     onRequestResetMetric: (PerformanceMetricType) -> Unit,
     showVehicleAttribution: Boolean = false,
-    vehicleNamesById: Map<String, String> = emptyMap()
+    vehicleNamesById: Map<String, String> = emptyMap(),
+    vehicleProfiles: Map<String, VehicleProfile> = emptyMap(),
+    ambientWeather: AmbientWeatherSnapshot? = null
 ) {
     val colors = RadarTheme.colors
     val standingMetric = perf.primaryStandingMetric(useMetricUnits)
@@ -226,15 +321,15 @@ internal fun AllTimeRecordsHeroCard(
                     label = "BEST ${standingMetric.label.uppercase(Locale.US)}",
                     value = bestStanding?.formattedTimeOnly() ?: "--.--s",
                     sublabel = if (bestStanding != null) "All-Time Best" else "Awaiting launch",
-                    vehicleAttribution = if (showVehicleAttribution) {
-                        bestStanding?.resolvedVehicleDisplayName(vehicleNamesById)
-                    } else {
-                        null
-                    },
-                    hasRecord = bestStanding != null,
+                    record = bestStanding,
+                    showVehicleAttribution = showVehicleAttribution,
+                    vehicleProfiles = vehicleProfiles,
+                    vehicleNamesById = vehicleNamesById,
+                    ambientWeather = ambientWeather,
                     onHoldReset = { onRequestResetMetric(standingMetric) },
                     testTag = "perf_hero_${standingMetric.name.lowercase(Locale.US)}",
                     vehicleTag = "perf_hero_vehicle_${standingMetric.name.lowercase(Locale.US)}",
+                    avatarTag = "perf_hero_avatar_${standingMetric.name.lowercase(Locale.US)}",
                     modifier = Modifier.weight(1f)
                 )
                 HeroRecordTile(
@@ -242,15 +337,15 @@ internal fun AllTimeRecordsHeroCard(
                     value = bestDistance?.formattedTimeOnly() ?: "--.--s",
                     sublabel = bestDistance?.formattedTrapSpeed(useMetricUnits)?.let { "@ $it trap" }
                         ?: if (useMetricUnits) "400 m run" else "1,320 ft run",
-                    vehicleAttribution = if (showVehicleAttribution) {
-                        bestDistance?.resolvedVehicleDisplayName(vehicleNamesById)
-                    } else {
-                        null
-                    },
-                    hasRecord = bestDistance != null,
+                    record = bestDistance,
+                    showVehicleAttribution = showVehicleAttribution,
+                    vehicleProfiles = vehicleProfiles,
+                    vehicleNamesById = vehicleNamesById,
+                    ambientWeather = ambientWeather,
                     onHoldReset = { onRequestResetMetric(distanceMetric) },
                     testTag = "perf_hero_${distanceMetric.name.lowercase(Locale.US)}",
                     vehicleTag = "perf_hero_vehicle_${distanceMetric.name.lowercase(Locale.US)}",
+                    avatarTag = "perf_hero_avatar_${distanceMetric.name.lowercase(Locale.US)}",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -263,14 +358,25 @@ private fun HeroRecordTile(
     label: String,
     value: String,
     sublabel: String,
-    vehicleAttribution: String?,
-    hasRecord: Boolean,
+    record: PerformanceRunRecord?,
+    showVehicleAttribution: Boolean,
+    vehicleProfiles: Map<String, VehicleProfile>,
+    vehicleNamesById: Map<String, String>,
+    ambientWeather: AmbientWeatherSnapshot?,
     onHoldReset: () -> Unit,
     testTag: String,
     vehicleTag: String,
+    avatarTag: String,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
+    val hasRecord = record != null
+    val vehicleAttribution = if (showVehicleAttribution) {
+        record?.resolvedVehicleDisplayName(vehicleNamesById)
+    } else {
+        null
+    }
+
     HoldToResetSurface(
         enabled = hasRecord,
         onHoldComplete = onHoldReset,
@@ -291,21 +397,43 @@ private fun HeroRecordTile(
                 style = MaterialTheme.typography.labelSmall,
                 color = if (isHolding) colors.dangerAccent else colors.accent,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = value,
-                fontFamily = MonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.headlineMedium,
-                color = colors.textPrimary,
-                maxLines = 1
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = value,
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.headlineMedium.copy(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE
+                    ),
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip
+                )
+                if (showVehicleAttribution && record != null) {
+                    RecordOwnerVehicleAvatar(
+                        record = record,
+                        vehicleProfiles = vehicleProfiles,
+                        vehicleNamesById = vehicleNamesById,
+                        ambientWeather = ambientWeather,
+                        testTag = avatarTag
+                    )
+                }
+            }
             Text(
                 text = if (isHolding) stringResource(R.string.perf_holding_reset_label) else sublabel,
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFeatureSettings = TABULAR_NUMS_FEATURE
+                ),
                 color = if (isHolding) colors.dangerAccent else colors.textSecondary,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
             if (!isHolding && !vehicleAttribution.isNullOrBlank()) {
@@ -314,6 +442,7 @@ private fun HeroRecordTile(
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textMuted,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.testTag(vehicleTag)
                 )
@@ -463,15 +592,19 @@ private fun CompactTripStatTile(
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.textSecondary,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = value,
                 fontFamily = MonoFontFamily,
                 fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFeatureSettings = TABULAR_NUMS_FEATURE
+                ),
                 color = colors.textPrimary,
-                maxLines = 1
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -488,7 +621,9 @@ internal fun BenchmarkCategoryCard(
     onRequestResetMetric: (PerformanceMetricType) -> Unit,
     testTag: String,
     showVehicleAttribution: Boolean = false,
-    vehicleNamesById: Map<String, String> = emptyMap()
+    vehicleNamesById: Map<String, String> = emptyMap(),
+    vehicleProfiles: Map<String, VehicleProfile> = emptyMap(),
+    ambientWeather: AmbientWeatherSnapshot? = null
 ) {
     val colors = RadarTheme.colors
     Card(
@@ -530,19 +665,25 @@ internal fun BenchmarkCategoryCard(
                     text = "BENCHMARK",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
-                    modifier = Modifier.weight(1.15f)
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(1.1f)
                 )
                 Text(
                     text = "TRIP BEST",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
-                    modifier = Modifier.weight(1f)
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(0.95f)
                 )
                 Text(
                     text = "ALL-TIME",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.accent,
-                    modifier = Modifier.weight(1f)
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.weight(1.15f)
                 )
             }
 
@@ -560,11 +701,10 @@ internal fun BenchmarkCategoryCard(
                     hasRecord = hasRecord,
                     useMetricUnits = useMetricUnits,
                     showTrapSpeed = showTrapSpeed,
-                    vehicleAttribution = if (showVehicleAttribution) {
-                        allTimeBest?.resolvedVehicleDisplayName(vehicleNamesById)
-                    } else {
-                        null
-                    },
+                    showVehicleAttribution = showVehicleAttribution,
+                    vehicleNamesById = vehicleNamesById,
+                    vehicleProfiles = vehicleProfiles,
+                    ambientWeather = ambientWeather,
                     onHoldReset = { onRequestResetMetric(metric) }
                 )
 
@@ -584,17 +724,28 @@ private fun HoldToResetRow(
     hasRecord: Boolean,
     useMetricUnits: Boolean,
     showTrapSpeed: Boolean,
-    vehicleAttribution: String?,
+    showVehicleAttribution: Boolean,
+    vehicleNamesById: Map<String, String>,
+    vehicleProfiles: Map<String, VehicleProfile>,
+    ambientWeather: AmbientWeatherSnapshot?,
     onHoldReset: () -> Unit
 ) {
     val colors = RadarTheme.colors
+    val isAccelBrake = metric.category == PerformanceBenchmarkCategory.ACCEL_BRAKE
+    val metricLower = metric.name.lowercase(Locale.US)
+    val vehicleAttribution = if (showVehicleAttribution) {
+        allTimeBest?.resolvedVehicleDisplayName(vehicleNamesById)
+    } else {
+        null
+    }
+
     HoldToResetSurface(
         enabled = hasRecord,
         onHoldComplete = onHoldReset,
         shape = RoundedCornerShape(10.dp),
         containerColor = if (hasRecord) colors.cardElevated.copy(alpha = 0.35f) else colors.card,
         borderColor = null,
-        testTag = "perf_metric_row_${metric.name.lowercase(Locale.US)}",
+        testTag = "perf_metric_row_$metricLower",
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
@@ -605,12 +756,15 @@ private fun HoldToResetRow(
                 .padding(horizontal = 6.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1.15f)) {
+            Column(modifier = Modifier.weight(1.1f)) {
                 Text(
                     text = metric.label,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE
+                    ),
                     color = if (isHolding) colors.dangerAccent else colors.textPrimary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (isHolding) {
@@ -618,48 +772,153 @@ private fun HoldToResetRow(
                         text = stringResource(R.string.perf_holding_reset_label),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.dangerAccent,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(0.95f)) {
                 Text(
                     text = tripBest?.formattedTimeOnly() ?: "--.--s",
                     fontFamily = MonoFontFamily,
                     fontWeight = FontWeight.SemiBold,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE
+                    ),
                     color = if (tripBest != null) colors.textPrimary else colors.textMuted,
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false
                 )
                 if (showTrapSpeed) {
                     val trap = tripBest?.formattedTrapSpeed(useMetricUnits)
                     Text(
                         text = trap?.let { "@ $it" } ?: "--",
                         fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = TABULAR_NUMS_FEATURE
+                        ),
                         color = if (trap != null) colors.textSecondary else colors.textMuted,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
+                if (isAccelBrake) {
+                    val tripAccel = tripBest?.formattedAccelSplit()
+                    val tripDecel = tripBest?.formattedDecelSplit()
+                    if (tripAccel != null && tripDecel != null) {
+                        Column(modifier = Modifier.testTag("perf_trip_splits_$metricLower")) {
+                            Text(
+                                text = "${metric.accelSplitShortLabel()}: $tripAccel",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = TABULAR_NUMS_FEATURE
+                                ),
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = "${metric.decelSplitShortLabel()}: $tripDecel",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = TABULAR_NUMS_FEATURE
+                                ),
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "${metric.accelSplitShortLabel()} / ${metric.decelSplitShortLabel()}",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = TABULAR_NUMS_FEATURE
+                            ),
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = allTimeBest?.formattedTimeOnly() ?: "--.--s",
-                    fontFamily = MonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (allTimeBest != null) colors.accent else colors.textMuted,
-                    maxLines = 1
-                )
+            Column(modifier = Modifier.weight(1.15f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = allTimeBest?.formattedTimeOnly() ?: "--.--s",
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFeatureSettings = TABULAR_NUMS_FEATURE
+                        ),
+                        color = if (allTimeBest != null) colors.accent else colors.textMuted,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    if (showVehicleAttribution && allTimeBest != null) {
+                        RecordOwnerVehicleAvatar(
+                            record = allTimeBest,
+                            vehicleProfiles = vehicleProfiles,
+                            vehicleNamesById = vehicleNamesById,
+                            ambientWeather = ambientWeather,
+                            testTag = "perf_metric_avatar_$metricLower"
+                        )
+                    }
+                }
                 if (showTrapSpeed) {
                     val trap = allTimeBest?.formattedTrapSpeed(useMetricUnits)
                     Text(
                         text = trap?.let { "@ $it" } ?: "--",
                         fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = TABULAR_NUMS_FEATURE
+                        ),
                         color = if (trap != null) colors.accent.copy(alpha = 0.85f) else colors.textMuted,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
+                }
+                if (isAccelBrake) {
+                    val bestAccel = allTimeBest?.formattedAccelSplit()
+                    val bestDecel = allTimeBest?.formattedDecelSplit()
+                    if (bestAccel != null && bestDecel != null) {
+                        Column(modifier = Modifier.testTag("perf_all_time_splits_$metricLower")) {
+                            Text(
+                                text = "${metric.accelSplitShortLabel()}: $bestAccel",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = TABULAR_NUMS_FEATURE
+                                ),
+                                color = colors.accent.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = "${metric.decelSplitShortLabel()}: $bestDecel",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = TABULAR_NUMS_FEATURE
+                                ),
+                                color = colors.accent.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "${metric.accelSplitShortLabel()} / ${metric.decelSplitShortLabel()}",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = TABULAR_NUMS_FEATURE
+                            ),
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
                 if (!vehicleAttribution.isNullOrBlank()) {
                     Text(
@@ -667,8 +926,9 @@ private fun HoldToResetRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textMuted,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("perf_metric_vehicle_${metric.name.lowercase(Locale.US)}")
+                        modifier = Modifier.testTag("perf_metric_vehicle_$metricLower")
                     )
                 }
             }
@@ -767,7 +1027,9 @@ internal fun CollapsibleRecentRunsCard(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     showVehicleAttribution: Boolean = false,
-    vehicleNamesById: Map<String, String> = emptyMap()
+    vehicleNamesById: Map<String, String> = emptyMap(),
+    vehicleProfiles: Map<String, VehicleProfile> = emptyMap(),
+    ambientWeather: AmbientWeatherSnapshot? = null
 ) {
     val colors = RadarTheme.colors
     Card(
@@ -858,11 +1120,10 @@ internal fun CollapsibleRecentRunsCard(
                             RecentPerformanceRunRow(
                                 run = run,
                                 useMetricUnits = useMetricUnits,
-                                vehicleLabel = if (showVehicleAttribution) {
-                                    run.resolvedVehicleDisplayName(vehicleNamesById)
-                                } else {
-                                    null
-                                }
+                                showVehicleAttribution = showVehicleAttribution,
+                                vehicleNamesById = vehicleNamesById,
+                                vehicleProfiles = vehicleProfiles,
+                                ambientWeather = ambientWeather
                             )
                         }
                     }
@@ -876,10 +1137,18 @@ internal fun CollapsibleRecentRunsCard(
 private fun RecentPerformanceRunRow(
     run: PerformanceRunRecord,
     useMetricUnits: Boolean,
-    vehicleLabel: String? = null
+    showVehicleAttribution: Boolean = false,
+    vehicleNamesById: Map<String, String> = emptyMap(),
+    vehicleProfiles: Map<String, VehicleProfile> = emptyMap(),
+    ambientWeather: AmbientWeatherSnapshot? = null
 ) {
     val colors = RadarTheme.colors
     val dateFmt = remember { SimpleDateFormat("MMM d • h:mm a", Locale.getDefault()) }
+    val vehicleLabel = if (showVehicleAttribution) {
+        run.resolvedVehicleDisplayName(vehicleNamesById)
+    } else {
+        null
+    }
     val subtitle = buildString {
         if (!vehicleLabel.isNullOrBlank()) {
             append(vehicleLabel)
@@ -909,27 +1178,50 @@ private fun RecentPerformanceRunRow(
             ) {
                 Text(
                     text = run.metricType.label,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE
+                    ),
                     color = colors.textPrimary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE
+                    ),
                     color = colors.textSecondary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = run.formattedValue(useMetricUnits),
-                fontFamily = MonoFontFamily,
-                fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.titleSmall,
-                color = colors.accent,
-                maxLines = 1
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = run.formattedValue(useMetricUnits),
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFeatureSettings = TABULAR_NUMS_FEATURE
+                    ),
+                    color = colors.accent,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (showVehicleAttribution) {
+                    RecordOwnerVehicleAvatar(
+                        record = run,
+                        vehicleProfiles = vehicleProfiles,
+                        vehicleNamesById = vehicleNamesById,
+                        ambientWeather = ambientWeather,
+                        testTag = "perf_recent_run_avatar_${run.id}"
+                    )
+                }
+            }
         }
     }
 }

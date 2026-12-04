@@ -1674,7 +1674,8 @@ data class GpsLossMuteState(
 enum class PerformanceBenchmarkCategory {
     STANDING,
     ROLLING,
-    DISTANCE
+    DISTANCE,
+    ACCEL_BRAKE
 }
 
 enum class PerformanceUnitScope {
@@ -1732,12 +1733,42 @@ enum class PerformanceMetricType(
     QUARTER_MILE("1/4 Mile", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.IMPERIAL, targetDistanceMeters = 402.336),
     DIST_200M("200 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.METRIC, targetDistanceMeters = 200.0),
     DIST_400M("400 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.METRIC, targetDistanceMeters = 400.0),
-    DIST_500M("500 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.BOTH, targetDistanceMeters = 500.0);
+    DIST_500M("500 m", "s", PerformanceBenchmarkCategory.DISTANCE, PerformanceUnitScope.BOTH, targetDistanceMeters = 500.0),
+
+    // Accel-Brake (0–X–0) — Imperial (mph, ascending speed order)
+    ZERO_TO_60_TO_0_MPH("0–60–0 mph", "s", PerformanceBenchmarkCategory.ACCEL_BRAKE, PerformanceUnitScope.IMPERIAL, 0.0, 60.0),
+    ZERO_TO_80_TO_0_MPH("0–80–0 mph", "s", PerformanceBenchmarkCategory.ACCEL_BRAKE, PerformanceUnitScope.IMPERIAL, 0.0, 80.0),
+    ZERO_TO_100_TO_0_MPH("0–100–0 mph", "s", PerformanceBenchmarkCategory.ACCEL_BRAKE, PerformanceUnitScope.IMPERIAL, 0.0, 100.0),
+
+    // Accel-Brake (0–X–0) — Metric (rounded km/h equivalents, ascending speed order)
+    ZERO_TO_100_TO_0_KMH("0–100–0 km/h", "s", PerformanceBenchmarkCategory.ACCEL_BRAKE, PerformanceUnitScope.METRIC, 0.0, 100.0 / 1.609344),
+    ZERO_TO_130_TO_0_KMH("0–130–0 km/h", "s", PerformanceBenchmarkCategory.ACCEL_BRAKE, PerformanceUnitScope.METRIC, 0.0, 130.0 / 1.609344),
+    ZERO_TO_160_TO_0_KMH("0–160–0 km/h", "s", PerformanceBenchmarkCategory.ACCEL_BRAKE, PerformanceUnitScope.METRIC, 0.0, 160.0 / 1.609344);
 
     fun matchesUnits(useMetricUnits: Boolean): Boolean = when (unitScope) {
         PerformanceUnitScope.BOTH -> true
         PerformanceUnitScope.METRIC -> useMetricUnits
         PerformanceUnitScope.IMPERIAL -> !useMetricUnits
+    }
+
+    fun accelSplitShortLabel(): String = when (this) {
+        ZERO_TO_60_TO_0_MPH -> "0–60"
+        ZERO_TO_80_TO_0_MPH -> "0–80"
+        ZERO_TO_100_TO_0_MPH -> "0–100"
+        ZERO_TO_100_TO_0_KMH -> "0–100"
+        ZERO_TO_130_TO_0_KMH -> "0–130"
+        ZERO_TO_160_TO_0_KMH -> "0–160"
+        else -> label
+    }
+
+    fun decelSplitShortLabel(): String = when (this) {
+        ZERO_TO_60_TO_0_MPH -> "60–0"
+        ZERO_TO_80_TO_0_MPH -> "80–0"
+        ZERO_TO_100_TO_0_MPH -> "100–0"
+        ZERO_TO_100_TO_0_KMH -> "100–0"
+        ZERO_TO_130_TO_0_KMH -> "130–0"
+        ZERO_TO_160_TO_0_KMH -> "160–0"
+        else -> label
     }
 
     /**
@@ -1789,7 +1820,9 @@ data class PerformanceRunRecord(
     val recordedAtMs: Long = System.currentTimeMillis(),
     val tripSessionId: String = "",
     val vehicleId: String = UNASSIGNED_VEHICLE_ID,
-    val vehicleName: String = UNASSIGNED_VEHICLE_NAME
+    val vehicleName: String = UNASSIGNED_VEHICLE_NAME,
+    val accelSplitSeconds: Double? = null,
+    val decelSplitSeconds: Double? = null
 ) {
     companion object {
         const val UNASSIGNED_VEHICLE_ID: String = "unassigned"
@@ -1813,6 +1846,22 @@ data class PerformanceRunRecord(
             vehicleId.equals(UNASSIGNED_VEHICLE_ID, ignoreCase = true) ||
             vehicleId == VehicleProfile.DEFAULT_STANDALONE_ID
 
+    val resolvedAccelSplitSeconds: Double?
+        get() = accelSplitSeconds?.takeIf { it.isFinite() && it > 0.0 }
+            ?: if (metricType.category == PerformanceBenchmarkCategory.ACCEL_BRAKE && startSpeedMph > 0.0) {
+                startSpeedMph
+            } else {
+                null
+            }
+
+    val resolvedDecelSplitSeconds: Double?
+        get() = decelSplitSeconds?.takeIf { it.isFinite() && it > 0.0 }
+            ?: if (metricType.category == PerformanceBenchmarkCategory.ACCEL_BRAKE && endSpeedMph > 0.0) {
+                endSpeedMph
+            } else {
+                null
+            }
+
     fun resolvedVehicleDisplayName(vehicleNamesById: Map<String, String> = emptyMap()): String {
         if (isUnassigned) return UNASSIGNED_VEHICLE_NAME
         return vehicleNamesById[vehicleId]?.trim()?.takeIf { it.isNotEmpty() }
@@ -1820,6 +1869,26 @@ data class PerformanceRunRecord(
     }
 
     fun formattedTimeOnly(): String = String.format(java.util.Locale.US, "%.2fs", value)
+
+    fun formattedAccelSplit(): String? =
+        resolvedAccelSplitSeconds?.let { String.format(java.util.Locale.US, "%.2fs", it) }
+
+    fun formattedDecelSplit(): String? =
+        resolvedDecelSplitSeconds?.let { String.format(java.util.Locale.US, "%.2fs", it) }
+
+    fun formattedAccelBrakeSplits(): String? {
+        if (metricType.category != PerformanceBenchmarkCategory.ACCEL_BRAKE) return null
+        val a = formattedAccelSplit() ?: return null
+        val d = formattedDecelSplit() ?: return null
+        return "${metricType.accelSplitShortLabel()}: $a • ${metricType.decelSplitShortLabel()}: $d"
+    }
+
+    fun formattedCompactSplits(): String? {
+        if (metricType.category != PerformanceBenchmarkCategory.ACCEL_BRAKE) return null
+        val a = formattedAccelSplit() ?: return null
+        val d = formattedDecelSplit() ?: return null
+        return "$a / $d"
+    }
 
     fun formattedTrapSpeed(useMetricUnits: Boolean = false): String? {
         if (metricType.category != PerformanceBenchmarkCategory.DISTANCE || endSpeedMph < 10.0) {
@@ -1854,6 +1923,8 @@ data class PerformanceRunRecord(
 
     fun formattedValue(useMetricUnits: Boolean = false): String {
         val base = formattedTimeOnly()
+        val splits = formattedAccelBrakeSplits()
+        if (splits != null) return "$base ($splits)"
         val trap = formattedTrapSpeed(useMetricUnits)
         return if (trap != null) "$base @ $trap" else base
     }
@@ -1904,6 +1975,9 @@ data class PerformanceSummaryState(
 
     fun primaryStandingMetric(useMetricUnits: Boolean): PerformanceMetricType =
         if (useMetricUnits) PerformanceMetricType.ZERO_TO_100_KMH else PerformanceMetricType.ZERO_TO_60_MPH
+
+    fun primaryAccelBrakeMetric(useMetricUnits: Boolean): PerformanceMetricType =
+        if (useMetricUnits) PerformanceMetricType.ZERO_TO_100_TO_0_KMH else PerformanceMetricType.ZERO_TO_60_TO_0_MPH
 
     fun primaryDistanceMetric(useMetricUnits: Boolean): PerformanceMetricType =
         if (useMetricUnits) PerformanceMetricType.DIST_400M else PerformanceMetricType.QUARTER_MILE

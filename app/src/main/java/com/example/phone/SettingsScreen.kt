@@ -367,6 +367,9 @@ internal fun SliderSettingRow(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
                 color = colors.textPrimary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .weight(1f)
                     .padding(end = 8.dp)

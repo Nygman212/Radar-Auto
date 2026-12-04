@@ -109,6 +109,7 @@ data class DriverModeUiPolicy(
     val showFullBsmManufacturerDrawerAndLockoutSliders: Boolean,
     val showMicroTripSlidersAndSimulators: Boolean,
     val showCorridorFiltersCard: Boolean = mode == DriverMode.ENTHUSIAST,
+    val showTurnPreviewTimingCards: Boolean = mode == DriverMode.ENTHUSIAST,
     val showCityHighwaySpeedTriggerSliders: Boolean = mode == DriverMode.ENTHUSIAST,
     val showCockpitBandBogeyDeepDive: Boolean = mode == DriverMode.ENTHUSIAST,
     val showCockpitSpeedSourceDiagnosticsCaption: Boolean = mode == DriverMode.ENTHUSIAST,
@@ -164,6 +165,7 @@ object DriverModeSilo {
         showFullBsmManufacturerDrawerAndLockoutSliders = true,
         showMicroTripSlidersAndSimulators = true,
         showCorridorFiltersCard = true,
+        showTurnPreviewTimingCards = true,
         showCityHighwaySpeedTriggerSliders = true,
         showCockpitBandBogeyDeepDive = true,
         showCockpitSpeedSourceDiagnosticsCaption = true,
@@ -182,6 +184,7 @@ object DriverModeSilo {
         showFullBsmManufacturerDrawerAndLockoutSliders = false,
         showMicroTripSlidersAndSimulators = false,
         showCorridorFiltersCard = false,
+        showTurnPreviewTimingCards = false,
         showCityHighwaySpeedTriggerSliders = false,
         showCockpitBandBogeyDeepDive = false,
         showCockpitSpeedSourceDiagnosticsCaption = false,
@@ -622,7 +625,12 @@ object DriverModeSilo {
                 )
             )
             DriverMode.STANDARD -> currentState.copy(
-                standardProfile = updatedSettings,
+                standardProfile = updatedSettings.copy(
+                    highwayPreGateLookaheadMiles = STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                    cityPreGateLookaheadMiles = STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                    highwayCompoundTurnGapMiles = STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                    cityCompoundTurnGapMiles = STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES
+                ),
                 enthusiastProfile = mergeProfileOntoGlobalState(
                     profileSnapshot = currentState.enthusiastProfile,
                     currentGlobal = updatedSettings

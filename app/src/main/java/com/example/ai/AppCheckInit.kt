@@ -37,6 +37,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         if (FirebaseApp.getApps(appContext).isEmpty()) {
             FirebaseApp.initializeApp(appContext)
         }
+        if (FirebaseApp.getApps(appContext).isEmpty()) {
+            Log.w(TAG, "FirebaseApp is not initialized in this process; skipping App Check setup.")
+            return
+        }
 
         val appCheck = FirebaseAppCheck.getInstance()
         var newDebugTokenPersisted = false

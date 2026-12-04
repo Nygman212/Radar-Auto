@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -132,14 +133,17 @@ internal fun buildPerformanceVehicleFilterOptions(
 /**
  * Dedicated top-level Performance Statistics & Telemetry dashboard for the Phone app.
  *
- * Records both Imperial and 5/10-rounded Metric benchmarks simultaneously in the background,
+ * Records both Imperial and rounded Metric benchmarks simultaneously in the background,
  * tags every run with the active vehicle, provides a compact vehicle filter dropdown paired
  * cleanly with the local in-tab Imperial / Metric display toggle, and scopes 2-second
  * hold-to-reset and Clear Records actions accurately per vehicle:
- * - Garage-only Global leaderboard (excludes temporary/Guest cars and Unassigned runs)
- * - Isolated Guest vehicle entries (auto-deleted when the Guest car is deleted/pruned)
- * - Isolated Unassigned entry preserving pre-hotfix untagged and offline runs
- * - Subtle vehicle name attribution on every Global high score and Recent Run
+ * - Garage-only Global leaderboard (excludes temporary/Guest cars while preserving legacy untagged runs)
+ * - In `"Global (All Vehicles)"`, hides any `"Current Vehicle"`, `"Active Vehicle"`, or connected-car
+ *   banner/header—showing only the filter dropdown and local `Imperial / Metric` toggle at the top
+ * - Renders a compact (`22dp`, `shrink-0`) top-down record-owner vehicle avatar next to each personal
+ *   best in `"Global (All Vehicles)"`, resolved strictly from that winning record's `vehicleId`
+ * - Includes the dual-unit `Accel-Brake (0–X–0)` benchmark group (`0–60–0`, `0–80–0`, `0–100–0 mph`
+ *   and `0–100–0`, `0–130–0`, `0–160–0 km/h`) with `T_total` and `0–X` / `X–0` segment splits
  */
 @Composable
 fun PerformanceScreen(
@@ -155,6 +159,7 @@ fun PerformanceScreen(
     val vehicleProfiles by viewModel.vehicleProfiles.collectAsStateWithLifecycle()
     val activeVehicleProfile by viewModel.activeVehicleProfile.collectAsStateWithLifecycle()
     val connectedVehicleIdentity by viewModel.connectedVehicleIdentity.collectAsStateWithLifecycle()
+    val ambientWeather by viewModel.ambientWeather.collectAsStateWithLifecycle()
     val speedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val speedLimitMph by viewModel.speedLimitMph.collectAsStateWithLifecycle()
     val speedSource by viewModel.speedSourceSnapshot.collectAsStateWithLifecycle()
@@ -213,6 +218,9 @@ fun PerformanceScreen(
     }
     val rollingMetrics = remember(useMetric) {
         PerformanceMetricType.forCategoryAndUnits(PerformanceBenchmarkCategory.ROLLING, useMetric)
+    }
+    val accelBrakeMetrics = remember(useMetric) {
+        PerformanceMetricType.forCategoryAndUnits(PerformanceBenchmarkCategory.ACCEL_BRAKE, useMetric)
     }
     val distanceMetrics = remember(useMetric) {
         PerformanceMetricType.forCategoryAndUnits(PerformanceBenchmarkCategory.DISTANCE, useMetric)
@@ -334,18 +342,30 @@ fun PerformanceScreen(
         )
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
+        val isSplitColumnLayout = isExpandedWidth || maxWidth >= 600.dp
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .then(if (isExpandedWidth) Modifier.widthIn(max = 820.dp) else Modifier)
+                .then(if (isSplitColumnLayout) Modifier.widthIn(max = 980.dp) else Modifier)
                 .testTag("performance_screen_list"),
             contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            item(key = "perf_filter_and_units_controls") {
+                PerformanceFilterAndUnitsBar(
+                    activeFilter = activeFilter,
+                    filterOptions = filterOptions,
+                    onSelectFilter = { chosen -> manualFilterKey = chosen.filterKey },
+                    useMetric = useMetric,
+                    onSelectUnits = { isMetric -> localUseMetricOverride = isMetric }
+                )
+            }
+
             item(key = "perf_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -360,7 +380,9 @@ fun PerformanceScreen(
                         )
                         Text(
                             text = perf.liveRunStatusForUnits(useMetric),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFeatureSettings = TABULAR_NUMS_FEATURE
+                            ),
                             color = if (perf.isLaunchArmed) colors.accent else colors.textSecondary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -370,16 +392,6 @@ fun PerformanceScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     SpeedSourcePill(speedSource = speedSource)
                 }
-            }
-
-            item(key = "perf_filter_and_units_controls") {
-                PerformanceFilterAndUnitsBar(
-                    activeFilter = activeFilter,
-                    filterOptions = filterOptions,
-                    onSelectFilter = { chosen -> manualFilterKey = chosen.filterKey },
-                    useMetric = useMetric,
-                    onSelectUnits = { isMetric -> localUseMetricOverride = isMetric }
-                )
             }
 
             item(key = "perf_live_telemetry") {
@@ -398,7 +410,9 @@ fun PerformanceScreen(
                     useMetricUnits = useMetric,
                     onRequestResetMetric = requestResetForMetric,
                     showVehicleAttribution = isGlobalView,
-                    vehicleNamesById = vehicleNamesById
+                    vehicleNamesById = vehicleNamesById,
+                    vehicleProfiles = vehicleProfiles,
+                    ambientWeather = ambientWeather
                 )
             }
 
@@ -411,49 +425,155 @@ fun PerformanceScreen(
                 )
             }
 
-            item(key = "perf_standing_accel") {
-                BenchmarkCategoryCard(
-                    title = stringResource(R.string.perf_standing_accel),
-                    icon = Icons.Filled.Speed,
-                    metrics = standingMetrics,
-                    perf = perf,
-                    useMetricUnits = useMetric,
-                    showTrapSpeed = false,
-                    onRequestResetMetric = requestResetForMetric,
-                    testTag = "perf_standing_card",
-                    showVehicleAttribution = isGlobalView,
-                    vehicleNamesById = vehicleNamesById
-                )
-            }
+            if (isSplitColumnLayout) {
+                item(key = "perf_split_row_standing_rolling") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            BenchmarkCategoryCard(
+                                title = stringResource(R.string.perf_standing_accel),
+                                icon = Icons.Filled.Speed,
+                                metrics = standingMetrics,
+                                perf = perf,
+                                useMetricUnits = useMetric,
+                                showTrapSpeed = false,
+                                onRequestResetMetric = requestResetForMetric,
+                                testTag = "perf_standing_card",
+                                showVehicleAttribution = isGlobalView,
+                                vehicleNamesById = vehicleNamesById,
+                                vehicleProfiles = vehicleProfiles,
+                                ambientWeather = ambientWeather
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            BenchmarkCategoryCard(
+                                title = stringResource(R.string.perf_rolling_accel),
+                                icon = Icons.Filled.TrendingUp,
+                                metrics = rollingMetrics,
+                                perf = perf,
+                                useMetricUnits = useMetric,
+                                showTrapSpeed = false,
+                                onRequestResetMetric = requestResetForMetric,
+                                testTag = "perf_rolling_card",
+                                showVehicleAttribution = isGlobalView,
+                                vehicleNamesById = vehicleNamesById,
+                                vehicleProfiles = vehicleProfiles,
+                                ambientWeather = ambientWeather
+                            )
+                        }
+                    }
+                }
+                item(key = "perf_split_row_accel_brake_distance") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            BenchmarkCategoryCard(
+                                title = stringResource(R.string.perf_accel_brake),
+                                icon = Icons.Filled.SwapHoriz,
+                                metrics = accelBrakeMetrics,
+                                perf = perf,
+                                useMetricUnits = useMetric,
+                                showTrapSpeed = false,
+                                onRequestResetMetric = requestResetForMetric,
+                                testTag = "perf_accel_brake_card",
+                                showVehicleAttribution = isGlobalView,
+                                vehicleNamesById = vehicleNamesById,
+                                vehicleProfiles = vehicleProfiles,
+                                ambientWeather = ambientWeather
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            BenchmarkCategoryCard(
+                                title = stringResource(R.string.perf_distance_runs),
+                                icon = Icons.Filled.Flag,
+                                metrics = distanceMetrics,
+                                perf = perf,
+                                useMetricUnits = useMetric,
+                                showTrapSpeed = true,
+                                onRequestResetMetric = requestResetForMetric,
+                                testTag = "perf_distance_card",
+                                showVehicleAttribution = isGlobalView,
+                                vehicleNamesById = vehicleNamesById,
+                                vehicleProfiles = vehicleProfiles,
+                                ambientWeather = ambientWeather
+                            )
+                        }
+                    }
+                }
+            } else {
+                item(key = "perf_standing_accel") {
+                    BenchmarkCategoryCard(
+                        title = stringResource(R.string.perf_standing_accel),
+                        icon = Icons.Filled.Speed,
+                        metrics = standingMetrics,
+                        perf = perf,
+                        useMetricUnits = useMetric,
+                        showTrapSpeed = false,
+                        onRequestResetMetric = requestResetForMetric,
+                        testTag = "perf_standing_card",
+                        showVehicleAttribution = isGlobalView,
+                        vehicleNamesById = vehicleNamesById,
+                        vehicleProfiles = vehicleProfiles,
+                        ambientWeather = ambientWeather
+                    )
+                }
 
-            item(key = "perf_rolling_accel") {
-                BenchmarkCategoryCard(
-                    title = stringResource(R.string.perf_rolling_accel),
-                    icon = Icons.Filled.TrendingUp,
-                    metrics = rollingMetrics,
-                    perf = perf,
-                    useMetricUnits = useMetric,
-                    showTrapSpeed = false,
-                    onRequestResetMetric = requestResetForMetric,
-                    testTag = "perf_rolling_card",
-                    showVehicleAttribution = isGlobalView,
-                    vehicleNamesById = vehicleNamesById
-                )
-            }
+                item(key = "perf_rolling_accel") {
+                    BenchmarkCategoryCard(
+                        title = stringResource(R.string.perf_rolling_accel),
+                        icon = Icons.Filled.TrendingUp,
+                        metrics = rollingMetrics,
+                        perf = perf,
+                        useMetricUnits = useMetric,
+                        showTrapSpeed = false,
+                        onRequestResetMetric = requestResetForMetric,
+                        testTag = "perf_rolling_card",
+                        showVehicleAttribution = isGlobalView,
+                        vehicleNamesById = vehicleNamesById,
+                        vehicleProfiles = vehicleProfiles,
+                        ambientWeather = ambientWeather
+                    )
+                }
 
-            item(key = "perf_distance_runs") {
-                BenchmarkCategoryCard(
-                    title = stringResource(R.string.perf_distance_runs),
-                    icon = Icons.Filled.Flag,
-                    metrics = distanceMetrics,
-                    perf = perf,
-                    useMetricUnits = useMetric,
-                    showTrapSpeed = true,
-                    onRequestResetMetric = requestResetForMetric,
-                    testTag = "perf_distance_card",
-                    showVehicleAttribution = isGlobalView,
-                    vehicleNamesById = vehicleNamesById
-                )
+                item(key = "perf_accel_brake") {
+                    BenchmarkCategoryCard(
+                        title = stringResource(R.string.perf_accel_brake),
+                        icon = Icons.Filled.SwapHoriz,
+                        metrics = accelBrakeMetrics,
+                        perf = perf,
+                        useMetricUnits = useMetric,
+                        showTrapSpeed = false,
+                        onRequestResetMetric = requestResetForMetric,
+                        testTag = "perf_accel_brake_card",
+                        showVehicleAttribution = isGlobalView,
+                        vehicleNamesById = vehicleNamesById,
+                        vehicleProfiles = vehicleProfiles,
+                        ambientWeather = ambientWeather
+                    )
+                }
+
+                item(key = "perf_distance_runs") {
+                    BenchmarkCategoryCard(
+                        title = stringResource(R.string.perf_distance_runs),
+                        icon = Icons.Filled.Flag,
+                        metrics = distanceMetrics,
+                        perf = perf,
+                        useMetricUnits = useMetric,
+                        showTrapSpeed = true,
+                        onRequestResetMetric = requestResetForMetric,
+                        testTag = "perf_distance_card",
+                        showVehicleAttribution = isGlobalView,
+                        vehicleNamesById = vehicleNamesById,
+                        vehicleProfiles = vehicleProfiles,
+                        ambientWeather = ambientWeather
+                    )
+                }
             }
 
             item(key = "perf_recent_runs_collapsible") {
@@ -463,7 +583,9 @@ fun PerformanceScreen(
                     expanded = recentRunsExpanded,
                     onToggleExpanded = { recentRunsExpanded = !recentRunsExpanded },
                     showVehicleAttribution = isGlobalView,
-                    vehicleNamesById = vehicleNamesById
+                    vehicleNamesById = vehicleNamesById,
+                    vehicleProfiles = vehicleProfiles,
+                    ambientWeather = ambientWeather
                 )
             }
         }

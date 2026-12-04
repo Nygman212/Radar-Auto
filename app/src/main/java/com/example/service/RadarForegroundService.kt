@@ -909,11 +909,15 @@ class RadarForegroundService : Service() {
             }
             is RadarCommand.NavigateToDestination -> {
                 val dest = command.destination
-                // Starting a new navigated trip resets held last-trip Performance values cleanly
+                // Starting a new navigated trip resets held last-trip Performance and trip metrics cleanly
                 currentTripSessionId = UUID.randomUUID().toString()
                 performanceEngine.startNewTrip(currentTripSessionId)
                 RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
-                tripTracker.updateDestination(dest.name)
+                if (tripTracker.isHoldingLastTripMetrics) {
+                    tripTracker.startSession(destination = dest.name)
+                } else {
+                    tripTracker.updateDestination(dest.name)
+                }
                 RadarAppState.updateActiveTrip(tripTracker.snapshot())
                 NavigatorHolder.startRoute(dest)
             }
@@ -923,6 +927,8 @@ class RadarForegroundService : Service() {
                 }
             }
             RadarCommand.StopGuidance -> {
+                performanceEngine.markTripStopped()
+                RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
                 telemetryGaugeTracker.clearLiveMotionState()
                 com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
                 NavigatorHolder.stopGuidance()
@@ -1149,6 +1155,8 @@ class RadarForegroundService : Service() {
                 )
             }
             is RadarCommand.NotifyTelemetryTripEnded -> {
+                performanceEngine.markTripStopped()
+                RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
                 com.example.state.TelemetryRenderDataHub.clearLiveGForceMotion()
                 val endedState = telemetryGaugeTracker.onTripEnded(command.reason)
                 if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
@@ -2459,10 +2467,10 @@ class RadarForegroundService : Service() {
         val summary = finishCurrentTripSession(forceSave = forceSave)
         currentTripSessionId = UUID.randomUUID().toString()
         breadcrumbRepository.resetAnchor()
-        // Update 4.1: Hold last trip Performance values visible until a new trip starts
+        // Retain completed trip Performance readouts and trip-based metrics until a new trip starts
         performanceEngine.markTripStopped()
         RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
-        tripTracker.startSession(destination = RadarAppState.activeDestination.value?.name)
+        tripTracker.holdCurrentTripUntilNextStart()
         unidenCoordinator.startNewTripSession()
         RadarAppState.updateActiveTrip(tripTracker.snapshot())
         if (summary != null) {

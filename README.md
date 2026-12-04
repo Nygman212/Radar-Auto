@@ -1,39 +1,51 @@
-# RadarHUD (v33)
+# RadarHUD (v53.0)
 
-Android companion & Android Auto radar/navigation HUD built with Kotlin, Jetpack Compose, and the Jetpack Car App Library. Designed on a **Bring Your Own Key (BYOK)** model with zero hardcoded credentials or personal device identifiers.
+Android companion and Android Auto radar/navigation HUD built with Kotlin, Jetpack Compose, and the Jetpack Car App Library. Built around a **Bring Your Own Key (BYOK)** model with zero hardcoded credentials or personal vehicle identifiers.
 
 ## Architecture
 
-- **Phone Companion UI (`com.example.phone`, `MainActivity`)**: Adaptive Material 3 Compose layout supporting compact handheld navigation and expanded tablet/foldable multi-pane views across Cockpit, Map, Heatmap, Performance, Garage, Devices, Settings, AI Co-Pilot, and Diagnostics.
-- **Foreground Telemetry Service (`com.example.service.RadarForegroundService`)**: Runs continuous GPS/IMU sensor fusion, Uniden R8 BLE GATT streaming, WZSabre IPC polling, auto-lockout evaluation, trip recording, and downsampled telemetry logging.
-- **Android Auto Surface (`com.example.auto.RadarCarAppService`, `RadarNavScreen`)**: Car App Library `NavigationTemplate` surface with live map rendering, threat banners, speedometer/radar gauge, single-slot telemetry gauge, and instrument cluster projection.
-- **Local & Cloud Storage (`com.example.db`, `com.example.state`)**: Room SQLite database for alert encounters and telemetry history, DataStore Preferences for settings, vehicle profiles, and saved favorites.
+- **Jetpack Compose Phone Companion**: Adaptive Material 3 companion interface offering `Enthusiast` and `Standard` siloed experience modes tailored to driver preference, featuring an `About` tab with an integrated user Help Guide.
+- **RadarForegroundService (`com.example.service.RadarForegroundService`)**: Continuous background telemetry service executing GPS/IMU sensor fusion, multi-detector BLE streaming, WzSabre IPC messaging, directional and omni auto-lockout evaluation, and high-frequency sensor buffer management.
+- **Android Auto Surface (`NavigationTemplate` HUD)**: Jetpack Car App Library `NavigationTemplate` integration providing a driver-focused heads-up display, live turn-by-turn guidance, threat radar gauge banners, single-slot telemetry monitoring, and instrument cluster projection.
+- **Room + DataStore Persistence**: Room SQLite database handling alert encounter histories, lockout records, and telemetry logs, alongside DataStore Preferences for vehicle profiles, garage settings, and user preferences.
 
-## BYOK Setup (TomTom & Firebase)
+## BYOK Setup
 
-1. **TomTom API Key (Required for TomTom Maps, Orbis Traffic, Routing, Matrix ETAs & Search)**:
-   - Copy `.env.example` to `.env` (or configure `TOMTOM_API_KEY` in AI Studio Secrets).
-   - Set:
+RadarHUD operates entirely with user-supplied credentials:
+
+1. **TomTom API Key (`.env`)**:
+   - Provide your own TomTom Maps API key for mapping, Orbis traffic feeds, search, and routing services.
+   - Configure in `.env` (or via AI Studio Secrets):
      ```properties
      TOMTOM_API_KEY=your_tomtom_api_key_here
      ```
-   - Exposed cleanly via `BuildConfig.TOMTOM_API_KEY` through the Secrets Gradle Plugin (`MapsConfig.kt`).
+   - Injected safely via the Secrets Gradle Plugin into `BuildConfig.TOMTOM_API_KEY`.
 
-2. **Firebase AI Logic & App Check (Optional AI Co-Pilot & R8 Threat Triage)**:
-   - Provide your own `app/google-services.json` from the Firebase Console for package `com.aistudio.radarhud.v8k2m`.
-   - Firebase AI Logic (`Firebase.ai`) uses App Check (`AppCheckInit.kt`) with no embedded Gemini API keys in source code.
+2. **Local Firebase Credentials (`app/google-services.json`)**:
+   - Place your personal `app/google-services.json` in the `app/` module for Firebase AI Logic (`Firebase.ai`) threat analysis and App Check integrity verification.
+   - No cloud API keys or private secrets are bundled into the codebase or source repository.
 
-## Core Capabilities
+## Core Features
 
-- **Uniden R8 / R8w BLE + WZSabre v2.3 (`SABRE v1.2` IPC)**:
-  - Dual-protocol Uniden R8w CSV (`6EB675AB` / `15005991`) and legacy binary (`B612` / `B611`) BLE parser with frequency-accurate K-band BSM filtering, GPS auto-lockouts, speed-based R8 mode automation, and 30-second Floating Instant Mute.
-  - Real-time `SABRE v1.2` broadcast IPC integration with WZSabre v2.3 for ahead-on-my-road corridor filtering of police, hazard, and camera alerts, backed by a live TX/RX IPC trace and raw BLE hex inspector in Diagnostics.
-- **Garage & Bluetooth Vehicle Profiles**:
-  - Permanent **Garage** profiles and 45-day auto-pruned **Guest** profiles keyed by whitelisted car Bluetooth HFP MAC addresses or Android Auto `CarInfo`, with wearable filtering, custom vehicle avatars, map icon scaling, and > 5 mph passenger edit protection.
-- **Performance Telemetry (Dual-Unit Benchmarks)**:
-  - Simultaneous **Imperial** (`0–30`, `0–60`, `0–100 mph`, `1/8`, `1/4 mi`) and rounded **Metric** (`0–50`, `0–100`, `0–160 km/h`, `200`, `400`, `500 m`) recording on the exact same run, with per-vehicle filtering (`Global`, `Garage`, `Guest`, `Unassigned`) and scoped metric resets.
-- **Phase 5 Single-Slot HUD Gauges & 25 MB FIFO Telemetry Export**:
-  - Configurable single-slot speedometer companion gauge (**Altimeter only**, **G-force only**, **Both** tap-to-swap, or **None**) with `L / 1 / 2` trip buckets, parked zero-calibration, and fading comet trail.
-  - 2-second downsampled G-force & altimeter ring buffer capped at **25 MB FIFO**, with Play-compliant Share Sheet and Storage Access Framework (SAF) export in CSV/JSON alongside 24-hour GPX 1.1 and GeoJSON session exports.
-- **Android Auto SYNC 3 & SYNC 4A Support**:
-  - Per-vehicle instrument cluster routing (`ClusterNavigationController`) supporting **SYNC 4A** (Smart Hybrid Gated TBT with configurable highway/surface thresholds) and **SYNC 3** (Continuous 1 Hz Full-Trip projection), plus vehicle headlight solar/auto-dark integration.
+- **Multi-Detector `RadarDetectorAdapter`**:
+  - Unified adapter supporting Uniden R4/R4w, R8/R8w, and R9/R9w radar detectors over BLE.
+  - Specialized Uniden R4/R4w omnidirectional radius lockouts, paired with directional arrow lockouts for R8/R9 series.
+  - Frequency integer MHz normalization across all hardware variants.
+  - Manufacturer-grade K-band Blind Spot Monitoring (BSM) filtering and 30-second floating Instant Mute control.
+- **WzSabre v2.3 Integration (`SABRE v1.2` IPC)**:
+  - Real-time ahead-on-my-road corridor filtering for law enforcement, traffic hazards, and speed enforcement cameras via `SABRE v1.2` broadcast IPC.
+- **Garage & 45-Day Guest Bluetooth Vehicle Profiles**:
+  - Auto-switching vehicle profiles keyed to whitelisted in-car Bluetooth HFP MAC addresses or Android Auto connection metadata.
+  - Permanent Garage vehicles alongside automatically pruned 45-day Guest profiles.
+  - Customizable top-down vehicle avatars with proportional map scaling and passenger safety edit restrictions.
+- **Dual-Unit Imperial/Metric Performance Benchmarks**:
+  - Simultaneous dual-unit capture recording Imperial (`0–30`, `0–60`, `0–100 mph`, `1/8 mi`, `1/4 mi`) and Metric (`0–50`, `0–100`, `0–160 km/h`, `200 m`, `400 m`, `500 m`) acceleration intervals within a single benchmark pass.
+  - Performance filtering by vehicle profile and session.
+- **Single-Slot G-Force & Altimeter Gauges**:
+  - Configurable companion HUD gauge featuring single-slot Altimeter and G-force readouts with `L / 1 / 2` trip bucket tracking, parked zero-level calibration, and peak-hold indicators.
+  - Ring-buffered 25 MB FIFO telemetry export supporting CSV and JSON formats via the Android Share Sheet and Storage Access Framework (SAF).
+  - High-resolution 24-hour GPX and GeoJSON trip session exports.
+- **Android Auto SYNC 3 & SYNC 4A Cluster Projection**:
+  - Continuous Full-Trip cluster projection optimized for Ford SYNC 3 (1 Hz full-trip updates) and SYNC 4A displays.
+  - Multi-tiered dead reckoning for tunnels, covered bridges, and parking garages.
+  - Automated EV battery preheat handoff triggering route-aware battery conditioning upon approaching high-speed charging waypoints.

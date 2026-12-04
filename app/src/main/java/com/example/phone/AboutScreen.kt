@@ -1,5 +1,6 @@
 package com.example.phone
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,8 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Whatshot
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -35,7 +38,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -358,6 +364,7 @@ internal fun AboutHeaderCard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
+    var creditsExpanded by remember { mutableStateOf(false) }
     val versionDisplay = stringResource(
         R.string.about_version_format,
         BuildConfig.VERSION_NAME,
@@ -483,22 +490,83 @@ internal fun AboutHeaderCard(
                 }
             }
 
-            // Concise single-line attribution note
+            // Tap-to-Expand Mapping & Alert Credits Accordion Card
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = colors.canvas.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, colors.outline),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClick = { creditsExpanded = !creditsExpanded }
+                    )
+                    .animateContentSize()
                     .testTag("about_attribution_row")
             ) {
-                Text(
-                    text = stringResource(R.string.about_attribution_single_line),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Mapping & Alert Credits",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                                .testTag("about_attribution_title")
+                        )
+                        Icon(
+                            imageVector = if (creditsExpanded) {
+                                Icons.Rounded.KeyboardArrowUp
+                            } else {
+                                Icons.Rounded.KeyboardArrowDown
+                            },
+                            contentDescription = if (creditsExpanded) {
+                                "Collapse Mapping & Alert Credits"
+                            } else {
+                                "Expand Mapping & Alert Credits"
+                            },
+                            tint = colors.accent,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .testTag("about_attribution_chevron")
+                        )
+                    }
+
+                    if (creditsExpanded) {
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                        Text(
+                            text = "Mapping & Live Routing: TomTom Maps, TomTom Orbis Live Traffic & Extended Routing.\n" +
+                                "Speed Limits & Camera Data: OpenStreetMap (OSM) & Overpass API contributors.\n" +
+                                "Radar Hardware Telemetry: Uniden R8 / R7 Bluetooth Low Energy (BLE) telemetry.\n" +
+                                "Crowdsourced Road Alerts: WzSabre (SABRE v1.2 IPC) police, speed trap, camera & hazard feed.\n" +
+                                "Weather & Aviation Overlays: Open-Meteo, NOAA / IEM NEXRAD weather radar & ADS-B Exchange.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            softWrap = true,
+                            overflow = TextOverflow.Visible,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("about_attribution_expanded_text")
+                        )
+                    }
+                }
             }
         }
     }

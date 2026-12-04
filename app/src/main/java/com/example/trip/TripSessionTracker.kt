@@ -40,6 +40,7 @@ class TripSessionTracker {
     }
 
     private var active = false
+    private var holdingLastTripMetrics = false
     private var startedAtMs = 0L
     private var firstValidFixMs = 0L
     private var lastValidFixMs = 0L
@@ -57,8 +58,12 @@ class TripSessionTracker {
     private val drivenRoutePoints = mutableListOf<LatLngPoint>()
     private val encounterPinsById = LinkedHashMap<String, TripEncounterPin>()
 
+    val isHoldingLastTripMetrics: Boolean
+        get() = holdingLastTripMetrics
+
     fun startSession(nowMs: Long = System.currentTimeMillis(), destination: String? = null) {
         active = true
+        holdingLastTripMetrics = false
         startedAtMs = nowMs
         firstValidFixMs = 0L
         lastValidFixMs = 0L
@@ -76,6 +81,20 @@ class TripSessionTracker {
         destinationName = destination
     }
 
+    /**
+     * Marks the current trip as stopped/held without wiping accumulated trip metrics
+     * so completed trip values remain visible on screen until a new trip actually starts.
+     */
+    fun holdCurrentTripUntilNextStart() {
+        active = false
+        holdingLastTripMetrics = distanceMeters > 0.0 ||
+            maxSpeedMph > 0.0 ||
+            radarAlertCount > 0 ||
+            encounteredSabreIds.isNotEmpty() ||
+            activeGpsDurationMs > 0L
+        lastLocation = null
+    }
+
     fun updateDestination(destination: String?) {
         if (!destination.isNullOrBlank()) {
             destinationName = destination
@@ -84,6 +103,12 @@ class TripSessionTracker {
 
     fun onLocationSample(location: Location, nowMs: Long = System.currentTimeMillis()): ActiveTripTelemetry {
         if (!active) {
+            if (holdingLastTripMetrics) {
+                val movingIntoNewTrip = location.hasSpeed() && (location.speed * MPS_TO_MPH) >= 5.0
+                if (!movingIntoNewTrip) {
+                    return snapshot(nowMs)
+                }
+            }
             startSession(nowMs, destinationName)
         }
 

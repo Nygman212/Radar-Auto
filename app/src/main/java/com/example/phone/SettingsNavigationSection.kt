@@ -1008,146 +1008,178 @@ internal fun SettingsCorridorFiltersSection(
                 testTag = "slider_sabre_polling_interval"
             )
 
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            if (uiPolicy.showTurnPreviewTimingCards && !uiPolicy.isStandardMode) {
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-            // Highway Turn Pre-Gate Lookahead & Compound Turn Gap (THEN) Tolerances
-            Column(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.testTag("corridor_highway_turn_tolerances_group")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Card 1: Highway Turn Preview Timing (Enthusiast Mode Only)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                    border = BorderStroke(1.dp, colors.outline),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("corridor_highway_turn_tolerances_group")
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Navigation,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "Highway Turn Preview & Compound Gap",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.accent
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Navigation,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Highway Turn Preview Timing",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Text(
+                            text = "Controls when the early NEXT banner appears and when back-to-back highway turns combine into THEN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        SliderSettingRow(
+                            title = "Early \"NEXT\" Preview Distance",
+                            value = settings.clampedHighwayPreGateLookaheadMiles,
+                            valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                            steps = 6,
+                            valueFormatter = {
+                                String.format(
+                                    Locale.US,
+                                    "%.1f mi",
+                                    RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
+                                )
+                            },
+                            onValueCommitted = {
+                                viewModel.saveSettings(
+                                    settings.copy(
+                                        highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
+                                    )
+                                )
+                            },
+                            testTag = "slider_corridor_highway_pre_gate_lookahead"
+                        )
+                        SliderSettingRow(
+                            title = "Back-to-Back Turn Gap (\"THEN\")",
+                            value = settings.clampedHighwayCompoundTurnGapMiles,
+                            valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                            steps = 12,
+                            valueFormatter = {
+                                String.format(
+                                    Locale.US,
+                                    "%.1f mi",
+                                    RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
+                                )
+                            },
+                            onValueCommitted = {
+                                viewModel.saveSettings(
+                                    settings.copy(
+                                        highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
+                                    )
+                                )
+                            },
+                            testTag = "slider_corridor_highway_compound_turn_gap"
+                        )
+                    }
                 }
-                Text(
-                    text = "Pre-gate NEXT pill lookahead (> 1.5 mi gate) and max step gap for compound THEN turns on highways",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-                SliderSettingRow(
-                    title = "Highway Turn Pre-Gate Lookahead",
-                    value = settings.clampedHighwayPreGateLookaheadMiles,
-                    valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-                    steps = 6,
-                    valueFormatter = {
-                        String.format(
-                            Locale.US,
-                            "%.1f mi",
-                            RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
-                        )
-                    },
-                    onValueCommitted = {
-                        viewModel.saveSettings(
-                            settings.copy(
-                                highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
-                            )
-                        )
-                    },
-                    testTag = "slider_corridor_highway_pre_gate_lookahead"
-                )
-                SliderSettingRow(
-                    title = "Highway Compound Turn Gap (THEN)",
-                    value = settings.clampedHighwayCompoundTurnGapMiles,
-                    valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                    steps = 12,
-                    valueFormatter = {
-                        String.format(
-                            Locale.US,
-                            "%.1f mi",
-                            RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
-                        )
-                    },
-                    onValueCommitted = {
-                        viewModel.saveSettings(
-                            settings.copy(
-                                highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
-                            )
-                        )
-                    },
-                    testTag = "slider_corridor_highway_compound_turn_gap"
-                )
-            }
 
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-            // City Turn Pre-Gate Lookahead & Compound Turn Gap (THEN) Tolerances
-            Column(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.testTag("corridor_city_turn_tolerances_group")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Card 2: City Turn Preview Timing (Enthusiast Mode Only)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                    border = BorderStroke(1.dp, colors.outline),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("corridor_city_turn_tolerances_group")
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.AltRoute,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "City Turn Preview & Compound Gap",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.accent
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.AltRoute,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "City Turn Preview Timing",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Text(
+                            text = "Controls when the early NEXT banner appears and when back-to-back street turns combine into THEN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        SliderSettingRow(
+                            title = "Early \"NEXT\" Preview Distance",
+                            value = settings.clampedCityPreGateLookaheadMiles,
+                            valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                            steps = 12,
+                            valueFormatter = {
+                                String.format(
+                                    Locale.US,
+                                    "%.1f mi",
+                                    RadarHudSettings.snapCityPreGateLookaheadMiles(it)
+                                )
+                            },
+                            onValueCommitted = {
+                                viewModel.saveSettings(
+                                    settings.copy(
+                                        cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(it)
+                                    )
+                                )
+                            },
+                            testTag = "slider_corridor_city_pre_gate_lookahead"
+                        )
+                        SliderSettingRow(
+                            title = "Back-to-Back Turn Gap (\"THEN\")",
+                            value = settings.clampedCityCompoundTurnGapMiles,
+                            valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_CITY_COMPOUND_TURN_GAP_MILES,
+                            steps = 8,
+                            valueFormatter = {
+                                val snapped = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
+                                val approxFeet = ((snapped * 5280f) / 50f).roundToInt() * 50
+                                String.format(Locale.US, "%.2f mi (~%d ft)", snapped, approxFeet)
+                            },
+                            onValueCommitted = {
+                                viewModel.saveSettings(
+                                    settings.copy(
+                                        cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
+                                    )
+                                )
+                            },
+                            testTag = "slider_corridor_city_compound_turn_gap"
+                        )
+                    }
                 }
-                Text(
-                    text = "Pre-gate NEXT pill lookahead (> 750 ft gate) and max step gap for compound THEN turns on surface streets",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-                SliderSettingRow(
-                    title = "City Turn Pre-Gate Lookahead",
-                    value = settings.clampedCityPreGateLookaheadMiles,
-                    valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_CITY_PRE_GATE_LOOKAHEAD_MILES,
-                    steps = 12,
-                    valueFormatter = {
-                        String.format(
-                            Locale.US,
-                            "%.1f mi",
-                            RadarHudSettings.snapCityPreGateLookaheadMiles(it)
-                        )
-                    },
-                    onValueCommitted = {
-                        viewModel.saveSettings(
-                            settings.copy(
-                                cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(it)
-                            )
-                        )
-                    },
-                    testTag = "slider_corridor_city_pre_gate_lookahead"
-                )
-                SliderSettingRow(
-                    title = "City Compound Turn Gap (THEN)",
-                    value = settings.clampedCityCompoundTurnGapMiles,
-                    valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_CITY_COMPOUND_TURN_GAP_MILES,
-                    steps = 8,
-                    valueFormatter = {
-                        val snapped = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
-                        val approxFeet = ((snapped * 5280f) / 50f).roundToInt() * 50
-                        String.format(Locale.US, "%.2f mi (~%d ft)", snapped, approxFeet)
-                    },
-                    onValueCommitted = {
-                        viewModel.saveSettings(
-                            settings.copy(
-                                cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
-                            )
-                        )
-                    },
-                    testTag = "slider_corridor_city_compound_turn_gap"
-                )
             }
         }
     }

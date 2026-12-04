@@ -19,4 +19,5 @@ local.properties
 debug.keystore
 public/assets/aistudio/
 .aistudio/
-
+app/google-services.json
+firebase_applet_config.xml

@@ -30,12 +30,17 @@ class PerformanceTelemetryEngine {
     companion object {
         const val LAUNCH_STANDSTILL_MPH: Double = 2.0
         const val LAUNCH_START_MPH: Double = 3.0
+        const val ACCEL_BRAKE_STANDSTILL_MPH: Double = 1.0
+        const val ACCEL_BRAKE_MAX_OVERSHOOT_SEC: Double = 20.0
+        const val ACCEL_BRAKE_REACCEL_ABORT_MPH: Double = 5.0
         const val MPH_TO_METERS_PER_SEC: Double = 0.44704
         const val METERS_TO_FEET: Double = 3.2808399
         const val MAX_DISTANCE_RUN_METERS: Double = 500.0
         private const val MAX_STANDING_DURATION_SEC: Double = 45.0
         private const val MAX_ROLLING_DURATION_SEC: Double = 35.0
+        private const val MAX_ACCEL_BRAKE_DECEL_SEC: Double = 45.0
         private const val MIN_VALID_SPEED_RUN_SEC: Double = 0.5
+        private const val MIN_VALID_DECEL_RUN_SEC: Double = 0.4
         private const val MIN_VALID_DISTANCE_RUN_SEC: Double = 3.5
         private const val MAX_SAMPLE_GAP_SEC: Double = 3.0
         private const val ROLLING_HYSTERESIS_MPH: Double = 2.0
@@ -48,7 +53,24 @@ class PerformanceTelemetryEngine {
             PerformanceMetricType.entries.filter { it.category == PerformanceBenchmarkCategory.DISTANCE }
         private val ALL_ROLLING_METRICS: List<PerformanceMetricType> =
             PerformanceMetricType.entries.filter { it.category == PerformanceBenchmarkCategory.ROLLING }
+        private val ALL_ACCEL_BRAKE_METRICS: List<PerformanceMetricType> =
+            PerformanceMetricType.entries.filter { it.category == PerformanceBenchmarkCategory.ACCEL_BRAKE }
     }
+
+    private enum class AccelBrakePhase {
+        ACCEL,
+        OVERSHOOT,
+        DECEL
+    }
+
+    private data class AccelBrakeTierState(
+        val phase: AccelBrakePhase,
+        val t0Ms: Long,
+        val t1Ms: Long = 0L,
+        val t2Ms: Long = 0L,
+        val peakSpeedMph: Double = 0.0,
+        val minDecelSpeedMph: Double = 0.0
+    )
 
     private var useMetricUnits: Boolean = false
     private var prevSpeedMph: Double? = null
@@ -61,6 +83,12 @@ class PerformanceTelemetryEngine {
     private var launchDistanceMeters: Double = 0.0
     private var launchPeakSpeedMph: Double = 0.0
     private val recordedLaunchMetrics = mutableSetOf<PerformanceMetricType>()
+
+    // 3-phase Accel-Brake (0–X–0) state machine trackers
+    private var accelBrakeArmed: Boolean = false
+    private var accelBrakeT0Ms: Long = 0L
+    private var accelBrakePeakSpeedMph: Double = 0.0
+    private val accelBrakeTiers = mutableMapOf<PerformanceMetricType, AccelBrakeTierState>()
 
     // Independent rolling / mid-range trackers keyed by active-unit metric
     private val rollingStartTimesMs = mutableMapOf<PerformanceMetricType, Long>()
@@ -199,6 +227,7 @@ class PerformanceTelemetryEngine {
             recentRuns.removeAll { it.metricType == metricType }
             recordedLaunchMetrics.remove(metricType)
             rollingStartTimesMs.remove(metricType)
+            accelBrakeTiers.remove(metricType)
         } else {
             val (normalizedId, _) = PerformanceRunRecord.resolveTag(vehicleId, null)
             perVehicleAllTimeBests[normalizedId]?.remove(metricType)
@@ -305,6 +334,10 @@ class PerformanceTelemetryEngine {
         launchPeakSpeedMph = 0.0
         recordedLaunchMetrics.clear()
         rollingStartTimesMs.clear()
+        accelBrakeArmed = false
+        accelBrakeT0Ms = 0L
+        accelBrakePeakSpeedMph = 0.0
+        accelBrakeTiers.clear()
     }
 
     /**
@@ -339,6 +372,10 @@ class PerformanceTelemetryEngine {
             if (cleanSpeed <= LAUNCH_STANDSTILL_MPH) {
                 launchArmed = true
             }
+            if (cleanSpeed < ACCEL_BRAKE_STANDSTILL_MPH) {
+                accelBrakeArmed = true
+                accelBrakeT0Ms = timestampMs
+            }
             return newRecords to buildSummary()
         }
 
@@ -346,12 +383,28 @@ class PerformanceTelemetryEngine {
         if (dtSec > MAX_SAMPLE_GAP_SEC) {
             resetActiveTrackers()
             if (cleanSpeed <= LAUNCH_STANDSTILL_MPH) launchArmed = true
+            if (cleanSpeed < ACCEL_BRAKE_STANDSTILL_MPH) {
+                accelBrakeArmed = true
+                accelBrakeT0Ms = timestampMs
+            }
             return newRecords to buildSummary()
         }
 
         val avgSpeedMps = ((pSpeed + cleanSpeed) * 0.5) * MPH_TO_METERS_PER_SEC
         val stepMeters = avgSpeedMps * dtSec
         val accelMphPerSec = (cleanSpeed - pSpeed) / dtSec
+
+        // ── 0. 3-Phase Accel-Brake (0–X–0) State Machine (Imperial mph + rounded Metric km/h) ──
+        updateAccelBrakeTrackers(
+            pTime = pTime,
+            pSpeed = pSpeed,
+            timestampMs = timestampMs,
+            cleanSpeed = cleanSpeed,
+            tripSessionId = tripSessionId,
+            resolvedVehicleId = resolvedVehicleId,
+            resolvedVehicleName = resolvedVehicleName,
+            newRecords = newRecords
+        )
 
         // ── 1. Standing Launch & Distance Detection (GPS / vehicle speed threshold crossing) ──
         if (cleanSpeed <= LAUNCH_STANDSTILL_MPH) {
@@ -516,6 +569,206 @@ class PerformanceTelemetryEngine {
         return newRecords to buildSummary()
     }
 
+    /**
+     * Evaluates the 3-phase timing state machine per `0–X–0` target speed:
+     * a) Accel (`0 -> Target`): Records launch timestamp `t0` (`< 1.0 mph`) and upward target
+     *    crossing `t1` (`T_accel = t1 - t0`).
+     * b) Overshoot Exclusion (`Target -> Peak -> Target`): Ignores elapsed time while above
+     *    `Target` after upward crossing; records downward target crossing `t2` as braking passes
+     *    back through `Target`. Auto-aborts if speed stays above `Target` for `> 20s`.
+     * c) Decel (`Target -> 0`): Records standstill timestamp `t3` (`<= 1.0 mph`,
+     *    `T_decel = t3 - t2`) and total run time `T_total = T_accel + T_decel`. Auto-aborts if
+     *    vehicle re-accelerates `> 5 mph` above its minimum deceleration speed before reaching `0`.
+     */
+    private fun updateAccelBrakeTrackers(
+        pTime: Long,
+        pSpeed: Double,
+        timestampMs: Long,
+        cleanSpeed: Double,
+        tripSessionId: String,
+        resolvedVehicleId: String,
+        resolvedVehicleName: String,
+        newRecords: MutableList<PerformanceRunRecord>
+    ) {
+        // 1. Check if we started from standstill (< 1.0 mph) and crossed upward past 1.0 mph
+        if (pSpeed < ACCEL_BRAKE_STANDSTILL_MPH) {
+            accelBrakeArmed = true
+            accelBrakeT0Ms = pTime
+        }
+        if (accelBrakeArmed && pSpeed < ACCEL_BRAKE_STANDSTILL_MPH && cleanSpeed >= ACCEL_BRAKE_STANDSTILL_MPH) {
+            val t0 = interpolateThresholdTimeMs(
+                t0 = pTime,
+                v0 = pSpeed,
+                t1 = timestampMs,
+                v1 = cleanSpeed,
+                target = ACCEL_BRAKE_STANDSTILL_MPH
+            )
+            accelBrakeT0Ms = t0
+            accelBrakeArmed = false
+            accelBrakePeakSpeedMph = cleanSpeed
+            accelBrakeTiers.clear()
+            for (metric in ALL_ACCEL_BRAKE_METRICS) {
+                accelBrakeTiers[metric] = AccelBrakeTierState(
+                    phase = AccelBrakePhase.ACCEL,
+                    t0Ms = t0,
+                    peakSpeedMph = cleanSpeed
+                )
+            }
+        }
+
+        if (cleanSpeed > accelBrakePeakSpeedMph) {
+            accelBrakePeakSpeedMph = cleanSpeed
+        }
+
+        if (accelBrakeTiers.isNotEmpty()) {
+            for (metric in ALL_ACCEL_BRAKE_METRICS) {
+                var state = accelBrakeTiers[metric] ?: continue
+                val target = metric.targetSpeedMph
+                val updatedPeak = maxOf(state.peakSpeedMph, cleanSpeed)
+
+                // Phase a -> b: Upward crossing through Target during ACCEL
+                if (state.phase == AccelBrakePhase.ACCEL) {
+                    val accelElapsedSec = (timestampMs - state.t0Ms) / 1_000.0
+                    if (accelElapsedSec > MAX_STANDING_DURATION_SEC) {
+                        accelBrakeTiers.remove(metric)
+                        continue
+                    }
+                    if (pSpeed < target && cleanSpeed >= target) {
+                        val t1 = interpolateThresholdTimeMs(
+                            t0 = pTime,
+                            v0 = pSpeed,
+                            t1 = timestampMs,
+                            v1 = cleanSpeed,
+                            target = target
+                        )
+                        val accelSec = (t1 - state.t0Ms) / 1_000.0
+                        if (accelSec !in MIN_VALID_SPEED_RUN_SEC..MAX_STANDING_DURATION_SEC) {
+                            accelBrakeTiers.remove(metric)
+                            continue
+                        }
+                        state = state.copy(
+                            phase = AccelBrakePhase.OVERSHOOT,
+                            t1Ms = t1,
+                            peakSpeedMph = updatedPeak
+                        )
+                        accelBrakeTiers[metric] = state
+                    } else if (cleanSpeed <= ACCEL_BRAKE_STANDSTILL_MPH && pSpeed >= ACCEL_BRAKE_STANDSTILL_MPH) {
+                        // Returned to standstill before ever reaching Target
+                        accelBrakeTiers.remove(metric)
+                        continue
+                    } else {
+                        accelBrakeTiers[metric] = state.copy(peakSpeedMph = updatedPeak)
+                    }
+                }
+
+                // Phase b -> c: Overshoot above Target until downward crossing back through Target
+                if (state.phase == AccelBrakePhase.OVERSHOOT) {
+                    if (pSpeed >= target && cleanSpeed <= target) {
+                        val t2 = interpolateDownwardThresholdTimeMs(
+                            t0 = pTime,
+                            v0 = pSpeed,
+                            t1 = timestampMs,
+                            v1 = cleanSpeed,
+                            target = target
+                        )
+                        val overshootSec = (t2 - state.t1Ms) / 1_000.0
+                        if (overshootSec > ACCEL_BRAKE_MAX_OVERSHOOT_SEC) {
+                            accelBrakeTiers.remove(metric)
+                            continue
+                        }
+                        state = state.copy(
+                            phase = AccelBrakePhase.DECEL,
+                            t2Ms = t2,
+                            peakSpeedMph = updatedPeak,
+                            minDecelSpeedMph = minOf(target, cleanSpeed)
+                        )
+                        accelBrakeTiers[metric] = state
+                    } else {
+                        val overshootSec = (timestampMs - state.t1Ms) / 1_000.0
+                        if (overshootSec > ACCEL_BRAKE_MAX_OVERSHOOT_SEC) {
+                            accelBrakeTiers.remove(metric)
+                            continue
+                        }
+                        accelBrakeTiers[metric] = state.copy(peakSpeedMph = updatedPeak)
+                    }
+                }
+
+                // Phase c: Deceleration from Target down to standstill (<= 1.0 mph)
+                if (state.phase == AccelBrakePhase.DECEL) {
+                    val prevMinSpeed = state.minDecelSpeedMph
+                    // Auto-abort if vehicle re-accelerates > 5 mph before reaching 0
+                    if (cleanSpeed - prevMinSpeed > ACCEL_BRAKE_REACCEL_ABORT_MPH) {
+                        accelBrakeTiers.remove(metric)
+                        continue
+                    }
+                    val nextMinSpeed = minOf(prevMinSpeed, cleanSpeed)
+
+                    if (cleanSpeed <= ACCEL_BRAKE_STANDSTILL_MPH) {
+                        val t3 = if (pSpeed > ACCEL_BRAKE_STANDSTILL_MPH) {
+                            maxOf(
+                                state.t2Ms,
+                                interpolateDownwardThresholdTimeMs(
+                                    t0 = pTime,
+                                    v0 = pSpeed,
+                                    t1 = timestampMs,
+                                    v1 = cleanSpeed,
+                                    target = ACCEL_BRAKE_STANDSTILL_MPH
+                                )
+                            )
+                        } else {
+                            maxOf(state.t2Ms, timestampMs)
+                        }
+                        val tAccelSec = (state.t1Ms - state.t0Ms) / 1_000.0
+                        val tDecelSec = (t3 - state.t2Ms) / 1_000.0
+                        val tTotalSec = tAccelSec + tDecelSec
+                        if (tAccelSec >= MIN_VALID_SPEED_RUN_SEC &&
+                            tDecelSec in MIN_VALID_DECEL_RUN_SEC..MAX_ACCEL_BRAKE_DECEL_SEC
+                        ) {
+                            newRecords.add(
+                                emitRecord(
+                                    metricType = metric,
+                                    value = tTotalSec,
+                                    startSpeed = 0.0,
+                                    endSpeed = 0.0,
+                                    peakSpeed = updatedPeak,
+                                    timestampMs = t3,
+                                    tripSessionId = tripSessionId,
+                                    vehicleId = resolvedVehicleId,
+                                    vehicleName = resolvedVehicleName,
+                                    accelSplitSeconds = tAccelSec,
+                                    decelSplitSeconds = tDecelSec
+                                )
+                            )
+                        }
+                        accelBrakeTiers.remove(metric)
+                    } else {
+                        val decelElapsedSec = (timestampMs - state.t2Ms) / 1_000.0
+                        if (decelElapsedSec > MAX_ACCEL_BRAKE_DECEL_SEC) {
+                            accelBrakeTiers.remove(metric)
+                        } else {
+                            accelBrakeTiers[metric] = state.copy(
+                                peakSpeedMph = updatedPeak,
+                                minDecelSpeedMph = nextMinSpeed
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-arm for next 0–X–0 run whenever vehicle is at standstill (< 1.0 mph)
+        if (cleanSpeed < ACCEL_BRAKE_STANDSTILL_MPH) {
+            accelBrakeTiers.clear()
+            accelBrakeArmed = true
+            accelBrakeT0Ms = timestampMs
+            accelBrakePeakSpeedMph = 0.0
+        } else if (cleanSpeed <= ACCEL_BRAKE_STANDSTILL_MPH && accelBrakeTiers.isEmpty()) {
+            accelBrakeArmed = true
+            accelBrakeT0Ms = timestampMs
+            accelBrakePeakSpeedMph = 0.0
+        }
+    }
+
     private fun interpolateThresholdTimeMs(
         t0: Long,
         v0: Double,
@@ -529,6 +782,19 @@ class PerformanceTelemetryEngine {
         return t0 + ((t1 - t0) * frac).toLong()
     }
 
+    private fun interpolateDownwardThresholdTimeMs(
+        t0: Long,
+        v0: Double,
+        t1: Long,
+        v1: Double,
+        target: Double
+    ): Long {
+        val dv = v0 - v1
+        if (dv <= 0.001) return t1
+        val frac = ((v0 - target) / dv).coerceIn(0.0, 1.0)
+        return t0 + ((t1 - t0) * frac).toLong()
+    }
+
     private fun emitRecord(
         metricType: PerformanceMetricType,
         value: Double,
@@ -538,7 +804,9 @@ class PerformanceTelemetryEngine {
         timestampMs: Long,
         tripSessionId: String,
         vehicleId: String,
-        vehicleName: String
+        vehicleName: String,
+        accelSplitSeconds: Double? = null,
+        decelSplitSeconds: Double? = null
     ): PerformanceRunRecord {
         val rec = PerformanceRunRecord(
             id = "perf_${metricType.name}_${UUID.randomUUID()}",
@@ -550,7 +818,9 @@ class PerformanceTelemetryEngine {
             recordedAtMs = timestampMs,
             tripSessionId = tripSessionId,
             vehicleId = vehicleId,
-            vehicleName = vehicleName
+            vehicleName = vehicleName,
+            accelSplitSeconds = accelSplitSeconds,
+            decelSplitSeconds = decelSplitSeconds
         )
         val bestAll = allTimeBests[metricType]
         if (bestAll == null || rec.value < bestAll.value) {
@@ -589,10 +859,18 @@ class PerformanceTelemetryEngine {
     }
 
     private fun buildStatusForUnits(metricUnits: Boolean): String {
+        val activeDecelMetric = accelBrakeTiers.entries
+            .filter { (metric, state) ->
+                metric.matchesUnits(metricUnits) &&
+                    (state.phase == AccelBrakePhase.OVERSHOOT || state.phase == AccelBrakePhase.DECEL)
+            }
+            .maxByOrNull { it.key.targetSpeedMph }
+            ?.key
         val activeRollMetric = rollingStartTimesMs.keys
             .filter { it.matchesUnits(metricUnits) }
             .maxByOrNull { it.targetSpeedMph }
         return when {
+            activeDecelMetric != null -> "Timing ${activeDecelMetric.label} Braking Leg to 0..."
             launchActive -> {
                 val distLabel = if (metricUnits) {
                     "${launchDistanceMeters.roundToInt()} m"
@@ -610,8 +888,8 @@ class PerformanceTelemetryEngine {
             }
             activeRollMetric != null -> "Timing ${activeRollMetric.label} Rolling Pull..."
             isHoldingLastTrip && tripBests.isNotEmpty() -> "Showing Last Trip Results — Resets on Next Trip"
-            metricUnits -> "Ready — Stop for 0–100 / 400 m / 500 m or Roll Mid-Range"
-            else -> "Ready — Stop for 0–60 / 1/4 Mi / 500 m or Roll Mid-Range"
+            metricUnits -> "Ready — Stop for 0–100 / 0–100–0 / 400 m or Roll Mid-Range"
+            else -> "Ready — Stop for 0–60 / 0–60–0 / 1/4 Mi or Roll Mid-Range"
         }
     }
 

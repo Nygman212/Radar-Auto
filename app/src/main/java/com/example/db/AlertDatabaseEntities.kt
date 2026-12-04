@@ -480,17 +480,22 @@ data class PerformanceRunEntity(
             vehicleId = vehicleId,
             vehicleName = vehicleName
         )
+        val isAccelBrake = type.category == com.example.state.PerformanceBenchmarkCategory.ACCEL_BRAKE
+        val accelSplit = if (isAccelBrake && startSpeedMph > 0.0) startSpeedMph else null
+        val decelSplit = if (isAccelBrake && endSpeedMph > 0.0) endSpeedMph else null
         return com.example.state.PerformanceRunRecord(
             id = id,
             metricType = type,
             value = value,
-            startSpeedMph = startSpeedMph,
-            endSpeedMph = endSpeedMph,
+            startSpeedMph = if (isAccelBrake) 0.0 else startSpeedMph,
+            endSpeedMph = if (isAccelBrake) 0.0 else endSpeedMph,
             peakSpeedMph = peakSpeedMph,
             recordedAtMs = recordedAtMs,
             tripSessionId = tripSessionId,
             vehicleId = resolvedId,
-            vehicleName = resolvedName
+            vehicleName = resolvedName,
+            accelSplitSeconds = accelSplit,
+            decelSplitSeconds = decelSplit
         )
     }
 
@@ -500,12 +505,23 @@ data class PerformanceRunEntity(
                 vehicleId = record.vehicleId,
                 vehicleName = record.vehicleName
             )
+            val isAccelBrake = record.metricType.category == com.example.state.PerformanceBenchmarkCategory.ACCEL_BRAKE
+            val persistedStart = if (isAccelBrake) {
+                record.resolvedAccelSplitSeconds ?: record.startSpeedMph
+            } else {
+                record.startSpeedMph
+            }
+            val persistedEnd = if (isAccelBrake) {
+                record.resolvedDecelSplitSeconds ?: record.endSpeedMph
+            } else {
+                record.endSpeedMph
+            }
             return PerformanceRunEntity(
                 id = record.id,
                 metricType = record.metricType.name,
                 value = record.value,
-                startSpeedMph = record.startSpeedMph,
-                endSpeedMph = record.endSpeedMph,
+                startSpeedMph = persistedStart,
+                endSpeedMph = persistedEnd,
                 peakSpeedMph = record.peakSpeedMph,
                 recordedAtMs = record.recordedAtMs,
                 tripSessionId = record.tripSessionId,

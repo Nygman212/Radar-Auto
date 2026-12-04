@@ -92,7 +92,9 @@
     <string name="perf_clear_records">Clear All</string>
     <string name="perf_standing_accel">Standing Acceleration</string>
     <string name="perf_rolling_accel">Rolling / Mid-Range</string>
+    <string name="perf_accel_brake">Accel-Brake (0–X–0)</string>
     <string name="perf_distance_runs">Distance Runs (Time &amp; Trap Speed)</string>
+    <string name="perf_record_owner_avatar_cd">Record holder vehicle: %1$s</string>
     <string name="perf_recent_runs">Recent Runs</string>
     <string name="perf_recent_runs_toggle_cd">Toggle Recent Runs history</string>
     <string name="perf_empty_runs">Stop for standing and distance runs, or roll through mid-range speed thresholds using GPS / radar telemetry.</string>
