@@ -1772,6 +1772,20 @@ enum class PerformanceMetricType(
     }
 
     /**
+     * Clean two-phase launch/stop breakdown subtitle for Accel-Brake (0–X–0) rows
+     * (e.g. `0–100 launch • 100–0 stop` in Metric, `0–60 launch • 60–0 stop` in Imperial).
+     */
+    fun accelBrakePhaseBreakdownLabel(): String = when (this) {
+        ZERO_TO_60_TO_0_MPH,
+        ZERO_TO_80_TO_0_MPH,
+        ZERO_TO_100_TO_0_MPH,
+        ZERO_TO_100_TO_0_KMH,
+        ZERO_TO_130_TO_0_KMH,
+        ZERO_TO_160_TO_0_KMH -> "${accelSplitShortLabel()} launch • ${decelSplitShortLabel()} stop"
+        else -> ""
+    }
+
+    /**
      * All database metricType keys (including migrated legacy names) that map to this benchmark
      * so deleting an individual high score cleanly purges matching rows.
      */
@@ -2043,22 +2057,24 @@ data class PerformanceSummaryState(
         }
 
         val filteredTrip = mutableMapOf<PerformanceMetricType, PerformanceRunRecord>()
-        if (perVehicleTripBests.isNotEmpty()) {
-            for (vehId in allowedIds) {
-                val perVehicleMap = perVehicleTripBests[vehId] ?: continue
-                for ((metric, rec) in perVehicleMap) {
+        if (tripBests.isNotEmpty()) {
+            if (perVehicleTripBests.isNotEmpty()) {
+                for (vehId in allowedIds) {
+                    val perVehicleMap = perVehicleTripBests[vehId] ?: continue
+                    for ((metric, rec) in perVehicleMap) {
+                        val existing = filteredTrip[metric]
+                        if (existing == null || rec.value < existing.value) {
+                            filteredTrip[metric] = rec
+                        }
+                    }
+                }
+            } else {
+                for ((metric, rec) in tripBests) {
+                    if (rec.vehicleId !in allowedIds) continue
                     val existing = filteredTrip[metric]
                     if (existing == null || rec.value < existing.value) {
                         filteredTrip[metric] = rec
                     }
-                }
-            }
-        } else {
-            for ((metric, rec) in tripBests) {
-                if (rec.vehicleId !in allowedIds) continue
-                val existing = filteredTrip[metric]
-                if (existing == null || rec.value < existing.value) {
-                    filteredTrip[metric] = rec
                 }
             }
         }
@@ -2130,6 +2146,8 @@ data class TrackedBogey(
     val detailLabel: String? = null,
     val isInstantOn: Boolean = false,
     val isCorrelatedThreat: Boolean = false,
+    val isPriority: Boolean = false,
+    val isJunked: Boolean = false,
     val lastSeenMs: Long = System.currentTimeMillis()
 ) {
     fun formattedFrequency(): String {
@@ -2165,5 +2183,30 @@ data class AiTriageHealthState(
     val lastSuccessAtMs: Long = 0L
 )
 
+/**
+ * Global AI model overrides persisted independently from DriverModeSilo
+ * (Standard / Enthusiast profile switches never overwrite these fields).
+ */
+data class AiModelOverrides(
+    val aiCopilotModelId: String = DEFAULT_AI_COPILOT_MODEL_ID,
+    val aiTaggingModelId: String = DEFAULT_AI_TAGGING_MODEL_ID
+) {
+    val normalizedCopilotModelId: String
+        get() = normalizeModelId(aiCopilotModelId, DEFAULT_AI_COPILOT_MODEL_ID)
 
+    val normalizedTaggingModelId: String
+        get() = normalizeModelId(aiTaggingModelId, DEFAULT_AI_TAGGING_MODEL_ID)
 
+    fun normalized(): AiModelOverrides = AiModelOverrides(
+        aiCopilotModelId = normalizedCopilotModelId,
+        aiTaggingModelId = normalizedTaggingModelId
+    )
+
+    companion object {
+        const val DEFAULT_AI_COPILOT_MODEL_ID: String = "gemini-3.8-flash"
+        const val DEFAULT_AI_TAGGING_MODEL_ID: String = "gemini-3.5-flash-lite"
+
+        fun normalizeModelId(raw: String?, fallback: String): String =
+            raw?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+    }
+}

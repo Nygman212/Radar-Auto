@@ -276,7 +276,7 @@ fun PerformanceScreen(
                         val targetIds = if (vehicleFilter != null) {
                             setOf(vehicleFilter.vehicleId)
                         } else {
-                            garageVehicleIds
+                            garageVehicleIds + PerformanceRunRecord.UNASSIGNED_VEHICLE_ID
                         }
                         viewModel.clearPerformanceRecords(vehicleIds = targetIds)
                     },

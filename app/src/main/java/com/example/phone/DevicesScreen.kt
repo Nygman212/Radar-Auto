@@ -316,7 +316,7 @@ fun DevicesScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = if (isConnected) "$activeModelName BLE Scanner" else "Radar Detector BLE Scanner",
+                                        text = if (isConnected) "$activeModelName BLE Scanner" else "Radar BLE Scanner",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = colors.textPrimary
                                     )
@@ -360,6 +360,7 @@ fun DevicesScreen(
 
                         // Uniden Model Selector (Auto-Detect, Uniden R4 / R4w, Uniden R8 / R8w, Uniden R9 / R9w)
                         UnidenModelSelectorSection(
+                            isConnected = isConnected,
                             isAutoDetect = isAutoDetect,
                             selectedModel = settings.unidenDetectorModel,
                             activeCapabilities = detectorCapabilities,
@@ -400,16 +401,18 @@ fun DevicesScreen(
                                 val muteBtnTarget = if (isConnected) activeShortName else "Radar"
                                 Text(if (r8Muted) "Unmute $muteBtnTarget" else "Mute $muteBtnTarget")
                             }
-                            OutlinedButton(
-                                onClick = { viewModel.sendUserMarkR8() },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("r8_user_mark_button")
-                            ) {
-                                Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("User Mark")
+                            if (detectorCapabilities.supportsUserMark) {
+                                OutlinedButton(
+                                    onClick = { viewModel.sendUserMarkR8() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("r8_user_mark_button")
+                                ) {
+                                    Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("User Mark")
+                                }
                             }
                         }
                         if (diagnosticsUnlocked) {
@@ -1260,11 +1263,19 @@ private fun BleRawPacketConsoleSlot(viewModel: RadarHudViewModel) {
     val bleHexPackets by viewModel.bleHexPackets.collectAsStateWithLifecycle()
     val bleHexPaused by viewModel.bleHexPaused.collectAsStateWithLifecycle()
     val bleTotalPacketsCaptured by viewModel.bleTotalPacketsCaptured.collectAsStateWithLifecycle()
+    val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val connectedModelName = if (unidenState is UnidenConnectionState.Connected) {
+        detectorCapabilities.modelName.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
 
     BleRawPacketConsoleCard(
         entries = bleHexPackets,
         totalCaptured = bleTotalPacketsCaptured,
         isPaused = bleHexPaused,
+        connectedModelName = connectedModelName,
         onTogglePause = { viewModel.toggleBleHexPause() },
         onClear = { viewModel.clearBleHexPackets() },
         onExportText = { viewModel.exportBleHexReport() }
@@ -1300,6 +1311,7 @@ private fun RssiBarsIndicator(rssiDbm: Int) {
 
 @Composable
 private fun UnidenModelSelectorSection(
+    isConnected: Boolean,
     isAutoDetect: Boolean,
     selectedModel: UnidenDetectorModel,
     activeCapabilities: com.example.state.DetectorCapabilities,
@@ -1307,8 +1319,13 @@ private fun UnidenModelSelectorSection(
     onSelectModel: (UnidenDetectorModel) -> Unit
 ) {
     val colors = RadarTheme.colors
+    val profileDisplayName = when {
+        isConnected -> activeCapabilities.modelName.ifBlank { "Radar" }
+        isAutoDetect -> "Auto-Detect"
+        else -> selectedModel.displayName
+    }
     val capabilityCaption = buildString {
-        append(activeCapabilities.modelName)
+        append(profileDisplayName)
         append(" • ")
         append(if (activeCapabilities.supportsArrows) "3-Way Arrows" else "Omni 360° Lockouts")
         if (activeCapabilities.supportsDetectorGps) {
@@ -1336,10 +1353,16 @@ private fun UnidenModelSelectorSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Uniden Model Profile",
+                    text = "Radar Model Profile",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 )
                 Text(
                     text = capabilityCaption,
@@ -1347,6 +1370,7 @@ private fun UnidenModelSelectorSection(
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.accent,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }

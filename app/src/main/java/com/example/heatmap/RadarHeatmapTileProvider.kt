@@ -121,7 +121,7 @@ class RadarHeatmapTileProvider(
 
     init {
         initialEncounters.forEach { enc ->
-            if (!enc.isBsmFlagged && !enc.isMovingFollowSource) {
+            if (!enc.isJunked && !enc.isBsmFlagged && !enc.isMovingFollowSource) {
                 historicalEncounters[enc.id] = enc
             }
         }
@@ -415,7 +415,7 @@ class RadarHeatmapTileProvider(
          * so dwelling at a traffic light never inflates heatmap intensity over a fast drive-by.
          */
         internal fun sessionWeightFor(enc: AlertEncounter): Float {
-            if (enc.isBsmFlagged || enc.isMovingFollowSource) return 0f
+            if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) return 0f
             val bandBase = when (enc.band) {
                 com.example.state.RadarBand.LASER -> 1.25f
                 com.example.state.RadarBand.KA -> 1.15f
@@ -435,7 +435,7 @@ class RadarHeatmapTileProvider(
             for (i in encounters.indices) {
                 val enc = encounters[i]
                 if (!seenIds.add(enc.id)) continue
-                if (enc.isBsmFlagged || enc.isMovingFollowSource) continue
+                if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) continue
                 if (!enc.lat.isFinite() || !enc.lng.isFinite() ||
                     enc.lat !in -90.0..90.0 || enc.lng !in -180.0..180.0
                 ) {
@@ -489,7 +489,9 @@ class RadarHeatmapTileProvider(
             historicalEncounters.clear()
             for (i in updated.indices) {
                 val enc = updated[i]
-                historicalEncounters[enc.id] = enc
+                if (!enc.isJunked && !enc.isBsmFlagged && !enc.isMovingFollowSource) {
+                    historicalEncounters[enc.id] = enc
+                }
                 liveAppendedEncounters.remove(enc.id)
             }
             val merged = buildMergedEncountersLocked()
@@ -518,7 +520,7 @@ class RadarHeatmapTileProvider(
             var anyAdded = false
             for (i in live.indices) {
                 val enc = live[i]
-                if (enc.isBsmFlagged || enc.isMovingFollowSource) continue
+                if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) continue
                 if (!enc.lat.isFinite() || !enc.lng.isFinite() ||
                     enc.lat !in -90.0..90.0 || enc.lng !in -180.0..180.0
                 ) {

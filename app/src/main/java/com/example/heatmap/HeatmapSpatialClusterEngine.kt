@@ -4,6 +4,7 @@ import com.example.db.AlertSource
 import com.example.db.AutoMuteZoneEntity
 import com.example.sabre.AheadFilter
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.HeatmapTimeWindow
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
@@ -40,7 +41,7 @@ object HeatmapSpatialClusterEngine {
         val safeWeakThreshold = weakSignalThresholdTen.coerceIn(1, 4)
 
         return encounters.filter { enc ->
-            if (enc.isBsmFlagged || enc.isMovingFollowSource) return@filter false
+            if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) return@filter false
             if (enc.peakStrengthTen <= safeWeakThreshold) return@filter false
             if (enc.band !in visibleBands) return@filter false
             val ts = enc.endedAtMs.takeIf { it > 0L } ?: enc.startedAtMs
@@ -59,9 +60,10 @@ object HeatmapSpatialClusterEngine {
         zones: List<AutoMuteZoneEntity>,
         radiusMeters: Double = AutoMuteIntelligenceEngine.DEFAULT_RADAR_GROUP_RADIUS_METERS
     ): List<HeatmapSpatialCluster> {
-        if (encounters.isEmpty()) return emptyList()
+        val cleanEncounters = encounters.filterNot { it.isJunked }
+        if (cleanEncounters.isEmpty()) return emptyList()
         val activeRadarZones = zones.filter { it.enabled && it.source == AlertSource.RADAR.name }
-        val sorted = encounters.sortedByDescending { it.endedAtMs }
+        val sorted = cleanEncounters.sortedByDescending { it.endedAtMs }
         val consumed = BooleanArray(sorted.size)
         val out = ArrayList<HeatmapSpatialCluster>()
         val reusableCal = Calendar.getInstance()
@@ -90,15 +92,17 @@ object HeatmapSpatialClusterEngine {
                 }
             }
 
-            // Partition cluster members into distinct (Band, FrequencyBucket ±0.015 GHz) signatures
+            // Partition cluster members into distinct (Band, FrequencyBucket ±5 MHz) signatures
             val signatureBuckets = ArrayList<MutableList<AlertEncounter>>()
             for (member in clusterMembers) {
+                val memberMhz = member.frequencyMhz ?: Bogey.normalizeGhzToMhz(member.frequencyGhz)
                 val existingBucket = signatureBuckets.firstOrNull { bucket ->
                     val rep = bucket.first()
+                    val repMhz = rep.frequencyMhz ?: Bogey.normalizeGhzToMhz(rep.frequencyGhz)
                     rep.band == member.band && (
-                        (rep.frequencyGhz == null && member.frequencyGhz == null) ||
-                            (rep.frequencyGhz != null && member.frequencyGhz != null &&
-                                RadarSignalIntelligence.frequenciesMatch(rep.frequencyGhz, member.frequencyGhz, 0.015))
+                        (repMhz == null && memberMhz == null) ||
+                            (repMhz != null && memberMhz != null &&
+                                RadarSignalIntelligence.frequenciesMatchMhz(repMhz, memberMhz, 5))
                         )
                 }
                 if (existingBucket != null) {
@@ -123,9 +127,9 @@ object HeatmapSpatialClusterEngine {
 
             val signatures = signatureBuckets.mapIndexed { idx, members ->
                 val band = members.first().band
-                val freqs = members.mapNotNull { it.frequencyGhz }
-                val avgFreq = if (freqs.isNotEmpty()) {
-                    ((freqs.average()) * 1000.0).roundToInt() / 1000.0
+                val freqsMhz = members.mapNotNull { it.frequencyMhz ?: Bogey.normalizeGhzToMhz(it.frequencyGhz) }
+                val avgFreq = if (freqsMhz.isNotEmpty()) {
+                    Bogey.mhzToGhz(freqsMhz.average().roundToInt())
                 } else {
                     null
                 }
@@ -224,7 +228,7 @@ object HeatmapSpatialClusterEngine {
             } else {
                 AutoMuteIntelligenceEngine.filterUnmutedRadarEncounters(radarEncounters, zones)
             }
-            val activeRadar = baseRadar.filter { it.band in visibleBands }
+            val activeRadar = baseRadar.filter { !it.isJunked && it.band in visibleBands }
             groups.addAll(groupRadarEncounters(activeRadar, radarRadiusMeters))
         }
 
@@ -266,6 +270,7 @@ object HeatmapSpatialClusterEngine {
             val members = ArrayList<AlertEncounter>(4)
             members.add(seed)
 
+            val seedMhz = seed.frequencyMhz ?: Bogey.normalizeGhzToMhz(seed.frequencyGhz)
             for (j in (i + 1) until sorted.size) {
                 if (consumed[j]) continue
                 val cand = sorted[j]
@@ -273,8 +278,9 @@ object HeatmapSpatialClusterEngine {
                 val rawDLng = abs(cand.lng - seed.lng)
                 val wrappedDLng = min(rawDLng, 360.0 - rawDLng)
                 if (abs(cand.lat - seed.lat) > maxLatDeltaDeg || wrappedDLng > maxLngDeltaDeg) continue
-                if (seed.frequencyGhz != null && cand.frequencyGhz != null &&
-                    !RadarSignalIntelligence.frequenciesMatch(seed.frequencyGhz, cand.frequencyGhz, 0.025)
+                val candMhz = cand.frequencyMhz ?: Bogey.normalizeGhzToMhz(cand.frequencyGhz)
+                if (seedMhz != null && candMhz != null &&
+                    !RadarSignalIntelligence.frequenciesMatchMhz(seedMhz, candMhz, 5)
                 ) {
                     continue
                 }
@@ -292,7 +298,7 @@ object HeatmapSpatialClusterEngine {
             var lastMs = 0L
             var roadName = ""
             var aiNote: String? = null
-            val freqBuckets = HashMap<Double, Int>()
+            val freqBucketsMhz = HashMap<Int, Int>()
 
             for (m in members) {
                 sumLat += m.lat
@@ -303,14 +309,14 @@ object HeatmapSpatialClusterEngine {
                 if (m.endedAtMs > lastMs) lastMs = m.endedAtMs
                 if (roadName.isEmpty() && m.roadName.isNotBlank()) roadName = m.roadName
                 if (aiNote == null && !m.aiExplanation.isNullOrBlank()) aiNote = m.aiExplanation
-                m.frequencyGhz?.let { f ->
-                    val bucket = (f * 100.0).roundToInt() / 100.0
-                    freqBuckets[bucket] = (freqBuckets[bucket] ?: 0) + 1
+                (m.frequencyMhz ?: Bogey.normalizeGhzToMhz(m.frequencyGhz))?.let { mhz ->
+                    val bucketMhz = ((mhz + 5) / 10) * 10
+                    freqBucketsMhz[bucketMhz] = (freqBucketsMhz[bucketMhz] ?: 0) + 1
                 }
             }
 
             val inv = 1.0 / members.size.toDouble()
-            val dominantFreq = freqBuckets.maxByOrNull { it.value }?.key ?: seed.frequencyGhz
+            val dominantFreq = freqBucketsMhz.maxByOrNull { it.value }?.key?.let { Bogey.mhzToGhz(it) } ?: seed.frequencyGhz
             val protectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(seed.band)
             out.add(
                 HeatmapAlertGroup(

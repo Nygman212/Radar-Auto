@@ -117,23 +117,26 @@ internal fun ActiveBandBogeyTelemetryCard(
     val shortName = detectorCapabilities.shortName.ifBlank { "DET" }
 
     val prioritySortedBogeys = remember(trackedBogeys, normalizedBogeys, supportsArrows) {
-        val sorted = RadarBandMeterRenderer.sortBogeysByPriority(trackedBogeys)
-        sorted.map { bogey ->
+        val cleanTracked = trackedBogeys.filterNot { it.isJunked }
+        val cleanNormalized = normalizedBogeys.filterNot { it.isJunked }
+        val enriched = cleanTracked.map { bogey ->
             val bogeyMhz = Bogey.normalizeGhzToMhz(bogey.frequencyGhz)
-            val matchingNorm = normalizedBogeys.firstOrNull { norm ->
+            val matchingNorm = cleanNormalized.firstOrNull { norm ->
                 norm.band == bogey.band && (
                     norm.id == bogey.key ||
                         (norm.frequencyMhz != null && bogeyMhz != null &&
-                            kotlin.math.abs(norm.frequencyMhz - bogeyMhz) <= 2)
+                            kotlin.math.abs(norm.frequencyMhz - bogeyMhz) <= 5)
                     )
             }
             val normalizedFreqGhz = matchingNorm?.frequencyMhz?.let { Bogey.mhzToGhz(it) } ?: bogey.frequencyGhz
             val effectiveDir = if (supportsArrows) bogey.direction else RadarDirection.UNKNOWN
             bogey.copy(
                 frequencyGhz = normalizedFreqGhz,
-                direction = effectiveDir
+                direction = effectiveDir,
+                isPriority = matchingNorm?.isPriority ?: bogey.isPriority
             )
         }
+        RadarBandMeterRenderer.sortBogeysByPriority(enriched)
     }
 
     val hasLiveThreat = prioritySortedBogeys.any { it.status == BogeyTelemetryStatus.LIVE_THREAT }
@@ -218,13 +221,13 @@ internal fun ActiveBandBogeyTelemetryCard(
                             is UnidenConnectionState.Connected ->
                                 "$modelName • ${if (isMuted) "Muted" else "Armed"}"
                             is UnidenConnectionState.Connecting ->
-                                "$modelName • Connecting…"
+                                "Radar Detector • Connecting…"
                             is UnidenConnectionState.PairingRequired ->
-                                "$modelName • Pairing Required"
+                                "Radar Detector • Pairing Required"
                             is UnidenConnectionState.Scanning ->
-                                "$modelName • Scanning…"
+                                "Radar Detector • Scanning…"
                             is UnidenConnectionState.Error ->
-                                "$modelName • ${connectionState.message}"
+                                "Radar Detector • ${connectionState.message}"
                             UnidenConnectionState.Disconnected ->
                                 if (detectorSessionMode == DetectorSessionMode.STANDALONE_GPS) {
                                     "No Detector • GPS Only"
@@ -277,30 +280,32 @@ internal fun ActiveBandBogeyTelemetryCard(
                     UnidenSensitivityMode.CITY -> UnidenSensitivityMode.AUTO
                     UnidenSensitivityMode.ADVANCED -> UnidenSensitivityMode.AUTO
                 }
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = tc.accentContainer,
-                    border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.55f)),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onCycleR8Mode(nextMode) }
-                        .testTag("r8_sensitivity_mode_chip")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                if (detectorCapabilities.adapterType == com.example.state.AdapterType.UNIDEN) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = tc.accentContainer,
+                        border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onCycleR8Mode(nextMode) }
+                            .testTag("r8_sensitivity_mode_chip")
                     ) {
-                        Text(
-                            text = "${if (isConnected) shortName else "RADAR"} ${automationState.activeMode.shortCode}",
-                            fontFamily = MonoFontFamily,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = tc.onAccentContainer,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "${if (isConnected) shortName else "RADAR"} ${automationState.activeMode.shortCode}",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = tc.onAccentContainer,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
 

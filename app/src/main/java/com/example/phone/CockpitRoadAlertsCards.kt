@@ -76,6 +76,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatUiState
@@ -83,12 +84,14 @@ import com.example.state.ActiveTripTelemetry
 import com.example.state.CrowdVoteType
 import com.example.state.FilterMode
 import com.example.state.HeatMapCluster
+import com.example.state.RadarAppState
 import com.example.state.RadarDirection
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.ThreatSummaryStatus
 import com.example.state.TripSummary
+import com.example.state.UnidenConnectionState
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
@@ -103,7 +106,8 @@ internal fun RouteAndTripCombinedCard(
     latestSavedTrip: TripSummary?,
     onOpenRoute: () -> Unit,
     onStopGuidance: () -> Unit,
-    onSaveTrip: () -> Unit
+    onSaveTrip: () -> Unit,
+    detectorShortName: String = "Radar"
 ) {
     val tc = RadarTheme.colors
     Card(
@@ -244,7 +248,7 @@ internal fun RouteAndTripCombinedCard(
                 TripStatColumn(
                     label = "ALERTS",
                     value = "${trip.totalAlerts}",
-                    subValue = "${trip.radarAlertsCount} R8",
+                    subValue = "${trip.radarAlertsCount} $detectorShortName",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -360,6 +364,24 @@ internal fun AiIntelligenceHubCard(
 ) {
     val tc = RadarTheme.colors
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val activeCapabilities by RadarAppState.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val unidenState by RadarAppState.unidenConnectionState.collectAsStateWithLifecycle()
+    val isDetectorConnected = unidenState is UnidenConnectionState.Connected
+    val detectorShortLabel = if (isDetectorConnected) {
+        activeCapabilities.shortName.ifBlank { "DET" }
+    } else {
+        "Threat"
+    }
+    val detectorTelemetryShort = if (isDetectorConnected) {
+        activeCapabilities.shortName.ifBlank { "DET" }
+    } else {
+        "detector"
+    }
+    val detectorFullLabel = if (isDetectorConnected) {
+        activeCapabilities.modelName.ifBlank { "radar detector" }
+    } else {
+        "radar detector"
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -399,7 +421,7 @@ internal fun AiIntelligenceHubCard(
                 }
                 Spacer(modifier = Modifier.width(8.dp))
 
-                // Segmented switcher between R8 Threat Triage and Full Drive Brief
+                // Segmented switcher between Detector Threat Triage and Full Drive Brief
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
@@ -409,7 +431,7 @@ internal fun AiIntelligenceHubCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     SegmentTabPill(
-                        text = "R8 Triage",
+                        text = "$detectorShortLabel Triage",
                         selected = selectedTab == 0,
                         accent = tc.warningAccent,
                         onClick = { selectedTab = 0 }
@@ -427,12 +449,15 @@ internal fun AiIntelligenceHubCard(
                 R8ThreatSection(
                     recentAlertsCount = recentAlertsCount,
                     status = threatStatus,
+                    detectorShortLabel = detectorTelemetryShort,
+                    detectorFullLabel = detectorFullLabel,
                     onSummarizeAndSpeak = onSummarizeR8,
                     onSpeakAgain = onSpeak
                 )
             } else {
                 DriveBriefSection(
                     state = briefState,
+                    detectorFullLabel = detectorFullLabel,
                     onGenerateBrief = onGenerateBrief,
                     onSpeakBrief = onSpeak
                 )
@@ -472,6 +497,8 @@ private fun SegmentTabPill(
 private fun R8ThreatSection(
     recentAlertsCount: Int,
     status: ThreatSummaryStatus,
+    detectorShortLabel: String,
+    detectorFullLabel: String,
     onSummarizeAndSpeak: () -> Unit,
     onSpeakAgain: (String) -> Unit
 ) {
@@ -479,8 +506,8 @@ private fun R8ThreatSection(
     val isAnalyzing = status is ThreatSummaryStatus.Analyzing
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-            text = if (recentAlertsCount == 0) "No recent R8 hits buffered"
-            else "$recentAlertsCount recent R8 telemetry event(s)",
+            text = if (recentAlertsCount == 0) "No recent $detectorShortLabel hits buffered"
+            else "$recentAlertsCount recent $detectorShortLabel telemetry event(s)",
             style = MaterialTheme.typography.labelSmall,
             color = tc.textSecondary,
             maxLines = 1,
@@ -516,7 +543,7 @@ private fun R8ThreatSection(
         when (status) {
             ThreatSummaryStatus.Idle -> {
                 Text(
-                    text = "Evaluates recent Uniden R8 band, frequency, direction, and signal strength telemetry and reads the threat level via TTS.",
+                    text = "Evaluates recent $detectorFullLabel band, frequency, direction, and signal strength telemetry and reads the threat level via TTS.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tc.textSecondary
                 )
@@ -528,7 +555,7 @@ private fun R8ThreatSection(
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = tc.warningAccent)
                     Text(
-                        text = "Analyzing ${status.alertsCount} recent R8 telemetry event(s)...",
+                        text = "Analyzing ${status.alertsCount} recent $detectorShortLabel telemetry event(s)...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = tc.textSecondary
                     )
@@ -601,6 +628,7 @@ private fun R8ThreatSection(
 @Composable
 private fun DriveBriefSection(
     state: AiBriefUiState,
+    detectorFullLabel: String,
     onGenerateBrief: () -> Unit,
     onSpeakBrief: (String) -> Unit
 ) {
@@ -644,7 +672,7 @@ private fun DriveBriefSection(
         when (state) {
             AiBriefUiState.Idle -> {
                 Text(
-                    text = "Synthesizes active Uniden R8 hits, ahead-on-my-road alerts, and active route status into a concise driver briefing.",
+                    text = "Synthesizes active $detectorFullLabel hits, ahead-on-my-road alerts, and active route status into a concise driver briefing.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tc.textSecondary
                 )

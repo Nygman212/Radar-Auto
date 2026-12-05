@@ -153,11 +153,15 @@ class PerformanceTelemetryEngine {
 
         // Restore the last completed/recorded trip's bests across app restarts
         // and hold them visible until a new trip is initiated.
-        val resolvedSessionId = lastTripSessionId?.takeIf { it.isNotBlank() }
-            ?: sorted.firstOrNull { it.tripSessionId.isNotBlank() }?.tripSessionId
+        val resolvedSessionId = if (holdAsLastTrip) {
+            lastTripSessionId?.takeIf { it.isNotBlank() }
+                ?: sorted.firstOrNull { it.tripSessionId.isNotBlank() }?.tripSessionId
+        } else {
+            null
+        }
+        tripBests.clear()
+        perVehicleTripBests.clear()
         if (holdAsLastTrip && !resolvedSessionId.isNullOrBlank()) {
-            tripBests.clear()
-            perVehicleTripBests.clear()
             for (run in sorted) {
                 if (run.tripSessionId == resolvedSessionId) {
                     val existing = tripBests[run.metricType]
@@ -174,6 +178,10 @@ class PerformanceTelemetryEngine {
             currentTripSessionId = resolvedSessionId
             isHoldingLastTrip = tripBests.isNotEmpty()
             pendingResetOnNextTrip = tripBests.isNotEmpty()
+        } else {
+            currentTripSessionId = ""
+            isHoldingLastTrip = false
+            pendingResetOnNextTrip = false
         }
     }
 

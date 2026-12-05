@@ -79,7 +79,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w900dp-h960dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w900dp-h960dp-xhdpi")
 class Phase75IntegratedVerificationTest {
 
     @get:Rule
@@ -521,12 +521,12 @@ class Phase75IntegratedVerificationTest {
         // Stage 0: Daytime DiagnosticsContent renders cleanly
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Diagnostics").assertIsDisplayed()
-        composeRule.onNodeWithText("Uniden R8 BLE Hex & SABRE v1.2 IPC Trace").assertIsDisplayed()
+        composeRule.onNodeWithText("Radar BLE Hex & SABRE v1.2 IPC Trace").assertIsDisplayed()
 
         // Stage 1: Daytime BleRawPacketConsoleCard in DevicesScreen
         composeRule.runOnUiThread { stage = 1 }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Uniden R8 Raw BLE Hex Log").assertIsDisplayed()
+        composeRule.onNodeWithText("Radar Raw BLE Hex Log").assertIsDisplayed()
 
         // Stage 2: Cockpit Daytime: Ahead on My Road, NO DETECTOR, single-line ENFORCEMENT RISK, synchronized alert distance
         composeRule.runOnUiThread { stage = 2 }
@@ -558,13 +558,13 @@ class Phase75IntegratedVerificationTest {
     @Test
     fun item5_versionBump52_andCrossPhaseRegressionGuard() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("53.0", BuildConfig.VERSION_NAME)
+        assertEquals(56, BuildConfig.VERSION_CODE)
+        assertEquals("56.0", BuildConfig.VERSION_NAME)
 
-        // AboutScreen & Diagnostics Full System Snapshot reflect 53.0 dynamically
+        // AboutScreen & Diagnostics Full System Snapshot reflect 56.0 dynamically
         val snapshotReport = buildDiagnosticsSystemSnapshot(context = appContext).formatFullSystemSnapshotReport()
-        assertTrue(snapshotReport.contains("53.0"))
-        assertTrue(snapshotReport.contains("Build 53"))
+        assertTrue(snapshotReport.contains("56.0"))
+        assertTrue(snapshotReport.contains("Build 56"))
 
         var stage by mutableIntStateOf(0)
         composeRule.setContent {
@@ -579,7 +579,7 @@ class Phase75IntegratedVerificationTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("v53.0 (Build 53) • Phase 6").assertIsDisplayed()
+        composeRule.onNodeWithText("v56.0 (Build 56) • Phase 6").assertIsDisplayed()
 
         // NavigateScreen composes cleanly
         composeRule.runOnUiThread { stage = 1 }

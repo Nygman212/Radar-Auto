@@ -2,6 +2,7 @@ package com.example.service
 
 import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.DetectorSessionMode
 import com.example.state.EnforcementRiskState
@@ -954,17 +955,21 @@ internal object SelfModeCorridorFixtures {
         headingDeg: Double,
         effectiveMuted: Boolean,
         cycleStartedAtMs: Long,
-        nowMs: Long
+        nowMs: Long,
+        detectorProfile: LoopDetectorProfile = LoopDetectorProfile.R8
     ): LoopThreatWindowResult {
         var activeRadar: UnidenAlert? = null
         var wazeAlerts: List<RoadAlert> = emptyList()
         var hotspotAlert: UpcomingHotspotAlert? = null
         var activePreset = ReplayBogeyPreset.CLEAR_0
+        val isStandaloneGps = detectorProfile == LoopDetectorProfile.STANDALONE_GPS
+        val supportsArrows = detectorProfile.unidenModel?.capabilities?.supportsArrows ?: false
 
         when (sec) {
-            // 1) 0:00–0:25 (0..24s): Clean cruise & primary turn countdown with Clear radar (R8 alert card hidden)
+            // 1) 0:00–0:25 (0..24s): Clean cruise & primary turn countdown with Clear radar (alert card hidden)
             in 0..24 -> {
-                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(
                         score = 18,
@@ -975,9 +980,10 @@ internal object SelfModeCorridorFixtures {
                 )
             }
 
-            // 2) 0:25–0:45 (25..44s): Hotspot Countdown Solo (850 ft -> 0 ft) with NO active R8 bogey
+            // 2) 0:25–0:45 (25..44s): Hotspot Countdown Solo (850 ft -> 0 ft) with NO active bogey
             in 25..44 -> {
-                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 val frac = ((sec - 25) / 19.0).coerceIn(0.0, 1.0)
                 val countdownFeet = (850.0 * (1.0 - frac)).coerceAtLeast(0.0)
                 val distMeters = countdownFeet * FEET_TO_METERS
@@ -1050,122 +1056,205 @@ internal object SelfModeCorridorFixtures {
                 )
             }
 
-            // 4) 1:10–1:30 (70..89s): Overspeed (62 mph in 50 mph zone) + High Risk (RISK >= 70) + 1-Bogey R8 Ka Front (34.712 GHz)
+            // 4) 1:10–1:30 (70..89s): Overspeed (62 mph in 50 mph zone) + High Risk (RISK >= 70) + 1-Bogey Ka (34.712 GHz)
             in 70..89 -> {
-                activePreset = ReplayBogeyPreset.SINGLE_R8
                 RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 60_000L, ttlMs = 0L)
                 RadarAppState.updateSabreAlerts(emptyList(), emptyList(), FilterMode.ROUTE_CORRIDOR)
                 RadarAppState.updateActiveHotspotAlert(null)
 
-                val singleKa = UnidenAlert(
-                    id = "loop_r8_single_ka_34712",
-                    band = RadarBand.KA,
-                    frequencyGhz = 34.712,
-                    signalBars = 6,
-                    maxBars = 8,
-                    direction = RadarDirection.FRONT,
-                    isMuted = effectiveMuted,
-                    timestampMs = nowMs
-                )
-                activeRadar = singleKa
-                RadarAppState.updateActiveRadarAlert(singleKa)
-                RadarAppState.upsertTrackedBogey(
-                    TrackedBogey(
-                        key = "KA_34.712_FRONT",
-                        alertId = singleKa.id,
-                        band = RadarBand.KA,
-                        frequencyGhz = 34.712,
-                        direction = RadarDirection.FRONT,
-                        signalBars = 6,
-                        maxBars = 8,
-                        status = BogeyTelemetryStatus.LIVE_THREAT,
-                        detailLabel = "Single Front",
-                        lastSeenMs = nowMs
-                    ),
-                    nowMs = nowMs,
-                    ttlMs = 30_000L
-                )
-                RadarAppState.updateRfIntelligence(bogeys = 1, instantOn = false, suppressionReason = null)
-                RadarAppState.updateEnforcementRisk(
-                    EnforcementRiskState(
-                        score = 78,
-                        tier = RiskTier.CRITICAL,
-                        factors = listOf("Ka 34.712 GHz Front", "Overspeed 62/50 mph"),
-                        radarPoints = 52,
-                        heatmapPoints = 26,
-                        updatedAtMs = nowMs
+                if (isStandaloneGps) {
+                    activePreset = ReplayBogeyPreset.DISCONNECTED_NO_R8
+                    SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = true)
+                    RadarAppState.updateActiveNormalizedBogeys(emptyList())
+                    RadarAppState.updateEnforcementRisk(
+                        EnforcementRiskState(
+                            score = 42,
+                            tier = RiskTier.MODERATE,
+                            factors = listOf("Standalone GPS • Overspeed 62/50 mph"),
+                            heatmapPoints = 26,
+                            updatedAtMs = nowMs
+                        )
                     )
-                )
+                } else {
+                    activePreset = if (supportsArrows) ReplayBogeyPreset.SINGLE_R8 else ReplayBogeyPreset.R4_OMNI
+                    val normalizedBogeys = SelfModeLoopScheduler.feedEphemeralLoopAlertFrame(
+                        profile = detectorProfile,
+                        bandByte = 0x03,
+                        signalBars = 6,
+                        directionByte = 0x01,
+                        isMuted = effectiveMuted,
+                        frequencyMhz = 34_712
+                    )
+                    RadarAppState.updateActiveNormalizedBogeys(normalizedBogeys)
+                    val primary = normalizedBogeys.firstOrNull()
+                    val singleDir = primary?.direction ?: if (supportsArrows) RadarDirection.FRONT else RadarDirection.UNKNOWN
+                    val freqGhz = (primary?.frequencyMhz ?: 34_712) / 1000.0
+                    val singleKa = UnidenAlert(
+                        id = "loop_r8_single_ka_34712",
+                        band = RadarBand.KA,
+                        frequencyGhz = freqGhz,
+                        signalBars = primary?.signalStrength ?: 6,
+                        maxBars = 8,
+                        direction = singleDir,
+                        isMuted = effectiveMuted,
+                        timestampMs = nowMs
+                    )
+                    activeRadar = singleKa
+                    RadarAppState.updateActiveRadarAlert(singleKa)
+                    RadarAppState.upsertTrackedBogey(
+                        TrackedBogey(
+                            key = "KA_34.712_${singleDir.name}",
+                            alertId = singleKa.id,
+                            band = RadarBand.KA,
+                            frequencyGhz = freqGhz,
+                            direction = singleDir,
+                            signalBars = singleKa.signalBars,
+                            maxBars = 8,
+                            status = BogeyTelemetryStatus.LIVE_THREAT,
+                            detailLabel = if (supportsArrows) "Single Front" else "Single Omni",
+                            isPriority = primary?.isPriority == true,
+                            lastSeenMs = nowMs
+                        ),
+                        nowMs = nowMs,
+                        ttlMs = 30_000L
+                    )
+                    RadarAppState.updateRfIntelligence(bogeys = 1, instantOn = false, suppressionReason = null)
+                    RadarAppState.updateEnforcementRisk(
+                        EnforcementRiskState(
+                            score = 78,
+                            tier = RiskTier.CRITICAL,
+                            factors = listOf(
+                                if (supportsArrows) "Ka 34.712 GHz Front" else "Ka 34.712 GHz",
+                                "Overspeed 62/50 mph"
+                            ),
+                            radarPoints = 52,
+                            heatmapPoints = 26,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                }
             }
 
-            // 5) 1:30–1:55 (90..114s): Multi-Threat Stress Test (90..109s: 3-Bogey R8 + Hotspot + Waze Heavy Traffic & Police)
+            // 5) 1:30–1:55 (90..114s): Multi-Threat Stress Test (90..109s: 3-Bogey + Hotspot + Waze Heavy Traffic & Police)
             in 90..109 -> {
-                activePreset = ReplayBogeyPreset.MULTI_3_R8
                 RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 60_000L, ttlMs = 0L)
 
-                val primaryKa = UnidenAlert(
-                    id = "loop_r8_multi_ka_34712",
-                    band = RadarBand.KA,
-                    frequencyGhz = 34.712,
-                    signalBars = 7,
-                    maxBars = 8,
-                    direction = RadarDirection.FRONT,
-                    isMuted = effectiveMuted,
-                    timestampMs = nowMs,
-                    isCorrelatedThreat = true
-                )
-                activeRadar = primaryKa
-                RadarAppState.updateActiveRadarAlert(primaryKa)
-                RadarAppState.upsertTrackedBogey(
-                    TrackedBogey(
-                        key = "KA_34.712_FRONT",
-                        alertId = primaryKa.id,
-                        band = RadarBand.KA,
-                        frequencyGhz = 34.712,
-                        direction = RadarDirection.FRONT,
+                if (isStandaloneGps) {
+                    activePreset = ReplayBogeyPreset.DISCONNECTED_NO_R8
+                    RadarAppState.updateActiveRadarAlert(null)
+                    RadarAppState.updateRfIntelligence(bogeys = 0, instantOn = false, suppressionReason = null)
+                    RadarAppState.updateActiveNormalizedBogeys(emptyList())
+                } else {
+                    activePreset = if (supportsArrows) ReplayBogeyPreset.MULTI_3_R8 else ReplayBogeyPreset.R4_OMNI
+                    val normalizedPrimary = SelfModeLoopScheduler.feedEphemeralLoopAlertFrame(
+                        profile = detectorProfile,
+                        bandByte = 0x03,
                         signalBars = 7,
-                        maxBars = 8,
-                        status = BogeyTelemetryStatus.LIVE_THREAT,
-                        detailLabel = "Strong Front",
-                        isCorrelatedThreat = true,
-                        lastSeenMs = nowMs
-                    ),
-                    nowMs = nowMs,
-                    ttlMs = 30_000L
-                )
-                RadarAppState.upsertTrackedBogey(
-                    TrackedBogey(
-                        key = "KA_35.504_SIDE",
-                        alertId = "loop_r8_multi_ka_35504",
+                        directionByte = 0x01,
+                        isMuted = effectiveMuted,
+                        frequencyMhz = 34_712
+                    ).firstOrNull()
+                    val dir1 = normalizedPrimary?.direction ?: if (supportsArrows) RadarDirection.FRONT else RadarDirection.UNKNOWN
+                    val dir2 = if (supportsArrows) RadarDirection.SIDE else RadarDirection.UNKNOWN
+                    val dir3 = if (supportsArrows) RadarDirection.REAR else RadarDirection.UNKNOWN
+                    val freq1Ghz = (normalizedPrimary?.frequencyMhz ?: 34_712) / 1000.0
+                    val bars1 = normalizedPrimary?.signalStrength ?: 7
+
+                    RadarAppState.updateActiveNormalizedBogeys(
+                        listOf(
+                            Bogey(
+                                id = "loop_multi_ka_34712",
+                                band = RadarBand.KA,
+                                frequencyMhz = 34_712,
+                                signalStrength = bars1,
+                                direction = dir1,
+                                isMuted = effectiveMuted,
+                                isPriority = true
+                            ),
+                            Bogey(
+                                id = "loop_multi_ka_35504",
+                                band = RadarBand.KA,
+                                frequencyMhz = 35_504,
+                                signalStrength = 4,
+                                direction = dir2,
+                                isMuted = effectiveMuted
+                            ),
+                            Bogey(
+                                id = "loop_multi_k_24150",
+                                band = RadarBand.K,
+                                frequencyMhz = 24_150,
+                                signalStrength = 2,
+                                direction = dir3,
+                                isMuted = effectiveMuted
+                            )
+                        )
+                    )
+
+                    val primaryKa = UnidenAlert(
+                        id = "loop_r8_multi_ka_34712",
                         band = RadarBand.KA,
-                        frequencyGhz = 35.504,
-                        direction = RadarDirection.SIDE,
-                        signalBars = 4,
+                        frequencyGhz = freq1Ghz,
+                        signalBars = bars1,
                         maxBars = 8,
-                        status = BogeyTelemetryStatus.LIVE_THREAT,
-                        detailLabel = "Medium Side",
-                        lastSeenMs = nowMs
-                    ),
-                    nowMs = nowMs,
-                    ttlMs = 30_000L
-                )
-                RadarAppState.upsertTrackedBogey(
-                    TrackedBogey(
-                        key = "K_24.150_REAR",
-                        alertId = "loop_r8_multi_k_24150",
-                        band = RadarBand.K,
-                        frequencyGhz = 24.150,
-                        direction = RadarDirection.REAR,
-                        signalBars = 2,
-                        maxBars = 8,
-                        status = BogeyTelemetryStatus.LIVE_THREAT,
-                        detailLabel = "Weak Rear",
-                        lastSeenMs = nowMs
-                    ),
-                    nowMs = nowMs,
-                    ttlMs = 30_000L
-                )
-                RadarAppState.updateRfIntelligence(bogeys = 3, instantOn = false, suppressionReason = null)
+                        direction = dir1,
+                        isMuted = effectiveMuted,
+                        timestampMs = nowMs,
+                        isCorrelatedThreat = true
+                    )
+                    activeRadar = primaryKa
+                    RadarAppState.updateActiveRadarAlert(primaryKa)
+                    RadarAppState.upsertTrackedBogey(
+                        TrackedBogey(
+                            key = "KA_34.712_${dir1.name}",
+                            alertId = primaryKa.id,
+                            band = RadarBand.KA,
+                            frequencyGhz = freq1Ghz,
+                            direction = dir1,
+                            signalBars = bars1,
+                            maxBars = 8,
+                            status = BogeyTelemetryStatus.LIVE_THREAT,
+                            detailLabel = if (supportsArrows) "Strong Front" else "Strong",
+                            isCorrelatedThreat = true,
+                            isPriority = true,
+                            lastSeenMs = nowMs
+                        ),
+                        nowMs = nowMs,
+                        ttlMs = 30_000L
+                    )
+                    RadarAppState.upsertTrackedBogey(
+                        TrackedBogey(
+                            key = "KA_35.504_${dir2.name}",
+                            alertId = "loop_r8_multi_ka_35504",
+                            band = RadarBand.KA,
+                            frequencyGhz = 35.504,
+                            direction = dir2,
+                            signalBars = 4,
+                            maxBars = 8,
+                            status = BogeyTelemetryStatus.LIVE_THREAT,
+                            detailLabel = if (supportsArrows) "Medium Side" else "Medium",
+                            lastSeenMs = nowMs
+                        ),
+                        nowMs = nowMs,
+                        ttlMs = 30_000L
+                    )
+                    RadarAppState.upsertTrackedBogey(
+                        TrackedBogey(
+                            key = "K_24.150_${dir3.name}",
+                            alertId = "loop_r8_multi_k_24150",
+                            band = RadarBand.K,
+                            frequencyGhz = 24.150,
+                            direction = dir3,
+                            signalBars = 2,
+                            maxBars = 8,
+                            status = BogeyTelemetryStatus.LIVE_THREAT,
+                            detailLabel = if (supportsArrows) "Weak Rear" else "Weak",
+                            lastSeenMs = nowMs
+                        ),
+                        nowMs = nowMs,
+                        ttlMs = 30_000L
+                    )
+                    RadarAppState.updateRfIntelligence(bogeys = 3, instantOn = false, suppressionReason = null)
+                }
 
                 wazeAlerts = listOf(
                     RoadAlert(
@@ -1235,7 +1324,8 @@ internal object SelfModeCorridorFixtures {
 
             // 1:50–2:30 (110..149s): Return to Clear (card hides) across Brief Reroute, GPS Dropout, and Final Approach
             else -> {
-                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(
                         score = 20,
@@ -1256,7 +1346,7 @@ internal object SelfModeCorridorFixtures {
     }
 
     /**
-     * Publishes scripted Waze and R8 payloads for Segment 3 Moving Free-Drive (`0..44s`).
+     * Publishes scripted Waze and radar payloads for Segment 3 Moving Free-Drive (`0..44s`).
      */
     fun applyLoopFreeDriveThreatWindow(
         clampedSec: Int,
@@ -1266,16 +1356,20 @@ internal object SelfModeCorridorFixtures {
         effectiveMuted: Boolean,
         cycleStartedAtMs: Long,
         nowMs: Long,
-        freeDriveDurationSec: Int
+        freeDriveDurationSec: Int,
+        detectorProfile: LoopDetectorProfile = LoopDetectorProfile.R8
     ): LoopThreatWindowResult {
         var activeRadar: UnidenAlert? = null
         var wazeAlerts: List<RoadAlert> = emptyList()
         var activePreset = ReplayBogeyPreset.CLEAR_0
+        val isStandaloneGps = detectorProfile == LoopDetectorProfile.STANDALONE_GPS
+        val supportsArrows = detectorProfile.unidenModel?.capabilities?.supportsArrows ?: false
 
         when (clampedSec) {
             // 0:00–0:12 (0..11s): Clear Free-Drive baseline
             in 0..11 -> {
-                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(score = 14, tier = RiskTier.LOW, updatedAtMs = nowMs)
                 )
@@ -1286,6 +1380,7 @@ internal object SelfModeCorridorFixtures {
                 RadarAppState.updateActiveRadarAlert(null)
                 RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 60_000L, ttlMs = 0L)
                 RadarAppState.updateRfIntelligence(bogeys = 0, instantOn = false, suppressionReason = null)
+                RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateActiveHotspotAlert(null)
 
                 val markerSample = samplePolylineAtDistance(
@@ -1322,56 +1417,79 @@ internal object SelfModeCorridorFixtures {
                 )
             }
 
-            // 0:24–0:36 (24..35s): Free-Drive Uniden R8 Directional Ka Alert (card appears 24..32s, then clears 33..35s)
+            // 0:24–0:36 (24..35s): Free-Drive Ka Alert via ephemeral adapter (card appears 24..32s, then clears 33..35s)
             in 24..32 -> {
-                activePreset = ReplayBogeyPreset.SINGLE_R8
                 RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 60_000L, ttlMs = 0L)
                 RadarAppState.updateSabreAlerts(emptyList(), emptyList(), FilterMode.CRUISE_CONE)
                 RadarAppState.updateActiveHotspotAlert(null)
 
-                val freeKa = UnidenAlert(
-                    id = "loop_freedrive_r8_ka_34712",
-                    band = RadarBand.KA,
-                    frequencyGhz = 34.712,
-                    signalBars = 6,
-                    maxBars = 8,
-                    direction = RadarDirection.FRONT,
-                    isMuted = effectiveMuted,
-                    timestampMs = nowMs
-                )
-                activeRadar = freeKa
-                RadarAppState.updateActiveRadarAlert(freeKa)
-                RadarAppState.upsertTrackedBogey(
-                    TrackedBogey(
-                        key = "KA_34.712_FRONT",
-                        alertId = freeKa.id,
-                        band = RadarBand.KA,
-                        frequencyGhz = 34.712,
-                        direction = RadarDirection.FRONT,
-                        signalBars = 6,
-                        maxBars = 8,
-                        status = BogeyTelemetryStatus.LIVE_THREAT,
-                        detailLabel = "Free-Drive Front",
-                        lastSeenMs = nowMs
-                    ),
-                    nowMs = nowMs,
-                    ttlMs = 30_000L
-                )
-                RadarAppState.updateRfIntelligence(bogeys = 1, instantOn = false, suppressionReason = null)
-                RadarAppState.updateEnforcementRisk(
-                    EnforcementRiskState(
-                        score = 66,
-                        tier = RiskTier.HIGH,
-                        factors = listOf("Free-Drive Ka 34.712 GHz"),
-                        radarPoints = 66,
-                        updatedAtMs = nowMs
+                if (isStandaloneGps) {
+                    activePreset = ReplayBogeyPreset.DISCONNECTED_NO_R8
+                    SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = true)
+                    RadarAppState.updateActiveNormalizedBogeys(emptyList())
+                    RadarAppState.updateEnforcementRisk(
+                        EnforcementRiskState(score = 16, tier = RiskTier.LOW, updatedAtMs = nowMs)
                     )
-                )
+                } else {
+                    activePreset = if (supportsArrows) ReplayBogeyPreset.SINGLE_R8 else ReplayBogeyPreset.R4_OMNI
+                    val normalized = SelfModeLoopScheduler.feedEphemeralLoopAlertFrame(
+                        profile = detectorProfile,
+                        bandByte = 0x03,
+                        signalBars = 6,
+                        directionByte = 0x01,
+                        isMuted = effectiveMuted,
+                        frequencyMhz = 34_712
+                    )
+                    RadarAppState.updateActiveNormalizedBogeys(normalized)
+                    val primary = normalized.firstOrNull()
+                    val dir = primary?.direction ?: if (supportsArrows) RadarDirection.FRONT else RadarDirection.UNKNOWN
+                    val freqGhz = (primary?.frequencyMhz ?: 34_712) / 1000.0
+                    val freeKa = UnidenAlert(
+                        id = "loop_freedrive_r8_ka_34712",
+                        band = RadarBand.KA,
+                        frequencyGhz = freqGhz,
+                        signalBars = primary?.signalStrength ?: 6,
+                        maxBars = 8,
+                        direction = dir,
+                        isMuted = effectiveMuted,
+                        timestampMs = nowMs
+                    )
+                    activeRadar = freeKa
+                    RadarAppState.updateActiveRadarAlert(freeKa)
+                    RadarAppState.upsertTrackedBogey(
+                        TrackedBogey(
+                            key = "KA_34.712_${dir.name}",
+                            alertId = freeKa.id,
+                            band = RadarBand.KA,
+                            frequencyGhz = freqGhz,
+                            direction = dir,
+                            signalBars = freeKa.signalBars,
+                            maxBars = 8,
+                            status = BogeyTelemetryStatus.LIVE_THREAT,
+                            detailLabel = if (supportsArrows) "Free-Drive Front" else "Free-Drive Omni",
+                            isPriority = primary?.isPriority == true,
+                            lastSeenMs = nowMs
+                        ),
+                        nowMs = nowMs,
+                        ttlMs = 30_000L
+                    )
+                    RadarAppState.updateRfIntelligence(bogeys = 1, instantOn = false, suppressionReason = null)
+                    RadarAppState.updateEnforcementRisk(
+                        EnforcementRiskState(
+                            score = 66,
+                            tier = RiskTier.HIGH,
+                            factors = listOf("Free-Drive Ka 34.712 GHz"),
+                            radarPoints = 66,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                }
             }
 
             // 0:33–0:45 (33..44s): Clear Free-Drive wind-down
             else -> {
-                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+                SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(score = 12, tier = RiskTier.LOW, updatedAtMs = nowMs)
                 )

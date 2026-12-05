@@ -432,11 +432,12 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val effectiveSupportsArrows = this.supportsArrows
         val supportsFrequency = capabilities?.supportsFrequency ?: activeCapabilities.supportsFrequency
 
+        val cleanActive = activeBogeys.filter { !it.isJunked }
         val cleanNormalized = normalizedBogeys.filter { !it.isJunked }
         val resolvedBogeys: List<TrackedBogey> = when {
-            activeBogeys.isNotEmpty() && cleanNormalized.isNotEmpty() -> {
+            cleanActive.isNotEmpty() && cleanNormalized.isNotEmpty() -> {
                 val byId = cleanNormalized.associateBy { it.id }
-                activeBogeys.mapIndexed { idx, tb ->
+                cleanActive.mapIndexed { idx, tb ->
                     val matched = byId[tb.key] ?: byId[tb.alertId] ?: cleanNormalized.getOrNull(idx)
                     val normalizedGhz = if (!supportsFrequency || tb.band == RadarBand.LASER) {
                         null
@@ -450,12 +451,13 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                     }
                     tb.copy(
                         frequencyGhz = normalizedGhz,
-                        direction = normalizedDir
+                        direction = normalizedDir,
+                        isPriority = matched?.isPriority ?: tb.isPriority
                     )
                 }
             }
-            activeBogeys.isNotEmpty() -> {
-                activeBogeys.map { tb ->
+            cleanActive.isNotEmpty() -> {
+                cleanActive.map { tb ->
                     tb.copy(
                         frequencyGhz = if (supportsFrequency && tb.band != RadarBand.LASER) tb.frequencyGhz else null,
                         direction = if (effectiveSupportsArrows) tb.direction else RadarDirection.UNKNOWN
@@ -472,7 +474,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                         direction = if (effectiveSupportsArrows) b.direction else RadarDirection.UNKNOWN,
                         signalBars = b.signalStrength.coerceIn(1, 8),
                         maxBars = 8,
-                        status = if (b.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT
+                        status = if (b.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT,
+                        isPriority = b.isPriority
                     )
                 }
             }

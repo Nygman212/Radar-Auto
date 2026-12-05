@@ -503,14 +503,6 @@ object VehicleProfileClassifier {
         return EffectiveClusterEmissionMode.CONTINUOUS_FULL_TRIP
     }
 
-    fun describeResolution(
-        telemetryMode: ClusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
-        profile: VehicleProfile? = null,
-        identity: VehicleIdentity? = null
-    ): String {
-        return "Continuous Full-Trip (1 Hz street, miles, ETA & turn)"
-    }
-
     /**
      * Recognizes the 5 family garage vehicles from Bluetooth HFP / Android Auto CarInfo tokens.
      * Returns null for any unrecognized rental or guest vehicle so it is automatically isolated

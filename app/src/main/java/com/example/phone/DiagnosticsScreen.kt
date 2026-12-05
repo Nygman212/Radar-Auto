@@ -80,10 +80,12 @@ import com.example.service.ClusterPacketMirrorBus
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.LoopDetectorProfile
 import com.example.service.MapTileCacheManager
 import com.example.service.ReplayBogeyPreset
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
+import com.example.state.AiModelOverrides
 import com.example.state.AircraftTarget
 import com.example.state.EnforcementRiskState
 import com.example.state.PollingModeState
@@ -133,6 +135,7 @@ fun DiagnosticsScreen(
     val isPaused by viewModel.bleHexPaused.collectAsStateWithLifecycle()
     val totalCaptured by viewModel.bleTotalPacketsCaptured.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val telemetryStats by viewModel.telemetryStats.collectAsStateWithLifecycle()
     val isScanningBle by viewModel.isScanningBle.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
@@ -156,6 +159,8 @@ fun DiagnosticsScreen(
     val telemetryLogStorageStats by viewModel.telemetryLogStorageStats.collectAsStateWithLifecycle()
     val tomTomApiHealth by viewModel.tomTomApiHealth.collectAsStateWithLifecycle()
     val aiTriageHealth by viewModel.aiTriageHealth.collectAsStateWithLifecycle()
+    val aiCopilotModelId by viewModel.aiCopilotModelId.collectAsStateWithLifecycle()
+    val aiTaggingModelId by viewModel.aiTaggingModelId.collectAsStateWithLifecycle()
     val mapTileCacheStats by MapTileCacheManager.stats.collectAsStateWithLifecycle()
     val replayState by SelfModeDriveReplayEngine.state.collectAsStateWithLifecycle()
     val clusterPacketMirror by ClusterPacketMirrorBus.latestPacket.collectAsStateWithLifecycle()
@@ -195,7 +200,9 @@ fun DiagnosticsScreen(
         unmappedCount,
         unidenAutomation,
         pollingMode,
-        sabreIpc
+        sabreIpc,
+        aiCopilotModelId,
+        aiTaggingModelId
     ) {
         buildDiagnosticsSystemSnapshot(
             context = context,
@@ -216,12 +223,15 @@ fun DiagnosticsScreen(
             aiTriageHealth = aiTriageHealth,
             mapTileCacheStats = mapTileCacheStats,
             unidenState = unidenState,
+            detectorCapabilities = detectorCapabilities,
             telemetryStats = telemetryStats,
             totalBlePacketsCaptured = totalCaptured,
             unmappedBlePacketsCount = unmappedCount,
             unidenAutomation = unidenAutomation,
             pollingMode = pollingMode,
-            sabreIpc = sabreIpc
+            sabreIpc = sabreIpc,
+            aiCopilotModelId = aiCopilotModelId,
+            aiTaggingModelId = aiTaggingModelId
         )
     }
 
@@ -230,6 +240,16 @@ fun DiagnosticsScreen(
         totalCaptured = totalCaptured,
         isPaused = isPaused,
         unidenState = unidenState,
+        connectedModelName = if (unidenState is UnidenConnectionState.Connected) {
+            detectorCapabilities.modelName.takeIf { it.isNotBlank() }
+        } else {
+            null
+        },
+        connectedShortName = if (unidenState is UnidenConnectionState.Connected) {
+            detectorCapabilities.shortName.takeIf { it.isNotBlank() }
+        } else {
+            null
+        },
         telemetryStats = telemetryStats,
         isScanningBle = isScanningBle,
         r8Muted = r8Muted,
@@ -299,8 +319,15 @@ fun DiagnosticsScreen(
         onTriggerGpsDropoutReplay = { SelfModeDriveReplayEngine.triggerTransverseGpsDropout() },
         onSelectBogeyPresetReplay = { preset -> SelfModeDriveReplayEngine.applyBogeyPreset(preset) },
         onToggleOpenHeadunitLoop = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+        onSelectLoopDetectorProfile = { profile -> SelfModeDriveReplayEngine.setLoopDetectorProfile(profile) },
+        supportsUserMark = detectorCapabilities.supportsUserMark,
         onExportCrashLogText = { CrashRingBuffer.formatCrashLogReport(crashRingEntries) },
-        onClearCrashLog = { CrashRingBuffer.clear() }
+        onClearCrashLog = { CrashRingBuffer.clear() },
+        aiCopilotModelId = aiCopilotModelId,
+        aiTaggingModelId = aiTaggingModelId,
+        onSelectAiCopilotModel = { viewModel.setAiCopilotModelId(it) },
+        onSelectAiTaggingModel = { viewModel.setAiTaggingModelId(it) },
+        onResetAiModels = { viewModel.resetAiModelOverridesToDefaults() }
     )
 }
 
@@ -329,6 +356,8 @@ fun DiagnosticsContent(
     initialSabreTraceExpanded: Boolean = false,
     pollingMode: PollingModeState = PollingModeState(),
     unidenAutomation: UnidenAutomationState = UnidenAutomationState(),
+    connectedModelName: String? = null,
+    connectedShortName: String? = null,
     enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
     aircraftTargets: List<AircraftTarget> = emptyList(),
     sabreIpc: RadarAppState.SabreIpcDiagnostics = RadarAppState.SabreIpcDiagnostics(),
@@ -350,8 +379,15 @@ fun DiagnosticsContent(
     onTriggerGpsDropoutReplay: () -> Unit = { SelfModeDriveReplayEngine.triggerTransverseGpsDropout() },
     onSelectBogeyPresetReplay: (ReplayBogeyPreset) -> Unit = { SelfModeDriveReplayEngine.applyBogeyPreset(it) },
     onToggleOpenHeadunitLoop: () -> Unit = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+    onSelectLoopDetectorProfile: (LoopDetectorProfile) -> Unit = { SelfModeDriveReplayEngine.setLoopDetectorProfile(it) },
+    supportsUserMark: Boolean = true,
     onExportCrashLogText: () -> String = { CrashRingBuffer.formatCrashLogReport(crashRingEntries) },
-    onClearCrashLog: () -> Unit = { CrashRingBuffer.clear() }
+    onClearCrashLog: () -> Unit = { CrashRingBuffer.clear() },
+    aiCopilotModelId: String = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+    aiTaggingModelId: String = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+    onSelectAiCopilotModel: (String) -> Unit = {},
+    onSelectAiTaggingModel: (String) -> Unit = {},
+    onResetAiModels: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -373,7 +409,9 @@ fun DiagnosticsContent(
         unmappedCount,
         unidenAutomation,
         pollingMode,
-        sabreIpc
+        sabreIpc,
+        aiCopilotModelId,
+        aiTaggingModelId
     ) {
         buildDiagnosticsSystemSnapshot(
             context = context,
@@ -383,7 +421,9 @@ fun DiagnosticsContent(
             unmappedBlePacketsCount = unmappedCount,
             unidenAutomation = unidenAutomation,
             pollingMode = pollingMode,
-            sabreIpc = sabreIpc
+            sabreIpc = sabreIpc,
+            aiCopilotModelId = aiCopilotModelId,
+            aiTaggingModelId = aiTaggingModelId
         )
     }
 
@@ -460,7 +500,11 @@ fun DiagnosticsContent(
                             )
                         }
                         Text(
-                            text = "Uniden R8 BLE Hex & SABRE v1.2 IPC Trace",
+                            text = if (isConnected && !connectedModelName.isNullOrBlank()) {
+                                "$connectedModelName BLE Hex & SABRE v1.2 IPC Trace"
+                            } else {
+                                "Radar BLE Hex & SABRE v1.2 IPC Trace"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = headerSubtitleColor,
                             maxLines = 1,
@@ -621,7 +665,8 @@ fun DiagnosticsContent(
                 onTriggerBriefReroute = onTriggerBriefRerouteReplay,
                 onTriggerGpsDropout = onTriggerGpsDropoutReplay,
                 onSelectBogeyPreset = onSelectBogeyPresetReplay,
-                onToggleOpenHeadunitLoop = onToggleOpenHeadunitLoop
+                onToggleOpenHeadunitLoop = onToggleOpenHeadunitLoop,
+                onSelectDetectorProfile = onSelectLoopDetectorProfile
             )
         }
 
@@ -666,6 +711,17 @@ fun DiagnosticsContent(
             DiagnosticsApiTileCacheCard(snapshot = effectiveSnapshot)
         }
 
+        // Hidden Diagnostics AI Runtime Models Picker Card
+        item(key = "diag_ai_runtime_models_card") {
+            DiagnosticsAiRuntimeModelsCard(
+                aiCopilotModelId = aiCopilotModelId,
+                aiTaggingModelId = aiTaggingModelId,
+                onSelectCopilotModel = onSelectAiCopilotModel,
+                onSelectTaggingModel = onSelectAiTaggingModel,
+                onResetToDefaults = onResetAiModels
+            )
+        }
+
         // BLE GATT Link & TX Command Probe Card
         item(key = "diag_status_card") {
             Card(
@@ -707,11 +763,11 @@ fun DiagnosticsContent(
                                     is UnidenConnectionState.Connecting ->
                                         "Connecting to ${unidenState.deviceName}..."
                                     is UnidenConnectionState.Scanning ->
-                                        "Scanning for Uniden R8..."
+                                        "Scanning for Radar Detector..."
                                     is UnidenConnectionState.PairingRequired -> unidenState.message
                                     is UnidenConnectionState.Error -> unidenState.message
                                     UnidenConnectionState.Disconnected ->
-                                        "Disconnected • Connect R8 or tap a TX probe"
+                                        "Disconnected • Connect detector or tap a TX probe"
                                 }
                                 Text(
                                     text = statusText,
@@ -771,28 +827,30 @@ fun DiagnosticsContent(
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
-                        OutlinedButton(
-                            onClick = onSendMarkTx,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_tx_mark_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.BookmarkAdd,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Mark",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
+                        if (supportsUserMark) {
+                            OutlinedButton(
+                                onClick = onSendMarkTx,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_tx_mark_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.BookmarkAdd,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Mark",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                         FilledTonalButton(
                             onClick = onToggleScanBle,
@@ -877,8 +935,13 @@ fun DiagnosticsContent(
                             color = TextSecondary
                         )
                     }
+                    val modePrefix = if (isConnected && !connectedShortName.isNullOrBlank()) {
+                        "$connectedShortName Mode"
+                    } else {
+                        "Radar Mode"
+                    }
                     Text(
-                        text = "R8 Mode: ${unidenAutomation.activeMode.displayName} (${if (unidenAutomation.autoModeEnabled) "Auto" else "Manual"}) • BSM Filtered: ${unidenAutomation.bsmFilteredCount}" +
+                        text = "$modePrefix: ${unidenAutomation.activeMode.displayName} (${if (unidenAutomation.autoModeEnabled) "Auto" else "Manual"}) • BSM Filtered: ${unidenAutomation.bsmFilteredCount}" +
                             (unidenAutomation.lastBsmReason?.let { " [$it]" } ?: ""),
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
@@ -1413,7 +1476,7 @@ fun DiagnosticsContent(
                                 )
                                 Text(
                                     text = if (entries.isEmpty()) {
-                                        "No raw BLE hex packets captured yet.\nConnect your Uniden R8 or press Mute TX / Mark TX above to inspect live frames."
+                                        "No raw BLE hex packets captured yet.\nConnect your radar detector or press Mute TX / Mark TX above to inspect live frames."
                                     } else {
                                         "No frames match filter '${selectedFilter.label}'" +
                                             if (searchQuery.isNotBlank()) " and \"$searchQuery\"." else "."

@@ -96,21 +96,23 @@ class CarRadarBandDashboardScreen(carContext: CarContext) : Screen(carContext) {
         )
         val isConnected = connectionState is UnidenConnectionState.Connected
         val isMuted = RadarAppState.r8Muted.value
+        val caps = RadarAppState.activeDetectorCapabilities.value
+        val shortLabel = if (isConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
 
         val paneBuilder = Pane.Builder()
             .addRow(buildBandRow(dashboard.kaBand, isDark))
             .addRow(buildBandRow(dashboard.kBand, isDark))
             .addRow(buildBandRow(dashboard.xBand, isDark))
 
-        // Row 4: Live R8 Link, Laser Alert & Vehicle Speed Summary
+        // Row 4: Live Radar Link, Laser Alert & Vehicle Speed Summary
         val statusTitle = when {
             dashboard.laserActive -> "LASER ALERT  •  ${RadarBandMeterRenderer.directionGlyph(dashboard.laserDirection)}"
             connectionState is UnidenConnectionState.Connected -> {
                 val name = (connectionState as UnidenConnectionState.Connected).deviceName
                 "$name  •  ${if (isMuted) "MUTED" else "ARMED"}"
             }
-            connectionState is UnidenConnectionState.Scanning -> "Scanning for Uniden R8..."
-            else -> "Uniden R8 Standby"
+            connectionState is UnidenConnectionState.Scanning -> "Scanning for Radar..."
+            else -> "Radar Standby"
         }
         val limitText = speedLimitMph?.let { " / Limit $it" } ?: ""
         val statusText = "${speedMph.roundToInt()} MPH$limitText  •  Pkts: ${telemetryStats.packetsReceived}"
@@ -138,7 +140,7 @@ class CarRadarBandDashboardScreen(carContext: CarContext) : Screen(carContext) {
         if (isConnected) {
             paneBuilder.addAction(
                 Action.Builder()
-                    .setTitle(if (isMuted) "Unmute R8" else "Mute R8")
+                    .setTitle(if (isMuted) "Unmute $shortLabel" else "Mute $shortLabel")
                     .setBackgroundColor(CarColor.PRIMARY)
                     .setOnClickListener {
                         runCatching { RadarForegroundService.start(carContext.applicationContext) }
@@ -148,25 +150,27 @@ class CarRadarBandDashboardScreen(carContext: CarContext) : Screen(carContext) {
                     }
                     .build()
             )
-            paneBuilder.addAction(
-                Action.Builder()
-                    .setTitle("User Mark")
-                    .setOnClickListener {
-                        runCatching { RadarForegroundService.start(carContext.applicationContext) }
-                        val fb = RadarAppState.sendR8UserMark()
-                        CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
-                    }
-                    .build()
-            )
+            if (caps.supportsUserMark) {
+                paneBuilder.addAction(
+                    Action.Builder()
+                        .setTitle("User Mark")
+                        .setOnClickListener {
+                            runCatching { RadarForegroundService.start(carContext.applicationContext) }
+                            val fb = RadarAppState.sendR8UserMark()
+                            CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
+                        }
+                        .build()
+                )
+            }
         } else {
             paneBuilder.addAction(
                 Action.Builder()
-                    .setTitle("Scan R8")
+                    .setTitle("Scan Radar")
                     .setBackgroundColor(CarColor.PRIMARY)
                     .setOnClickListener {
                         runCatching { RadarForegroundService.start(carContext.applicationContext) }
                         RadarAppState.startBleScan()
-                        CarToast.makeText(carContext, "Scanning for Uniden R8 BLE...", CarToast.LENGTH_SHORT).show()
+                        CarToast.makeText(carContext, "Scanning for radar detector BLE...", CarToast.LENGTH_SHORT).show()
                         invalidate()
                     }
                     .build()

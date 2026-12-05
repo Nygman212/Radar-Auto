@@ -31,7 +31,57 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+fun interface BleDetectorServiceMatcher {
+    fun matchesScanRecord(deviceName: String?, serviceUuids: List<UUID>): Boolean
+}
+
+/**
+ * Pluggable BLE service-UUID and advertisement matcher registry so Phase 10 Valentine One Gen2 /
+ * V1connection LE detectors register without modifying [UnidenR8BleManager] scan filtering.
+ */
+object DetectorBleUuidRegistry {
+    private val matchers = CopyOnWriteArrayList<Pair<AdapterType, BleDetectorServiceMatcher>>().apply {
+        add(
+            AdapterType.UNIDEN to BleDetectorServiceMatcher { deviceName, serviceUuids ->
+                val cleanName = deviceName?.trim().orEmpty()
+                val nameMatch = cleanName.contains("R8", ignoreCase = true) ||
+                    cleanName.contains("R4", ignoreCase = true) ||
+                    cleanName.contains("R9", ignoreCase = true) ||
+                    cleanName.contains("Uniden", ignoreCase = true)
+                val uuidMatch = serviceUuids.any { UnidenPacketParser.isKnownUnidenServiceUuid(it) }
+                nameMatch || uuidMatch
+            }
+        )
+    }
+
+    fun registerMatcher(adapterType: AdapterType, matcher: BleDetectorServiceMatcher) {
+        matchers.removeAll { it.first == adapterType && it.second === matcher }
+        matchers.add(adapterType to matcher)
+    }
+
+    fun unregisterMatchers(adapterType: AdapterType) {
+        if (adapterType == AdapterType.UNIDEN) return
+        matchers.removeAll { it.first == adapterType }
+    }
+
+    fun matchesAnyRegisteredDetector(deviceName: String?, serviceUuids: List<UUID>): Boolean {
+        return matchers.any { (_, matcher) -> matcher.matchesScanRecord(deviceName, serviceUuids) }
+    }
+
+    fun matchesAdapterType(
+        adapterType: AdapterType,
+        deviceName: String?,
+        serviceUuids: List<UUID>
+    ): Boolean {
+        return matchers.any { (type, matcher) ->
+            type == adapterType && matcher.matchesScanRecord(deviceName, serviceUuids)
+        }
+    }
+}
 
 /**
  * Manages Bluetooth Low Energy (BLE) scanning, GATT connection, and live telemetry streaming
@@ -159,6 +209,17 @@ class UnidenR8BleManager(
     private val bleScanner: BluetoothLeScanner?
         get() = bluetoothAdapter?.bluetoothLeScanner
 
+    private val bogeyFrameListener: (List<Bogey>) -> Unit = { bogeys ->
+        RadarAppState.updateActiveNormalizedBogeys(bogeys)
+    }
+
+    private var externalAdapterStateListener: ((DetectorAdapterState) -> Unit)? = null
+
+    private val internalAdapterStateListener: (DetectorAdapterState) -> Unit = { adapterState ->
+        RadarAppState.updateDetectorAdapterState(adapterState)
+        externalAdapterStateListener?.invoke(adapterState)
+    }
+
     val unidenAdapter: UnidenAdapter = UnidenAdapter(
         context = context,
         scope = scope,
@@ -185,9 +246,19 @@ class UnidenR8BleManager(
             onR8AltitudeTelemetry(altMeters)
         }
     ).also { adapter ->
-        adapter.onBogeyFrame { bogeys ->
-            RadarAppState.updateActiveNormalizedBogeys(bogeys)
-        }
+        adapter.onBogeyFrame(bogeyFrameListener)
+        adapter.onStateChange(internalAdapterStateListener)
+    }
+
+    fun bindAdapterStateListener(listener: ((DetectorAdapterState) -> Unit)?) {
+        externalAdapterStateListener = listener
+        rebindCanonicalAdapterListeners()
+    }
+
+    fun rebindCanonicalAdapterListeners() {
+        unidenAdapter.clearListeners()
+        unidenAdapter.onBogeyFrame(bogeyFrameListener)
+        unidenAdapter.onStateChange(internalAdapterStateListener)
     }
 
     fun hasBluetoothPermissions(): Boolean = hasBluetoothPermissions(context)
@@ -309,7 +380,7 @@ class UnidenR8BleManager(
             closeGattOnly()
         }
         targetDevice = null
-        transitionToStandaloneGps(logReason = "No Uniden R8 found within 6s — Standalone GPS mode active")
+        transitionToStandaloneGps(logReason = "No radar detector found within 6s — Standalone GPS mode active")
     }
 
     private fun transitionToStandaloneGps(logReason: String) {
@@ -339,7 +410,7 @@ class UnidenR8BleManager(
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
             RadarAppState.updateUnidenConnectionState(
-                UnidenConnectionState.Error("Enable Bluetooth to scan for your Uniden R8.")
+                UnidenConnectionState.Error("Enable Bluetooth to scan for your radar detector.")
             )
             return
         }
@@ -368,7 +439,7 @@ class UnidenR8BleManager(
             ) {
                 RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Scanning)
             }
-            RadarAppState.appendLog("R8 BLE", "Started BLE scan for Uniden R8 (${durationMs / 1000}s)")
+            RadarAppState.appendLog("R8 BLE", "Started BLE scan for radar detector (${durationMs / 1000}s)")
 
             scanTimeoutJob?.cancel()
             scanTimeoutJob = scope.launch {
@@ -443,14 +514,12 @@ class UnidenR8BleManager(
             ?: ""
 
         val serviceUuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
-        val hasUnidenUuid = serviceUuids.any { uuid ->
-            UnidenPacketParser.isKnownUnidenServiceUuid(uuid)
-        }
-        val likelyR8 = isLikelyUnidenName(deviceName) || hasUnidenUuid
+        val likelyKnownDetector = isLikelyUnidenName(deviceName) ||
+            DetectorBleUuidRegistry.matchesAnyRegisteredDetector(deviceName, serviceUuids)
 
-        if (deviceName.isBlank() && !likelyR8) return
+        if (deviceName.isBlank() && !likelyKnownDetector) return
 
-        val displayName = deviceName.ifBlank { "Uniden R8 BLE" }
+        val displayName = deviceName.ifBlank { "Radar Detector" }
         val isBonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
 
         discoveredDevices[address] = device
@@ -458,7 +527,7 @@ class UnidenR8BleManager(
             name = displayName,
             address = address,
             rssi = result.rssi,
-            likelyUnidenR8 = likelyR8,
+            likelyUnidenR8 = likelyKnownDetector,
             isBonded = isBonded
         )
 
@@ -469,13 +538,13 @@ class UnidenR8BleManager(
         )
         RadarAppState.updateScannedBleDevices(sorted)
 
-        // If user has no linked R8 yet and this scan discovered an explicit Uniden R8, auto-attach if idle/scanning
+        // If user has no linked detector yet and this scan discovered a known radar detector, auto-attach if idle/scanning
         val currentConn = RadarAppState.unidenConnectionState.value
         val preferred = RadarAppState.settings.value.preferredR8Address
         val matchesPreferred = preferred.isNotBlank() && address.equals(preferred, ignoreCase = true)
         if (!manualDisconnect &&
             (currentConn is UnidenConnectionState.Scanning || currentConn is UnidenConnectionState.PairingRequired) &&
-            (matchesPreferred || likelyR8)
+            (matchesPreferred || likelyKnownDetector)
         ) {
             RadarAppState.appendLog("R8 BLE", "Auto-attaching discovered detector: $displayName ($address)")
             connectDevice(device, passiveDiscovery = isPassiveSessionDiscovery)
@@ -486,7 +555,7 @@ class UnidenR8BleManager(
     fun autoConnectPreferredOrR8(preferredAddress: String, scanIfUnpaired: Boolean = true) {
         if (!hasBluetoothPermissions()) {
             RadarAppState.updateUnidenConnectionState(
-                UnidenConnectionState.PairingRequired("Grant Bluetooth permissions to connect to Uniden R8.")
+                UnidenConnectionState.PairingRequired("Grant Bluetooth permissions to connect to your radar detector.")
             )
             return
         }
@@ -521,12 +590,12 @@ class UnidenR8BleManager(
         }
 
         if (scanIfUnpaired) {
-            RadarAppState.appendLog("R8 BLE", "No bonded R8 found — starting BLE discovery scan")
+            RadarAppState.appendLog("R8 BLE", "No bonded detector found — starting BLE discovery scan")
             startBleScan()
         } else {
             RadarAppState.updateUnidenConnectionState(
                 UnidenConnectionState.PairingRequired(
-                    "Pair your Uniden R8/R8w in Android Bluetooth or tap Scan BLE in Devices."
+                    "Pair your radar detector in Android Bluetooth or tap Scan BLE in Devices."
                 )
             )
         }
@@ -586,12 +655,13 @@ class UnidenR8BleManager(
         reconnectJob?.cancel()
         reconnectAttempt = 0
         closeGattOnly()
+        rebindCanonicalAdapterListeners()
         packetCounter = 0L
 
         targetDevice = device
         val deviceName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: scannedEntries[device.address]?.name
-            ?: "Uniden R8"
+            ?: "Radar Detector"
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Connecting(deviceName))
         RadarAppState.appendLog("R8 BLE", "Connecting GATT to $deviceName (${device.address})")
 
@@ -599,20 +669,27 @@ class UnidenR8BleManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun disconnect() {
+    fun disconnect(clearAdapterListenersOnTeardown: Boolean = false) {
         manualDisconnect = true
         isPassiveSessionDiscovery = false
         sessionDiscoveryDeadlineJob?.cancel()
         sessionDiscoveryDeadlineJob = null
         stopBleScanInternal(updateStandaloneIfIdle = false)
         reconnectJob?.cancel()
+        reconnectJob = null
         targetDevice = null
         closeGattOnly()
         unidenAdapter.onGattDisconnected(unexpected = false)
+        if (clearAdapterListenersOnTeardown) {
+            externalAdapterStateListener = null
+            unidenAdapter.clearListeners()
+        } else {
+            rebindCanonicalAdapterListeners()
+        }
         onAlertReceived(null)
         RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
-        RadarAppState.appendLog("R8 BLE", "Disconnected from Uniden R8")
+        RadarAppState.appendLog("R8 BLE", "Disconnected from radar detector")
     }
 
     @SuppressLint("MissingPermission")
@@ -885,7 +962,7 @@ class UnidenR8BleManager(
             return false
         }
         val hint = if (status == 133 || status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION) {
-            "Detector Disconnected (status $status). Check R8 power or BLE link."
+            "Detector Disconnected (status $status). Check detector power or BLE link."
         } else {
             "Detector Disconnected (status $status). Reconnecting..."
         }
@@ -902,7 +979,7 @@ class UnidenR8BleManager(
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
             RadarAppState.updateUnidenConnectionState(
-                UnidenConnectionState.Error("Detector Disconnected — enable Bluetooth to reconnect R8.")
+                UnidenConnectionState.Error("Detector Disconnected — enable Bluetooth to reconnect detector.")
             )
             return
         }
@@ -935,7 +1012,7 @@ class UnidenR8BleManager(
         targetDevice = device
         val deviceName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: scannedEntries[device.address]?.name
-            ?: "Uniden R8"
+            ?: "Radar Detector"
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Connecting(deviceName))
         RadarAppState.appendLog("R8 BLE", "Reconnecting GATT to $deviceName (${device.address})")
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -944,7 +1021,7 @@ class UnidenR8BleManager(
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            val name = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Uniden R8"
+            val name = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Radar Detector"
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 reconnectAttempt = 0
                 BlePacketLogger.logEvent(
@@ -1053,12 +1130,12 @@ class UnidenR8BleManager(
                 if (wasDetectorConnectedThisSession) {
                     RadarAppState.updateUnidenConnectionState(
                         UnidenConnectionState.Error(
-                            "No Uniden R8 telemetry/command GATT characteristics found. Ensure Highway Radar / R/Tach isn't holding the BLE slot."
+                            "No radar detector telemetry/command GATT characteristics found. Ensure another companion app isn't holding the BLE slot."
                         )
                     )
                 } else {
                     closeGattOnly()
-                    transitionToStandaloneGps("No Uniden R8 GATT characteristics found — Standalone GPS mode")
+                    transitionToStandaloneGps("No radar detector GATT characteristics found — Standalone GPS mode")
                 }
                 return
             }
@@ -1092,7 +1169,7 @@ class UnidenR8BleManager(
             }
 
             runCatching { g.readRemoteRssi() }
-            val deviceName = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Uniden R8"
+            val deviceName = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Radar Detector"
             val addr = g.device?.address ?: ""
             isPassiveSessionDiscovery = false
             sessionDiscoveryDeadlineJob?.cancel()

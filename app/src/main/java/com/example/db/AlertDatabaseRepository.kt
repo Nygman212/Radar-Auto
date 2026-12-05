@@ -178,7 +178,7 @@ class AlertDatabaseRepository(
             return
         }
         if (!isValidCoordinate(encounter.lat, encounter.lng)) return
-        if (encounter.isBsmFlagged || encounter.isMovingFollowSource) return
+        if (encounter.isJunked || encounter.isBsmFlagged || encounter.isMovingFollowSource) return
         withContext(Dispatchers.IO) {
             alertDao.upsertAlert(AlertHistoryEntity.fromAlertEncounter(encounter))
         }
@@ -192,7 +192,7 @@ class AlertDatabaseRepository(
         }
         if (encounters.isEmpty()) return
         val entities = encounters
-            .filter { isValidCoordinate(it.lat, it.lng) }
+            .filter { !it.isJunked && !it.isBsmFlagged && !it.isMovingFollowSource && isValidCoordinate(it.lat, it.lng) }
             .map { AlertHistoryEntity.fromAlertEncounter(it) }
         if (entities.isEmpty()) return
         withContext(Dispatchers.IO) {

@@ -78,7 +78,8 @@ class SplitBandAutoMuteTracker(
         if (delaySec <= 0) {
             return Decision(isMutedByTimer = false, shouldSendBleMute = false, delaySec = 0)
         }
-        val key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz)
+        val freqMhz = alert.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val key = RadarSignalIntelligence.frequencyKeyMhz(alert.band, freqMhz)
         val existing = activeTimers[key]
         val timer = if (existing == null || (nowMs - existing.lastSeenMs) >= rearmGapMs) {
             ActiveTimer(startedAtMs = nowMs, lastSeenMs = nowMs).also { activeTimers[key] = it }
@@ -152,27 +153,12 @@ class UnidenTelemetryCoordinator(
         nowMs: Long = System.currentTimeMillis(),
         onCompletedEncounter: (AlertEncounter) -> Unit
     ) {
-        RadarAppState.updateActiveNormalizedBogeys(bogeys)
+        val validBogeys = bogeys.filterNot { it.isJunked }
+        RadarAppState.updateActiveNormalizedBogeys(validBogeys)
         val junked = bogeys.filter { it.isJunked }
         for (junk in junked) {
             encounterTracker.markActiveSessionAsBsm(junk.band)
-            RadarAppState.upsertTrackedBogey(
-                bogey = TrackedBogey(
-                    key = RadarSignalIntelligence.frequencyKeyMhz(junk.band, junk.frequencyMhz),
-                    alertId = junk.id,
-                    band = junk.band,
-                    frequencyGhz = junk.frequencyGhz,
-                    direction = if (capabilities.supportsArrows) junk.direction else RadarDirection.UNKNOWN,
-                    signalBars = junk.signalStrength,
-                    maxBars = 8,
-                    status = BogeyTelemetryStatus.BSM,
-                    detailLabel = "Detector Junk/BSM Rejected",
-                    lastSeenMs = nowMs
-                ),
-                nowMs = nowMs
-            )
         }
-        val validBogeys = bogeys.filterNot { it.isJunked }
         val primary = validBogeys.firstOrNull { it.isPriority } ?: validBogeys.firstOrNull()
         val normalizedAlert = primary?.let { b ->
             val dir = if (capabilities.supportsArrows) b.direction else RadarDirection.UNKNOWN
@@ -184,6 +170,7 @@ class UnidenTelemetryCoordinator(
             cachedLockoutRules = cachedLockoutRules,
             capabilities = capabilities,
             nowMs = nowMs,
+            isPriority = primary?.isPriority == true,
             onCompletedEncounter = onCompletedEncounter
         )
     }
@@ -194,6 +181,7 @@ class UnidenTelemetryCoordinator(
         cachedLockoutRules: List<GeoLockoutRule> = emptyList(),
         capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
         nowMs: Long = System.currentTimeMillis(),
+        isPriority: Boolean = false,
         onCompletedEncounter: (AlertEncounter) -> Unit
     ) {
         val loc = RadarAppState.currentLocation.value
@@ -225,24 +213,6 @@ class UnidenTelemetryCoordinator(
                 nowMs = nowMs
             )
             publishAutomationState()
-            RadarAppState.upsertTrackedBogey(
-                bogey = TrackedBogey(
-                    key = RadarSignalIntelligence.frequencyKeyMhz(
-                        capabilityNormalizedAlert.band,
-                        capabilityNormalizedAlert.frequencyMhz
-                    ),
-                    alertId = capabilityNormalizedAlert.id,
-                    band = capabilityNormalizedAlert.band,
-                    frequencyGhz = capabilityNormalizedAlert.frequencyGhz,
-                    direction = capabilityNormalizedAlert.direction,
-                    signalBars = capabilityNormalizedAlert.signalBars,
-                    maxBars = capabilityNormalizedAlert.maxBars,
-                    status = BogeyTelemetryStatus.BSM,
-                    detailLabel = "Detector Junk/BSM Rejected",
-                    lastSeenMs = nowMs
-                ),
-                nowMs = nowMs
-            )
             if (RadarAppState.activeRadarAlert.value?.band == capabilityNormalizedAlert.band) {
                 RadarAppState.updateActiveRadarAlert(null)
                 onActiveRadarVisualChanged()
@@ -288,9 +258,10 @@ class UnidenTelemetryCoordinator(
         if (bsmEval?.isLikelyBsm == true && capabilityNormalizedAlert != null) {
             encounterTracker.markActiveSessionAsBsm(RadarBand.K)
             publishAutomationState()
+            val bsmFreqMhz = capabilityNormalizedAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(capabilityNormalizedAlert.frequencyGhz)
             RadarAppState.upsertTrackedBogey(
                 bogey = TrackedBogey(
-                    key = RadarSignalIntelligence.frequencyKey(capabilityNormalizedAlert.band, capabilityNormalizedAlert.frequencyGhz),
+                    key = RadarSignalIntelligence.frequencyKeyMhz(capabilityNormalizedAlert.band, bsmFreqMhz),
                     alertId = capabilityNormalizedAlert.id,
                     band = capabilityNormalizedAlert.band,
                     frequencyGhz = capabilityNormalizedAlert.frequencyGhz,
@@ -347,9 +318,10 @@ class UnidenTelemetryCoordinator(
                 capabilities = capabilities
             )
             if (matchedZone != null) {
+                val zoneFreqMhz = effectiveAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(effectiveAlert.frequencyGhz)
                 RadarAppState.upsertTrackedBogey(
                     bogey = TrackedBogey(
-                        key = RadarSignalIntelligence.frequencyKey(effectiveAlert.band, effectiveAlert.frequencyGhz),
+                        key = RadarSignalIntelligence.frequencyKeyMhz(effectiveAlert.band, zoneFreqMhz),
                         alertId = effectiveAlert.id,
                         band = effectiveAlert.band,
                         frequencyGhz = effectiveAlert.frequencyGhz,
@@ -423,9 +395,10 @@ class UnidenTelemetryCoordinator(
                     instantOn = false,
                     suppressionReason = earlyLockout.reason
                 )
+                val lockoutFreqMhz = effectiveAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(effectiveAlert.frequencyGhz)
                 RadarAppState.upsertTrackedBogey(
                     bogey = TrackedBogey(
-                        key = RadarSignalIntelligence.frequencyKey(effectiveAlert.band, effectiveAlert.frequencyGhz),
+                        key = RadarSignalIntelligence.frequencyKeyMhz(effectiveAlert.band, lockoutFreqMhz),
                         alertId = effectiveAlert.id,
                         band = effectiveAlert.band,
                         frequencyGhz = effectiveAlert.frequencyGhz,
@@ -614,13 +587,14 @@ class UnidenTelemetryCoordinator(
         } else {
             BogeyTelemetryStatus.LIVE_THREAT
         }
-        val bogeyGunHint = RadarSignalIntelligence.identifyGunFamilyHint(
+        val promotedFreqMhz = promotedAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(promotedAlert.frequencyGhz)
+        val bogeyGunHint = RadarSignalIntelligence.identifyGunFamilyHintMhz(
             promotedAlert.band,
-            promotedAlert.frequencyGhz
+            promotedFreqMhz
         )
         RadarAppState.upsertTrackedBogey(
             bogey = TrackedBogey(
-                key = RadarSignalIntelligence.frequencyKey(promotedAlert.band, promotedAlert.frequencyGhz),
+                key = RadarSignalIntelligence.frequencyKeyMhz(promotedAlert.band, promotedFreqMhz),
                 alertId = promotedAlert.id,
                 band = promotedAlert.band,
                 frequencyGhz = promotedAlert.frequencyGhz,
@@ -635,6 +609,7 @@ class UnidenTelemetryCoordinator(
                 },
                 isInstantOn = isInstantOn,
                 isCorrelatedThreat = promotedAlert.isCorrelatedThreat,
+                isPriority = isPriority,
                 lastSeenMs = nowMs
             ),
             nowMs = nowMs
@@ -677,7 +652,7 @@ class UnidenTelemetryCoordinator(
         )
 
         val barsText = "${promotedAlert.signalBars}/${promotedAlert.maxBars}"
-        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(promotedAlert.band, promotedAlert.frequencyGhz)
+        val gunHint = RadarSignalIntelligence.identifyGunFamilyHintMhz(promotedAlert.band, promotedFreqMhz)
         val dirSegment = if (capabilities.supportsArrows && promotedAlert.direction != RadarDirection.UNKNOWN) {
             " • ${promotedAlert.direction.displayName}"
         } else {
@@ -779,8 +754,9 @@ class UnidenTelemetryCoordinator(
         controller.forceSetMode(mode)
         val sent = bleManager.sendDetectorCommand(DetectorCommand.SetSensitivityMode(mode))
         publishAutomationState()
-        val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
-        val shortName = RadarAppState.activeDetectorCapabilities.value.shortName
+        val isConnected = RadarAppState.unidenConnectionState.value is com.example.state.UnidenConnectionState.Connected
+        val modelName = if (isConnected) RadarAppState.activeDetectorCapabilities.value.modelName.ifBlank { "Radar" } else "Radar"
+        val shortName = if (isConnected) RadarAppState.activeDetectorCapabilities.value.shortName.ifBlank { "Radar" } else "Radar"
         val msg = if (sent) {
             "$modelName sensitivity set to ${mode.displayName}"
         } else {
@@ -845,13 +821,14 @@ class UnidenTelemetryCoordinator(
         val remainingSec = update.ghostTailRemainingSec.coerceIn(1, 6)
         RadarAppState.updateActiveRadarAlert(ghostAlert)
 
-        val gunHint = RadarSignalIntelligence.identifyGunFamilyHint(
+        val ghostFreqMhz = ghostAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(ghostAlert.frequencyGhz)
+        val gunHint = RadarSignalIntelligence.identifyGunFamilyHintMhz(
             ghostAlert.band,
-            ghostAlert.frequencyGhz
+            ghostFreqMhz
         )
         RadarAppState.upsertTrackedBogey(
             bogey = TrackedBogey(
-                key = RadarSignalIntelligence.frequencyKey(ghostAlert.band, ghostAlert.frequencyGhz),
+                key = RadarSignalIntelligence.frequencyKeyMhz(ghostAlert.band, ghostFreqMhz),
                 alertId = ghostAlert.id,
                 band = ghostAlert.band,
                 frequencyGhz = ghostAlert.frequencyGhz,
@@ -862,6 +839,7 @@ class UnidenTelemetryCoordinator(
                 detailLabel = listOfNotNull("IO • ${remainingSec}s", gunHint).joinToString(" • "),
                 isInstantOn = true,
                 isCorrelatedThreat = ghostAlert.isCorrelatedThreat,
+                isPriority = true,
                 lastSeenMs = nowMs
             ),
             nowMs = nowMs,

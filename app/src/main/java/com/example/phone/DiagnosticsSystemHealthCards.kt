@@ -10,7 +10,9 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,8 +22,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -39,6 +43,8 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -65,15 +71,16 @@ import com.example.service.ClusterPacketMirrorGateState
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
 import com.example.service.CrashRingEntry
+import com.example.service.LoopDetectorProfile
 import com.example.service.MapTileCacheStats
 import com.example.service.ReplayBogeyPreset
 import com.example.service.ReplayFaultMode
 import com.example.service.SelfModeReplayState
 import com.example.service.TelemetryLogStorageStats
 import com.example.state.ActiveTripTelemetry
+import com.example.state.AiModelOverrides
 import com.example.state.AiTriageHealthState
 import com.example.state.DriverMode
-import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.NavStepPreview
 import com.example.state.PollingModeState
 import com.example.state.RadarAppState
@@ -89,9 +96,11 @@ import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ElectricCyanDim
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarAmberDim
 import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextPrimary
@@ -148,7 +157,9 @@ data class DiagnosticsSystemSnapshot(
     // 5. BLE & SABRE IPC Summary lines for Full System Snapshot clipboard export
     val detectorSummaryLine: String = "None [STANDALONE_GPS]",
     val bleSummaryLine: String,
-    val sabreSummaryLine: String
+    val sabreSummaryLine: String,
+    val aiCopilotModelId: String = RadarAppState.aiCopilotModelId.value,
+    val aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value
 ) {
     val permissionsAndPowerItems: List<DiagnosticsHealthItem>
         get() = listOf(
@@ -220,6 +231,7 @@ data class DiagnosticsSystemSnapshot(
             apiAndTileCacheItems.forEach { item ->
                 appendLine("- ${item.label}: ${item.badgeText} ${item.value}")
             }
+            appendLine("AI Models: Co-Pilot=$aiCopilotModelId | Tagging=$aiTaggingModelId")
         }.trimEnd()
     }
 }
@@ -256,6 +268,8 @@ fun buildDiagnosticsSystemSnapshot(
     unidenAutomation: UnidenAutomationState = UnidenAutomationState(),
     pollingMode: PollingModeState = PollingModeState(),
     sabreIpc: RadarAppState.SabreIpcDiagnostics = RadarAppState.SabreIpcDiagnostics(),
+    aiCopilotModelId: String = RadarAppState.aiCopilotModelId.value,
+    aiTaggingModelId: String = RadarAppState.aiTaggingModelId.value,
     nowMs: Long = System.currentTimeMillis()
 ): DiagnosticsSystemSnapshot {
     val timeOnlyFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -572,10 +586,35 @@ fun buildDiagnosticsSystemSnapshot(
     )
 
     val firebaseReady = runCatching {
-        context == null || FirebaseApp.getApps(context).isNotEmpty()
-    }.getOrDefault(true)
-    val appCheckProviderLabel = if (BuildConfig.DEBUG) "Debug Provider" else "reCAPTCHA Provider"
+        if (context == null) {
+            true
+        } else {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+                com.example.ai.ensureFirebaseInitialized(context)
+            }
+            val hasApp = FirebaseApp.getApps(context).isNotEmpty()
+            if (hasApp && !com.example.ai.isAppCheckProviderInstalled()) {
+                com.example.ai.ensureAppCheckInitialized(context)
+            }
+            hasApp
+        }
+    }.getOrDefault(false)
+    val appCheckInstalled = firebaseReady && (
+        context == null || com.example.ai.isAppCheckProviderInstalled()
+    )
+    val appCheckProviderLabel = when {
+        !firebaseReady || !appCheckInstalled -> "App Check Inactive"
+        BuildConfig.DEBUG -> "Debug Provider"
+        else -> "reCAPTCHA Provider"
+    }
     val aiStatusPart = when {
+        !firebaseReady -> {
+            if (!aiTriageHealth.lastError.isNullOrBlank()) {
+                "AI Warn: ${aiTriageHealth.lastError}"
+            } else {
+                "AI Co-Pilot Unavailable (BYOK)"
+            }
+        }
         !aiTriageHealth.lastError.isNullOrBlank() -> "AI Warn: ${aiTriageHealth.lastError}"
         aiTriageHealth.isAnalyzing -> "AI Analyzing…"
         aiTriageHealth.lastLatencyMs != null -> "AI OK (${aiTriageHealth.lastLatencyMs}ms)"
@@ -603,7 +642,7 @@ fun buildDiagnosticsSystemSnapshot(
 
     // 5. BLE & SABRE IPC summaries
     val detectorSummaryLine = if (unidenState is UnidenConnectionState.Connected) {
-        "${detectorCapabilities.modelName.ifBlank { "Uniden R8" }} [BLE]"
+        "${detectorCapabilities.modelName.ifBlank { "Radar Detector" }} [BLE]"
     } else {
         "None [STANDALONE_GPS]"
     }
@@ -655,7 +694,9 @@ fun buildDiagnosticsSystemSnapshot(
         tileCacheTtlSavingsItem = tileCacheTtlSavingsItem,
         detectorSummaryLine = detectorSummaryLine,
         bleSummaryLine = bleSummaryLine,
-        sabreSummaryLine = sabreSummaryLine
+        sabreSummaryLine = sabreSummaryLine,
+        aiCopilotModelId = aiCopilotModelId,
+        aiTaggingModelId = aiTaggingModelId
     )
 }
 
@@ -1002,6 +1043,7 @@ fun DiagnosticsSelfModeReplayCard(
     onTriggerGpsDropout: () -> Unit,
     onSelectBogeyPreset: (ReplayBogeyPreset) -> Unit,
     onToggleOpenHeadunitLoop: () -> Unit = { com.example.service.SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
+    onSelectDetectorProfile: (LoopDetectorProfile) -> Unit = { com.example.service.SelfModeDriveReplayEngine.setLoopDetectorProfile(it) },
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -1090,11 +1132,16 @@ fun DiagnosticsSelfModeReplayCard(
                 )
             }
 
+            val activeProfileLabel = if (replayState.detectorProfile == LoopDetectorProfile.STANDALONE_GPS) {
+                "STANDALONE GPS (Ephemeral Mode)"
+            } else {
+                "${replayState.detectorProfile.shortLabel} LIVE (Ephemeral Mode)"
+            }
             Text(
                 text = if (replayState.isSimulationLoopActive) {
-                    "Loop Phase: ${replayState.loopPhaseLabel} • R8 LIVE (Ephemeral Mode)"
+                    "Loop Phase: ${replayState.loopPhaseLabel} • $activeProfileLabel"
                 } else {
-                    "Loop Status: ${replayState.loopPhaseLabel} • 150s Nav -> Arrival Gate -> 45s Free-Drive"
+                    "Loop Status: ${replayState.loopPhaseLabel} • ${replayState.detectorProfile.label} • 150s Nav -> Arrival Gate -> 45s Free-Drive"
                 },
                 fontFamily = MonoFontFamily,
                 fontSize = 11.sp,
@@ -1102,6 +1149,52 @@ fun DiagnosticsSelfModeReplayCard(
                 color = if (replayState.isSimulationLoopActive) SignalEmerald else secondaryTextColor,
                 modifier = Modifier.testTag("diagnostics_open_headunit_loop_status")
             )
+
+            Text(
+                text = "Loop Detector Profile",
+                style = MaterialTheme.typography.labelSmall,
+                color = secondaryTextColor
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LoopDetectorProfile.entries.forEach { profile ->
+                    val selected = replayState.detectorProfile == profile
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectDetectorProfile(profile) },
+                        label = {
+                            Text(
+                                text = profile.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmberDim else ElectricCyanDim,
+                            selectedLabelColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmber else ElectricCyan,
+                            containerColor = colors.cardElevated,
+                            labelColor = primaryTextColor
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selected,
+                            borderColor = colors.outline,
+                            selectedBorderColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmber else ElectricCyan
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_loop_detector_${profile.name.lowercase()}")
+                    )
+                }
+            }
 
             Text(
                 text = "${replayState.corridorSegmentLabel} • ${replayState.simulatedSpeedMph.roundToInt()} mph • " +
@@ -1569,5 +1662,349 @@ fun DiagnosticsCrashRingBufferCard(
             }
         }
     }
+}
+
+data class DiagnosticsAiModelOption(
+    val modelId: String,
+    val shortLabel: String
+)
+
+val DIAGNOSTICS_AI_MODEL_OPTIONS: List<DiagnosticsAiModelOption> = listOf(
+    DiagnosticsAiModelOption(modelId = "gemini-3.8-flash", shortLabel = "3.8 Flash"),
+    DiagnosticsAiModelOption(modelId = "gemini-3.5-flash-lite", shortLabel = "3.5 Flash-Lite"),
+    DiagnosticsAiModelOption(modelId = "gemini-4-hydrogen", shortLabel = "4 Hydrogen"),
+    DiagnosticsAiModelOption(modelId = "gemini-4-argon", shortLabel = "4 Argon")
+)
+
+@Composable
+fun DiagnosticsAiRuntimeModelsCard(
+    aiCopilotModelId: String,
+    aiTaggingModelId: String,
+    onSelectCopilotModel: (String) -> Unit,
+    onSelectTaggingModel: (String) -> Unit,
+    onResetToDefaults: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val normalizedCopilotId = AiModelOverrides.normalizeModelId(
+        aiCopilotModelId,
+        AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+    )
+    val normalizedTaggingId = AiModelOverrides.normalizeModelId(
+        aiTaggingModelId,
+        AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+    )
+    val isCustomOverride =
+        normalizedCopilotId != AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID ||
+            normalizedTaggingId != AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isCustomOverride) RadarAmber.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_ai_models_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (isCustomOverride) RadarAmber else ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.diagnostics_ai_models_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isCustomOverride) RadarAmber else ElectricCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                DiagnosticsStatusChip(
+                    text = stringResource(
+                        if (isCustomOverride) {
+                            R.string.diagnostics_ai_models_custom_badge
+                        } else {
+                            R.string.diagnostics_ai_models_default_badge
+                        }
+                    ),
+                    isOk = !isCustomOverride,
+                    modifier = Modifier.testTag("diagnostics_ai_models_status_chip")
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.diagnostics_ai_models_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = secondaryTextColor
+            )
+
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isWideLayout = maxWidth >= 600.dp
+                if (isWideLayout) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        DiagnosticsAiRoleSelectorBlock(
+                            roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
+                            activeModelId = normalizedCopilotId,
+                            defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+                            useGridLayout = true,
+                            accentColor = ElectricCyan,
+                            selectedContainerColor = ElectricCyanDim,
+                            roleTestTagPrefix = "diagnostics_ai_copilot",
+                            onSelectModel = onSelectCopilotModel,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DiagnosticsAiRoleSelectorBlock(
+                            roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
+                            activeModelId = normalizedTaggingId,
+                            defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+                            useGridLayout = true,
+                            accentColor = SignalEmerald,
+                            selectedContainerColor = SignalEmerald.copy(alpha = 0.18f),
+                            roleTestTagPrefix = "diagnostics_ai_tagging",
+                            onSelectModel = onSelectTaggingModel,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        DiagnosticsAiRoleSelectorBlock(
+                            roleTitle = stringResource(R.string.diagnostics_ai_models_copilot_role),
+                            activeModelId = normalizedCopilotId,
+                            defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
+                            useGridLayout = false,
+                            accentColor = ElectricCyan,
+                            selectedContainerColor = ElectricCyanDim,
+                            roleTestTagPrefix = "diagnostics_ai_copilot",
+                            onSelectModel = onSelectCopilotModel,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+                        DiagnosticsAiRoleSelectorBlock(
+                            roleTitle = stringResource(R.string.diagnostics_ai_models_tagging_role),
+                            activeModelId = normalizedTaggingId,
+                            defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
+                            useGridLayout = false,
+                            accentColor = SignalEmerald,
+                            selectedContainerColor = SignalEmerald.copy(alpha = 0.18f),
+                            roleTestTagPrefix = "diagnostics_ai_tagging",
+                            onSelectModel = onSelectTaggingModel,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onResetToDefaults,
+                enabled = isCustomOverride,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("diagnostics_ai_models_reset_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.diagnostics_ai_models_reset_defaults),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsAiRoleSelectorBlock(
+    roleTitle: String,
+    activeModelId: String,
+    defaultModelId: String,
+    useGridLayout: Boolean,
+    accentColor: Color,
+    selectedContainerColor: Color,
+    roleTestTagPrefix: String,
+    onSelectModel: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val isDefaultActive = activeModelId == defaultModelId
+    val isKnownOption = remember(activeModelId) {
+        DIAGNOSTICS_AI_MODEL_OPTIONS.any { it.modelId == activeModelId }
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = roleTitle,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = primaryTextColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            )
+            Surface(
+                color = if (isDefaultActive) colors.infoBg else colors.warningBg,
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.testTag("${roleTestTagPrefix}_active_badge")
+            ) {
+                Text(
+                    text = activeModelId,
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDefaultActive) colors.onInfo else colors.onWarning,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        if (useGridLayout) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DIAGNOSTICS_AI_MODEL_OPTIONS.chunked(2).forEach { rowOptions ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowOptions.forEach { option ->
+                            DiagnosticsAiModelOptionChip(
+                                option = option,
+                                isSelected = activeModelId == option.modelId,
+                                accentColor = accentColor,
+                                selectedContainerColor = selectedContainerColor,
+                                testTag = "${roleTestTagPrefix}_option_${option.modelId}",
+                                onClick = { onSelectModel(option.modelId) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DIAGNOSTICS_AI_MODEL_OPTIONS.forEach { option ->
+                    DiagnosticsAiModelOptionChip(
+                        option = option,
+                        isSelected = activeModelId == option.modelId,
+                        accentColor = accentColor,
+                        selectedContainerColor = selectedContainerColor,
+                        testTag = "${roleTestTagPrefix}_option_${option.modelId}",
+                        onClick = { onSelectModel(option.modelId) }
+                    )
+                }
+            }
+        }
+
+        if (!isKnownOption) {
+            Text(
+                text = stringResource(R.string.diagnostics_ai_models_custom_note, activeModelId),
+                fontFamily = MonoFontFamily,
+                fontSize = 10.5.sp,
+                color = RadarAmber
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsAiModelOptionChip(
+    option: DiagnosticsAiModelOption,
+    isSelected: Boolean,
+    accentColor: Color,
+    selectedContainerColor: Color,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val unselectedTextColor = if (colors.isDark) TextPrimary else Color(0xFF0F172A)
+    FilterChip(
+        selected = isSelected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = option.shortLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = selectedContainerColor,
+            selectedLabelColor = accentColor,
+            containerColor = colors.cardElevated,
+            labelColor = unselectedTextColor
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = isSelected,
+            borderColor = colors.outline,
+            selectedBorderColor = accentColor.copy(alpha = 0.8f),
+            borderWidth = 1.dp,
+            selectedBorderWidth = 1.5.dp
+        ),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .testTag(testTag)
+    )
 }
 

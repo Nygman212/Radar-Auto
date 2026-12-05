@@ -86,6 +86,11 @@ internal fun SettingsAutoLockoutsSection(
         } else {
             "Omni 360° Radius"
         }
+        val configuredLabel = if (settings.adapterType == AdapterType.AUTO) {
+            "Auto-Detect"
+        } else {
+            "${detectorCapabilities.modelName} ($profileModeText)"
+        }
         val detectorStatusSummary = if (uiPolicy.mode == DriverMode.STANDARD) {
             if (isConnected) {
                 "${detectorCapabilities.modelName} • Connected"
@@ -96,7 +101,7 @@ internal fun SettingsAutoLockoutsSection(
             if (isConnected) {
                 "${detectorCapabilities.modelName} ($profileModeText) • $lockoutGeometryText"
             } else {
-                "Standalone GPS • Configured: ${detectorCapabilities.modelName} ($profileModeText • $lockoutGeometryText)"
+                "Standalone GPS • Configured: $configuredLabel • $lockoutGeometryText"
             }
         }
         Row(

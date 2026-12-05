@@ -847,7 +847,7 @@ internal fun UnidenTelemetryCard(
                             is UnidenConnectionState.Connected -> "${connectionState.deviceName} • ${if (isMuted) "MUTED" else "ARMED"}"
                             is UnidenConnectionState.Connecting -> "Connecting to ${connectionState.deviceName}..."
                             is UnidenConnectionState.PairingRequired -> "System Bluetooth pairing required"
-                            is UnidenConnectionState.Scanning -> "Scanning for $modelName..."
+                            is UnidenConnectionState.Scanning -> "Scanning for Radar Detector..."
                             is UnidenConnectionState.Error -> connectionState.message
                             UnidenConnectionState.Disconnected -> "Disconnected • Tap Pair / Link"
                         }
@@ -865,41 +865,43 @@ internal fun UnidenTelemetryCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val nextMode = when (automationState.activeMode) {
-                        UnidenSensitivityMode.AUTO -> UnidenSensitivityMode.HIGHWAY
-                        UnidenSensitivityMode.HIGHWAY -> UnidenSensitivityMode.CITY
-                        UnidenSensitivityMode.CITY -> UnidenSensitivityMode.AUTO
-                        UnidenSensitivityMode.ADVANCED -> UnidenSensitivityMode.AUTO
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = tc.accentContainer,
-                        border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.55f)),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onCycleR8Mode(nextMode) }
-                            .testTag("r8_sensitivity_mode_chip")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    if (detectorCapabilities.adapterType == com.example.state.AdapterType.UNIDEN) {
+                        val nextMode = when (automationState.activeMode) {
+                            UnidenSensitivityMode.AUTO -> UnidenSensitivityMode.HIGHWAY
+                            UnidenSensitivityMode.HIGHWAY -> UnidenSensitivityMode.CITY
+                            UnidenSensitivityMode.CITY -> UnidenSensitivityMode.AUTO
+                            UnidenSensitivityMode.ADVANCED -> UnidenSensitivityMode.AUTO
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = tc.accentContainer,
+                            border = BorderStroke(1.dp, tc.accent.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onCycleR8Mode(nextMode) }
+                                .testTag("r8_sensitivity_mode_chip")
                         ) {
-                            Text(
-                                text = automationState.activeMode.shortCode,
-                                fontFamily = MonoFontFamily,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = tc.onAccentContainer
-                            )
-                            if (automationState.bsmFilteredCount > 0) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Text(
-                                    text = "BSM-${automationState.bsmFilteredCount}",
+                                    text = automationState.activeMode.shortCode,
                                     fontFamily = MonoFontFamily,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = tc.successAccent
+                                    fontWeight = FontWeight.Bold,
+                                    color = tc.onAccentContainer
                                 )
+                                if (automationState.bsmFilteredCount > 0) {
+                                    Text(
+                                        text = "BSM-${automationState.bsmFilteredCount}",
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tc.successAccent
+                                    )
+                                }
                             }
                         }
                     }

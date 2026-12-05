@@ -73,8 +73,8 @@ class SessionManager {
         const val POLICE_KA_TOLERANCE_GHZ: Double = 0.050
         const val IO_KA_MIN_STRENGTH_TEN: Int = 3
         private const val POLICE_KA_TOLERANCE_MHZ: Int = 50
-        private const val RETRIGGER_FREQ_TOLERANCE_GHZ: Double = 0.015
-        private const val RETRIGGER_FREQ_TOLERANCE_MHZ: Int = 15
+        private const val RETRIGGER_FREQ_TOLERANCE_GHZ: Double = 0.005
+        private const val RETRIGGER_FREQ_TOLERANCE_MHZ: Int = 5
         private const val DEBOUNCE_GAP_RESET_MS: Long = 2_000L
 
         val POLICE_KA_CENTERS_GHZ: List<Double> = listOf(33.800, 34.700, 35.500)
@@ -160,11 +160,12 @@ class SessionManager {
             freqA: Double?,
             bandB: RadarBand,
             freqB: Double?
-        ): Boolean {
-            if (bandA != bandB) return false
-            if (freqA == null || freqB == null) return freqA == freqB
-            return RadarSignalIntelligence.frequenciesMatch(freqA, freqB, RETRIGGER_FREQ_TOLERANCE_GHZ)
-        }
+        ): Boolean = matchesSameSourceMhz(
+            bandA = bandA,
+            freqAMhz = Bogey.normalizeGhzToMhz(freqA),
+            bandB = bandB,
+            freqBMhz = Bogey.normalizeGhzToMhz(freqB)
+        )
 
         fun isSameKaFrequencyMhz(ghostFreqMhz: Int?, incomingFreqMhz: Int?): Boolean {
             if (ghostFreqMhz == null || incomingFreqMhz == null) return true
@@ -178,19 +179,17 @@ class SessionManager {
         /**
          * Returns true when a Ka-band re-trigger packet matches the held Ghost Tail frequency.
          */
-        fun isSameKaFrequency(ghostFreqGhz: Double?, incomingFreqGhz: Double?): Boolean {
-            if (ghostFreqGhz == null || incomingFreqGhz == null) return true
-            return RadarSignalIntelligence.frequenciesMatch(
-                ghostFreqGhz,
-                incomingFreqGhz,
-                RETRIGGER_FREQ_TOLERANCE_GHZ
+        fun isSameKaFrequency(ghostFreqGhz: Double?, incomingFreqGhz: Double?): Boolean =
+            isSameKaFrequencyMhz(
+                ghostFreqMhz = Bogey.normalizeGhzToMhz(ghostFreqGhz),
+                incomingFreqMhz = Bogey.normalizeGhzToMhz(incomingFreqGhz)
             )
-        }
     }
 
     private data class DebounceCandidate(
         val band: RadarBand,
         val frequencyGhz: Double?,
+        val frequencyMhz: Int?,
         val startedAtMs: Long,
         var lastSeenAtMs: Long,
         var peakSignalBars: Int,
@@ -202,6 +201,7 @@ class SessionManager {
     private data class ActiveSession(
         val band: RadarBand,
         var frequencyGhz: Double?,
+        var frequencyMhz: Int?,
         var activeRfStartedAtMs: Long,
         var lastRfSeenAtMs: Long,
         var peakSignalBars: Int,
@@ -215,6 +215,7 @@ class SessionManager {
         val templateAlert: UnidenAlert,
         val band: RadarBand,
         val frequencyGhz: Double?,
+        val frequencyMhz: Int?,
         val peakSignalBars: Int,
         val maxBars: Int,
         val lastDirection: RadarDirection,
@@ -323,6 +324,8 @@ class SessionManager {
             return handleSignalLoss(nowMs)
         }
 
+        val incomingFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+
         // 1. Check active GHOST_TAIL first
         val ghost = ghostSession
         if (currentState == RadarSessionState.GHOST_TAIL && ghost != null) {
@@ -331,7 +334,7 @@ class SessionManager {
                 currentState = RadarSessionState.IDLE
             } else {
                 // Same Ka frequency re-triggers seamlessly back to ACTIVE without duplicate TTS
-                if (alert.band == RadarBand.KA && isSameKaFrequency(ghost.frequencyGhz, alert.frequencyGhz)) {
+                if (alert.band == RadarBand.KA && isSameKaFrequencyMhz(ghost.frequencyMhz, incomingFreqMhz)) {
                     val effectiveDirection = if (alert.direction != RadarDirection.UNKNOWN) {
                         alert.direction
                     } else {
@@ -345,11 +348,13 @@ class SessionManager {
                         isGhostTail = false,
                         ghostTailRemainingSec = 0
                     )
+                    val resolvedMhz = incomingFreqMhz ?: ghost.frequencyMhz
                     ghostSession = null
                     debounceCandidate = null
                     activeSession = ActiveSession(
                         band = RadarBand.KA,
-                        frequencyGhz = alert.frequencyGhz ?: ghost.frequencyGhz,
+                        frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz) ?: ghost.frequencyGhz,
+                        frequencyMhz = resolvedMhz,
                         activeRfStartedAtMs = nowMs,
                         lastRfSeenAtMs = nowMs,
                         peakSignalBars = promotedPeak,
@@ -384,11 +389,14 @@ class SessionManager {
         // 2. Check existing ACTIVE session
         val active = activeSession
         if (currentState == RadarSessionState.ACTIVE && active != null) {
-            if (matchesSameSource(active.band, active.frequencyGhz, alert.band, alert.frequencyGhz)) {
+            if (matchesSameSourceMhz(active.band, active.frequencyMhz, alert.band, incomingFreqMhz)) {
                 active.lastRfSeenAtMs = nowMs
                 active.peakSignalBars = maxOf(active.peakSignalBars, alert.signalBars)
                 active.maxBars = maxOf(active.maxBars, alert.maxBars.coerceAtLeast(1))
-                if (alert.frequencyGhz != null && alert.frequencyGhz > 0.0) {
+                if (incomingFreqMhz != null && incomingFreqMhz > 0) {
+                    active.frequencyMhz = incomingFreqMhz
+                    active.frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(incomingFreqMhz)
+                } else if (alert.frequencyGhz != null && alert.frequencyGhz > 0.0) {
                     active.frequencyGhz = alert.frequencyGhz
                 }
                 if (alert.direction != RadarDirection.UNKNOWN) {
@@ -473,9 +481,11 @@ class SessionManager {
             isGhostTail = false,
             ghostTailRemainingSec = 0
         )
+        val resolvedMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
         activeSession = ActiveSession(
             band = alert.band,
-            frequencyGhz = alert.frequencyGhz,
+            frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz),
+            frequencyMhz = resolvedMhz,
             activeRfStartedAtMs = nowMs,
             lastRfSeenAtMs = nowMs,
             peakSignalBars = alert.signalBars,
@@ -495,9 +505,10 @@ class SessionManager {
     }
 
     private fun beginOrAdvanceDebounce(alert: UnidenAlert, nowMs: Long): SessionUpdate {
+        val incomingFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
         val existing = debounceCandidate
         val sameSource = existing != null &&
-            matchesSameSource(existing.band, existing.frequencyGhz, alert.band, alert.frequencyGhz) &&
+            matchesSameSourceMhz(existing.band, existing.frequencyMhz, alert.band, incomingFreqMhz) &&
             (nowMs - existing.lastSeenAtMs) <= DEBOUNCE_GAP_RESET_MS
 
         if (sameSource) {
@@ -517,9 +528,11 @@ class SessionManager {
                     isGhostTail = false,
                     ghostTailRemainingSec = 0
                 )
+                val resolvedMhz = incomingFreqMhz ?: existing.frequencyMhz
                 activeSession = ActiveSession(
                     band = alert.band,
-                    frequencyGhz = alert.frequencyGhz ?: existing.frequencyGhz,
+                    frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz) ?: existing.frequencyGhz,
+                    frequencyMhz = resolvedMhz,
                     activeRfStartedAtMs = existing.startedAtMs,
                     lastRfSeenAtMs = nowMs,
                     peakSignalBars = existing.peakSignalBars,
@@ -543,7 +556,8 @@ class SessionManager {
 
         debounceCandidate = DebounceCandidate(
             band = alert.band,
-            frequencyGhz = alert.frequencyGhz,
+            frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(incomingFreqMhz),
+            frequencyMhz = incomingFreqMhz,
             startedAtMs = nowMs,
             lastSeenAtMs = nowMs,
             peakSignalBars = alert.signalBars,
@@ -572,6 +586,7 @@ class SessionManager {
             ),
             band = active.band,
             frequencyGhz = active.frequencyGhz,
+            frequencyMhz = active.frequencyMhz,
             peakSignalBars = active.peakSignalBars,
             maxBars = active.maxBars,
             lastDirection = active.lastDirection,

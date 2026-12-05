@@ -210,6 +210,7 @@ abstract class RadarDetectorAdapter(
     }
 
     fun clearListeners() {
+        cancelWatchdogJobs()
         synchronized(bogeyListeners) { bogeyListeners.clear() }
         synchronized(stateListeners) { stateListeners.clear() }
     }

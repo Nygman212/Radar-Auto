@@ -149,12 +149,17 @@ class CarQuickActionsScreen(carContext: CarContext) : Screen(carContext) {
         val instantMuteSec = RadarAppState.remainingInstantMuteSeconds()
         val activeDest = RadarAppState.activeDestination.value
         val isListening = voiceState is VoiceListeningState.Listening
+        val caps = RadarAppState.activeDetectorCapabilities.value
+        val isDetectorConnected = RadarAppState.unidenConnectionState.value is com.example.state.UnidenConnectionState.Connected
+        val detectorShortLabel = if (isDetectorConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
+        val detectorModelLabel = if (isDetectorConnected) caps.modelName.ifBlank { "radar detector" } else "radar detector"
 
         val actionsBuilder = ItemList.Builder()
-            .addItem(
+        if (caps.supportsUserMark) {
+            actionsBuilder.addItem(
                 Row.Builder()
-                    .setTitle("Drop R8 User Mark")
-                    .addText("Save current GPS spot on Uniden R8")
+                    .setTitle("Drop $detectorShortLabel User Mark")
+                    .addText("Save current GPS spot on $detectorModelLabel")
                     .setOnClickListener {
                         ensureServiceRunning()
                         val fb = RadarAppState.sendR8UserMark()
@@ -162,29 +167,30 @@ class CarQuickActionsScreen(carContext: CarContext) : Screen(carContext) {
                     }
                     .build()
             )
-            .addItem(
-                Row.Builder()
-                    .setTitle(
-                        if (instantMuteSec > 0) "Cancel Instant Mute (${instantMuteSec}s)"
-                        else "60s Instant Mute"
-                    )
-                    .addText(
-                        if (instantMuteSec > 0) "Tap to restore radar audio immediately"
-                        else "Silence R8 & alerts for 60 seconds"
-                    )
-                    .setOnClickListener {
-                        ensureServiceRunning()
-                        if (RadarAppState.isInstantMuteActive()) {
-                            RadarAppState.cancelInstantMute()
-                            CarToast.makeText(carContext, "Instant Mute cancelled", CarToast.LENGTH_SHORT).show()
-                        } else {
-                            RadarAppState.activateInstantMute()
-                            CarToast.makeText(carContext, "Muted for 60 seconds", CarToast.LENGTH_SHORT).show()
-                        }
-                        invalidate()
+        }
+        actionsBuilder.addItem(
+            Row.Builder()
+                .setTitle(
+                    if (instantMuteSec > 0) "Cancel Instant Mute (${instantMuteSec}s)"
+                    else "60s Instant Mute"
+                )
+                .addText(
+                    if (instantMuteSec > 0) "Tap to restore radar audio immediately"
+                    else "Silence $detectorShortLabel & alerts for 60 seconds"
+                )
+                .setOnClickListener {
+                    ensureServiceRunning()
+                    if (RadarAppState.isInstantMuteActive()) {
+                        RadarAppState.cancelInstantMute()
+                        CarToast.makeText(carContext, "Instant Mute cancelled", CarToast.LENGTH_SHORT).show()
+                    } else {
+                        RadarAppState.activateInstantMute()
+                        CarToast.makeText(carContext, "Muted for 60 seconds", CarToast.LENGTH_SHORT).show()
                     }
-                    .build()
-            )
+                    invalidate()
+                }
+                .build()
+        )
             .addItem(
                 Row.Builder()
                     .setTitle("Report Police Ahead")

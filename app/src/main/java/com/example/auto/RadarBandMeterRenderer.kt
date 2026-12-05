@@ -426,13 +426,15 @@ object RadarBandMeterRenderer {
     }
 
     /**
-     * Sorts live tracked bogeys strictly by threat priority (`Laser > Ka > K > MRCD > Gatso > X`),
-     * then live signal strength descending, then instant-on priority, then frequency/key.
+     * Sorts live tracked bogeys strictly by priority flag (`isPriority`), then threat priority
+     * (`Laser > Ka > K > MRCD > Gatso > X`), then live signal strength descending, then instant-on
+     * priority, then frequency/key.
      */
     fun sortBogeysByPriority(bogeys: List<com.example.state.TrackedBogey>): List<com.example.state.TrackedBogey> {
         if (bogeys.size <= 1) return bogeys
         return bogeys.sortedWith(
-            compareByDescending<com.example.state.TrackedBogey> { radarPriorityRank(it.band) }
+            compareByDescending<com.example.state.TrackedBogey> { if (it.isPriority) 1 else 0 }
+                .thenByDescending { radarPriorityRank(it.band) }
                 .thenByDescending { it.signalBars }
                 .thenByDescending { if (it.isInstantOn) 1 else 0 }
                 .thenByDescending { it.frequencyGhz ?: 0.0 }
@@ -441,16 +443,16 @@ object RadarBandMeterRenderer {
     }
 
     /**
-     * Sorts normalized hardware-agnostic [com.example.state.Bogey] frames strictly by threat
-     * priority (`Laser > Ka > K > MRCD > Gatso > X`), then signal strength descending, then
-     * priority flag, then frequency MHz.
+     * Sorts normalized hardware-agnostic [com.example.state.Bogey] frames strictly by priority
+     * flag (`isPriority`), then threat priority (`Laser > Ka > K > MRCD > Gatso > X`), then
+     * signal strength descending, then frequency MHz.
      */
     fun sortNormalizedBogeysByPriority(bogeys: List<com.example.state.Bogey>): List<com.example.state.Bogey> {
         if (bogeys.size <= 1) return bogeys
         return bogeys.sortedWith(
-            compareByDescending<com.example.state.Bogey> { radarPriorityRank(it.band) }
+            compareByDescending<com.example.state.Bogey> { if (it.isPriority) 1 else 0 }
+                .thenByDescending { radarPriorityRank(it.band) }
                 .thenByDescending { it.signalStrength }
-                .thenByDescending { if (it.isPriority) 1 else 0 }
                 .thenByDescending { it.frequencyMhz ?: 0 }
                 .thenBy { it.id }
         )

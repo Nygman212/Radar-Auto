@@ -2,7 +2,9 @@ package com.example.service
 
 import android.location.Location
 import com.example.state.ActiveNavigationState
+import com.example.state.Bogey
 import com.example.state.DeadReckoningState
+import com.example.state.DetectorCapabilities
 import com.example.state.DetectorSessionMode
 import com.example.state.EnforcementRiskState
 import com.example.state.FilterMode
@@ -15,6 +17,9 @@ import com.example.state.RadarAppState
 import com.example.state.TelemetryRenderDataHub
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
+import com.example.uniden.UnidenAdapter
+import com.example.uniden.UnidenPacketParser
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -28,6 +33,84 @@ import kotlin.math.sin
  * for [SelfModeDriveReplayEngine].
  */
 internal object SelfModeLoopScheduler {
+
+    @Volatile
+    private var ephemeralAdapterInitialized: Boolean = false
+
+    private val ephemeralLoopAdapter: UnidenAdapter by lazy {
+        ephemeralAdapterInitialized = true
+        UnidenAdapter(
+            context = null,
+            scope = null,
+            initialModel = UnidenDetectorModel.R8,
+            bleCommandTransport = null
+        )
+    }
+
+    fun resetEphemeralLoopAdapter() {
+        if (!ephemeralAdapterInitialized) return
+        ephemeralLoopAdapter.disconnect()
+        ephemeralLoopAdapter.clearListeners()
+    }
+
+    fun setLoopDetectorProfile(profile: LoopDetectorProfile) {
+        val current = SelfModeDriveReplayEngine._state.value
+        if (current.detectorProfile == profile && !current.isSimulationLoopActive) return
+        SelfModeDriveReplayEngine._state.value = current.copy(detectorProfile = profile)
+        RadarAppState.appendLog("REPLAY", "Open Headunit Loop Detector switched to ${profile.label}")
+        if (current.isSimulationLoopActive || RadarAppState.isSimulationLoopActive.value) {
+            applyDetectorProfileNow(profile)
+        }
+    }
+
+    internal fun applyDetectorProfileNow(profile: LoopDetectorProfile) {
+        val nowMs = System.currentTimeMillis()
+        if (profile == LoopDetectorProfile.STANDALONE_GPS) {
+            resetEphemeralLoopAdapter()
+            SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = true)
+            RadarAppState.updateActiveNormalizedBogeys(emptyList())
+            RadarAppState.updateActiveDetectorCapabilities(DetectorCapabilities.GENERIC_DETECTOR)
+            return
+        }
+        val model = profile.unidenModel ?: UnidenDetectorModel.R8
+        val isMutedNow = RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.isManualMuteActive(nowMs) ||
+            RadarAppState.r8Muted.value
+        RadarAppState.setWasDetectorConnectedThisSession(true)
+        RadarAppState.updateUnidenConnectionState(
+            UnidenConnectionState.Connected(
+                deviceName = profile.deviceName ?: "Uniden ${model.capabilities.shortName} (Loop)",
+                deviceAddress = "00:R8:LO:OP:79:4C",
+                isMuted = isMutedNow
+            )
+        )
+        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+        ephemeralLoopAdapter.setUserSelectedModel(model)
+        RadarAppState.updateActiveDetectorCapabilities(model.capabilities)
+    }
+
+    internal fun feedEphemeralLoopAlertFrame(
+        profile: LoopDetectorProfile,
+        bandByte: Int,
+        signalBars: Int,
+        directionByte: Int,
+        isMuted: Boolean,
+        frequencyMhz: Int
+    ): List<Bogey> {
+        val model = profile.unidenModel ?: return emptyList()
+        if (ephemeralLoopAdapter.detectedModel != model) {
+            ephemeralLoopAdapter.setUserSelectedModel(model)
+        }
+        val frame = UnidenPacketParser.buildChecksummedAlertFrame(
+            bandByte = bandByte,
+            signalBars = signalBars,
+            directionByte = directionByte,
+            isMuted = isMuted,
+            frequencyMhz = frequencyMhz
+        )
+        ephemeralLoopAdapter.feedRawPacketForTest(frame)
+        return ephemeralLoopAdapter.activeBogeys
+    }
 
     fun toggleOpenHeadunitLoop() {
         if (SelfModeDriveReplayEngine._state.value.isSimulationLoopActive) {
@@ -47,6 +130,7 @@ internal object SelfModeLoopScheduler {
         SelfModeDriveReplayEngine.faultExpiresAtMs = 0L
         SelfModeDriveReplayEngine.hasSyntheticThreatOverride = true
 
+        val selectedProfile = SelfModeDriveReplayEngine._state.value.detectorProfile
         val nowMs = System.currentTimeMillis()
         RadarAppState.updateSimulationLoopActive(true)
         SelfModeDriveReplayEngine._isRunning.value = true
@@ -61,6 +145,7 @@ internal object SelfModeLoopScheduler {
                 activeFault = ReplayFaultMode.NONE,
                 faultRemainingSec = 0,
                 bogeyPreset = ReplayBogeyPreset.CLEAR_0,
+                detectorProfile = selectedProfile,
                 corridorSegmentLabel = "NY-9A N • Launch",
                 simulatedSpeedMph = 0.0,
                 simulatedAltitudeFeet = 120,
@@ -71,7 +156,7 @@ internal object SelfModeLoopScheduler {
         )
         RadarAppState.appendLog(
             "REPLAY",
-            "Started Open Headunit Continuous Scripted Loop (150s Nav -> Gated Arrival -> 45s Free-Drive)"
+            "Started Open Headunit Continuous Scripted Loop (${selectedProfile.label} • 150s Nav -> Gated Arrival -> 45s Free-Drive)"
         )
 
         // Emit t=0s immediately so HUD, map, gauges, and Diagnostics reflect live state without waiting 1s
@@ -174,12 +259,15 @@ internal object SelfModeLoopScheduler {
         RadarAppState.updateGpsLossMuteState(GpsLossMuteState())
         RadarAppState.updateEnforcementRisk(EnforcementRiskState())
         SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+        RadarAppState.updateActiveNormalizedBogeys(emptyList())
+        resetEphemeralLoopAdapter()
         SelfModeDriveReplayEngine.resetEphemeralLiveGaugeAndMotion()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, "TomTom Navigation Ready")
         if (!RadarAppState.carSessionActive.value) {
             ClusterPacketMirrorBus.resetToIdle()
         }
 
+        val preservedProfile = SelfModeDriveReplayEngine._state.value.detectorProfile
         SelfModeDriveReplayEngine.updateReplayState(
             SelfModeReplayState(
                 isRunning = false,
@@ -189,6 +277,7 @@ internal object SelfModeLoopScheduler {
                 activeFault = ReplayFaultMode.NONE,
                 faultRemainingSec = 0,
                 bogeyPreset = ReplayBogeyPreset.CLEAR_0,
+                detectorProfile = preservedProfile,
                 corridorSegmentLabel = "Standby",
                 simulatedSpeedMph = 0.0,
                 simulatedAltitudeFeet = 120,
@@ -432,16 +521,9 @@ internal object SelfModeLoopScheduler {
         RadarAppState.updateRouteAlternatives(listOf(SelfModeCorridorFixtures.corridorRoutePlan), 0)
         RadarAppState.updateActiveRouteStepState(SelfModeCorridorFixtures.corridorRoutePlan, 0)
 
-        // Force Uniden R8 Connected baseline (R8 LIVE, supportsArrows = true)
-        RadarAppState.setWasDetectorConnectedThisSession(true)
-        RadarAppState.updateUnidenConnectionState(
-            UnidenConnectionState.Connected(
-                deviceName = "Uniden R8 (Loop)",
-                deviceAddress = "00:R8:LO:OP:79:4C",
-                isMuted = false
-            )
-        )
-        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+        // Configure detector profile baseline (R8, R4, R9, or Standalone GPS)
+        val selectedProfile = SelfModeDriveReplayEngine._state.value.detectorProfile
+        applyDetectorProfileNow(selectedProfile)
         RadarAppState.updateEphemeralSimulationEncounters(
             SelfModeCorridorFixtures.buildLoopEphemeralHeatmapEncounters(nowMs)
         )
@@ -465,18 +547,8 @@ internal object SelfModeLoopScheduler {
         val carPoint = LatLngPoint(pose.lat, pose.lng)
         val headingDeg = pose.bearingDeg.toDouble()
 
-        // Force Uniden R8 Connected baseline (R8 LIVE, supportsArrows = true)
-        val isMutedNow = RadarAppState.isInstantMuteActive(nowMs) ||
-            RadarAppState.isManualMuteActive(nowMs) ||
-            RadarAppState.r8Muted.value
-        RadarAppState.updateUnidenConnectionState(
-            UnidenConnectionState.Connected(
-                deviceName = "Uniden R8 (Loop)",
-                deviceAddress = "00:R8:LO:OP:79:4C",
-                isMuted = isMutedNow
-            )
-        )
-        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+        val selectedProfile = SelfModeDriveReplayEngine._state.value.detectorProfile
+        applyDetectorProfileNow(selectedProfile)
 
         // Publish Location, Road, Speed Limit, and Free-Drive Info
         RadarAppState.updateLocation(location)
@@ -591,7 +663,8 @@ internal object SelfModeLoopScheduler {
             headingDeg = headingDeg,
             effectiveMuted = effectiveMuted,
             cycleStartedAtMs = cycleStartedAtMs,
-            nowMs = nowMs
+            nowMs = nowMs,
+            detectorProfile = selectedProfile
         )
 
         // Append any ephemeral in-memory user-reported alerts created via REPORT button during the loop
@@ -610,10 +683,14 @@ internal object SelfModeLoopScheduler {
             nowMs = nowMs
         )
 
-        val radarCountSoFar = when {
-            sec >= 90 -> 4
-            sec >= 70 -> 1
-            else -> 0
+        val radarCountSoFar = if (selectedProfile == LoopDetectorProfile.STANDALONE_GPS) {
+            0
+        } else {
+            when {
+                sec >= 90 -> 4
+                sec >= 70 -> 1
+                else -> 0
+            }
         }
         val hazardCountSoFar = when {
             sec >= 90 -> 3
@@ -861,14 +938,8 @@ internal object SelfModeLoopScheduler {
         val effectiveMuted = RadarAppState.isInstantMuteActive(nowMs) ||
             RadarAppState.isManualMuteActive(nowMs) ||
             RadarAppState.r8Muted.value
-        RadarAppState.updateUnidenConnectionState(
-            UnidenConnectionState.Connected(
-                deviceName = "Uniden R8 (Loop)",
-                deviceAddress = "00:R8:LO:OP:79:4C",
-                isMuted = effectiveMuted
-            )
-        )
-        RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+        val selectedProfile = SelfModeDriveReplayEngine._state.value.detectorProfile
+        applyDetectorProfileNow(selectedProfile)
 
         val threatWindow = SelfModeCorridorFixtures.applyLoopFreeDriveThreatWindow(
             clampedSec = clampedSec,
@@ -878,7 +949,8 @@ internal object SelfModeLoopScheduler {
             effectiveMuted = effectiveMuted,
             cycleStartedAtMs = cycleStartedAtMs,
             nowMs = nowMs,
-            freeDriveDurationSec = SelfModeDriveReplayEngine.LOOP_FREE_DRIVE_DURATION_SEC
+            freeDriveDurationSec = SelfModeDriveReplayEngine.LOOP_FREE_DRIVE_DURATION_SEC,
+            detectorProfile = selectedProfile
         )
 
         val driverReports = RadarAppState.driverReportedAlerts.value
@@ -896,6 +968,11 @@ internal object SelfModeLoopScheduler {
             nowMs = nowMs
         )
 
+        val freeDriveRadarHits = if (selectedProfile == LoopDetectorProfile.STANDALONE_GPS) {
+            0
+        } else {
+            if (clampedSec >= 24) 5 else 4
+        }
         SelfModeDriveReplayEngine.recordEphemeralLoopStepTelemetry(
             lat = lat,
             lng = lng,
@@ -905,7 +982,7 @@ internal object SelfModeLoopScheduler {
             isGpsDropout = false,
             elapsedCycleSec = SelfModeDriveReplayEngine.LOOP_NAV_DURATION_SEC + clampedSec,
             activeDestinationName = null,
-            radarHitsCount = if (clampedSec >= 24) 5 else 4,
+            radarHitsCount = freeDriveRadarHits,
             hazardHitsCount = (if (clampedSec >= 12) 4 else 3) + driverReports.size,
             nowMs = nowMs
         )

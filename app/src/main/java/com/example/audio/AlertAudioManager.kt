@@ -270,13 +270,15 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
      * Re-arms automatically once the signal has disappeared for >= RADAR_CLEAR_REARM_MS.
      */
     fun shouldAnnounceRadar(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (isGlobalAudioMuted(nowMs) ||
+        if (alert.isJunked ||
+            isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
             isStandaloneLockoutZoneMuted() ||
             RadarAppState.isAlertMuted(alert.id, nowMs)
         ) return false
         pruneExpiredEntries(announcedRadarKeys, nowMs, RADAR_CLEAR_REARM_MS * 4L)
-        val key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz)
+        val freqMhz = alert.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val key = RadarSignalIntelligence.frequencyKeyMhz(alert.band, freqMhz)
         val lastSeen = announcedRadarKeys[key]
         announcedRadarKeys[key] = nowMs
         return lastSeen == null || (nowMs - lastSeen) >= RADAR_CLEAR_REARM_MS
@@ -287,7 +289,9 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
      * duplicate TTS speech (used when an IO Ghost Tail re-triggers back to live ACTIVE status).
      */
     fun refreshRadarAnnouncementWindow(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()) {
-        val key = RadarSignalIntelligence.frequencyKey(alert.band, alert.frequencyGhz)
+        if (alert.isJunked) return
+        val freqMhz = alert.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val key = RadarSignalIntelligence.frequencyKeyMhz(alert.band, freqMhz)
         announcedRadarKeys[key] = nowMs
     }
 
@@ -322,7 +326,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
     fun speakRadarAlert(alert: UnidenAlert, isInstantOn: Boolean = false) {
         val nowMs = System.currentTimeMillis()
-        if (alert.isMuted ||
+        if (alert.isJunked ||
+            alert.isMuted ||
             isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
             isStandaloneLockoutZoneMuted() ||
@@ -360,7 +365,8 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
      * Never interrupts active TTS speech or an in-flight primary alert tone.
      */
     fun maybePlayGeigerTick(alert: UnidenAlert, nowMs: Long = System.currentTimeMillis()) {
-        if (alert.isMuted ||
+        if (alert.isJunked ||
+            alert.isMuted ||
             isGlobalAudioMuted(nowMs) ||
             RadarAppState.isInstantMuteActive(nowMs) ||
             isStandaloneLockoutZoneMuted() ||

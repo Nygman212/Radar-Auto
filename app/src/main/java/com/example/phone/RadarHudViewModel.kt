@@ -170,6 +170,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val lastSabrePollMs = RadarAppState.lastSabrePollMs
     val tomTomApiHealth = RadarAppState.tomTomApiHealth
     val aiTriageHealth = RadarAppState.aiTriageHealth
+    val aiModelOverrides: StateFlow<com.example.state.AiModelOverrides> = RadarAppState.aiModelOverrides
+    val aiCopilotModelId: StateFlow<String> = RadarAppState.aiCopilotModelId
+    val aiTaggingModelId: StateFlow<String> = RadarAppState.aiTaggingModelId
     val filteredSabreAlerts = RadarAppState.filteredSabreAlerts
     val rawSabreAlerts = RadarAppState.rawSabreAlerts
     val filterMode = RadarAppState.filterMode
@@ -417,6 +420,18 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 RadarAppState.updateDriverModeState(modeState)
             }
         }
+        val aiModelVersionBeforeLoad = RadarAppState.currentAiModelMutationVersion()
+        var isFirstAiModelEmission = true
+        viewModelScope.launch {
+            settingsStore.aiModelOverridesFlow.collect { overrides ->
+                if (isFirstAiModelEmission) {
+                    isFirstAiModelEmission = false
+                    RadarAppState.hydrateAiModelOverridesIfUnchanged(aiModelVersionBeforeLoad, overrides)
+                } else {
+                    RadarAppState.updateAiModelOverrides(overrides)
+                }
+            }
+        }
         viewModelScope.launch {
             favoriteDestinationsStore.favoriteDestinationsFlow.collect { saved ->
                 RadarAppState.updateFavoriteDestinations(saved)
@@ -537,7 +552,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         val active = activeRadarAlert.value
         if (active != null && (active.band == RadarBand.K || active.band == RadarBand.X)) {
             lockoutActiveAlert()
-        } else {
+        } else if (activeDetectorCapabilities.value.supportsUserMark) {
             sendUserMarkR8()
         }
     }
@@ -591,7 +606,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Bluetooth permission required to scan for Uniden R8; remaining in Standalone GPS mode"
+                "Bluetooth permission required to scan for radar detector; remaining in Standalone GPS mode"
             )
             return
         }
@@ -614,7 +629,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         if (!UnidenR8BleManager.hasBluetoothPermissions(getApplication())) {
             RadarAppState.updateUnidenConnectionState(
                 com.example.state.UnidenConnectionState.PairingRequired(
-                    "Grant Bluetooth permissions to connect to Uniden R8."
+                    "Grant Bluetooth permissions to connect to radar detector."
                 )
             )
             RadarAppState.appendLog(
@@ -883,6 +898,35 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun setDiagnosticsUnlocked(unlocked: Boolean) {
         saveSettings(settings.value.copy(diagnosticsUnlocked = unlocked))
+    }
+
+    fun setAiCopilotModelId(modelId: String) {
+        val normalized = com.example.state.AiModelOverrides.normalizeModelId(
+            modelId,
+            com.example.state.AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+        )
+        RadarAppState.updateAiCopilotModelId(normalized)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveAiCopilotModelId(normalized)
+        }
+    }
+
+    fun setAiTaggingModelId(modelId: String) {
+        val normalized = com.example.state.AiModelOverrides.normalizeModelId(
+            modelId,
+            com.example.state.AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+        )
+        RadarAppState.updateAiTaggingModelId(normalized)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveAiTaggingModelId(normalized)
+        }
+    }
+
+    fun resetAiModelOverridesToDefaults() {
+        RadarAppState.resetAiModelOverridesToDefaults()
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.resetAiModelOverridesToDefaults()
+        }
     }
 
     fun setTelemetrySlotMode(mode: TelemetrySlotMode) {
@@ -1513,6 +1557,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun resetPerformanceTrip() {
         RadarAppState.requestResetPerformanceTrip()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveLastPerformanceTripSessionId("") }
+        }
     }
 
     private suspend fun rebuildOfflinePerformanceSummaryFromRoom() {
@@ -1522,12 +1569,13 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             .mapNotNull { it.toModel() }
         val lastTripId = settingsStore.getLastPerformanceTripSessionId()
         val current = RadarAppState.performanceSummary.value
+        val shouldHoldTrip = current.isHoldingLastTrip || current.tripBests.isNotEmpty()
         val engine = com.example.service.PerformanceTelemetryEngine().apply {
             setUseMetricUnits(RadarAppState.settings.value.useMetricUnits)
             seedPersistedRuns(
                 runs = runs,
-                lastTripSessionId = current.tripSessionId.ifBlank { lastTripId },
-                holdAsLastTrip = current.isHoldingLastTrip || runs.isNotEmpty()
+                lastTripSessionId = if (shouldHoldTrip) current.tripSessionId.ifBlank { lastTripId } else null,
+                holdAsLastTrip = shouldHoldTrip
             )
         }
         RadarAppState.updatePerformanceSummary(engine.buildSummary())

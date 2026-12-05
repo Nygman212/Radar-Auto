@@ -85,7 +85,8 @@ fun BleRawPacketConsoleCard(
     onTogglePause: () -> Unit,
     onClear: () -> Unit,
     onExportText: () -> String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    connectedModelName: String? = null
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(BleHexFilter.ALL) }
     var copiedNotice by remember { mutableStateOf(false) }
@@ -135,7 +136,11 @@ fun BleRawPacketConsoleCard(
                     )
                     Column {
                         Text(
-                            text = "Uniden R8 Raw BLE Hex Log",
+                            text = if (!connectedModelName.isNullOrBlank()) {
+                                "$connectedModelName Raw BLE Hex Log"
+                            } else {
+                                "Radar Raw BLE Hex Log"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             color = Color(0xFFF1F5F9)
                         )
@@ -277,7 +282,7 @@ fun BleRawPacketConsoleCard(
                             )
                             Text(
                                 text = if (entries.isEmpty()) {
-                                    "Waiting for raw R8 BLE packets.\nConnect detector or tap Mute / User Mark to inspect byte frames."
+                                    "Waiting for raw radar BLE packets...\nConnect detector or tap Mute / User Mark to inspect byte frames."
                                 } else {
                                     "No packets match ${selectedFilter.label}."
                                 },

@@ -55,6 +55,7 @@ import com.example.state.UnidenConnectionState
 import com.example.trip.AverageSpeedZoneTracker
 import com.example.trip.TripSessionTracker
 import com.example.trip.TripSummaryStore
+import com.example.uniden.RadarAdapterCoordinator
 import com.example.uniden.UnidenR8BleManager
 import com.example.voice.VoiceCommandCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -209,7 +210,9 @@ class RadarForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private lateinit var bleManager: UnidenR8BleManager
+    private lateinit var adapterCoordinator: RadarAdapterCoordinator
+    private val bleManager: UnidenR8BleManager get() = adapterCoordinator.bleManager
+    private val unidenCoordinator: UnidenTelemetryCoordinator get() = adapterCoordinator.telemetryCoordinator
     private lateinit var sabreClient: SabreClient
     private lateinit var audioManager: AlertAudioManager
     private lateinit var settingsStore: SettingsStore
@@ -217,7 +220,6 @@ class RadarForegroundService : Service() {
     private lateinit var recentDestinationsStore: RecentDestinationsStore
     private lateinit var alertDbRepository: AlertDatabaseRepository
     private lateinit var voiceCoordinator: VoiceCommandCoordinator
-    private lateinit var unidenCoordinator: UnidenTelemetryCoordinator
     private lateinit var notificationHelper: ServiceNotificationHelper
     private lateinit var locationController: LocationTrackingController
     private lateinit var pollingCoordinator: BackgroundPollingCoordinator
@@ -408,51 +410,24 @@ class RadarForegroundService : Service() {
         tripTracker.startSession(destination = RadarAppState.activeDestination.value?.name)
         RadarAppState.updateActiveTrip(tripTracker.snapshot())
 
-        bleManager = UnidenR8BleManager(
+        adapterCoordinator = RadarAdapterCoordinator(
             context = this,
             scope = serviceScope,
-            onAlertReceived = { alert ->
-                unidenCoordinator.handleAlert(
-                    alert = alert,
-                    cachedAutoMuteZones = cachedAutoMuteZones,
-                    cachedLockoutRules = cachedLockoutRules
-                ) { completed ->
-                    handleCompletedEncounter(completed)
-                }
-            },
-            onMuteStateUpdated = { muted ->
-                RadarAppState.syncHardwareMuteState(muted)
-            },
-            onR8SpeedTelemetry = { r8Speed, r8Limit ->
-                handleR8SpeedTelemetry(r8Speed, r8Limit)
-            },
+            settingsStore = settingsStore,
+            audioManager = audioManager,
+            tripTracker = tripTracker,
+            speedSourceArbitrator = speedSourceArbitrator,
+            isSimulationIsolationActive = { isSimulationIsolationActive() },
+            cachedAutoMuteZonesProvider = { cachedAutoMuteZones },
+            cachedLockoutRulesProvider = { cachedLockoutRules },
+            onCompletedEncounter = { completed -> handleCompletedEncounter(completed) },
+            onActiveRadarVisualChanged = { refreshEnforcementRiskState() },
+            onEvaluateStandaloneLockoutCue = { evaluateAndPublishStandaloneLockoutCue() },
+            onR8SpeedTelemetry = { r8Speed, r8Limit -> handleR8SpeedTelemetry(r8Speed, r8Limit) },
             onR8AltitudeTelemetry = { r8AltitudeMeters ->
                 telemetryGaugeTracker.onDetectorAltitudeSample(r8AltitudeMeters)
             }
         )
-        unidenCoordinator = UnidenTelemetryCoordinator(
-            context = this,
-            scope = serviceScope,
-            bleManager = bleManager,
-            audioManager = audioManager,
-            tripTracker = tripTracker,
-            onActiveRadarVisualChanged = { refreshEnforcementRiskState() }
-        )
-        bleManager.unidenAdapter.onStateChange { adapterState ->
-            RadarAppState.updateDetectorAdapterState(adapterState)
-            if (adapterState == com.example.uniden.DetectorAdapterState.DISCONNECTED ||
-                adapterState == com.example.uniden.DetectorAdapterState.STALE
-            ) {
-                unidenCoordinator.handleAlert(
-                    alert = null,
-                    cachedAutoMuteZones = cachedAutoMuteZones,
-                    cachedLockoutRules = cachedLockoutRules
-                ) { completed ->
-                    handleCompletedEncounter(completed)
-                }
-                evaluateAndPublishStandaloneLockoutCue()
-            }
-        }
 
         startCommandCollector()
         RadarAppState.setServiceRunning(true)
@@ -696,42 +671,7 @@ class RadarForegroundService : Service() {
                 }
             }
         }
-        serviceScope.launch {
-            RadarAppState.unidenConnectionState.collect { state ->
-                if (isSimulationIsolationActive()) return@collect
-                if (state is UnidenConnectionState.Disconnected) {
-                    speedSourceArbitrator.clearR8Telemetry()
-                    val resolved = speedSourceArbitrator.resolve(
-                        r8Connected = false,
-                        supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
-                    )
-                    RadarAppState.updateResolvedSpeedAndLimit(
-                        speedMph = resolved.speedMph,
-                        speedLimitMph = resolved.speedLimitMph,
-                        snapshot = resolved.snapshot
-                    )
-                }
-                evaluateAndPublishStandaloneLockoutCue()
-            }
-        }
-        serviceScope.launch {
-            RadarAppState.activeDetectorCapabilities.collect { capabilities ->
-                if (isSimulationIsolationActive()) return@collect
-                if (!capabilities.supportsDetectorGps) {
-                    speedSourceArbitrator.clearR8Telemetry()
-                }
-                val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-                val resolved = speedSourceArbitrator.resolve(
-                    r8Connected = r8Connected,
-                    supportsDetectorGps = capabilities.supportsDetectorGps
-                )
-                RadarAppState.updateResolvedSpeedAndLimit(
-                    speedMph = resolved.speedMph,
-                    speedLimitMph = resolved.speedLimitMph,
-                    snapshot = resolved.snapshot
-                )
-            }
-        }
+        adapterCoordinator.startStateCollectors()
         serviceScope.launch {
             var previouslyActive = RadarAppState.carSessionActive.value
             RadarAppState.carSessionActive.collect { active ->
@@ -833,80 +773,8 @@ class RadarForegroundService : Service() {
     }
 
     private fun handleRadarCommand(command: RadarCommand) {
+        if (adapterCoordinator.handleDetectorCommand(command)) return
         when (command) {
-            is RadarCommand.MuteR8 -> {
-                val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
-                val sent = bleManager.sendMuteCommand()
-                if (connected) {
-                    RadarAppState.publishR8CommandFeedback(
-                        R8CommandFeedback(
-                            command = "MUTE",
-                            deliveredToHardware = sent,
-                            message = if (sent) {
-                                "MUTE sent to $modelName"
-                            } else {
-                                "$modelName BLE write busy — try again"
-                            }
-                        )
-                    )
-                }
-            }
-            RadarCommand.UserMarkR8 -> {
-                val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
-                val sent = bleManager.sendUserMarkCommand()
-                if (connected) {
-                    RadarAppState.publishR8CommandFeedback(
-                        R8CommandFeedback(
-                            command = "USER MARK",
-                            deliveredToHardware = sent,
-                            message = if (sent) {
-                                "USER MARK sent to $modelName"
-                            } else {
-                                "$modelName BLE write busy — try again"
-                            }
-                        )
-                    )
-                }
-            }
-            RadarCommand.AutoConnectR8 -> {
-                bleManager.autoConnectPreferredOrR8(
-                    RadarAppState.settings.value.preferredR8Address,
-                    scanIfUnpaired = true
-                )
-            }
-            RadarCommand.StartSessionDetectorScan -> {
-                bleManager.startSessionDiscoveryScan(
-                    preferredAddress = RadarAppState.settings.value.preferredR8Address,
-                    resetSessionConnectedFlag = false
-                )
-            }
-            RadarCommand.StartBleScan -> bleManager.startBleScan()
-            RadarCommand.StopBleScan -> bleManager.stopBleScan()
-            is RadarCommand.ConnectR8Device -> {
-                serviceScope.launch { settingsStore.savePreferredR8Address(command.device.address) }
-                bleManager.connectPairedR8(command.device)
-            }
-            is RadarCommand.ConnectR8Address -> {
-                serviceScope.launch { settingsStore.savePreferredR8Address(command.address) }
-                bleManager.connectByAddress(command.address)
-            }
-            RadarCommand.DisconnectR8 -> bleManager.disconnect()
-            is RadarCommand.SetR8SensitivityMode -> {
-                unidenCoordinator.setManualSensitivityMode(command.mode)
-            }
-            is RadarCommand.SetUnidenDetectorModel -> {
-                if (command.autoDetect) {
-                    val connected = RadarAppState.unidenConnectionState.value as? UnidenConnectionState.Connected
-                    bleManager.unidenAdapter.onAdvertisedDeviceName(
-                        advertisedName = connected?.deviceName,
-                        macAddress = connected?.deviceAddress
-                    )
-                } else {
-                    bleManager.unidenAdapter.setUserSelectedModel(command.model)
-                }
-            }
             is RadarCommand.NavigateToDestination -> {
                 val dest = command.destination
                 // Starting a new navigated trip resets held last-trip Performance and trip metrics cleanly
@@ -1190,13 +1058,11 @@ class RadarForegroundService : Service() {
                     RadarAppState.appendLog("GAUGE", feedback)
                 }
             }
-            is RadarCommand.SendDetectorCommand -> {
-                unidenCoordinator.sendDetectorCommand(command.command)
-            }
             RadarCommand.DisconnectAndExit -> disconnectAndExitService()
             RadarCommand.FinishCarApp -> {
                 // Handled directly by RadarCarAppService's session-bound command collector
             }
+            else -> Unit
         }
     }
 
@@ -1224,8 +1090,7 @@ class RadarForegroundService : Service() {
         RadarAppState.appendLog("SERVICE", "Trip complete & Android Auto disconnected — disconnecting and exiting")
         runCatching { voiceCoordinator.stopListening() }
         runCatching { NavigatorHolder.stopGuidance() }
-        runCatching { bleManager.stopBleScan() }
-        runCatching { bleManager.disconnect() }
+        runCatching { adapterCoordinator.teardown() }
         stopSelf()
     }
 
@@ -2549,7 +2414,6 @@ class RadarForegroundService : Service() {
         RadarAppState.updateDeadReckoningState(com.example.state.DeadReckoningState())
         breadcrumbRefreshJob?.cancel()
         cameraRefreshJob?.cancel()
-        unidenCoordinator.cancelJobs()
         instantMuteTimerJob?.cancel()
         gpsSignalLossMonitor.reset()
         RadarAppState.updateGpsLossMuteState(com.example.state.GpsLossMuteState())
@@ -2565,8 +2429,7 @@ class RadarForegroundService : Service() {
         commandCollectorJob?.cancel()
         commandCollectorJob = null
         voiceCoordinator.destroy()
-        bleManager.stopBleScan()
-        bleManager.disconnect()
+        adapterCoordinator.teardown()
         audioManager.shutdown()
         NavigatorHolder.cleanup()
         serviceScope.cancel()

@@ -117,6 +117,8 @@ class SettingsStore(private val context: Context) {
         val ADAPTER_TYPE = stringPreferencesKey("adapter_type")
         val LAST_PAIRED_BLE_UUID = stringPreferencesKey("last_paired_ble_uuid")
         val UNIDEN_DETECTOR_MODEL = stringPreferencesKey("uniden_detector_model")
+        val AI_COPILOT_MODEL_ID = stringPreferencesKey("ai_copilot_model_id")
+        val AI_TAGGING_MODEL_ID = stringPreferencesKey("ai_tagging_model_id")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -388,6 +390,27 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    private fun parseAiModelOverridesFromPreferences(prefs: Preferences): AiModelOverrides {
+        return AiModelOverrides(
+            aiCopilotModelId = AiModelOverrides.normalizeModelId(
+                prefs[Keys.AI_COPILOT_MODEL_ID],
+                AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+            ),
+            aiTaggingModelId = AiModelOverrides.normalizeModelId(
+                prefs[Keys.AI_TAGGING_MODEL_ID],
+                AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+            )
+        )
+    }
+
+    val aiModelOverridesFlow: Flow<AiModelOverrides> = context.radarSettingsDataStore.data.map { prefs ->
+        parseAiModelOverridesFromPreferences(prefs)
+    }
+
+    val aiCopilotModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedCopilotModelId }
+
+    val aiTaggingModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedTaggingModelId }
+
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data.map { prefs ->
         val liveSettings = parseSettingsFromPreferences(prefs)
         val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
@@ -399,6 +422,9 @@ class SettingsStore(private val context: Context) {
         val liveSettings = parseSettingsFromPreferences(prefs)
         val modeState = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
         RadarAppState.updateDriverModeState(modeState)
+        if (!RadarAppState.isAiModelOverridesHydrated()) {
+            RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
+        }
         liveSettings
     }
 
@@ -870,6 +896,75 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.MAP_CACHE_ESTIMATED_BYTES_SAVED] = counters.estimatedBytesSaved.coerceAtLeast(0L)
             prefs[Keys.MAP_CACHE_AVG_TILE_BYTES] = counters.avgTileBytes.coerceIn(4_096L, 250_000L)
         }
+    }
+
+    suspend fun getAiModelOverrides(): AiModelOverrides {
+        val version = RadarAppState.currentAiModelMutationVersion()
+        return aiModelOverridesFlow.first().also { overrides ->
+            RadarAppState.hydrateAiModelOverridesIfUnchanged(version, overrides)
+        }
+    }
+
+    suspend fun getAiCopilotModelId(): String {
+        return getAiModelOverrides().normalizedCopilotModelId
+    }
+
+    suspend fun getAiTaggingModelId(): String {
+        return getAiModelOverrides().normalizedTaggingModelId
+    }
+
+    suspend fun saveAiCopilotModelId(modelId: String): String {
+        val normalized = AiModelOverrides.normalizeModelId(
+            modelId,
+            AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+        )
+        var updated = RadarAppState.aiModelOverrides.value.copy(aiCopilotModelId = normalized).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.AI_COPILOT_MODEL_ID] = normalized
+            updated = parseAiModelOverridesFromPreferences(prefs)
+        }
+        RadarAppState.updateAiModelOverrides(updated)
+        return normalized
+    }
+
+    suspend fun saveAiTaggingModelId(modelId: String): String {
+        val normalized = AiModelOverrides.normalizeModelId(
+            modelId,
+            AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+        )
+        var updated = RadarAppState.aiModelOverrides.value.copy(aiTaggingModelId = normalized).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.AI_TAGGING_MODEL_ID] = normalized
+            updated = parseAiModelOverridesFromPreferences(prefs)
+        }
+        RadarAppState.updateAiModelOverrides(updated)
+        return normalized
+    }
+
+    suspend fun saveAiModelOverrides(
+        aiCopilotModelId: String,
+        aiTaggingModelId: String
+    ): AiModelOverrides {
+        val normalized = AiModelOverrides(
+            aiCopilotModelId = aiCopilotModelId,
+            aiTaggingModelId = aiTaggingModelId
+        ).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.AI_COPILOT_MODEL_ID] = normalized.aiCopilotModelId
+            prefs[Keys.AI_TAGGING_MODEL_ID] = normalized.aiTaggingModelId
+        }
+        RadarAppState.updateAiModelOverrides(normalized)
+        return normalized
+    }
+
+    suspend fun resetAiModelOverridesToDefaults(): AiModelOverrides {
+        val defaults = AiModelOverrides()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.AI_COPILOT_MODEL_ID] = defaults.aiCopilotModelId
+            prefs[Keys.AI_TAGGING_MODEL_ID] = defaults.aiTaggingModelId
+        }
+        RadarAppState.updateAiModelOverrides(defaults)
+        return defaults
     }
 
     private companion object {

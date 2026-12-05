@@ -627,4 +627,19 @@ class Phase85HeadlessVerificationTest {
         assertNull(railView.hitTest(railLeftPx + railWidthPx * 0.5f, railBottomPx + 2f))
         assertNull(railView.hitTest(railLeftPx + railWidthPx * 0.5f, bottomPodTopPx + 10f))
     }
+
+    @Test
+    fun task2e_versionBump55AndDiagnosticsSystemSnapshotVerification() {
+        val baseContext = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
+        assertEquals(56, BuildConfig.VERSION_CODE)
+        assertEquals("56.0", BuildConfig.VERSION_NAME)
+
+        val snapshotReport = com.example.phone.buildDiagnosticsSystemSnapshot(context = baseContext)
+            .formatFullSystemSnapshotReport()
+        assertTrue(
+            "Diagnostics Full System Snapshot must report v56.0 (Build 56)",
+            snapshotReport.contains("v56.0 (Build 56)")
+        )
+    }
 }

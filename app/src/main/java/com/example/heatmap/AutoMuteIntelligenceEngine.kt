@@ -147,7 +147,8 @@ object AutoMuteIntelligenceEngine {
     const val DEFAULT_RADAR_GROUP_RADIUS_METERS = 220.0
     const val DEFAULT_SABRE_GROUP_RADIUS_METERS = 250.0
     const val SUGGESTION_CLUSTER_RADIUS_METERS = 150.0
-    const val SUGGESTION_FREQ_TOLERANCE_GHZ = 0.010
+    const val SUGGESTION_FREQ_TOLERANCE_GHZ = 0.005
+    const val SUGGESTION_FREQ_TOLERANCE_MHZ = 5
     const val MRCD_FREQ_TOLERANCE_GHZ = 0.015
     const val DEFAULT_HEADING_TOLERANCE_DEG = 45.0
     const val MIN_DISTINCT_PASSES_FOR_SUGGESTION = 2
@@ -298,7 +299,7 @@ object AutoMuteIntelligenceEngine {
         encounter: AlertEncounter,
         zones: List<AutoMuteZoneEntity>
     ): AutoMuteZoneEntity? {
-        if (zones.isEmpty()) return null
+        if (encounter.isJunked || zones.isEmpty()) return null
         if (!isRadarBandEligibleForGeofenceMute(encounter.band)) return null
         return findMatchingRadarZoneInternal(
             lat = encounter.lat,
@@ -643,6 +644,7 @@ object AutoMuteIntelligenceEngine {
             val cluster = ArrayList<AlertEncounter>(4)
             cluster.add(seed)
 
+            val seedMhz = seed.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(seed.frequencyGhz)
             for (j in (i + 1) until sorted.size) {
                 if (consumed[j]) continue
                 val other = sorted[j]
@@ -650,11 +652,12 @@ object AutoMuteIntelligenceEngine {
                 if (!isWithinBoundingBox(seed.lat, seed.lng, other.lat, other.lng, SUGGESTION_CLUSTER_RADIUS_METERS)) {
                     continue
                 }
-                if (seed.frequencyGhz != null && other.frequencyGhz != null &&
-                    !RadarSignalIntelligence.frequenciesMatch(
-                        seed.frequencyGhz,
-                        other.frequencyGhz,
-                        SUGGESTION_FREQ_TOLERANCE_GHZ
+                val otherMhz = other.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(other.frequencyGhz)
+                if (seedMhz != null && otherMhz != null &&
+                    !RadarSignalIntelligence.frequenciesMatchMhz(
+                        seedMhz,
+                        otherMhz,
+                        SUGGESTION_FREQ_TOLERANCE_MHZ
                     )
                 ) {
                     continue
@@ -678,7 +681,7 @@ object AutoMuteIntelligenceEngine {
             var sumPeakTen = 0.0
             var sumLat = 0.0
             var sumLng = 0.0
-            var sumFreq = 0.0
+            var sumFreqMhz = 0L
             var freqCount = 0
             var roadName = ""
 
@@ -697,8 +700,8 @@ object AutoMuteIntelligenceEngine {
                 sumPeakTen += item.peakStrengthTen
                 sumLat += item.lat
                 sumLng += item.lng
-                item.frequencyGhz?.let { f ->
-                    sumFreq += f
+                (item.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(item.frequencyGhz))?.let { mhz ->
+                    sumFreqMhz += mhz
                     freqCount++
                 }
                 if (roadName.isEmpty() && item.roadName.isNotBlank()) roadName = item.roadName
@@ -714,7 +717,7 @@ object AutoMuteIntelligenceEngine {
             val centerLat = sumLat * invCount
             val centerLng = sumLng * invCount
             val dominantFreq = if (freqCount > 0) {
-                ((sumFreq / freqCount.toDouble()) * 1000.0).roundToInt() / 1000.0
+                com.example.state.Bogey.mhzToGhz((sumFreqMhz.toDouble() / freqCount.toDouble()).roundToInt())
             } else {
                 null
             }
@@ -823,6 +826,7 @@ object AutoMuteIntelligenceEngine {
         if (rejectedList.isEmpty()) return false
         val bandName = band.name
         var pt: LatLngPoint? = null
+        val targetMhz = com.example.state.Bogey.normalizeGhzToMhz(frequencyGhz)
         for (i in rejectedList.indices) {
             val rej = rejectedList[i]
             if (rej.fingerprintKey == fingerprint) return true
@@ -831,8 +835,9 @@ object AutoMuteIntelligenceEngine {
             val origin = pt ?: LatLngPoint(centerLat, centerLng).also { pt = it }
             val dist = AheadFilter.haversineMeters(origin, LatLngPoint(rej.lat, rej.lng))
             if (dist > SUGGESTION_CLUSTER_RADIUS_METERS) continue
-            if (rej.frequencyGhz == null || frequencyGhz == null ||
-                RadarSignalIntelligence.frequenciesMatch(rej.frequencyGhz, frequencyGhz, SUGGESTION_FREQ_TOLERANCE_GHZ)
+            val rejMhz = com.example.state.Bogey.normalizeGhzToMhz(rej.frequencyGhz)
+            if (rejMhz == null || targetMhz == null ||
+                RadarSignalIntelligence.frequenciesMatchMhz(rejMhz, targetMhz, SUGGESTION_FREQ_TOLERANCE_MHZ)
             ) {
                 return true
             }

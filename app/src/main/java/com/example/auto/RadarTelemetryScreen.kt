@@ -106,22 +106,25 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
     override fun onGetTemplate(): Template {
         val isConnected = connectionState is UnidenConnectionState.Connected
         val isMuted = RadarAppState.r8Muted.value
+        val caps = RadarAppState.activeDetectorCapabilities.value
+        val modelLabel = if (isConnected) caps.modelName.ifBlank { "Radar" } else "Radar"
+        val shortLabel = if (isConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
         val paneBuilder = Pane.Builder()
 
-        // Row 1: Uniden R8 BLE link & packet telemetry
+        // Row 1: Radar BLE link & packet telemetry
         val linkTitle = when (val s = connectionState) {
-            is UnidenConnectionState.Connected -> "Uniden R8: ${s.deviceName}"
-            is UnidenConnectionState.Connecting -> "Uniden R8: Connecting..."
-            is UnidenConnectionState.Scanning -> "Uniden R8: Scanning BLE..."
-            is UnidenConnectionState.PairingRequired -> "Uniden R8: Pairing Needed"
-            is UnidenConnectionState.Error -> "Uniden R8: Link Issue"
-            UnidenConnectionState.Disconnected -> "Uniden R8: Disconnected"
+            is UnidenConnectionState.Connected -> "$modelLabel: ${s.deviceName}"
+            is UnidenConnectionState.Connecting -> "Radar: Connecting..."
+            is UnidenConnectionState.Scanning -> "Radar: Scanning BLE..."
+            is UnidenConnectionState.PairingRequired -> "Radar: Pairing Needed"
+            is UnidenConnectionState.Error -> "Radar: Link Issue"
+            UnidenConnectionState.Disconnected -> "Radar: Disconnected"
         }
         val linkSubtitle = if (isConnected) {
             val rssiStr = telemetryStats.rssiDbm?.let { " • $it dBm" } ?: ""
             "Packets: ${telemetryStats.packetsReceived} • Alerts: ${telemetryStats.alertsParsed}$rssiStr"
         } else {
-            "Tap Scan R8 below or connect from phone Devices tab"
+            "Tap Scan Radar below or connect from phone Devices tab"
         }
         paneBuilder.addRow(
             Row.Builder()
@@ -134,13 +137,17 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
         val radarTitle = activeRadar?.let { hit ->
             "${hit.band.displayName} ${hit.formattedFrequency()} • ${hit.direction.displayName}"
         } ?: if (isConnected) {
-            if (isMuted) "R8 Armed (Muted)" else "R8 Armed • Clear"
+            if (isMuted) "$shortLabel Armed (Muted)" else "$shortLabel Armed • Clear"
         } else {
             "Radar Telemetry Standby"
         }
         val radarText = activeRadar?.let { hit ->
             "Signal ${hit.signalBars}/${hit.maxBars} • ${if (hit.isMuted) "Muted" else "Active Alert"}"
-        } ?: "Listening on R8w 6EB675AB / B612 BLE"
+        } ?: if (isConnected) {
+            "Monitoring $modelLabel BLE stream"
+        } else {
+            "Listening for compatible radar BLE telemetry"
+        }
         paneBuilder.addRow(
             Row.Builder()
                 .setTitle(radarTitle)
@@ -192,7 +199,7 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
         if (isConnected) {
             paneBuilder.addAction(
                 Action.Builder()
-                    .setTitle(if (isMuted) "Unmute R8" else "Mute R8")
+                    .setTitle(if (isMuted) "Unmute $shortLabel" else "Mute $shortLabel")
                     .setBackgroundColor(CarColor.PRIMARY)
                     .setOnClickListener {
                         if (!RadarAppState.serviceRunning.value) {
@@ -204,29 +211,31 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
                     }
                     .build()
             )
-            paneBuilder.addAction(
-                Action.Builder()
-                    .setTitle("User Mark")
-                    .setOnClickListener {
-                        if (!RadarAppState.serviceRunning.value) {
-                            RadarForegroundService.start(carContext.applicationContext)
+            if (caps.supportsUserMark) {
+                paneBuilder.addAction(
+                    Action.Builder()
+                        .setTitle("User Mark")
+                        .setOnClickListener {
+                            if (!RadarAppState.serviceRunning.value) {
+                                RadarForegroundService.start(carContext.applicationContext)
+                            }
+                            val fb = RadarAppState.sendR8UserMark()
+                            CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
                         }
-                        val fb = RadarAppState.sendR8UserMark()
-                        CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
-                    }
-                    .build()
-            )
+                        .build()
+                )
+            }
         } else {
             paneBuilder.addAction(
                 Action.Builder()
-                    .setTitle("Scan R8")
+                    .setTitle("Scan Radar")
                     .setBackgroundColor(CarColor.PRIMARY)
                     .setOnClickListener {
                         if (!RadarAppState.serviceRunning.value) {
                             RadarForegroundService.start(carContext.applicationContext)
                         }
                         RadarAppState.startBleScan()
-                        CarToast.makeText(carContext, "Scanning for Uniden R8 BLE...", CarToast.LENGTH_SHORT).show()
+                        CarToast.makeText(carContext, "Scanning for radar detector BLE...", CarToast.LENGTH_SHORT).show()
                         invalidate()
                     }
                     .build()

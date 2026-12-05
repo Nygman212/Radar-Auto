@@ -76,10 +76,19 @@ class VoiceCommandCoordinator(
             }
 
             VoiceIntent.UserMark -> {
-                RadarAppState.sendR8UserMark()
-                val feedback = "User mark command sent to R8"
-                voiceManager.reportFeedback(cleaned, feedback)
-                audioManager.speak(feedback, queueFlush = true)
+                val caps = RadarAppState.activeDetectorCapabilities.value
+                val isConnected = RadarAppState.unidenConnectionState.value is com.example.state.UnidenConnectionState.Connected
+                if (!caps.supportsUserMark) {
+                    val feedback = "User mark is not supported on this radar detector"
+                    voiceManager.reportFeedback(cleaned, feedback)
+                    audioManager.speak(feedback, queueFlush = true)
+                } else {
+                    RadarAppState.sendR8UserMark()
+                    val label = if (isConnected) caps.shortName.ifBlank { "radar detector" } else "radar detector"
+                    val feedback = "User mark command sent to $label"
+                    voiceManager.reportFeedback(cleaned, feedback)
+                    audioManager.speak(feedback, queueFlush = true)
+                }
             }
 
             VoiceIntent.LockoutAlert -> {
@@ -170,7 +179,7 @@ class VoiceCommandCoordinator(
                     speakResult = true,
                     autoTriggered = false
                 )
-                voiceManager.reportFeedback(cleaned, "Summarizing Uniden R8 threat level")
+                voiceManager.reportFeedback(cleaned, "Summarizing radar telemetry")
             }
 
             is VoiceIntent.FindNearest -> {

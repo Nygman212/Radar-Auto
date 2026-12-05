@@ -925,6 +925,13 @@ private fun CockpitRouteAndTripSectionSlot(
     val navStep by viewModel.navStepPreview.collectAsStateWithLifecycle()
     val activeTrip by viewModel.activeTrip.collectAsStateWithLifecycle()
     val tripHistory by viewModel.tripHistory.collectAsStateWithLifecycle()
+    val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val detectorShortName = if (unidenState is UnidenConnectionState.Connected) {
+        detectorCapabilities.shortName.ifBlank { "Radar" }
+    } else {
+        "Radar"
+    }
 
     RouteAndTripCombinedCard(
         destinationName = activeDest?.name,
@@ -935,7 +942,8 @@ private fun CockpitRouteAndTripSectionSlot(
         latestSavedTrip = tripHistory.firstOrNull(),
         onOpenRoute = onOpenNavigateTab,
         onStopGuidance = { viewModel.stopNavigation() },
-        onSaveTrip = { viewModel.saveCurrentTrip() }
+        onSaveTrip = { viewModel.saveCurrentTrip() },
+        detectorShortName = detectorShortName
     )
 }
 

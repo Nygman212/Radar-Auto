@@ -16,7 +16,6 @@ import com.example.service.ClusterPacketMirrorBus
 import com.example.service.DestinationSuggestion
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveTripTelemetry
-import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteEtaSummary
 import com.example.state.FavoriteSlotType

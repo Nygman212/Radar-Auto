@@ -11,6 +11,7 @@ import com.example.service.RadarForegroundService
 import com.example.service.TomTomRoadSnapper
 import com.example.service.VoiceAlertPolicy
 import com.example.trip.AverageSpeedZoneTracker
+import com.example.uniden.RadarAdapterCoordinator
 import com.example.voice.VoiceListeningState
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -281,15 +282,6 @@ object RadarAppState {
     private val _activeTrip = MutableStateFlow(ActiveTripTelemetry())
     val activeTrip: StateFlow<ActiveTripTelemetry> = _activeTrip.asStateFlow()
 
-    @Volatile
-    private var manualMuteLatched: Boolean = false
-
-    @Volatile
-    private var lastHardwareMuteFlag: Boolean = false
-
-    @Volatile
-    private var manualMuteTimestampMs: Long = 0L
-
     private val _voiceState = MutableStateFlow<VoiceListeningState>(VoiceListeningState.Idle)
     val voiceState: StateFlow<VoiceListeningState> = _voiceState.asStateFlow()
 
@@ -304,6 +296,18 @@ object RadarAppState {
 
     private val _aiTriageHealth = MutableStateFlow(AiTriageHealthState())
     val aiTriageHealth: StateFlow<AiTriageHealthState> = _aiTriageHealth.asStateFlow()
+
+    @Volatile
+    private var aiModelOverridesHydrated: Boolean = false
+    private val aiModelMutationVersion = AtomicLong(0L)
+    private val _aiModelOverrides = MutableStateFlow(AiModelOverrides())
+    val aiModelOverrides: StateFlow<AiModelOverrides> = _aiModelOverrides.asStateFlow()
+
+    private val _aiCopilotModelId = MutableStateFlow(AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID)
+    val aiCopilotModelId: StateFlow<String> = _aiCopilotModelId.asStateFlow()
+
+    private val _aiTaggingModelId = MutableStateFlow(AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID)
+    val aiTaggingModelId: StateFlow<String> = _aiTaggingModelId.asStateFlow()
 
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
     val recentDestinations: StateFlow<List<RouteDestination>> = _recentDestinations.asStateFlow()
@@ -868,31 +872,8 @@ object RadarAppState {
         _lastR8CommandFeedback.value = feedback
     }
 
-    fun requestSetR8SensitivityMode(mode: UnidenSensitivityMode): Boolean {
-        val serviceActive = _serviceRunning.value
-        val conn = _unidenConnectionState.value
-        updateUnidenAutomation(
-            _unidenAutomation.value.copy(
-                activeMode = mode,
-                autoModeEnabled = _settings.value.autoR8ModeEnabled,
-                lastModeSwitchMs = System.currentTimeMillis()
-            )
-        )
-        dispatch(RadarCommand.SetR8SensitivityMode(mode))
-        if (!serviceActive) {
-            val msg = "R8 mode set to ${mode.displayName} locally (link R8 in Devices)"
-            publishR8CommandFeedback(
-                R8CommandFeedback(
-                    command = "MODE",
-                    deliveredToHardware = false,
-                    message = msg
-                )
-            )
-            appendLog("R8 MODE", msg, isWarning = true)
-            return false
-        }
-        return conn is UnidenConnectionState.Connected
-    }
+    fun requestSetR8SensitivityMode(mode: UnidenSensitivityMode): Boolean =
+        RadarAdapterCoordinator.requestSetR8SensitivityMode(mode)
 
     fun requestToggleAverageSpeedSimulator() {
         if (_serviceRunning.value) {
@@ -926,10 +907,23 @@ object RadarAppState {
         }
     }
 
-    private fun setMutedInternal(muted: Boolean) {
+    internal fun updateR8MutedValue(muted: Boolean) {
         if (_r8Muted.value != muted) {
             _r8Muted.value = muted
             publishMutedLiveData(muted)
+        }
+    }
+
+    internal fun setManualMuteDeadline(deadlineMs: Long?) {
+        _manualMuteUntilMs.value = deadlineMs
+    }
+
+    internal fun syncConnectedMuteFlag(muted: Boolean) {
+        val conn = _unidenConnectionState.value
+        if (conn is UnidenConnectionState.Connected && conn.isMuted != muted) {
+            val updated = conn.copy(isMuted = muted)
+            _unidenConnectionState.value = updated
+            _unidenConnectionStateLiveData.setOrPost(updated)
         }
     }
 
@@ -940,8 +934,8 @@ object RadarAppState {
             _wasDetectorConnectedThisSession.value = true
             _detectorSessionMode.value = DetectorSessionMode.R8_ACTIVE
             updateActiveStandaloneLockoutCue(null)
-            if (!manualMuteLatched || state.isMuted) {
-                setMutedInternal(state.isMuted)
+            if (!RadarAdapterCoordinator.isManualMuteLatched() || state.isMuted) {
+                updateR8MutedValue(state.isMuted)
             }
         } else if (state is UnidenConnectionState.Scanning) {
             _detectorSessionMode.value = DetectorSessionMode.SCANNING
@@ -1383,15 +1377,10 @@ object RadarAppState {
 
     private fun expireManualMute(nowMs: Long) {
         _manualMuteUntilMs.value = null
-        manualMuteLatched = false
+        RadarAdapterCoordinator.clearManualMuteLatch()
         if (_r8Muted.value) {
-            setMutedInternal(false)
-            val conn = _unidenConnectionState.value
-            if (conn is UnidenConnectionState.Connected && conn.isMuted) {
-                val updated = conn.copy(isMuted = false)
-                _unidenConnectionState.value = updated
-                _unidenConnectionStateLiveData.setOrPost(updated)
-            }
+            updateR8MutedValue(false)
+            syncConnectedMuteFlag(false)
             appendLog("MUTE", "30s mute window elapsed — audio restored")
         }
     }
@@ -1488,10 +1477,12 @@ object RadarAppState {
         val cutoffMs = nowMs - 600_000L
         val pruned = _recentR8Telemetry.value.filter { it.recordedAtMs >= cutoffMs }.toMutableList()
         val last = pruned.lastOrNull()
+        val lastFreqMhz = last?.alert?.let { it.frequencyMhz ?: Bogey.normalizeGhzToMhz(it.frequencyGhz) }
+        val currFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
         val isSameBurst = last != null &&
             last.alert.band == alert.band &&
             last.alert.direction == alert.direction &&
-            kotlin.math.abs((last.alert.frequencyGhz ?: 0.0) - (alert.frequencyGhz ?: 0.0)) < 0.005 &&
+            com.example.uniden.RadarSignalIntelligence.frequenciesMatchMhz(lastFreqMhz, currFreqMhz, 5) &&
             (nowMs - last.recordedAtMs) <= 3_000L
 
         if (isSameBurst) {
@@ -1566,6 +1557,54 @@ object RadarAppState {
                 )
             }
         }
+    }
+
+    fun isAiModelOverridesHydrated(): Boolean = aiModelOverridesHydrated
+
+    internal fun currentAiModelMutationVersion(): Long = aiModelMutationVersion.get()
+
+    internal fun hydrateAiModelOverridesIfUnchanged(
+        expectedVersion: Long,
+        overrides: AiModelOverrides
+    ): Boolean {
+        val normalized = overrides.normalized()
+        if (aiModelMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            _aiModelOverrides.value = normalized
+            _aiCopilotModelId.value = normalized.aiCopilotModelId
+            _aiTaggingModelId.value = normalized.aiTaggingModelId
+            aiModelOverridesHydrated = true
+            return true
+        }
+        return false
+    }
+
+    fun updateAiModelOverrides(overrides: AiModelOverrides) {
+        val normalized = overrides.normalized()
+        aiModelMutationVersion.incrementAndGet()
+        _aiModelOverrides.value = normalized
+        _aiCopilotModelId.value = normalized.aiCopilotModelId
+        _aiTaggingModelId.value = normalized.aiTaggingModelId
+        aiModelOverridesHydrated = true
+    }
+
+    fun updateAiCopilotModelId(modelId: String) {
+        val normalizedId = AiModelOverrides.normalizeModelId(
+            modelId,
+            AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
+        )
+        updateAiModelOverrides(_aiModelOverrides.value.copy(aiCopilotModelId = normalizedId))
+    }
+
+    fun updateAiTaggingModelId(modelId: String) {
+        val normalizedId = AiModelOverrides.normalizeModelId(
+            modelId,
+            AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
+        )
+        updateAiModelOverrides(_aiModelOverrides.value.copy(aiTaggingModelId = normalizedId))
+    }
+
+    fun resetAiModelOverridesToDefaults() {
+        updateAiModelOverrides(AiModelOverrides())
     }
 
     fun updatePairedDevices(devices: List<PairedBtDevice>) {
@@ -2274,139 +2313,17 @@ object RadarAppState {
         }
     }
 
-    /**
-     * Reconciles incoming hardware mute bit from Uniden R8/R8w telemetry frames with the user's
-     * manual mute latch so unmuted R8w CSV heartbeats (`...,0`) cannot clear an active user mute
-     * right after the driver taps Mute.
-     */
-    fun syncHardwareMuteState(hardwareMuted: Boolean, nowMs: Long = System.currentTimeMillis()) {
-        val prevHw = lastHardwareMuteFlag
-        lastHardwareMuteFlag = hardwareMuted
+    fun syncHardwareMuteState(hardwareMuted: Boolean, nowMs: Long = System.currentTimeMillis()) =
+        RadarAdapterCoordinator.syncHardwareMuteState(hardwareMuted, nowMs)
 
-        if (hardwareMuted) {
-            if (!_r8Muted.value) {
-                setMutedInternal(true)
-                dispatch(RadarCommand.SilenceAudio)
-            }
-            val conn = _unidenConnectionState.value
-            if (conn is UnidenConnectionState.Connected && !conn.isMuted) {
-                val updated = conn.copy(isMuted = true)
-                _unidenConnectionState.value = updated
-                _unidenConnectionStateLiveData.setOrPost(updated)
-            }
-            return
-        }
+    fun sendR8Mute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback =
+        RadarAdapterCoordinator.sendR8Mute(nowMs)
 
-        // Hardware reports unmuted: only clear _r8Muted if hardware actually transitioned true -> false
-        // after our manual mute settled (>3s), OR if the user has not manually latched mute.
-        val hardwareExplicitlyUnmuted = prevHw && (nowMs - manualMuteTimestampMs) > 3_000L
-        if (!manualMuteLatched || hardwareExplicitlyUnmuted) {
-            manualMuteLatched = false
-            setMutedInternal(false)
-            val conn = _unidenConnectionState.value
-            if (conn is UnidenConnectionState.Connected && conn.isMuted) {
-                val updated = conn.copy(isMuted = false)
-                _unidenConnectionState.value = updated
-                _unidenConnectionStateLiveData.setOrPost(updated)
-            }
-        }
-    }
+    fun toggleUnifiedHudMute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback =
+        RadarAdapterCoordinator.toggleUnifiedHudMute(nowMs)
 
-    fun sendR8Mute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback {
-        val nextMuted = !_r8Muted.value
-        setMutedInternal(nextMuted)
-        manualMuteLatched = nextMuted
-        manualMuteTimestampMs = nowMs
-        _manualMuteUntilMs.value = if (nextMuted) nowMs + MAX_MUTE_DURATION_MS else null
-        if (nextMuted) {
-            dispatch(RadarCommand.SilenceAudio)
-        }
-        val conn = _unidenConnectionState.value
-        if (conn is UnidenConnectionState.Connected) {
-            _unidenConnectionState.value = conn.copy(isMuted = nextMuted)
-            _unidenConnectionStateLiveData.setOrPost(_unidenConnectionState.value)
-        }
-
-        dispatch(RadarCommand.MuteR8(targetMuted = nextMuted))
-        val deliveredOptimistic = _serviceRunning.value && conn is UnidenConnectionState.Connected
-        val feedback = if (deliveredOptimistic) {
-            R8CommandFeedback(
-                command = "MUTE",
-                deliveredToHardware = true,
-                message = if (nextMuted) {
-                    "R8 & App Audio Muted"
-                } else {
-                    "R8 & App Audio Unmuted"
-                }
-            )
-        } else {
-            if (conn !is UnidenConnectionState.Connected) {
-                dispatch(RadarCommand.AutoConnectR8)
-            }
-            val msg = if (conn is UnidenConnectionState.Connected) {
-                if (nextMuted) {
-                    "App muted • R8 BLE write failed (check Devices)"
-                } else {
-                    "App unmuted • R8 BLE write failed (check Devices)"
-                }
-            } else {
-                "Audio ${if (nextMuted) "muted" else "unmuted"} locally • Linking R8 BLE..."
-            }
-            appendLog("R8 CMD", msg, isWarning = true)
-            R8CommandFeedback(
-                command = "MUTE",
-                deliveredToHardware = false,
-                message = msg
-            )
-        }
-        _lastR8CommandFeedback.value = feedback
-        return feedback
-    }
-
-    /**
-     * Toggles persistent unified mute for the large bottom-bar HUD Mute button.
-     * Silences both app audio (TTS, alert tones, Geiger ticks, nav voice) and sends the
-     * Uniden R8 BLE mute command, remaining active until tapped again or explicitly unmuted.
-     */
-    fun toggleUnifiedHudMute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback {
-        val feedback = sendR8Mute(nowMs = nowMs)
-        if (_r8Muted.value) {
-            // Keep unified HUD mute latched until user taps MUTE again (no 30s auto-expiry).
-            _manualMuteUntilMs.value = null
-            manualMuteLatched = true
-        }
-        return feedback
-    }
-
-    fun sendR8UserMark(): R8CommandFeedback {
-        val conn = _unidenConnectionState.value
-        dispatch(RadarCommand.UserMarkR8)
-        val deliveredOptimistic = _serviceRunning.value && conn is UnidenConnectionState.Connected
-        val feedback = if (deliveredOptimistic) {
-            R8CommandFeedback(
-                command = "MARK",
-                deliveredToHardware = true,
-                message = "User Mark dropped on Uniden R8"
-            )
-        } else {
-            if (conn !is UnidenConnectionState.Connected) {
-                dispatch(RadarCommand.AutoConnectR8)
-            }
-            val msg = if (conn is UnidenConnectionState.Connected) {
-                "R8 User Mark GATT write rejected"
-            } else {
-                "R8 BLE not linked — open Devices to pair/connect"
-            }
-            appendLog("R8 CMD", msg, isWarning = true)
-            R8CommandFeedback(
-                command = "MARK",
-                deliveredToHardware = false,
-                message = msg
-            )
-        }
-        _lastR8CommandFeedback.value = feedback
-        return feedback
-    }
+    fun sendR8UserMark(): R8CommandFeedback =
+        RadarAdapterCoordinator.sendR8UserMark()
 
     fun clearR8CommandFeedback() {
         _lastR8CommandFeedback.value = null
@@ -2460,8 +2377,12 @@ object RadarAppState {
         _completedTripSummaryLiveData.setOrPost(null)
         if (wasCompletedOrHolding) {
             _performanceSummary.update { perf ->
-                if (perf.isHoldingLastTrip || perf.tripBests.isNotEmpty()) {
-                    perf.copy(tripBests = emptyMap(), isHoldingLastTrip = false)
+                if (perf.isHoldingLastTrip || perf.tripBests.isNotEmpty() || perf.perVehicleTripBests.isNotEmpty()) {
+                    perf.copy(
+                        tripBests = emptyMap(),
+                        perVehicleTripBests = emptyMap(),
+                        isHoldingLastTrip = false
+                    )
                 } else {
                     perf
                 }
@@ -2512,8 +2433,12 @@ object RadarAppState {
         _completedTripSummaryLiveData.setOrPost(null)
         if (wasCompletedOrHolding) {
             _performanceSummary.update { perf ->
-                if (perf.isHoldingLastTrip || perf.tripBests.isNotEmpty()) {
-                    perf.copy(tripBests = emptyMap(), isHoldingLastTrip = false)
+                if (perf.isHoldingLastTrip || perf.tripBests.isNotEmpty() || perf.perVehicleTripBests.isNotEmpty()) {
+                    perf.copy(
+                        tripBests = emptyMap(),
+                        perVehicleTripBests = emptyMap(),
+                        isHoldingLastTrip = false
+                    )
                 } else {
                     perf
                 }
@@ -2794,9 +2719,7 @@ object RadarAppState {
         _trafficIncidentsLiveData.setOrPost(emptyList())
         _favoriteEtas.value = emptyMap()
         _favoriteEtasLiveData.setOrPost(emptyMap())
-        manualMuteLatched = false
-        lastHardwareMuteFlag = false
-        manualMuteTimestampMs = 0L
+        RadarAdapterCoordinator.resetMuteLatchForTest()
         _r8Muted.value = false
         publishMutedLiveData(false)
         _activeRadarAlert.value = null
@@ -2958,8 +2881,13 @@ object RadarAppState {
 
     fun requestResetPerformanceTrip() {
         _performanceSummary.update { perf ->
-            if (perf.tripBests.isNotEmpty() || perf.isHoldingLastTrip) {
-                perf.copy(tripBests = emptyMap(), isHoldingLastTrip = false)
+            if (perf.tripBests.isNotEmpty() || perf.perVehicleTripBests.isNotEmpty() || perf.isHoldingLastTrip) {
+                perf.copy(
+                    tripBests = emptyMap(),
+                    perVehicleTripBests = emptyMap(),
+                    tripSessionId = "",
+                    isHoldingLastTrip = false
+                )
             } else {
                 perf
             }

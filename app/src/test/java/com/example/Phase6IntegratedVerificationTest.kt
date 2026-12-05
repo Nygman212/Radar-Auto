@@ -70,7 +70,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w900dp-h960dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w900dp-h960dp-xhdpi")
 class Phase6IntegratedVerificationTest {
 
     @get:Rule
@@ -602,8 +602,8 @@ class Phase6IntegratedVerificationTest {
 
         // Check package identity & version bump in BuildConfig
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("53.0", BuildConfig.VERSION_NAME)
+        assertEquals(56, BuildConfig.VERSION_CODE)
+        assertEquals("56.0", BuildConfig.VERSION_NAME)
         val pkgInfo = appContext.packageManager.getPackageInfo(appContext.packageName, PackageManager.GET_META_DATA)
         assertNotNull(pkgInfo)
     }

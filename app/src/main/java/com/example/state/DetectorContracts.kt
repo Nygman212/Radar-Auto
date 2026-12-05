@@ -163,7 +163,8 @@ data class DetectorCapabilities(
     val supportsArrows: Boolean,
     val supportsRemoteMute: Boolean,
     val supportsDetectorGps: Boolean,
-    val supportsUserMark: Boolean
+    val supportsUserMark: Boolean,
+    val adapterType: AdapterType = AdapterType.UNIDEN
 ) {
     companion object {
         val UNIDEN_R4 = DetectorCapabilities(
@@ -173,7 +174,8 @@ data class DetectorCapabilities(
             supportsArrows = false,
             supportsRemoteMute = true,
             supportsDetectorGps = true,
-            supportsUserMark = true
+            supportsUserMark = true,
+            adapterType = AdapterType.UNIDEN
         )
 
         val UNIDEN_R8 = DetectorCapabilities(
@@ -183,7 +185,8 @@ data class DetectorCapabilities(
             supportsArrows = true,
             supportsRemoteMute = true,
             supportsDetectorGps = true,
-            supportsUserMark = true
+            supportsUserMark = true,
+            adapterType = AdapterType.UNIDEN
         )
 
         val UNIDEN_R9 = DetectorCapabilities(
@@ -193,7 +196,8 @@ data class DetectorCapabilities(
             supportsArrows = true,
             supportsRemoteMute = true,
             supportsDetectorGps = true,
-            supportsUserMark = true
+            supportsUserMark = true,
+            adapterType = AdapterType.UNIDEN
         )
 
         val VALENTINE_V1_GEN2 = DetectorCapabilities(
@@ -203,7 +207,8 @@ data class DetectorCapabilities(
             supportsArrows = true,
             supportsRemoteMute = true,
             supportsDetectorGps = false,
-            supportsUserMark = false
+            supportsUserMark = false,
+            adapterType = AdapterType.V1_GEN2
         )
 
         val GENERIC_DETECTOR = DetectorCapabilities(
@@ -213,9 +218,16 @@ data class DetectorCapabilities(
             supportsArrows = false,
             supportsRemoteMute = false,
             supportsDetectorGps = false,
-            supportsUserMark = false
+            supportsUserMark = false,
+            adapterType = AdapterType.AUTO
         )
     }
+}
+
+enum class V1AnalyzerModeOption {
+    ALL_BOGEYS,
+    LOGIC,
+    ADVANCED_LOGIC
 }
 
 /**
@@ -227,6 +239,7 @@ sealed interface DetectorCommand {
     data object Unmute : DetectorCommand
     data object UserMark : DetectorCommand
     data class SetSensitivityMode(val mode: UnidenSensitivityMode) : DetectorCommand
+    data class V1AnalyzerMode(val mode: V1AnalyzerModeOption) : DetectorCommand
 }
 
 /**

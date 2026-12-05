@@ -433,4 +433,12 @@
     <string name="cockpit_upcoming_steps_subtitle">Number of upcoming turn steps shown in Cockpit guidance</string>
     <string name="cockpit_upcoming_steps_option_3">3</string>
     <string name="cockpit_upcoming_steps_option_4">4</string>
+    <string name="diagnostics_ai_models_title">AI RUNTIME MODELS</string>
+    <string name="diagnostics_ai_models_subtitle">Override live Gemini routing for Co-Pilot Q&amp;A, drive briefs, threat summaries, and background encounter tagging.</string>
+    <string name="diagnostics_ai_models_copilot_role">Co-Pilot, Briefs &amp; Threat Summary</string>
+    <string name="diagnostics_ai_models_tagging_role">Background Encounter Tagging</string>
+    <string name="diagnostics_ai_models_reset_defaults">Reset Defaults</string>
+    <string name="diagnostics_ai_models_default_badge">DEFAULTS</string>
+    <string name="diagnostics_ai_models_custom_badge">CUSTOM</string>
+    <string name="diagnostics_ai_models_custom_note">Custom override active: %1$s</string>
 </resources>

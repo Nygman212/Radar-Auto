@@ -11,7 +11,6 @@ import com.example.overlays.MachEHeadlightController
 import com.example.overlays.MachEVehicleDrawable
 import com.example.service.ClusterPacketMirrorBus
 import com.example.service.DrivingEnvironmentMode
-import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.MachEHeadlightMode
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview

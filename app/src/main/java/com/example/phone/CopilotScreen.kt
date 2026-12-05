@@ -65,15 +65,42 @@ fun CopilotScreen(
     val history by viewModel.copilotHistory.collectAsStateWithLifecycle()
     val speedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val filteredAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
     var promptText by remember { mutableStateOf("") }
 
-    val quickPrompts = listOf(
-        "Brief me on current alerts ahead",
-        "Explain Ka 34.7 vs 35.5 vs MRCD on Uniden R8",
-        "Recommended corridor width for dense highways",
-        "Why is R8 BLE single-client exclusive?"
-    )
+    val isDetectorConnected = unidenState is UnidenConnectionState.Connected
+    val activeDetectorName = remember(isDetectorConnected, detectorCapabilities.modelName) {
+        if (isDetectorConnected) {
+            detectorCapabilities.modelName.takeIf { it.isNotBlank() } ?: "Radar Detector"
+        } else {
+            "radar detector"
+        }
+    }
+    val activeDetectorShortCode = remember(isDetectorConnected, detectorCapabilities.shortName) {
+        if (isDetectorConnected) {
+            detectorCapabilities.shortName.takeIf { it.isNotBlank() }?.uppercase() ?: "DET"
+        } else {
+            "DET"
+        }
+    }
+
+    val quickPrompts = remember(isDetectorConnected, activeDetectorName, activeDetectorShortCode) {
+        listOf(
+            "Brief me on current alerts ahead",
+            if (isDetectorConnected) {
+                "Explain Ka 34.7 vs 35.5 vs MRCD on $activeDetectorName"
+            } else {
+                "Explain Ka 34.7 vs 35.5 vs MRCD radar alerts"
+            },
+            "Recommended corridor width for dense highways",
+            if (isDetectorConnected) {
+                "Why is $activeDetectorShortCode BLE single-client exclusive?"
+            } else {
+                "Why is detector BLE single-client exclusive?"
+            }
+        )
+    }
 
     val submitPrompt = {
         val q = promptText.trim()
@@ -128,7 +155,11 @@ fun CopilotScreen(
                         color = colors.textPrimary
                     )
                     Text(
-                        text = "Grounded in live Uniden R8, SABRE & route state",
+                        text = if (isDetectorConnected) {
+                            "Grounded in live $activeDetectorName, SABRE & route state"
+                        } else {
+                            "Grounded in live radar detector, SABRE & route state"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
@@ -141,7 +172,7 @@ fun CopilotScreen(
             ) {
                 ContextGroundingChip("${speedMph.roundToInt()} MPH")
                 ContextGroundingChip(
-                    if (unidenState is UnidenConnectionState.Connected) "R8 LINKED" else "R8 STBY"
+                    if (isDetectorConnected) "$activeDetectorShortCode LINKED" else "DET STBY"
                 )
                 ContextGroundingChip("${filteredAlerts.size} AHEAD")
             }

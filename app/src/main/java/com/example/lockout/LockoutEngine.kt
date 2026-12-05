@@ -234,6 +234,9 @@ object LockoutEngine {
         lockouts: List<GeoLockoutRule>,
         capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): AudioSuppressionDecision {
+        if (bogey.isJunked) {
+            return AudioSuppressionDecision(shouldMuteAudio = false)
+        }
         return evaluateSuppression(
             alert = bogey.toUnidenAlert(),
             location = location,
@@ -254,8 +257,8 @@ object LockoutEngine {
         lockouts: List<GeoLockoutRule>,
         capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): AudioSuppressionDecision {
-        // Ka, Laser, and POP are NEVER suppressed by lockouts or low-speed quiet ride
-        if (!isEligibleForGeofenceMute(alert.band)) {
+        // Junked bogeys and Ka/Laser/POP alerts are never suppressed by lockouts or low-speed quiet ride
+        if (alert.isJunked || !isEligibleForGeofenceMute(alert.band)) {
             return AudioSuppressionDecision(shouldMuteAudio = false)
         }
 

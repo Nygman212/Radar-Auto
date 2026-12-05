@@ -2031,11 +2031,15 @@ internal class RadarNavHudBinder(
 
         // 2. Right-Side Multi-Bogey Radar Alert Card (strictly GONE when disconnected or 0 bogeys)
         val isDetectorConnected = screen.unidenState is UnidenConnectionState.Connected
+        val cleanTrackedBogeys = screen.activeTrackedBogeys.filterNot { it.isJunked }
+        val cleanActiveRadar = screen.activeRadar?.takeIf { !it.isJunked }
+        val cleanNormalizedBogeys = screen.activeNormalizedBogeys.filterNot { it.isJunked }
         val liveBogeys: List<TrackedBogey> = when {
             !isDetectorConnected -> emptyList()
-            screen.activeTrackedBogeys.isNotEmpty() -> screen.activeTrackedBogeys
-            screen.activeRadar != null -> {
-                val r = screen.activeRadar!!
+            cleanTrackedBogeys.isNotEmpty() -> cleanTrackedBogeys
+            cleanActiveRadar != null -> {
+                val r = cleanActiveRadar
+                val matchedNorm = cleanNormalizedBogeys.firstOrNull { it.id == r.id || it.band == r.band }
                 listOf(
                     TrackedBogey(
                         key = r.id,
@@ -2047,13 +2051,14 @@ internal class RadarNavHudBinder(
                         maxBars = r.maxBars.coerceAtLeast(1),
                         status = if (r.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT,
                         isInstantOn = r.isInstantOnHit,
-                        isCorrelatedThreat = r.isCorrelatedThreat
+                        isCorrelatedThreat = r.isCorrelatedThreat,
+                        isPriority = matchedNorm?.isPriority ?: true
                     )
                 )
             }
             else -> emptyList()
         }
-        val primaryRadarId = screen.activeRadar?.id ?: liveBogeys.firstOrNull()?.alertId.orEmpty()
+        val primaryRadarId = cleanActiveRadar?.id ?: liveBogeys.firstOrNull()?.alertId.orEmpty()
         val radarMutedSec = maxOf(
             if (primaryRadarId.isNotEmpty()) RadarAppState.remainingAlertMuteSeconds(primaryRadarId) else 0,
             maxOf(

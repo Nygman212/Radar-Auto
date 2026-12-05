@@ -1,4 +1,4 @@
-# RadarHUD (v53.0)
+# RadarHUD (v55.0)
 
 Android companion and Android Auto radar/navigation HUD built with Kotlin, Jetpack Compose, and the Jetpack Car App Library. Built around a **Bring Your Own Key (BYOK)** model with zero hardcoded credentials or personal vehicle identifiers.
 

@@ -34,6 +34,7 @@ import com.example.state.TelemetryTripMode
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
 import com.example.state.UpcomingHotspotAlert
 import com.example.state.VehicleProfileClassifier
 import kotlinx.coroutines.CoroutineScope
@@ -195,6 +196,18 @@ object ClusterPacketMirrorBus {
     }
 }
 
+enum class LoopDetectorProfile(
+    val label: String,
+    val shortLabel: String,
+    val unidenModel: UnidenDetectorModel?,
+    val deviceName: String?
+) {
+    R8("R8", "R8", UnidenDetectorModel.R8, "Uniden R8 (Loop)"),
+    R4("R4", "R4", UnidenDetectorModel.R4, "Uniden R4 (Loop)"),
+    R9("R9", "R9", UnidenDetectorModel.R9, "Uniden R9 (Loop)"),
+    STANDALONE_GPS("Standalone GPS", "STANDALONE GPS", null, null)
+}
+
 enum class ReplayBogeyPreset(val label: String) {
     CLEAR_0("Clear (0)"),
     MULTI_3_R8("3-Bogey + Waze + Hotspot"),
@@ -218,6 +231,7 @@ data class SelfModeReplayState(
     val activeFault: ReplayFaultMode = ReplayFaultMode.NONE,
     val faultRemainingSec: Int = 0,
     val bogeyPreset: ReplayBogeyPreset = ReplayBogeyPreset.CLEAR_0,
+    val detectorProfile: LoopDetectorProfile = LoopDetectorProfile.R8,
     val corridorSegmentLabel: String = "Standby",
     val simulatedSpeedMph: Double = 0.0,
     val simulatedAltitudeFeet: Int = 120,
@@ -331,6 +345,7 @@ object SelfModeDriveReplayEngine {
         }
         RadarAppState.updateSimulationLoopActive(false)
         RadarAppState.updateEphemeralSimulationEncounters(emptyList())
+        SelfModeLoopScheduler.resetEphemeralLoopAdapter()
         resetEphemeralLiveGaugeAndMotion()
         updateReplayState(SelfModeReplayState())
     }
@@ -365,6 +380,9 @@ object SelfModeDriveReplayEngine {
 
     fun stopOpenHeadunitLoop(killSwitchReason: String? = null) =
         SelfModeLoopScheduler.stopOpenHeadunitLoop(killSwitchReason)
+
+    fun setLoopDetectorProfile(profile: LoopDetectorProfile) =
+        SelfModeLoopScheduler.setLoopDetectorProfile(profile)
 
     fun startReplay() = SelfModeLoopScheduler.startReplay()
 

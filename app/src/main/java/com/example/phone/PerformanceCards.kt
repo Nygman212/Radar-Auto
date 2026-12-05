@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -247,8 +248,14 @@ internal fun LivePerformanceBannerCard(
                         containerColor = if (perf.isLaunchArmed) colors.successBg else colors.cardElevated,
                         contentColor = if (perf.isLaunchArmed) colors.onSuccess else colors.textSecondary
                     )
+                    val hasResolvedSpeedLimit = speedLimitMph != null &&
+                        speedSource.speedLimitSource != com.example.state.SpeedLimitSource.NONE
                     Text(
-                        text = "Limit: $limitText (${speedSource.speedLimitSource.shortBadge})",
+                        text = if (hasResolvedSpeedLimit) {
+                            "Limit: $limitText (${speedSource.speedLimitSource.shortBadge})"
+                        } else {
+                            "Limit: $limitText"
+                        },
                         fontFamily = MonoFontFamily,
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontFeatureSettings = TABULAR_NUMS_FEATURE
@@ -658,8 +665,9 @@ internal fun BenchmarkCategoryCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "BENCHMARK",
@@ -667,7 +675,7 @@ internal fun BenchmarkCategoryCard(
                     color = colors.textSecondary,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.weight(1.1f)
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = "TRIP BEST",
@@ -675,7 +683,8 @@ internal fun BenchmarkCategoryCard(
                     color = colors.textSecondary,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.weight(0.95f)
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(0.75f)
                 )
                 Text(
                     text = "ALL-TIME",
@@ -683,7 +692,8 @@ internal fun BenchmarkCategoryCard(
                     color = colors.accent,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.weight(1.15f)
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(0.95f)
                 )
             }
 
@@ -754,9 +764,10 @@ private fun HoldToResetRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 6.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1.1f)) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = metric.label,
                     style = MaterialTheme.typography.titleSmall.copy(
@@ -775,9 +786,25 @@ private fun HoldToResetRow(
                         maxLines = 1,
                         softWrap = false
                     )
+                } else if (isAccelBrake) {
+                    Text(
+                        text = metric.accelBrakePhaseBreakdownLabel(),
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = TABULAR_NUMS_FEATURE
+                        ),
+                        color = colors.textMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("perf_phase_breakdown_$metricLower")
+                    )
                 }
             }
-            Column(modifier = Modifier.weight(0.95f)) {
+            Column(
+                modifier = Modifier.weight(0.75f),
+                horizontalAlignment = Alignment.End
+            ) {
                 Text(
                     text = tripBest?.formattedTimeOnly() ?: "--.--s",
                     fontFamily = MonoFontFamily,
@@ -786,6 +813,7 @@ private fun HoldToResetRow(
                         fontFeatureSettings = TABULAR_NUMS_FEATURE
                     ),
                     color = if (tripBest != null) colors.textPrimary else colors.textMuted,
+                    textAlign = TextAlign.End,
                     maxLines = 1,
                     softWrap = false
                 )
@@ -798,6 +826,7 @@ private fun HoldToResetRow(
                             fontFeatureSettings = TABULAR_NUMS_FEATURE
                         ),
                         color = if (trap != null) colors.textSecondary else colors.textMuted,
+                        textAlign = TextAlign.End,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -806,7 +835,10 @@ private fun HoldToResetRow(
                     val tripAccel = tripBest?.formattedAccelSplit()
                     val tripDecel = tripBest?.formattedDecelSplit()
                     if (tripAccel != null && tripDecel != null) {
-                        Column(modifier = Modifier.testTag("perf_trip_splits_$metricLower")) {
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            modifier = Modifier.testTag("perf_trip_splits_$metricLower")
+                        ) {
                             Text(
                                 text = "${metric.accelSplitShortLabel()}: $tripAccel",
                                 fontFamily = MonoFontFamily,
@@ -814,6 +846,7 @@ private fun HoldToResetRow(
                                     fontFeatureSettings = TABULAR_NUMS_FEATURE
                                 ),
                                 color = colors.textSecondary,
+                                textAlign = TextAlign.End,
                                 maxLines = 1,
                                 softWrap = false
                             )
@@ -824,28 +857,33 @@ private fun HoldToResetRow(
                                     fontFeatureSettings = TABULAR_NUMS_FEATURE
                                 ),
                                 color = colors.textSecondary,
+                                textAlign = TextAlign.End,
                                 maxLines = 1,
                                 softWrap = false
                             )
                         }
                     } else {
                         Text(
-                            text = "${metric.accelSplitShortLabel()} / ${metric.decelSplitShortLabel()}",
+                            text = "--",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFeatureSettings = TABULAR_NUMS_FEATURE
                             ),
                             color = colors.textMuted,
+                            textAlign = TextAlign.End,
                             maxLines = 1,
                             softWrap = false
                         )
                     }
                 }
             }
-            Column(modifier = Modifier.weight(1.15f)) {
+            Column(
+                modifier = Modifier.weight(0.95f),
+                horizontalAlignment = Alignment.End
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)
                 ) {
                     Text(
                         text = allTimeBest?.formattedTimeOnly() ?: "--.--s",
@@ -855,6 +893,7 @@ private fun HoldToResetRow(
                             fontFeatureSettings = TABULAR_NUMS_FEATURE
                         ),
                         color = if (allTimeBest != null) colors.accent else colors.textMuted,
+                        textAlign = TextAlign.End,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -877,6 +916,7 @@ private fun HoldToResetRow(
                             fontFeatureSettings = TABULAR_NUMS_FEATURE
                         ),
                         color = if (trap != null) colors.accent.copy(alpha = 0.85f) else colors.textMuted,
+                        textAlign = TextAlign.End,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -885,7 +925,10 @@ private fun HoldToResetRow(
                     val bestAccel = allTimeBest?.formattedAccelSplit()
                     val bestDecel = allTimeBest?.formattedDecelSplit()
                     if (bestAccel != null && bestDecel != null) {
-                        Column(modifier = Modifier.testTag("perf_all_time_splits_$metricLower")) {
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            modifier = Modifier.testTag("perf_all_time_splits_$metricLower")
+                        ) {
                             Text(
                                 text = "${metric.accelSplitShortLabel()}: $bestAccel",
                                 fontFamily = MonoFontFamily,
@@ -893,6 +936,7 @@ private fun HoldToResetRow(
                                     fontFeatureSettings = TABULAR_NUMS_FEATURE
                                 ),
                                 color = colors.accent.copy(alpha = 0.85f),
+                                textAlign = TextAlign.End,
                                 maxLines = 1,
                                 softWrap = false
                             )
@@ -903,18 +947,20 @@ private fun HoldToResetRow(
                                     fontFeatureSettings = TABULAR_NUMS_FEATURE
                                 ),
                                 color = colors.accent.copy(alpha = 0.85f),
+                                textAlign = TextAlign.End,
                                 maxLines = 1,
                                 softWrap = false
                             )
                         }
                     } else {
                         Text(
-                            text = "${metric.accelSplitShortLabel()} / ${metric.decelSplitShortLabel()}",
+                            text = "--",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFeatureSettings = TABULAR_NUMS_FEATURE
                             ),
                             color = colors.textMuted,
+                            textAlign = TextAlign.End,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -925,6 +971,7 @@ private fun HoldToResetRow(
                         text = vehicleAttribution,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textMuted,
+                        textAlign = TextAlign.End,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,

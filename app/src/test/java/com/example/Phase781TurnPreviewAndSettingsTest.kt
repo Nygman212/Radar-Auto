@@ -66,7 +66,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w900dp-h960dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w900dp-h960dp-xhdpi")
 class Phase781TurnPreviewAndSettingsTest {
 
     @get:Rule
@@ -427,24 +427,24 @@ class Phase781TurnPreviewAndSettingsTest {
     @Test
     fun item4_versionBump53_aboutAndSnapshotAndContinuousClusterProjectionIntact() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("53.0", BuildConfig.VERSION_NAME)
+        assertEquals(56, BuildConfig.VERSION_CODE)
+        assertEquals("56.0", BuildConfig.VERSION_NAME)
 
-        // Verify AboutScreen renders v53.0 (Build 53) dynamically
+        // Verify AboutScreen renders v56.0 (Build 56) dynamically
         composeRule.setContent {
             RadarHudTheme(appThemeMode = AppThemeMode.NIGHT) {
                 AboutScreen(isExpandedWidth = false)
             }
         }
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("v53.0 (Build 53)", substring = true).fetchSemanticsNodes().let {
-            assertTrue("AboutScreen must display v53.0 (Build 53)", it.isNotEmpty())
+        composeRule.onAllNodesWithText("v56.0 (Build 56)", substring = true).fetchSemanticsNodes().let {
+            assertTrue("AboutScreen must display v56.0 (Build 56)", it.isNotEmpty())
         }
 
-        // Verify "Copy Full System Snapshot" report renders v53.0 (Build 53) dynamically
+        // Verify "Copy Full System Snapshot" report renders v56.0 (Build 56) dynamically
         val snapshot = buildDiagnosticsSystemSnapshot(context = appContext)
         val report = snapshot.formatFullSystemSnapshotReport()
-        assertTrue("Full System Snapshot must display v53.0 (Build 53)", report.contains("v53.0 (Build 53)"))
+        assertTrue("Full System Snapshot must display v56.0 (Build 56)", report.contains("v56.0 (Build 56)"))
 
         // Verify 68dp ActionStrip clearance
         assertEquals(136, RadarNavScreen.computeTopHudActionStripClearancePx(density = 2.0f))

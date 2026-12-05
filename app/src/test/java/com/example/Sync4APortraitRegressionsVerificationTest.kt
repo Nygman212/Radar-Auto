@@ -21,7 +21,6 @@ import com.example.service.SpeedLimitProvider
 import com.example.service.TbtStepWatchdog
 import com.example.service.TbtWatchdogAction
 import com.example.state.DriverMode
-import com.example.state.EffectiveClusterEmissionMode
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview

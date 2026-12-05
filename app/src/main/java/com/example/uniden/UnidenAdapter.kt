@@ -247,6 +247,7 @@ class UnidenAdapter(
                 val frames = UnidenPacketParser.buildModeCommandsForProfile(activeProfileLabel, cmd.mode)
                 dispatchCommandFrames(frames, "MODE_${cmd.mode.shortCode}")
             }
+            is DetectorCommand.V1AnalyzerMode -> false
         }
     }
 

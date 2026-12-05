@@ -8,12 +8,14 @@ import android.os.SystemClock
 import android.util.Log
 import com.example.ai.RadarAiRepository
 import com.example.ai.ensureAppCheckInitialized
+import com.example.ai.ensureFirebaseInitialized
 import com.example.ai.formatAiErrorMessage
 import com.example.audio.AlertAudioManager
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarHudSettings
 import com.example.state.R8TelemetryRecord
+import com.example.state.SettingsStore
 import com.example.state.ThreatSummaryStatus
 import com.example.state.UnidenAlert
 import kotlinx.coroutines.CancellationException
@@ -110,12 +112,20 @@ class UnidenThreatSummaryService : Service() {
         val startedMs = SystemClock.elapsedRealtime()
 
         try {
+            ensureFirebaseInitialized(applicationContext)
             ensureAppCheckInitialized(applicationContext)
+            val activeCopilotModelId = runCatching {
+                SettingsStore(applicationContext).getAiCopilotModelId()
+            }.getOrElse {
+                RadarAppState.aiCopilotModelId.value
+            }
             val summary = withTimeout(AI_TIMEOUT_MS) {
                 RadarAiRepository.generateR8ThreatSummary(
                     records = records,
                     r8State = RadarAppState.unidenConnectionState.value,
-                    currentSpeedMph = RadarAppState.currentSpeedMph.value
+                    currentSpeedMph = RadarAppState.currentSpeedMph.value,
+                    modelId = activeCopilotModelId,
+                    context = applicationContext
                 )
             }
             val elapsedMs = SystemClock.elapsedRealtime() - startedMs
