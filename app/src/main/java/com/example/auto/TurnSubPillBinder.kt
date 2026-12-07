@@ -671,6 +671,7 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
     private var currentMode: SecondaryTurnPillMode? = null
     private var currentDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
     private var isCompactLowDpiMode: Boolean = false
+    private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     private var lastIsNight: Boolean = true
     private var appliedBackgroundColorArgb: Int = BACKGROUND_COLOR_ARGB
     private var appliedBorderColorArgb: Int = NEXT_BORDER_COLOR_ARGB
@@ -714,6 +715,7 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
     val borderStrokeWidthDp: Float get() = BORDER_STROKE_DP
     val maneuverDirection: ManeuverDirection get() = currentDirection
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
+    val currentTopHudFontScale: Float get() = topHudFontScale
 
     init {
         orientation = HORIZONTAL
@@ -745,7 +747,9 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             stageLabel = "NEXT",
             baseSp = 11f,
             density = density,
-            minStageDp = 44f
+            minStageDp = 44f,
+            topHudFontScale = topHudFontScale,
+            isCompactLowDpi = isCompactLowDpiMode
         )
 
         arrowView = TurnManeuverHudView.ManeuverArrowView(context).apply {
@@ -843,16 +847,52 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             (distanceView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
             (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
         }
+        applyPillTypography()
+        applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
+        requestLayout()
+    }
+
+    fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        if (kotlin.math.abs(topHudFontScale - snapped) < 0.001f) return
+        topHudFontScale = snapped
+        applyPillTypography()
+        requestLayout()
+    }
+
+    private fun applyPillTypography() {
         AutoHudTextFit.applyNonCrushingTurnStageBadge(
             textView = badgeView,
             stageLabel = badgeView.text.toString().ifBlank { "NEXT" },
             baseSp = 11f,
             density = density,
-            minStageDp = if (enabled) 42f else 44f
+            minStageDp = if (isCompactLowDpiMode) 42f else 44f,
+            topHudFontScale = topHudFontScale,
+            isCompactLowDpi = isCompactLowDpiMode
         )
-        roadView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
-        applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
-        requestLayout()
+        AutoHudTextFit.applyScaledSingleLineText(
+            textView = distanceView,
+            baseSp = 13.5f,
+            isCompactLowDpi = isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
+        if (exitBadgeView.visibility == View.VISIBLE && exitBadgeView.text.isNotEmpty()) {
+            AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
+                textView = exitBadgeView,
+                badgeText = exitBadgeView.text.toString(),
+                baseSp = 11f,
+                isCompactLowDpi = isCompactLowDpiMode,
+                density = density,
+                minBadgeDp = 50f,
+                topHudFontScale = topHudFontScale
+            )
+        }
+        AutoHudTextFit.applyScaledSingleLineText(
+            textView = roadView,
+            baseSp = ROAD_TEXT_SIZE_SP,
+            isCompactLowDpi = isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
     }
 
     fun refreshTheme(isNight: Boolean) {
@@ -872,12 +912,20 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             stageLabel = state.badgeLabel,
             baseSp = 11f,
             density = density,
-            minStageDp = if (isCompactLowDpiMode) 42f else 44f
+            minStageDp = if (isCompactLowDpiMode) 42f else 44f,
+            topHudFontScale = topHudFontScale,
+            isCompactLowDpi = isCompactLowDpiMode
         )
         arrowView.setDirection(state.maneuverDirection)
         if (distanceView.text != state.distanceText) {
             distanceView.text = state.distanceText
         }
+        AutoHudTextFit.applyScaledSingleLineText(
+            textView = distanceView,
+            baseSp = 13.5f,
+            isCompactLowDpi = isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
 
         val cleanExit = state.exitNumber?.trim()?.takeIf { it.isNotBlank() }
         if (cleanExit != null) {
@@ -891,7 +939,8 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
                 baseSp = 11f,
                 isCompactLowDpi = isCompactLowDpiMode,
                 density = density,
-                minBadgeDp = 50f
+                minBadgeDp = 50f,
+                topHudFontScale = topHudFontScale
             )
             if (exitBadgeView.visibility != View.VISIBLE) {
                 exitBadgeView.visibility = View.VISIBLE
@@ -910,7 +959,12 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         if (roadView.text != normalizedRoadOrExit) {
             roadView.text = normalizedRoadOrExit
         }
-        roadView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
+        AutoHudTextFit.applyScaledSingleLineText(
+            textView = roadView,
+            baseSp = ROAD_TEXT_SIZE_SP,
+            isCompactLowDpi = isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
 
         applyPillChrome(mode = state.mode, isNight = isNight)
     }
@@ -1048,6 +1102,8 @@ class TopLeftCascadingTurnStackView(
     var currentStage: CascadingTurnHudStage = CascadingTurnHudStage.STAGE_0_HIDDEN
         private set
     private var isCompactLowDpiMode: Boolean = false
+    private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
+    val currentTopHudFontScale: Float get() = topHudFontScale
 
     val maxAllowedSubPills: Int
         get() = if (isCompactLowDpiMode) 1 else 2
@@ -1123,6 +1179,16 @@ class TopLeftCascadingTurnStackView(
         }
         syncChildTopMargins()
         syncStackVisibility()
+    }
+
+    fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        topHudFontScale = snapped
+        primaryTurnView.setTopHudFontScale(snapped)
+        nextPillView.setTopHudFontScale(snapped)
+        thenPillView.setTopHudFontScale(snapped)
+        hazardAlertView.setTopHudFontScale(snapped)
+        requestLayout()
     }
 
     fun refreshTheme(isNight: Boolean) {

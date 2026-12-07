@@ -53,6 +53,7 @@ sealed interface RadarCommand {
     ) : RadarCommand
     data class PreviewBandTone(val band: RadarBand, val isInstantOn: Boolean = false) : RadarCommand
     data object TestCbAudio : RadarCommand
+    data object TestPitRadioAudio : RadarCommand
     data object StartVoiceRecognition : RadarCommand
     data object StopVoiceRecognition : RadarCommand
     data class ProcessVoiceTranscript(val transcript: String) : RadarCommand

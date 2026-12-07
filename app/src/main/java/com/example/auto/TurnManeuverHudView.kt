@@ -240,9 +240,11 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
 
     internal var compactTopBarMode: Boolean = false
     internal var isCompactLowDpiMode: Boolean = false
+    internal var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     internal var freeDriveModeActive: Boolean = false
     val isCompactTopBarMode: Boolean get() = compactTopBarMode
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
+    val currentTopHudFontScale: Float get() = topHudFontScale
     val isFreeDriveMode: Boolean get() = freeDriveModeActive
 
     internal val cardBackgroundDrawable = GradientDrawable().apply {
@@ -695,6 +697,17 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     }
 
     /**
+     * Applies user Top HUD Text Size preset (`1.0x`, `1.15x`, `1.30x`) to all typography inside
+     * the top-left Primary Turn & Free-Drive Status Card.
+     */
+    fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        if (kotlin.math.abs(topHudFontScale - snapped) < 0.001f) return
+        topHudFontScale = snapped
+        TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+    }
+
+    /**
      * Switches between the standalone vertical card layout and the slim side-by-side horizontal
      * top bar layout so Navigation and Driving Session share one compact top row without
      * obstructing the center of the portrait map.
@@ -902,7 +915,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             isRecalculating = step.isRecalculating,
             compactTopBarMode = compactTopBarMode,
             isCompactLowDpiMode = isCompactLowDpiMode,
-            density = density
+            density = density,
+            topHudFontScale = topHudFontScale
         )
 
         val nextDistance: String

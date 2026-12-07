@@ -187,6 +187,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val banditRogerBeepEnabled: StateFlow<Boolean> = RadarAppState.banditRogerBeepEnabled
     val cockpitThemeState: StateFlow<com.example.theme.CockpitThemeState> = RadarAppState.cockpitThemeState
     val activeCockpitTheme: StateFlow<com.example.theme.CockpitThemeSpec> = RadarAppState.activeCockpitTheme
+    val pitWallPreferences: StateFlow<com.example.theme.PitWallPreferences> = RadarAppState.pitWallPreferences
+    val pitWallCarAvatarEnabled: StateFlow<Boolean> = RadarAppState.pitWallCarAvatarEnabled
+    val pitWallRaceClass: StateFlow<com.example.theme.PitWallRaceClass> = RadarAppState.pitWallRaceClass
+    val pitWallLiveryIndex: StateFlow<Int> = RadarAppState.pitWallLiveryIndex
+    val pitWallCarNumber: StateFlow<String> = RadarAppState.pitWallCarNumber
+    val topHudFontScale: StateFlow<Float> = RadarAppState.topHudFontScale
 
     private val cockpitThemeRepository = com.example.theme.CockpitThemeRepository(application, settingsStore)
 
@@ -484,6 +490,30 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { cockpitThemeRepository.hydrate() }
+        }
+        val pitWallVersionBeforeLoad = RadarAppState.currentPitWallMutationVersion()
+        var isFirstPitWallEmission = true
+        viewModelScope.launch {
+            settingsStore.pitWallPreferencesFlow.collect { pitPrefs ->
+                if (isFirstPitWallEmission) {
+                    isFirstPitWallEmission = false
+                    RadarAppState.hydratePitWallPreferencesIfUnchanged(pitWallVersionBeforeLoad, pitPrefs)
+                } else {
+                    RadarAppState.updatePitWallPreferences(pitPrefs)
+                }
+            }
+        }
+        val topHudFontScaleVersionBeforeLoad = RadarAppState.currentTopHudFontScaleMutationVersion()
+        var isFirstTopHudFontScaleEmission = true
+        viewModelScope.launch {
+            settingsStore.topHudFontScaleFlow.collect { scale ->
+                if (isFirstTopHudFontScaleEmission) {
+                    isFirstTopHudFontScaleEmission = false
+                    RadarAppState.hydrateTopHudFontScaleIfUnchanged(topHudFontScaleVersionBeforeLoad, scale)
+                } else {
+                    RadarAppState.updateTopHudFontScale(scale)
+                }
+            }
         }
         viewModelScope.launch {
             favoriteDestinationsStore.favoriteDestinationsFlow.collect { saved ->
@@ -898,6 +928,19 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Plays a parked sample Pit Radio squelch pre-cue + Race Engineer TTS callout.
+     * Guarded to parked state (`speedMph < 3f`).
+     */
+    fun testPitRadioSample() {
+        if (RadarAppState.currentSpeedMph.value >= 3.0) return
+        if (serviceRunning.value) {
+            RadarAppState.requestTestPitRadioAudio()
+        } else {
+            audioManager.speakTestPitRadio()
+        }
+    }
+
     fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
         if (serviceRunning.value) {
             RadarAppState.requestPreviewBandTone(band, isInstantOn)
@@ -1086,6 +1129,43 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun deleteCustomCockpitTheme(themeId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             cockpitThemeRepository.deleteCustomTheme(themeId)
+        }
+    }
+
+    fun setPitWallCarAvatarEnabled(enabled: Boolean) {
+        RadarAppState.updatePitWallCarAvatarEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePitWallCarAvatarEnabled(enabled)
+        }
+    }
+
+    fun setPitWallRaceClass(raceClass: com.example.theme.PitWallRaceClass) {
+        RadarAppState.updatePitWallRaceClass(raceClass)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePitWallRaceClass(raceClass)
+        }
+    }
+
+    fun setPitWallLiveryIndex(liveryIndex: Int) {
+        RadarAppState.updatePitWallLiveryIndex(liveryIndex)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePitWallLiveryIndex(liveryIndex)
+        }
+    }
+
+    fun setPitWallCarNumber(carNumber: String) {
+        val sanitized = com.example.theme.PitWallPreferences.sanitizeCarNumber(carNumber)
+        RadarAppState.updatePitWallCarNumber(sanitized)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePitWallCarNumber(sanitized)
+        }
+    }
+
+    fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        RadarAppState.updateTopHudFontScale(snapped)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveTopHudFontScale(snapped)
         }
     }
 

@@ -146,7 +146,12 @@ internal class RadarNavSurfaceController(
         val reactiveEffects: ReactiveAvatarEffectsState = ReactiveAvatarEffectsState.INACTIVE,
         val themeSignature: String = "",
         val themeAlertFlashOn: Boolean = false,
-        val hasLiveBogeyOrPoliceAlert: Boolean = false
+        val hasLiveBogeyOrPoliceAlert: Boolean = false,
+        val pitWallRainLightState: com.example.overlays.PitWallVehicleAvatarRenderer.RainLightRenderState =
+            com.example.overlays.PitWallVehicleAvatarRenderer.RainLightRenderState(
+                com.example.overlays.PitWallVehicleAvatarRenderer.RainLightMode.OFF,
+                0
+            )
     )
 
     private var lastVehicleAvatarKey: VehicleAvatarRenderKey? = null
@@ -583,6 +588,26 @@ internal class RadarNavSurfaceController(
             runtimeTheme = runtimeTheme,
             hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
         )
+        val isWetTrack = com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(
+            RadarAppState.ambientWeather.value
+        )
+        val hasPitWallBogeyOrGhostTail = com.example.overlays.PitWallVehicleAvatarRenderer.hasActiveBogeyOrGhostTail(
+            activeRadarAlert = RadarAppState.activeRadarAlert.value,
+            bandDashboard = RadarAppState.bandDashboardState.value,
+            activeThreatUiState = screen.activeThreatUiState
+        )
+        val pitWallRainLightState = if (runtimeTheme.isPitWallVectorAvatarActive) {
+            com.example.overlays.PitWallVehicleAvatarRenderer.resolveRainLightState(
+                isWetTrack = isWetTrack,
+                hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
+                alertFlashesAllowed = true
+            )
+        } else {
+            com.example.overlays.PitWallVehicleAvatarRenderer.RainLightRenderState(
+                com.example.overlays.PitWallVehicleAvatarRenderer.RainLightMode.OFF,
+                0
+            )
+        }
         return VehicleAvatarRenderKey(
             headlightsOn = headlightsOn,
             appearance = appearance,
@@ -594,22 +619,43 @@ internal class RadarNavSurfaceController(
             reactiveEffects = reactiveEffects,
             themeSignature = runtimeTheme.signature,
             themeAlertFlashOn = themeAlertFlashOn,
-            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            pitWallRainLightState = pitWallRainLightState
         )
     }
 
     private fun createVehicleMarkerDrawable(key: VehicleAvatarRenderKey): Drawable {
         val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
+        val weather = RadarAppState.ambientWeather.value
         val customDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
             context = screen.carContext,
             runtimeTheme = runtimeTheme,
             pixelSizePx = key.avatarSizePx,
             headlightsOn = key.headlightsOn,
-            weather = RadarAppState.ambientWeather.value,
+            weather = weather,
             hasLiveBogeyOrPoliceAlert = key.hasLiveBogeyOrPoliceAlert,
             alertFlashOn = key.themeAlertFlashOn
         )
-        return customDrawable ?: MachEVehicleDrawable.createWithPixelSize(
+        val pitWallDrawable = if (customDrawable == null) {
+            CarMapOverlayRenderer.resolveEphemeralPitWallDrawable(
+                context = screen.carContext,
+                runtimeTheme = runtimeTheme,
+                pixelSizePx = key.avatarSizePx,
+                headlightsOn = key.headlightsOn,
+                headlightTemp = key.appearance.headlightTemp,
+                isWetTrack = com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(weather),
+                hasActiveBogeyOrGhostTail = com.example.overlays.PitWallVehicleAvatarRenderer.hasActiveBogeyOrGhostTail(
+                    activeRadarAlert = RadarAppState.activeRadarAlert.value,
+                    bandDashboard = RadarAppState.bandDashboardState.value,
+                    activeThreatUiState = screen.activeThreatUiState
+                ),
+                isBraking = key.reactiveEffects.brakeLightsActive,
+                normalizePadding = true
+            )
+        } else {
+            null
+        }
+        return customDrawable ?: pitWallDrawable ?: MachEVehicleDrawable.createWithPixelSize(
             context = screen.carContext,
             sizePx = key.avatarSizePx,
             headlightsOn = key.headlightsOn,

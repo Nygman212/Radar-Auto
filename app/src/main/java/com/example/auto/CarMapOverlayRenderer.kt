@@ -2131,5 +2131,40 @@ class CarMapOverlayRenderer {
             ov is HeatmapOsmdroidOverlay && ov.layerId == HeatmapOsmdroidOverlay.LAYER_ID_SABRE_TRAP -> 1
             else -> 2
         }
+
+        /**
+         * Resolves the ephemeral Pit Wall vector race-car drawable when the built-in Pit Wall
+         * theme is active in Enthusiast mode with Bandit Mode off and [PitWallPreferences.pitWallCarAvatarEnabled]
+         * enabled. Never mutates persisted Garage [com.example.state.VehicleProfile] records.
+         */
+        fun resolveEphemeralPitWallDrawable(
+            context: android.content.Context,
+            runtimeTheme: com.example.theme.ResolvedRuntimeTheme,
+            pixelSizePx: Int,
+            headlightsOn: Boolean,
+            headlightTemp: com.example.state.HeadlightTemp,
+            isWetTrack: Boolean,
+            hasActiveBogeyOrGhostTail: Boolean,
+            isBraking: Boolean,
+            normalizePadding: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): Drawable? {
+            if (!runtimeTheme.isPitWallVectorAvatarActive) return null
+            val safeSizePx = pixelSizePx.coerceAtLeast(32)
+            return com.example.overlays.PitWallVehicleAvatarRenderer.createWithPixelSize(
+                resources = context.resources,
+                pixelSize = safeSizePx,
+                preferences = runtimeTheme.pitWallPreferences,
+                headlightsOn = headlightsOn,
+                headlightTemp = headlightTemp,
+                isWetTrack = isWetTrack,
+                hasActiveBogeyOrGhostTail = hasActiveBogeyOrGhostTail,
+                alertFlashesAllowed = true,
+                isBraking = isBraking,
+                compactDpiMode = safeSizePx <= com.example.overlays.MachEVehicleDrawable.COMPACT_MODE_AUTO_MAX_PX,
+                normalizePadding = normalizePadding,
+                nowMs = nowMs
+            )
+        }
     }
 }

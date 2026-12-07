@@ -21,8 +21,61 @@ object AutoHudTextFit {
 
     const val COMPACT_LOW_DPI_TEXT_SCALE: Float = 1.2f
     const val STANDARD_TEXT_SCALE: Float = 1.0f
+    const val LARGE_TOP_BOX_WIDTH_MULTIPLIER: Float = 1.10f
+    const val XL_TOP_BOX_WIDTH_MULTIPLIER: Float = 1.20f
     const val COMPACT_CARD_PADDING_DP: Float = 6f
     const val COMPACT_CARD_VERTICAL_PADDING_DP: Float = 5f
+
+    /**
+     * Resolves the effective top-box typography multiplier combining the user's Top HUD Text Size
+     * preset (`1.0f`, `1.15f`, `1.30f`) with SYNC 3 compact/low-DPI rules without runaway
+     * double-scaling (`1.20 * 1.30 = 1.56x`).
+     *
+     * When [playCompliantModeEnabled] is true (Step 9.8.3b hook), user top-box font scaling is
+     * cleanly bypassed (`1.0f` user scale).
+     */
+    fun resolveEffectiveTopHudFontScale(
+        topHudFontScale: Float,
+        isCompactLowDpi: Boolean,
+        playCompliantModeEnabled: Boolean = false
+    ): Float {
+        val snappedUserScale = if (playCompliantModeEnabled) {
+            STANDARD_TEXT_SCALE
+        } else {
+            com.example.state.TopHudFontScale.snap(topHudFontScale)
+        }
+        return if (!isCompactLowDpi) {
+            snappedUserScale
+        } else {
+            // Smoothly blend compact/low-DPI 1.20x baseline with Large (1.15x -> 1.28x) and XL (1.30x -> 1.36x)
+            when {
+                snappedUserScale >= 1.25f -> 1.36f
+                snappedUserScale >= 1.10f -> 1.28f
+                else -> COMPACT_LOW_DPI_TEXT_SCALE
+            }
+        }
+    }
+
+    /**
+     * Resolves the pre-clamp horizontal box width expansion factor for top-left and top-right
+     * Android Auto HUD containers:
+     * - `Standard (1.0x)` -> `1.00f` (exact baseline width)
+     * - `Large (1.15x)` -> `1.10f` (+10% target max width before center-gap budget clamp)
+     * - `XL (1.30x)` -> `1.20f` (+20% target max width before center-gap budget clamp)
+     * - Bypassed (`1.00f`) when [playCompliantModeEnabled] is true.
+     */
+    fun resolveTopBoxWidthMultiplier(
+        topHudFontScale: Float,
+        playCompliantModeEnabled: Boolean = false
+    ): Float {
+        if (playCompliantModeEnabled) return 1.0f
+        val snapped = com.example.state.TopHudFontScale.snap(topHudFontScale)
+        return when {
+            snapped >= 1.25f -> XL_TOP_BOX_WIDTH_MULTIPLIER
+            snapped >= 1.10f -> LARGE_TOP_BOX_WIDTH_MULTIPLIER
+            else -> 1.0f
+        }
+    }
 
     /**
      * Computes the largest text size <= [desiredSizePx] (stepping down to [minSizePx]) that fits
@@ -55,19 +108,28 @@ object AutoHudTextFit {
     }
 
     /**
-     * Applies scaled single-line auto-fit sizing to a [TextView] when compact/low-DPI scaling is
-     * enabled, or restores clean fixed SP sizing when disabled.
+     * Applies scaled single-line auto-fit sizing to a [TextView] when compact/low-DPI scaling or
+     * a user Top HUD Text Size preset (`1.15x` / `1.30x`) is active, or restores clean fixed SP
+     * sizing at `1.0x` standard density.
      */
     fun applyScaledSingleLineText(
         textView: TextView,
         baseSp: Float,
         isCompactLowDpi: Boolean,
-        minSpRatio: Float = 0.72f
+        minSpRatio: Float = 0.72f,
+        topHudFontScale: Float = STANDARD_TEXT_SCALE,
+        playCompliantModeEnabled: Boolean = false
     ) {
         textView.maxLines = 1
         textView.ellipsize = TextUtils.TruncateAt.END
-        if (isCompactLowDpi) {
-            val maxSp = (baseSp * COMPACT_LOW_DPI_TEXT_SCALE).roundToInt().coerceAtLeast(8)
+        val effectiveScale = resolveEffectiveTopHudFontScale(
+            topHudFontScale = topHudFontScale,
+            isCompactLowDpi = isCompactLowDpi,
+            playCompliantModeEnabled = playCompliantModeEnabled
+        )
+        if (effectiveScale > 1.001f) {
+            val targetSp = baseSp * effectiveScale
+            val maxSp = targetSp.roundToInt().coerceAtLeast(8)
             val minSp = (baseSp * minSpRatio).roundToInt().coerceIn(7, maxSp)
             if (maxSp > minSp) {
                 runCatching {
@@ -79,7 +141,7 @@ object AutoHudTextFit {
                         TypedValue.COMPLEX_UNIT_SP
                     )
                 }.onFailure {
-                    textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp * COMPACT_LOW_DPI_TEXT_SCALE)
+                    textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
                 }
             } else {
                 runCatching {
@@ -88,7 +150,7 @@ object AutoHudTextFit {
                         TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
                     )
                 }
-                textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp * COMPACT_LOW_DPI_TEXT_SCALE)
+                textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
             }
         } else {
             runCatching {
@@ -128,12 +190,24 @@ object AutoHudTextFit {
         baseSp: Float,
         isCompactLowDpi: Boolean,
         density: Float,
-        minBadgeDp: Float = 56f
+        minBadgeDp: Float = 56f,
+        topHudFontScale: Float = STANDARD_TEXT_SCALE,
+        playCompliantModeEnabled: Boolean = false
     ) {
         textView.setSingleLine(true)
         textView.maxLines = 1
         textView.ellipsize = null
-        val targetSp = if (isCompactLowDpi) baseSp * 1.05f else baseSp
+        val userScale = if (playCompliantModeEnabled) {
+            STANDARD_TEXT_SCALE
+        } else {
+            com.example.state.TopHudFontScale.snap(topHudFontScale)
+        }
+        val targetSp = when {
+            isCompactLowDpi && userScale >= 1.25f -> baseSp * 1.18f
+            isCompactLowDpi && userScale >= 1.10f -> baseSp * 1.12f
+            isCompactLowDpi -> baseSp * 1.05f
+            else -> baseSp * userScale
+        }
         runCatching {
             TextViewCompat.setAutoSizeTextTypeWithDefaults(
                 textView,
@@ -162,18 +236,31 @@ object AutoHudTextFit {
         stageLabel: String,
         baseSp: Float,
         density: Float,
-        minStageDp: Float = 44f
+        minStageDp: Float = 44f,
+        topHudFontScale: Float = STANDARD_TEXT_SCALE,
+        isCompactLowDpi: Boolean = false,
+        playCompliantModeEnabled: Boolean = false
     ) {
         textView.setSingleLine(true)
         textView.maxLines = 1
         textView.ellipsize = null
+        val userScale = if (playCompliantModeEnabled) {
+            STANDARD_TEXT_SCALE
+        } else {
+            com.example.state.TopHudFontScale.snap(topHudFontScale)
+        }
+        val targetSp = when {
+            isCompactLowDpi && userScale >= 1.25f -> baseSp * 1.18f
+            isCompactLowDpi && userScale >= 1.10f -> baseSp * 1.12f
+            else -> baseSp * userScale
+        }
         runCatching {
             TextViewCompat.setAutoSizeTextTypeWithDefaults(
                 textView,
                 TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
             )
         }
-        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp)
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
         val minFloorPx = (minStageDp * density).roundToInt()
         val padHalf = ((textView.paddingLeft + textView.paddingRight) / 2).coerceAtLeast((6f * density).roundToInt())
         val requiredWidthPx = computeMinNonCrushingBadgeWidthPx(

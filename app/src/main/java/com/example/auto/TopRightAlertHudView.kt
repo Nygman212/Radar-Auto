@@ -200,6 +200,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     }
 
     protected var compactLowDpiEnabled: Boolean = false
+    protected var topHudFontScaleValue: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     private var lastIsNight: Boolean = true
     private var lastIsCritical: Boolean = false
     private var lastIsSilent: Boolean = false
@@ -214,10 +215,15 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastIlluminatedDirections: Set<RadarDirection> = emptySet()
     private var lastPrimaryDirection: RadarDirection = RadarDirection.UNKNOWN
 
-    // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 verification
+    // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 / Step 9.8.3a verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
-    val maxCardWidthPx: Int
-        get() = dp(if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
+    val currentTopHudFontScale: Float get() = topHudFontScaleValue
+    open val maxCardWidthPx: Int
+        get() {
+            val baseDp = if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP
+            val mult = AutoHudTextFit.resolveTopBoxWidthMultiplier(topHudFontScaleValue)
+            return dp(baseDp * mult)
+        }
     val maxCardHeightPx: Int get() = dp(MAX_CARD_HEIGHT_DP)
     open val badgeText: String get() = if (lastIsGhostTail) "IO HIT" else "RADAR"
     val ioHitBadgeText: String get() = ioHitBadgeView.text.toString()
@@ -455,6 +461,19 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     open fun setCompactLowDpiMode(enabled: Boolean) {
         if (compactLowDpiEnabled == enabled) return
         compactLowDpiEnabled = enabled
+        applyRadarDensityAndTypography()
+    }
+
+    open fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        if (kotlin.math.abs(topHudFontScaleValue - snapped) < 0.001f) return
+        topHudFontScaleValue = snapped
+        applyRadarDensityAndTypography()
+    }
+
+    private fun applyRadarDensityAndTypography() {
+        val enabled = compactLowDpiEnabled
+        val fontScale = topHudFontScaleValue
         val hPad = if (enabled) dp(8f) else dp(10f)
         val vPad = if (enabled) dp(6f) else dp(8f)
         setPadding(hPad, vPad, hPad, vPad)
@@ -464,12 +483,13 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             lp.height = dp(if (enabled) 46f else 54f)
             v1ArrowClusterView.layoutParams = lp
         }
-        AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(ioHitBadgeView, 9.5f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(confirmedThreatBadgeView, 9.5f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9.5f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(moreBadgeView, 9.5f, isCompactLowDpi = enabled)
-        secondaryBogeyRowViews.forEach { it.setCompactLowDpiMode(enabled) }
+        AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(ioHitBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(confirmedThreatBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(moreBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(bogeyCountBadgeView, 11.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        secondaryBogeyRowViews.forEach { it.applyTypography(enabled, fontScale) }
         requestLayout()
     }
 
@@ -1123,9 +1143,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             addView(miniMeterView)
         }
 
-        fun setCompactLowDpiMode(enabled: Boolean) {
-            AutoHudTextFit.applyScaledSingleLineText(freqLabelView, 11.5f, isCompactLowDpi = enabled)
-            AutoHudTextFit.applyScaledSingleLineText(miniArrowView, 12f, isCompactLowDpi = enabled)
+        fun applyTypography(enabled: Boolean, fontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE) {
+            AutoHudTextFit.applyScaledSingleLineText(freqLabelView, 11.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(miniArrowView, 12f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
             (miniMeterView.layoutParams as? LayoutParams)?.let { lp ->
                 lp.width = dp(if (enabled) 42f else 50f)
                 miniMeterView.layoutParams = lp
@@ -1330,17 +1350,42 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         )
     }
 
+    override val maxCardWidthPx: Int
+        get() {
+            val baseDp = if (compactLowDpiEnabled) {
+                AutoViewportMetrics.COMPACT_LEFT_TURN_MAX_WIDTH_DP
+            } else {
+                AutoViewportMetrics.STANDARD_LEFT_TURN_MAX_WIDTH_DP
+            }
+            val mult = AutoHudTextFit.resolveTopBoxWidthMultiplier(topHudFontScaleValue)
+            return dp(baseDp * mult)
+        }
+    val isSubtitleVisible: Boolean get() = wazeSubtitleView.visibility == View.VISIBLE
+
     override fun setCompactLowDpiMode(enabled: Boolean) {
         if (compactLowDpiEnabled == enabled) return
         compactLowDpiEnabled = enabled
+        applyWazeDensityAndTypography()
+    }
+
+    override fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        if (kotlin.math.abs(topHudFontScaleValue - snapped) < 0.001f) return
+        topHudFontScaleValue = snapped
+        applyWazeDensityAndTypography()
+    }
+
+    private fun applyWazeDensityAndTypography() {
+        val enabled = compactLowDpiEnabled
+        val fontScale = topHudFontScaleValue
         val hPad = if (enabled) dp(AutoHudTextFit.COMPACT_CARD_PADDING_DP) else dp(11f)
         val vPad = if (enabled) dp(AutoHudTextFit.COMPACT_CARD_VERTICAL_PADDING_DP) else dp(6f)
         setPadding(hPad, vPad, hPad, vPad)
-        AutoHudTextFit.applyScaledSingleLineText(wazeBadgeView, 11f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(wazeMuteHintView, 10.5f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(wazeMoreBadgeView, 10.5f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(wazeTitleView, 15f, isCompactLowDpi = enabled)
-        AutoHudTextFit.applyScaledSingleLineText(wazeSubtitleView, 12f, isCompactLowDpi = enabled)
+        AutoHudTextFit.applyScaledSingleLineText(wazeBadgeView, 11f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(wazeMuteHintView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(wazeMoreBadgeView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(wazeTitleView, 15f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(wazeSubtitleView, 12f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         requestLayout()
     }
 
@@ -1375,10 +1420,25 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         }
 
         val header = DriverModeSilo.formatThreatHeaderForMode(driverMode, threat)
-        val sub = DriverModeSilo.formatThreatSubtitleForMode(driverMode, threat)
+        val rawSub = DriverModeSilo.formatThreatSubtitleForMode(driverMode, threat)
+        val sub = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
+            rawText = rawSub,
+            primaryHeaderOrLabel = header
+        )
         if (wazeTitleView.text != header) wazeTitleView.text = header
-        if (wazeSubtitleView.text != sub) wazeSubtitleView.text = sub
-        contentDescription = "$badgeLabel, $header, $sub"
+        if (sub.isNotBlank()) {
+            if (wazeSubtitleView.text != sub) wazeSubtitleView.text = sub
+            if (wazeSubtitleView.visibility != View.VISIBLE) {
+                wazeSubtitleView.visibility = View.VISIBLE
+            }
+            contentDescription = "$badgeLabel, $header, $sub"
+        } else {
+            if (wazeSubtitleView.text.isNotEmpty()) wazeSubtitleView.text = ""
+            if (wazeSubtitleView.visibility != View.GONE) {
+                wazeSubtitleView.visibility = View.GONE
+            }
+            contentDescription = "$badgeLabel, $header"
+        }
 
         applyWazeStyling(
             isNight = isNight,

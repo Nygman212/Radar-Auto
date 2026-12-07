@@ -99,7 +99,11 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
     val maxCardWidthPx: Int
-        get() = dp(if (isCompactLowDpiMode) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
+        get() {
+            val baseDp = if (isCompactLowDpiMode) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP
+            val mult = AutoHudTextFit.resolveTopBoxWidthMultiplier(topHudFontScale)
+            return dp(baseDp * mult)
+        }
 
     private val cardDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -118,6 +122,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     private var isNight: Boolean = true
     private var isCompactStripMode: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
+    private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     private var flashFraction: Float = 1f
     private var pulseAnimator: ValueAnimator? = null
 
@@ -127,6 +132,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     val isFlashingActive: Boolean get() = pulseAnimator?.isRunning == true
     val isCompactStrip: Boolean get() = isCompactStripMode
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
+    val currentTopHudFontScale: Float get() = topHudFontScale
 
     init {
         orientation = HORIZONTAL
@@ -203,16 +209,24 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         applyDensityStyling()
     }
 
+    fun setTopHudFontScale(scale: Float) {
+        val snapped = com.example.state.TopHudFontScale.snap(scale)
+        if (kotlin.math.abs(topHudFontScale - snapped) < 0.001f) return
+        topHudFontScale = snapped
+        applyDensityStyling()
+    }
+
     private fun applyDensityStyling() {
         val compact = isCompactStripMode
         val lowDpi = isCompactLowDpiMode
+        val fontScale = topHudFontScale
         if (compact) {
             cardDrawable.cornerRadius = dp(10f).toFloat()
             countdownPillDrawable.cornerRadius = dp(7f).toFloat()
             setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             subtitleView.visibility = View.GONE
-            AutoHudTextFit.applyScaledSingleLineText(headerView, 11f, isCompactLowDpi = lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(countdownView, 12.5f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(headerView, 11f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(countdownView, 12.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
             countdownView.setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
         } else {
             cardDrawable.cornerRadius = dp(14f).toFloat()
@@ -221,9 +235,9 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             val vPad = if (lowDpi) dp(6f) else dp(7f)
             setPadding(hPad, vPad, hPad, vPad)
             subtitleView.visibility = View.VISIBLE
-            AutoHudTextFit.applyScaledSingleLineText(headerView, 12f, isCompactLowDpi = lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(subtitleView, 11f, isCompactLowDpi = lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(countdownView, 14.5f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(headerView, 12f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(subtitleView, 11f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(countdownView, 14.5f, isCompactLowDpi = lowDpi, topHudFontScale = fontScale)
             countdownView.setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
         }
         requestLayout()

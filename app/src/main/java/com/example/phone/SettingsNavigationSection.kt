@@ -194,6 +194,11 @@ internal fun SettingsAppearanceCard(
                 }
             }
 
+            // Top HUD Text Size 3-chip selector (Standard 1.0x / Large 1.15x / XL 1.30x)
+            SettingsTopHudFontScaleSection(
+                viewModel = viewModel
+            )
+
             // Universal Theme Engine selector, SAF .zip importer, swatches, audio cues toggle & Bandit auto-exit
             val currentDriverMode by viewModel.driverMode.collectAsStateWithLifecycle()
             SettingsCockpitThemeSection(

@@ -16,7 +16,8 @@ data class ResolvedRuntimeTheme(
     val spec: CockpitThemeSpec,
     val activeSwatchIndex: Int,
     val activeSwatch: ThemeColorSwatch?,
-    val themeAudioCuesEnabled: Boolean
+    val themeAudioCuesEnabled: Boolean,
+    val pitWallPreferences: PitWallPreferences = PitWallPreferences()
 ) {
     val backgroundArgb: Int
         get() = ThemeColorUtils.parseArgb(spec.ui.backgroundColor, DEFAULT_BG_ARGB)
@@ -60,6 +61,19 @@ data class ResolvedRuntimeTheme(
             !spec.isBuiltIn &&
             (spec.vehicle.resolveAssetForSwatch(activeSwatchIndex) != null || spec.vehicle.layers.base != null)
 
+    /**
+     * True when the built-in **Pit Wall** theme is active in `ENTHUSIAST` mode (with Bandit Mode OFF)
+     * AND [PitWallPreferences.pitWallCarAvatarEnabled] is enabled.
+     *
+     * When `pitWallCarAvatarEnabled == false`, the Racing Red HUD + Pit Radio cues remain active while
+     * the map renders the user's normal Garage [com.example.state.VehicleProfile].
+     */
+    val isPitWallVectorAvatarActive: Boolean
+        get() = !isBanditOverride &&
+            isCustomOrNonDefaultActive &&
+            spec.id == CockpitThemeSpec.PIT_WALL_THEME_ID &&
+            pitWallPreferences.pitWallCarAvatarEnabled
+
     val signature: String
         get() = buildString {
             append(if (isBanditOverride) "bandit" else spec.id)
@@ -71,6 +85,10 @@ data class ResolvedRuntimeTheme(
             append(if (isCustomOrNonDefaultActive) '1' else '0')
             append(':')
             append(if (themeAudioCuesEnabled) '1' else '0')
+            if (!isBanditOverride && isCustomOrNonDefaultActive && spec.id == CockpitThemeSpec.PIT_WALL_THEME_ID) {
+                append(':')
+                append(pitWallPreferences.renderSignature)
+            }
         }
 
     companion object {
@@ -86,7 +104,8 @@ data class ResolvedRuntimeTheme(
             spec = CockpitThemeSpec.DEFAULT,
             activeSwatchIndex = 0,
             activeSwatch = null,
-            themeAudioCuesEnabled = true
+            themeAudioCuesEnabled = true,
+            pitWallPreferences = PitWallPreferences()
         )
     }
 }
@@ -98,12 +117,17 @@ object RuntimeThemeResolver {
      * 1. Bandit Mode (highest priority, forces Channel 19 styling until exited)
      * 2. Active Settings Theme (only when [driverMode] == [DriverMode.ENTHUSIAST])
      * 3. Default theme (fallback and STANDARD mode suppression without deleting saved themes)
+     *
+     * Vehicle Map Avatar Precedence:
+     * `Bandit` > `Custom .zip PNG` > `Pit Wall Vector Race Car` (when `Pit Wall` active + `ENTHUSIAST` + `pitWallCarAvatarEnabled`) > `Garage VehicleProfile`.
      */
     fun resolve(
         driverMode: DriverMode = RadarAppState.driverMode.value,
         banditModeEnabled: Boolean = RadarAppState.banditModeEnabled.value,
-        themeState: CockpitThemeState = RadarAppState.cockpitThemeState.value
+        themeState: CockpitThemeState = RadarAppState.cockpitThemeState.value,
+        pitWallPreferences: PitWallPreferences = RadarAppState.pitWallPreferences.value
     ): ResolvedRuntimeTheme {
+        val normalizedPitWall = pitWallPreferences.normalized()
         if (banditModeEnabled) {
             return ResolvedRuntimeTheme(
                 isBanditOverride = true,
@@ -111,7 +135,8 @@ object RuntimeThemeResolver {
                 spec = CockpitThemeSpec.DEFAULT,
                 activeSwatchIndex = 0,
                 activeSwatch = null,
-                themeAudioCuesEnabled = themeState.themeAudioCuesEnabled
+                themeAudioCuesEnabled = themeState.themeAudioCuesEnabled,
+                pitWallPreferences = normalizedPitWall
             )
         }
 
@@ -122,7 +147,8 @@ object RuntimeThemeResolver {
                 spec = CockpitThemeSpec.DEFAULT,
                 activeSwatchIndex = 0,
                 activeSwatch = null,
-                themeAudioCuesEnabled = themeState.themeAudioCuesEnabled
+                themeAudioCuesEnabled = themeState.themeAudioCuesEnabled,
+                pitWallPreferences = normalizedPitWall
             )
         }
 
@@ -137,7 +163,8 @@ object RuntimeThemeResolver {
             spec = active,
             activeSwatchIndex = swatchIndex,
             activeSwatch = swatch,
-            themeAudioCuesEnabled = themeState.themeAudioCuesEnabled
+            themeAudioCuesEnabled = themeState.themeAudioCuesEnabled,
+            pitWallPreferences = normalizedPitWall
         )
     }
 

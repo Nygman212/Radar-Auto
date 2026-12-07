@@ -426,13 +426,13 @@ object ActiveThreatResolver {
                     val formattedDist = ThreatDistanceFormatter.formatDistanceMeters(distMeters)
                     val isJam = incident.category == TrafficIncidentCategory.JAM
                     val cleanTitle = if (isJam) "Heavy Traffic" else incident.category.label
-                    val roadDetail = incident.roadNumber.takeIf { it.isNotBlank() }?.let { "on $it" }
-                        ?: "Same Direction"
-                    val contextSubtitle = if (isJam) {
-                        "Silent Hazard • TomTom Traffic"
-                    } else {
-                        "$roadDetail • ${ActiveThreatSource.TOMTOM.attributionLabel}"
+                    val rawSubtitle = incident.description.trim().ifBlank {
+                        incident.roadNumber.takeIf { it.isNotBlank() }?.let { "on $it" }.orEmpty()
                     }
+                    val contextSubtitle = sanitizeWazeAlertDescriptorSubtitle(
+                        rawText = rawSubtitle,
+                        primaryHeaderOrLabel = cleanTitle
+                    )
 
                     candidates.add(
                         ActiveThreatItem(
@@ -532,6 +532,57 @@ object ActiveThreatResolver {
         )
     }
 
+    private val REDUNDANT_WAZE_DESCRIPTOR_REGEX = Regex(
+        """(?i)\b(?:confirmed\s+by\s+(?:waze|tomtom)|reported\s+by\s+(?:waze|tomtom)|(?:waze|tomtom)\s+traffic|(?:waze|tomtom)|(?:same|opposite|both)\s+(?:direction|directions|side|lane|lanes)|silent\s+hazard|crowd\s+report)\b"""
+    )
+    private val LEADING_CATEGORY_PREFIX_REGEX = Regex(
+        """(?i)^(?:police|hazard|road\s+hazard|alert|warning|report)\s*(?:[:\-–—•|]|\()\s*"""
+    )
+
+    /**
+     * Strips redundant source and directional fluff from Waze/crowd alert subtitles
+     * (`"Confirmed by Waze"`, `"Waze"`, `"Same Direction"`, `"Opposite Direction"`,
+     * `"Opposite Side"`, `"Silent Hazard"`, and any dangling `"•"` separators), returning ONLY a
+     * brief actionable subtype (e.g., `"Hidden"`, `"Object on Road"`, `"Heavy Traffic"`) or `""`
+     * when no actionable subtype exists.
+     */
+    fun sanitizeWazeAlertDescriptorSubtitle(
+        rawText: String?,
+        primaryHeaderOrLabel: String? = null
+    ): String {
+        if (rawText.isNullOrBlank()) return ""
+        val primaryBase = primaryHeaderOrLabel
+            ?.substringBefore('•')
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+
+        val cleanedSegments = rawText
+            .split('•', '|')
+            .mapNotNull { segment ->
+                var s = REDUNDANT_WAZE_DESCRIPTOR_REGEX.replace(segment, "").trim()
+                s = s.trim(' ', '•', '|', '-', '–', '—', ':', ',', ';')
+                if (s.startsWith("(") && s.endsWith(")") && s.length > 2) {
+                    s = s.substring(1, s.length - 1).trim()
+                }
+                s = LEADING_CATEGORY_PREFIX_REGEX.replace(s, "").trim()
+                if (s.endsWith(")") && !s.contains("(")) {
+                    s = s.removeSuffix(")").trim()
+                }
+                s = s.replace(Regex("\\s{2,}"), " ").trim(' ', '•', '|', '-', '–', '—', ':', ',', ';')
+                val lower = s.lowercase(Locale.US)
+                when {
+                    s.isEmpty() -> null
+                    lower == "ahead" || lower == "alert" || lower == "police" || lower == "hazard" || lower == "road hazard" -> null
+                    primaryBase.isNotEmpty() && lower == primaryBase -> null
+                    else -> s
+                }
+            }
+            .distinctBy { it.lowercase(Locale.US) }
+
+        return cleanedSegments.joinToString(" • ")
+    }
+
     internal fun resolveSourceForAlert(alert: RoadAlert): ActiveThreatSource {
         val src = alert.source.uppercase(Locale.US)
         return when {
@@ -550,15 +601,15 @@ object ActiveThreatResolver {
             SabreAlertType.CONSTRUCTION -> "Construction"
             SabreAlertType.WEATHER -> "Weather Hazard"
             SabreAlertType.HAZARD -> {
-                val cleanDesc = alert.description.trim()
-                val label = alert.label.trim()
+                val cleanDesc = sanitizeWazeAlertDescriptorSubtitle(alert.description)
+                val cleanLabel = sanitizeWazeAlertDescriptorSubtitle(alert.label)
                 when {
-                    label.isNotBlank() && !label.equals("Alert", ignoreCase = true) -> label
+                    cleanLabel.isNotBlank() && !cleanLabel.equals("Alert", ignoreCase = true) -> cleanLabel
                     cleanDesc.isNotBlank() -> cleanDesc
                     else -> "Road Hazard"
                 }
             }
-            SabreAlertType.OTHER -> alert.label.ifBlank { "Road Hazard" }
+            SabreAlertType.OTHER -> sanitizeWazeAlertDescriptorSubtitle(alert.label).ifBlank { "Road Hazard" }
         }
     }
 
@@ -568,23 +619,16 @@ object ActiveThreatResolver {
         carHeadingDeg: Double?,
         isJam: Boolean
     ): String {
-        if (isJam) {
-            val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-            val trafficOrigin = if (source == ActiveThreatSource.TOMTOM) "TomTom Traffic" else "Waze Traffic"
-            return "Silent Hazard • $trafficOrigin$roadSuffix"
-        }
-        val directionContext = when {
-            carHeadingDeg != null && alert.bearingDeg != null -> {
-                val delta = VoiceAlertPolicy.angularDeltaDegrees(carHeadingDeg, alert.bearingDeg)
-                if (delta >= OPPOSITE_DIRECTION_BEARING_THRESHOLD_DEG) {
-                    "Opposite Direction"
-                } else {
-                    "Same Direction"
-                }
-            }
-            alert.roadName.isNotBlank() -> "Ahead on ${alert.roadName.trim()}"
-            else -> "Same Direction"
-        }
-        return "$directionContext • ${source.attributionLabel}"
+        val primaryBase = resolveCleanPrimaryTitleBase(alert, isJam)
+        val rawCandidate = buildList {
+            val desc = alert.description.trim()
+            val lbl = alert.label.trim()
+            if (desc.isNotEmpty()) add(desc)
+            if (lbl.isNotEmpty() && !lbl.equals(desc, ignoreCase = true)) add(lbl)
+        }.joinToString(" • ")
+        return sanitizeWazeAlertDescriptorSubtitle(
+            rawText = rawCandidate,
+            primaryHeaderOrLabel = primaryBase
+        )
     }
 }

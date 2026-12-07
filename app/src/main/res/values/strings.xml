@@ -511,4 +511,15 @@
     <string name="shortcut_lockout_signal_long">Lock out active K, X, or MRCD alert</string>
     <string name="volume_key_quick_mute_title">Volume-Key Quick Mute</string>
     <string name="volume_key_quick_mute_subtitle">Press Volume Up or Down while screen is awake and an alert is sounding to mute for 30s</string>
+    <string name="pit_wall_customizer_title">Pit Wall Race Package</string>
+    <string name="pit_wall_customizer_badge">EPHEMERAL</string>
+    <string name="pit_wall_avatar_toggle_title">Pit Wall Race Car Avatar</string>
+    <string name="pit_wall_avatar_toggle_subtitle">Use Pit Wall race car on map; turn off to keep your Garage vehicle with Racing Red HUD &amp; Pit Radio</string>
+    <string name="pit_wall_preview_garage_active_hint">Garage vehicle active on map • Racing Red HUD &amp; Pit Radio remain enabled</string>
+    <string name="pit_wall_race_class_label">Race Class</string>
+    <string name="pit_wall_livery_label">Grid Livery</string>
+    <string name="pit_wall_car_number_label">Race Number (0–99)</string>
+    <string name="pit_wall_car_number_reset_default">Default #%1$s</string>
+    <string name="pit_wall_test_radio_button">Test Pit Radio</string>
+    <string name="pit_wall_test_radio_park_hint">Park to test</string>
 </resources>

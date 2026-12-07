@@ -345,6 +345,41 @@ object RadarAppState {
     private val _installedCustomThemes = MutableStateFlow<List<com.example.theme.CockpitThemeSpec>>(emptyList())
     val installedCustomThemes: StateFlow<List<com.example.theme.CockpitThemeSpec>> = _installedCustomThemes.asStateFlow()
 
+    @Volatile
+    private var pitWallPreferencesHydrated: Boolean = false
+    private val pitWallMutationVersion = AtomicLong(0L)
+    private val _pitWallPreferences = MutableStateFlow(com.example.theme.PitWallPreferences())
+    val pitWallPreferences: StateFlow<com.example.theme.PitWallPreferences> = _pitWallPreferences.asStateFlow()
+
+    private val _pitWallCarAvatarEnabled = MutableStateFlow(
+        com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_CAR_AVATAR_ENABLED
+    )
+    val pitWallCarAvatarEnabled: StateFlow<Boolean> = _pitWallCarAvatarEnabled.asStateFlow()
+
+    private val _pitWallRaceClass = MutableStateFlow(
+        com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_RACE_CLASS
+    )
+    val pitWallRaceClass: StateFlow<com.example.theme.PitWallRaceClass> = _pitWallRaceClass.asStateFlow()
+
+    private val _pitWallLiveryIndex = MutableStateFlow(
+        com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_LIVERY_INDEX
+    )
+    val pitWallLiveryIndex: StateFlow<Int> = _pitWallLiveryIndex.asStateFlow()
+
+    private val _pitWallCarNumber = MutableStateFlow(
+        com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_CAR_NUMBER
+    )
+    val pitWallCarNumber: StateFlow<String> = _pitWallCarNumber.asStateFlow()
+
+    @Volatile
+    private var topHudFontScaleHydrated: Boolean = false
+    private val topHudFontScaleMutationVersion = AtomicLong(0L)
+    private val _topHudFontScale = MutableStateFlow(TopHudFontScale.DEFAULT_SCALE)
+    val topHudFontScale: StateFlow<Float> = _topHudFontScale.asStateFlow()
+
+    private val _topHudFontScaleLiveData = MutableLiveData(TopHudFontScale.DEFAULT_SCALE)
+    val topHudFontScaleLiveData: LiveData<Float> = _topHudFontScaleLiveData
+
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
     val recentDestinations: StateFlow<List<RouteDestination>> = _recentDestinations.asStateFlow()
 
@@ -1008,6 +1043,10 @@ object RadarAppState {
 
     fun requestTestCbAudio() {
         dispatch(RadarCommand.TestCbAudio)
+    }
+
+    fun requestTestPitRadioAudio() {
+        dispatch(RadarCommand.TestPitRadioAudio)
     }
 
     private fun publishMutedLiveData(muted: Boolean) {
@@ -1906,6 +1945,103 @@ object RadarAppState {
         cockpitThemeStateHydrated = true
     }
 
+    fun isPitWallPreferencesHydrated(): Boolean = pitWallPreferencesHydrated
+
+    internal fun currentPitWallMutationVersion(): Long = pitWallMutationVersion.get()
+
+    internal fun hydratePitWallPreferencesIfUnchanged(
+        expectedVersion: Long,
+        preferences: com.example.theme.PitWallPreferences
+    ): Boolean {
+        val normalized = preferences.normalized()
+        if (pitWallMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            applyPitWallPreferencesInternal(normalized)
+            pitWallPreferencesHydrated = true
+            return true
+        }
+        return false
+    }
+
+    private fun applyPitWallPreferencesInternal(preferences: com.example.theme.PitWallPreferences) {
+        val normalized = preferences.normalized()
+        _pitWallPreferences.value = normalized
+        _pitWallCarAvatarEnabled.value = normalized.pitWallCarAvatarEnabled
+        _pitWallRaceClass.value = normalized.pitWallRaceClass
+        _pitWallLiveryIndex.value = normalized.clampedLiveryIndex
+        _pitWallCarNumber.value = normalized.sanitizedCustomCarNumber
+    }
+
+    fun updatePitWallPreferences(preferences: com.example.theme.PitWallPreferences) {
+        val normalized = preferences.normalized()
+        pitWallMutationVersion.incrementAndGet()
+        applyPitWallPreferencesInternal(normalized)
+        pitWallPreferencesHydrated = true
+    }
+
+    fun updatePitWallCarAvatarEnabled(enabled: Boolean) {
+        updatePitWallPreferences(_pitWallPreferences.value.copy(pitWallCarAvatarEnabled = enabled))
+    }
+
+    fun updatePitWallRaceClass(raceClass: com.example.theme.PitWallRaceClass) {
+        val current = _pitWallPreferences.value
+        updatePitWallPreferences(
+            current.copy(
+                pitWallRaceClass = raceClass,
+                pitWallLiveryIndex = raceClass.clampLiveryIndex(current.pitWallLiveryIndex)
+            )
+        )
+    }
+
+    fun updatePitWallLiveryIndex(liveryIndex: Int) {
+        val current = _pitWallPreferences.value
+        updatePitWallPreferences(
+            current.copy(
+                pitWallLiveryIndex = current.pitWallRaceClass.clampLiveryIndex(liveryIndex)
+            )
+        )
+    }
+
+    fun updatePitWallCarNumber(carNumber: String) {
+        val sanitized = com.example.theme.PitWallPreferences.sanitizeCarNumber(carNumber)
+        updatePitWallPreferences(_pitWallPreferences.value.copy(pitWallCarNumber = sanitized))
+    }
+
+    fun isTopHudFontScaleHydrated(): Boolean = topHudFontScaleHydrated
+
+    internal fun currentTopHudFontScaleMutationVersion(): Long = topHudFontScaleMutationVersion.get()
+
+    internal fun hydrateTopHudFontScaleIfUnchanged(
+        expectedVersion: Long,
+        scale: Float
+    ): Boolean {
+        val snapped = TopHudFontScale.snap(scale)
+        if (topHudFontScaleMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            applyTopHudFontScaleInternal(snapped)
+            topHudFontScaleHydrated = true
+            return true
+        }
+        return false
+    }
+
+    private fun applyTopHudFontScaleInternal(scale: Float) {
+        val snapped = TopHudFontScale.snap(scale)
+        if (_topHudFontScale.value != snapped) {
+            _topHudFontScale.value = snapped
+            _topHudFontScaleLiveData.setOrPost(snapped)
+        }
+        val curSettings = _settings.value
+        if (curSettings.topHudFontScale != snapped) {
+            _settings.value = curSettings.copy(topHudFontScale = snapped)
+        }
+    }
+
+    fun updateTopHudFontScale(scale: Float) {
+        val snapped = TopHudFontScale.snap(scale)
+        topHudFontScaleMutationVersion.incrementAndGet()
+        applyTopHudFontScaleInternal(snapped)
+        topHudFontScaleHydrated = true
+    }
+
     fun updatePairedDevices(devices: List<PairedBtDevice>) {
         _pairedDevices.value = devices
     }
@@ -2176,13 +2312,22 @@ object RadarAppState {
     internal fun hydrateSettingsIfUnchanged(expectedVersion: Long, loaded: RadarHudSettings): Boolean {
         if (settingsMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
             val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
-            _settings.value = loaded
-            _driverModeProfiles.update { current ->
-                DriverModeSilo.recordSettingsEdit(current, loaded)
+            val effectiveScale = if (topHudFontScaleHydrated) {
+                _topHudFontScale.value
+            } else {
+                TopHudFontScale.snap(loaded.topHudFontScale)
             }
-            _mapStyleModeLiveData.setOrPost(loaded.mapStyleMode)
-            _mapViewThemeLiveData.setOrPost(loaded.mapViewTheme)
-            val nextDark = resolveCurrentMapThemeDark(loaded, _carDarkMode.value)
+            val normalizedLoaded = loaded.copy(topHudFontScale = effectiveScale)
+            _settings.value = normalizedLoaded
+            if (!topHudFontScaleHydrated) {
+                applyTopHudFontScaleInternal(effectiveScale)
+            }
+            _driverModeProfiles.update { current ->
+                DriverModeSilo.recordSettingsEdit(current, normalizedLoaded)
+            }
+            _mapStyleModeLiveData.setOrPost(normalizedLoaded.mapStyleMode)
+            _mapViewThemeLiveData.setOrPost(normalizedLoaded.mapViewTheme)
+            val nextDark = resolveCurrentMapThemeDark(normalizedLoaded, _carDarkMode.value)
             refreshIntersectionThumbnailsForThemeIfNeeded(prevDark, nextDark)
             return true
         }
@@ -2210,14 +2355,21 @@ object RadarAppState {
 
     fun updateSettings(newSettings: RadarHudSettings) {
         val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
+        val snappedTopScale = TopHudFontScale.snap(newSettings.topHudFontScale)
         val normalized = newSettings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = newSettings.vehicleAvatarModel,
                 stripe = newSettings.vehicleStripeStyle
-            )
+            ),
+            topHudFontScale = snappedTopScale
         )
         settingsMutationVersion.incrementAndGet()
         _settings.value = normalized
+        if (_topHudFontScale.value != snappedTopScale) {
+            _topHudFontScale.value = snappedTopScale
+            _topHudFontScaleLiveData.setOrPost(snappedTopScale)
+            topHudFontScaleHydrated = true
+        }
         _driverModeProfiles.update { current ->
             DriverModeSilo.recordSettingsEdit(current, normalized)
         }

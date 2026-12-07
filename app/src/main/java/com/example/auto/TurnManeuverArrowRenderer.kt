@@ -130,7 +130,8 @@ internal object TurnManeuverArrowRenderer {
         isRecalculating: Boolean,
         compactTopBarMode: Boolean,
         isCompactLowDpiMode: Boolean,
-        density: Float
+        density: Float,
+        topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
     ) {
         val nextExitNumber = if (!isRecalculating) {
             rawExitNumber?.trim()?.takeIf { it.isNotBlank() }
@@ -146,7 +147,8 @@ internal object TurnManeuverArrowRenderer {
                 baseSp = if (compactTopBarMode) 11f else 12.5f,
                 isCompactLowDpi = isCompactLowDpiMode,
                 density = density,
-                minBadgeDp = if (compactTopBarMode) 52f else 56f
+                minBadgeDp = if (compactTopBarMode) 52f else 56f,
+                topHudFontScale = topHudFontScale
             )
             if (exitBadgeView.visibility != android.view.View.VISIBLE) {
                 exitBadgeView.visibility = android.view.View.VISIBLE
@@ -160,12 +162,13 @@ internal object TurnManeuverArrowRenderer {
     }
 
     /**
-     * Applies compact/low-DPI typography, padding, arrow dimensions, and Tri-State shield sizing
-     * to [host].
+     * Applies compact/low-DPI and Top HUD Text Size typography, padding, arrow dimensions, and
+     * Tri-State shield sizing to [host].
      */
     fun applyDensityTypographyAndPadding(host: TurnManeuverHudView) {
         val compact = host.compactTopBarMode
         val lowDpi = host.isCompactLowDpiMode
+        val fontScale = host.topHudFontScale
         if (compact) {
             if (lowDpi) {
                 host.setPadding(host.dp(6f), host.dp(5f), host.dp(6f), host.dp(5f))
@@ -182,7 +185,7 @@ internal object TurnManeuverArrowRenderer {
                 height = host.dp(20f)
                 bottomMargin = host.dp(2f)
             }
-            AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 17.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 17.5f, lowDpi, topHudFontScale = fontScale)
             host.exitBadgeView.setPadding(host.dp(6f), host.dp(2f), host.dp(6f), host.dp(2f))
             AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
                 textView = host.exitBadgeView,
@@ -190,9 +193,10 @@ internal object TurnManeuverArrowRenderer {
                 baseSp = 11f,
                 isCompactLowDpi = lowDpi,
                 density = host.density,
-                minBadgeDp = 52f
+                minBadgeDp = 52f,
+                topHudFontScale = fontScale
             )
-            AutoHudTextFit.applyScaledSingleLineText(host.actionView, 10.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.actionView, 10.5f, lowDpi, topHudFontScale = fontScale)
             host.actionView.ellipsize = null
             host.actionView.setPadding(host.dp(5f), host.dp(2f), host.dp(5f), host.dp(2f))
             (host.etaDividerView.layoutParams as? LinearLayout.LayoutParams)?.apply {
@@ -206,9 +210,9 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(if (lowDpi) 5f else 6f),
                 host.dp(3f)
             )
-            AutoHudTextFit.applyScaledSingleLineText(host.etaView, 15f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 10.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.roadView, 13.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.etaView, 15f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 10.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.roadView, 13.5f, lowDpi, topHudFontScale = fontScale)
             (host.directionProgressBar.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 height = host.dp(4f)
                 topMargin = 0
@@ -219,8 +223,8 @@ internal object TurnManeuverArrowRenderer {
             (host.footerLeftColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
                 host.dp(if (lowDpi) 6f else 8f)
             (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(3f)
-            AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 15.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 11.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 15.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 11.5f, lowDpi, topHudFontScale = fontScale)
             host.endTripButtonView.minHeight = host.dp(48f)
             host.endTripButtonView.minWidth = host.dp(74f)
             host.endTripButtonView.setPadding(
@@ -230,10 +234,10 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(5f)
             )
 
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveStreetView, 16.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveHeadingBadgeView, 12f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveCityStateView, 13f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveAltitudeWeatherView, 11.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveStreetView, 16.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveHeadingBadgeView, 12f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveCityStateView, 13f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveAltitudeWeatherView, 11.5f, lowDpi, topHudFontScale = fontScale)
         } else {
             if (lowDpi) {
                 host.setPadding(host.dp(6f), host.dp(5f), host.dp(6f), host.dp(5f))
@@ -250,7 +254,7 @@ internal object TurnManeuverArrowRenderer {
                 height = host.dp(26f)
                 bottomMargin = host.dp(4f)
             }
-            AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 22f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 22f, lowDpi, topHudFontScale = fontScale)
             host.exitBadgeView.setPadding(host.dp(7f), host.dp(2.5f), host.dp(7f), host.dp(2.5f))
             AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
                 textView = host.exitBadgeView,
@@ -258,9 +262,10 @@ internal object TurnManeuverArrowRenderer {
                 baseSp = 12.5f,
                 isCompactLowDpi = lowDpi,
                 density = host.density,
-                minBadgeDp = 56f
+                minBadgeDp = 56f,
+                topHudFontScale = fontScale
             )
-            AutoHudTextFit.applyScaledSingleLineText(host.actionView, 11f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.actionView, 11f, lowDpi, topHudFontScale = fontScale)
             host.actionView.ellipsize = null
             host.actionView.setPadding(
                 host.dp(if (lowDpi) 5f else 6f),
@@ -279,9 +284,9 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(if (lowDpi) 6f else 9f),
                 host.dp(4f)
             )
-            AutoHudTextFit.applyScaledSingleLineText(host.etaView, 19.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 12.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.roadView, 15f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.etaView, 19.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 12.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.roadView, 15f, lowDpi, topHudFontScale = fontScale)
             (host.directionProgressBar.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 height = host.dp(4f)
                 topMargin = 0
@@ -294,8 +299,8 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(if (lowDpi) 6f else 10f)
             (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin =
                 host.dp(if (lowDpi) 3f else 5f)
-            AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 18.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 13f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 18.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 13f, lowDpi, topHudFontScale = fontScale)
             host.endTripButtonView.minHeight = host.dp(48f)
             host.endTripButtonView.minWidth = host.dp(88f)
             host.endTripButtonView.setPadding(
@@ -305,10 +310,10 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(6f)
             )
 
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveStreetView, 18.5f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveHeadingBadgeView, 13f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveCityStateView, 14f, lowDpi)
-            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveAltitudeWeatherView, 12.5f, lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveStreetView, 18.5f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveHeadingBadgeView, 13f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveCityStateView, 14f, lowDpi, topHudFontScale = fontScale)
+            AutoHudTextFit.applyScaledSingleLineText(host.freeDriveAltitudeWeatherView, 12.5f, lowDpi, topHudFontScale = fontScale)
         }
         host.requestLayout()
     }

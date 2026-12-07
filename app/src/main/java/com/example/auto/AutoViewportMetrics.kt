@@ -84,7 +84,12 @@ data class AutoViewportMetrics(
     val vehicleAvatarSizeDp: Float,
     val vehicleAvatarSizePx: Int,
     val rightAlertRightMarginPx: Int = rightRailRightMarginPx + (68f * surfaceDensity).roundToInt(),
-    val rightAlertMaxWidthPx: Int = threatBannerWidthPx
+    val rightAlertMaxWidthPx: Int = threatBannerWidthPx,
+    val topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE,
+    val effectiveTopHudFontScale: Float = hudTextScaleMultiplier,
+    val topBoxWidthMultiplier: Float = 1.0f,
+    val availableTopRowWidthPx: Int = topMergedBarMaxWidthPx,
+    val minCenterGapPx: Int = topRowInterCardGapPx
 ) {
     /**
      * Computes the exact right margin from the surface right edge so right-side alert overlays
@@ -271,6 +276,8 @@ data class AutoViewportMetrics(
         const val STANDARD_TOP_ROW_GAP_DP: Float = 20f
         const val COMPACT_TOP_ROW_GAP_DP: Float = 8f
         const val MIN_TURN_SESSION_CLEARANCE_DP: Float = 16f
+        const val STANDARD_LEFT_TURN_MAX_WIDTH_DP: Float = 340f
+        const val COMPACT_LEFT_TURN_MAX_WIDTH_DP: Float = 264f
         const val UNIFORM_RIGHT_CARD_MAX_WIDTH_DP: Float = 224f
         const val COMPACT_UNIFORM_RIGHT_CARD_MAX_WIDTH_DP: Float = 204f
         private const val STANDARD_BOTTOM_FLOAT_DP = 18f
@@ -283,7 +290,9 @@ data class AutoViewportMetrics(
             surfaceDpi: Int,
             visibleArea: Rect?,
             stableArea: Rect?,
-            fallbackDensity: Float = 1.5f
+            fallbackDensity: Float = 1.5f,
+            topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE,
+            playCompliantModeEnabled: Boolean = false
         ): AutoViewportMetrics {
             val safeW = surfaceWidthPx.coerceAtLeast(0)
             val safeH = surfaceHeightPx.coerceAtLeast(0)
@@ -316,6 +325,20 @@ data class AutoViewportMetrics(
             } else {
                 AutoHudTextFit.STANDARD_TEXT_SCALE
             }
+            val snappedTopHudFontScale = if (playCompliantModeEnabled) {
+                AutoHudTextFit.STANDARD_TEXT_SCALE
+            } else {
+                com.example.state.TopHudFontScale.snap(topHudFontScale)
+            }
+            val effectiveTopHudFontScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+                topHudFontScale = snappedTopHudFontScale,
+                isCompactLowDpi = isCompactLowDpi,
+                playCompliantModeEnabled = playCompliantModeEnabled
+            )
+            val topBoxWidthMultiplier = AutoHudTextFit.resolveTopBoxWidthMultiplier(
+                topHudFontScale = snappedTopHudFontScale,
+                playCompliantModeEnabled = playCompliantModeEnabled
+            )
             val zoomOffset = if (isCompactLowDpi) {
                 com.example.service.SpeedAutoZoomController.COMPACT_LOW_DPI_ZOOM_OFFSET
             } else {
@@ -386,7 +409,7 @@ data class AutoViewportMetrics(
             val topMergedBarMaxWidth = when (viewportClass) {
                 AutoViewportClass.ULTRAWIDE -> {
                     val proportionalCap = (visW * 0.72f).roundToInt()
-                    val hardMaxPx = dp(ULTRAWIDE_TOP_BAR_MAX_DP)
+                    val hardMaxPx = dp((ULTRAWIDE_TOP_BAR_MAX_DP * topBoxWidthMultiplier).coerceAtMost(880f))
                     val desiredCap = minOf(hardMaxPx, maxOf(dp(520f), proportionalCap))
                     minOf(usableTopBarWidth, desiredCap)
                 }
@@ -423,39 +446,50 @@ data class AutoViewportMetrics(
             val rightRailRightMarginPx = safeRightInset + bezelPad
             val transientBannerTopMarginPx = rawRightRailTopOffsetPx
 
-            // Right-side column (SESSION + Multi-Bogey Radar + Hotspot alert): strictly constrained to uniform
-            // max width (<= 224.dp, <= 204.dp compact) and aligned clear of AutoRightActionRailView
-            // (`right <= actionRail.left - 8.dp`).
+            // Right-side column (SESSION + Multi-Bogey Radar + Hotspot alert): aligned clear of
+            // AutoRightActionRailView (`right <= actionRail.left - 8.dp`) and permitted to expand
+            // modestly (+10% at 1.15x, +20% at 1.30x) up to the hard zero-touch center-gap budget.
             val rightAlertRightMarginPx = rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP)
             val sessionEndMarginFromRailPx = (rightAlertRightMarginPx - topContainerRightMargin).coerceAtLeast(0)
 
-            // Explicit top-row separation: guarantee >= 16dp horizontal clearance between the top-left
-            // Turn Card and top-right SESSION card, accounting for SESSION's right-rail clearance margin.
+            // Hard horizontal viewport budget inside stableArea:
+            // topLeftTurnColumnMaxWidthPx + topRightSessionCardMaxWidthPx <= availableTopRowWidthPx - minCenterGapPx
+            // where minCenterGapPx >= 16dp (never 0).
             val topRowGapPx = dp(if (isCompactLowDpi) COMPACT_TOP_ROW_GAP_DP else STANDARD_TOP_ROW_GAP_DP)
-            val minTurnSessionGapPx = maxOf(topRowGapPx, dp(MIN_TURN_SESSION_CLEARANCE_DP))
-            val availableForTopCards = (topMergedBarMaxWidth - sessionEndMarginFromRailPx - minTurnSessionGapPx)
-                .coerceAtLeast(dp(160f))
-            val uniformRightMaxPx = dp(
+            val minCenterGapPx = maxOf(topRowGapPx, dp(MIN_TURN_SESSION_CLEARANCE_DP)).coerceAtLeast(16)
+            val availableTopRowWidthPx = (topMergedBarMaxWidth - sessionEndMarginFromRailPx)
+                .coerceAtLeast(minCenterGapPx + dp(120f))
+            val availableForTopCards = (availableTopRowWidthPx - minCenterGapPx).coerceAtLeast(0)
+
+            val baseRightCardMaxPx = dp(
                 if (isCompactLowDpi) COMPACT_UNIFORM_RIGHT_CARD_MAX_WIDTH_DP else UNIFORM_RIGHT_CARD_MAX_WIDTH_DP
             )
-            val topRightSessionMaxW = if (isCompactLowDpi) {
-                minOf(uniformRightMaxPx, (availableForTopCards * 0.44f).roundToInt()).coerceAtLeast(dp(76f))
+            val baseLeftCardMaxPx = dp(
+                if (isCompactLowDpi) COMPACT_LEFT_TURN_MAX_WIDTH_DP else STANDARD_LEFT_TURN_MAX_WIDTH_DP
+            )
+            val desiredRightMaxPx = (baseRightCardMaxPx * topBoxWidthMultiplier).roundToInt().coerceAtLeast(1)
+            val desiredLeftMaxPx = (baseLeftCardMaxPx * topBoxWidthMultiplier).roundToInt().coerceAtLeast(1)
+            val totalDesiredTopCardsPx = desiredLeftMaxPx + desiredRightMaxPx
+
+            val (topLeftTurnMaxW, topRightSessionMaxW) = if (totalDesiredTopCardsPx <= availableForTopCards) {
+                desiredLeftMaxPx to desiredRightMaxPx
             } else {
-                minOf(uniformRightMaxPx, (availableForTopCards * 0.44f).roundToInt()).coerceAtLeast(dp(100f))
-            }
-            val topLeftTurnMaxW = if (isCompactLowDpi) {
-                minOf(dp(264f), (availableForTopCards - topRightSessionMaxW)).coerceAtLeast(dp(84f))
-            } else {
-                minOf(dp(340f), (availableForTopCards - topRightSessionMaxW)).coerceAtLeast(dp(110f))
+                // Narrow viewport (Coolwalk split-screen or SYNC 3 <= 520px): clamp both widths proportionally
+                // so top-left and top-right boxes never touch or overlap under any font scale.
+                val clampedRight = ((availableForTopCards.toLong() * desiredRightMaxPx) / totalDesiredTopCardsPx)
+                    .toInt()
+                    .coerceIn(0, availableForTopCards)
+                val clampedLeft = (availableForTopCards - clampedRight).coerceIn(0, availableForTopCards)
+                clampedLeft to clampedRight
             }
 
-            val usableAlertWidth = (safeW - topContainerLeftMargin - rightAlertRightMarginPx - dp(12f))
-                .coerceAtLeast(dp(160f))
-            val threatBannerWidth = minOf(usableAlertWidth, uniformRightMaxPx)
+            val usableAlertWidth = (safeW - topContainerLeftMargin - rightAlertRightMarginPx - minCenterGapPx)
+                .coerceAtLeast(dp(140f))
+            val threatBannerWidth = minOf(usableAlertWidth, desiredRightMaxPx)
             val rightAlertMaxWidthPx = minOf(
                 usableAlertWidth,
-                minOf(uniformRightMaxPx, topRightSessionMaxW)
-            ).coerceAtLeast(minOf(usableAlertWidth, dp(168f)))
+                minOf(desiredRightMaxPx, topRightSessionMaxW)
+            ).coerceAtLeast(minOf(usableAlertWidth, topRightSessionMaxW))
 
             val cornerSidePadDp = if (isCompactLowDpi) 10f else PORTRAIT_CORNER_SAFE_INSET_DP
             val bottomLeftMargin = safeLeftInset + dp(if (isCompactLowDpi) 16f else 22f)
@@ -563,7 +597,12 @@ data class AutoViewportMetrics(
                 vehicleAvatarSizeDp = avatarSizeDp,
                 vehicleAvatarSizePx = avatarSizePx,
                 rightAlertRightMarginPx = rightAlertRightMarginPx,
-                rightAlertMaxWidthPx = rightAlertMaxWidthPx
+                rightAlertMaxWidthPx = rightAlertMaxWidthPx,
+                topHudFontScale = snappedTopHudFontScale,
+                effectiveTopHudFontScale = effectiveTopHudFontScale,
+                topBoxWidthMultiplier = topBoxWidthMultiplier,
+                availableTopRowWidthPx = availableTopRowWidthPx,
+                minCenterGapPx = minCenterGapPx
             )
         }
 

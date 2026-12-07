@@ -574,7 +574,8 @@ object DriverModeSilo {
             reactiveSlipstreamMinMph = currentGlobal.reactiveSlipstreamMinMph,
             mysteryVehicleVariant = currentGlobal.mysteryVehicleVariant,
             mysteryTestAnimationsEnabled = currentGlobal.mysteryTestAnimationsEnabled,
-            clusterTelemetryMode = currentGlobal.clusterTelemetryMode
+            clusterTelemetryMode = currentGlobal.clusterTelemetryMode,
+            topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale)
         )
     }
 

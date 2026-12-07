@@ -696,8 +696,12 @@ data class RadarHudSettings(
     val adapterType: AdapterType = AdapterType.AUTO,
     val lastPairedBleUuid: String = "",
     val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8,
-    val volumeKeyQuickMuteEnabled: Boolean = false
+    val volumeKeyQuickMuteEnabled: Boolean = false,
+    val topHudFontScale: Float = TopHudFontScale.DEFAULT_SCALE
 ) {
+    val clampedTopHudFontScale: Float
+        get() = TopHudFontScale.snap(topHudFontScale)
+
     val clampedCockpitUpcomingStepsCount: Int
         get() = cockpitUpcomingStepsCount.coerceIn(
             MIN_COCKPIT_UPCOMING_STEPS_COUNT,
@@ -879,6 +883,35 @@ data class RadarHudSettings(
                 MAX_CITY_COMPOUND_TURN_GAP_MILES
             )
         }
+    }
+}
+
+/**
+ * Discrete Android Auto top-box font scale presets persisted outside [DriverModeSilo]
+ * so switching between Standard and Enthusiast modes never resets the driver's choice.
+ */
+enum class TopHudFontScale(
+    val scale: Float,
+    val label: String,
+    val badge: String
+) {
+    STANDARD(scale = 1.0f, label = "Standard", badge = "1.0x"),
+    LARGE(scale = 1.15f, label = "Large", badge = "1.15x"),
+    XL(scale = 1.30f, label = "XL", badge = "1.30x");
+
+    companion object {
+        const val DEFAULT_SCALE: Float = 1.0f
+
+        fun fromScale(raw: Float): TopHudFontScale {
+            if (!raw.isFinite()) return STANDARD
+            return when {
+                raw >= 1.225f -> XL
+                raw >= 1.075f -> LARGE
+                else -> STANDARD
+            }
+        }
+
+        fun snap(raw: Float): Float = fromScale(raw).scale
     }
 }
 

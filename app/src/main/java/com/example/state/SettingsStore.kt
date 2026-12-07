@@ -155,6 +155,11 @@ class SettingsStore(private val context: Context) {
         val THEME_SELECTED_SWATCHES_JSON = stringPreferencesKey("theme_selected_swatches_json")
         val THEME_AUDIO_CUES_ENABLED = booleanPreferencesKey("theme_audio_cues_enabled")
         val VOLUME_KEY_QUICK_MUTE_ENABLED = booleanPreferencesKey("volume_key_quick_mute_enabled")
+        val PIT_WALL_CAR_AVATAR_ENABLED = booleanPreferencesKey("pit_wall_car_avatar_enabled")
+        val PIT_WALL_RACE_CLASS = stringPreferencesKey("pit_wall_race_class")
+        val PIT_WALL_LIVERY_INDEX = intPreferencesKey("pit_wall_livery_index")
+        val PIT_WALL_CAR_NUMBER = stringPreferencesKey("pit_wall_car_number")
+        val TOP_HUD_FONT_SCALE = floatPreferencesKey("top_hud_font_scale")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -384,7 +389,10 @@ class SettingsStore(private val context: Context) {
             adapterType = AdapterType.fromStorageName(prefs[Keys.ADAPTER_TYPE]),
             lastPairedBleUuid = prefs[Keys.LAST_PAIRED_BLE_UUID] ?: "",
             unidenDetectorModel = UnidenDetectorModel.fromStorageName(prefs[Keys.UNIDEN_DETECTOR_MODEL]),
-            volumeKeyQuickMuteEnabled = prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] ?: false
+            volumeKeyQuickMuteEnabled = prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] ?: false,
+            topHudFontScale = TopHudFontScale.snap(
+                prefs[Keys.TOP_HUD_FONT_SCALE] ?: TopHudFontScale.DEFAULT_SCALE
+            )
         )
     }
 
@@ -542,6 +550,51 @@ class SettingsStore(private val context: Context) {
             parseCockpitThemeStateFromPreferences(prefs)
         }
 
+    private fun parsePitWallPreferencesFromPreferences(
+        prefs: Preferences
+    ): com.example.theme.PitWallPreferences {
+        val raceClass = com.example.theme.PitWallRaceClass.fromStorageKey(prefs[Keys.PIT_WALL_RACE_CLASS])
+        val rawIndex = prefs[Keys.PIT_WALL_LIVERY_INDEX]
+            ?: com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_LIVERY_INDEX
+        val rawCarNumber = prefs[Keys.PIT_WALL_CAR_NUMBER]
+            ?: com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_CAR_NUMBER
+        return com.example.theme.PitWallPreferences(
+            pitWallCarAvatarEnabled = prefs[Keys.PIT_WALL_CAR_AVATAR_ENABLED]
+                ?: com.example.theme.PitWallPreferences.DEFAULT_PIT_WALL_CAR_AVATAR_ENABLED,
+            pitWallRaceClass = raceClass,
+            pitWallLiveryIndex = raceClass.clampLiveryIndex(rawIndex),
+            pitWallCarNumber = com.example.theme.PitWallPreferences.sanitizeCarNumber(rawCarNumber)
+        ).normalized()
+    }
+
+    val pitWallPreferencesFlow: Flow<com.example.theme.PitWallPreferences> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            parsePitWallPreferencesFromPreferences(prefs)
+        }
+
+    val pitWallCarAvatarEnabledFlow: Flow<Boolean> =
+        pitWallPreferencesFlow.map { it.pitWallCarAvatarEnabled }
+
+    val pitWallRaceClassFlow: Flow<com.example.theme.PitWallRaceClass> =
+        pitWallPreferencesFlow.map { it.pitWallRaceClass }
+
+    val pitWallLiveryIndexFlow: Flow<Int> =
+        pitWallPreferencesFlow.map { it.clampedLiveryIndex }
+
+    val pitWallCarNumberFlow: Flow<String> =
+        pitWallPreferencesFlow.map { it.sanitizedCustomCarNumber }
+
+    private fun parseTopHudFontScaleFromPreferences(prefs: Preferences): Float {
+        return TopHudFontScale.snap(
+            prefs[Keys.TOP_HUD_FONT_SCALE] ?: TopHudFontScale.DEFAULT_SCALE
+        )
+    }
+
+    val topHudFontScaleFlow: Flow<Float> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            parseTopHudFontScaleFromPreferences(prefs)
+        }
+
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data.map { prefs ->
         val liveSettings = parseSettingsFromPreferences(prefs)
         val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
@@ -561,6 +614,12 @@ class SettingsStore(private val context: Context) {
         }
         if (!RadarAppState.isCockpitThemeStateHydrated()) {
             RadarAppState.updateCockpitThemeState(parseCockpitThemeStateFromPreferences(prefs))
+        }
+        if (!RadarAppState.isPitWallPreferencesHydrated()) {
+            RadarAppState.updatePitWallPreferences(parsePitWallPreferencesFromPreferences(prefs))
+        }
+        if (!RadarAppState.isTopHudFontScaleHydrated()) {
+            RadarAppState.updateTopHudFontScale(parseTopHudFontScaleFromPreferences(prefs))
         }
         liveSettings
     }
@@ -711,6 +770,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.LAST_PAIRED_BLE_UUID] = settings.lastPairedBleUuid
         prefs[Keys.UNIDEN_DETECTOR_MODEL] = settings.unidenDetectorModel.name
         prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] = settings.volumeKeyQuickMuteEnabled
+        prefs[Keys.TOP_HUD_FONT_SCALE] = TopHudFontScale.snap(settings.topHudFontScale)
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -1380,6 +1440,111 @@ class SettingsStore(private val context: Context) {
         }
         RadarAppState.updateCockpitThemeState(updated)
         return updated
+    }
+
+    private fun writePitWallPreferencesToPreferences(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        preferences: com.example.theme.PitWallPreferences
+    ) {
+        val normalized = preferences.normalized()
+        prefs[Keys.PIT_WALL_CAR_AVATAR_ENABLED] = normalized.pitWallCarAvatarEnabled
+        prefs[Keys.PIT_WALL_RACE_CLASS] = normalized.pitWallRaceClass.storageKey
+        prefs[Keys.PIT_WALL_LIVERY_INDEX] = normalized.clampedLiveryIndex
+        prefs[Keys.PIT_WALL_CAR_NUMBER] = normalized.sanitizedCustomCarNumber
+    }
+
+    suspend fun getPitWallPreferences(): com.example.theme.PitWallPreferences {
+        val version = RadarAppState.currentPitWallMutationVersion()
+        return pitWallPreferencesFlow.first().also { preferences ->
+            RadarAppState.hydratePitWallPreferencesIfUnchanged(version, preferences)
+        }
+    }
+
+    suspend fun savePitWallCarAvatarEnabled(enabled: Boolean): Boolean {
+        var updated = RadarAppState.pitWallPreferences.value.copy(pitWallCarAvatarEnabled = enabled).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.PIT_WALL_CAR_AVATAR_ENABLED] = enabled
+            updated = parsePitWallPreferencesFromPreferences(prefs)
+        }
+        RadarAppState.updatePitWallPreferences(updated)
+        return enabled
+    }
+
+    suspend fun savePitWallRaceClass(
+        raceClass: com.example.theme.PitWallRaceClass
+    ): com.example.theme.PitWallPreferences {
+        var updated = RadarAppState.pitWallPreferences.value.copy(
+            pitWallRaceClass = raceClass,
+            pitWallLiveryIndex = raceClass.clampLiveryIndex(RadarAppState.pitWallPreferences.value.pitWallLiveryIndex)
+        ).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parsePitWallPreferencesFromPreferences(prefs)
+            val next = current.copy(
+                pitWallRaceClass = raceClass,
+                pitWallLiveryIndex = raceClass.clampLiveryIndex(current.pitWallLiveryIndex)
+            ).normalized()
+            writePitWallPreferencesToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updatePitWallPreferences(updated)
+        return updated
+    }
+
+    suspend fun savePitWallLiveryIndex(
+        liveryIndex: Int
+    ): com.example.theme.PitWallPreferences {
+        var updated = RadarAppState.pitWallPreferences.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parsePitWallPreferencesFromPreferences(prefs)
+            val clamped = current.pitWallRaceClass.clampLiveryIndex(liveryIndex)
+            val next = current.copy(pitWallLiveryIndex = clamped).normalized()
+            writePitWallPreferencesToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updatePitWallPreferences(updated)
+        return updated
+    }
+
+    suspend fun savePitWallCarNumber(
+        carNumber: String
+    ): com.example.theme.PitWallPreferences {
+        val sanitized = com.example.theme.PitWallPreferences.sanitizeCarNumber(carNumber)
+        var updated = RadarAppState.pitWallPreferences.value.copy(pitWallCarNumber = sanitized).normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parsePitWallPreferencesFromPreferences(prefs)
+            val next = current.copy(pitWallCarNumber = sanitized).normalized()
+            writePitWallPreferencesToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updatePitWallPreferences(updated)
+        return updated
+    }
+
+    suspend fun savePitWallPreferences(
+        preferences: com.example.theme.PitWallPreferences
+    ): com.example.theme.PitWallPreferences {
+        val normalized = preferences.normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            writePitWallPreferencesToPreferences(prefs, normalized)
+        }
+        RadarAppState.updatePitWallPreferences(normalized)
+        return normalized
+    }
+
+    suspend fun getTopHudFontScale(): Float {
+        val version = RadarAppState.currentTopHudFontScaleMutationVersion()
+        return topHudFontScaleFlow.first().also { scale ->
+            RadarAppState.hydrateTopHudFontScaleIfUnchanged(version, scale)
+        }
+    }
+
+    suspend fun saveTopHudFontScale(scale: Float): Float {
+        val snapped = TopHudFontScale.snap(scale)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.TOP_HUD_FONT_SCALE] = snapped
+        }
+        RadarAppState.updateTopHudFontScale(snapped)
+        return snapped
     }
 
     private companion object {

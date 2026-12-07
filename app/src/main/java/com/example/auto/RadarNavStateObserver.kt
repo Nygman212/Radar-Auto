@@ -276,8 +276,8 @@ internal class RadarNavStateObserver(
                 syncClusterNavigation()
             }
         }
-        // Lightweight Mystery (?), Bandit, and Custom Theme alert flash ticker running ONLY when
-        // live frame animation or bogey-reactive alert flashing is required.
+        // Lightweight Mystery (?), Bandit, Custom Theme, and Pit Wall Rain Light ticker running ONLY when
+        // live frame animation, wet-track rain light, or bogey-reactive alert flashing is required.
         screen.screenScope.launch {
             while (isActive) {
                 val loc = RadarAppState.currentLocation.value
@@ -287,6 +287,19 @@ internal class RadarNavStateObserver(
                 val needsThemeFlash = com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
                     runtimeTheme = runtimeTheme,
                     hasLiveBogeyOrPoliceAlert = hasLiveAlert
+                )
+                val isWetTrack = com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(
+                    RadarAppState.ambientWeather.value
+                )
+                val hasPitWallBogeyOrGhostTail = com.example.overlays.PitWallVehicleAvatarRenderer.hasActiveBogeyOrGhostTail(
+                    activeRadarAlert = RadarAppState.activeRadarAlert.value,
+                    bandDashboard = RadarAppState.bandDashboardState.value,
+                    activeThreatUiState = screen.activeThreatUiState
+                )
+                val needsPitWallRainLight = com.example.overlays.PitWallVehicleAvatarRenderer.needsRainLightTicker(
+                    runtimeTheme = runtimeTheme,
+                    isWetTrack = isWetTrack,
+                    hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail
                 )
                 val needsCoreTick = com.example.overlays.BanditAvatarRenderState.needsAlertFlashTicker(
                     banditModeEnabled = RadarAppState.banditModeEnabled.value,
@@ -303,12 +316,14 @@ internal class RadarNavStateObserver(
                 val needsTick = screen.isScreenStarted &&
                     screen.osmMapView != null &&
                     screen.vehicleMarker != null &&
-                    (needsCoreTick || needsThemeFlash)
+                    (needsCoreTick || needsThemeFlash || needsPitWallRainLight)
                 if (needsTick) {
-                    val intervalMs = if (needsCoreTick) {
-                        MysteryAnimationFrame.TICK_INTERVAL_MS
-                    } else {
-                        com.example.theme.ThemeVehicleOverlayCompositor.alertFlashToggleIntervalMs(runtimeTheme)
+                    val intervalMs = when {
+                        needsCoreTick -> MysteryAnimationFrame.TICK_INTERVAL_MS
+                        needsPitWallRainLight -> com.example.overlays.PitWallVehicleAvatarRenderer.rainLightTickerIntervalMs(
+                            hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail
+                        )
+                        else -> com.example.theme.ThemeVehicleOverlayCompositor.alertFlashToggleIntervalMs(runtimeTheme)
                     }
                     delay(intervalMs)
                     if (needsCoreTick) {
@@ -325,16 +340,19 @@ internal class RadarNavStateObserver(
                 }
             }
         }
-        // React immediately when the ephemeral Universal Theme Engine state or Bandit override changes
+        // React immediately when the ephemeral Universal Theme Engine state, Pit Wall avatar config, or Bandit override changes
         screen.screenScope.launch {
             combine(
                 RadarAppState.cockpitThemeState,
-                RadarAppState.banditModeEnabled
-            ) { themeState, banditOn ->
+                RadarAppState.banditModeEnabled,
+                RadarAppState.pitWallPreferences,
+                RadarAppState.driverMode
+            ) { themeState, banditOn, pitWallPrefs, mode ->
                 com.example.theme.RuntimeThemeResolver.resolve(
-                    driverMode = RadarAppState.driverMode.value,
+                    driverMode = mode,
                     banditModeEnabled = banditOn,
-                    themeState = themeState
+                    themeState = themeState,
+                    pitWallPreferences = pitWallPrefs
                 ).signature
             }
                 .distinctUntilChanged()
@@ -435,6 +453,13 @@ internal class RadarNavStateObserver(
             screen.surfaceController.renderRouteCorridor()
             screen.surfaceController.refreshVehicleMarkerHeadlights()
             screen.hudBinder.updateHudOverlay()
+        }
+        RadarAppState.topHudFontScaleLiveData.observe(screen) {
+            screen.hudBinder.refreshAllOverlayBounds()
+            screen.hudBinder.updateTurnManeuverOverlay()
+            screen.hudBinder.updateDrivingSessionOverlay()
+            screen.hudBinder.updateTopRightAlertOverlay()
+            screen.hudBinder.syncHudSafeZones()
         }
         RadarAppState.activeStandaloneLockoutCueLiveData.observe(screen) { cue ->
             screen.activeStandaloneLockoutCue = cue

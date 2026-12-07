@@ -358,6 +358,11 @@ internal fun SettingsCockpitThemeSection(
 
         // Theme customization controls are hidden while Bandit Mode override is active
         if (!banditModeEnabled) {
+            // Built-in Pit Wall Race Package Customizer (strictly hidden on Default, custom .zip themes, or Standard mode)
+            if (activeTheme.isBuiltIn && activeTheme.id == CockpitThemeSpec.PIT_WALL_THEME_ID) {
+                PitWallCustomizerCard(viewModel = viewModel)
+            }
+
             // Conditional Per-Swatch Color Picker (strictly hidden when colorSwatches is empty / locked artwork)
             val swatches = activeTheme.vehicle.colorSwatches
             if (swatches.isNotEmpty()) {
@@ -727,3 +732,108 @@ private fun ThemeImportSuccessDialog(
         modifier = Modifier.testTag("import_theme_success_dialog")
     )
 }
+
+/**
+ * 3-chip selector ("Top HUD Text Size": Standard 1.0x, Large 1.15x, XL 1.30x) rendered inside
+ * Settings → Appearance across both Standard and Enthusiast driver modes.
+ */
+@Composable
+internal fun SettingsTopHudFontScaleSection(
+    viewModel: RadarHudViewModel,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val currentScale by viewModel.topHudFontScale.collectAsStateWithLifecycle()
+    val activePreset = com.example.state.TopHudFontScale.fromScale(currentScale)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("appearance_top_hud_font_scale_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Text(
+                    text = "Top HUD Text Size",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = "Enlarges top-left and top-right Android Auto boxes while keeping a safe center gap",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+            SolidStatusBadge(
+                text = activePreset.badge,
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer,
+                modifier = Modifier.testTag("top_hud_font_scale_status_badge")
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            com.example.state.TopHudFontScale.entries.forEach { preset ->
+                val selected = activePreset == preset
+                val chipTag = "top_hud_font_scale_${preset.name.lowercase()}"
+                val chipLabel = "${preset.label} (${preset.badge})"
+                if (selected) {
+                    Button(
+                        onClick = { viewModel.setTopHudFontScale(preset.scale) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag(chipTag),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = if (colors.isDark) colors.canvas else colors.onDanger
+                        )
+                    ) {
+                        Text(
+                            text = chipLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { viewModel.setTopHudFontScale(preset.scale) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag(chipTag),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
+                        border = BorderStroke(1.dp, colors.outline)
+                    ) {
+                        Text(
+                            text = chipLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

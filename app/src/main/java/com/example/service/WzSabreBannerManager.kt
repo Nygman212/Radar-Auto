@@ -482,7 +482,10 @@ object WzSabreBannerManager {
             carHeadingDeg = null,
             isJam = isJam
         )
-        val contextSubtitle = sanitizeHazardText(rawSubtitle).ifBlank { rawSubtitle }
+        val contextSubtitle = ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
+            rawText = sanitizeHazardText(rawSubtitle),
+            primaryHeaderOrLabel = cleanTitleBase
+        )
 
         return ThreatBanner(
             id = alert.id,

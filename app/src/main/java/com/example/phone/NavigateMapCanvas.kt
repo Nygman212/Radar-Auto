@@ -333,11 +333,13 @@ internal fun RouteOverviewMapCanvas(
     val banditAlertFlashesEnabled by RadarAppState.banditAlertFlashesEnabled.collectAsStateWithLifecycle()
     val driverMode by RadarAppState.driverMode.collectAsStateWithLifecycle()
     val cockpitThemeState by RadarAppState.cockpitThemeState.collectAsStateWithLifecycle()
-    val runtimeTheme = remember(driverMode, banditModeEnabled, cockpitThemeState) {
+    val pitWallPreferences by RadarAppState.pitWallPreferences.collectAsStateWithLifecycle()
+    val runtimeTheme = remember(driverMode, banditModeEnabled, cockpitThemeState, pitWallPreferences) {
         com.example.theme.RuntimeThemeResolver.resolve(
             driverMode = driverMode,
             banditModeEnabled = banditModeEnabled,
-            themeState = cockpitThemeState
+            themeState = cockpitThemeState,
+            pitWallPreferences = pitWallPreferences
         )
     }
 
@@ -474,6 +476,67 @@ internal fun RouteOverviewMapCanvas(
         )
     }
 
+    val isPitWallWetTrack = remember(ambientWeather) {
+        com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(ambientWeather)
+    }
+    val hasPitWallBogeyOrGhostTail = remember(activeRadarAlert, bandDashboard, activeThreatUiState) {
+        com.example.overlays.PitWallVehicleAvatarRenderer.hasActiveBogeyOrGhostTail(
+            activeRadarAlert = activeRadarAlert,
+            bandDashboard = bandDashboard,
+            activeThreatUiState = activeThreatUiState
+        )
+    }
+    val needsPitWallRainLightTicker = remember(
+        runtimeTheme,
+        isPitWallWetTrack,
+        hasPitWallBogeyOrGhostTail,
+        isMapPaused
+    ) {
+        !isMapPaused && com.example.overlays.PitWallVehicleAvatarRenderer.needsRainLightTicker(
+            runtimeTheme = runtimeTheme,
+            isWetTrack = isPitWallWetTrack,
+            hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail
+        )
+    }
+    var pitWallRainLightNowMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(needsPitWallRainLightTicker, hasPitWallBogeyOrGhostTail, runtimeTheme.signature) {
+        if (!needsPitWallRainLightTicker) {
+            pitWallRainLightNowMs = 0L
+            return@LaunchedEffect
+        }
+        val intervalMs = com.example.overlays.PitWallVehicleAvatarRenderer.rainLightTickerIntervalMs(
+            hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail
+        )
+        while (true) {
+            pitWallRainLightNowMs = System.currentTimeMillis()
+            delay(intervalMs)
+        }
+    }
+    val pitWallRainLightState = remember(
+        runtimeTheme.isPitWallVectorAvatarActive,
+        isPitWallWetTrack,
+        hasPitWallBogeyOrGhostTail,
+        pitWallRainLightNowMs
+    ) {
+        if (!runtimeTheme.isPitWallVectorAvatarActive) {
+            com.example.overlays.PitWallVehicleAvatarRenderer.RainLightRenderState(
+                mode = com.example.overlays.PitWallVehicleAvatarRenderer.RainLightMode.OFF,
+                intensityBucket = 0
+            )
+        } else {
+            com.example.overlays.PitWallVehicleAvatarRenderer.resolveRainLightState(
+                isWetTrack = isPitWallWetTrack,
+                hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
+                alertFlashesAllowed = true,
+                nowMs = if (pitWallRainLightNowMs > 0L) {
+                    pitWallRainLightNowMs
+                } else {
+                    System.currentTimeMillis()
+                }
+            )
+        }
+    }
+
     val needsThemeAlertFlash = remember(runtimeTheme, hasLiveBogeyOrPoliceAlert, isMapPaused) {
         !isMapPaused && com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
             runtimeTheme = runtimeTheme,
@@ -509,6 +572,7 @@ internal fun RouteOverviewMapCanvas(
         deadReckoningState.isActive,
         runtimeTheme,
         themeAlertFlashOn,
+        pitWallRainLightState,
         ambientWeather,
         hasLiveBogeyOrPoliceAlert,
         isMapPaused
@@ -537,7 +601,27 @@ internal fun RouteOverviewMapCanvas(
             hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
             alertFlashOn = themeAlertFlashOn
         )
-        val avatarIcon = customThemeDrawable ?: MachEVehicleDrawable.create(
+        val pitWallDrawable = if (customThemeDrawable == null) {
+            com.example.auto.CarMapOverlayRenderer.resolveEphemeralPitWallDrawable(
+                context = context,
+                runtimeTheme = runtimeTheme,
+                pixelSizePx = scaledPhoneAvatarPx,
+                headlightsOn = vehicleHeadlightsOn,
+                headlightTemp = avatarAppearance.headlightTemp,
+                isWetTrack = isPitWallWetTrack,
+                hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
+                isBraking = liveReactiveEffects.brakeLightsActive,
+                normalizePadding = false,
+                nowMs = if (pitWallRainLightNowMs > 0L) {
+                    pitWallRainLightNowMs
+                } else {
+                    System.currentTimeMillis()
+                }
+            )
+        } else {
+            null
+        }
+        val avatarIcon = customThemeDrawable ?: pitWallDrawable ?: MachEVehicleDrawable.create(
             context = context,
             sizeDp = scaledPhoneAvatarDp,
             headlightsOn = vehicleHeadlightsOn,

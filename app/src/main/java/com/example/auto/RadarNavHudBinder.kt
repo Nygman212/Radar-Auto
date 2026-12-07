@@ -737,7 +737,8 @@ internal class RadarNavHudBinder(
             surfaceDpi = screen.surfaceDpi,
             visibleArea = screen.lastVisibleArea,
             stableArea = screen.lastStableArea,
-            fallbackDensity = screen.carContext.resources.displayMetrics.density
+            fallbackDensity = screen.carContext.resources.displayMetrics.density,
+            topHudFontScale = RadarAppState.topHudFontScale.value
         )
         screen.viewportMetrics = computed
         return computed
@@ -745,6 +746,7 @@ internal class RadarNavHudBinder(
 
     internal fun applyCompactLowDpiToHudViews() {
         val lowDpi = screen.viewportMetrics.isCompactLowDpi
+        val topFontScale = screen.viewportMetrics.topHudFontScale
         val density = screen.viewportMetrics.surfaceDensity
         screen.hudGaugeView?.setCompactLowDpiMode(lowDpi)
         screen.rightActionRailView?.setCompactLowDpiMode(lowDpi)
@@ -772,13 +774,21 @@ internal class RadarNavHudBinder(
         screen.trafficStatusBoxView?.setCompactLowDpiMode(lowDpi)
         screen.quickReportButton?.setCompactLowDpiMode(lowDpi)
         screen.topRightAlertView?.setCompactLowDpiMode(lowDpi)
+        screen.topRightAlertView?.setTopHudFontScale(topFontScale)
         screen.topLeftWazeHazardView?.setCompactLowDpiMode(lowDpi)
+        screen.topLeftWazeHazardView?.setTopHudFontScale(topFontScale)
         screen.hotspotCountdownAlertView?.setCompactLowDpiMode(lowDpi)
+        screen.hotspotCountdownAlertView?.setTopHudFontScale(topFontScale)
         screen.drivingSessionPanelView?.setCompactLowDpiMode(lowDpi)
+        screen.drivingSessionPanelView?.setTopHudFontScale(topFontScale)
         screen.topLeftTurnStackView?.setCompactLowDpiMode(lowDpi)
+        screen.topLeftTurnStackView?.setTopHudFontScale(topFontScale)
         screen.turnManeuverView?.setCompactLowDpiMode(lowDpi)
+        screen.turnManeuverView?.setTopHudFontScale(topFontScale)
         screen.secondaryTurnPreviewView?.setCompactLowDpiMode(lowDpi)
+        screen.secondaryTurnPreviewView?.setTopHudFontScale(topFontScale)
         screen.thenTurnPreviewView?.setCompactLowDpiMode(lowDpi)
+        screen.thenTurnPreviewView?.setTopHudFontScale(topFontScale)
         screen.fasterRoutePromptView?.setCompactLowDpiMode(lowDpi)
         screen.routeOverviewOverlay?.setCompactLowDpiMode(lowDpi)
         syncAutoTelemetrySlotLayout()
@@ -2185,11 +2195,15 @@ internal class RadarNavHudBinder(
         val topCrowd = crowdThreats.firstOrNull()
         if (topCrowd != null && wazeCard != null) {
             val mutedSec = RadarAppState.remainingAlertMuteSeconds(topCrowd.id)
-            val syncedCrowd = if (mutedSec != topCrowd.mutedRemainingSeconds) {
-                topCrowd.copy(mutedRemainingSeconds = mutedSec, isSilent = topCrowd.isSilent || mutedSec > 0)
-            } else {
-                topCrowd
-            }
+            val cleanedSubtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
+                rawText = topCrowd.contextSubtitle,
+                primaryHeaderOrLabel = topCrowd.primaryHeader
+            )
+            val syncedCrowd = topCrowd.copy(
+                contextSubtitle = cleanedSubtitle,
+                mutedRemainingSeconds = mutedSec,
+                isSilent = topCrowd.isSilent || mutedSec > 0
+            )
             wazeCard.updateWazeThreat(
                 threat = syncedCrowd,
                 additionalCrowdCount = (crowdThreats.size - 1).coerceAtLeast(0),
@@ -2209,8 +2223,14 @@ internal class RadarNavHudBinder(
             val fallbackBanner = screen.activeTopRightBanner?.takeIf { !it.isRadar && it.isSabreAlert }
             if (fallbackBanner != null && wazeCard != null) {
                 val mutedSec = RadarAppState.remainingAlertMuteSeconds(fallbackBanner.id)
+                val sanitizedBanner = fallbackBanner.copy(
+                    subtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
+                        rawText = fallbackBanner.subtitle,
+                        primaryHeaderOrLabel = fallbackBanner.title
+                    )
+                )
                 wazeCard.updateBanner(
-                    banner = fallbackBanner,
+                    banner = sanitizedBanner,
                     isNight = isNight,
                     mutedRemainingSeconds = mutedSec,
                     driverMode = screen.driverMode

@@ -50,6 +50,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         const val CHANNEL_19_AERIAL_PATROL_CALLOUT = "Bear in the air!"
         const val CHANNEL_19_CAMERA_CALLOUT = "Picture taker ahead."
         const val CHANNEL_19_TEST_CALLOUT = "Smokey at twelve o'clock, K A."
+        const val PIT_WALL_TEST_CALLOUT = "Copy, K A band ahead."
 
         private val KA_TOKEN_REGEX = Regex("""\bK[\s\-]?A\b""", RegexOption.IGNORE_CASE)
 
@@ -839,6 +840,51 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             allowDucking = true,
             isChannel19Prompt = true
         )
+    }
+
+    /**
+     * Auditions a parked Pit Wall pre-cue squelch chirp + Race Engineer TTS sample
+     * ("Copy, K [120ms pause] A band ahead.") from Settings → Appearance when the built-in
+     * Pit Wall theme is active. Honors transient AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK request/abandon
+     * discipline without altering real driving mute, lockout, or speed-limit safety gates.
+     */
+    fun speakTestPitRadio() {
+        val settings = RadarAppState.settings.value
+        val themeState = RadarAppState.cockpitThemeState.value
+        val playPreCue = themeState.themeAudioCuesEnabled
+        if (!playPreCue) {
+            if (!settings.ttsEnabled) return
+            enqueueOrDispatchSpeech(
+                clean = PIT_WALL_TEST_CALLOUT,
+                queueFlush = true,
+                isAlertSpeech = false,
+                bypassMute = true,
+                allowDucking = true,
+                onComplete = null
+            )
+            return
+        }
+        val preLease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
+        AlertToneSynthesizer.playThemeCueAsync(
+            context = appContext,
+            themeId = com.example.theme.CockpitThemeSpec.PIT_WALL_THEME_ID,
+            preset = ThemeAudioCuePreset.PIT_RADIO_SQUELCH,
+            customAssetRelativePath = null,
+            isPreCue = true,
+            audioAttributes = navAudioAttributes
+        ) {
+            if (!preLease.cancelled.get() && RadarAppState.settings.value.ttsEnabled) {
+                enqueueOrDispatchSpeech(
+                    clean = PIT_WALL_TEST_CALLOUT,
+                    queueFlush = true,
+                    isAlertSpeech = false,
+                    bypassMute = true,
+                    allowDucking = true,
+                    onComplete = null
+                )
+            }
+            releaseCueLease(preLease)
+        }
     }
 
     private fun beginCueLease(duckAudio: Boolean): CueLease {
