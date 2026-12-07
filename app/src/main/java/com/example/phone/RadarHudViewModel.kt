@@ -3,6 +3,7 @@ package com.example.phone
 import android.Manifest
 import android.app.Activity
 import android.app.Application
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -128,6 +129,11 @@ data class CopilotExchange(
  */
 class RadarHudViewModel(application: Application) : AndroidViewModel(application) {
 
+    companion object {
+        const val ACTION_MUTE_BOGEY = "com.aistudio.radarhud.v8k2m.action.MUTE_BOGEY"
+        const val ACTION_LOCKOUT_SIGNAL = "com.aistudio.radarhud.v8k2m.action.LOCKOUT_SIGNAL"
+    }
+
     private val settingsStore = SettingsStore(application)
     private val tripSummaryStore = TripSummaryStore(application)
     private val recentDestinationsStore = RecentDestinationsStore(application)
@@ -173,6 +179,23 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val aiModelOverrides: StateFlow<com.example.state.AiModelOverrides> = RadarAppState.aiModelOverrides
     val aiCopilotModelId: StateFlow<String> = RadarAppState.aiCopilotModelId
     val aiTaggingModelId: StateFlow<String> = RadarAppState.aiTaggingModelId
+    val banditModePreferences: StateFlow<com.example.state.BanditModePreferences> = RadarAppState.banditModePreferences
+    val banditModeEnabled: StateFlow<Boolean> = RadarAppState.banditModeEnabled
+    val banditCarAvatarEnabled: StateFlow<Boolean> = RadarAppState.banditCarAvatarEnabled
+    val banditAlertFlashesEnabled: StateFlow<Boolean> = RadarAppState.banditAlertFlashesEnabled
+    val banditVoicePromptsEnabled: StateFlow<Boolean> = RadarAppState.banditVoicePromptsEnabled
+    val banditRogerBeepEnabled: StateFlow<Boolean> = RadarAppState.banditRogerBeepEnabled
+    val cockpitThemeState: StateFlow<com.example.theme.CockpitThemeState> = RadarAppState.cockpitThemeState
+    val activeCockpitTheme: StateFlow<com.example.theme.CockpitThemeSpec> = RadarAppState.activeCockpitTheme
+
+    private val cockpitThemeRepository = com.example.theme.CockpitThemeRepository(application, settingsStore)
+
+    private val _themeImportDialogResult = MutableStateFlow<com.example.theme.ThemeImportResult?>(null)
+    val themeImportDialogResult: StateFlow<com.example.theme.ThemeImportResult?> = _themeImportDialogResult.asStateFlow()
+
+    private val _isImportingTheme = MutableStateFlow(false)
+    val isImportingTheme: StateFlow<Boolean> = _isImportingTheme.asStateFlow()
+
     val filteredSabreAlerts = RadarAppState.filteredSabreAlerts
     val rawSabreAlerts = RadarAppState.rawSabreAlerts
     val filterMode = RadarAppState.filterMode
@@ -407,6 +430,21 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                         lucidRoofArchTrim = appearance.lucidRoofArchTrim,
                         mysteryVehicleVariant = appearance.mysteryVehicleVariant,
                         mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
+                        genericRoofStyle = appearance.genericRoofStyle,
+                        sunroofPanelType = appearance.sunroofPanelType,
+                        roofCargoBoxStyle = appearance.roofCargoBoxStyle,
+                        headlightTemp = appearance.headlightTemp,
+                        pickupCabStyle = appearance.pickupCabStyle,
+                        pickupBedLength = appearance.pickupBedLength,
+                        specialModEnabled = appearance.specialModEnabled,
+                        riderHelmetColor = appearance.riderHelmetColor,
+                        customBodyColorHex = appearance.customBodyColorHex,
+                        customStripeColorHex = appearance.customStripeColorHex,
+                        paintFinish = appearance.paintFinish,
+                        reactiveBrakeLightsEnabled = appearance.reactiveBrakeLightsEnabled,
+                        reactiveAlertHaloMode = appearance.reactiveAlertHaloMode,
+                        reactiveSlipstreamEnabled = appearance.reactiveSlipstreamEnabled,
+                        reactiveSlipstreamMinMph = appearance.clampedReactiveSlipstreamMinMph,
                         clusterTelemetryMode = effectiveProfile.clusterTelemetryMode
                     )
                 } else {
@@ -431,6 +469,21 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     RadarAppState.updateAiModelOverrides(overrides)
                 }
             }
+        }
+        val banditModeVersionBeforeLoad = RadarAppState.currentBanditModeMutationVersion()
+        var isFirstBanditModeEmission = true
+        viewModelScope.launch {
+            settingsStore.banditModePreferencesFlow.collect { banditPrefs ->
+                if (isFirstBanditModeEmission) {
+                    isFirstBanditModeEmission = false
+                    RadarAppState.hydrateBanditModePreferencesIfUnchanged(banditModeVersionBeforeLoad, banditPrefs)
+                } else {
+                    RadarAppState.updateBanditModePreferences(banditPrefs)
+                }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { cockpitThemeRepository.hydrate() }
         }
         viewModelScope.launch {
             favoriteDestinationsStore.favoriteDestinationsFlow.collect { saved ->
@@ -837,6 +890,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun testAudioDucking() = audioManager.speakTestAlert()
 
+    fun testCbAudio() {
+        if (serviceRunning.value) {
+            RadarAppState.requestTestCbAudio()
+        } else {
+            audioManager.speakTestCbAudio()
+        }
+    }
+
     fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
         if (serviceRunning.value) {
             RadarAppState.requestPreviewBandTone(band, isInstantOn)
@@ -929,6 +990,105 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setBanditModeEnabled(enabled: Boolean) {
+        RadarAppState.updateBanditModeEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveBanditModeEnabled(enabled)
+        }
+    }
+
+    fun setBanditCarAvatarEnabled(enabled: Boolean) {
+        RadarAppState.updateBanditCarAvatarEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveBanditCarAvatarEnabled(enabled)
+        }
+    }
+
+    fun setBanditAlertFlashesEnabled(enabled: Boolean) {
+        RadarAppState.updateBanditAlertFlashesEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveBanditAlertFlashesEnabled(enabled)
+        }
+    }
+
+    fun setBanditVoicePromptsEnabled(enabled: Boolean) {
+        RadarAppState.updateBanditVoicePromptsEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveBanditVoicePromptsEnabled(enabled)
+        }
+    }
+
+    fun setBanditRogerBeepEnabled(enabled: Boolean) {
+        RadarAppState.updateBanditRogerBeepEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveBanditRogerBeepEnabled(enabled)
+        }
+    }
+
+    /**
+     * Cleanly exits Bandit / Channel 19 mode while preserving its 4 saved sub-toggles in DataStore.
+     */
+    fun exitBanditMode() {
+        if (RadarAppState.banditModeEnabled.value) {
+            setBanditModeEnabled(false)
+        }
+    }
+
+    /**
+     * Selects a built-in or custom cockpit theme ephemerally (never mutates Garage VehicleProfiles)
+     * and automatically exits Bandit Mode if active.
+     */
+    fun selectCockpitTheme(themeId: String) {
+        if (RadarAppState.banditModeEnabled.value) {
+            setBanditModeEnabled(false)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            cockpitThemeRepository.selectTheme(themeId)
+        }
+    }
+
+    fun selectCockpitThemeSwatch(themeId: String, swatchIndex: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            cockpitThemeRepository.selectThemeSwatch(themeId, swatchIndex)
+        }
+    }
+
+    fun setThemeAudioCuesEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            cockpitThemeRepository.setThemeAudioCuesEnabled(enabled)
+        }
+    }
+
+    fun importCockpitThemeZip(uri: android.net.Uri) {
+        if (_isImportingTheme.value) return
+        _isImportingTheme.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { cockpitThemeRepository.importThemeZip(uri) }
+                .getOrElse { err ->
+                    com.example.theme.ThemeImportResult.Failure(
+                        err.message ?: "Unexpected error while importing theme pack."
+                    )
+                }
+            _themeImportDialogResult.value = result
+            _isImportingTheme.value = false
+        }
+    }
+
+    fun activateImportedCockpitTheme(themeId: String) {
+        _themeImportDialogResult.value = null
+        selectCockpitTheme(themeId)
+    }
+
+    fun dismissThemeImportResult() {
+        _themeImportDialogResult.value = null
+    }
+
+    fun deleteCustomCockpitTheme(themeId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            cockpitThemeRepository.deleteCustomTheme(themeId)
+        }
+    }
+
     fun setTelemetrySlotMode(mode: TelemetrySlotMode) {
         saveSettings(settings.value.copy(telemetrySlotMode = mode))
     }
@@ -1017,21 +1177,44 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
      * profile map.
      */
     fun saveVehicleProfile(profile: VehicleProfile) {
-        val normalized = profile
-            .withAvatarAppearance(profile.toAvatarAppearance())
-            .copy(
-                displayName = profile.displayName.trim().ifEmpty { profile.avatarModel.displayName },
-                mapIconScale = profile.effectiveMapIconScale()
-            )
+        val normalizedAppearance = profile.withAvatarAppearance(profile.toAvatarAppearance())
+        val fallbackDefaultName = VehicleProfile.defaultDisplayNameForModel(
+            model = normalizedAppearance.avatarModel,
+            mysteryVariant = normalizedAppearance.mysteryVehicleVariant
+        )
+        val trimmedName = normalizedAppearance.displayName.trim()
+        val normalized = normalizedAppearance.copy(
+            displayName = trimmedName.ifEmpty { fallbackDefaultName },
+            hasCustomName = if (trimmedName.isEmpty()) false else normalizedAppearance.hasCustomName,
+            mapIconScale = normalizedAppearance.effectiveMapIconScale()
+        )
         val updatedMap = LinkedHashMap(RadarAppState.vehicleProfiles.value).apply {
             put(normalized.id, normalized)
         }
         RadarAppState.updateVehicleProfiles(updatedMap)
         if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
             RadarAppState.applyActiveVehicleProfile(normalized)
+            syncActiveProfileExtendedAppearanceToSettings(normalized)
         }
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveVehicleProfile(normalized)
+        }
+    }
+
+    private fun syncActiveProfileExtendedAppearanceToSettings(profile: VehicleProfile) {
+        val appearance = profile.toAvatarAppearance()
+        val cur = RadarAppState.settings.value
+        val updated = cur.copy(
+            customBodyColorHex = appearance.customBodyColorHex,
+            customStripeColorHex = appearance.customStripeColorHex,
+            paintFinish = appearance.paintFinish,
+            reactiveBrakeLightsEnabled = appearance.reactiveBrakeLightsEnabled,
+            reactiveAlertHaloMode = appearance.reactiveAlertHaloMode,
+            reactiveSlipstreamEnabled = appearance.reactiveSlipstreamEnabled,
+            reactiveSlipstreamMinMph = appearance.clampedReactiveSlipstreamMinMph
+        )
+        if (updated != cur) {
+            RadarAppState.updateSettings(updated)
         }
     }
 
@@ -1086,6 +1269,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun switchActiveVehicleProfile(profileId: String) {
         val target = RadarAppState.vehicleProfiles.value[profileId] ?: return
         RadarAppState.applyActiveVehicleProfile(target)
+        syncActiveProfileExtendedAppearanceToSettings(target)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveVehicleProfile(target)
+        }
         RadarAppState.appendLog("VEHICLE", "Switched active vehicle to ${target.displayName}")
     }
 
@@ -1172,16 +1359,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
      */
     fun addCustomGarageVehicle(): String {
         val currentMap = RadarAppState.vehicleProfiles.value
-        val garageCount = currentMap.values.count { !it.isRentalGuest }
         val nextOrder = com.example.state.VehicleProfileClassifier.nextSortOrderForSection(
             profiles = currentMap.values,
             isGuestSection = false
         )
         val newId = "custom_vehicle_${System.currentTimeMillis()}"
+        val defaultModel = com.example.state.VehicleAvatarModel.SEDAN
         val created = VehicleProfile(
             id = newId,
-            displayName = "My Vehicle ${garageCount + 1}",
-            avatarModel = com.example.state.VehicleAvatarModel.GENERIC_SEDAN,
+            displayName = VehicleProfile.defaultDisplayNameForModel(defaultModel),
+            hasCustomName = false,
+            avatarModel = defaultModel,
             paintColor = com.example.state.VehiclePaintColor.VELOCITY_BLUE,
             stripeStyle = com.example.state.VehicleStripeStyle.NONE,
             clusterTelemetryMode = com.example.state.ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
@@ -1224,6 +1412,51 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         if (forgottenUpdate.isEmpty()) {
             RadarAppState.updateVehicleProfiles(updatedMap)
         }
+    }
+
+    /**
+     * Exports all saved Garage & Guest vehicle profiles into a versioned (`"schemaVersion": 1`)
+     * JSON backup string and returns `(jsonPayload, vehicleCount)`.
+     */
+    fun exportGarageProfilesJson(): Pair<String, Int> {
+        val profiles = RadarAppState.vehicleProfiles.value
+        val activeId = RadarAppState.activeVehicleProfile.value.id
+        return com.example.state.GarageBackupCodec.exportToJson(
+            profiles = profiles,
+            activeVehicleId = activeId
+        )
+    }
+
+    /**
+     * Validates and merges/upserts an imported Garage JSON payload (`"schemaVersion": 1`)
+     * with backward-compatible defaults without wiping active trip/performance records or
+     * mutating ephemeral Bandit/theme state.
+     */
+    fun importGarageProfilesJson(rawJson: String): com.example.state.GarageBackupCodec.ImportResult {
+        val currentMap = RadarAppState.vehicleProfiles.value
+        val result = com.example.state.GarageBackupCodec.importAndMergeFromJson(
+            rawJson = rawJson,
+            existingProfiles = currentMap
+        )
+        if (result is com.example.state.GarageBackupCodec.ImportResult.Success) {
+            RadarAppState.updateVehicleProfiles(result.mergedProfiles)
+            val currentActiveId = RadarAppState.activeVehicleProfile.value.id
+            val updatedActive = result.mergedProfiles[currentActiveId]
+                ?: result.activeVehicleIdHint?.let { result.mergedProfiles[it] }
+                ?: result.mergedProfiles.values.firstOrNull()
+            if (updatedActive != null) {
+                RadarAppState.applyActiveVehicleProfile(updatedActive)
+                syncActiveProfileExtendedAppearanceToSettings(updatedActive)
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                settingsStore.replaceVehicleProfiles(result.mergedProfiles)
+                if (updatedActive != null) {
+                    settingsStore.saveVehicleProfile(updatedActive)
+                }
+            }
+            RadarAppState.appendLog("VEHICLE", "Imported ${result.importedCount} Garage vehicle profiles from JSON backup")
+        }
+        return result
     }
 
     // Delegated Navigation & Search API
@@ -1431,6 +1664,74 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             audioManager.silenceRadarSpeech()
             RadarAppState.activateInstantMute(RadarAppState.INSTANT_MUTE_DURATION_MS)
         }
+    }
+
+    fun executeQuickBogeyMute(sourceTag: String = "QUICK") {
+        if (!serviceRunning.value && _permissions.value.canStartForegroundService) {
+            startHudService()
+        }
+        audioManager.silenceRadarSpeech()
+        RadarAppState.activateQuickBogeyMute(durationMs = RadarAppState.MAX_MUTE_DURATION_MS)
+        val connected = RadarAppState.unidenConnectionState.value is com.example.state.UnidenConnectionState.Connected
+        RadarAppState.publishR8CommandFeedback(
+            RadarAppState.R8CommandFeedback(
+                command = "MUTE",
+                deliveredToHardware = connected,
+                message = "MUTED 30s"
+            )
+        )
+        audioManager.playMuteConfirmationChirp()
+        RadarAppState.appendLog("MUTE", "Quick bogey mute triggered ($sourceTag)")
+    }
+
+    fun executeQuickLockoutSignal() {
+        val active = RadarAppState.activeRadarAlert.value
+        val loc = RadarAppState.currentLocation.value
+        val feedback = when {
+            active == null || loc == null -> "No lockable signal active"
+            active.band == RadarBand.K || active.band == RadarBand.X || active.band == RadarBand.MRCD -> {
+                if (!serviceRunning.value && _permissions.value.canStartForegroundService) {
+                    startHudService()
+                    viewModelScope.launch {
+                        delay(220L)
+                        RadarAppState.requestLockoutActiveAlert()
+                    }
+                } else {
+                    RadarAppState.requestLockoutActiveAlert()
+                }
+                "Signal locked out"
+            }
+            active.band == RadarBand.KA || active.band == RadarBand.LASER ->
+                "Cannot lock out ${active.band.displayName}"
+            else -> "No lockable signal active"
+        }
+        RadarAppState.publishR8CommandFeedback(
+            RadarAppState.R8CommandFeedback(
+                command = "LOCKOUT",
+                deliveredToHardware = feedback == "Signal locked out",
+                message = feedback
+            )
+        )
+        audioManager.speakVoiceCommandFeedback(feedback)
+    }
+
+    fun handleQuickActionIntent(intent: Intent?): Boolean {
+        return when (intent?.action) {
+            ACTION_MUTE_BOGEY -> {
+                executeQuickBogeyMute(sourceTag = "SHORTCUT")
+                true
+            }
+            ACTION_LOCKOUT_SIGNAL -> {
+                executeQuickLockoutSignal()
+                true
+            }
+            else -> false
+        }
+    }
+
+    fun shouldConsumeVolumeKeyForQuickMute(): Boolean {
+        if (!RadarAppState.settings.value.volumeKeyQuickMuteEnabled) return false
+        return RadarAppState.isUnmutedRadarAlertActiveNow()
     }
 
     fun lockoutActiveAlert() {

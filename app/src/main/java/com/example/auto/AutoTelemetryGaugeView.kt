@@ -12,6 +12,7 @@ import com.example.state.ActiveTelemetryGauge
 import com.example.state.TelemetryGaugeState
 import com.example.state.TelemetryRenderDataHub
 import com.example.state.TelemetrySlotMode
+import com.example.theme.RuntimeThemeResolver
 import kotlin.math.roundToInt
 
 /**
@@ -202,6 +203,8 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
     private var state: TelemetryGaugeState = TelemetryGaugeState()
     private var useMetricUnits: Boolean = false
     private var isNightTheme: Boolean = true
+    private var isBanditMode: Boolean = false
+    private var lastThemeSignature: String = ""
     private var isCompactScaledMode: Boolean = false
     private var renderMode: AutoTelemetryGaugeRenderMode = AutoTelemetryGaugeRenderMode.COMPACT_TILE
     private var forcedFace: ActiveTelemetryGauge? = null
@@ -219,6 +222,7 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         density = density,
         densityDpi = context.resources.displayMetrics.densityDpi
     )
+    internal val canvasRenderer: TelemetryGaugeCanvasRenderer get() = renderer
 
     private val boxRect = RectF()
     private val pillRect = RectF()
@@ -311,15 +315,22 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         useMetricUnits: Boolean,
         isNight: Boolean
     ) {
+        val runtime = RuntimeThemeResolver.current()
+        val nextBandit = runtime.isBanditOverride
+        val nextThemeSig = runtime.signature
         if (nextState == state &&
             useMetricUnits == this.useMetricUnits &&
-            isNight == this.isNightTheme
+            isNight == this.isNightTheme &&
+            nextBandit == this.isBanditMode &&
+            nextThemeSig == this.lastThemeSignature
         ) {
             return
         }
         this.state = nextState
         this.useMetricUnits = useMetricUnits
         this.isNightTheme = isNight
+        this.isBanditMode = nextBandit
+        this.lastThemeSignature = nextThemeSig
         refreshCachedLabels()
         postInvalidateOnAnimation()
     }
@@ -438,25 +449,72 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         }
     }
 
+    private fun adaptDayAccent(argb: Int): Int {
+        val r = Color.red(argb)
+        val g = Color.green(argb)
+        val b = Color.blue(argb)
+        val luma = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+        return if (luma > 0.6f) {
+            Color.rgb((r * 0.54f).roundToInt(), (g * 0.54f).roundToInt(), (b * 0.54f).roundToInt())
+        } else {
+            Color.rgb(r, g, b)
+        }
+    }
+
     private fun drawWideAltimeterBar(canvas: Canvas, w: Float, h: Float) {
+        val runtimeTheme = RuntimeThemeResolver.current()
+        val isBandit = runtimeTheme.isBanditOverride
+        val isCustom = !isBandit && runtimeTheme.isCustomOrNonDefaultActive
+        val effectiveNight = isNightTheme || isBandit
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(244, 9, 9, 11) // #09090B
+
         val scale = if (isCompactScaledMode) {
             AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
         } else {
             AutoHudTextFit.STANDARD_TEXT_SCALE
         }
         val pad = 1.2f * density
-        val corner = 9f * density
+        val corner = (if (isCustom) runtimeTheme.cornerRadiusDp.toFloat().coerceAtMost(14f) else 9f) * density
         boxRect.set(pad, pad, w - pad, h - pad)
 
-        val bgColor = if (isNightTheme) Color.argb(236, 15, 23, 42) else Color.argb(242, 255, 255, 255)
-        val accentColor = if (isNightTheme) Color.rgb(16, 185, 129) else Color.rgb(5, 150, 105)
-        val primaryTextColor = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
-        val secondaryTextColor = if (isNightTheme) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
+        val bgColor = when {
+            isBandit -> banditGlossBlack
+            isCustom && isNightTheme -> Color.argb(
+                238,
+                Color.red(runtimeTheme.cardSurfaceArgb),
+                Color.green(runtimeTheme.cardSurfaceArgb),
+                Color.blue(runtimeTheme.cardSurfaceArgb)
+            )
+            isNightTheme -> Color.argb(236, 15, 23, 42)
+            else -> Color.argb(242, 255, 255, 255)
+        }
+        val accentColor = when {
+            isBandit -> banditGold
+            isCustom -> if (isNightTheme) runtimeTheme.altimeterLineArgb else adaptDayAccent(runtimeTheme.altimeterLineArgb)
+            isNightTheme -> Color.rgb(16, 185, 129)
+            else -> Color.rgb(5, 150, 105)
+        }
+        val borderColor = when {
+            isBandit -> banditGold
+            isCustom && isNightTheme -> runtimeTheme.borderArgb
+            else -> accentColor
+        }
+        val primaryTextColor = if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42)
+        val secondaryTextColor = when {
+            isBandit -> Color.rgb(229, 216, 176)
+            isNightTheme -> Color.rgb(148, 163, 184)
+            else -> Color.rgb(71, 85, 105)
+        }
 
         fillPaint.color = bgColor
         canvas.drawRoundRect(boxRect, corner, corner, fillPaint)
-        strokePaint.strokeWidth = 1.4f * density
-        strokePaint.color = accentColor
+        strokePaint.strokeWidth = when {
+            isBandit -> 2.5f * density
+            isCustom -> runtimeTheme.borderWidthDp * density
+            else -> 1.4f * density
+        }
+        strokePaint.color = borderColor
         canvas.drawRoundRect(boxRect, corner, corner, strokePaint)
 
         val innerPad = 5.5f * density
@@ -467,7 +525,7 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
             "ALT $cachedPrimaryText"
         }
 
-        labelPaint.color = primaryTextColor
+        labelPaint.color = if (isBandit) banditGold else primaryTextColor
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = altHeader,
@@ -497,7 +555,7 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
             height = graphH,
             state = state,
             useMetricUnits = useMetricUnits,
-            isNight = isNightTheme
+            isNight = effectiveNight
         )
     }
 
@@ -509,6 +567,13 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         showSwapGlyph: Boolean
     ) {
         val isGForce = visibleFace == ActiveTelemetryGauge.G_FORCE
+        val runtimeTheme = RuntimeThemeResolver.current()
+        val isBandit = runtimeTheme.isBanditOverride
+        val isCustom = !isBandit && runtimeTheme.isCustomOrNonDefaultActive
+        val effectiveNight = isNightTheme || isBandit
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(244, 9, 9, 11) // #09090B
+
         val scale = if (isCompactScaledMode) {
             AutoHudTextFit.COMPACT_LOW_DPI_TEXT_SCALE
         } else {
@@ -516,23 +581,85 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         }
 
         val pad = 1.5f * density
-        val corner = 9f * density
+        val corner = (if (isCustom) runtimeTheme.cornerRadiusDp.toFloat().coerceAtMost(14f) else 9f) * density
         boxRect.set(pad, pad, w - pad, h - pad)
 
-        val bgColor = if (isNightTheme) Color.argb(236, 15, 23, 42) else Color.argb(242, 255, 255, 255)
-        val accentColor = if (isGForce) {
-            if (isNightTheme) Color.rgb(56, 189, 248) else Color.rgb(2, 132, 199)
-        } else {
-            if (isNightTheme) Color.rgb(16, 185, 129) else Color.rgb(5, 150, 105)
+        val bgColor = when {
+            isBandit -> banditGlossBlack
+            isCustom && isNightTheme -> Color.argb(
+                238,
+                Color.red(runtimeTheme.cardSurfaceArgb),
+                Color.green(runtimeTheme.cardSurfaceArgb),
+                Color.blue(runtimeTheme.cardSurfaceArgb)
+            )
+            isNightTheme -> Color.argb(236, 15, 23, 42)
+            else -> Color.argb(242, 255, 255, 255)
         }
-        val primaryTextColor = if (isNightTheme) Color.WHITE else Color.rgb(15, 23, 42)
-        val secondaryTextColor = if (isNightTheme) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
+        val accentColor = when {
+            isBandit -> banditGold
+            isCustom && isGForce -> if (isNightTheme) runtimeTheme.gForceTrailArgb else adaptDayAccent(runtimeTheme.gForceTrailArgb)
+            isCustom -> if (isNightTheme) runtimeTheme.altimeterLineArgb else adaptDayAccent(runtimeTheme.altimeterLineArgb)
+            isGForce -> if (isNightTheme) Color.rgb(56, 189, 248) else Color.rgb(2, 132, 199)
+            else -> if (isNightTheme) Color.rgb(16, 185, 129) else Color.rgb(5, 150, 105)
+        }
+        val borderColor = when {
+            isBandit -> banditGold
+            isCustom && isNightTheme -> runtimeTheme.borderArgb
+            else -> accentColor
+        }
+        val primaryTextColor = if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42)
+        val secondaryTextColor = when {
+            isBandit -> Color.rgb(229, 216, 176)
+            isNightTheme -> Color.rgb(148, 163, 184)
+            else -> Color.rgb(71, 85, 105)
+        }
 
         fillPaint.color = bgColor
         canvas.drawRoundRect(boxRect, corner, corner, fillPaint)
-        strokePaint.strokeWidth = 1.5f * density
-        strokePaint.color = accentColor
+        strokePaint.strokeWidth = when {
+            isBandit -> 2.5f * density
+            isCustom -> runtimeTheme.borderWidthDp * density
+            else -> 1.5f * density
+        }
+        strokePaint.color = borderColor
         canvas.drawRoundRect(boxRect, corner, corner, strokePaint)
+
+        val cx = w * 0.5f
+        val nowMs = System.currentTimeMillis()
+
+        if (isGForce) {
+            val fullBleedW = (w - pad * 2f).coerceAtLeast(16f * density)
+            val fullBleedH = (h - pad * 2f).coerceAtLeast(16f * density)
+            renderer.drawGForceDial(
+                canvas = canvas,
+                left = pad,
+                top = pad,
+                width = fullBleedW,
+                height = fullBleedH,
+                state = state,
+                isNight = effectiveNight,
+                nowMs = nowMs,
+                showCornerOverlays = true,
+                showSwapGlyph = showSwapGlyph,
+                liveGTextOverride = cachedPrimaryText
+            )
+            strokePaint.strokeWidth = when {
+                isBandit -> 2.5f * density
+                isCustom -> runtimeTheme.borderWidthDp * density
+                else -> 1.5f * density
+            }
+            strokePaint.color = borderColor
+            canvas.drawRoundRect(boxRect, corner, corner, strokePaint)
+
+            val tailWindowMs = (state.cometTailSeconds * 1000f).roundToInt().toLong()
+            if (tailWindowMs > 0L &&
+                TelemetryRenderDataHub.cometTrail.size() > 0 &&
+                (nowMs - TelemetryRenderDataHub.lastGUpdateMs) <= tailWindowMs + 80L
+            ) {
+                scheduleTightGaugeRedraw()
+            }
+            return
+        }
 
         val innerPad = (if (isCompactScaledMode) 3.8f else 4.5f) * density
         val maxTextW = (w - innerPad * 2f).coerceAtLeast(16f * density)
@@ -545,7 +672,7 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         fillPaint.color = accentColor
         canvas.drawRoundRect(pillRect, 3.2f * density, 3.2f * density, fillPaint)
 
-        centerLabelPaint.color = if (isNightTheme) Color.rgb(11, 17, 30) else Color.WHITE
+        centerLabelPaint.color = if (effectiveNight) Color.rgb(9, 9, 11) else Color.WHITE
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = centerLabelPaint,
             text = state.tripMode.code,
@@ -560,11 +687,7 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
             centerLabelPaint
         )
 
-        val headerLabel = if (isGForce) {
-            if (showSwapGlyph) "G ⇄" else "G-FORCE"
-        } else {
-            if (showSwapGlyph) "ALT ⇄" else "ALT"
-        }
+        val headerLabel = if (showSwapGlyph) "ALT ⇄" else "ALT"
         labelPaint.color = accentColor
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
@@ -575,77 +698,40 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         )
         canvas.drawText(headerLabel, innerPad, badgeTop + badgeH * 0.80f, labelPaint)
 
-        val cx = w * 0.5f
-        val nowMs = System.currentTimeMillis()
         val contentTop = badgeTop + badgeH + 1.5f * density
+        monoBoldPaint.color = primaryTextColor
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = monoBoldPaint,
+            text = cachedPrimaryText,
+            desiredSizePx = 10.5f * density * scale,
+            minSizePx = 8f * density,
+            maxWidthPx = maxTextW
+        )
+        val valBaseline = contentTop + 9.5f * density
+        canvas.drawText(cachedPrimaryText, cx, valBaseline, monoBoldPaint)
 
-        if (isGForce) {
-            val availDialH = (h - contentTop - innerPad - 13.5f * density).coerceAtLeast(24f * density)
-            val dialSize = minOf(availDialH, w - innerPad * 2f)
-            val dialLeft = cx - dialSize * 0.5f
-            renderer.drawGForceDial(
-                canvas = canvas,
-                left = dialLeft,
-                top = contentTop,
-                width = dialSize,
-                height = dialSize,
-                state = state,
-                isNight = isNightTheme,
-                nowMs = nowMs
-            )
+        val graphTop = valBaseline + 2f * density
+        val bottomLabelReserve = 9.5f * density + innerPad * 0.55f
+        val graphH = (h - graphTop - bottomLabelReserve).coerceAtLeast(16f * density)
+        renderer.drawAltimeterGraph(
+            canvas = canvas,
+            left = innerPad,
+            top = graphTop,
+            width = (w - innerPad * 2f).coerceAtLeast(16f * density),
+            height = graphH,
+            state = state,
+            useMetricUnits = useMetricUnits,
+            isNight = effectiveNight
+        )
 
-            monoBoldPaint.color = primaryTextColor
-            AutoHudTextFit.fitSingleLinePaintTextSize(
-                paint = monoBoldPaint,
-                text = cachedPrimaryText,
-                desiredSizePx = 10.5f * density * scale,
-                minSizePx = 8f * density,
-                maxWidthPx = maxTextW
-            )
-            canvas.drawText(cachedPrimaryText, cx, h - innerPad * 0.65f, monoBoldPaint)
-
-            val tailWindowMs = (state.cometTailSeconds * 1000f).roundToInt().toLong()
-            if (tailWindowMs > 0L &&
-                TelemetryRenderDataHub.cometTrail.size() > 0 &&
-                (nowMs - TelemetryRenderDataHub.lastGUpdateMs) <= tailWindowMs + 80L
-            ) {
-                scheduleTightGaugeRedraw()
-            }
-        } else {
-            monoBoldPaint.color = primaryTextColor
-            AutoHudTextFit.fitSingleLinePaintTextSize(
-                paint = monoBoldPaint,
-                text = cachedPrimaryText,
-                desiredSizePx = 10.5f * density * scale,
-                minSizePx = 8f * density,
-                maxWidthPx = maxTextW
-            )
-            val valBaseline = contentTop + 9.5f * density
-            canvas.drawText(cachedPrimaryText, cx, valBaseline, monoBoldPaint)
-
-            val graphTop = valBaseline + 2f * density
-            val bottomLabelReserve = 9.5f * density + innerPad * 0.55f
-            val graphH = (h - graphTop - bottomLabelReserve).coerceAtLeast(16f * density)
-            renderer.drawAltimeterGraph(
-                canvas = canvas,
-                left = innerPad,
-                top = graphTop,
-                width = (w - innerPad * 2f).coerceAtLeast(16f * density),
-                height = graphH,
-                state = state,
-                useMetricUnits = useMetricUnits,
-                isNight = isNightTheme
-            )
-
-            monoSubPaint.color = secondaryTextColor
-            AutoHudTextFit.fitSingleLinePaintTextSize(
-                paint = monoSubPaint,
-                text = cachedSecondaryText,
-                desiredSizePx = 7.2f * density * scale,
-                minSizePx = 5.8f * density,
-                maxWidthPx = maxTextW
-            )
-            canvas.drawText(cachedSecondaryText, cx, h - innerPad * 0.5f, monoSubPaint)
-        }
+        monoSubPaint.color = secondaryTextColor
+        AutoHudTextFit.fitSingleLinePaintTextSize(
+            paint = monoSubPaint,
+            text = cachedSecondaryText,
+            desiredSizePx = 7.2f * density * scale,
+            minSizePx = 5.8f * density,
+            maxWidthPx = maxTextW
+        )
+        canvas.drawText(cachedSecondaryText, cx, h - innerPad * 0.5f, monoSubPaint)
     }
 }

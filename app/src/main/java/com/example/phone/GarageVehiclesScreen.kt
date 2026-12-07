@@ -1,6 +1,8 @@
 package com.example.phone
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +27,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Schedule
@@ -34,6 +38,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,11 +49,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -61,10 +69,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.state.AmbientWeatherSnapshot
+import com.example.state.GarageBackupCodec
 import com.example.state.RadarAppState
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
 import com.example.ui.theme.RadarTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Dedicated "Garage & Vehicles" management view (phone-only; never shown on Android Auto).
@@ -105,6 +117,83 @@ fun GarageVehiclesScreen(
     var expandedVehicleId by rememberSaveable { mutableStateOf<String?>(null) }
     var showBluetoothLinkSheet by rememberSaveable { mutableStateOf(false) }
     var showPassengerPromptDialog by rememberSaveable { mutableStateOf(false) }
+
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    // Play-compliant SAF Export JSON launcher (`CreateDocument("application/json")`)
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            val (payloadJson, exportedCount) = viewModel.exportGarageProfilesJson()
+            val writeResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(payloadJson.toByteArray(Charsets.UTF_8))
+                        stream.flush()
+                    } ?: error("Unable to open selected document for writing.")
+                }
+            }
+            val message = writeResult.fold(
+                onSuccess = {
+                    context.getString(R.string.garage_export_success_snackbar, exportedCount)
+                },
+                onFailure = { err ->
+                    context.getString(
+                        R.string.garage_export_error_snackbar,
+                        err.message ?: "Write error"
+                    )
+                }
+            )
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    // Play-compliant SAF Import JSON launcher (`OpenDocument()`)
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (areSetupEditsLocked) {
+            showPassengerPromptDialog = true
+            return@rememberLauncherForActivityResult
+        }
+        coroutineScope.launch {
+            val readResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.readBytes().toString(Charsets.UTF_8)
+                    } ?: error("Unable to read selected JSON file.")
+                }
+            }
+            val message = readResult.fold(
+                onSuccess = { rawJson ->
+                    when (val result = viewModel.importGarageProfilesJson(rawJson)) {
+                        is GarageBackupCodec.ImportResult.Success ->
+                            context.getString(
+                                R.string.garage_import_success_snackbar,
+                                result.importedCount
+                            )
+                        is GarageBackupCodec.ImportResult.Error ->
+                            context.getString(
+                                R.string.garage_import_error_snackbar,
+                                result.reason
+                            )
+                    }
+                },
+                onFailure = { err ->
+                    context.getString(
+                        R.string.garage_import_error_snackbar,
+                        err.message ?: "Read error"
+                    )
+                }
+            )
+            snackbarHostState.showSnackbar(message)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.refreshPairedDevices()
@@ -274,6 +363,79 @@ fun GarageVehiclesScreen(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     softWrap = false
+                )
+            }
+        }
+
+        // Step 9.6.5: Garage JSON Backup Row (Export JSON / Import JSON via SAF)
+        // Kept crisp single-line without mid-word wrapping on folded < 600dp panes
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val exportCd = stringResource(R.string.garage_export_json_cd)
+            OutlinedButton(
+                onClick = {
+                    exportJsonLauncher.launch(GarageBackupCodec.DEFAULT_BACKUP_FILENAME)
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .semantics { contentDescription = exportCd }
+                    .testTag("garage_export_json_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FileUpload,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.garage_export_json_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            val importCd = stringResource(R.string.garage_import_json_cd)
+            OutlinedButton(
+                onClick = {
+                    if (areSetupEditsLocked) {
+                        showPassengerPromptDialog = true
+                    } else {
+                        importJsonLauncher.launch(
+                            arrayOf("application/json", "text/json", "text/plain", "*/*")
+                        )
+                    }
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .semantics { contentDescription = importCd }
+                    .testTag("garage_import_json_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FileDownload,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.garage_import_json_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -565,6 +727,18 @@ fun GarageVehiclesScreen(
                 }
             }
         }
+    }
+
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .testTag("garage_backup_snackbar_host")
+        )
     }
 
     if (showBluetoothLinkSheet && !areSetupEditsLocked) {

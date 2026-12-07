@@ -662,6 +662,21 @@ data class RadarHudSettings(
     val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
     val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
     val mysteryTestAnimationsEnabled: Boolean = false,
+    val genericRoofStyle: GenericRoofStyle = GenericRoofStyle.SOLID,
+    val sunroofPanelType: SunroofPanelType = SunroofPanelType.GLASS,
+    val roofCargoBoxStyle: RoofCargoBoxStyle = RoofCargoBoxStyle.NONE,
+    val headlightTemp: HeadlightTemp = HeadlightTemp.COOL_LED,
+    val pickupCabStyle: PickupCabStyle = PickupCabStyle.CREW_CAB,
+    val pickupBedLength: PickupBedLength = PickupBedLength.SHORT_BED,
+    val specialModEnabled: Boolean = false,
+    val riderHelmetColor: RiderHelmetColor = RiderHelmetColor.MATCHING_ACCENT,
+    val customBodyColorHex: String? = null,
+    val customStripeColorHex: String? = null,
+    val paintFinish: PaintFinish = PaintFinish.GLOSS,
+    val reactiveBrakeLightsEnabled: Boolean = VehicleAvatarAppearance.DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED,
+    val reactiveAlertHaloMode: ReactiveAlertHaloMode = ReactiveAlertHaloMode.OFF,
+    val reactiveSlipstreamEnabled: Boolean = VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_ENABLED,
+    val reactiveSlipstreamMinMph: Int = VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH,
     val useMetricUnits: Boolean = false,
     val telemetrySlotMode: TelemetrySlotMode = TelemetrySlotMode.BOTH,
     val activeTelemetryGauge: ActiveTelemetryGauge = ActiveTelemetryGauge.G_FORCE,
@@ -680,7 +695,8 @@ data class RadarHudSettings(
     val cityCompoundTurnGapMiles: Float = DEFAULT_CITY_COMPOUND_TURN_GAP_MILES,
     val adapterType: AdapterType = AdapterType.AUTO,
     val lastPairedBleUuid: String = "",
-    val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8
+    val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8,
+    val volumeKeyQuickMuteEnabled: Boolean = false
 ) {
     val clampedCockpitUpcomingStepsCount: Int
         get() = cockpitUpcomingStepsCount.coerceIn(
@@ -703,22 +719,81 @@ data class RadarHudSettings(
     val effectiveVehicleStripeStyle: VehicleStripeStyle
         get() = if (vehicleAvatarModel.supportsStripes) vehicleStripeStyle else VehicleStripeStyle.NONE
 
-    fun toVehicleAvatarAppearance(): VehicleAvatarAppearance = VehicleAvatarAppearance(
-        model = vehicleAvatarModel,
-        paintColor = vehiclePaintColor,
-        stripeStyle = vehicleStripeStyle,
-        mustangBodyStyle = mustangBodyStyle,
-        convertibleSoftTopColor = convertibleSoftTopColor,
-        convertibleInteriorColor = convertibleInteriorColor,
-        convertibleRoofMode = convertibleRoofMode,
-        convertibleMinTempF = convertibleMinTempF,
-        flexRoofFinish = flexRoofFinish,
-        flexRoofRails = flexRoofRails,
-        lucidRoofStyle = lucidRoofStyle,
-        lucidRoofArchTrim = lucidRoofArchTrim,
-        mysteryVehicleVariant = mysteryVehicleVariant,
-        mysteryTestAnimationsEnabled = mysteryTestAnimationsEnabled
-    ).normalized()
+    fun toVehicleAvatarAppearance(): VehicleAvatarAppearance {
+        val activeProfile = runCatching { RadarAppState.activeVehicleProfile.value }.getOrNull()
+        val matchesActiveProfile = activeProfile != null &&
+            activeProfile.avatarModel == vehicleAvatarModel &&
+            activeProfile.effectivePaintColor == vehiclePaintColor &&
+            activeProfile.effectiveStripeStyle == effectiveVehicleStripeStyle
+        val resolvedBodyHex = customBodyColorHex
+            ?: if (matchesActiveProfile) activeProfile?.customBodyColorHex else null
+        val resolvedStripeHex = customStripeColorHex
+            ?: if (matchesActiveProfile) activeProfile?.customStripeColorHex else null
+        val resolvedFinish = if (paintFinish != PaintFinish.GLOSS) {
+            paintFinish
+        } else if (matchesActiveProfile) {
+            activeProfile?.paintFinish ?: PaintFinish.GLOSS
+        } else {
+            paintFinish
+        }
+        val resolvedBrakeLights = if (matchesActiveProfile) {
+            activeProfile?.reactiveBrakeLightsEnabled ?: reactiveBrakeLightsEnabled
+        } else {
+            reactiveBrakeLightsEnabled
+        }
+        val resolvedHaloMode = if (reactiveAlertHaloMode != ReactiveAlertHaloMode.OFF) {
+            reactiveAlertHaloMode
+        } else if (matchesActiveProfile) {
+            activeProfile?.reactiveAlertHaloMode ?: ReactiveAlertHaloMode.OFF
+        } else {
+            reactiveAlertHaloMode
+        }
+        val resolvedSlipstreamEnabled = if (reactiveSlipstreamEnabled) {
+            true
+        } else if (matchesActiveProfile) {
+            activeProfile?.reactiveSlipstreamEnabled ?: false
+        } else {
+            false
+        }
+        val resolvedSlipstreamMinMph = if (reactiveSlipstreamMinMph != VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH) {
+            reactiveSlipstreamMinMph
+        } else if (matchesActiveProfile) {
+            activeProfile?.reactiveSlipstreamMinMph ?: VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH
+        } else {
+            reactiveSlipstreamMinMph
+        }
+        return VehicleAvatarAppearance(
+            model = vehicleAvatarModel,
+            paintColor = vehiclePaintColor,
+            stripeStyle = vehicleStripeStyle,
+            mustangBodyStyle = mustangBodyStyle,
+            convertibleSoftTopColor = convertibleSoftTopColor,
+            convertibleInteriorColor = convertibleInteriorColor,
+            convertibleRoofMode = convertibleRoofMode,
+            convertibleMinTempF = convertibleMinTempF,
+            flexRoofFinish = flexRoofFinish,
+            flexRoofRails = flexRoofRails,
+            lucidRoofStyle = lucidRoofStyle,
+            lucidRoofArchTrim = lucidRoofArchTrim,
+            mysteryVehicleVariant = mysteryVehicleVariant,
+            mysteryTestAnimationsEnabled = mysteryTestAnimationsEnabled,
+            genericRoofStyle = genericRoofStyle,
+            sunroofPanelType = sunroofPanelType,
+            roofCargoBoxStyle = roofCargoBoxStyle,
+            headlightTemp = headlightTemp,
+            pickupCabStyle = pickupCabStyle,
+            pickupBedLength = pickupBedLength,
+            specialModEnabled = specialModEnabled,
+            riderHelmetColor = riderHelmetColor,
+            customBodyColorHex = resolvedBodyHex,
+            customStripeColorHex = resolvedStripeHex,
+            paintFinish = resolvedFinish,
+            reactiveBrakeLightsEnabled = resolvedBrakeLights,
+            reactiveAlertHaloMode = resolvedHaloMode,
+            reactiveSlipstreamEnabled = resolvedSlipstreamEnabled,
+            reactiveSlipstreamMinMph = resolvedSlipstreamMinMph
+        ).normalized()
+    }
 
     fun autoMuteDelaySecondsForBand(band: RadarBand): Int = when (band) {
         RadarBand.X, RadarBand.K -> xKAutoMuteDelaySec.coerceIn(0, 20)
@@ -811,27 +886,162 @@ enum class VehicleAvatarModel(
     val displayName: String,
     val shortName: String,
     val supportsStripes: Boolean,
-    val showInPrimarySelector: Boolean = true
+    val showInPrimarySelector: Boolean = true,
+    val isGenericArchetype: Boolean = false
 ) {
+    // 5 Featured Models
     MACH_E("Ford Mustang Mach-E", "Mach-E", supportsStripes = true),
     MUSTANG("Ford Mustang", "Mustang", supportsStripes = true),
     FLEX("Ford Flex", "Ford Flex", supportsStripes = false),
     BMW_E93("BMW E93", "BMW E93", supportsStripes = false),
     LUCID_AIR("Lucid Air", "Lucid Air", supportsStripes = false),
-    GENERIC_SEDAN("Generic Sedan", "Generic Sedan", supportsStripes = false),
-    GENERIC_SUV("Generic SUV", "Generic SUV", supportsStripes = false),
-    GENERIC_PICKUP("Generic Pickup Truck", "Generic Pickup Truck", supportsStripes = false),
+
+    // 10 Generic Archetypes (Garage 2.0)
+    STATION_WAGON("Station Wagon", "Station Wagon", supportsStripes = true, isGenericArchetype = true),
+    SEDAN("Sedan", "Sedan", supportsStripes = true, isGenericArchetype = true),
+    HOT_HATCH("Hot Hatch", "Hot Hatch", supportsStripes = true, isGenericArchetype = true),
+    SPORTS_COUPE("Sports Coupe / Supercar", "Sports Coupe / Supercar", supportsStripes = true, isGenericArchetype = true),
+    MUSCLE_CAR("Muscle Car", "Muscle Car", supportsStripes = true, isGenericArchetype = true),
+    CONVERTIBLE("Convertible / Roadster", "Convertible / Roadster", supportsStripes = true, isGenericArchetype = true),
+    CROSSOVER_CUV("Crossover / EV Fastback", "Crossover / EV Fastback", supportsStripes = false, isGenericArchetype = true),
+    SUV_4X4("SUV / 4x4", "SUV / 4x4", supportsStripes = false, isGenericArchetype = true),
+    PICKUP_TRUCK("Pickup Truck", "Pickup Truck", supportsStripes = false, isGenericArchetype = true),
+    MOTORCYCLE("Motorcycle", "Motorcycle", supportsStripes = true, isGenericArchetype = true),
+
+    // Mystery (?) 5-Pack Slot
     MYSTERY("Mystery (?)", "?", supportsStripes = false),
+
     // Kept for backward compatibility with existing stored profiles and legacy unit tests
     EXPLORER("Ford Explorer", "Explorer", supportsStripes = false, showInPrimarySelector = false),
     BRONCO("Ford Bronco", "Bronco", supportsStripes = false, showInPrimarySelector = false);
 
+    val isFeaturedModel: Boolean
+        get() = this == MACH_E ||
+            this == MUSTANG ||
+            this == FLEX ||
+            this == BMW_E93 ||
+            this == LUCID_AIR
+
+    /**
+     * Allowed [GenericRoofStyle] options for this generic archetype (empty for Convertibles,
+     * Motorcycles, Featured Models, and Mystery).
+     * Note: Muscle Car and Pickup Truck support Solid, Gloss Black, and Sunroof (no Panoramic Glass).
+     */
+    val supportedGenericRoofStyles: List<GenericRoofStyle>
+        get() = when (this) {
+            STATION_WAGON,
+            SEDAN,
+            HOT_HATCH,
+            SPORTS_COUPE,
+            CROSSOVER_CUV,
+            SUV_4X4 -> GenericRoofStyle.entries
+            MUSCLE_CAR,
+            PICKUP_TRUCK -> listOf(
+                GenericRoofStyle.SOLID,
+                GenericRoofStyle.GLOSS_BLACK,
+                GenericRoofStyle.SUNROOF
+            )
+            else -> emptyList()
+        }
+
+    val supportsGenericRoofSelector: Boolean
+        get() = supportedGenericRoofStyles.isNotEmpty()
+
+    val supportsGenericRoofRails: Boolean
+        get() = this == STATION_WAGON ||
+            this == HOT_HATCH ||
+            this == CROSSOVER_CUV ||
+            this == SUV_4X4 ||
+            this == PICKUP_TRUCK
+
+    val supportsRoofCargoBox: Boolean
+        get() = this == STATION_WAGON ||
+            this == CROSSOVER_CUV ||
+            this == SUV_4X4
+
+    val supportsPickupCabAndBed: Boolean
+        get() = this == PICKUP_TRUCK
+
+    val supportsRiderHelmetColor: Boolean
+        get() = this == MOTORCYCLE
+
+    /**
+     * Context-specific Special Mod toggle label for archetypes that support a physical body mod,
+     * or `null` when the archetype has no Special Mod control.
+     */
+    val specialModLabel: String?
+        get() = when (this) {
+            HOT_HATCH -> "Rear Hatch Spoiler"
+            SPORTS_COUPE -> "Rear Wing"
+            MUSCLE_CAR -> "Hood Scoop"
+            SUV_4X4 -> "Roof Rack & Rear Spare"
+            PICKUP_TRUCK -> "Tonneau Cover"
+            else -> null
+        }
+
+    val supportsSpecialMod: Boolean
+        get() = specialModLabel != null
+
     companion object {
+        /** Legacy and Step 9.6.1 source-level aliases mapped seamlessly to the 10 generic archetypes. */
+        val GENERIC_SEDAN: VehicleAvatarModel get() = SEDAN
+        val GENERIC_SUV: VehicleAvatarModel get() = SUV_4X4
+        val GENERIC_PICKUP: VehicleAvatarModel get() = PICKUP_TRUCK
+        val COUPE_SPORTS: VehicleAvatarModel get() = SPORTS_COUPE
+        val HATCHBACK: VehicleAvatarModel get() = HOT_HATCH
+        val MINIVAN_VAN: VehicleAvatarModel get() = MUSCLE_CAR
+        val CROSSOVER_FASTBACK: VehicleAvatarModel get() = CROSSOVER_CUV
+        val CONVERTIBLE_ROADSTER: VehicleAvatarModel get() = CONVERTIBLE
+
+        val featuredModels: List<VehicleAvatarModel>
+            get() = listOf(MACH_E, MUSTANG, FLEX, BMW_E93, LUCID_AIR)
+
+        val genericArchetypeEntries: List<VehicleAvatarModel>
+            get() = listOf(
+                STATION_WAGON,
+                SEDAN,
+                HOT_HATCH,
+                SPORTS_COUPE,
+                MUSCLE_CAR,
+                CONVERTIBLE,
+                CROSSOVER_CUV,
+                SUV_4X4,
+                PICKUP_TRUCK,
+                MOTORCYCLE
+            )
+
         val primarySelectorEntries: List<VehicleAvatarModel>
             get() = entries.filter { it.showInPrimarySelector }
 
-        fun fromStorageName(raw: String?): VehicleAvatarModel =
-            entries.firstOrNull { it.name == raw } ?: MACH_E
+        /**
+         * Seamless legacy enum migration:
+         * Maps previously saved `"GENERIC_SEDAN"` / `"Generic Sedan"`,
+         * `"GENERIC_SUV"` / `"Generic SUV"`, and
+         * `"GENERIC_PICKUP"` / `"GENERIC_PICKUP_TRUCK"` / `"Generic Pickup Truck"`
+         * directly to [SEDAN], [SUV_4X4], and [PICKUP_TRUCK] so existing Garage
+         * and Guest profiles never reset or lose saved paint colors.
+         */
+        fun fromStorageName(raw: String?): VehicleAvatarModel {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return MACH_E
+            when (clean.uppercase(java.util.Locale.US)) {
+                "GENERIC_SEDAN", "GENERIC SEDAN", "SEDAN" -> return SEDAN
+                "GENERIC_SUV", "GENERIC SUV", "SUV_4X4", "SUV / 4X4", "SUV" -> return SUV_4X4
+                "GENERIC_PICKUP", "GENERIC_PICKUP_TRUCK", "GENERIC PICKUP TRUCK", "GENERIC PICKUP", "PICKUP_TRUCK", "PICKUP TRUCK" -> return PICKUP_TRUCK
+                "SPORTS_COUPE", "COUPE_SPORTS", "SPORTS COUPE / SUPERCAR", "SPORTS COUPE", "COUPE / SPORTS", "SUPERCAR", "COUPE" -> return SPORTS_COUPE
+                "MUSCLE_CAR", "MUSCLE CAR", "MINIVAN_VAN", "MINIVAN / VAN" -> return MUSCLE_CAR
+                "CONVERTIBLE", "CONVERTIBLE_ROADSTER", "CONVERTIBLE / ROADSTER", "ROADSTER", "GENERIC_CONVERTIBLE", "GENERIC CONVERTIBLE" -> return CONVERTIBLE
+                "HOT_HATCH", "HOT HATCH", "HATCHBACK", "GENERIC_HATCHBACK", "GENERIC HATCHBACK" -> return HOT_HATCH
+                "STATION_WAGON", "STATION WAGON", "WAGON" -> return STATION_WAGON
+                "CROSSOVER_CUV", "CROSSOVER_FASTBACK", "CROSSOVER / EV FASTBACK", "CROSSOVER / CUV", "CROSSOVER", "CUV", "EV FASTBACK" -> return CROSSOVER_CUV
+                "MOTORCYCLE", "GENERIC_MOTORCYCLE" -> return MOTORCYCLE
+            }
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.displayName.equals(clean, ignoreCase = true) ||
+                    it.shortName.equals(clean, ignoreCase = true)
+            } ?: MACH_E
+        }
     }
 }
 
@@ -915,11 +1125,21 @@ enum class VehiclePaintColor(
         highlightArgb = 0xFF38BDF8.toInt(),
         midtoneArgb = 0xFF0EA5E9.toInt(),
         shadowArgb = 0xFF075985.toInt()
+    ),
+    CUSTOM(
+        displayName = "Custom Paint",
+        baseArgb = 0xFF2563EB.toInt(),
+        highlightArgb = 0xFF60A5FA.toInt(),
+        midtoneArgb = 0xFF3B82F6.toInt(),
+        shadowArgb = 0xFF1E3A8A.toInt()
     );
 
     companion object {
+        val factoryEntries: List<VehiclePaintColor>
+            get() = entries.filter { it != CUSTOM }
+
         fun fromStorageName(raw: String?): VehiclePaintColor =
-            entries.firstOrNull { it.name == raw } ?: VELOCITY_BLUE
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: VELOCITY_BLUE
     }
 }
 
@@ -934,11 +1154,22 @@ enum class VehicleStripeStyle(
     WHITE("White Stripes", "White", 0xFFF8FAFC.toInt()),
     BLACK("Black Stripes", "Black", 0xFF0F172A.toInt()),
     RED("Red Stripes", "Red", 0xFFDC2626.toInt()),
-    SILVER("Silver Stripes", "Silver", 0xFFCBD5E1.toInt());
+    SILVER("Silver Stripes", "Silver", 0xFFCBD5E1.toInt()),
+    CUSTOM("Custom Stripes", "Custom", 0xFF38BDF8.toInt());
 
     companion object {
+        val standardSwatches: List<VehicleStripeStyle> = listOf(
+            NONE,
+            GOLD,
+            BLUE,
+            WHITE,
+            BLACK,
+            RED,
+            SILVER
+        )
+
         fun fromStorageName(raw: String?): VehicleStripeStyle =
-            entries.firstOrNull { it.name == raw } ?: NONE
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: NONE
 
         fun normalizeForModel(
             model: VehicleAvatarModel,
@@ -2210,3 +2441,36 @@ data class AiModelOverrides(
             raw?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
     }
 }
+
+/**
+ * Global Channel 19 / Bandit Mode preferences persisted independently from DriverModeSilo
+ * (Standard / Enthusiast profile switches never overwrite or reset these fields).
+ */
+data class BanditModePreferences(
+    val banditModeEnabled: Boolean = DEFAULT_BANDIT_MODE_ENABLED,
+    val banditCarAvatarEnabled: Boolean = DEFAULT_BANDIT_CAR_AVATAR_ENABLED,
+    val banditAlertFlashesEnabled: Boolean = DEFAULT_BANDIT_ALERT_FLASHES_ENABLED,
+    val banditVoicePromptsEnabled: Boolean = DEFAULT_BANDIT_VOICE_PROMPTS_ENABLED,
+    val banditRogerBeepEnabled: Boolean = DEFAULT_BANDIT_ROGER_BEEP_ENABLED
+) {
+    val effectiveCarAvatarActive: Boolean
+        get() = banditModeEnabled && banditCarAvatarEnabled
+
+    val effectiveAlertFlashesActive: Boolean
+        get() = banditModeEnabled && banditCarAvatarEnabled && banditAlertFlashesEnabled
+
+    val effectiveVoicePromptsActive: Boolean
+        get() = banditModeEnabled && banditVoicePromptsEnabled
+
+    val effectiveRogerBeepActive: Boolean
+        get() = banditModeEnabled && banditVoicePromptsEnabled && banditRogerBeepEnabled
+
+    companion object {
+        const val DEFAULT_BANDIT_MODE_ENABLED: Boolean = false
+        const val DEFAULT_BANDIT_CAR_AVATAR_ENABLED: Boolean = true
+        const val DEFAULT_BANDIT_ALERT_FLASHES_ENABLED: Boolean = true
+        const val DEFAULT_BANDIT_VOICE_PROMPTS_ENABLED: Boolean = true
+        const val DEFAULT_BANDIT_ROGER_BEEP_ENABLED: Boolean = true
+    }
+}
+

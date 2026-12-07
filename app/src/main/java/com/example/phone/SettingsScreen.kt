@@ -510,7 +510,8 @@ internal fun SettingsActiveVehicleSummaryCard(
                 isDeadReckoning = false,
                 appearance = it,
                 convertibleTopDown = topDown,
-                mysteryAnimationFrame = MysteryAnimationFrame.STATIC
+                mysteryAnimationFrame = MysteryAnimationFrame.STATIC,
+                compactMode = true
             ).asImageBitmap()
         }
     }

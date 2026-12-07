@@ -112,7 +112,7 @@ internal fun RouteAndTripCombinedCard(
     val tc = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(tc.cardBorderWidth, MaterialTheme.colorScheme.outline),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -153,7 +153,7 @@ internal fun RouteAndTripCombinedCard(
                         text = stringResource(R.string.cockpit_route_trip_title),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = tc.textPrimary,
+                        color = tc.headerText,
                         maxLines = 2
                     )
                 }
@@ -386,8 +386,12 @@ internal fun AiIntelligenceHubCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(
-            1.dp,
-            if (selectedTab == 0) tc.warningAccent.copy(alpha = 0.4f) else tc.accent.copy(alpha = 0.4f)
+            tc.cardBorderWidth,
+            when {
+                tc.isBanditMode -> tc.outline
+                selectedTab == 0 -> tc.warningAccent.copy(alpha = 0.4f)
+                else -> tc.accent.copy(alpha = 0.4f)
+            }
         ),
         shape = RoundedCornerShape(18.dp)
     ) {
@@ -415,6 +419,7 @@ internal fun AiIntelligenceHubCard(
                     Text(
                         text = "AI Threat Intelligence",
                         style = MaterialTheme.typography.titleMedium,
+                        color = tc.headerText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -836,7 +841,7 @@ internal fun ClearRoadEmptyState(filterMode: FilterMode) {
     val tc = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(tc.cardBorderWidth, MaterialTheme.colorScheme.outline),
         shape = RoundedCornerShape(18.dp)
     ) {
         Column(
@@ -863,6 +868,7 @@ internal fun ClearRoadEmptyState(filterMode: FilterMode) {
             Text(
                 text = stringResource(R.string.no_alerts_ahead),
                 style = MaterialTheme.typography.titleMedium,
+                color = tc.headerText,
                 textAlign = TextAlign.Center
             )
             Text(

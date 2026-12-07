@@ -27,11 +27,13 @@ import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sinh
 import kotlin.math.tan
 
@@ -88,7 +90,26 @@ class TomTomVectorLabelOverlay(
 
     private val screenPt = Point()
     private val avatarScreenPt = Point()
-    private val occupiedRects = ArrayList<RectF>(MAX_ONSCREEN_LABELS + 4)
+    private val scratchGeoPoint = GeoPoint(0.0, 0.0)
+    private val scratchLabelBox = RectF()
+    private val scratchPaddedBox = RectF()
+    private val scratchShieldRect = RectF()
+    private val scratchCrestRect = RectF()
+    private val scratchFontMetrics = Paint.FontMetrics()
+    private val occupiedRectPool = Array(MAX_ONSCREEN_LABELS + 4) { RectF() }
+    private var occupiedCount: Int = 0
+    private val candidatesScratch = ArrayList<VectorRoadLabel>(64)
+    private val filteredScratch = ArrayList<VectorRoadLabel>(64)
+    private val drawnNamesScratch = HashSet<String>(MAX_ONSCREEN_LABELS * 2)
+    private val labelComparator = Comparator<VectorRoadLabel> { a, b ->
+        val rankCmp = a.roadClassRank.compareTo(b.roadClassRank)
+        if (rankCmp != 0) return@Comparator rankCmp
+        val aIsStreet = if (a.kind == ShieldKind.STREET_NAME) 1 else 0
+        val bIsStreet = if (b.kind == ShieldKind.STREET_NAME) 1 else 0
+        val kindCmp = aIsStreet.compareTo(bIsStreet)
+        if (kindCmp != 0) return@Comparator kindCmp
+        a.dedupeKey.compareTo(b.dedupeKey)
+    }
 
     private val interstateBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(232, 16, 62, 134)
@@ -171,7 +192,7 @@ class TomTomVectorLabelOverlay(
             VectorRoadLabel(
                 lat = placedAnchor.lat,
                 lng = placedAnchor.lng,
-                text = shield?.first ?: cleaned.take(22),
+                text = shield?.first ?: truncateStreetLabelAtWordBoundary(cleaned, MAX_STREET_LABEL_CHARS),
                 kind = shield?.second ?: ShieldKind.STREET_NAME,
                 roadClassRank = if (shield != null) 0 else 2,
                 dedupeKey = "route_${cleaned.lowercase(Locale.US)}"
@@ -191,10 +212,13 @@ class TomTomVectorLabelOverlay(
         avatarExclusionRadiusDp = radiusDp.coerceAtLeast(0f)
     }
 
-    fun updateHudExclusionRects(rects: List<RectF>) {
-        hudExclusionRects = rects
+    fun updateHudExclusionRects(rects: List<RectF>): Boolean {
+        val sanitized = rects
             .filter { !it.isEmpty && it.left.isFinite() && it.top.isFinite() && it.right.isFinite() && it.bottom.isFinite() }
             .map { RectF(it) }
+        if (hudExclusionRects == sanitized) return false
+        hudExclusionRects = sanitized
+        return true
     }
 
     override fun onDetach(mapView: MapView?) {
@@ -225,7 +249,7 @@ class TomTomVectorLabelOverlay(
         val minTy = latToTileY(bbox.latNorth, n)
         val maxTy = latToTileY(bbox.latSouth, n)
 
-        val candidates = ArrayList<VectorRoadLabel>(64)
+        candidatesScratch.clear()
         val tileSpan = (maxTx - minTx + 1) * (maxTy - minTy + 1)
         val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
         val nowMs = System.currentTimeMillis()
@@ -236,7 +260,7 @@ class TomTomVectorLabelOverlay(
                     val key = "$tileZoom/$tx/$ty"
                     val cached = tileCache.get(key)
                     if (cached != null) {
-                        candidates.addAll(cached)
+                        candidatesScratch.addAll(cached)
                     } else {
                         val retryAfter = failedTileRetryAfterMs.get(key) ?: 0L
                         if (nowMs >= retryAfter && inFlightTiles.add(key)) {
@@ -263,24 +287,35 @@ class TomTomVectorLabelOverlay(
             }
         }
 
-        if (candidates.isEmpty() && fallbackRouteLabels.isNotEmpty()) {
-            candidates.addAll(fallbackRouteLabels)
+        if (candidatesScratch.isEmpty()) {
+            val fallbacks = fallbackRouteLabels
+            if (fallbacks.isNotEmpty()) {
+                candidatesScratch.addAll(fallbacks)
+            }
         }
-        if (candidates.isEmpty()) return
+        if (candidatesScratch.isEmpty()) return
 
         // Declutter by driving zoom level: suppress lower-rank roads unless zoomed in closely
         val maxAllowedRank = maxAllowedRoadRankForZoom(zoomDouble)
-        val filtered = candidates
-            .asSequence()
-            .filter { it.roadClassRank <= maxAllowedRank && it.lat.isFinite() && it.lng.isFinite() }
-            .sortedWith(
-                compareBy<VectorRoadLabel> { it.roadClassRank }
-                    .thenBy { if (it.kind == ShieldKind.STREET_NAME) 1 else 0 }
-                    .thenBy { it.dedupeKey }
-            )
-            .toList()
+        filteredScratch.clear()
+        for (i in 0 until candidatesScratch.size) {
+            val cand = candidatesScratch[i]
+            if (cand.roadClassRank <= maxAllowedRank && cand.lat.isFinite() && cand.lng.isFinite()) {
+                filteredScratch.add(cand)
+            }
+        }
+        if (filteredScratch.isEmpty()) return
+        filteredScratch.sortWith(labelComparator)
 
-        val counterRotation = -mapView.mapOrientation + ICON_ROTATE_DEG
+        val mapOrientationDeg = mapView.mapOrientation
+        val counterRotation = -mapOrientationDeg + ICON_ROTATE_DEG
+        val isRotated = abs(mapOrientationDeg) > 0.05f
+        val centerX = viewW * 0.5f
+        val centerY = viewH * 0.5f
+        val orientRad = Math.toRadians(mapOrientationDeg.toDouble())
+        val cosOrient = if (isRotated) cos(orientRad).toFloat() else 1f
+        val sinOrient = if (isRotated) sin(orientRad).toFloat() else 0f
+
         val edgePad = 36f * density
         val collisionPad = 10f * density
         val avatarPt = vehicleAvatarPoint
@@ -289,55 +324,88 @@ class TomTomVectorLabelOverlay(
             avatarPt.lat.isFinite() &&
             avatarPt.lng.isFinite() &&
             avatarExclusionRadiusPx > 0f
+        var avatarPhysX = 0f
+        var avatarPhysY = 0f
         if (hasAvatarExclusion && avatarPt != null) {
-            projection.toPixels(GeoPoint(avatarPt.lat, avatarPt.lng), avatarScreenPt)
+            scratchGeoPoint.setCoords(avatarPt.lat, avatarPt.lng)
+            projection.toPixels(scratchGeoPoint, avatarScreenPt)
+            val aux = avatarScreenPt.x.toFloat()
+            val auy = avatarScreenPt.y.toFloat()
+            if (isRotated) {
+                val dx = aux - centerX
+                val dy = auy - centerY
+                avatarPhysX = centerX + dx * cosOrient - dy * sinOrient
+                avatarPhysY = centerY + dx * sinOrient + dy * cosOrient
+            } else {
+                avatarPhysX = aux
+                avatarPhysY = auy
+            }
         }
         val hudExclusions = hudExclusionRects
 
-        occupiedRects.clear()
-        val drawnNames = HashSet<String>(MAX_ONSCREEN_LABELS * 2)
+        occupiedCount = 0
+        drawnNamesScratch.clear()
         var drawnCount = 0
 
-        for (label in filtered) {
+        for (i in 0 until filteredScratch.size) {
+            val label = filteredScratch[i]
             if (drawnCount >= MAX_ONSCREEN_LABELS) break
-            if (!drawnNames.add(label.dedupeKey)) continue
+            if (!drawnNamesScratch.add(label.dedupeKey)) continue
 
-            projection.toPixels(GeoPoint(label.lat, label.lng), screenPt)
-            val px = screenPt.x.toFloat()
-            val py = screenPt.y.toFloat()
-            if (px < edgePad || px > viewW - edgePad || py < edgePad || py > viewH - edgePad) {
+            scratchGeoPoint.setCoords(label.lat, label.lng)
+            projection.toPixels(scratchGeoPoint, screenPt)
+            val ux = screenPt.x.toFloat()
+            val uy = screenPt.y.toFloat()
+
+            // Transform unrotated canvas projection into physical screen space around the map center
+            // BEFORE testing viewport clipping, avatar exclusion, HUD exclusions, and label collisions.
+            val physX: Float
+            val physY: Float
+            if (isRotated) {
+                val dx = ux - centerX
+                val dy = uy - centerY
+                physX = centerX + dx * cosOrient - dy * sinOrient
+                physY = centerY + dx * sinOrient + dy * cosOrient
+            } else {
+                physX = ux
+                physY = uy
+            }
+
+            if (physX < edgePad || physX > viewW - edgePad || physY < edgePad || physY > viewH - edgePad) {
                 continue
             }
 
-            val box = measureLabelBounds(label, px, py)
+            measureLabelBoundsInto(label, physX, physY, scratchLabelBox)
             if (hasAvatarExclusion && rectIntersectsCircle(
-                    rect = box,
-                    cx = avatarScreenPt.x.toFloat(),
-                    cy = avatarScreenPt.y.toFloat(),
+                    rect = scratchLabelBox,
+                    cx = avatarPhysX,
+                    cy = avatarPhysY,
                     radiusPx = avatarExclusionRadiusPx
                 )
             ) {
                 continue
             }
-            if (overlapsAnyRect(hudExclusions, box)) continue
+            if (overlapsAnyRect(hudExclusions, scratchLabelBox)) continue
 
-            val paddedBox = RectF(
-                box.left - collisionPad,
-                box.top - collisionPad,
-                box.right + collisionPad,
-                box.bottom + collisionPad
+            scratchPaddedBox.set(
+                scratchLabelBox.left - collisionPad,
+                scratchLabelBox.top - collisionPad,
+                scratchLabelBox.right + collisionPad,
+                scratchLabelBox.bottom + collisionPad
             )
-            if (overlapsExisting(paddedBox)) continue
+            if (overlapsExisting(scratchPaddedBox)) continue
 
-            occupiedRects.add(paddedBox)
-            drawUprightLabel(canvas, label, px, py, counterRotation)
+            if (occupiedCount < occupiedRectPool.size) {
+                occupiedRectPool[occupiedCount++].set(scratchPaddedBox)
+            }
+            drawUprightLabel(canvas, label, ux, uy, counterRotation)
             drawnCount++
         }
     }
 
     private fun overlapsExisting(candidate: RectF): Boolean {
-        for (i in occupiedRects.indices) {
-            if (RectF.intersects(occupiedRects[i], candidate)) return true
+        for (i in 0 until occupiedCount) {
+            if (RectF.intersects(occupiedRectPool[i], candidate)) return true
         }
         return false
     }
@@ -349,19 +417,19 @@ class TomTomVectorLabelOverlay(
         return false
     }
 
-    private fun measureLabelBounds(label: VectorRoadLabel, cx: Float, cy: Float): RectF {
-        return when (label.kind) {
+    private fun measureLabelBoundsInto(label: VectorRoadLabel, cx: Float, cy: Float, outRect: RectF) {
+        when (label.kind) {
             ShieldKind.INTERSTATE, ShieldKind.US_HIGHWAY, ShieldKind.STATE_ROUTE -> {
                 val tw = shieldTextLightPaint.measureText(label.text)
                 val halfW = max(18f * density, tw * 0.5f + 8f * density)
                 val halfH = 10.5f * density
-                RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+                outRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
             }
             ShieldKind.STREET_NAME -> {
                 val tw = streetTextPaint.measureText(label.text)
                 val halfW = tw * 0.5f + 6f * density
                 val halfH = 8.5f * density
-                RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+                outRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
             }
         }
     }
@@ -384,43 +452,43 @@ class TomTomVectorLabelOverlay(
                 val tw = shieldTextLightPaint.measureText(label.text)
                 val halfW = max(18f * density, tw * 0.5f + 7f * density)
                 val halfH = 10f * density
-                val rect = RectF(-halfW, -halfH, halfW, halfH)
+                scratchShieldRect.set(-halfW, -halfH, halfW, halfH)
                 val radius = 5f * density
-                canvas.drawRoundRect(rect, radius, radius, interstateBgPaint)
-                val crest = RectF(-halfW, -halfH, halfW, -halfH + 4f * density)
-                canvas.drawRoundRect(crest, radius, radius, interstateCrestPaint)
-                canvas.drawRoundRect(rect, radius, radius, shieldBorderPaint)
-                val fm = shieldTextLightPaint.fontMetrics
-                val baselineY = (1.5f * density) - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawRoundRect(scratchShieldRect, radius, radius, interstateBgPaint)
+                scratchCrestRect.set(-halfW, -halfH, halfW, -halfH + 4f * density)
+                canvas.drawRoundRect(scratchCrestRect, radius, radius, interstateCrestPaint)
+                canvas.drawRoundRect(scratchShieldRect, radius, radius, shieldBorderPaint)
+                shieldTextLightPaint.getFontMetrics(scratchFontMetrics)
+                val baselineY = (1.5f * density) - (scratchFontMetrics.ascent + scratchFontMetrics.descent) * 0.5f
                 canvas.drawText(label.text, 0f, baselineY, shieldTextLightPaint)
             }
             ShieldKind.US_HIGHWAY -> {
                 val tw = shieldTextDarkPaint.measureText(label.text)
                 val halfW = max(18f * density, tw * 0.5f + 7f * density)
                 val halfH = 9.5f * density
-                val rect = RectF(-halfW, -halfH, halfW, halfH)
+                scratchShieldRect.set(-halfW, -halfH, halfW, halfH)
                 val radius = 5.5f * density
-                canvas.drawRoundRect(rect, radius, radius, usHighwayBgPaint)
-                canvas.drawRoundRect(rect, radius, radius, usShieldBorderPaint)
-                val fm = shieldTextDarkPaint.fontMetrics
-                val baselineY = -(fm.ascent + fm.descent) * 0.5f
+                canvas.drawRoundRect(scratchShieldRect, radius, radius, usHighwayBgPaint)
+                canvas.drawRoundRect(scratchShieldRect, radius, radius, usShieldBorderPaint)
+                shieldTextDarkPaint.getFontMetrics(scratchFontMetrics)
+                val baselineY = -(scratchFontMetrics.ascent + scratchFontMetrics.descent) * 0.5f
                 canvas.drawText(label.text, 0f, baselineY, shieldTextDarkPaint)
             }
             ShieldKind.STATE_ROUTE -> {
                 val tw = shieldTextLightPaint.measureText(label.text)
                 val halfW = max(17f * density, tw * 0.5f + 7f * density)
                 val halfH = 9.5f * density
-                val rect = RectF(-halfW, -halfH, halfW, halfH)
+                scratchShieldRect.set(-halfW, -halfH, halfW, halfH)
                 val radius = 9.5f * density
-                canvas.drawRoundRect(rect, radius, radius, stateRouteBgPaint)
-                canvas.drawRoundRect(rect, radius, radius, shieldBorderPaint)
-                val fm = shieldTextLightPaint.fontMetrics
-                val baselineY = -(fm.ascent + fm.descent) * 0.5f
+                canvas.drawRoundRect(scratchShieldRect, radius, radius, stateRouteBgPaint)
+                canvas.drawRoundRect(scratchShieldRect, radius, radius, shieldBorderPaint)
+                shieldTextLightPaint.getFontMetrics(scratchFontMetrics)
+                val baselineY = -(scratchFontMetrics.ascent + scratchFontMetrics.descent) * 0.5f
                 canvas.drawText(label.text, 0f, baselineY, shieldTextLightPaint)
             }
             ShieldKind.STREET_NAME -> {
-                val fm = streetTextPaint.fontMetrics
-                val baselineY = -(fm.ascent + fm.descent) * 0.5f
+                streetTextPaint.getFontMetrics(scratchFontMetrics)
+                val baselineY = -(scratchFontMetrics.ascent + scratchFontMetrics.descent) * 0.5f
                 canvas.drawText(label.text, 0f, baselineY, streetHaloPaint)
                 canvas.drawText(label.text, 0f, baselineY, streetTextPaint)
             }
@@ -459,8 +527,43 @@ class TomTomVectorLabelOverlay(
         private const val MAX_CACHED_TILES = 48
         private const val FAILED_TILE_RETRY_BACKOFF_MS = 15_000L
         private const val MAX_VIEWPORT_TILES = 16
+        const val MAX_STREET_LABEL_CHARS: Int = 28
         private const val MAX_ONSCREEN_LABELS = 14
         private const val DEFAULT_MVT_EXTENT = 4096
+
+        /**
+         * Truncates a floating street label at a clean word or `•` separator boundary instead of
+         * slicing mid-word (e.g., keeping `"NY-22 • 11 North Broadway"` intact up to 28 chars, and
+         * trimming longer strings back to the last space or `•` separator with `"…"`).
+         */
+        fun truncateStreetLabelAtWordBoundary(
+            raw: String,
+            maxChars: Int = MAX_STREET_LABEL_CHARS
+        ): String {
+            val normalized = raw.trim().replace(Regex("""\s+"""), " ")
+            if (normalized.length <= maxChars || maxChars <= 1) return normalized
+            val limit = maxChars - 1
+            if (normalized[limit] == ' ' || normalized[limit] == '•') {
+                val clean = normalized.substring(0, limit).trimEnd(' ', '•', '-', ',')
+                if (clean.isNotEmpty()) return "$clean…"
+            }
+            var splitIdx = -1
+            for (i in (limit - 1) downTo 1) {
+                val ch = normalized[i]
+                if (ch == ' ' || ch == '•') {
+                    splitIdx = i
+                    break
+                }
+            }
+            if (splitIdx > 0) {
+                val candidate = normalized.substring(0, splitIdx).trimEnd(' ', '•', '-', ',')
+                if (candidate.length >= 4) {
+                    return "$candidate…"
+                }
+            }
+            val hardCut = normalized.substring(0, limit).trimEnd(' ', '•', '-', ',')
+            return if (hardCut.isNotEmpty()) "$hardCut…" else normalized.take(limit) + "…"
+        }
 
         internal fun rectIntersectsCircle(rect: RectF, cx: Float, cy: Float, radiusPx: Float): Boolean {
             val closestX = cx.coerceIn(rect.left, rect.right)
@@ -747,7 +850,8 @@ class TomTomVectorLabelOverlay(
                 return
             }
 
-            val cleanName = name?.takeIf { it.length in 2..28 } ?: return
+            val rawName = name?.trim()?.takeIf { it.length >= 2 } ?: return
+            val cleanName = truncateStreetLabelAtWordBoundary(rawName, MAX_STREET_LABEL_CHARS)
             val dedupeKey = "road_${cleanName.lowercase(Locale.US)}"
             if (seenKeys.add(dedupeKey)) {
                 out.add(

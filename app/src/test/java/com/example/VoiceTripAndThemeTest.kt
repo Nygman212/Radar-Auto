@@ -122,25 +122,53 @@ class VoiceTripAndThemeTest {
         val audioManager = AlertAudioManager(context)
         val coordinator = VoiceCommandCoordinator(context, scope, audioManager)
         val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        var muteInvoked = 0
+        var silenceCalls = 0
+        var detectorMuteCalls = 0
         val collectJob = collectorScope.launch {
             RadarAppState.commands.collect { cmd ->
-                if (cmd is RadarCommand.MuteR8) muteInvoked++
+                if (cmd is RadarCommand.SilenceAudio) silenceCalls++
+                if (cmd is RadarCommand.SendDetectorCommand &&
+                    cmd.command == com.example.state.DetectorCommand.Mute
+                ) {
+                    detectorMuteCalls++
+                }
             }
         }
         try {
-            RadarAppState.setR8Muted(false)
-            val initialMuteCalls = muteInvoked
+            RadarAppState.unmuteFromQuickHook()
+            RadarAppState.updateUnidenConnectionState(
+                com.example.state.UnidenConnectionState.Connected(
+                    deviceName = "Uniden R8",
+                    deviceAddress = "AA:BB:CC:DD:EE:FF",
+                    isMuted = false
+                )
+            )
+            RadarAppState.updateActiveRadarAlert(
+                com.example.state.UnidenAlert(
+                    id = "voice_mute_k",
+                    band = com.example.state.RadarBand.K,
+                    frequencyGhz = 24.150,
+                    signalBars = 4,
+                    direction = com.example.state.RadarDirection.FRONT,
+                    isMuted = false
+                )
+            )
+            val initialSilenceCalls = silenceCalls
+            val initialDetectorMuteCalls = detectorMuteCalls
 
             coordinator.handleTranscript("Mute Radar")
             Shadows.shadowOf(Looper.getMainLooper()).idle()
 
-            assertTrue(RadarAppState.r8Muted.value)
-            assertEquals(initialMuteCalls + 1, muteInvoked)
+            assertTrue(RadarAppState.isInstantMuteActive())
+            assertEquals(initialSilenceCalls + 1, silenceCalls)
+            assertEquals(initialDetectorMuteCalls + 1, detectorMuteCalls)
             val voiceState = RadarAppState.voiceStateLiveData.value
             assertTrue(voiceState is VoiceListeningState.Executed)
-            assertEquals("Radar detector muted", (voiceState as VoiceListeningState.Executed).feedback)
+            assertEquals("MUTED 30s", (voiceState as VoiceListeningState.Executed).feedback)
         } finally {
+            RadarAppState.unmuteFromQuickHook()
+            RadarAppState.updateActiveRadarAlert(null)
+            RadarAppState.updateUnidenConnectionState(com.example.state.UnidenConnectionState.Disconnected)
             collectJob.cancel()
             collectorScope.cancel()
             coordinator.destroy()

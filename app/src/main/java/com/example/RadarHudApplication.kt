@@ -50,6 +50,9 @@ class RadarHudApplication : Application() {
                 val recents = recentsStore.recentDestinationsFlow.first()
                 RadarAppState.updateRecentDestinations(recents)
             }
+            runCatching {
+                com.example.theme.CockpitThemeRepository(this@RadarHudApplication, settingsStore).hydrate()
+            }
         }
         NavigatorHolder.initializeInBackground(this)
     }

@@ -171,7 +171,7 @@ internal fun ActiveBandBogeyTelemetryCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(
-            width = if (hasLiveThreat) 2.dp else 1.dp,
+            width = if (hasLiveThreat) 2.5.dp else tc.cardBorderWidth,
             color = if (hasLiveThreat) accent else tc.outline
         ),
         shape = RoundedCornerShape(18.dp),
@@ -215,7 +215,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                             text = stringResource(R.string.cockpit_band_bogey_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = tc.textPrimary
+                            color = tc.headerText
                         )
                         val receiverStatus = when (connectionState) {
                             is UnidenConnectionState.Connected ->

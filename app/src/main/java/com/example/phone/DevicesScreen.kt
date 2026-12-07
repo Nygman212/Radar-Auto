@@ -197,7 +197,7 @@ fun DevicesScreen(
                 Text(
                     text = "Hardware & Permissions",
                     style = MaterialTheme.typography.headlineMedium,
-                    color = colors.textPrimary
+                    color = colors.headerText
                 )
             }
 
@@ -207,8 +207,12 @@ fun DevicesScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
-                        1.dp,
-                        if (allGranted) colors.successAccent.copy(alpha = 0.5f) else colors.warningAccent.copy(alpha = 0.5f)
+                        colors.cardBorderWidth,
+                        when {
+                            colors.isBanditMode -> colors.outline
+                            allGranted -> colors.successAccent.copy(alpha = 0.5f)
+                            else -> colors.warningAccent.copy(alpha = 0.5f)
+                        }
                     ),
                     shape = RoundedCornerShape(18.dp)
                 ) {
@@ -234,7 +238,7 @@ fun DevicesScreen(
                                     Text(
                                         text = if (allGranted) "All Core Permissions Ready" else "Runtime Permissions Required",
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = colors.textPrimary
+                                        color = colors.headerText
                                     )
                                     if (allGranted) {
                                         Text(
@@ -290,8 +294,12 @@ fun DevicesScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
-                        1.dp,
-                        if (isConnected) colors.successAccent.copy(alpha = 0.6f) else colors.accent.copy(alpha = 0.35f)
+                        colors.cardBorderWidth,
+                        when {
+                            colors.isBanditMode -> colors.outline
+                            isConnected -> colors.successAccent.copy(alpha = 0.6f)
+                            else -> colors.accent.copy(alpha = 0.35f)
+                        }
                     ),
                     shape = RoundedCornerShape(18.dp)
                 ) {
@@ -318,7 +326,7 @@ fun DevicesScreen(
                                     Text(
                                         text = if (isConnected) "$activeModelName BLE Scanner" else "Radar BLE Scanner",
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = colors.textPrimary
+                                        color = colors.headerText
                                     )
                                     val stateLabel = when (val s = unidenState) {
                                         is UnidenConnectionState.Connected ->
@@ -449,8 +457,8 @@ fun DevicesScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
-                        1.dp,
-                        if (isSelectedConnected) colors.successAccent.copy(alpha = 0.65f) else colors.outline
+                        colors.cardBorderWidth,
+                        if (isSelectedConnected && !colors.isBanditMode) colors.successAccent.copy(alpha = 0.65f) else colors.outline
                     ),
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier

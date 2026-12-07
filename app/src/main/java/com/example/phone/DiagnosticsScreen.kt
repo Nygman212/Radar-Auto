@@ -87,6 +87,7 @@ import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
 import com.example.state.AiModelOverrides
 import com.example.state.AircraftTarget
+import com.example.state.BanditModePreferences
 import com.example.state.EnforcementRiskState
 import com.example.state.PollingModeState
 import com.example.state.RadarAppState
@@ -161,6 +162,7 @@ fun DiagnosticsScreen(
     val aiTriageHealth by viewModel.aiTriageHealth.collectAsStateWithLifecycle()
     val aiCopilotModelId by viewModel.aiCopilotModelId.collectAsStateWithLifecycle()
     val aiTaggingModelId by viewModel.aiTaggingModelId.collectAsStateWithLifecycle()
+    val banditPreferences by viewModel.banditModePreferences.collectAsStateWithLifecycle()
     val mapTileCacheStats by MapTileCacheManager.stats.collectAsStateWithLifecycle()
     val replayState by SelfModeDriveReplayEngine.state.collectAsStateWithLifecycle()
     val clusterPacketMirror by ClusterPacketMirrorBus.latestPacket.collectAsStateWithLifecycle()
@@ -327,7 +329,17 @@ fun DiagnosticsScreen(
         aiTaggingModelId = aiTaggingModelId,
         onSelectAiCopilotModel = { viewModel.setAiCopilotModelId(it) },
         onSelectAiTaggingModel = { viewModel.setAiTaggingModelId(it) },
-        onResetAiModels = { viewModel.resetAiModelOverridesToDefaults() }
+        onResetAiModels = { viewModel.resetAiModelOverridesToDefaults() },
+        banditPreferences = banditPreferences,
+        onToggleBanditMode = { viewModel.setBanditModeEnabled(it) },
+        onToggleBanditCarAvatar = { viewModel.setBanditCarAvatarEnabled(it) },
+        onToggleBanditAlertFlashes = { viewModel.setBanditAlertFlashesEnabled(it) },
+        onToggleBanditVoicePrompts = { viewModel.setBanditVoicePromptsEnabled(it) },
+        onToggleBanditRogerBeep = { viewModel.setBanditRogerBeepEnabled(it) },
+        onTestCbAudio = { viewModel.testCbAudio() },
+        isTestCbAudioEnabled = banditPreferences.banditModeEnabled &&
+            banditPreferences.banditVoicePromptsEnabled &&
+            settings.ttsEnabled
     )
 }
 
@@ -387,7 +399,16 @@ fun DiagnosticsContent(
     aiTaggingModelId: String = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
     onSelectAiCopilotModel: (String) -> Unit = {},
     onSelectAiTaggingModel: (String) -> Unit = {},
-    onResetAiModels: () -> Unit = {}
+    onResetAiModels: () -> Unit = {},
+    banditPreferences: BanditModePreferences = BanditModePreferences(),
+    onToggleBanditMode: (Boolean) -> Unit = {},
+    onToggleBanditCarAvatar: (Boolean) -> Unit = {},
+    onToggleBanditAlertFlashes: (Boolean) -> Unit = {},
+    onToggleBanditVoicePrompts: (Boolean) -> Unit = {},
+    onToggleBanditRogerBeep: (Boolean) -> Unit = {},
+    onTestCbAudio: (() -> Unit)? = {},
+    isTestCbAudioEnabled: Boolean = banditPreferences.banditModeEnabled &&
+        banditPreferences.banditVoicePromptsEnabled
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -398,6 +419,7 @@ fun DiagnosticsContent(
     var crashLogCopiedNotice by remember { mutableStateOf(false) }
     var bleConsoleExpanded by rememberSaveable { mutableStateOf(initialBleConsoleExpanded) }
     var sabreTraceExpanded by rememberSaveable { mutableStateOf(initialSabreTraceExpanded) }
+    var ch19QuipIndex by rememberSaveable { mutableIntStateOf(0) }
     val clipboard = LocalClipboardManager.current
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
@@ -569,6 +591,18 @@ fun DiagnosticsContent(
             }
         }
 
+        // CH 19 Status Banner (Visible when Bandit Mode is ON)
+        if (banditPreferences.banditModeEnabled) {
+            item(key = "diag_ch19_status_banner") {
+                DiagnosticsCh19StatusBanner(
+                    quipIndex = ch19QuipIndex,
+                    onAdvanceQuip = {
+                        ch19QuipIndex = (ch19QuipIndex + 1) % DIAGNOSTICS_CH19_QUIPS.size
+                    }
+                )
+            }
+        }
+
         // Deferred-Hide "Diagnostics Menu Active" Toggle Card
         item(key = "diag_menu_active_card") {
             val colors = RadarTheme.colors
@@ -639,6 +673,20 @@ fun DiagnosticsContent(
             }
         }
 
+        // Channel 19 / Bandit Mode Control Card (just below "Diagnostics Menu Active")
+        item(key = "diag_bandit_mode_card") {
+            DiagnosticsChannel19BanditCard(
+                banditPreferences = banditPreferences,
+                onToggleBanditMode = onToggleBanditMode,
+                onToggleBanditCarAvatar = onToggleBanditCarAvatar,
+                onToggleBanditAlertFlashes = onToggleBanditAlertFlashes,
+                onToggleBanditVoicePrompts = onToggleBanditVoicePrompts,
+                onToggleBanditRogerBeep = onToggleBanditRogerBeep,
+                onTestCbAudio = onTestCbAudio,
+                isTestCbAudioEnabled = isTestCbAudioEnabled
+            )
+        }
+
         // Copy Full System Snapshot + Manual Refresh Action Row
         item(key = "diag_full_snapshot_action") {
             DiagnosticsSnapshotActionRow(
@@ -650,7 +698,8 @@ fun DiagnosticsContent(
                 onRefreshSnapshot = {
                     fullSnapshotCopiedNotice = false
                     onRefreshSnapshot()
-                }
+                },
+                banditModeEnabled = banditPreferences.banditModeEnabled
             )
         }
 
@@ -693,22 +742,34 @@ fun DiagnosticsContent(
 
         // Read-Only System Health Card 1: Permissions & Power Health
         item(key = "diag_permissions_power_card") {
-            DiagnosticsPermissionsPowerCard(snapshot = effectiveSnapshot)
+            DiagnosticsPermissionsPowerCard(
+                snapshot = effectiveSnapshot,
+                banditModeEnabled = banditPreferences.banditModeEnabled
+            )
         }
 
         // Read-Only System Health Card 2: Android Auto & Cluster Snapshot
         item(key = "diag_aa_cluster_card") {
-            DiagnosticsAutoClusterCard(snapshot = effectiveSnapshot)
+            DiagnosticsAutoClusterCard(
+                snapshot = effectiveSnapshot,
+                banditModeEnabled = banditPreferences.banditModeEnabled
+            )
         }
 
         // Read-Only System Health Card 3: Phase 5 Sensors & 25 MB FIFO Buffer Health
         item(key = "diag_phase5_sensors_card") {
-            DiagnosticsPhase5SensorsCard(snapshot = effectiveSnapshot)
+            DiagnosticsPhase5SensorsCard(
+                snapshot = effectiveSnapshot,
+                banditModeEnabled = banditPreferences.banditModeEnabled
+            )
         }
 
         // Read-Only System Health Card 4: API & Tile Cache Health
         item(key = "diag_api_tile_cache_card") {
-            DiagnosticsApiTileCacheCard(snapshot = effectiveSnapshot)
+            DiagnosticsApiTileCacheCard(
+                snapshot = effectiveSnapshot,
+                banditModeEnabled = banditPreferences.banditModeEnabled
+            )
         }
 
         // Hidden Diagnostics AI Runtime Models Picker Card

@@ -202,7 +202,7 @@ data class DiagnosticsSystemSnapshot(
         return buildString {
             appendLine("=== RadarHUD Full System Snapshot ===")
             appendLine("Generated: ${tsFormatter.format(Date(capturedAtMs))}")
-            appendLine("Build / Version: v$versionName (Build $versionCode) • Phase 6")
+            appendLine("Build / Version: v$versionName (Build $versionCode)")
             appendLine("Package: $applicationId")
             appendLine("Driver Mode: ${driverMode.name}")
             appendLine("Detector: $detectorSummaryLine")
@@ -723,7 +723,8 @@ fun DiagnosticsSnapshotActionRow(
     snapshotCopiedNotice: Boolean,
     onCopyFullSnapshot: () -> Unit,
     onRefreshSnapshot: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    banditModeEnabled: Boolean = false
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -750,7 +751,13 @@ fun DiagnosticsSnapshotActionRow(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = stringResource(R.string.diagnostics_copy_full_snapshot_button),
+                    text = stringResource(
+                        if (banditModeEnabled) {
+                            R.string.diagnostics_cb_copy_full_snapshot_button
+                        } else {
+                            R.string.diagnostics_copy_full_snapshot_button
+                        }
+                    ),
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -793,10 +800,17 @@ fun DiagnosticsSnapshotActionRow(
 @Composable
 fun DiagnosticsPermissionsPowerCard(
     snapshot: DiagnosticsSystemSnapshot,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    banditModeEnabled: Boolean = false
 ) {
     DiagnosticsReadOnlyHealthCard(
-        title = stringResource(R.string.diagnostics_permissions_power_title),
+        title = stringResource(
+            if (banditModeEnabled) {
+                R.string.diagnostics_cb_permissions_power_title
+            } else {
+                R.string.diagnostics_permissions_power_title
+            }
+        ),
         icon = Icons.Default.Security,
         items = snapshot.permissionsAndPowerItems,
         testTag = "diagnostics_permissions_power_card",
@@ -807,10 +821,17 @@ fun DiagnosticsPermissionsPowerCard(
 @Composable
 fun DiagnosticsAutoClusterCard(
     snapshot: DiagnosticsSystemSnapshot,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    banditModeEnabled: Boolean = false
 ) {
     DiagnosticsReadOnlyHealthCard(
-        title = stringResource(R.string.diagnostics_aa_cluster_title),
+        title = stringResource(
+            if (banditModeEnabled) {
+                R.string.diagnostics_cb_aa_cluster_title
+            } else {
+                R.string.diagnostics_aa_cluster_title
+            }
+        ),
         icon = Icons.Default.DirectionsCar,
         items = snapshot.aaAndClusterItems,
         testTag = "diagnostics_aa_cluster_card",
@@ -821,10 +842,17 @@ fun DiagnosticsAutoClusterCard(
 @Composable
 fun DiagnosticsPhase5SensorsCard(
     snapshot: DiagnosticsSystemSnapshot,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    banditModeEnabled: Boolean = false
 ) {
     DiagnosticsReadOnlyHealthCard(
-        title = stringResource(R.string.diagnostics_phase5_sensors_title),
+        title = stringResource(
+            if (banditModeEnabled) {
+                R.string.diagnostics_cb_phase5_sensors_title
+            } else {
+                R.string.diagnostics_phase5_sensors_title
+            }
+        ),
         icon = Icons.Default.Sensors,
         items = snapshot.phase5SensorItems,
         testTag = "diagnostics_phase5_sensors_card",
@@ -835,10 +863,17 @@ fun DiagnosticsPhase5SensorsCard(
 @Composable
 fun DiagnosticsApiTileCacheCard(
     snapshot: DiagnosticsSystemSnapshot,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    banditModeEnabled: Boolean = false
 ) {
     DiagnosticsReadOnlyHealthCard(
-        title = stringResource(R.string.diagnostics_api_tile_cache_title),
+        title = stringResource(
+            if (banditModeEnabled) {
+                R.string.diagnostics_cb_api_tile_cache_title
+            } else {
+                R.string.diagnostics_api_tile_cache_title
+            }
+        ),
         icon = Icons.Default.Map,
         items = snapshot.apiAndTileCacheItems,
         testTag = "diagnostics_api_tile_cache_card",
@@ -857,11 +892,20 @@ private fun DiagnosticsReadOnlyHealthCard(
     val colors = RadarTheme.colors
     val allOk = items.all { it.isOk }
     val warnCount = items.count { !it.isOk }
+    val headerAccent = when {
+        !allOk -> RadarAmber
+        colors.isBanditMode -> colors.headerText
+        else -> ElectricCyan
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(
-            width = 1.dp,
-            color = if (allOk) ElectricCyan.copy(alpha = 0.45f) else RadarAmber.copy(alpha = 0.65f)
+            width = colors.cardBorderWidth,
+            color = when {
+                !allOk -> RadarAmber.copy(alpha = 0.75f)
+                colors.isBanditMode -> colors.outline
+                else -> ElectricCyan.copy(alpha = 0.45f)
+            }
         ),
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
@@ -885,14 +929,14 @@ private fun DiagnosticsReadOnlyHealthCard(
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = if (allOk) ElectricCyan else RadarAmber,
+                        tint = headerAccent,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
                         text = title,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = if (allOk) ElectricCyan else RadarAmber
+                        color = headerAccent
                     )
                 }
                 DiagnosticsStatusChip(
@@ -979,11 +1023,20 @@ fun DiagnosticsCollapsibleTraceHeader(
     isWarning: Boolean = false
 ) {
     val colors = RadarTheme.colors
+    val headerAccent = when {
+        isWarning -> RadarAmber
+        colors.isBanditMode -> colors.headerText
+        else -> ElectricCyan
+    }
     Surface(
         color = colors.cardElevated,
         border = BorderStroke(
-            width = 1.dp,
-            color = if (isWarning) RadarAmber.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f)
+            width = colors.cardBorderWidth,
+            color = when {
+                isWarning -> RadarAmber.copy(alpha = 0.65f)
+                colors.isBanditMode -> colors.outline
+                else -> ElectricCyan.copy(alpha = 0.45f)
+            }
         ),
         shape = RoundedCornerShape(12.dp),
         modifier = modifier
@@ -1009,7 +1062,7 @@ fun DiagnosticsCollapsibleTraceHeader(
                     text = title,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
-                    color = if (isWarning) RadarAmber else ElectricCyan,
+                    color = headerAccent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1025,7 +1078,7 @@ fun DiagnosticsCollapsibleTraceHeader(
             Icon(
                 imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                 contentDescription = if (expanded) "Collapse raw trace" else "Expand raw trace",
-                tint = if (isWarning) RadarAmber else ElectricCyan,
+                tint = headerAccent,
                 modifier = Modifier.size(22.dp)
             )
         }
@@ -1053,12 +1106,18 @@ fun DiagnosticsSelfModeReplayCard(
     val borderColor = when {
         replayState.activeFault != ReplayFaultMode.NONE -> RadarAmber.copy(alpha = 0.75f)
         anyReplayActive -> SignalEmerald.copy(alpha = 0.7f)
+        colors.isBanditMode -> colors.outline
         else -> ElectricCyan.copy(alpha = 0.45f)
+    }
+    val headerAccent = when {
+        anyReplayActive -> SignalEmerald
+        colors.isBanditMode -> colors.headerText
+        else -> ElectricCyan
     }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, borderColor),
+        border = BorderStroke(colors.cardBorderWidth, borderColor),
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()
@@ -1081,14 +1140,14 @@ fun DiagnosticsSelfModeReplayCard(
                     Icon(
                         imageVector = Icons.Default.DirectionsCar,
                         contentDescription = null,
-                        tint = if (anyReplayActive) SignalEmerald else ElectricCyan,
+                        tint = headerAccent,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
                         text = "SYNC 4A SELF-MODE DRIVE REPLAY",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = if (anyReplayActive) SignalEmerald else ElectricCyan
+                        color = headerAccent
                     )
                 }
                 DiagnosticsStatusChip(

@@ -9,6 +9,7 @@ import com.example.auto.TelemetryGaugeCanvasRenderer
 import com.example.state.ActiveTelemetryGauge
 import com.example.state.TelemetryGaugeState
 import com.example.state.TelemetryRenderDataHub
+import com.example.theme.RuntimeThemeResolver
 import kotlin.math.roundToInt
 
 /**
@@ -34,6 +35,7 @@ class PhoneTelemetryGaugeCanvasView @JvmOverloads constructor(
     private var state: TelemetryGaugeState = TelemetryGaugeState()
     private var useMetricUnits: Boolean = false
     private var isNightTheme: Boolean = true
+    private var lastThemeSignature: String = ""
 
     @Volatile private var frameScheduled: Boolean = false
     private val frameInvalidator = Runnable {
@@ -76,17 +78,22 @@ class PhoneTelemetryGaugeCanvasView @JvmOverloads constructor(
         useMetricUnits: Boolean,
         isNight: Boolean
     ) {
+        val nextThemeSig = RuntimeThemeResolver.current().signature
         if (nextState == state &&
             useMetricUnits == this.useMetricUnits &&
-            isNight == this.isNightTheme
+            isNight == this.isNightTheme &&
+            nextThemeSig == this.lastThemeSignature
         ) {
             return
         }
         this.state = nextState
         this.useMetricUnits = useMetricUnits
         this.isNightTheme = isNight
+        this.lastThemeSignature = nextThemeSig
         scheduleTightDirtyRedraw()
     }
+
+    internal val canvasRenderer: TelemetryGaugeCanvasRenderer get() = renderer
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -94,6 +101,7 @@ class PhoneTelemetryGaugeCanvasView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val effectiveNight = isNightTheme || RuntimeThemeResolver.current().isBanditOverride
         val nowMs = System.currentTimeMillis()
         when (state.visibleGauge) {
             ActiveTelemetryGauge.G_FORCE -> {
@@ -104,7 +112,7 @@ class PhoneTelemetryGaugeCanvasView @JvmOverloads constructor(
                     width = w,
                     height = h,
                     state = state,
-                    isNight = isNightTheme,
+                    isNight = effectiveNight,
                     nowMs = nowMs
                 )
                 val tailWindowMs = (state.cometTailSeconds * 1000f).roundToInt().toLong()
@@ -124,7 +132,7 @@ class PhoneTelemetryGaugeCanvasView @JvmOverloads constructor(
                     height = h,
                     state = state,
                     useMetricUnits = useMetricUnits,
-                    isNight = isNightTheme
+                    isNight = effectiveNight
                 )
             }
             null -> Unit

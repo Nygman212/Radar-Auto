@@ -20,6 +20,8 @@ import com.example.state.FreeDriveLocationInfo
 import com.example.state.GpsLossMuteState
 import com.example.state.RadarBand
 import com.example.state.StandaloneLockoutCue
+import com.example.theme.ResolvedRuntimeTheme
+import com.example.theme.RuntimeThemeResolver
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -177,6 +179,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastTrip: ActiveTripTelemetry = ActiveTripTelemetry()
     private var lastIsNight: Boolean = true
     private var lastStyledIsNight: Boolean? = null
+    private var lastStyledBanditMode: Boolean? = null
+    private var lastStyledThemeSig: String? = null
     private var lastMaxSpeedHigh: Boolean? = null
     private var lastDrivingMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY
     private var lastNowMs: Long = System.currentTimeMillis()
@@ -567,7 +571,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             AutoHudTextFit.applyScaledSingleLineText(freeDriveCityStateView, 11f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveAltitudeView, 11f, lowDpi)
 
-            headerTitleView.text = "SESSION"
+            headerTitleView.text = resolveSessionHeaderTitle(compact = true, runtime = RuntimeThemeResolver.current())
             AutoHudTextFit.applyScaledSingleLineText(headerTitleView, 10f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(drivingModeBadgeView, 9.5f, lowDpi)
             drivingModeBadgeView.setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
@@ -630,7 +634,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             AutoHudTextFit.applyScaledSingleLineText(freeDriveCityStateView, 13.5f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(freeDriveAltitudeView, 13.5f, lowDpi)
 
-            headerTitleView.text = "DRIVING SESSION"
+            headerTitleView.text = resolveSessionHeaderTitle(compact = false, runtime = RuntimeThemeResolver.current())
             AutoHudTextFit.applyScaledSingleLineText(headerTitleView, 11.5f, lowDpi)
             AutoHudTextFit.applyScaledSingleLineText(drivingModeBadgeView, 11f, lowDpi)
             drivingModeBadgeView.setPadding(dp(if (lowDpi) 5f else 7f), dp(2.5f), dp(if (lowDpi) 5f else 7f), dp(2.5f))
@@ -809,8 +813,32 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         )
     }
 
+    private fun resolveSessionHeaderTitle(compact: Boolean, runtime: ResolvedRuntimeTheme): String {
+        if (!runtime.isBanditOverride && runtime.isCustomOrNonDefaultActive) {
+            return runtime.sessionCardTitle
+        }
+        return if (compact) "SESSION" else "DRIVING SESSION"
+    }
+
+    private fun withAlpha(argb: Int, alpha: Int): Int {
+        return Color.argb(alpha.coerceIn(0, 255), Color.red(argb), Color.green(argb), Color.blue(argb))
+    }
+
+    private fun darkenAccentForDay(argb: Int): Int {
+        val r = Color.red(argb)
+        val g = Color.green(argb)
+        val b = Color.blue(argb)
+        val luma = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+        return if (luma > 0.55f) {
+            Color.rgb((r * 0.52f).roundToInt(), (g * 0.52f).roundToInt(), (b * 0.52f).roundToInt())
+        } else {
+            Color.rgb(r, g, b)
+        }
+    }
+
     fun refreshTheme(isNight: Boolean) {
-        if (lastIsNight == isNight) return
+        val currentSig = RuntimeThemeResolver.current().signature
+        if (lastIsNight == isNight && lastStyledThemeSig == currentSig) return
         lastIsNight = isNight
         applyThemeAndValues(
             trip = lastTrip,
@@ -856,50 +884,164 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         )
 
-        val themeChanged = lastStyledIsNight != isNight
+        val runtimeTheme = RuntimeThemeResolver.current()
+        val isBandit = runtimeTheme.isBanditOverride
+        val isCustomTheme = !isBandit && runtimeTheme.isCustomOrNonDefaultActive
+        val effectiveNight = isNight || isBandit
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(244, 9, 9, 11) // #09090B
+
+        val desiredTitle = resolveSessionHeaderTitle(compactTopBarMode, runtimeTheme)
+        if (headerTitleView.text != desiredTitle) {
+            headerTitleView.text = desiredTitle
+        }
+
+        val themeChanged = lastStyledIsNight != isNight ||
+            lastStyledBanditMode != isBandit ||
+            lastStyledThemeSig != runtimeTheme.signature
         if (themeChanged) {
             lastStyledIsNight = isNight
-            if (isNight) {
-                cardBackgroundDrawable.setColor(Color.argb(230, 11, 17, 30))
-                cardBackgroundDrawable.setStroke(dp(1.3f).coerceAtLeast(1), Color.argb(180, 0, 229, 255))
-                freeDriveBoxDrawable.setColor(Color.argb(215, 20, 32, 52))
-                freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(120, 56, 189, 248))
-                statusPillDrawable.setColor(Color.argb(200, 18, 30, 48))
-                statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(115, 0, 229, 255))
-                nowTravelingBarDrawable.setColor(Color.argb(210, 15, 25, 42))
-                nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(120, 56, 189, 248))
+            lastStyledBanditMode = isBandit
+            lastStyledThemeSig = runtimeTheme.signature
+
+            val cardRadiusPx = if (isCustomTheme) {
+                dp(runtimeTheme.cornerRadiusDp.toFloat()).toFloat()
             } else {
-                cardBackgroundDrawable.setColor(Color.argb(242, 241, 245, 249))
-                cardBackgroundDrawable.setStroke(dp(1.3f).coerceAtLeast(1), Color.argb(185, 15, 23, 42))
-                freeDriveBoxDrawable.setColor(Color.argb(235, 226, 232, 240))
-                freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(110, 3, 105, 161))
-                statusPillDrawable.setColor(Color.argb(230, 226, 232, 240))
-                statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(110, 15, 23, 42))
-                nowTravelingBarDrawable.setColor(Color.argb(235, 226, 232, 240))
-                nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(115, 3, 105, 161))
+                dp(15f).toFloat()
+            }
+            cardBackgroundDrawable.cornerRadius = cardRadiusPx
+            val customStrokePx = dp(runtimeTheme.borderWidthDp).coerceAtLeast(1)
+
+            when {
+                isBandit -> {
+                    cardBackgroundDrawable.setColor(banditGlossBlack)
+                    cardBackgroundDrawable.setStroke(dp(2.5f).coerceAtLeast(1), banditGold)
+                    freeDriveBoxDrawable.setColor(Color.argb(230, 20, 20, 23))
+                    freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(150, 212, 175, 55))
+                    statusPillDrawable.setColor(Color.argb(230, 20, 20, 23))
+                    statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(150, 212, 175, 55))
+                    nowTravelingBarDrawable.setColor(Color.argb(230, 20, 20, 23))
+                    nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(150, 212, 175, 55))
+                }
+                isCustomTheme && isNight -> {
+                    val cardBg = withAlpha(runtimeTheme.cardSurfaceArgb, 236)
+                    val innerBg = withAlpha(runtimeTheme.backgroundArgb, 224)
+                    val borderCol = withAlpha(runtimeTheme.borderArgb, 220)
+                    val accentCol = withAlpha(runtimeTheme.headerAccentArgb, 180)
+                    cardBackgroundDrawable.setColor(cardBg)
+                    cardBackgroundDrawable.setStroke(customStrokePx, borderCol)
+                    freeDriveBoxDrawable.setColor(innerBg)
+                    freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), accentCol)
+                    statusPillDrawable.setColor(innerBg)
+                    statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), accentCol)
+                    nowTravelingBarDrawable.setColor(innerBg)
+                    nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), accentCol)
+                }
+                isCustomTheme -> {
+                    // Glare-safe Day fallback: crisp light surfaces with readable theme accent/border
+                    val dayAccent = darkenAccentForDay(runtimeTheme.headerAccentArgb)
+                    cardBackgroundDrawable.setColor(Color.argb(242, 241, 245, 249))
+                    cardBackgroundDrawable.setStroke(customStrokePx, withAlpha(dayAccent, 200))
+                    freeDriveBoxDrawable.setColor(Color.argb(235, 226, 232, 240))
+                    freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), withAlpha(dayAccent, 130))
+                    statusPillDrawable.setColor(Color.argb(230, 226, 232, 240))
+                    statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), withAlpha(dayAccent, 130))
+                    nowTravelingBarDrawable.setColor(Color.argb(235, 226, 232, 240))
+                    nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), withAlpha(dayAccent, 130))
+                }
+                isNight -> {
+                    cardBackgroundDrawable.setColor(Color.argb(230, 11, 17, 30))
+                    cardBackgroundDrawable.setStroke(dp(1.3f).coerceAtLeast(1), Color.argb(180, 0, 229, 255))
+                    freeDriveBoxDrawable.setColor(Color.argb(215, 20, 32, 52))
+                    freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(120, 56, 189, 248))
+                    statusPillDrawable.setColor(Color.argb(200, 18, 30, 48))
+                    statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(115, 0, 229, 255))
+                    nowTravelingBarDrawable.setColor(Color.argb(210, 15, 25, 42))
+                    nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(120, 56, 189, 248))
+                }
+                else -> {
+                    cardBackgroundDrawable.setColor(Color.argb(242, 241, 245, 249))
+                    cardBackgroundDrawable.setStroke(dp(1.3f).coerceAtLeast(1), Color.argb(185, 15, 23, 42))
+                    freeDriveBoxDrawable.setColor(Color.argb(235, 226, 232, 240))
+                    freeDriveBoxDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(110, 3, 105, 161))
+                    statusPillDrawable.setColor(Color.argb(230, 226, 232, 240))
+                    statusPillDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(110, 15, 23, 42))
+                    nowTravelingBarDrawable.setColor(Color.argb(235, 226, 232, 240))
+                    nowTravelingBarDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(115, 3, 105, 161))
+                }
             }
 
-            freeDriveStreetView.setTextColor(if (isNight) Color.WHITE else Color.rgb(15, 23, 42))
-            freeDriveCityStateView.setTextColor(if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85))
-            freeDriveAltitudeView.setTextColor(if (isNight) Color.rgb(110, 231, 183) else Color.rgb(4, 120, 87))
-            statusSummaryPillView.setTextColor(if (isNight) Color.rgb(224, 242, 254) else Color.rgb(15, 23, 42))
-            nowTravelingBarView.setTextColor(if (isNight) Color.rgb(125, 211, 252) else Color.rgb(3, 105, 161))
+            val customHeaderAccent = if (isNight) {
+                runtimeTheme.headerAccentArgb
+            } else {
+                darkenAccentForDay(runtimeTheme.headerAccentArgb)
+            }
+
+            freeDriveStreetView.setTextColor(if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42))
+            freeDriveCityStateView.setTextColor(
+                when {
+                    isBandit -> Color.rgb(229, 216, 176)
+                    isNight -> Color.rgb(203, 213, 225)
+                    else -> Color.rgb(51, 65, 85)
+                }
+            )
+            freeDriveAltitudeView.setTextColor(if (effectiveNight) Color.rgb(110, 231, 183) else Color.rgb(4, 120, 87))
+            statusSummaryPillView.setTextColor(
+                when {
+                    isBandit -> Color.rgb(229, 216, 176)
+                    isNight -> Color.rgb(224, 242, 254)
+                    else -> Color.rgb(15, 23, 42)
+                }
+            )
+            nowTravelingBarView.setTextColor(
+                when {
+                    isBandit -> banditGold
+                    isCustomTheme -> customHeaderAccent
+                    isNight -> Color.rgb(125, 211, 252)
+                    else -> Color.rgb(3, 105, 161)
+                }
+            )
 
             headerTitleView.setTextColor(
-                if (isNight) Color.rgb(0, 229, 255) else Color.rgb(3, 105, 161)
+                when {
+                    isBandit -> banditGold
+                    isCustomTheme -> customHeaderAccent
+                    isNight -> Color.rgb(0, 229, 255)
+                    else -> Color.rgb(3, 105, 161)
+                }
             )
             distanceView.setTextColor(
-                if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85)
+                when {
+                    isBandit -> Color.rgb(229, 216, 176)
+                    isNight -> Color.rgb(203, 213, 225)
+                    else -> Color.rgb(51, 65, 85)
+                }
             )
-            val labelColor = if (isNight) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
-            val primaryValueColor = if (isNight) Color.WHITE else Color.rgb(15, 23, 42)
+            val labelColor = when {
+                isBandit -> Color.rgb(212, 175, 55)
+                isNight -> Color.rgb(148, 163, 184)
+                else -> Color.rgb(71, 85, 105)
+            }
+            val primaryValueColor = if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42)
             timeLabelView.setTextColor(labelColor)
             avgLabelView.setTextColor(labelColor)
             maxLabelView.setTextColor(labelColor)
             timeValueView.setTextColor(primaryValueColor)
-            avgValueView.setTextColor(if (isNight) Color.rgb(125, 211, 252) else Color.rgb(3, 105, 161))
+            avgValueView.setTextColor(
+                when {
+                    isBandit -> banditGold
+                    isCustomTheme -> customHeaderAccent
+                    isNight -> Color.rgb(125, 211, 252)
+                    else -> Color.rgb(3, 105, 161)
+                }
+            )
             dividerView.setBackgroundColor(
-                if (isNight) Color.argb(65, 148, 163, 184) else Color.argb(60, 15, 23, 42)
+                when {
+                    isBandit -> Color.argb(120, 212, 175, 55)
+                    isCustomTheme -> withAlpha(runtimeTheme.borderArgb, 105)
+                    isNight -> Color.argb(65, 148, 163, 184)
+                    else -> Color.argb(60, 15, 23, 42)
+                }
             )
         }
 
@@ -936,10 +1078,10 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         val isHighSpeed = trip.maxSpeedMph >= 85.0
         if (themeChanged || lastMaxSpeedHigh != isHighSpeed) {
             lastMaxSpeedHigh = isHighSpeed
-            val primaryValueColor = if (isNight) Color.WHITE else Color.rgb(15, 23, 42)
+            val primaryValueColor = if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42)
             maxValueView.setTextColor(
                 if (isHighSpeed) {
-                    if (isNight) Color.rgb(255, 128, 145) else Color.rgb(185, 28, 28)
+                    if (effectiveNight) Color.rgb(255, 128, 145) else Color.rgb(185, 28, 28)
                 } else {
                     primaryValueColor
                 }

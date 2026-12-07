@@ -80,7 +80,7 @@ fun CollapsibleSectionCard(
             .fillMaxWidth()
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.outline),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(18.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -131,7 +131,7 @@ fun CollapsibleSectionCard(
                         Text(
                             text = title,
                             style = MaterialTheme.typography.titleMedium,
-                            color = colors.textPrimary,
+                            color = colors.headerText,
                             maxLines = 2,
                             softWrap = true,
                             overflow = TextOverflow.Clip

@@ -21,6 +21,7 @@ import com.example.R
 import com.example.service.AddressDisplayFormatter
 import com.example.service.DestinationSuggestion
 import com.example.service.PlacesAutocompleteRepository
+import com.example.service.RadarForegroundService
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteEtaSummary
 import com.example.state.FavoriteSlotType
@@ -64,6 +65,8 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     private var isLoading: Boolean = false
     private var searchDebounceJob: Job? = null
     private var searchRequestSeq: Long = 0L
+    private var selectionRequestSeq: Long = 0L
+    private var activeSelectionSeq: Long = 0L
     private var initialDestPlaceId: String? = RadarAppState.activeDestination.value?.placeId
     private var latchedKeyboardRestricted: Boolean = isKeyboardRestrictedNow()
 
@@ -81,7 +84,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         RadarAppState.favoriteDestinationsLiveData.observe(this) { favs ->
             val changed = favs != favoriteDestinations
             favoriteDestinations = favs
-            if (changed && typingGuard.shouldAllowBackgroundInvalidation()) {
+            if (changed && activeSelectionSeq == 0L && typingGuard.shouldAllowBackgroundInvalidation()) {
                 invalidate()
             }
         }
@@ -89,7 +92,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         RadarAppState.favoriteEtasLiveData.observe(this) { etas ->
             val changed = etas != favoriteEtas
             favoriteEtas = etas
-            if (changed && typingGuard.shouldAllowBackgroundInvalidation()) {
+            if (changed && activeSelectionSeq == 0L && typingGuard.shouldAllowBackgroundInvalidation()) {
                 invalidate()
             }
         }
@@ -97,7 +100,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         RadarAppState.recentDestinationsLiveData.observe(this) { recents ->
             val changed = recents != recentDestinations
             recentDestinations = recents
-            if (changed && typingGuard.shouldAllowBackgroundInvalidation()) {
+            if (changed && activeSelectionSeq == 0L && typingGuard.shouldAllowBackgroundInvalidation()) {
                 invalidate()
             }
         }
@@ -121,16 +124,16 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                         RadarAppState.openRouteOverviewPreview(carContext, activeDest)
                         runCatching {
                             if (screenManager.stackSize > 1) {
-                                screenManager.pop()
+                                screenManager.popToRoot()
                             }
                         }
-                    } else if (typingGuard.shouldAllowBackgroundInvalidation()) {
+                    } else if (activeSelectionSeq == 0L && typingGuard.shouldAllowBackgroundInvalidation()) {
                         invalidate()
                     }
                 }
                 else -> {
                     // Never dismiss the stationary IME keyboard on redundant Idle voice callbacks
-                    if (prevState != state && typingGuard.shouldAllowBackgroundInvalidation()) {
+                    if (prevState != state && activeSelectionSeq == 0L && typingGuard.shouldAllowBackgroundInvalidation()) {
                         invalidate()
                     }
                 }
@@ -148,11 +151,17 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
+            if (!RadarAppState.serviceRunning.value) {
+                runCatching { RadarForegroundService.start(carContext.applicationContext) }
+            }
             RadarAppState.startVoiceRecognition()
-            CarToast.makeText(carContext, "Say 'Navigate to ...'", CarToast.LENGTH_SHORT).show()
+            CarToast.makeText(carContext, "Say 'Mute', 'Lockout', or 'Navigate to ...'", CarToast.LENGTH_SHORT).show()
         } else {
             carContext.requestPermissions(listOf(Manifest.permission.RECORD_AUDIO)) { approved, _ ->
                 if (approved.contains(Manifest.permission.RECORD_AUDIO)) {
+                    if (!RadarAppState.serviceRunning.value) {
+                        runCatching { RadarForegroundService.start(carContext.applicationContext) }
+                    }
                     RadarAppState.startVoiceRecognition()
                 } else {
                     CarToast.makeText(
@@ -492,6 +501,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     private fun handleSearchTextChanged(searchText: String) {
+        if (activeSelectionSeq != 0L) return
         currentQuery = searchText
         searchDebounceJob?.cancel()
         val reqSeq = ++searchRequestSeq
@@ -522,6 +532,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     private fun handleSearchSubmitted(searchText: String) {
+        if (activeSelectionSeq != 0L) return
         currentQuery = searchText
         searchDebounceJob?.cancel()
         val reqSeq = ++searchRequestSeq
@@ -542,7 +553,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         requestSeq: Long,
         showLoadingSpinner: Boolean = false
     ) {
-        if (requestSeq != searchRequestSeq) return
+        if (requestSeq != searchRequestSeq || activeSelectionSeq != 0L) return
         if (showLoadingSpinner) {
             isLoading = true
             invalidate()
@@ -552,7 +563,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             query = query,
             originLocation = RadarAppState.currentLocation.value
         ).onSuccess { results ->
-            if (requestSeq != searchRequestSeq) return@onSuccess
+            if (requestSeq != searchRequestSeq || activeSelectionSeq != 0L) return@onSuccess
             isLoading = false
             suggestions = results
             statusMessage = if (results.isEmpty()) {
@@ -564,7 +575,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                 invalidate()
             }
         }.onFailure { err ->
-            if (requestSeq != searchRequestSeq) return@onFailure
+            if (requestSeq != searchRequestSeq || activeSelectionSeq != 0L) return@onFailure
             isLoading = false
             suggestions = emptyList()
             statusMessage = err.localizedMessage ?: "Places lookup failed"
@@ -584,7 +595,9 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
             return
         }
         searchDebounceJob?.cancel()
-        val selectionSeq = ++searchRequestSeq
+        searchRequestSeq++
+        val selectionSeq = ++selectionRequestSeq
+        activeSelectionSeq = selectionSeq
         isLoading = true
         invalidate()
 
@@ -596,7 +609,8 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                 lat = suggestion.lat,
                 lng = suggestion.lng
             ).onSuccess { dest ->
-                if (selectionSeq != searchRequestSeq) return@onSuccess
+                if (selectionSeq != activeSelectionSeq) return@onSuccess
+                activeSelectionSeq = 0L
                 isLoading = false
                 if (suggestion.isEvChargingStation) {
                     screenManager.push(
@@ -610,7 +624,8 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
                     openRouteOverviewAndClose(dest)
                 }
             }.onFailure { err ->
-                if (selectionSeq != searchRequestSeq) return@onFailure
+                if (selectionSeq != activeSelectionSeq) return@onFailure
+                activeSelectionSeq = 0L
                 isLoading = false
                 val msg = err.localizedMessage ?: "Unable to resolve destination"
                 statusMessage = msg
@@ -637,7 +652,7 @@ class DestinationSearchScreen(carContext: CarContext) : Screen(carContext) {
         ).show()
         runCatching {
             if (screenManager.stackSize > 1) {
-                screenManager.pop()
+                screenManager.popToRoot()
             }
         }
     }

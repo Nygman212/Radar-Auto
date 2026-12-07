@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.HeadingSmoother
 import com.example.auto.MapThemeResolver
+import com.example.overlays.BanditAvatarRenderState
 import com.example.overlays.ProximityRingStyle
 import com.example.overlays.TomTomVectorLabelOverlay
 import com.example.overlays.MachEHeadlightController
@@ -77,8 +78,10 @@ import com.example.state.MysteryAnimationFrame
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
+import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.RoadAlert
 import com.example.state.RouteDestination
+import com.example.state.TelemetryRenderDataHub
 import kotlinx.coroutines.delay
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
@@ -325,6 +328,18 @@ internal fun RouteOverviewMapCanvas(
     val activeThreatUiState by RadarAppState.activeThreatUiState.collectAsStateWithLifecycle()
     val bandDashboard by RadarAppState.bandDashboardState.collectAsStateWithLifecycle()
     val liveSabreAlerts by RadarAppState.filteredSabreAlerts.collectAsStateWithLifecycle()
+    val banditModeEnabled by RadarAppState.banditModeEnabled.collectAsStateWithLifecycle()
+    val banditCarAvatarEnabled by RadarAppState.banditCarAvatarEnabled.collectAsStateWithLifecycle()
+    val banditAlertFlashesEnabled by RadarAppState.banditAlertFlashesEnabled.collectAsStateWithLifecycle()
+    val driverMode by RadarAppState.driverMode.collectAsStateWithLifecycle()
+    val cockpitThemeState by RadarAppState.cockpitThemeState.collectAsStateWithLifecycle()
+    val runtimeTheme = remember(driverMode, banditModeEnabled, cockpitThemeState) {
+        com.example.theme.RuntimeThemeResolver.resolve(
+            driverMode = driverMode,
+            banditModeEnabled = banditModeEnabled,
+            themeState = cockpitThemeState
+        )
+    }
 
     val avatarAppearance = remember(settings) { settings.toVehicleAvatarAppearance() }
     val activeMapIconScale = activeVehicleProfile.effectiveMapIconScale()
@@ -347,20 +362,52 @@ internal fun RouteOverviewMapCanvas(
             activeThreatUiState = activeThreatUiState
         )
     }
+    val telemetryGaugeState by RadarAppState.telemetryGaugeState.collectAsStateWithLifecycle()
+    val liveLongitudinalG = remember(telemetryGaugeState.currentLongitudinalG, currentLocation?.time) {
+        if (TelemetryRenderDataHub.lastGUpdateMs > 0L) {
+            TelemetryRenderDataHub.sanitizeAxisG(TelemetryRenderDataHub.liveLongG)
+        } else {
+            TelemetryRenderDataHub.sanitizeAxisG(telemetryGaugeState.currentLongitudinalG.toFloat())
+        }
+    }
+    val hasLiveReactiveAlert = remember(activeRadarAlert, activeThreatUiState, bandDashboard, liveSabreAlerts, sabreAlerts) {
+        ReactiveAvatarEffectsState.hasActiveBogeyOrSabreAlert(
+            activeRadarAlert = activeRadarAlert,
+            bandDashboard = bandDashboard,
+            sabreAlerts = if (liveSabreAlerts.isNotEmpty()) liveSabreAlerts else sabreAlerts,
+            activeThreatUiState = activeThreatUiState
+        )
+    }
     val needsLiveMysteryTicker = remember(
         avatarAppearance,
         effectiveLiveSpeedMph,
         hasLiveBogeyOrPoliceAlert,
+        hasLiveReactiveAlert,
         vehicleHeadlightsOn,
+        banditModeEnabled,
+        banditCarAvatarEnabled,
+        banditAlertFlashesEnabled,
         isMapPaused
     ) {
-        !isMapPaused && MysteryAnimationFrame.needsAnimationTicker(
-            appearance = avatarAppearance,
-            speedMph = effectiveLiveSpeedMph,
-            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
-            headlightsOn = vehicleHeadlightsOn,
-            isPreviewCard = false
-        )
+        !isMapPaused && (
+            BanditAvatarRenderState.needsAlertFlashTicker(
+                banditModeEnabled = banditModeEnabled,
+                banditCarAvatarEnabled = banditCarAvatarEnabled,
+                banditAlertFlashesEnabled = banditAlertFlashesEnabled,
+                hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+            ) || MysteryAnimationFrame.needsAnimationTicker(
+                appearance = avatarAppearance,
+                speedMph = effectiveLiveSpeedMph,
+                hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+                headlightsOn = vehicleHeadlightsOn,
+                isPreviewCard = false
+            ) || ReactiveAvatarEffectsState.needsAnimationTicker(
+                appearance = avatarAppearance,
+                speedMph = effectiveLiveSpeedMph,
+                hasLiveBogeyOrPoliceAlert = hasLiveReactiveAlert,
+                banditOverrideActive = banditModeEnabled && banditCarAvatarEnabled
+            )
+            )
     }
     var mysteryPhaseTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(needsLiveMysteryTicker) {
@@ -389,6 +436,62 @@ internal fun RouteOverviewMapCanvas(
             isPreviewCard = false
         )
     }
+    val liveBanditRenderState = remember(
+        banditModeEnabled,
+        banditCarAvatarEnabled,
+        banditAlertFlashesEnabled,
+        ambientWeather,
+        hasLiveBogeyOrPoliceAlert,
+        mysteryPhaseTick
+    ) {
+        BanditAvatarRenderState.resolve(
+            banditModeEnabled = banditModeEnabled,
+            banditCarAvatarEnabled = banditCarAvatarEnabled,
+            banditAlertFlashesEnabled = banditAlertFlashesEnabled,
+            weather = ambientWeather,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            rawPhaseTick = mysteryPhaseTick
+        )
+    }
+    val liveReactiveEffects = remember(
+        avatarAppearance,
+        effectiveLiveSpeedMph,
+        liveLongitudinalG,
+        hasLiveReactiveAlert,
+        vehicleHeadlightsOn,
+        mysteryPhaseTick,
+        liveBanditRenderState.isOverrideActive
+    ) {
+        ReactiveAvatarEffectsState.resolve(
+            appearance = avatarAppearance,
+            speedMph = effectiveLiveSpeedMph,
+            longitudinalG = liveLongitudinalG,
+            hasLiveBogeyOrPoliceAlert = hasLiveReactiveAlert,
+            headlightsOn = vehicleHeadlightsOn,
+            rawPhaseTick = mysteryPhaseTick,
+            testEffectsOverride = false,
+            banditOverrideActive = liveBanditRenderState.isOverrideActive
+        )
+    }
+
+    val needsThemeAlertFlash = remember(runtimeTheme, hasLiveBogeyOrPoliceAlert, isMapPaused) {
+        !isMapPaused && com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
+            runtimeTheme = runtimeTheme,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+        )
+    }
+    var themeAlertFlashOn by remember { mutableStateOf(false) }
+    LaunchedEffect(needsThemeAlertFlash, runtimeTheme.signature) {
+        if (!needsThemeAlertFlash) {
+            themeAlertFlashOn = false
+            return@LaunchedEffect
+        }
+        val toggleMs = com.example.theme.ThemeVehicleOverlayCompositor.alertFlashToggleIntervalMs(runtimeTheme)
+        while (true) {
+            themeAlertFlashOn = !themeAlertFlashOn
+            delay(toggleMs)
+        }
+    }
 
     LaunchedEffect(
         mapView,
@@ -401,7 +504,13 @@ internal fun RouteOverviewMapCanvas(
         convertibleTopDown,
         vehicleHeadlightsOn,
         liveMysteryFrame,
+        liveBanditRenderState,
+        liveReactiveEffects,
         deadReckoningState.isActive,
+        runtimeTheme,
+        themeAlertFlashOn,
+        ambientWeather,
+        hasLiveBogeyOrPoliceAlert,
         isMapPaused
     ) {
         if (isMapPaused) return@LaunchedEffect
@@ -415,8 +524,20 @@ internal fun RouteOverviewMapCanvas(
         val scaledPhoneAvatarDp = (
             MachEVehicleDrawable.PHONE_MAP_SIZE_DP *
                 (activeMapIconScale / com.example.state.VehicleProfile.MAP_ICON_SCALE_LARGE)
-            ).coerceIn(44f, 96f)
-        val avatarIcon = MachEVehicleDrawable.create(
+            ).coerceIn(44f, 140f)
+        val scaledPhoneAvatarPx = (scaledPhoneAvatarDp * context.resources.displayMetrics.density)
+            .roundToInt()
+            .coerceAtLeast(36)
+        val customThemeDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
+            context = context,
+            runtimeTheme = runtimeTheme,
+            pixelSizePx = scaledPhoneAvatarPx,
+            headlightsOn = vehicleHeadlightsOn,
+            weather = ambientWeather,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            alertFlashOn = themeAlertFlashOn
+        )
+        val avatarIcon = customThemeDrawable ?: MachEVehicleDrawable.create(
             context = context,
             sizeDp = scaledPhoneAvatarDp,
             headlightsOn = vehicleHeadlightsOn,
@@ -426,7 +547,9 @@ internal fun RouteOverviewMapCanvas(
             isDeadReckoning = deadReckoningState.isActive,
             appearance = avatarAppearance,
             convertibleTopDown = convertibleTopDown,
-            mysteryAnimationFrame = liveMysteryFrame
+            mysteryAnimationFrame = liveMysteryFrame,
+            banditRenderState = liveBanditRenderState,
+            reactiveEffects = liveReactiveEffects
         )
         val marker = carMarker ?: Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -525,6 +648,12 @@ internal fun RouteOverviewMapCanvas(
 
     // Render layered routes (muted alternatives underneath, bold cyan + traffic active route on top),
     // Start/Destination pins, and tappable time-delta callout pills
+    val activeRouteColorArgb = if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+        runtimeTheme.routeColorArgb
+    } else {
+        AndroidColor.rgb(0, 229, 255)
+    }
+
     LaunchedEffect(
         mapView,
         routeAlternatives,
@@ -532,6 +661,7 @@ internal fun RouteOverviewMapCanvas(
         routePoints,
         activeDestination?.placeId,
         useDarkMap,
+        activeRouteColorArgb,
         isMapPaused
     ) {
         if (isMapPaused) return@LaunchedEffect
@@ -627,7 +757,7 @@ internal fun RouteOverviewMapCanvas(
             val activePrimary = Polyline(mapView).apply {
                 setPoints(activeGeoPts)
                 outlinePaint.apply {
-                    color = AndroidColor.rgb(0, 229, 255) // Bold Electric Cyan
+                    color = activeRouteColorArgb
                     strokeWidth = 7.2f * density
                     strokeCap = Paint.Cap.ROUND
                     strokeJoin = Paint.Join.ROUND

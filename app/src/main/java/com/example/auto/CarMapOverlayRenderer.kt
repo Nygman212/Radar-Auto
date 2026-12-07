@@ -59,11 +59,12 @@ import kotlin.math.sqrt
 class CarMapOverlayRenderer {
 
     private val breadcrumbPolylines = mutableListOf<Polyline>()
+    private var liveBreadcrumbTailCasingPolyline: Polyline? = null
     private var liveBreadcrumbTailPolyline: Polyline? = null
     private var deadReckoningPreviewPolyline: Polyline? = null
     private val routePolylines = mutableListOf<Polyline>()
     private val readOnlyRouteOverlays: List<Overlay> = Collections.unmodifiableList(routePolylines)
-    private val breadcrumbOverlayScratch = ArrayList<Overlay>(16)
+    private val breadcrumbOverlayScratch = ArrayList<Overlay>(32)
     private val cameraMarkers = mutableListOf<Marker>()
     private val aircraftMarkers = mutableListOf<Marker>()
     private var lastBreadcrumbSig: Int? = null
@@ -78,23 +79,25 @@ class CarMapOverlayRenderer {
     private val scratchRect = RectF()
     private val scratchMatrix = Matrix()
 
-    private val liveTailStartGeo = GeoPoint(0.0, 0.0)
-    private val liveTailEndGeo = GeoPoint(0.0, 0.0)
-    private val liveTailPointsScratch = ArrayList<GeoPoint>(2).apply {
-        add(liveTailStartGeo)
-        add(liveTailEndGeo)
+    // Bounded multi-vertex live trail scratch state (zero per-tick heap allocations)
+    private val liveTailHistoryLats = DoubleArray(MAX_LIVE_TAIL_VERTICES)
+    private val liveTailHistoryLngs = DoubleArray(MAX_LIVE_TAIL_VERTICES)
+    private val liveTailHistoryHeadings = FloatArray(MAX_LIVE_TAIL_VERTICES) { Float.NaN }
+    private var liveTailHistoryCount: Int = 0
+    private val liveTailGeoPool = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES + 2).apply {
+        repeat(MAX_LIVE_TAIL_VERTICES + 2) { add(GeoPoint(0.0, 0.0)) }
     }
-    private var lastLiveTailAnchorLat: Double = Double.NaN
-    private var lastLiveTailAnchorLng: Double = Double.NaN
-    private var lastLiveTailAvatarLat: Double = Double.NaN
-    private var lastLiveTailAvatarLng: Double = Double.NaN
+    private val liveTailPointsScratch = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES + 2)
+    private var lastLiveTailHash: Int = Int.MIN_VALUE
     private var lastLiveTailTier: Int = -1
     private var lastLiveTailDensity: Float = Float.NaN
+    private var lastLiveTailSatellite: Boolean = false
 
     // Resolved live-tail scratch outputs (avoids Pair/LatLngPoint/LiveBreadcrumbTail heap churn)
     private var scratchLiveTailAnchorLat: Double = 0.0
     private var scratchLiveTailAnchorLng: Double = 0.0
     private var scratchLiveTailTier: Int = 1
+    private var scratchLiveTailAnchorFromSegment: Boolean = false
 
     private val deadReckoningGeoPool = ArrayList<GeoPoint>(64)
     private val deadReckoningGeoScratch = ArrayList<GeoPoint>(64)
@@ -116,9 +119,80 @@ class CarMapOverlayRenderer {
     fun breadcrumbOverlayList(): List<Overlay> {
         breadcrumbOverlayScratch.clear()
         breadcrumbOverlayScratch.addAll(breadcrumbPolylines)
+        liveBreadcrumbTailCasingPolyline?.let { breadcrumbOverlayScratch.add(it) }
         liveBreadcrumbTailPolyline?.let { breadcrumbOverlayScratch.add(it) }
         deadReckoningPreviewPolyline?.let { breadcrumbOverlayScratch.add(it) }
         return breadcrumbOverlayScratch
+    }
+
+    /**
+     * Records a live smoothed vehicle position into the bounded multi-vertex live trail buffer
+     * (up to [MAX_LIVE_TAIL_VERTICES] = 32 vertices) without heap allocations:
+     * - Appends a vertex whenever the vehicle travels `>= 10m` OR heading changes `>= 15°` (after `>= 4m`).
+     * - Resets and re-anchors cleanly on dead-reckoning or teleport jumps `> CHAIN_CONNECT_MAX_METERS (150m)`.
+     */
+    fun recordLiveTailSample(
+        lat: Double,
+        lng: Double,
+        headingDeg: Float?,
+        isDeadReckoningActive: Boolean = false
+    ) {
+        if (isDeadReckoningActive || !lat.isFinite() || !lng.isFinite()) {
+            clearLiveTailHistory()
+            return
+        }
+        val cleanHeading = headingDeg?.takeIf { it.isFinite() } ?: Float.NaN
+        if (liveTailHistoryCount == 0) {
+            liveTailHistoryLats[0] = lat
+            liveTailHistoryLngs[0] = lng
+            liveTailHistoryHeadings[0] = cleanHeading
+            liveTailHistoryCount = 1
+            return
+        }
+        val lastIdx = liveTailHistoryCount - 1
+        val prevLat = liveTailHistoryLats[lastIdx]
+        val prevLng = liveTailHistoryLngs[lastIdx]
+        val movedMeters = haversineMeters(prevLat, prevLng, lat, lng)
+        if (!movedMeters.isFinite() || movedMeters > CHAIN_CONNECT_MAX_METERS) {
+            liveTailHistoryLats[0] = lat
+            liveTailHistoryLngs[0] = lng
+            liveTailHistoryHeadings[0] = cleanHeading
+            liveTailHistoryCount = 1
+            return
+        }
+        val effectiveHeading = if (!cleanHeading.isNaN()) {
+            cleanHeading
+        } else if (movedMeters >= LIVE_TAIL_TURN_MIN_DIST_METERS) {
+            bearingDegrees(prevLat, prevLng, lat, lng).toFloat()
+        } else {
+            Float.NaN
+        }
+        val prevHeading = liveTailHistoryHeadings[lastIdx]
+        if (prevHeading.isNaN() && !effectiveHeading.isNaN() && movedMeters >= LIVE_TAIL_TURN_MIN_DIST_METERS) {
+            liveTailHistoryHeadings[lastIdx] = effectiveHeading
+        }
+        val headingTurned = !prevHeading.isNaN() && !effectiveHeading.isNaN() &&
+            kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, effectiveHeading)) >= LIVE_TAIL_TURN_HEADING_DELTA_DEG
+        val shouldAppend = movedMeters >= LIVE_TAIL_MIN_STEP_METERS ||
+            (movedMeters >= LIVE_TAIL_TURN_MIN_DIST_METERS && headingTurned)
+        if (!shouldAppend) return
+
+        if (liveTailHistoryCount >= MAX_LIVE_TAIL_VERTICES) {
+            System.arraycopy(liveTailHistoryLats, 1, liveTailHistoryLats, 0, MAX_LIVE_TAIL_VERTICES - 1)
+            System.arraycopy(liveTailHistoryLngs, 1, liveTailHistoryLngs, 0, MAX_LIVE_TAIL_VERTICES - 1)
+            System.arraycopy(liveTailHistoryHeadings, 1, liveTailHistoryHeadings, 0, MAX_LIVE_TAIL_VERTICES - 1)
+            liveTailHistoryCount = MAX_LIVE_TAIL_VERTICES - 1
+        }
+        val writeIdx = liveTailHistoryCount
+        liveTailHistoryLats[writeIdx] = lat
+        liveTailHistoryLngs[writeIdx] = lng
+        liveTailHistoryHeadings[writeIdx] = effectiveHeading
+        liveTailHistoryCount = writeIdx + 1
+    }
+
+    fun clearLiveTailHistory() {
+        liveTailHistoryCount = 0
+        lastLiveTailHash = Int.MIN_VALUE
     }
 
     private fun acquireDeadReckoningDashEffect(density: Float): DashPathEffect {
@@ -152,9 +226,15 @@ class CarMapOverlayRenderer {
         segments: List<RenderedBreadcrumbSegment>,
         density: Float = 1.5f,
         activeRoutePoints: List<LatLngPoint> = emptyList(),
-        activeSessionStartedAtMs: Long = System.currentTimeMillis() - RouteBreadcrumbRepository.ARCHIVED_SESSION_CUTOFF_AGE_MS
+        activeSessionStartedAtMs: Long = System.currentTimeMillis() - RouteBreadcrumbRepository.ARCHIVED_SESSION_CUTOFF_AGE_MS,
+        isSatelliteOrHybrid: Boolean = false
     ): Boolean {
-        val nextSig = computeBreadcrumbsSignature(showBreadcrumbs, segments, activeRoutePoints)
+        val nextSig = computeBreadcrumbsSignature(
+            showBreadcrumbs = showBreadcrumbs,
+            segments = segments,
+            activeRoutePoints = activeRoutePoints,
+            isSatelliteOrHybrid = isSatelliteOrHybrid
+        )
         if (lastBreadcrumbSig == nextSig) return false
         lastBreadcrumbSig = nextSig
 
@@ -163,11 +243,7 @@ class CarMapOverlayRenderer {
             breadcrumbPolylines.clear()
         }
         if (!showBreadcrumbs) {
-            liveBreadcrumbTailPolyline?.let { tail ->
-                map.overlays.remove(tail)
-                liveBreadcrumbTailPolyline = null
-                lastLiveTailTier = -1
-            }
+            removeLiveTailOverlays(map)
         }
 
         if (showBreadcrumbs && segments.isNotEmpty()) {
@@ -189,18 +265,40 @@ class CarMapOverlayRenderer {
                 ov is Polygon || ov in routePolylines
             }.takeIf { it >= minInsertIndex }
             val insertIndex = beforeGeofencesOrRoutes ?: map.overlays.size.coerceAtLeast(minInsertIndex)
-            var cursor = insertIndex
+            val casingColorArgb = breadcrumbCasingColor(isSatelliteOrHybrid)
+            val chainGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
             for (cIdx in 0 until chains.size) {
                 val chain = chains[cIdx]
-                val colorArgb = breadcrumbColorForTier(chain.tier)
-                val widthDp = breadcrumbWidthDpForTier(chain.tier)
                 val geoPoints = ArrayList<GeoPoint>(chain.points.size)
                 for (pIdx in 0 until chain.points.size) {
                     val pt = chain.points[pIdx]
                     geoPoints.add(GeoPoint(pt.lat, pt.lng))
                 }
+                chainGeoLists.add(geoPoints)
+            }
+            var cursor = insertIndex
+            // Render all dark outer contrast casings first, then inner trail strokes above them so
+            // intersecting breadcrumb chains blend cleanly without casing bars slicing across cores.
+            for (cIdx in 0 until chains.size) {
+                val chain = chains[cIdx]
+                val casingWidthDp = breadcrumbCasingWidthDpForTier(chain.tier, isSatelliteOrHybrid)
+                val casingPoly = Polyline(map).apply {
+                    setPoints(chainGeoLists[cIdx])
+                    outlinePaint.color = casingColorArgb
+                    outlinePaint.strokeWidth = casingWidthDp * density
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                breadcrumbPolylines.add(casingPoly)
+                map.overlays.add(cursor.coerceIn(minInsertIndex, map.overlays.size), casingPoly)
+                cursor++
+            }
+            for (cIdx in 0 until chains.size) {
+                val chain = chains[cIdx]
+                val colorArgb = breadcrumbColorForTier(chain.tier, isSatelliteOrHybrid)
+                val widthDp = breadcrumbWidthDpForTier(chain.tier, isSatelliteOrHybrid)
                 val poly = Polyline(map).apply {
-                    setPoints(geoPoints)
+                    setPoints(chainGeoLists[cIdx])
                     outlinePaint.color = colorArgb
                     outlinePaint.strokeWidth = widthDp * density
                     outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -214,10 +312,27 @@ class CarMapOverlayRenderer {
         return true
     }
 
+    private fun removeLiveTailOverlays(map: MapView): Boolean {
+        var removed = false
+        liveBreadcrumbTailCasingPolyline?.let { casing ->
+            map.overlays.remove(casing)
+            liveBreadcrumbTailCasingPolyline = null
+            removed = true
+        }
+        liveBreadcrumbTailPolyline?.let { tail ->
+            map.overlays.remove(tail)
+            liveBreadcrumbTailPolyline = null
+            removed = true
+        }
+        lastLiveTailTier = -1
+        lastLiveTailHash = Int.MIN_VALUE
+        return removed
+    }
+
     /**
-     * Anchors the leading vertex of the active breadcrumb trail directly to [liveAvatarPoint]
-     * in-place without rebuilding historical 7-day polylines, eliminating any trailing gap
-     * between the last persisted breadcrumb vertex and the live interpolated vehicle marker.
+     * Anchors the leading multi-vertex live breadcrumb trail directly to [liveAvatarPoint]
+     * in-place without rebuilding historical 7-day polylines, hugging turns accurately via the
+     * bounded 32-vertex scratch history and trimming vertices as persisted segments catch up.
      * Suppressed while tunnel dead-reckoning is active so unverified coordinates never extend
      * the persistent breadcrumb trail.
      */
@@ -229,7 +344,8 @@ class CarMapOverlayRenderer {
         density: Float = 1.5f,
         activeRoutePoints: List<LatLngPoint> = emptyList(),
         sessionAnchorPoint: LatLngPoint? = null,
-        isDeadReckoningActive: Boolean = false
+        isDeadReckoningActive: Boolean = false,
+        isSatelliteOrHybrid: Boolean = false
     ): Boolean {
         val hasTail = if (showBreadcrumbs && !isDeadReckoningActive && liveAvatarPoint != null) {
             resolveLiveTailIntoScratch(
@@ -239,15 +355,14 @@ class CarMapOverlayRenderer {
                 sessionAnchorPoint = sessionAnchorPoint
             )
         } else {
+            if (isDeadReckoningActive || !showBreadcrumbs) {
+                clearLiveTailHistory()
+            }
             false
         }
 
         if (!hasTail || liveAvatarPoint == null) {
-            lastLiveTailTier = -1
-            val existing = liveBreadcrumbTailPolyline ?: return false
-            map.overlays.remove(existing)
-            liveBreadcrumbTailPolyline = null
-            return true
+            return removeLiveTailOverlays(map)
         }
 
         val anchorLat = scratchLiveTailAnchorLat
@@ -255,44 +370,86 @@ class CarMapOverlayRenderer {
         val avatarLat = liveAvatarPoint.lat
         val avatarLng = liveAvatarPoint.lng
         val tier = scratchLiveTailTier
-        val existing = liveBreadcrumbTailPolyline
 
-        if (existing != null &&
+        if (scratchLiveTailAnchorFromSegment && liveTailHistoryCount > 0) {
+            trimConsumedLiveTailHistory(anchorLat, anchorLng, avatarLat, avatarLng)
+        }
+
+        val pointCount = populateMultiVertexLiveTailScratch(
+            anchorLat = anchorLat,
+            anchorLng = anchorLng,
+            avatarLat = avatarLat,
+            avatarLng = avatarLng
+        )
+        if (pointCount < 2) {
+            return removeLiveTailOverlays(map)
+        }
+
+        var nextHash = tier
+        nextHash = 31 * nextHash + (density * 100f).roundToInt()
+        nextHash = 31 * nextHash + if (isSatelliteOrHybrid) 1 else 0
+        nextHash = 31 * nextHash + pointCount
+        for (i in 0 until pointCount) {
+            val pt = liveTailPointsScratch[i]
+            nextHash = 31 * nextHash + (pt.latitude * 1_000_000.0).roundToInt()
+            nextHash = 31 * nextHash + (pt.longitude * 1_000_000.0).roundToInt()
+        }
+
+        val existingCore = liveBreadcrumbTailPolyline
+        val existingCasing = liveBreadcrumbTailCasingPolyline
+        if (existingCore != null &&
+            existingCasing != null &&
+            lastLiveTailHash == nextHash &&
             lastLiveTailTier == tier &&
             lastLiveTailDensity == density &&
-            lastLiveTailAnchorLat == anchorLat &&
-            lastLiveTailAnchorLng == anchorLng &&
-            lastLiveTailAvatarLat == avatarLat &&
-            lastLiveTailAvatarLng == avatarLng &&
-            map.overlays.contains(existing)
+            lastLiveTailSatellite == isSatelliteOrHybrid &&
+            map.overlays.contains(existingCasing) &&
+            map.overlays.contains(existingCore)
         ) {
             return false
         }
 
+        lastLiveTailHash = nextHash
         lastLiveTailTier = tier
         lastLiveTailDensity = density
-        lastLiveTailAnchorLat = anchorLat
-        lastLiveTailAnchorLng = anchorLng
-        lastLiveTailAvatarLat = avatarLat
-        lastLiveTailAvatarLng = avatarLng
+        lastLiveTailSatellite = isSatelliteOrHybrid
 
-        val colorArgb = breadcrumbColorForTier(tier)
-        val widthDp = breadcrumbWidthDpForTier(tier)
-        liveTailStartGeo.setCoords(anchorLat, anchorLng)
-        liveTailEndGeo.setCoords(avatarLat, avatarLng)
+        val casingColorArgb = breadcrumbCasingColor(isSatelliteOrHybrid)
+        val casingWidthPx = breadcrumbCasingWidthDpForTier(tier, isSatelliteOrHybrid) * density
+        val colorArgb = breadcrumbColorForTier(tier, isSatelliteOrHybrid)
+        val widthPx = breadcrumbWidthDpForTier(tier, isSatelliteOrHybrid) * density
 
-        if (existing != null) {
-            existing.setPoints(liveTailPointsScratch)
-            existing.outlinePaint.color = colorArgb
-            existing.outlinePaint.strokeWidth = widthDp * density
-            if (!map.overlays.contains(existing)) {
-                insertLiveTailOverlay(map, existing)
+        if (existingCasing != null) {
+            existingCasing.setPoints(liveTailPointsScratch)
+            existingCasing.outlinePaint.color = casingColorArgb
+            existingCasing.outlinePaint.strokeWidth = casingWidthPx
+            if (!map.overlays.contains(existingCasing)) {
+                insertLiveTailOverlay(map, existingCasing)
+            }
+        } else {
+            val casingPoly = Polyline(map).apply {
+                setPoints(liveTailPointsScratch)
+                outlinePaint.color = casingColorArgb
+                outlinePaint.strokeWidth = casingWidthPx
+                outlinePaint.strokeCap = Paint.Cap.ROUND
+                outlinePaint.strokeJoin = Paint.Join.ROUND
+            }
+            liveBreadcrumbTailCasingPolyline = casingPoly
+            insertLiveTailOverlay(map, casingPoly)
+        }
+
+        if (existingCore != null) {
+            existingCore.setPoints(liveTailPointsScratch)
+            existingCore.outlinePaint.color = colorArgb
+            existingCore.outlinePaint.strokeWidth = widthPx
+            if (!map.overlays.contains(existingCore)) {
+                insertLiveTailOverlay(map, existingCore)
             }
         } else {
             val poly = Polyline(map).apply {
                 setPoints(liveTailPointsScratch)
                 outlinePaint.color = colorArgb
-                outlinePaint.strokeWidth = widthDp * density
+                outlinePaint.strokeWidth = widthPx
                 outlinePaint.strokeCap = Paint.Cap.ROUND
                 outlinePaint.strokeJoin = Paint.Join.ROUND
             }
@@ -300,6 +457,117 @@ class CarMapOverlayRenderer {
             insertLiveTailOverlay(map, poly)
         }
         return true
+    }
+
+    /**
+     * Trims consumed leading vertices from [liveTailHistoryLats]/[liveTailHistoryLngs] as
+     * persisted Room segments advance past them, preserving all upcoming corner vertices between
+     * the persisted anchor and the live vehicle position.
+     */
+    private fun trimConsumedLiveTailHistory(
+        anchorLat: Double,
+        anchorLng: Double,
+        avatarLat: Double,
+        avatarLng: Double
+    ) {
+        val count = liveTailHistoryCount
+        if (count <= 0) return
+
+        // Project anchor onto each segment v[i] -> v[i+1] (where v[count] = avatar) in flat-earth meters.
+        val metersPerDegLat = 111_320.0
+        val metersPerDegLng = (111_320.0 * cos(Math.toRadians(anchorLat))).coerceAtLeast(1.0)
+        var bestSegIdx = -1
+        var bestSegDistMeters = Double.MAX_VALUE
+        var bestSegT = 0.0
+
+        for (i in 0 until count) {
+            val ax = (liveTailHistoryLngs[i] - anchorLng) * metersPerDegLng
+            val ay = (liveTailHistoryLats[i] - anchorLat) * metersPerDegLat
+            val nextLat = if (i + 1 < count) liveTailHistoryLats[i + 1] else avatarLat
+            val nextLng = if (i + 1 < count) liveTailHistoryLngs[i + 1] else avatarLng
+            val bx = (nextLng - anchorLng) * metersPerDegLng
+            val by = (nextLat - anchorLat) * metersPerDegLat
+            val abx = bx - ax
+            val aby = by - ay
+            val abLenSq = abx * abx + aby * aby
+            val t = if (abLenSq > 1e-6) {
+                ((-ax * abx - ay * aby) / abLenSq).coerceIn(0.0, 1.0)
+            } else {
+                0.0
+            }
+            val projX = ax + abx * t
+            val projY = ay + aby * t
+            val dist = sqrt(projX * projX + projY * projY)
+            if (dist < bestSegDistMeters) {
+                bestSegDistMeters = dist
+                bestSegIdx = i
+                bestSegT = t
+            }
+        }
+
+        if (bestSegIdx >= 0 && bestSegDistMeters <= LIVE_TAIL_TRIM_SNAP_METERS) {
+            val dropCount = if (bestSegT >= 0.92 && bestSegIdx + 1 < count) {
+                bestSegIdx + 2
+            } else {
+                bestSegIdx + 1
+            }.coerceAtMost(count)
+            if (dropCount > 0) {
+                val remaining = count - dropCount
+                if (remaining > 0) {
+                    System.arraycopy(liveTailHistoryLats, dropCount, liveTailHistoryLats, 0, remaining)
+                    System.arraycopy(liveTailHistoryLngs, dropCount, liveTailHistoryLngs, 0, remaining)
+                    System.arraycopy(liveTailHistoryHeadings, dropCount, liveTailHistoryHeadings, 0, remaining)
+                }
+                liveTailHistoryCount = remaining
+            }
+        }
+    }
+
+    private fun populateMultiVertexLiveTailScratch(
+        anchorLat: Double,
+        anchorLng: Double,
+        avatarLat: Double,
+        avatarLng: Double
+    ): Int {
+        liveTailPointsScratch.clear()
+        var poolIdx = 0
+
+        fun emitVertex(lat: Double, lng: Double) {
+            if (poolIdx >= liveTailGeoPool.size) {
+                liveTailGeoPool.add(GeoPoint(lat, lng))
+            }
+            val geo = liveTailGeoPool[poolIdx++]
+            geo.setCoords(lat, lng)
+            liveTailPointsScratch.add(geo)
+        }
+
+        emitVertex(anchorLat, anchorLng)
+        var lastEmittedLat = anchorLat
+        var lastEmittedLng = anchorLng
+
+        val maxIntermediate = MAX_LIVE_TAIL_VERTICES - 2
+        val startIdx = (liveTailHistoryCount - maxIntermediate).coerceAtLeast(0)
+        for (i in startIdx until liveTailHistoryCount) {
+            val vLat = liveTailHistoryLats[i]
+            val vLng = liveTailHistoryLngs[i]
+            val distFromPrev = haversineMeters(lastEmittedLat, lastEmittedLng, vLat, vLng)
+            if (!distFromPrev.isFinite() || distFromPrev < 1.5 || distFromPrev > CHAIN_CONNECT_MAX_METERS) {
+                continue
+            }
+            val distToAvatar = haversineMeters(vLat, vLng, avatarLat, avatarLng)
+            if (!distToAvatar.isFinite() || distToAvatar < 1.5 || distToAvatar > CHAIN_CONNECT_MAX_METERS) {
+                continue
+            }
+            emitVertex(vLat, vLng)
+            lastEmittedLat = vLat
+            lastEmittedLng = vLng
+        }
+
+        val finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
+        if (finalGap.isFinite() && finalGap >= 0.5) {
+            emitVertex(avatarLat, avatarLng)
+        }
+        return liveTailPointsScratch.size
     }
 
     private fun resolveLiveTailIntoScratch(
@@ -369,6 +637,7 @@ class CarMapOverlayRenderer {
             scratchLiveTailAnchorLat = bestAnchorLat
             scratchLiveTailAnchorLng = bestAnchorLng
             scratchLiveTailTier = bestTier
+            scratchLiveTailAnchorFromSegment = true
             return true
         }
 
@@ -383,6 +652,20 @@ class CarMapOverlayRenderer {
                 scratchLiveTailAnchorLat = sessionAnchorPoint.lat
                 scratchLiveTailAnchorLng = sessionAnchorPoint.lng
                 scratchLiveTailTier = 1
+                scratchLiveTailAnchorFromSegment = false
+                return true
+            }
+        }
+
+        if (liveTailHistoryCount > 0) {
+            val oldestLat = liveTailHistoryLats[0]
+            val oldestLng = liveTailHistoryLngs[0]
+            val oldestDist = haversineMeters(avatarLat, avatarLng, oldestLat, oldestLng)
+            if (oldestDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
+                scratchLiveTailAnchorLat = oldestLat
+                scratchLiveTailAnchorLng = oldestLng
+                scratchLiveTailTier = 1
+                scratchLiveTailAnchorFromSegment = false
                 return true
             }
         }
@@ -462,13 +745,20 @@ class CarMapOverlayRenderer {
         val minInsertIndex = (map.overlays.indexOfLast {
             it is TomTomVectorLabelOverlay || it is TilesOverlay || it is HeatmapOsmdroidOverlay
         } + 1).coerceIn(0, map.overlays.size)
+        val afterTailCasing = if (poly === liveBreadcrumbTailPolyline) {
+            liveBreadcrumbTailCasingPolyline?.let { casing ->
+                map.overlays.indexOf(casing).takeIf { it >= 0 }?.plus(1)
+            }
+        } else {
+            null
+        }
         val afterBreadcrumbs = breadcrumbPolylines.lastOrNull()?.let { lastCrumb ->
             map.overlays.indexOf(lastCrumb).takeIf { it >= 0 }?.plus(1)
         }
         val beforeGeofencesOrRoutes = map.overlays.indexOfFirst { ov ->
             ov is Polygon || ov in routePolylines
         }.takeIf { it >= minInsertIndex }
-        val targetIndex = (afterBreadcrumbs ?: beforeGeofencesOrRoutes ?: map.overlays.size)
+        val targetIndex = (afterTailCasing ?: afterBreadcrumbs ?: beforeGeofencesOrRoutes ?: map.overlays.size)
             .coerceIn(minInsertIndex, map.overlays.size)
         map.overlays.add(targetIndex, poly)
     }
@@ -478,7 +768,8 @@ class CarMapOverlayRenderer {
         routePoints: List<LatLngPoint>,
         threatSegments: List<ThreatRouteSegment>
     ): Boolean {
-        val nextSig = computeRouteSignature(routePoints, threatSegments)
+        val activeRouteColorArgb = resolveActiveRouteColorArgb()
+        val nextSig = computeRouteSignature(routePoints, threatSegments, activeRouteColorArgb)
         if (lastRouteSig == nextSig) return false
         lastRouteSig = nextSig
 
@@ -524,7 +815,7 @@ class CarMapOverlayRenderer {
                         routePolylines.add(segCasing)
                         map.overlays.add(segCasing)
                     }
-                    val colorArgb = colorForRiskTier(seg.riskTier)
+                    val colorArgb = colorForRiskTier(seg.riskTier, activeRouteColorArgb)
                     val poly = Polyline(map).apply {
                         setPoints(segGeoPoints)
                         outlinePaint.color = colorArgb
@@ -548,7 +839,7 @@ class CarMapOverlayRenderer {
             }
             val innerPoly = Polyline(map).apply {
                 setPoints(geoPoints)
-                outlinePaint.color = ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
+                outlinePaint.color = activeRouteColorArgb
                 outlinePaint.strokeWidth = ACTIVE_ROUTE_INNER_WIDTH_PX
                 outlinePaint.strokeCap = Paint.Cap.ROUND
                 outlinePaint.strokeJoin = Paint.Join.ROUND
@@ -800,6 +1091,7 @@ class CarMapOverlayRenderer {
 
     fun reset() {
         breadcrumbPolylines.clear()
+        liveBreadcrumbTailCasingPolyline = null
         liveBreadcrumbTailPolyline = null
         deadReckoningPreviewPolyline = null
         routePolylines.clear()
@@ -817,12 +1109,13 @@ class CarMapOverlayRenderer {
         cachedDeadReckoningDashEffect = null
         cachedDeadReckoningDashDensity = Float.NaN
         visibleCamerasScratch.clear()
+        liveTailHistoryCount = 0
+        liveTailPointsScratch.clear()
+        lastLiveTailHash = Int.MIN_VALUE
         lastLiveTailTier = -1
         lastLiveTailDensity = Float.NaN
-        lastLiveTailAnchorLat = Double.NaN
-        lastLiveTailAnchorLng = Double.NaN
-        lastLiveTailAvatarLat = Double.NaN
-        lastLiveTailAvatarLng = Double.NaN
+        lastLiveTailSatellite = false
+        scratchLiveTailAnchorFromSegment = false
         lastBreadcrumbSig = null
         lastDeadReckoningSig = null
         lastRouteSig = null
@@ -851,6 +1144,19 @@ class CarMapOverlayRenderer {
         const val CHAIN_CONNECT_MAX_METERS: Double = 150.0
         private const val CHAIN_SNAP_DEDUPE_METERS: Double = 3.0
         private const val CHAIN_GRID_CELL_DEG = 0.00145 // ~160m latitude bucket for <=150m bridging
+
+        const val MAX_LIVE_TAIL_VERTICES: Int = 32
+        const val LIVE_TAIL_MIN_STEP_METERS: Double = 10.0
+        const val LIVE_TAIL_TURN_MIN_DIST_METERS: Double = 4.0
+        const val LIVE_TAIL_TURN_HEADING_DELTA_DEG: Float = 15.0f
+        private const val LIVE_TAIL_TRIM_SNAP_METERS: Double = 30.0
+
+        /** Dark outer contrast casing behind 7-day breadcrumbs: subtle on standard tiles, crisp on Satellite/Hybrid. */
+        val BREADCRUMB_STANDARD_CASING_COLOR_ARGB: Int = Color.argb(115, 15, 23, 42)   // #0F172A @ ~45%
+        val BREADCRUMB_SATELLITE_CASING_COLOR_ARGB: Int = Color.argb(192, 15, 23, 42)  // #0F172A @ ~75%
+        const val BREADCRUMB_STANDARD_CASING_EXTRA_DP: Float = 1.5f
+        const val BREADCRUMB_SATELLITE_CASING_EXTRA_DP: Float = 2.2f
+        const val BREADCRUMB_SATELLITE_WIDTH_BOOST_DP: Float = 0.7f
 
         /** Hollow 1dp, ~25% alpha (64/255) dashed neutral slate geofence / proximity ring styling (zero fill). */
         const val GEOFENCE_RING_STROKE_WIDTH_DP: Float = ProximityRingStyle.RING_STROKE_WIDTH_DP // 1f
@@ -1009,6 +1315,19 @@ class CarMapOverlayRenderer {
             return 2.0 * 6_371_000.0 * atan2(sqrt(h), sqrt((1.0 - h).coerceAtLeast(0.0)))
         }
 
+        private fun bearingDegrees(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+            val phi1 = Math.toRadians(lat1)
+            val phi2 = Math.toRadians(lat2)
+            val dLambda = Math.toRadians(lng2 - lng1)
+            val y = sin(dLambda) * cos(phi2)
+            val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLambda)
+            val deg = Math.toDegrees(atan2(y, x))
+            return ((deg % 360.0) + 360.0) % 360.0
+        }
+
+        private fun shortestHeadingDeltaDeg(fromDeg: Float, toDeg: Float): Float =
+            ((toDeg - fromDeg + 540f) % 360f) - 180f
+
         private fun setHeatmapOverlayAlpha(overlay: HeatmapOsmdroidOverlay?, alpha: Int) {
             if (overlay == null) return
             val clamped = alpha.coerceIn(64, 255)
@@ -1082,31 +1401,66 @@ class CarMapOverlayRenderer {
             else -> 1
         }
 
-        fun breadcrumbColorForTier(tripCount: Int): Int = when {
-            tripCount >= 4 -> Color.argb(164, 198, 148, 76)
-            tripCount == 3 -> Color.argb(148, 110, 174, 178)
-            tripCount == 2 -> Color.argb(132, 96, 158, 194)
-            else -> Color.argb(115, 100, 149, 188)
+        fun breadcrumbColorForTier(
+            tripCount: Int,
+            isSatelliteOrHybrid: Boolean = false
+        ): Int = if (isSatelliteOrHybrid) {
+            when {
+                tripCount >= 4 -> Color.argb(235, 214, 162, 86)  // ~92% warm amber
+                tripCount == 3 -> Color.argb(224, 122, 190, 194) // ~88% seafoam-slate
+                tripCount == 2 -> Color.argb(214, 108, 172, 210) // ~84% slate-teal
+                else -> Color.argb(204, 100, 149, 188)           // ~80% slate-blue (#6495BC)
+            }
+        } else {
+            when {
+                tripCount >= 4 -> Color.argb(164, 198, 148, 76)
+                tripCount == 3 -> Color.argb(148, 110, 174, 178)
+                tripCount == 2 -> Color.argb(132, 96, 158, 194)
+                else -> Color.argb(115, 100, 149, 188)
+            }
         }
 
-        fun breadcrumbWidthDpForTier(tripCount: Int): Float = when {
-            tripCount >= 4 -> 4.1f
-            tripCount == 3 -> 3.3f
-            tripCount == 2 -> 2.6f
-            else -> 1.9f
+        fun breadcrumbWidthDpForTier(
+            tripCount: Int,
+            isSatelliteOrHybrid: Boolean = false
+        ): Float {
+            val baseDp = when {
+                tripCount >= 4 -> 4.1f
+                tripCount == 3 -> 3.3f
+                tripCount == 2 -> 2.6f
+                else -> 1.9f
+            }
+            return if (isSatelliteOrHybrid) baseDp + BREADCRUMB_SATELLITE_WIDTH_BOOST_DP else baseDp
+        }
+
+        fun breadcrumbCasingColor(isSatelliteOrHybrid: Boolean): Int =
+            if (isSatelliteOrHybrid) BREADCRUMB_SATELLITE_CASING_COLOR_ARGB else BREADCRUMB_STANDARD_CASING_COLOR_ARGB
+
+        fun breadcrumbCasingWidthDpForTier(
+            tripCount: Int,
+            isSatelliteOrHybrid: Boolean = false
+        ): Float {
+            val innerDp = breadcrumbWidthDpForTier(tripCount, isSatelliteOrHybrid)
+            val extraDp = if (isSatelliteOrHybrid) {
+                BREADCRUMB_SATELLITE_CASING_EXTRA_DP
+            } else {
+                BREADCRUMB_STANDARD_CASING_EXTRA_DP
+            }
+            return innerDp + extraDp
         }
 
         /**
          * Returns `(colorArgb, strokeWidthDp)` for a 7-day breadcrumb corridor based on repeat trips.
          * Restyled from bright coral-orange to a thinner, semi-transparent muted slate-blue base ramp
-         * so past tracks never visually compete with upcoming turns or the cased cyan active route:
-         * - 1x pass: Semi-transparent muted slate-blue (`1.9dp`)
-         * - 2x passes: Semi-transparent muted slate-teal (`2.6dp`)
-         * - 3x passes: Semi-transparent muted seafoam-slate (`3.3dp`)
-         * - 4x+ passes: Semi-transparent muted warm amber (`4.1dp`)
+         * with a dark outer contrast casing (`#0F172A`) and moderate Satellite/Hybrid boost (`+0.7dp`,
+         * ~80% alpha) so past tracks pop on dark aerial imagery without competing with the active route.
          */
-        fun styleForBreadcrumbTripCount(tripCount: Int): Pair<Int, Float> =
-            breadcrumbColorForTier(tripCount) to breadcrumbWidthDpForTier(tripCount)
+        fun styleForBreadcrumbTripCount(
+            tripCount: Int,
+            isSatelliteOrHybrid: Boolean = false
+        ): Pair<Int, Float> =
+            breadcrumbColorForTier(tripCount, isSatelliteOrHybrid) to
+                breadcrumbWidthDpForTier(tripCount, isSatelliteOrHybrid)
 
         /**
          * Masks and suppresses breadcrumb segments within [maskRadiusMeters] (`20m` default) of the
@@ -1491,8 +1845,20 @@ class CarMapOverlayRenderer {
         private fun packGridCell(latIdx: Long, lngIdx: Long): Long =
             (latIdx shl 32) xor (lngIdx and 0xFFFF_FFFFL)
 
-        fun colorForRiskTier(tier: RiskTier): Int = when (tier) {
-            RiskTier.LOW -> ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
+        fun resolveActiveRouteColorArgb(): Int {
+            val runtime = com.example.theme.RuntimeThemeResolver.current()
+            return if (!runtime.isBanditOverride && runtime.isCustomOrNonDefaultActive) {
+                runtime.routeColorArgb
+            } else {
+                ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
+            }
+        }
+
+        fun colorForRiskTier(
+            tier: RiskTier,
+            lowRiskColorArgb: Int = ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
+        ): Int = when (tier) {
+            RiskTier.LOW -> lowRiskColorArgb
             RiskTier.MODERATE -> Color.argb(255, 255, 184, 0)
             RiskTier.HIGH -> Color.argb(255, 255, 107, 53)
             RiskTier.CRITICAL -> Color.argb(255, 255, 59, 92)
@@ -1501,10 +1867,12 @@ class CarMapOverlayRenderer {
         fun computeBreadcrumbsSignature(
             showBreadcrumbs: Boolean,
             segments: List<RenderedBreadcrumbSegment>,
-            activeRoutePoints: List<LatLngPoint> = emptyList()
+            activeRoutePoints: List<LatLngPoint> = emptyList(),
+            isSatelliteOrHybrid: Boolean = false
         ): Int {
             if (!showBreadcrumbs) return -1
             var hash = segments.size
+            hash = 31 * hash + if (isSatelliteOrHybrid) 1 else 0
             segments.take(24).forEach { seg ->
                 hash = 31 * hash + (seg.startLat * 10000).toInt()
                 hash = 31 * hash + (seg.endLng * 10000).toInt()
@@ -1552,9 +1920,11 @@ class CarMapOverlayRenderer {
 
         fun computeRouteSignature(
             routePoints: List<LatLngPoint>,
-            threatSegments: List<ThreatRouteSegment>
+            threatSegments: List<ThreatRouteSegment>,
+            activeRouteColorArgb: Int = ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
         ): Int {
             var hash = routePoints.size
+            hash = 31 * hash + activeRouteColorArgb
             if (routePoints.isNotEmpty()) {
                 val first = routePoints.first()
                 val last = routePoints.last()

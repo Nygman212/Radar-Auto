@@ -11,6 +11,7 @@ import com.example.state.TripEncounterPin
 import com.example.state.TripSummary
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 
 /**
  * Accumulates distance traveled, average/max speed, and deduplicated radar, speed trap,
@@ -20,6 +21,10 @@ class TripSessionTracker {
 
     companion object {
         private const val RADAR_COUNT_COOLDOWN_MS = 15_000L
+        private const val STATIONARY_SPEED_THRESHOLD_MPH = 3.0
+        private const val STATIONARY_RADAR_COOLDOWN_MS = 30_000L
+        private const val STATIONARY_FREQ_TOLERANCE_MHZ = 15
+        private const val STATIONARY_MAX_DISPLACEMENT_METERS = 25.0
         private const val MIN_MOVING_STEP_METERS = 2.0f
         private const val MIN_STATIC_DRIFT_METERS = 2.5f
         private const val MIN_MOVING_SPEED_MPS = 0.5f // ~1.1 mph
@@ -50,9 +55,20 @@ class TripSessionTracker {
     private var maxSpeedMph = 0.0
     private var destinationName: String? = null
 
+    private data class StationaryRadarRecord(
+        val band: RadarBand,
+        var frequencyMhz: Int?,
+        val bucketKey: String,
+        var lastSeenMs: Long,
+        val lat: Double?,
+        val lng: Double?
+    )
+
     private var radarAlertCount = 0
+    private var lastKnownSpeedMph: Double? = null
     private val bandAlertCounts = mutableMapOf<RadarBand, Int>()
     private val lastRadarTimes = mutableMapOf<String, Long>()
+    private val stationaryRadarRecords = mutableListOf<StationaryRadarRecord>()
     private val encounteredSabreIds = mutableSetOf<String>()
     private val encounteredSpeedTrapIds = mutableSetOf<String>()
     private val drivenRoutePoints = mutableListOf<LatLngPoint>()
@@ -72,8 +88,10 @@ class TripSessionTracker {
         distanceMeters = 0.0
         maxSpeedMph = 0.0
         radarAlertCount = 0
+        lastKnownSpeedMph = null
         bandAlertCounts.clear()
         lastRadarTimes.clear()
+        stationaryRadarRecords.clear()
         encounteredSabreIds.clear()
         encounteredSpeedTrapIds.clear()
         drivenRoutePoints.clear()
@@ -155,6 +173,7 @@ class TripSessionTracker {
 
         if (location.hasSpeed()) {
             val mph = (location.speed * MPS_TO_MPH).coerceIn(0.0, 220.0)
+            lastKnownSpeedMph = mph
             if (mph > maxSpeedMph) {
                 maxSpeedMph = mph
             }
@@ -206,17 +225,60 @@ class TripSessionTracker {
         nowMs: Long = System.currentTimeMillis(),
         lat: Double? = null,
         lng: Double? = null,
-        label: String? = null
+        label: String? = null,
+        frequencyMhz: Int? = null,
+        speedMph: Double? = null
     ): ActiveTripTelemetry {
         if (!active) {
             startSession(nowMs, destinationName)
         }
-        val lastSeen = lastRadarTimes[alertKey]
-        if (lastSeen == null || nowMs - lastSeen >= RADAR_COUNT_COOLDOWN_MS) {
+        val effectiveSpeedMph = speedMph?.takeIf { it.isFinite() } ?: lastKnownSpeedMph
+        val isStationary = effectiveSpeedMph != null && effectiveSpeedMph < STATIONARY_SPEED_THRESHOLD_MPH
+        val pinLat = lat?.takeIf { it.isFinite() } ?: lastLocation?.latitude
+        val pinLng = lng?.takeIf { it.isFinite() } ?: lastLocation?.longitude
+
+        val cooldownMs = if (isStationary) STATIONARY_RADAR_COOLDOWN_MS else RADAR_COUNT_COOLDOWN_MS
+        val lastSeenByKey = lastRadarTimes[alertKey]
+        val keyDuplicate = lastSeenByKey != null && (nowMs - lastSeenByKey) < cooldownMs
+
+        val roundedTenMhz = frequencyMhz?.takeIf { it > 0 }?.let { ((it + 5) / 10) * 10 }
+        val stationaryBucketKey = "stationary_${band.name}_${roundedTenMhz ?: "any"}"
+
+        var stationaryDuplicate = false
+        if (isStationary) {
+            stationaryRadarRecords.removeAll { (nowMs - it.lastSeenMs) >= STATIONARY_RADAR_COOLDOWN_MS }
+            val lastSeenByBucket = lastRadarTimes[stationaryBucketKey]
+            val matchingRecord = stationaryRadarRecords.firstOrNull { rec ->
+                if (rec.band != band) return@firstOrNull false
+                if ((nowMs - rec.lastSeenMs) >= STATIONARY_RADAR_COOLDOWN_MS) return@firstOrNull false
+                val freqClose = rec.frequencyMhz == null ||
+                    frequencyMhz == null ||
+                    abs(rec.frequencyMhz!! - frequencyMhz) <= STATIONARY_FREQ_TOLERANCE_MHZ
+                if (!freqClose) return@firstOrNull false
+                val sameSpot = if (rec.lat != null && rec.lng != null && pinLat != null && pinLng != null) {
+                    AheadFilter.haversineMeters(
+                        LatLngPoint(rec.lat, rec.lng),
+                        LatLngPoint(pinLat, pinLng)
+                    ) < STATIONARY_MAX_DISPLACEMENT_METERS
+                } else {
+                    true
+                }
+                sameSpot
+            }
+            if (matchingRecord != null) {
+                stationaryDuplicate = true
+                matchingRecord.lastSeenMs = nowMs
+                if (frequencyMhz != null && frequencyMhz > 0) {
+                    matchingRecord.frequencyMhz = frequencyMhz
+                }
+            } else if (lastSeenByBucket != null && (nowMs - lastSeenByBucket) < STATIONARY_RADAR_COOLDOWN_MS) {
+                stationaryDuplicate = true
+            }
+        }
+
+        if (!keyDuplicate && !stationaryDuplicate) {
             radarAlertCount++
             bandAlertCounts[band] = (bandAlertCounts[band] ?: 0) + 1
-            val pinLat = lat?.takeIf { it.isFinite() } ?: lastLocation?.latitude
-            val pinLng = lng?.takeIf { it.isFinite() } ?: lastLocation?.longitude
             if (pinLat != null && pinLng != null && encounterPinsById.size < MAX_TRIP_ENCOUNTER_PINS) {
                 val pinId = "radar_${alertKey}_$radarAlertCount"
                 encounterPinsById[pinId] = TripEncounterPin(
@@ -227,8 +289,24 @@ class TripSessionTracker {
                     label = label?.takeIf { it.isNotBlank() } ?: band.displayName
                 )
             }
+            if (isStationary) {
+                stationaryRadarRecords.add(
+                    StationaryRadarRecord(
+                        band = band,
+                        frequencyMhz = frequencyMhz?.takeIf { it > 0 },
+                        bucketKey = stationaryBucketKey,
+                        lastSeenMs = nowMs,
+                        lat = pinLat,
+                        lng = pinLng
+                    )
+                )
+            }
         }
+
         lastRadarTimes[alertKey] = nowMs
+        if (isStationary) {
+            lastRadarTimes[stationaryBucketKey] = nowMs
+        }
         return snapshot(nowMs)
     }
 

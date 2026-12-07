@@ -232,7 +232,10 @@ internal fun GroupedAlertHeatmapCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+        border = BorderStroke(
+            colors.cardBorderWidth,
+            if (colors.isBanditMode) colors.outline else colors.accent.copy(alpha = 0.45f)
+        ),
         shape = RoundedCornerShape(18.dp),
         modifier = modifier
     ) {

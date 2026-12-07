@@ -198,9 +198,10 @@ fun MapLayersControlCard(
     val topClusters = remember(clusters) { clusters.take(4) }
     val topSabreZones = remember(sabreZones) { sabreZones.take(4) }
 
+    val colors = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, CockpitOutline),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -219,10 +220,11 @@ fun MapLayersControlCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.Layers, contentDescription = null, tint = ElectricCyan)
+                    Icon(Icons.Default.Layers, contentDescription = null, tint = colors.accent)
                     Text(
                         text = "Map View & Tactical Overlays",
-                        style = MaterialTheme.typography.titleMedium
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.headerText
                     )
                 }
                 Text(

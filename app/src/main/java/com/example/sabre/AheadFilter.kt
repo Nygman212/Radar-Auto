@@ -240,6 +240,75 @@ object AheadFilter {
         return bestProgress to bestLateral
     }
 
+    const val PASS_DISTANCE_FEET: Double = 150.0
+    const val PASS_DISTANCE_METERS: Double = PASS_DISTANCE_FEET / 3.2808399
+    const val DIVERGE_INCREASE_FEET: Double = 150.0
+    const val DIVERGE_INCREASE_METERS: Double = DIVERGE_INCREASE_FEET / 3.2808399
+
+    /**
+     * Computes the forward projection (dot-product component in meters along [headingDeg])
+     * from [carPoint] to [targetPoint] in local tangent space.
+     * Positive = ahead of current heading; Negative = behind current heading.
+     */
+    fun forwardDotProductMeters(
+        carPoint: LatLngPoint,
+        headingDeg: Double,
+        targetPoint: LatLngPoint
+    ): Double {
+        if (!headingDeg.isFinite()) return 0.0
+        val refLatRad = Math.toRadians((carPoint.lat + targetPoint.lat) * 0.5)
+        val metersPerDegLat = 111_132.92
+        val metersPerDegLng = 111_412.84 * cos(refLatRad)
+        val dx = (targetPoint.lng - carPoint.lng) * metersPerDegLng
+        val dy = (targetPoint.lat - carPoint.lat) * metersPerDegLat
+        val hRad = Math.toRadians(headingDeg)
+        val fwdX = sin(hRad)
+        val fwdY = cos(hRad)
+        return dx * fwdX + dy * fwdY
+    }
+
+    /**
+     * Returns true when [alertPoint] remains within the active route corridor (or forward heading
+     * cone in free-drive). Used on every GPS tick to auto-dismiss alerts once the driver turns
+     * off-corridor or diverges away from an active Waze/SABRE hazard.
+     */
+    fun isAlertWithinActiveCorridorOrCone(
+        alertPoint: LatLngPoint,
+        carPoint: LatLngPoint,
+        bearingDeg: Double?,
+        speedMps: Double,
+        routePoints: List<LatLngPoint>,
+        corridorWidthMeters: Double = 45.0,
+        lookaheadMiles: Double = 5.0
+    ): Boolean {
+        if (!alertPoint.lat.isFinite() || !alertPoint.lng.isFinite() ||
+            !carPoint.lat.isFinite() || !carPoint.lng.isFinite()
+        ) {
+            return false
+        }
+        val maxLookaheadMeters = lookaheadMiles.coerceAtLeast(0.1) * METERS_PER_MILE
+        val distMeters = haversineMeters(carPoint, alertPoint)
+        if (distMeters > maxLookaheadMeters) return false
+
+        if (routePoints.size >= 2) {
+            val carProj = projectOntoRoute(carPoint, routePoints) ?: return false
+            val alertProj = projectOntoRoute(alertPoint, routePoints) ?: return false
+            val signedAhead = alertProj.first - carProj.first
+            return carProj.second <= corridorWidthMeters &&
+                alertProj.second <= corridorWidthMeters &&
+                signedAhead in -PASS_DISTANCE_METERS..maxLookaheadMeters
+        }
+
+        if (bearingDeg != null && bearingDeg.isFinite()) {
+            val bearingToAlert = bearingDegrees(carPoint, alertPoint)
+            val angleDiff = shortestCircularAngleDiffDeg(bearingToAlert, bearingDeg)
+            if (speedMps >= MIN_CRUISE_SPEED_MPS || angleDiff > CRUISE_CONE_HALF_ANGLE_DEG) {
+                return angleDiff <= CRUISE_CONE_HALF_ANGLE_DEG
+            }
+        }
+        return true
+    }
+
     /**
      * Returns signed distance ahead along [route] from [carPt] to [targetPt], or null if route < 2 pts.
      * Negative values mean [targetPt] is behind [carPt] along the route.

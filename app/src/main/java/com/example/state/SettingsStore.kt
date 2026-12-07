@@ -83,6 +83,32 @@ class SettingsStore(private val context: Context) {
         val VEHICLE_AVATAR_MODEL = stringPreferencesKey("vehicle_avatar_model")
         val VEHICLE_PAINT_COLOR = stringPreferencesKey("vehicle_paint_color")
         val VEHICLE_STRIPE_STYLE = stringPreferencesKey("vehicle_stripe_style")
+        val MUSTANG_BODY_STYLE = stringPreferencesKey("mustang_body_style")
+        val CONVERTIBLE_SOFT_TOP_COLOR = stringPreferencesKey("convertible_soft_top_color")
+        val CONVERTIBLE_INTERIOR_COLOR = stringPreferencesKey("convertible_interior_color")
+        val CONVERTIBLE_ROOF_MODE = stringPreferencesKey("convertible_roof_mode")
+        val CONVERTIBLE_MIN_TEMP_F = intPreferencesKey("convertible_min_temp_f")
+        val FLEX_ROOF_FINISH = stringPreferencesKey("flex_roof_finish")
+        val FLEX_ROOF_RAILS = stringPreferencesKey("flex_roof_rails")
+        val LUCID_ROOF_STYLE = stringPreferencesKey("lucid_roof_style")
+        val LUCID_ROOF_ARCH_TRIM = stringPreferencesKey("lucid_roof_arch_trim")
+        val MYSTERY_VEHICLE_VARIANT = stringPreferencesKey("mystery_vehicle_variant")
+        val MYSTERY_TEST_ANIMATIONS_ENABLED = booleanPreferencesKey("mystery_test_animations_enabled")
+        val GENERIC_ROOF_STYLE = stringPreferencesKey("generic_roof_style")
+        val SUNROOF_PANEL_TYPE = stringPreferencesKey("sunroof_panel_type")
+        val ROOF_CARGO_BOX_STYLE = stringPreferencesKey("roof_cargo_box_style")
+        val HEADLIGHT_TEMP = stringPreferencesKey("headlight_temp")
+        val PICKUP_CAB_STYLE = stringPreferencesKey("pickup_cab_style")
+        val PICKUP_BED_LENGTH = stringPreferencesKey("pickup_bed_length")
+        val SPECIAL_MOD_ENABLED = booleanPreferencesKey("special_mod_enabled")
+        val RIDER_HELMET_COLOR = stringPreferencesKey("rider_helmet_color")
+        val CUSTOM_BODY_COLOR_HEX = stringPreferencesKey("custom_body_color_hex")
+        val CUSTOM_STRIPE_COLOR_HEX = stringPreferencesKey("custom_stripe_color_hex")
+        val PAINT_FINISH = stringPreferencesKey("paint_finish")
+        val REACTIVE_BRAKE_LIGHTS_ENABLED = booleanPreferencesKey("reactive_brake_lights_enabled")
+        val REACTIVE_ALERT_HALO_MODE = stringPreferencesKey("reactive_alert_halo_mode")
+        val REACTIVE_SLIPSTREAM_ENABLED = booleanPreferencesKey("reactive_slipstream_enabled")
+        val REACTIVE_SLIPSTREAM_MIN_MPH = intPreferencesKey("reactive_slipstream_min_mph")
         val VEHICLE_PROFILES_JSON = stringPreferencesKey("vehicle_profiles_json")
         val FORGOTTEN_VEHICLE_PRESET_IDS = stringPreferencesKey("forgotten_vehicle_preset_ids")
         val USE_METRIC_UNITS = booleanPreferencesKey("use_metric_units")
@@ -119,6 +145,16 @@ class SettingsStore(private val context: Context) {
         val UNIDEN_DETECTOR_MODEL = stringPreferencesKey("uniden_detector_model")
         val AI_COPILOT_MODEL_ID = stringPreferencesKey("ai_copilot_model_id")
         val AI_TAGGING_MODEL_ID = stringPreferencesKey("ai_tagging_model_id")
+        val BANDIT_MODE_ENABLED = booleanPreferencesKey("bandit_mode_enabled")
+        val BANDIT_CAR_AVATAR_ENABLED = booleanPreferencesKey("bandit_car_avatar_enabled")
+        val BANDIT_ALERT_FLASHES_ENABLED = booleanPreferencesKey("bandit_alert_flashes_enabled")
+        val BANDIT_VOICE_PROMPTS_ENABLED = booleanPreferencesKey("bandit_voice_prompts_enabled")
+        val BANDIT_ROGER_BEEP_ENABLED = booleanPreferencesKey("bandit_roger_beep_enabled")
+        val ACTIVE_COCKPIT_THEME_ID = stringPreferencesKey("active_cockpit_theme_id")
+        val INSTALLED_CUSTOM_THEMES_JSON = stringPreferencesKey("installed_custom_themes_json")
+        val THEME_SELECTED_SWATCHES_JSON = stringPreferencesKey("theme_selected_swatches_json")
+        val THEME_AUDIO_CUES_ENABLED = booleanPreferencesKey("theme_audio_cues_enabled")
+        val VOLUME_KEY_QUICK_MUTE_ENABLED = booleanPreferencesKey("volume_key_quick_mute_enabled")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -240,6 +276,45 @@ class SettingsStore(private val context: Context) {
                 model = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
                 stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
             ),
+            mustangBodyStyle = MustangBodyStyle.fromStorageName(prefs[Keys.MUSTANG_BODY_STYLE]),
+            convertibleSoftTopColor = ConvertibleSoftTopColor.fromStorageName(prefs[Keys.CONVERTIBLE_SOFT_TOP_COLOR]),
+            convertibleInteriorColor = ConvertibleInteriorColor.fromStorageName(prefs[Keys.CONVERTIBLE_INTERIOR_COLOR])
+                ?: ConvertibleInteriorColor.defaultForModel(
+                    VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+                ),
+            convertibleRoofMode = ConvertibleRoofMode.fromStorageName(prefs[Keys.CONVERTIBLE_ROOF_MODE]),
+            convertibleMinTempF = (prefs[Keys.CONVERTIBLE_MIN_TEMP_F]
+                ?: VehicleAvatarAppearance.DEFAULT_CONVERTIBLE_MIN_TEMP_F)
+                .coerceIn(
+                    VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
+                    VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
+                ),
+            flexRoofFinish = FlexRoofFinish.fromStorageName(prefs[Keys.FLEX_ROOF_FINISH]),
+            flexRoofRails = FlexRoofRails.fromStorageName(prefs[Keys.FLEX_ROOF_RAILS]),
+            lucidRoofStyle = LucidRoofStyle.fromStorageName(prefs[Keys.LUCID_ROOF_STYLE]),
+            lucidRoofArchTrim = LucidRoofArchTrim.fromStorageName(prefs[Keys.LUCID_ROOF_ARCH_TRIM]),
+            mysteryVehicleVariant = MysteryVehicleVariant.fromStorageName(prefs[Keys.MYSTERY_VEHICLE_VARIANT]),
+            mysteryTestAnimationsEnabled = prefs[Keys.MYSTERY_TEST_ANIMATIONS_ENABLED] ?: false,
+            genericRoofStyle = GenericRoofStyle.fromStorageName(prefs[Keys.GENERIC_ROOF_STYLE]),
+            sunroofPanelType = SunroofPanelType.fromStorageName(prefs[Keys.SUNROOF_PANEL_TYPE]),
+            roofCargoBoxStyle = RoofCargoBoxStyle.fromStorageName(prefs[Keys.ROOF_CARGO_BOX_STYLE]),
+            headlightTemp = HeadlightTemp.fromStorageName(prefs[Keys.HEADLIGHT_TEMP]),
+            pickupCabStyle = PickupCabStyle.fromStorageName(prefs[Keys.PICKUP_CAB_STYLE]),
+            pickupBedLength = PickupBedLength.fromStorageName(prefs[Keys.PICKUP_BED_LENGTH]),
+            specialModEnabled = prefs[Keys.SPECIAL_MOD_ENABLED] ?: false,
+            riderHelmetColor = RiderHelmetColor.fromStorageName(prefs[Keys.RIDER_HELMET_COLOR]),
+            customBodyColorHex = CustomColorHexUtils.normalizeHex(prefs[Keys.CUSTOM_BODY_COLOR_HEX]),
+            customStripeColorHex = CustomColorHexUtils.normalizeHex(prefs[Keys.CUSTOM_STRIPE_COLOR_HEX]),
+            paintFinish = PaintFinish.fromStorageName(prefs[Keys.PAINT_FINISH]),
+            reactiveBrakeLightsEnabled = prefs[Keys.REACTIVE_BRAKE_LIGHTS_ENABLED]
+                ?: VehicleAvatarAppearance.DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED,
+            reactiveAlertHaloMode = ReactiveAlertHaloMode.fromStorageName(prefs[Keys.REACTIVE_ALERT_HALO_MODE]),
+            reactiveSlipstreamEnabled = prefs[Keys.REACTIVE_SLIPSTREAM_ENABLED]
+                ?: VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_ENABLED,
+            reactiveSlipstreamMinMph = VehicleAvatarAppearance.normalizeSlipstreamMinMph(
+                prefs[Keys.REACTIVE_SLIPSTREAM_MIN_MPH]
+                    ?: VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH
+            ),
             useMetricUnits = prefs[Keys.USE_METRIC_UNITS] ?: false,
             telemetrySlotMode = TelemetrySlotMode.fromStorageName(prefs[Keys.TELEMETRY_SLOT_MODE]),
             activeTelemetryGauge = ActiveTelemetryGauge.fromStorageName(prefs[Keys.ACTIVE_TELEMETRY_GAUGE]),
@@ -308,7 +383,8 @@ class SettingsStore(private val context: Context) {
             },
             adapterType = AdapterType.fromStorageName(prefs[Keys.ADAPTER_TYPE]),
             lastPairedBleUuid = prefs[Keys.LAST_PAIRED_BLE_UUID] ?: "",
-            unidenDetectorModel = UnidenDetectorModel.fromStorageName(prefs[Keys.UNIDEN_DETECTOR_MODEL])
+            unidenDetectorModel = UnidenDetectorModel.fromStorageName(prefs[Keys.UNIDEN_DETECTOR_MODEL]),
+            volumeKeyQuickMuteEnabled = prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] ?: false
         )
     }
 
@@ -411,6 +487,61 @@ class SettingsStore(private val context: Context) {
 
     val aiTaggingModelIdFlow: Flow<String> = aiModelOverridesFlow.map { it.normalizedTaggingModelId }
 
+    private fun parseBanditModePreferencesFromPreferences(prefs: Preferences): BanditModePreferences {
+        return BanditModePreferences(
+            banditModeEnabled = prefs[Keys.BANDIT_MODE_ENABLED]
+                ?: BanditModePreferences.DEFAULT_BANDIT_MODE_ENABLED,
+            banditCarAvatarEnabled = prefs[Keys.BANDIT_CAR_AVATAR_ENABLED]
+                ?: BanditModePreferences.DEFAULT_BANDIT_CAR_AVATAR_ENABLED,
+            banditAlertFlashesEnabled = prefs[Keys.BANDIT_ALERT_FLASHES_ENABLED]
+                ?: BanditModePreferences.DEFAULT_BANDIT_ALERT_FLASHES_ENABLED,
+            banditVoicePromptsEnabled = prefs[Keys.BANDIT_VOICE_PROMPTS_ENABLED]
+                ?: BanditModePreferences.DEFAULT_BANDIT_VOICE_PROMPTS_ENABLED,
+            banditRogerBeepEnabled = prefs[Keys.BANDIT_ROGER_BEEP_ENABLED]
+                ?: BanditModePreferences.DEFAULT_BANDIT_ROGER_BEEP_ENABLED
+        )
+    }
+
+    val banditModePreferencesFlow: Flow<BanditModePreferences> = context.radarSettingsDataStore.data.map { prefs ->
+        parseBanditModePreferencesFromPreferences(prefs)
+    }
+
+    val banditModeEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditModeEnabled }
+
+    val banditCarAvatarEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditCarAvatarEnabled }
+
+    val banditAlertFlashesEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditAlertFlashesEnabled }
+
+    val banditVoicePromptsEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditVoicePromptsEnabled }
+
+    val banditRogerBeepEnabledFlow: Flow<Boolean> = banditModePreferencesFlow.map { it.banditRogerBeepEnabled }
+
+    private fun parseCockpitThemeStateFromPreferences(
+        prefs: Preferences
+    ): com.example.theme.CockpitThemeState {
+        val activeId = prefs[Keys.ACTIVE_COCKPIT_THEME_ID]
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: com.example.theme.CockpitThemeSpec.DEFAULT_THEME_ID
+        val customThemes = com.example.theme.CockpitThemePersistenceCodec.decodeCustomThemes(
+            prefs[Keys.INSTALLED_CUSTOM_THEMES_JSON]
+        )
+        val swatches = com.example.theme.CockpitThemePersistenceCodec.decodeSelectedSwatches(
+            prefs[Keys.THEME_SELECTED_SWATCHES_JSON]
+        )
+        return com.example.theme.CockpitThemeState(
+            activeThemeId = activeId,
+            customThemes = customThemes,
+            selectedSwatchIndices = swatches,
+            themeAudioCuesEnabled = prefs[Keys.THEME_AUDIO_CUES_ENABLED] ?: true
+        ).normalized()
+    }
+
+    val cockpitThemeStateFlow: Flow<com.example.theme.CockpitThemeState> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            parseCockpitThemeStateFromPreferences(prefs)
+        }
+
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data.map { prefs ->
         val liveSettings = parseSettingsFromPreferences(prefs)
         val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
@@ -424,6 +555,12 @@ class SettingsStore(private val context: Context) {
         RadarAppState.updateDriverModeState(modeState)
         if (!RadarAppState.isAiModelOverridesHydrated()) {
             RadarAppState.updateAiModelOverrides(parseAiModelOverridesFromPreferences(prefs))
+        }
+        if (!RadarAppState.isBanditModePreferencesHydrated()) {
+            RadarAppState.updateBanditModePreferences(parseBanditModePreferencesFromPreferences(prefs))
+        }
+        if (!RadarAppState.isCockpitThemeStateHydrated()) {
+            RadarAppState.updateCockpitThemeState(parseCockpitThemeStateFromPreferences(prefs))
         }
         liveSettings
     }
@@ -504,6 +641,46 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.VEHICLE_AVATAR_MODEL] = settings.vehicleAvatarModel.name
         prefs[Keys.VEHICLE_PAINT_COLOR] = settings.vehiclePaintColor.name
         prefs[Keys.VEHICLE_STRIPE_STYLE] = normalizedStripe.name
+        prefs[Keys.MUSTANG_BODY_STYLE] = settings.mustangBodyStyle.name
+        prefs[Keys.CONVERTIBLE_SOFT_TOP_COLOR] = settings.convertibleSoftTopColor.name
+        prefs[Keys.CONVERTIBLE_INTERIOR_COLOR] = settings.convertibleInteriorColor.name
+        prefs[Keys.CONVERTIBLE_ROOF_MODE] = settings.convertibleRoofMode.name
+        prefs[Keys.CONVERTIBLE_MIN_TEMP_F] = settings.convertibleMinTempF.coerceIn(
+            VehicleAvatarAppearance.MIN_CONVERTIBLE_TEMP_F,
+            VehicleAvatarAppearance.MAX_CONVERTIBLE_TEMP_F
+        )
+        prefs[Keys.FLEX_ROOF_FINISH] = settings.flexRoofFinish.name
+        prefs[Keys.FLEX_ROOF_RAILS] = settings.flexRoofRails.name
+        prefs[Keys.LUCID_ROOF_STYLE] = settings.lucidRoofStyle.name
+        prefs[Keys.LUCID_ROOF_ARCH_TRIM] = settings.lucidRoofArchTrim.name
+        prefs[Keys.MYSTERY_VEHICLE_VARIANT] = settings.mysteryVehicleVariant.name
+        prefs[Keys.MYSTERY_TEST_ANIMATIONS_ENABLED] = settings.mysteryTestAnimationsEnabled
+        prefs[Keys.GENERIC_ROOF_STYLE] = settings.genericRoofStyle.name
+        prefs[Keys.SUNROOF_PANEL_TYPE] = settings.sunroofPanelType.name
+        prefs[Keys.ROOF_CARGO_BOX_STYLE] = settings.roofCargoBoxStyle.name
+        prefs[Keys.HEADLIGHT_TEMP] = settings.headlightTemp.name
+        prefs[Keys.PICKUP_CAB_STYLE] = settings.pickupCabStyle.name
+        prefs[Keys.PICKUP_BED_LENGTH] = settings.pickupBedLength.name
+        prefs[Keys.SPECIAL_MOD_ENABLED] = settings.specialModEnabled
+        prefs[Keys.RIDER_HELMET_COLOR] = settings.riderHelmetColor.name
+        val normBodyHex = CustomColorHexUtils.normalizeHex(settings.customBodyColorHex)
+        if (normBodyHex != null && settings.vehiclePaintColor == VehiclePaintColor.CUSTOM) {
+            prefs[Keys.CUSTOM_BODY_COLOR_HEX] = normBodyHex
+        } else {
+            prefs.remove(Keys.CUSTOM_BODY_COLOR_HEX)
+        }
+        val normStripeHex = CustomColorHexUtils.normalizeHex(settings.customStripeColorHex)
+        if (normStripeHex != null && normalizedStripe == VehicleStripeStyle.CUSTOM) {
+            prefs[Keys.CUSTOM_STRIPE_COLOR_HEX] = normStripeHex
+        } else {
+            prefs.remove(Keys.CUSTOM_STRIPE_COLOR_HEX)
+        }
+        prefs[Keys.PAINT_FINISH] = settings.paintFinish.name
+        prefs[Keys.REACTIVE_BRAKE_LIGHTS_ENABLED] = settings.reactiveBrakeLightsEnabled
+        prefs[Keys.REACTIVE_ALERT_HALO_MODE] = settings.reactiveAlertHaloMode.name
+        prefs[Keys.REACTIVE_SLIPSTREAM_ENABLED] = settings.reactiveSlipstreamEnabled
+        prefs[Keys.REACTIVE_SLIPSTREAM_MIN_MPH] =
+            VehicleAvatarAppearance.normalizeSlipstreamMinMph(settings.reactiveSlipstreamMinMph)
         prefs[Keys.USE_METRIC_UNITS] = settings.useMetricUnits
         prefs[Keys.TELEMETRY_SLOT_MODE] = settings.telemetrySlotMode.name
         prefs[Keys.ACTIVE_TELEMETRY_GAUGE] = settings.activeTelemetryGauge.name
@@ -533,6 +710,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.ADAPTER_TYPE] = settings.adapterType.storageKey
         prefs[Keys.LAST_PAIRED_BLE_UUID] = settings.lastPairedBleUuid
         prefs[Keys.UNIDEN_DETECTOR_MODEL] = settings.unidenDetectorModel.name
+        prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] = settings.volumeKeyQuickMuteEnabled
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -636,11 +814,12 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveVehicleProfile(profile: VehicleProfile): Map<String, VehicleProfile> {
-        val normalized = profile.copy(
-            stripeStyle = VehicleStripeStyle.normalizeForModel(profile.avatarModel, profile.stripeStyle),
-            mapIconScale = profile.effectiveMapIconScale(),
-            hazardIconScale = profile.effectiveHazardIconScale()
-        )
+        val normalized = profile
+            .withAvatarAppearance(profile.toAvatarAppearance())
+            .copy(
+                mapIconScale = profile.effectiveMapIconScale(),
+                hazardIconScale = profile.effectiveHazardIconScale()
+            )
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
         var forgottenIds: Set<String> = emptySet()
         context.radarSettingsDataStore.edit { prefs ->
@@ -673,8 +852,45 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS] = encodeForgottenPresetIds(forgottenIds)
             if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
                 prefs[Keys.VEHICLE_AVATAR_MODEL] = normalized.avatarModel.name
-                prefs[Keys.VEHICLE_PAINT_COLOR] = normalized.paintColor.name
+                prefs[Keys.VEHICLE_PAINT_COLOR] = normalized.effectivePaintColor.name
                 prefs[Keys.VEHICLE_STRIPE_STYLE] = normalized.effectiveStripeStyle.name
+                prefs[Keys.MUSTANG_BODY_STYLE] = normalized.mustangBodyStyle.name
+                prefs[Keys.CONVERTIBLE_SOFT_TOP_COLOR] = normalized.convertibleSoftTopColor.name
+                prefs[Keys.CONVERTIBLE_INTERIOR_COLOR] = normalized.convertibleInteriorColor.name
+                prefs[Keys.CONVERTIBLE_ROOF_MODE] = normalized.convertibleRoofMode.name
+                prefs[Keys.CONVERTIBLE_MIN_TEMP_F] = normalized.openRoofMinTempF
+                prefs[Keys.FLEX_ROOF_FINISH] = normalized.flexRoofFinish.name
+                prefs[Keys.FLEX_ROOF_RAILS] = normalized.flexRoofRails.name
+                prefs[Keys.LUCID_ROOF_STYLE] = normalized.lucidRoofStyle.name
+                prefs[Keys.LUCID_ROOF_ARCH_TRIM] = normalized.lucidRoofArchTrim.name
+                prefs[Keys.MYSTERY_VEHICLE_VARIANT] = normalized.mysteryVehicleVariant.name
+                prefs[Keys.MYSTERY_TEST_ANIMATIONS_ENABLED] = normalized.mysteryTestAnimationsEnabled
+                prefs[Keys.GENERIC_ROOF_STYLE] = normalized.genericRoofStyle.name
+                prefs[Keys.SUNROOF_PANEL_TYPE] = normalized.sunroofPanelType.name
+                prefs[Keys.ROOF_CARGO_BOX_STYLE] = normalized.roofCargoBoxStyle.name
+                prefs[Keys.HEADLIGHT_TEMP] = normalized.headlightTemp.name
+                prefs[Keys.PICKUP_CAB_STYLE] = normalized.pickupCabStyle.name
+                prefs[Keys.PICKUP_BED_LENGTH] = normalized.pickupBedLength.name
+                prefs[Keys.SPECIAL_MOD_ENABLED] = normalized.specialModEnabled
+                prefs[Keys.RIDER_HELMET_COLOR] = normalized.riderHelmetColor.name
+                val normBodyHex = normalized.normalizedCustomBodyColorHex
+                if (normBodyHex != null && normalized.effectivePaintColor == VehiclePaintColor.CUSTOM) {
+                    prefs[Keys.CUSTOM_BODY_COLOR_HEX] = normBodyHex
+                } else {
+                    prefs.remove(Keys.CUSTOM_BODY_COLOR_HEX)
+                }
+                val normStripeHex = normalized.normalizedCustomStripeColorHex
+                if (normStripeHex != null && normalized.effectiveStripeStyle == VehicleStripeStyle.CUSTOM) {
+                    prefs[Keys.CUSTOM_STRIPE_COLOR_HEX] = normStripeHex
+                } else {
+                    prefs.remove(Keys.CUSTOM_STRIPE_COLOR_HEX)
+                }
+                prefs[Keys.PAINT_FINISH] = normalized.paintFinish.name
+                prefs[Keys.REACTIVE_BRAKE_LIGHTS_ENABLED] = normalized.reactiveBrakeLightsEnabled
+                prefs[Keys.REACTIVE_ALERT_HALO_MODE] = normalized.reactiveAlertHaloMode.name
+                prefs[Keys.REACTIVE_SLIPSTREAM_ENABLED] = normalized.reactiveSlipstreamEnabled
+                prefs[Keys.REACTIVE_SLIPSTREAM_MIN_MPH] =
+                    VehicleAvatarAppearance.normalizeSlipstreamMinMph(normalized.reactiveSlipstreamMinMph)
             }
         }
         RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
@@ -965,6 +1181,205 @@ class SettingsStore(private val context: Context) {
         }
         RadarAppState.updateAiModelOverrides(defaults)
         return defaults
+    }
+
+    suspend fun getBanditModePreferences(): BanditModePreferences {
+        val version = RadarAppState.currentBanditModeMutationVersion()
+        return banditModePreferencesFlow.first().also { preferences ->
+            RadarAppState.hydrateBanditModePreferencesIfUnchanged(version, preferences)
+        }
+    }
+
+    suspend fun saveBanditModeEnabled(enabled: Boolean): Boolean {
+        var updated = RadarAppState.banditModePreferences.value.copy(banditModeEnabled = enabled)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.BANDIT_MODE_ENABLED] = enabled
+            updated = parseBanditModePreferencesFromPreferences(prefs)
+        }
+        RadarAppState.updateBanditModePreferences(updated)
+        return enabled
+    }
+
+    suspend fun saveBanditCarAvatarEnabled(enabled: Boolean): Boolean {
+        var updated = RadarAppState.banditModePreferences.value.copy(banditCarAvatarEnabled = enabled)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.BANDIT_CAR_AVATAR_ENABLED] = enabled
+            updated = parseBanditModePreferencesFromPreferences(prefs)
+        }
+        RadarAppState.updateBanditModePreferences(updated)
+        return enabled
+    }
+
+    suspend fun saveBanditAlertFlashesEnabled(enabled: Boolean): Boolean {
+        var updated = RadarAppState.banditModePreferences.value.copy(banditAlertFlashesEnabled = enabled)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.BANDIT_ALERT_FLASHES_ENABLED] = enabled
+            updated = parseBanditModePreferencesFromPreferences(prefs)
+        }
+        RadarAppState.updateBanditModePreferences(updated)
+        return enabled
+    }
+
+    suspend fun saveBanditVoicePromptsEnabled(enabled: Boolean): Boolean {
+        var updated = RadarAppState.banditModePreferences.value.copy(banditVoicePromptsEnabled = enabled)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.BANDIT_VOICE_PROMPTS_ENABLED] = enabled
+            updated = parseBanditModePreferencesFromPreferences(prefs)
+        }
+        RadarAppState.updateBanditModePreferences(updated)
+        return enabled
+    }
+
+    suspend fun saveBanditRogerBeepEnabled(enabled: Boolean): Boolean {
+        var updated = RadarAppState.banditModePreferences.value.copy(banditRogerBeepEnabled = enabled)
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.BANDIT_ROGER_BEEP_ENABLED] = enabled
+            updated = parseBanditModePreferencesFromPreferences(prefs)
+        }
+        RadarAppState.updateBanditModePreferences(updated)
+        return enabled
+    }
+
+    suspend fun saveBanditModePreferences(preferences: BanditModePreferences): BanditModePreferences {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.BANDIT_MODE_ENABLED] = preferences.banditModeEnabled
+            prefs[Keys.BANDIT_CAR_AVATAR_ENABLED] = preferences.banditCarAvatarEnabled
+            prefs[Keys.BANDIT_ALERT_FLASHES_ENABLED] = preferences.banditAlertFlashesEnabled
+            prefs[Keys.BANDIT_VOICE_PROMPTS_ENABLED] = preferences.banditVoicePromptsEnabled
+            prefs[Keys.BANDIT_ROGER_BEEP_ENABLED] = preferences.banditRogerBeepEnabled
+        }
+        RadarAppState.updateBanditModePreferences(preferences)
+        return preferences
+    }
+
+    private fun writeCockpitThemeStateToPreferences(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        state: com.example.theme.CockpitThemeState
+    ) {
+        val normalized = state.normalized()
+        prefs[Keys.ACTIVE_COCKPIT_THEME_ID] = normalized.activeThemeId
+        prefs[Keys.INSTALLED_CUSTOM_THEMES_JSON] =
+            com.example.theme.CockpitThemePersistenceCodec.encodeCustomThemes(normalized.customThemes)
+        prefs[Keys.THEME_SELECTED_SWATCHES_JSON] =
+            com.example.theme.CockpitThemePersistenceCodec.encodeSelectedSwatches(normalized.selectedSwatchIndices)
+        prefs[Keys.THEME_AUDIO_CUES_ENABLED] = normalized.themeAudioCuesEnabled
+    }
+
+    suspend fun getCockpitThemeState(): com.example.theme.CockpitThemeState {
+        val version = RadarAppState.currentCockpitThemeMutationVersion()
+        return cockpitThemeStateFlow.first().also { state ->
+            RadarAppState.hydrateCockpitThemeStateIfUnchanged(version, state)
+        }
+    }
+
+    suspend fun saveThemeAudioCuesEnabled(enabled: Boolean): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val next = current.copy(themeAudioCuesEnabled = enabled).normalized()
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
+    }
+
+    suspend fun saveCockpitThemeState(
+        state: com.example.theme.CockpitThemeState
+    ): com.example.theme.CockpitThemeState {
+        val normalized = state.normalized()
+        context.radarSettingsDataStore.edit { prefs ->
+            writeCockpitThemeStateToPreferences(prefs, normalized)
+        }
+        RadarAppState.updateCockpitThemeState(normalized)
+        return normalized
+    }
+
+    suspend fun saveActiveCockpitThemeId(themeId: String): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val next = current.copy(activeThemeId = themeId).normalized()
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
+    }
+
+    suspend fun saveThemeSelectedSwatchIndex(
+        themeId: String,
+        swatchIndex: Int
+    ): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val theme = current.themeById(themeId)
+            val next = if (theme == null || theme.vehicle.colorSwatches.isEmpty()) {
+                current
+            } else {
+                val clamped = swatchIndex.coerceIn(0, theme.vehicle.colorSwatches.lastIndex)
+                val nextSwatches = LinkedHashMap(current.selectedSwatchIndices)
+                nextSwatches[themeId] = clamped
+                current.copy(selectedSwatchIndices = nextSwatches).normalized()
+            }
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
+    }
+
+    suspend fun upsertCustomThemeMetadata(
+        theme: com.example.theme.CockpitThemeSpec
+    ): com.example.theme.CockpitThemeState {
+        val sanitized = theme.copy(isBuiltIn = false).sanitized()
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val nextCustom = current.customThemes
+                .filterNot { it.id == sanitized.id } + sanitized
+            val nextSwatches = LinkedHashMap(current.selectedSwatchIndices)
+            if (sanitized.vehicle.colorSwatches.isEmpty()) {
+                nextSwatches.remove(sanitized.id)
+            } else {
+                val existingIdx = nextSwatches[sanitized.id] ?: 0
+                nextSwatches[sanitized.id] = existingIdx.coerceIn(0, sanitized.vehicle.colorSwatches.lastIndex)
+            }
+            val next = current.copy(
+                customThemes = nextCustom,
+                selectedSwatchIndices = nextSwatches
+            ).normalized()
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
+    }
+
+    suspend fun removeCustomThemeMetadata(themeId: String): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val nextCustom = current.customThemes.filterNot { it.id == themeId }
+            val nextSwatches = LinkedHashMap(current.selectedSwatchIndices).apply {
+                remove(themeId)
+            }
+            val nextActiveId = if (current.activeThemeId == themeId) {
+                com.example.theme.CockpitThemeSpec.DEFAULT_THEME_ID
+            } else {
+                current.activeThemeId
+            }
+            val next = current.copy(
+                activeThemeId = nextActiveId,
+                customThemes = nextCustom,
+                selectedSwatchIndices = nextSwatches
+            ).normalized()
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
     }
 
     private companion object {

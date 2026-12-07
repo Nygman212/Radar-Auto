@@ -9,6 +9,10 @@ import com.example.state.HeatmapTimeWindow
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.SabreHistoricalAlert
+import com.example.state.isValidFrequencyForBand
+import com.example.state.isValidFrequencyGhzForBand
+import com.example.state.sanitizeFrequencyGhzForBand
+import com.example.state.sanitizeFrequencyMhzForBand
 import com.example.uniden.RadarSignalIntelligence
 import java.util.Calendar
 import java.util.Locale
@@ -41,6 +45,7 @@ object HeatmapSpatialClusterEngine {
         val safeWeakThreshold = weakSignalThresholdTen.coerceIn(1, 4)
 
         return encounters.filter { enc ->
+            if (enc.band == RadarBand.UNKNOWN) return@filter false
             if (enc.isJunked || enc.isBsmFlagged || enc.isMovingFollowSource) return@filter false
             if (enc.peakStrengthTen <= safeWeakThreshold) return@filter false
             if (enc.band !in visibleBands) return@filter false
@@ -60,7 +65,7 @@ object HeatmapSpatialClusterEngine {
         zones: List<AutoMuteZoneEntity>,
         radiusMeters: Double = AutoMuteIntelligenceEngine.DEFAULT_RADAR_GROUP_RADIUS_METERS
     ): List<HeatmapSpatialCluster> {
-        val cleanEncounters = encounters.filterNot { it.isJunked }
+        val cleanEncounters = encounters.filter { !it.isJunked && it.band != RadarBand.UNKNOWN }
         if (cleanEncounters.isEmpty()) return emptyList()
         val activeRadarZones = zones.filter { it.enabled && it.source == AlertSource.RADAR.name }
         val sorted = cleanEncounters.sortedByDescending { it.endedAtMs }
@@ -95,10 +100,16 @@ object HeatmapSpatialClusterEngine {
             // Partition cluster members into distinct (Band, FrequencyBucket ±5 MHz) signatures
             val signatureBuckets = ArrayList<MutableList<AlertEncounter>>()
             for (member in clusterMembers) {
-                val memberMhz = member.frequencyMhz ?: Bogey.normalizeGhzToMhz(member.frequencyGhz)
+                val memberMhz = sanitizeFrequencyMhzForBand(
+                    member.band,
+                    member.frequencyMhz ?: Bogey.normalizeGhzToMhz(member.frequencyGhz)
+                )
                 val existingBucket = signatureBuckets.firstOrNull { bucket ->
                     val rep = bucket.first()
-                    val repMhz = rep.frequencyMhz ?: Bogey.normalizeGhzToMhz(rep.frequencyGhz)
+                    val repMhz = sanitizeFrequencyMhzForBand(
+                        rep.band,
+                        rep.frequencyMhz ?: Bogey.normalizeGhzToMhz(rep.frequencyGhz)
+                    )
                     rep.band == member.band && (
                         (repMhz == null && memberMhz == null) ||
                             (repMhz != null && memberMhz != null &&
@@ -127,9 +138,15 @@ object HeatmapSpatialClusterEngine {
 
             val signatures = signatureBuckets.mapIndexed { idx, members ->
                 val band = members.first().band
-                val freqsMhz = members.mapNotNull { it.frequencyMhz ?: Bogey.normalizeGhzToMhz(it.frequencyGhz) }
+                val freqsMhz = members.mapNotNull {
+                    sanitizeFrequencyMhzForBand(
+                        band,
+                        it.frequencyMhz ?: Bogey.normalizeGhzToMhz(it.frequencyGhz)
+                    )
+                }
                 val avgFreq = if (freqsMhz.isNotEmpty()) {
-                    Bogey.mhzToGhz(freqsMhz.average().roundToInt())
+                    val avgMhz = freqsMhz.average().roundToInt()
+                    if (isValidFrequencyForBand(band, avgMhz)) Bogey.mhzToGhz(avgMhz) else null
                 } else {
                     null
                 }
@@ -152,7 +169,8 @@ object HeatmapSpatialClusterEngine {
 
                 val freqLabel = when {
                     band == RadarBand.LASER -> "Laser (LIDAR)"
-                    avgFreq != null && avgFreq > 0.0 -> "${band.displayName} ${String.format(Locale.US, "%.3f GHz", avgFreq)}"
+                    avgFreq != null && isValidFrequencyGhzForBand(band, avgFreq) ->
+                        "${band.displayName} ${String.format(Locale.US, "%.3f GHz", avgFreq)}"
                     else -> "${band.displayName}-Band"
                 }
 
@@ -228,7 +246,7 @@ object HeatmapSpatialClusterEngine {
             } else {
                 AutoMuteIntelligenceEngine.filterUnmutedRadarEncounters(radarEncounters, zones)
             }
-            val activeRadar = baseRadar.filter { !it.isJunked && it.band in visibleBands }
+            val activeRadar = baseRadar.filter { !it.isJunked && it.band != RadarBand.UNKNOWN && it.band in visibleBands }
             groups.addAll(groupRadarEncounters(activeRadar, radarRadiusMeters))
         }
 
@@ -252,8 +270,9 @@ object HeatmapSpatialClusterEngine {
         encounters: List<AlertEncounter>,
         radiusMeters: Double
     ): List<HeatmapAlertGroup> {
-        if (encounters.isEmpty()) return emptyList()
-        val sorted = encounters.sortedByDescending { it.endedAtMs }
+        val validEncounters = encounters.filter { it.band != RadarBand.UNKNOWN }
+        if (validEncounters.isEmpty()) return emptyList()
+        val sorted = validEncounters.sortedByDescending { it.endedAtMs }
         val consumed = BooleanArray(sorted.size)
         val out = ArrayList<HeatmapAlertGroup>()
         val reusableCal = Calendar.getInstance()
@@ -270,7 +289,10 @@ object HeatmapSpatialClusterEngine {
             val members = ArrayList<AlertEncounter>(4)
             members.add(seed)
 
-            val seedMhz = seed.frequencyMhz ?: Bogey.normalizeGhzToMhz(seed.frequencyGhz)
+            val seedMhz = sanitizeFrequencyMhzForBand(
+                seed.band,
+                seed.frequencyMhz ?: Bogey.normalizeGhzToMhz(seed.frequencyGhz)
+            )
             for (j in (i + 1) until sorted.size) {
                 if (consumed[j]) continue
                 val cand = sorted[j]
@@ -278,7 +300,10 @@ object HeatmapSpatialClusterEngine {
                 val rawDLng = abs(cand.lng - seed.lng)
                 val wrappedDLng = min(rawDLng, 360.0 - rawDLng)
                 if (abs(cand.lat - seed.lat) > maxLatDeltaDeg || wrappedDLng > maxLngDeltaDeg) continue
-                val candMhz = cand.frequencyMhz ?: Bogey.normalizeGhzToMhz(cand.frequencyGhz)
+                val candMhz = sanitizeFrequencyMhzForBand(
+                    cand.band,
+                    cand.frequencyMhz ?: Bogey.normalizeGhzToMhz(cand.frequencyGhz)
+                )
                 if (seedMhz != null && candMhz != null &&
                     !RadarSignalIntelligence.frequenciesMatchMhz(seedMhz, candMhz, 5)
                 ) {
@@ -309,14 +334,22 @@ object HeatmapSpatialClusterEngine {
                 if (m.endedAtMs > lastMs) lastMs = m.endedAtMs
                 if (roadName.isEmpty() && m.roadName.isNotBlank()) roadName = m.roadName
                 if (aiNote == null && !m.aiExplanation.isNullOrBlank()) aiNote = m.aiExplanation
-                (m.frequencyMhz ?: Bogey.normalizeGhzToMhz(m.frequencyGhz))?.let { mhz ->
+                sanitizeFrequencyMhzForBand(
+                    m.band,
+                    m.frequencyMhz ?: Bogey.normalizeGhzToMhz(m.frequencyGhz)
+                )?.let { mhz ->
                     val bucketMhz = ((mhz + 5) / 10) * 10
-                    freqBucketsMhz[bucketMhz] = (freqBucketsMhz[bucketMhz] ?: 0) + 1
+                    if (isValidFrequencyForBand(seed.band, bucketMhz)) {
+                        freqBucketsMhz[bucketMhz] = (freqBucketsMhz[bucketMhz] ?: 0) + 1
+                    }
                 }
             }
 
             val inv = 1.0 / members.size.toDouble()
-            val dominantFreq = freqBucketsMhz.maxByOrNull { it.value }?.key?.let { Bogey.mhzToGhz(it) } ?: seed.frequencyGhz
+            val dominantFreq = freqBucketsMhz.maxByOrNull { it.value }?.key
+                ?.takeIf { isValidFrequencyForBand(seed.band, it) }
+                ?.let { Bogey.mhzToGhz(it) }
+                ?: sanitizeFrequencyGhzForBand(seed.band, seed.frequencyGhz)
             val protectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(seed.band)
             out.add(
                 HeatmapAlertGroup(

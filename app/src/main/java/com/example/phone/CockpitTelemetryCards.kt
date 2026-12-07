@@ -137,16 +137,21 @@ internal fun HeroTelemetryBanner(
         0.35f
     }
 
+    val themeColors = RadarTheme.colors
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
             .border(
-                1.dp,
-                if (serviceRunning) ElectricCyan.copy(alpha = 0.45f) else CockpitOutline,
+                themeColors.cardBorderWidth,
+                when {
+                    themeColors.isBanditMode -> themeColors.outline
+                    serviceRunning -> ElectricCyan.copy(alpha = 0.45f)
+                    else -> CockpitOutline
+                },
                 RoundedCornerShape(22.dp)
             )
-            .background(CockpitCard)
+            .background(if (themeColors.isBanditMode) themeColors.card else CockpitCard)
     ) {
         Image(
             painter = painterResource(id = R.drawable.img_radar_cockpit_banner_1794623437717),
@@ -160,8 +165,8 @@ internal fun HeroTelemetryBanner(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            CockpitObsidian.copy(alpha = 0.52f),
-                            CockpitObsidian.copy(alpha = 0.92f)
+                            (if (themeColors.isBanditMode) themeColors.canvas else CockpitObsidian).copy(alpha = 0.58f),
+                            (if (themeColors.isBanditMode) themeColors.canvas else CockpitObsidian).copy(alpha = 0.94f)
                         )
                     )
                 )
@@ -181,7 +186,7 @@ internal fun HeroTelemetryBanner(
                     Text(
                         text = "RADAR HUD",
                         style = MaterialTheme.typography.titleLarge,
-                        color = Color.White,
+                        color = if (themeColors.isBanditMode) themeColors.headerText else Color.White,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -548,7 +553,7 @@ private fun DockActionTile(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = bgColor,
-        border = BorderStroke(1.dp, borderColor),
+        border = BorderStroke(colors.cardBorderWidth, borderColor),
         modifier = modifier
             .heightIn(min = 56.dp)
             .clip(RoundedCornerShape(14.dp))
@@ -591,7 +596,14 @@ internal fun EnforcementRiskGaugeCard(
     }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, tierColor.copy(alpha = 0.48f)),
+        border = BorderStroke(
+            width = tc.cardBorderWidth,
+            color = when {
+                score >= 70 -> tierColor
+                tc.isBanditMode -> tc.outline
+                else -> tierColor.copy(alpha = 0.48f)
+            }
+        ),
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()
@@ -621,7 +633,7 @@ internal fun EnforcementRiskGaugeCard(
                         text = "ENFORCEMENT RISK",
                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.2.sp),
                         fontWeight = FontWeight.Bold,
-                        color = tc.textSecondary,
+                        color = if (tc.isBanditMode) tc.headerText else tc.textSecondary,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
@@ -810,7 +822,7 @@ internal fun UnidenTelemetryCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(
-            width = if (activeAlert != null) 2.5.dp else 1.dp,
+            width = if (activeAlert != null) 2.5.dp else tc.cardBorderWidth,
             color = if (activeAlert != null) accent else tc.outline
         ),
         shape = RoundedCornerShape(18.dp)
@@ -841,7 +853,8 @@ internal fun UnidenTelemetryCard(
                     Column {
                         Text(
                             text = if (isConnected) "$modelName Receiver" else "Radar Receiver",
-                            style = MaterialTheme.typography.titleMedium
+                            style = MaterialTheme.typography.titleMedium,
+                            color = tc.headerText
                         )
                         val sub = when (connectionState) {
                             is UnidenConnectionState.Connected -> "${connectionState.deviceName} • ${if (isMuted) "MUTED" else "ARMED"}"

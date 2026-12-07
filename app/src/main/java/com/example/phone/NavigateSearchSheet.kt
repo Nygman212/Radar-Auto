@@ -93,7 +93,7 @@ internal fun PlacePredictionCard(
     val tc = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(tc.cardBorderWidth, MaterialTheme.colorScheme.outline),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -164,7 +164,7 @@ internal fun RecentDestinationCard(
     val tc = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, tc.outline),
+        border = BorderStroke(tc.cardBorderWidth, tc.outline),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -229,7 +229,7 @@ internal fun NavigateReadyEmptyCard() {
     val tc = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, tc.outline),
+        border = BorderStroke(tc.cardBorderWidth, tc.outline),
         shape = RoundedCornerShape(18.dp)
     ) {
         Column(
@@ -251,6 +251,7 @@ internal fun NavigateReadyEmptyCard() {
             Text(
                 text = "Ready for TomTom Traffic & Corridor Filtering",
                 style = MaterialTheme.typography.titleMedium,
+                color = tc.headerText,
                 textAlign = TextAlign.Center
             )
             Text(

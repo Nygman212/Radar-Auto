@@ -376,7 +376,7 @@ internal fun AboutHeaderCard(
             .fillMaxWidth()
             .testTag("about_header_card"),
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.outline),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(18.dp)
     ) {
         Column(
@@ -416,7 +416,7 @@ internal fun AboutHeaderCard(
                         text = stringResource(R.string.app_name),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
-                        color = colors.textPrimary,
+                        color = colors.headerText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

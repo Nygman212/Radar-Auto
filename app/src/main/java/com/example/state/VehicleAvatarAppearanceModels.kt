@@ -105,8 +105,19 @@ enum class ConvertibleInteriorColor(
     );
 
     companion object {
-        fun fromStorageName(raw: String?): ConvertibleInteriorColor? =
-            entries.firstOrNull { it.name == raw }
+        val CORAL_RED: ConvertibleInteriorColor get() = CORAL_CARMINE_RED
+        val TAN: ConvertibleInteriorColor get() = TAN_CREAM
+
+        fun fromStorageName(raw: String?): ConvertibleInteriorColor? {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            return when (clean.uppercase(java.util.Locale.US)) {
+                "BLACK" -> BLACK
+                "CORAL_CARMINE_RED", "CORAL_RED", "RED" -> CORAL_CARMINE_RED
+                "TAN_CREAM", "TAN", "CREAM" -> TAN_CREAM
+                else -> entries.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+            }
+        }
 
         fun defaultForModel(model: VehicleAvatarModel): ConvertibleInteriorColor =
             if (model == VehicleAvatarModel.BMW_E93) CORAL_CARMINE_RED else BLACK
@@ -114,7 +125,7 @@ enum class ConvertibleInteriorColor(
 }
 
 /**
- * Roof actuation mode for Mustang Convertible and BMW E93.
+ * Roof actuation mode for Mustang Convertible, BMW E93, generic Convertible, and weather-actuated Sunroofs.
  */
 enum class ConvertibleRoofMode(
     val displayName: String,
@@ -124,9 +135,26 @@ enum class ConvertibleRoofMode(
     TOP_DOWN("Top Down", "Top Down"),
     TOP_UP("Top Up", "Top Up");
 
+    fun labelFor(isSunroof: Boolean): String = when (this) {
+        AUTO_WEATHER -> displayName
+        TOP_DOWN -> if (isSunroof) "Open" else displayName
+        TOP_UP -> if (isSunroof) "Closed" else displayName
+    }
+
     companion object {
-        fun fromStorageName(raw: String?): ConvertibleRoofMode =
-            entries.firstOrNull { it.name == raw } ?: AUTO_WEATHER
+        val OPEN: ConvertibleRoofMode get() = TOP_DOWN
+        val CLOSED: ConvertibleRoofMode get() = TOP_UP
+
+        fun fromStorageName(raw: String?): ConvertibleRoofMode {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return AUTO_WEATHER
+            return when (clean.uppercase(java.util.Locale.US)) {
+                "AUTO_WEATHER", "AUTO" -> AUTO_WEATHER
+                "TOP_DOWN", "OPEN" -> TOP_DOWN
+                "TOP_UP", "CLOSED" -> TOP_UP
+                else -> entries.firstOrNull { it.name.equals(clean, ignoreCase = true) } ?: AUTO_WEATHER
+            }
+        }
     }
 }
 
@@ -229,7 +257,7 @@ data class ModelPaintSwatch(
  */
 object ModelPaintCatalog {
 
-    private val standardSwatches: List<ModelPaintSwatch> = VehiclePaintColor.entries.map { paint ->
+    private val standardSwatches: List<ModelPaintSwatch> = VehiclePaintColor.factoryEntries.map { paint ->
         ModelPaintSwatch(
             paintColor = paint,
             displayName = paint.displayName,
@@ -426,6 +454,9 @@ object ModelPaintCatalog {
         model: VehicleAvatarModel,
         paintColor: VehiclePaintColor
     ): VehiclePaintColor {
+        if (paintColor == VehiclePaintColor.CUSTOM) {
+            return VehiclePaintColor.CUSTOM
+        }
         val allowed = swatchesFor(model)
         return if (allowed.any { it.paintColor == paintColor }) {
             paintColor
@@ -436,11 +467,144 @@ object ModelPaintCatalog {
 
     fun resolveSwatch(
         model: VehicleAvatarModel,
-        paintColor: VehiclePaintColor
+        paintColor: VehiclePaintColor,
+        customBodyColorHex: String? = null
     ): ModelPaintSwatch {
+        val normalizedCustomHex = CustomColorHexUtils.normalizeHex(customBodyColorHex)
+        if (paintColor == VehiclePaintColor.CUSTOM || normalizedCustomHex != null) {
+            val hexToUse = normalizedCustomHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_BODY_HEX
+            return CustomColorHexUtils.derivePaintSwatch(hexToUse)
+        }
         val normalized = normalizePaintForModel(model, paintColor)
         return swatchesFor(model).firstOrNull { it.paintColor == normalized }
             ?: standardSwatches.first()
+    }
+}
+
+/**
+ * Top-down vehicle paint finish option (`GLOSS` | `MATTE` | `METALLIC`, default `GLOSS`).
+ */
+enum class PaintFinish(
+    val displayName: String,
+    val shortLabel: String
+) {
+    GLOSS("Gloss", "Gloss"),
+    MATTE("Matte", "Matte"),
+    METALLIC("Metallic", "Metallic");
+
+    companion object {
+        fun fromStorageName(raw: String?): PaintFinish =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: GLOSS
+    }
+}
+
+typealias VehiclePaintFinish = PaintFinish
+
+/**
+ * Pure utility for validating `#RRGGBB` hex strings, converting between RGB/HSV/Hex,
+ * and deriving 4-tone top-down vehicle paint swatches (`highlight`, `midtone`, `base`, `shadow`)
+ * from custom hex colors.
+ */
+object CustomColorHexUtils {
+    const val DEFAULT_CUSTOM_BODY_HEX: String = "#2563EB"
+    const val DEFAULT_CUSTOM_STRIPE_HEX: String = "#38BDF8"
+
+    private val HEX_6_REGEX = Regex("^[0-9A-Fa-f]{6}$")
+
+    fun normalizeHex(raw: String?): String? {
+        val clean = raw?.trim()?.removePrefix("#")?.trim().orEmpty()
+        if (!HEX_6_REGEX.matches(clean)) return null
+        return "#${clean.uppercase(java.util.Locale.US)}"
+    }
+
+    fun isValidHex(raw: String?): Boolean = normalizeHex(raw) != null
+
+    fun parseHexToArgb(raw: String?): Int? {
+        val norm = normalizeHex(raw) ?: return null
+        val rgb = norm.substring(1).toIntOrNull(16) ?: return null
+        return (0xFF shl 24) or (rgb and 0xFFFFFF)
+    }
+
+    fun formatArgbToHex(argb: Int): String =
+        String.format(java.util.Locale.US, "#%06X", argb and 0xFFFFFF)
+
+    fun isLightArgb(argb: Int): Boolean {
+        val r = (argb shr 16) and 0xFF
+        val g = (argb shr 8) and 0xFF
+        val b = argb and 0xFF
+        val luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        return luminance >= 0.58
+    }
+
+    private fun blendRgb(fromArgb: Int, toArgb: Int, ratio: Float): Int {
+        val t = ratio.coerceIn(0f, 1f)
+        val inv = 1f - t
+        val r = (((fromArgb shr 16) and 0xFF) * inv + ((toArgb shr 16) and 0xFF) * t).toInt().coerceIn(0, 255)
+        val g = (((fromArgb shr 8) and 0xFF) * inv + ((toArgb shr 8) and 0xFF) * t).toInt().coerceIn(0, 255)
+        val b = ((fromArgb and 0xFF) * inv + (toArgb and 0xFF) * t).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    fun derivePaintSwatch(rawHex: String?): ModelPaintSwatch {
+        val normHex = normalizeHex(rawHex) ?: DEFAULT_CUSTOM_BODY_HEX
+        val baseArgb = parseHexToArgb(normHex) ?: VehiclePaintColor.CUSTOM.baseArgb
+        val highlightArgb = blendRgb(baseArgb, 0xFFFFFFFF.toInt(), 0.30f)
+        val midtoneArgb = blendRgb(baseArgb, 0xFFFFFFFF.toInt(), 0.12f)
+        val shadowArgb = blendRgb(baseArgb, 0xFF06090F.toInt(), 0.48f)
+        return ModelPaintSwatch(
+            paintColor = VehiclePaintColor.CUSTOM,
+            displayName = "Custom ($normHex)",
+            baseArgb = baseArgb,
+            highlightArgb = highlightArgb,
+            midtoneArgb = midtoneArgb,
+            shadowArgb = shadowArgb,
+            isLightPaint = isLightArgb(baseArgb)
+        )
+    }
+
+    /**
+     * Converts HSV (`hueDeg` in `0..360`, `saturation` in `0..1`, `value` in `0..1`) to opaque ARGB.
+     */
+    fun hsvToArgb(hueDeg: Float, saturation: Float, value: Float): Int {
+        val h = ((hueDeg % 360f) + 360f) % 360f
+        val s = saturation.coerceIn(0f, 1f)
+        val v = value.coerceIn(0f, 1f)
+        val c = v * s
+        val x = c * (1f - kotlin.math.abs(((h / 60f) % 2f) - 1f))
+        val m = v - c
+        val (r1, g1, b1) = when {
+            h < 60f -> Triple(c, x, 0f)
+            h < 120f -> Triple(x, c, 0f)
+            h < 180f -> Triple(0f, c, x)
+            h < 240f -> Triple(0f, x, c)
+            h < 300f -> Triple(x, 0f, c)
+            else -> Triple(c, 0f, x)
+        }
+        val r = kotlin.math.round((r1 + m) * 255f).toInt().coerceIn(0, 255)
+        val g = kotlin.math.round((g1 + m) * 255f).toInt().coerceIn(0, 255)
+        val b = kotlin.math.round((b1 + m) * 255f).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    /**
+     * Converts an ARGB color to HSV (`Triple(hueDeg, saturation, value)`).
+     */
+    fun argbToHsv(argb: Int): Triple<Float, Float, Float> {
+        val r = ((argb shr 16) and 0xFF) / 255f
+        val g = ((argb shr 8) and 0xFF) / 255f
+        val b = (argb and 0xFF) / 255f
+        val max = maxOf(r, g, b)
+        val min = minOf(r, g, b)
+        val delta = max - min
+        val hue = when {
+            delta < 1e-5f -> 0f
+            max == r -> 60f * (((g - b) / delta) % 6f)
+            max == g -> 60f * (((b - r) / delta) + 2f)
+            else -> 60f * (((r - g) / delta) + 4f)
+        }.let { if (it < 0f) it + 360f else it }
+        val sat = if (max <= 1e-5f) 0f else (delta / max).coerceIn(0f, 1f)
+        val value = max.coerceIn(0f, 1f)
+        return Triple(hue, sat, value)
     }
 }
 
@@ -533,7 +697,17 @@ data class MysteryAnimationFrame(
             headlightsOn: Boolean,
             isPreviewCard: Boolean
         ): Boolean {
-            if (appearance.model != VehicleAvatarModel.MYSTERY) return false
+            if (appearance.model != VehicleAvatarModel.MYSTERY) {
+                return if (!isPreviewCard) {
+                    ReactiveAvatarEffectsState.needsAnimationTicker(
+                        appearance = appearance,
+                        speedMph = speedMph,
+                        hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+                    )
+                } else {
+                    false
+                }
+            }
             val simulateTest = isPreviewCard && appearance.mysteryTestAnimationsEnabled
             val effectiveSpeed = if (simulateTest) TEST_SIMULATED_SPEED_MPH else speedMph.coerceAtLeast(0.0)
             val effectiveAlert = simulateTest || hasLiveBogeyOrPoliceAlert
@@ -601,6 +775,385 @@ data class MysteryAnimationFrame(
  * Complete, immutable visual configuration for rendering a vehicle avatar on the phone preview,
  * phone map, and Android Auto map. Stored per-vehicle inside [VehicleProfile].
  */
+typealias VehicleRoofRails = FlexRoofRails
+
+/**
+ * Generic archetype roof configuration (`SOLID` | `GLOSS_BLACK` | `SUNROOF` | `PANO`).
+ */
+enum class GenericRoofStyle(
+    val displayName: String,
+    val shortLabel: String
+) {
+    SOLID("Solid Body-Color", "Solid"),
+    GLOSS_BLACK("Gloss Black Cap", "Gloss Black"),
+    SUNROOF("Sunroof", "Sunroof"),
+    PANO("Panoramic Glass", "Pano Glass");
+
+    companion object {
+        fun fromStorageName(raw: String?): GenericRoofStyle =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: SOLID
+    }
+}
+
+/**
+ * Sunroof panel fill option (`GLASS` | `BODY_COLOR`).
+ */
+enum class SunroofPanelType(
+    val displayName: String,
+    val shortLabel: String
+) {
+    GLASS("Tinted Glass", "Glass"),
+    BODY_COLOR("Body-Color", "Body-Color");
+
+    companion object {
+        fun fromStorageName(raw: String?): SunroofPanelType =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: GLASS
+    }
+}
+
+/**
+ * Roof cargo box / ski box configuration (`NONE` | `GLOSS_BLACK` | `BODY_COLOR`).
+ */
+enum class RoofCargoBoxStyle(
+    val displayName: String,
+    val shortLabel: String
+) {
+    NONE("None", "None"),
+    GLOSS_BLACK("Gloss Black", "Gloss Black"),
+    BODY_COLOR("Body-Color", "Body-Color");
+
+    companion object {
+        fun fromStorageName(raw: String?): RoofCargoBoxStyle =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: NONE
+    }
+}
+
+/**
+ * Headlight beam color temperature (`COOL_LED` | `WARM_HALOGEN` | `FRENCH_YELLOW`).
+ */
+enum class HeadlightTemp(
+    val displayName: String,
+    val shortLabel: String,
+    val beamCoreArgb: Int,
+    val beamMidArgb: Int,
+    val noseGlowArgb: Int,
+    val noseCoreArgb: Int,
+    val drlArgb: Int
+) {
+    COOL_LED(
+        displayName = "Cool LED (6000K)",
+        shortLabel = "Cool LED",
+        beamCoreArgb = 0xFFE0F8FF.toInt(),
+        beamMidArgb = 0xFF7DE1FF.toInt(),
+        noseGlowArgb = 0xC87DEBFF.toInt(),
+        noseCoreArgb = 0xFFFFFFFF.toInt(),
+        drlArgb = 0xB9D2E8FA.toInt()
+    ),
+    WARM_HALOGEN(
+        displayName = "Warm Halogen (3200K)",
+        shortLabel = "Warm Halogen",
+        beamCoreArgb = 0xFFFFF4D6.toInt(),
+        beamMidArgb = 0xFFFCD34D.toInt(),
+        noseGlowArgb = 0xC8FBBF24.toInt(),
+        noseCoreArgb = 0xFFFFFAEB.toInt(),
+        drlArgb = 0xB9FDE68A.toInt()
+    ),
+    FRENCH_YELLOW(
+        displayName = "French Yellow (2800K)",
+        shortLabel = "French Yellow",
+        beamCoreArgb = 0xFFFEF08A.toInt(),
+        beamMidArgb = 0xFFEAB308.toInt(),
+        noseGlowArgb = 0xD0FACC15.toInt(),
+        noseCoreArgb = 0xFFFEF9C3.toInt(),
+        drlArgb = 0xC2FACC15.toInt()
+    );
+
+    companion object {
+        fun fromStorageName(raw: String?): HeadlightTemp =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: COOL_LED
+    }
+}
+
+/**
+ * Pickup Truck cab configuration (`CREW_CAB` | `REGULAR_CAB`).
+ */
+enum class PickupCabStyle(
+    val displayName: String,
+    val shortLabel: String
+) {
+    CREW_CAB("Crew Cab (4-Door)", "Crew Cab"),
+    REGULAR_CAB("Regular Cab (2-Door)", "Regular Cab");
+
+    companion object {
+        fun fromStorageName(raw: String?): PickupCabStyle =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: CREW_CAB
+    }
+}
+
+/**
+ * Pickup Truck cargo bed length (`SHORT_BED` | `LONG_BED`).
+ */
+enum class PickupBedLength(
+    val displayName: String,
+    val shortLabel: String
+) {
+    SHORT_BED("Short Bed", "Short Bed"),
+    LONG_BED("Long Bed", "Long Bed");
+
+    companion object {
+        fun fromStorageName(raw: String?): PickupBedLength =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: SHORT_BED
+    }
+}
+
+/**
+ * Motorcycle rider helmet color key (`MATCHING_ACCENT` or `WHITE` / `BLACK` / `RED` / `BLUE` / `SILVER`).
+ */
+enum class RiderHelmetColor(
+    val displayName: String,
+    val shortLabel: String,
+    val fixedArgb: Int?
+) {
+    MATCHING_ACCENT("Body Match", "Match", null),
+    WHITE("Pearl White", "White", 0xFFF8FAFC.toInt()),
+    BLACK("Stealth Black", "Black", 0xFF1E293B.toInt()),
+    RED("Racing Red", "Red", 0xFFDC2626.toInt()),
+    BLUE("Cobalt Blue", "Blue", 0xFF2563EB.toInt()),
+    SILVER("Titanium Silver", "Silver", 0xFFCBD5E1.toInt());
+
+    fun resolveArgb(bodyPaintSwatch: ModelPaintSwatch): Int =
+        fixedArgb ?: bodyPaintSwatch.highlightArgb
+
+    companion object {
+        fun fromStorageName(raw: String?): RiderHelmetColor {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return MATCHING_ACCENT
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.shortLabel.equals(clean, ignoreCase = true)
+            } ?: MATCHING_ACCENT
+        }
+    }
+}
+
+/**
+ * Per-vehicle reactive perimeter halo mode (`OFF` | `ALERT_PULSE` | `NIGHT_GLOW_AND_ALERT`).
+ * Opt-in (default `OFF`) and Android Auto SA-1 safe.
+ */
+enum class ReactiveAlertHaloMode(
+    val displayName: String,
+    val shortLabel: String
+) {
+    OFF("Off", "Off"),
+    ALERT_PULSE("Alert Pulse", "Alert Pulse"),
+    NIGHT_GLOW_AND_ALERT("Night Glow + Alert", "Night + Alert");
+
+    companion object {
+        fun fromStorageName(raw: String?): ReactiveAlertHaloMode {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return OFF
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.displayName.equals(clean, ignoreCase = true) ||
+                    it.shortLabel.equals(clean, ignoreCase = true)
+            } ?: OFF
+        }
+    }
+}
+
+/**
+ * Quantized render stages for the reactive perimeter halo so bitmap caching remains bounded.
+ */
+enum class ReactiveAlertHaloStage {
+    NONE,
+    NIGHT_AMBIENT,
+    ALERT_PULSE_A,
+    ALERT_PULSE_B
+}
+
+/**
+ * Stateful longitudinal G-force hysteresis latch (`-0.15G` engage / `-0.08G` release)
+ * with a strict `> 3.0 mph` moving gate so stationary idle jitter never flickers brake lights.
+ */
+object BrakeLightHysteresisGate {
+    const val ENGAGE_LONG_G_THRESHOLD: Float = -0.15f
+    const val RELEASE_LONG_G_THRESHOLD: Float = -0.08f
+    const val MIN_MOVING_SPEED_MPH: Double = 3.0
+
+    @Volatile
+    private var latchedBraking: Boolean = false
+
+    fun resolveLiveBraking(
+        longitudinalG: Float,
+        speedMph: Double
+    ): Boolean {
+        if (!speedMph.isFinite() || speedMph <= MIN_MOVING_SPEED_MPH || !longitudinalG.isFinite()) {
+            latchedBraking = false
+            return false
+        }
+        latchedBraking = when {
+            longitudinalG <= ENGAGE_LONG_G_THRESHOLD -> true
+            longitudinalG >= RELEASE_LONG_G_THRESHOLD -> false
+            else -> latchedBraking
+        }
+        return latchedBraking
+    }
+
+    fun evaluateStateless(
+        longitudinalG: Float,
+        speedMph: Double,
+        previouslyEngaged: Boolean = false
+    ): Boolean {
+        if (!speedMph.isFinite() || speedMph <= MIN_MOVING_SPEED_MPH || !longitudinalG.isFinite()) {
+            return false
+        }
+        return when {
+            longitudinalG <= ENGAGE_LONG_G_THRESHOLD -> true
+            longitudinalG >= RELEASE_LONG_G_THRESHOLD -> false
+            else -> previouslyEngaged
+        }
+    }
+
+    fun reset() {
+        latchedBraking = false
+    }
+}
+
+/**
+ * Resolved frame state for Featured & Generic vehicle reactive telemetry effects.
+ * Quantized into discrete values so [com.example.overlays.MachEVehicleDrawable] LRU bitmap cache
+ * hits cleanly with zero per-frame heap churn.
+ */
+data class ReactiveAvatarEffectsState(
+    val brakeLightsActive: Boolean = false,
+    val alertHaloStage: ReactiveAlertHaloStage = ReactiveAlertHaloStage.NONE,
+    val slipstreamPhase: Int = 0
+) {
+    val hasAnyActiveEffect: Boolean
+        get() = brakeLightsActive ||
+            alertHaloStage != ReactiveAlertHaloStage.NONE ||
+            slipstreamPhase > 0
+
+    companion object {
+        val INACTIVE = ReactiveAvatarEffectsState()
+
+        /**
+         * Returns true when an active Uniden R8 radar/laser bogey, IO Ghost Tail hold,
+         * OR an active WzSabre alert is present for reactive perimeter halo pulsing.
+         */
+        fun hasActiveBogeyOrSabreAlert(
+            activeRadarAlert: UnidenAlert?,
+            bandDashboard: RadarBandDashboardState?,
+            sabreAlerts: List<RoadAlert>,
+            activeThreatUiState: ActiveThreatUiState? = null
+        ): Boolean {
+            if (MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
+                    activeRadarAlert = activeRadarAlert,
+                    bandDashboard = bandDashboard,
+                    sabreAlerts = sabreAlerts,
+                    activeThreatUiState = activeThreatUiState
+                )
+            ) {
+                return true
+            }
+            return sabreAlerts.isNotEmpty()
+        }
+
+        fun needsAnimationTicker(
+            appearance: VehicleAvatarAppearance,
+            speedMph: Double,
+            hasLiveBogeyOrPoliceAlert: Boolean,
+            testEffectsOverride: Boolean = false,
+            banditOverrideActive: Boolean = false
+        ): Boolean {
+            if (banditOverrideActive || appearance.model == VehicleAvatarModel.MYSTERY) return false
+            val effectiveSpeed = if (testEffectsOverride) 95.0 else speedMph.coerceAtLeast(0.0)
+            val effectiveAlert = testEffectsOverride || hasLiveBogeyOrPoliceAlert
+            val haloNeedsPulse = appearance.reactiveAlertHaloMode != ReactiveAlertHaloMode.OFF && effectiveAlert
+            val slipstreamNeedsTick = appearance.reactiveSlipstreamEnabled &&
+                effectiveSpeed.isFinite() &&
+                effectiveSpeed >= appearance.clampedReactiveSlipstreamMinMph.toDouble()
+            return haloNeedsPulse || slipstreamNeedsTick
+        }
+
+        fun resolve(
+            appearance: VehicleAvatarAppearance,
+            speedMph: Double,
+            longitudinalG: Float,
+            hasLiveBogeyOrPoliceAlert: Boolean,
+            headlightsOn: Boolean,
+            rawPhaseTick: Int = 0,
+            testEffectsOverride: Boolean = false,
+            banditOverrideActive: Boolean = false
+        ): ReactiveAvatarEffectsState {
+            // Reactive effects never override or interfere with Bandit Mode or Mystery ("?")
+            if (banditOverrideActive || appearance.model == VehicleAvatarModel.MYSTERY) {
+                return INACTIVE
+            }
+
+            val effectiveSpeedMph = if (testEffectsOverride) 95.0 else speedMph
+            val effectiveLongG = if (testEffectsOverride) -0.32f else longitudinalG
+            val effectiveAlert = if (testEffectsOverride) true else hasLiveBogeyOrPoliceAlert
+
+            val brakeActive = if (!appearance.reactiveBrakeLightsEnabled) {
+                false
+            } else if (testEffectsOverride) {
+                true
+            } else {
+                BrakeLightHysteresisGate.resolveLiveBraking(
+                    longitudinalG = effectiveLongG,
+                    speedMph = effectiveSpeedMph
+                )
+            }
+
+            val haloStage = when (appearance.reactiveAlertHaloMode) {
+                ReactiveAlertHaloMode.OFF -> ReactiveAlertHaloStage.NONE
+                ReactiveAlertHaloMode.ALERT_PULSE -> {
+                    if (effectiveAlert) {
+                        if ((rawPhaseTick and 1) == 0) {
+                            ReactiveAlertHaloStage.ALERT_PULSE_A
+                        } else {
+                            ReactiveAlertHaloStage.ALERT_PULSE_B
+                        }
+                    } else {
+                        ReactiveAlertHaloStage.NONE
+                    }
+                }
+                ReactiveAlertHaloMode.NIGHT_GLOW_AND_ALERT -> {
+                    if (effectiveAlert) {
+                        if ((rawPhaseTick and 1) == 0) {
+                            ReactiveAlertHaloStage.ALERT_PULSE_A
+                        } else {
+                            ReactiveAlertHaloStage.ALERT_PULSE_B
+                        }
+                    } else if (headlightsOn || testEffectsOverride) {
+                        ReactiveAlertHaloStage.NIGHT_AMBIENT
+                    } else {
+                        ReactiveAlertHaloStage.NONE
+                    }
+                }
+            }
+
+            val minSlipstreamMph = appearance.clampedReactiveSlipstreamMinMph.toDouble()
+            val slipstreamPhase = if (
+                appearance.reactiveSlipstreamEnabled &&
+                effectiveSpeedMph.isFinite() &&
+                effectiveSpeedMph >= minSlipstreamMph
+            ) {
+                ((rawPhaseTick.coerceAtLeast(0)) % 3) + 1
+            } else {
+                0
+            }
+
+            return ReactiveAvatarEffectsState(
+                brakeLightsActive = brakeActive,
+                alertHaloStage = haloStage,
+                slipstreamPhase = slipstreamPhase
+            )
+        }
+    }
+}
+
 data class VehicleAvatarAppearance(
     val model: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
     val paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
@@ -615,31 +1168,181 @@ data class VehicleAvatarAppearance(
     val lucidRoofStyle: LucidRoofStyle = LucidRoofStyle.GLASS_CANOPY,
     val lucidRoofArchTrim: LucidRoofArchTrim = LucidRoofArchTrim.PLATINUM_CHROME,
     val mysteryVehicleVariant: MysteryVehicleVariant = MysteryVehicleVariant.BATMOBILE,
-    val mysteryTestAnimationsEnabled: Boolean = false
+    val mysteryTestAnimationsEnabled: Boolean = false,
+    val genericRoofStyle: GenericRoofStyle = GenericRoofStyle.SOLID,
+    val sunroofPanelType: SunroofPanelType = SunroofPanelType.GLASS,
+    val roofCargoBoxStyle: RoofCargoBoxStyle = RoofCargoBoxStyle.NONE,
+    val headlightTemp: HeadlightTemp = HeadlightTemp.COOL_LED,
+    val pickupCabStyle: PickupCabStyle = PickupCabStyle.CREW_CAB,
+    val pickupBedLength: PickupBedLength = PickupBedLength.SHORT_BED,
+    val specialModEnabled: Boolean = false,
+    val riderHelmetColor: RiderHelmetColor = RiderHelmetColor.MATCHING_ACCENT,
+    val customBodyColorHex: String? = null,
+    val customStripeColorHex: String? = null,
+    val paintFinish: PaintFinish = PaintFinish.GLOSS,
+    val reactiveBrakeLightsEnabled: Boolean = DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED,
+    val reactiveAlertHaloMode: ReactiveAlertHaloMode = ReactiveAlertHaloMode.OFF,
+    val reactiveSlipstreamEnabled: Boolean = DEFAULT_REACTIVE_SLIPSTREAM_ENABLED,
+    val reactiveSlipstreamMinMph: Int = DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH
 ) {
+    /** Alias for `flexRoofRails` reused across Ford Flex and generic wagons/SUVs/CUVs/vans. */
+    val roofRails: VehicleRoofRails
+        get() = flexRoofRails
+
+    /** Alias for `convertibleRoofMode` reused across Mustang Convertible, BMW E93, generic Convertible, and Sunroof opening. */
+    val roofMode: ConvertibleRoofMode
+        get() = convertibleRoofMode
+
+    /** Alias for `convertibleMinTempF` (45°F–80°F, default 56°F). */
+    val openRoofMinTempF: Int
+        get() = clampedConvertibleMinTempF
+
+    /** Alias for `convertibleSoftTopColor`. */
+    val softTopColor: ConvertibleSoftTopColor
+        get() = convertibleSoftTopColor
+
+    /** Alias for `convertibleInteriorColor`. */
+    val interiorColor: ConvertibleInteriorColor
+        get() = convertibleInteriorColor
+
+    /** Alias for `stripeStyle`. */
+    val stripeColor: VehicleStripeStyle
+        get() = effectiveStripeStyle
+
+    val clampedReactiveSlipstreamMinMph: Int
+        get() = normalizeSlipstreamMinMph(reactiveSlipstreamMinMph)
+
+    val supportsReactiveEffects: Boolean
+        get() = model != VehicleAvatarModel.MYSTERY
+
+    val normalizedCustomBodyColorHex: String?
+        get() = CustomColorHexUtils.normalizeHex(customBodyColorHex)
+
+    val normalizedCustomStripeColorHex: String?
+        get() = if (model.supportsStripes) {
+            CustomColorHexUtils.normalizeHex(customStripeColorHex)
+        } else {
+            null
+        }
+
+    val isCustomBodyColorActive: Boolean
+        get() = paintColor == VehiclePaintColor.CUSTOM || normalizedCustomBodyColorHex != null
+
+    val isCustomStripeColorActive: Boolean
+        get() = model.supportsStripes && (
+            stripeStyle == VehicleStripeStyle.CUSTOM || normalizedCustomStripeColorHex != null
+            )
+
     val effectiveStripeStyle: VehicleStripeStyle
-        get() = VehicleStripeStyle.normalizeForModel(model, stripeStyle)
+        get() = if (!model.supportsStripes) {
+            VehicleStripeStyle.NONE
+        } else if (isCustomStripeColorActive) {
+            VehicleStripeStyle.CUSTOM
+        } else {
+            VehicleStripeStyle.normalizeForModel(model, stripeStyle)
+        }
 
     val effectivePaintColor: VehiclePaintColor
-        get() = ModelPaintCatalog.normalizePaintForModel(model, paintColor)
+        get() = if (isCustomBodyColorActive) {
+            VehiclePaintColor.CUSTOM
+        } else {
+            ModelPaintCatalog.normalizePaintForModel(model, paintColor)
+        }
 
     val resolvedPaintSwatch: ModelPaintSwatch
-        get() = ModelPaintCatalog.resolveSwatch(model, effectivePaintColor)
+        get() = ModelPaintCatalog.resolveSwatch(
+            model = model,
+            paintColor = effectivePaintColor,
+            customBodyColorHex = if (isCustomBodyColorActive) {
+                normalizedCustomBodyColorHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_BODY_HEX
+            } else {
+                null
+            }
+        )
+
+    val resolvedStripeArgb: Int?
+        get() = when {
+            !model.supportsStripes || effectiveStripeStyle == VehicleStripeStyle.NONE -> null
+            effectiveStripeStyle == VehicleStripeStyle.CUSTOM -> {
+                val hex = normalizedCustomStripeColorHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_STRIPE_HEX
+                CustomColorHexUtils.parseHexToArgb(hex) ?: VehicleStripeStyle.CUSTOM.stripeArgb
+            }
+            else -> effectiveStripeStyle.stripeArgb
+        }
+
+    val resolvedStripeDisplayName: String
+        get() = if (effectiveStripeStyle == VehicleStripeStyle.CUSTOM) {
+            val hex = normalizedCustomStripeColorHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_STRIPE_HEX
+            "Custom ($hex)"
+        } else {
+            effectiveStripeStyle.displayName
+        }
+
+    val resolvedStripeShortLabel: String
+        get() = if (effectiveStripeStyle == VehicleStripeStyle.CUSTOM) {
+            val hex = normalizedCustomStripeColorHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_STRIPE_HEX
+            "Custom ($hex)"
+        } else {
+            effectiveStripeStyle.shortLabel
+        }
+
+    val effectiveGenericRoofStyle: GenericRoofStyle
+        get() {
+            val allowed = model.supportedGenericRoofStyles
+            if (allowed.isEmpty()) return GenericRoofStyle.SOLID
+            return if (genericRoofStyle in allowed) genericRoofStyle else GenericRoofStyle.SOLID
+        }
+
+    val effectiveRoofRails: FlexRoofRails
+        get() = if (model == VehicleAvatarModel.FLEX || model.supportsGenericRoofRails) {
+            flexRoofRails
+        } else {
+            FlexRoofRails.NONE
+        }
+
+    val effectiveRoofCargoBoxStyle: RoofCargoBoxStyle
+        get() = if (model.supportsRoofCargoBox) roofCargoBoxStyle else RoofCargoBoxStyle.NONE
 
     val isConvertibleActive: Boolean
         get() = model == VehicleAvatarModel.BMW_E93 ||
+            model == VehicleAvatarModel.CONVERTIBLE ||
             (model == VehicleAvatarModel.MUSTANG && mustangBodyStyle == MustangBodyStyle.CONVERTIBLE)
+
+    val isSunroofWeatherActive: Boolean
+        get() = model.supportsGenericRoofSelector &&
+            !isConvertibleActive &&
+            effectiveGenericRoofStyle == GenericRoofStyle.SUNROOF
+
+    /**
+     * Collision Guard: True whenever an active Roof Cargo Box (`GLOSS_BLACK` or `BODY_COLOR`)
+     * is mounted over a sunroof-equipped vehicle, forcing the sunroof visually closed beneath the box.
+     */
+    val isRoofCargoBoxBlockingSunroof: Boolean
+        get() = isSunroofWeatherActive && effectiveRoofCargoBoxStyle != RoofCargoBoxStyle.NONE
+
+    /**
+     * True when the temporary "Preview Open" toggle chip should be displayed in the Phone Garage editor
+     * (strictly for generic SUNROOF vehicles and generic Convertible / Roadster; never for Featured Models).
+     */
+    val supportsPreviewOpenToggle: Boolean
+        get() = model == VehicleAvatarModel.CONVERTIBLE || isSunroofWeatherActive
+
+    val isOpenRoofWeatherApplicable: Boolean
+        get() = isConvertibleActive || isSunroofWeatherActive
 
     val clampedConvertibleMinTempF: Int
         get() = convertibleMinTempF.coerceIn(MIN_CONVERTIBLE_TEMP_F, MAX_CONVERTIBLE_TEMP_F)
 
     /**
-     * Resolves whether the convertible roof should be rendered retracted (Top Down).
-     * In [ConvertibleRoofMode.AUTO_WEATHER], retracts ONLY when ambient temperature is
+     * Resolves whether the convertible roof (or weather-actuated sunroof) should be rendered open/retracted.
+     * In [ConvertibleRoofMode.AUTO_WEATHER], opens ONLY when ambient temperature is
      * strictly greater than [clampedConvertibleMinTempF] AND there is no active precipitation.
+     * When [isRoofCargoBoxBlockingSunroof] is true, always returns false so the cargo box never floats
+     * over exposed interior seats.
      */
     fun isConvertibleTopDown(weather: AmbientWeatherSnapshot?): Boolean {
-        if (!isConvertibleActive) return false
+        if (!isOpenRoofWeatherApplicable) return false
+        if (isRoofCargoBoxBlockingSunroof) return false
         return when (convertibleRoofMode) {
             ConvertibleRoofMode.TOP_DOWN -> true
             ConvertibleRoofMode.TOP_UP -> false
@@ -651,15 +1354,58 @@ data class VehicleAvatarAppearance(
         }
     }
 
-    fun normalized(): VehicleAvatarAppearance = copy(
-        paintColor = ModelPaintCatalog.normalizePaintForModel(model, paintColor),
-        stripeStyle = VehicleStripeStyle.normalizeForModel(model, stripeStyle),
-        convertibleMinTempF = clampedConvertibleMinTempF
-    )
+    /**
+     * Resolves whether the convertible top or weather-actuated sunroof is effectively open for rendering,
+     * honoring the Roof Cargo Box collision guard.
+     */
+    fun isRoofEffectivelyOpen(rawOpenRequest: Boolean): Boolean {
+        if (!rawOpenRequest) return false
+        if (isConvertibleActive) return true
+        if (isSunroofWeatherActive && !isRoofCargoBoxBlockingSunroof) return true
+        return false
+    }
+
+    fun normalized(): VehicleAvatarAppearance {
+        val nextBodyHex = if (isCustomBodyColorActive) {
+            normalizedCustomBodyColorHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_BODY_HEX
+        } else {
+            null
+        }
+        val nextStripeHex = if (isCustomStripeColorActive) {
+            normalizedCustomStripeColorHex ?: CustomColorHexUtils.DEFAULT_CUSTOM_STRIPE_HEX
+        } else {
+            null
+        }
+        return copy(
+            paintColor = effectivePaintColor,
+            stripeStyle = effectiveStripeStyle,
+            genericRoofStyle = if (model.supportsGenericRoofSelector) effectiveGenericRoofStyle else genericRoofStyle,
+            convertibleMinTempF = clampedConvertibleMinTempF,
+            customBodyColorHex = nextBodyHex,
+            customStripeColorHex = nextStripeHex,
+            reactiveSlipstreamMinMph = clampedReactiveSlipstreamMinMph
+        )
+    }
 
     companion object {
         const val MIN_CONVERTIBLE_TEMP_F: Int = 45
         const val MAX_CONVERTIBLE_TEMP_F: Int = 80
         const val DEFAULT_CONVERTIBLE_MIN_TEMP_F: Int = 56
+
+        const val DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED: Boolean = true
+        const val DEFAULT_REACTIVE_SLIPSTREAM_ENABLED: Boolean = false
+        const val MIN_REACTIVE_SLIPSTREAM_MPH: Int = 55
+        const val MAX_REACTIVE_SLIPSTREAM_MPH: Int = 90
+        const val REACTIVE_SLIPSTREAM_MPH_STEP: Int = 5
+        const val DEFAULT_REACTIVE_SLIPSTREAM_MIN_MPH: Int = 75
+        val REACTIVE_SLIPSTREAM_MPH_OPTIONS: List<Int> = (MIN_REACTIVE_SLIPSTREAM_MPH..MAX_REACTIVE_SLIPSTREAM_MPH step REACTIVE_SLIPSTREAM_MPH_STEP).toList()
+
+        fun normalizeSlipstreamMinMph(raw: Int): Int {
+            val clamped = raw.coerceIn(MIN_REACTIVE_SLIPSTREAM_MPH, MAX_REACTIVE_SLIPSTREAM_MPH)
+            val snapped = ((clamped - MIN_REACTIVE_SLIPSTREAM_MPH + REACTIVE_SLIPSTREAM_MPH_STEP / 2) / REACTIVE_SLIPSTREAM_MPH_STEP) *
+                REACTIVE_SLIPSTREAM_MPH_STEP + MIN_REACTIVE_SLIPSTREAM_MPH
+            return snapped.coerceIn(MIN_REACTIVE_SLIPSTREAM_MPH, MAX_REACTIVE_SLIPSTREAM_MPH)
+        }
     }
 }
+

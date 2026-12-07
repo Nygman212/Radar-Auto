@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -77,6 +78,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -198,11 +200,15 @@ const val ROUTE_ABOUT = "about"
 
 class MainActivity : ComponentActivity() {
 
+    private var activeViewModel: RadarHudViewModel? = null
+    private var pendingQuickActionIntent by mutableStateOf<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             // Clear any stale exit flag left over from a prior car disconnect before app restart
             RadarAppState.acknowledgeExitHandled()
+            pendingQuickActionIntent = intent
         }
         configureAppCheck(this, intent)
         enableEdgeToEdge()
@@ -212,8 +218,15 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val viewModel: RadarHudViewModel = viewModel()
+            SideEffect { activeViewModel = viewModel }
+            LaunchedEffect(pendingQuickActionIntent) {
+                val quickIntent = pendingQuickActionIntent ?: return@LaunchedEffect
+                viewModel.handleQuickActionIntent(quickIntent)
+                pendingQuickActionIntent = null
+            }
             val settings by viewModel.settings.collectAsStateWithLifecycle()
-            val isDark = resolveDarkTheme(settings.appThemeMode)
+            val banditModeEnabled by viewModel.banditModeEnabled.collectAsStateWithLifecycle()
+            val isDark = resolveDarkTheme(settings.appThemeMode, banditModeEnabled)
 
             DisposableEffect(isDark) {
                 enableEdgeToEdge(
@@ -237,7 +250,10 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
 
-            RadarHudTheme(appThemeMode = settings.appThemeMode) {
+            RadarHudTheme(
+                appThemeMode = settings.appThemeMode,
+                banditModeEnabled = banditModeEnabled
+            ) {
                 val shouldExit by RadarAppState.shouldExitApp.collectAsStateWithLifecycle()
                 val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -266,6 +282,27 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         configureAppCheck(this, intent)
+        val vm = activeViewModel
+        if (vm != null) {
+            vm.handleQuickActionIntent(intent)
+        } else {
+            pendingQuickActionIntent = intent
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val vm = activeViewModel
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            hasWindowFocus() &&
+            vm != null &&
+            vm.shouldConsumeVolumeKeyForQuickMute()
+        ) {
+            if (event == null || event.repeatCount == 0) {
+                vm.executeQuickBogeyMute(sourceTag = "VOLUME_KEY")
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 }
 
@@ -829,7 +866,7 @@ private fun CompactMoreToolsSheet(
                 text = stringResource(R.string.more_menu_title),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
-                color = colors.textPrimary,
+                color = colors.headerText,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
             )
 
@@ -905,7 +942,7 @@ private fun CompactMoreMenuRow(
         shape = RoundedCornerShape(14.dp),
         color = if (selected) colors.accentContainer else colors.cardElevated,
         border = BorderStroke(
-            width = 1.dp,
+            width = colors.cardBorderWidth,
             color = if (selected) colors.accent else colors.outline
         ),
         modifier = Modifier

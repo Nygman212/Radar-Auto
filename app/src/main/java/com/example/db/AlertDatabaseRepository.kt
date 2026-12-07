@@ -5,9 +5,12 @@ import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.SabreAlertHistoryStore
 import com.example.lockout.LockoutStore
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.GeoLockoutRule
+import com.example.state.RadarBand
 import com.example.state.RoadAlert
 import com.example.state.SabreHistoricalAlert
+import com.example.state.sanitizeFrequencyMhzForBand
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -72,7 +75,10 @@ class AlertDatabaseRepository(
         .distinctUntilChanged()
 
     val allRadarEncountersFlow: Flow<List<AlertEncounter>> = allAlertsFlow
-        .map { rows -> rows.mapNotNull { it.toAlertEncounter() } }
+        .map { rows ->
+            rows.mapNotNull { it.toAlertEncounter() }
+                .filter { it.band != RadarBand.UNKNOWN }
+        }
         .distinctUntilChanged()
 
     val allSabreHistoryFlow: Flow<List<SabreHistoricalAlert>> = allAlertsFlow
@@ -171,16 +177,32 @@ class AlertDatabaseRepository(
         }
     }
 
+    private fun sanitizeEncounterForPersistence(encounter: AlertEncounter): AlertEncounter? {
+        if (encounter.band == RadarBand.UNKNOWN) return null
+        if (!isValidCoordinate(encounter.lat, encounter.lng)) return null
+        if (encounter.isJunked || encounter.isBsmFlagged || encounter.isMovingFollowSource) return null
+        val rawFreqMhz = encounter.frequencyMhz ?: Bogey.normalizeGhzToMhz(encounter.frequencyGhz)
+        val validFreqMhz = sanitizeFrequencyMhzForBand(encounter.band, rawFreqMhz)
+        val validFreqGhz = validFreqMhz?.let { Bogey.mhzToGhz(it) }
+        return if (validFreqMhz == encounter.frequencyMhz && validFreqGhz == encounter.frequencyGhz) {
+            encounter
+        } else {
+            encounter.copy(
+                frequencyMhz = validFreqMhz,
+                frequencyGhz = validFreqGhz
+            )
+        }
+    }
+
     suspend fun recordRadarEncounter(encounter: AlertEncounter, nowMs: Long = clock()) {
         if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
             com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
         ) {
             return
         }
-        if (!isValidCoordinate(encounter.lat, encounter.lng)) return
-        if (encounter.isJunked || encounter.isBsmFlagged || encounter.isMovingFollowSource) return
+        val clean = sanitizeEncounterForPersistence(encounter) ?: return
         withContext(Dispatchers.IO) {
-            alertDao.upsertAlert(AlertHistoryEntity.fromAlertEncounter(encounter))
+            alertDao.upsertAlert(AlertHistoryEntity.fromAlertEncounter(clean))
         }
     }
 
@@ -192,7 +214,7 @@ class AlertDatabaseRepository(
         }
         if (encounters.isEmpty()) return
         val entities = encounters
-            .filter { !it.isJunked && !it.isBsmFlagged && !it.isMovingFollowSource && isValidCoordinate(it.lat, it.lng) }
+            .mapNotNull { sanitizeEncounterForPersistence(it) }
             .map { AlertHistoryEntity.fromAlertEncounter(it) }
         if (entities.isEmpty()) return
         withContext(Dispatchers.IO) {
@@ -373,7 +395,9 @@ class AlertDatabaseRepository(
 
     suspend fun getRadarEncountersSince(cutoffMs: Long): List<AlertEncounter> {
         return withContext(Dispatchers.IO) {
-            alertDao.getAlertsSince(cutoffMs).mapNotNull { it.toAlertEncounter() }
+            alertDao.getAlertsSince(cutoffMs)
+                .mapNotNull { it.toAlertEncounter() }
+                .filter { it.band != RadarBand.UNKNOWN }
         }
     }
 

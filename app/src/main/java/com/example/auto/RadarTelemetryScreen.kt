@@ -87,10 +87,16 @@ class RadarTelemetryScreen(carContext: CarContext) : Screen(carContext) {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
+            if (!RadarAppState.serviceRunning.value) {
+                runCatching { RadarForegroundService.start(carContext.applicationContext) }
+            }
             RadarAppState.startVoiceRecognition()
         } else {
             carContext.requestPermissions(listOf(Manifest.permission.RECORD_AUDIO)) { approved, _ ->
                 if (approved.contains(Manifest.permission.RECORD_AUDIO)) {
+                    if (!RadarAppState.serviceRunning.value) {
+                        runCatching { RadarForegroundService.start(carContext.applicationContext) }
+                    }
                     RadarAppState.startVoiceRecognition()
                 } else {
                     CarToast.makeText(

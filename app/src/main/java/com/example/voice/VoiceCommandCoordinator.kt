@@ -7,6 +7,7 @@ import com.example.audio.AlertAudioManager
 import com.example.service.PlacesAutocompleteRepository
 import com.example.service.UnidenThreatSummaryService
 import com.example.state.RadarAppState
+import com.example.state.RadarBand
 import com.example.state.RouteDestination
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -62,17 +63,18 @@ class VoiceCommandCoordinator(
         RadarAppState.appendLog("VOICE", "Heard: \"$cleaned\"")
         when (val intent = VoiceCommandParser.parse(cleaned)) {
             VoiceIntent.MuteRadar -> {
-                RadarAppState.setR8Muted(true)
-                val feedback = "Radar detector muted"
+                audioManager.silenceRadarSpeech()
+                RadarAppState.activateQuickBogeyMute(durationMs = RadarAppState.MAX_MUTE_DURATION_MS)
+                val feedback = "MUTED 30s"
                 voiceManager.reportFeedback(cleaned, feedback)
-                audioManager.speak(feedback, queueFlush = true)
+                audioManager.playMuteConfirmationChirp()
             }
 
             VoiceIntent.UnmuteRadar -> {
-                RadarAppState.setR8Muted(false)
-                val feedback = "Radar detector unmuted"
+                RadarAppState.unmuteFromQuickHook()
+                val feedback = "Unmuted"
                 voiceManager.reportFeedback(cleaned, feedback)
-                audioManager.speak(feedback, queueFlush = true)
+                audioManager.speakVoiceCommandFeedback(feedback)
             }
 
             VoiceIntent.UserMark -> {
@@ -96,20 +98,25 @@ class VoiceCommandCoordinator(
                 val loc = RadarAppState.currentLocation.value
                 when {
                     active == null || loc == null -> {
-                        val feedback = "Active K or X band alert and GPS fix required to lock out"
+                        val feedback = "No lockable signal active"
                         voiceManager.reportFeedback(cleaned, feedback)
-                        audioManager.speak(feedback, queueFlush = true)
+                        audioManager.speakVoiceCommandFeedback(feedback)
                     }
-                    !com.example.lockout.LockoutEngine.isEligibleForAutoLockout(active.band) -> {
-                        val feedback = "${active.band.displayName} alerts cannot be locked out for safety"
+                    active.band == RadarBand.K || active.band == RadarBand.X || active.band == RadarBand.MRCD -> {
+                        RadarAppState.requestLockoutActiveAlert()
+                        val feedback = "Signal locked out"
                         voiceManager.reportFeedback(cleaned, feedback)
-                        audioManager.speak(feedback, queueFlush = true)
+                        audioManager.speakVoiceCommandFeedback(feedback)
+                    }
+                    active.band == RadarBand.KA || active.band == RadarBand.LASER -> {
+                        val feedback = "Cannot lock out ${active.band.displayName}"
+                        voiceManager.reportFeedback(cleaned, feedback)
+                        audioManager.speakVoiceCommandFeedback(feedback)
                     }
                     else -> {
-                        RadarAppState.requestLockoutActiveAlert()
-                        val feedback = "GPS lockout saved for ${active.band.displayName}"
+                        val feedback = "No lockable signal active"
                         voiceManager.reportFeedback(cleaned, feedback)
-                        audioManager.speak(feedback, queueFlush = true)
+                        audioManager.speakVoiceCommandFeedback(feedback)
                     }
                 }
             }

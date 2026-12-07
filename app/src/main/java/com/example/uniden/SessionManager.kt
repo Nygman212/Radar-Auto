@@ -1,7 +1,9 @@
 package com.example.uniden
 
+import com.example.sabre.AheadFilter
 import com.example.state.Bogey
 import com.example.state.DetectorCapabilities
+import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.UnidenAlert
@@ -70,6 +72,11 @@ class SessionManager {
         const val PERSISTENCE_DEBOUNCE_MS: Long = 1_500L
         const val IO_HIT_MAX_ACTIVE_RF_MS: Long = 3_000L
         const val GHOST_TAIL_DURATION_MS: Long = 6_000L
+        const val NON_KA_DROPOUT_BRIDGE_MS: Long = 2_800L
+        const val STATIONARY_SPEED_THRESHOLD_MPH: Double = 3.0
+        const val STATIONARY_RELOCK_WINDOW_MS: Long = 30_000L
+        const val STATIONARY_RELOCK_TOLERANCE_MHZ: Int = 15
+        const val STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS: Double = 25.0
         const val POLICE_KA_TOLERANCE_GHZ: Double = 0.050
         const val IO_KA_MIN_STRENGTH_TEN: Int = 3
         private const val POLICE_KA_TOLERANCE_MHZ: Int = 50
@@ -184,9 +191,39 @@ class SessionManager {
                 ghostFreqMhz = Bogey.normalizeGhzToMhz(ghostFreqGhz),
                 incomingFreqMhz = Bogey.normalizeGhzToMhz(incomingFreqGhz)
             )
+
+        fun matchesStationaryRelockMhz(
+            bandA: RadarBand,
+            freqAMhz: Int?,
+            bandB: RadarBand,
+            freqBMhz: Int?
+        ): Boolean {
+            if (bandA != bandB) return false
+            if (freqAMhz == null || freqBMhz == null) return true
+            return RadarSignalIntelligence.frequenciesMatchMhz(
+                freqAMhz,
+                freqBMhz,
+                STATIONARY_RELOCK_TOLERANCE_MHZ
+            )
+        }
+
+        internal fun isWithinStationaryDisplacement(
+            latA: Double?,
+            lngA: Double?,
+            latB: Double?,
+            lngB: Double?
+        ): Boolean {
+            if (latA == null || lngA == null || latB == null || lngB == null) return true
+            if (!latA.isFinite() || !lngA.isFinite() || !latB.isFinite() || !lngB.isFinite()) return true
+            return AheadFilter.haversineMeters(
+                LatLngPoint(latA, lngA),
+                LatLngPoint(latB, lngB)
+            ) < STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS
+        }
     }
 
     private data class DebounceCandidate(
+        val sessionId: String,
         val band: RadarBand,
         val frequencyGhz: Double?,
         val frequencyMhz: Int?,
@@ -195,10 +232,13 @@ class SessionManager {
         var peakSignalBars: Int,
         var maxBars: Int,
         var lastDirection: RadarDirection,
-        var latestAlert: UnidenAlert
+        var latestAlert: UnidenAlert,
+        var anchorLat: Double? = null,
+        var anchorLng: Double? = null
     )
 
     private data class ActiveSession(
+        val sessionId: String,
         val band: RadarBand,
         var frequencyGhz: Double?,
         var frequencyMhz: Int?,
@@ -208,10 +248,13 @@ class SessionManager {
         var maxBars: Int,
         var lastDirection: RadarDirection,
         var isInstantOnHit: Boolean,
-        var latestAlert: UnidenAlert
+        var latestAlert: UnidenAlert,
+        var anchorLat: Double? = null,
+        var anchorLng: Double? = null
     )
 
     private data class GhostTailSession(
+        val sessionId: String,
         val templateAlert: UnidenAlert,
         val band: RadarBand,
         val frequencyGhz: Double?,
@@ -220,7 +263,20 @@ class SessionManager {
         val maxBars: Int,
         val lastDirection: RadarDirection,
         val startedAtMs: Long,
-        val expiresAtMs: Long
+        val expiresAtMs: Long,
+        val anchorLat: Double? = null,
+        val anchorLng: Double? = null
+    )
+
+    private data class ClosedSessionMemory(
+        val sessionId: String,
+        val band: RadarBand,
+        val frequencyGhz: Double?,
+        val frequencyMhz: Int?,
+        val lastDirection: RadarDirection,
+        val closedAtMs: Long,
+        val anchorLat: Double? = null,
+        val anchorLng: Double? = null
     )
 
     var currentState: RadarSessionState = RadarSessionState.IDLE
@@ -229,6 +285,7 @@ class SessionManager {
     private var debounceCandidate: DebounceCandidate? = null
     private var activeSession: ActiveSession? = null
     private var ghostSession: GhostTailSession? = null
+    private var lastClosedSession: ClosedSessionMemory? = null
 
     val isGhostTailActive: Boolean
         get() = currentState == RadarSessionState.GHOST_TAIL && ghostSession != null
@@ -244,6 +301,7 @@ class SessionManager {
         debounceCandidate = null
         activeSession = null
         ghostSession = null
+        lastClosedSession = null
     }
 
     /**
@@ -259,6 +317,7 @@ class SessionManager {
             return SessionUpdate(
                 state = RadarSessionState.ACTIVE,
                 displayAlert = active.latestAlert.copy(
+                    id = active.sessionId,
                     isInstantOnHit = active.isInstantOnHit,
                     isGhostTail = false,
                     ghostTailRemainingSec = 0
@@ -318,10 +377,22 @@ class SessionManager {
 
     /**
      * Processes an incoming Uniden R8 packet (or `null` when RF signal clears) at [nowMs].
+     *
+     * When [speedMph] is `< 3.0 mph` (stopped at a light/intersection), preserves the active
+     * encounter across brief non-Ka dropouts (`2,800 ms`) and coalesces same-band re-locks
+     * within `±15 MHz` (or null frequency) for `30 s` within `< 25 m` displacement without
+     * regenerating the session ID or re-firing duplicate TTS.
      */
-    fun onPacket(alert: UnidenAlert?, nowMs: Long = System.currentTimeMillis()): SessionUpdate {
+    fun onPacket(
+        alert: UnidenAlert?,
+        nowMs: Long = System.currentTimeMillis(),
+        speedMph: Double? = null,
+        lat: Double? = null,
+        lng: Double? = null
+    ): SessionUpdate {
+        val isStationary = speedMph != null && speedMph.isFinite() && speedMph < STATIONARY_SPEED_THRESHOLD_MPH
         if (alert == null || alert.isJunked) {
-            return handleSignalLoss(nowMs)
+            return handleSignalLoss(nowMs, isStationary = isStationary, lat = lat, lng = lng)
         }
 
         val incomingFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
@@ -330,6 +401,16 @@ class SessionManager {
         val ghost = ghostSession
         if (currentState == RadarSessionState.GHOST_TAIL && ghost != null) {
             if (nowMs >= ghost.expiresAtMs) {
+                rememberClosedSession(
+                    sessionId = ghost.sessionId,
+                    band = ghost.band,
+                    frequencyGhz = ghost.frequencyGhz,
+                    frequencyMhz = ghost.frequencyMhz,
+                    lastDirection = ghost.lastDirection,
+                    closedAtMs = ghost.expiresAtMs,
+                    lat = ghost.anchorLat ?: lat,
+                    lng = ghost.anchorLng ?: lng
+                )
                 ghostSession = null
                 currentState = RadarSessionState.IDLE
             } else {
@@ -343,6 +424,7 @@ class SessionManager {
                     val promotedPeak = maxOf(ghost.peakSignalBars, alert.signalBars)
                     val promotedMax = maxOf(ghost.maxBars, alert.maxBars.coerceAtLeast(1))
                     val liveAlert = alert.copy(
+                        id = ghost.sessionId,
                         direction = effectiveDirection,
                         isInstantOnHit = true,
                         isGhostTail = false,
@@ -352,6 +434,7 @@ class SessionManager {
                     ghostSession = null
                     debounceCandidate = null
                     activeSession = ActiveSession(
+                        sessionId = ghost.sessionId,
                         band = RadarBand.KA,
                         frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz) ?: ghost.frequencyGhz,
                         frequencyMhz = resolvedMhz,
@@ -361,7 +444,9 @@ class SessionManager {
                         maxBars = promotedMax,
                         lastDirection = effectiveDirection,
                         isInstantOnHit = true,
-                        latestAlert = liveAlert
+                        latestAlert = liveAlert,
+                        anchorLat = ghost.anchorLat ?: lat,
+                        anchorLng = ghost.anchorLng ?: lng
                     )
                     currentState = RadarSessionState.ACTIVE
                     return SessionUpdate(
@@ -378,7 +463,13 @@ class SessionManager {
                 // A distinct high-priority threat (e.g. Laser or a different police Ka source) supersedes Ghost Tail
                 if (shouldBypassDebounce(alert)) {
                     ghostSession = null
-                    return promoteImmediatelyToActive(alert, nowMs, bypassTriggered = true)
+                    return promoteImmediatelyToActive(
+                        alert = alert,
+                        nowMs = nowMs,
+                        bypassTriggered = true,
+                        lat = lat,
+                        lng = lng
+                    )
                 }
 
                 // Weak/low-priority K/X/off-center Ka noise does NOT wipe an active police Ka Ghost Tail
@@ -389,7 +480,12 @@ class SessionManager {
         // 2. Check existing ACTIVE session
         val active = activeSession
         if (currentState == RadarSessionState.ACTIVE && active != null) {
-            if (matchesSameSourceMhz(active.band, active.frequencyMhz, alert.band, incomingFreqMhz)) {
+            val matchesActive = matchesSameSourceMhz(active.band, active.frequencyMhz, alert.band, incomingFreqMhz) ||
+                (isStationary &&
+                    matchesStationaryRelockMhz(active.band, active.frequencyMhz, alert.band, incomingFreqMhz) &&
+                    isWithinStationaryDisplacement(active.anchorLat, active.anchorLng, lat, lng))
+
+            if (matchesActive) {
                 active.lastRfSeenAtMs = nowMs
                 active.peakSignalBars = maxOf(active.peakSignalBars, alert.signalBars)
                 active.maxBars = maxOf(active.maxBars, alert.maxBars.coerceAtLeast(1))
@@ -402,7 +498,12 @@ class SessionManager {
                 if (alert.direction != RadarDirection.UNKNOWN) {
                     active.lastDirection = alert.direction
                 }
+                if (active.anchorLat == null && lat != null && lng != null) {
+                    active.anchorLat = lat
+                    active.anchorLng = lng
+                }
                 val liveAlert = alert.copy(
+                    id = active.sessionId,
                     direction = active.lastDirection,
                     isInstantOnHit = active.isInstantOnHit,
                     isGhostTail = false,
@@ -419,7 +520,23 @@ class SessionManager {
 
             // Different band/frequency arrived while ACTIVE
             if (shouldBypassDebounce(alert)) {
-                return promoteImmediatelyToActive(alert, nowMs, bypassTriggered = true)
+                rememberClosedSession(
+                    sessionId = active.sessionId,
+                    band = active.band,
+                    frequencyGhz = active.frequencyGhz,
+                    frequencyMhz = active.frequencyMhz,
+                    lastDirection = active.lastDirection,
+                    closedAtMs = nowMs,
+                    lat = active.anchorLat ?: lat,
+                    lng = active.anchorLng ?: lng
+                )
+                return promoteImmediatelyToActive(
+                    alert = alert,
+                    nowMs = nowMs,
+                    bypassTriggered = true,
+                    lat = lat,
+                    lng = lng
+                )
             }
 
             // If active session was a short Ka burst (< 3,000 ms), preserve it in GHOST_TAIL rather than letting K/X noise drop it
@@ -430,18 +547,76 @@ class SessionManager {
             }
 
             // Otherwise begin debouncing the new non-fast-path source
+            rememberClosedSession(
+                sessionId = active.sessionId,
+                band = active.band,
+                frequencyGhz = active.frequencyGhz,
+                frequencyMhz = active.frequencyMhz,
+                lastDirection = active.lastDirection,
+                closedAtMs = nowMs,
+                lat = active.anchorLat ?: lat,
+                lng = active.anchorLng ?: lng
+            )
             activeSession = null
-            return beginOrAdvanceDebounce(alert, nowMs)
+            return beginOrAdvanceDebounce(alert, nowMs, lat = lat, lng = lng)
         }
 
-        // 3. IDLE or DEBOUNCING -> fast-path or 1,500 ms persistence debounce
-        if (shouldBypassDebounce(alert)) {
-            return promoteImmediatelyToActive(alert, nowMs, bypassTriggered = true)
+        // 3. Check short non-Ka dropout bridge (<= 2.8s) or stationary re-lock coalescing (< 3 mph, ±15 MHz, 30s, < 25m)
+        val closed = lastClosedSession
+        if (closed != null) {
+            val sinceClosedMs = (nowMs - closed.closedAtMs).coerceAtLeast(0L)
+            val nonKaShortBridge = closed.band != RadarBand.KA &&
+                sinceClosedMs <= NON_KA_DROPOUT_BRIDGE_MS &&
+                matchesSameSourceMhz(closed.band, closed.frequencyMhz, alert.band, incomingFreqMhz)
+            val stationaryRelock = isStationary &&
+                sinceClosedMs <= STATIONARY_RELOCK_WINDOW_MS &&
+                matchesStationaryRelockMhz(closed.band, closed.frequencyMhz, alert.band, incomingFreqMhz) &&
+                isWithinStationaryDisplacement(closed.anchorLat, closed.anchorLng, lat, lng)
+
+            if (nonKaShortBridge || stationaryRelock) {
+                val effectiveDirection = if (alert.direction != RadarDirection.UNKNOWN) {
+                    alert.direction
+                } else {
+                    closed.lastDirection
+                }
+                val resolvedMhz = incomingFreqMhz ?: closed.frequencyMhz
+                val bridgedAlert = alert.copy(
+                    id = closed.sessionId,
+                    direction = effectiveDirection,
+                    frequencyMhz = resolvedMhz,
+                    frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz) ?: closed.frequencyGhz
+                )
+                return promoteImmediatelyToActive(
+                    alert = bridgedAlert,
+                    nowMs = nowMs,
+                    bypassTriggered = shouldBypassDebounce(alert),
+                    overrideSessionId = closed.sessionId,
+                    suppressDuplicateTts = true,
+                    lat = closed.anchorLat ?: lat,
+                    lng = closed.anchorLng ?: lng
+                )
+            }
         }
-        return beginOrAdvanceDebounce(alert, nowMs)
+
+        // 4. IDLE or DEBOUNCING -> fast-path or 1,500 ms persistence debounce
+        if (shouldBypassDebounce(alert)) {
+            return promoteImmediatelyToActive(
+                alert = alert,
+                nowMs = nowMs,
+                bypassTriggered = true,
+                lat = lat,
+                lng = lng
+            )
+        }
+        return beginOrAdvanceDebounce(alert, nowMs, lat = lat, lng = lng)
     }
 
-    private fun handleSignalLoss(nowMs: Long): SessionUpdate {
+    private fun handleSignalLoss(
+        nowMs: Long,
+        isStationary: Boolean = false,
+        lat: Double? = null,
+        lng: Double? = null
+    ): SessionUpdate {
         val ghost = ghostSession
         if (currentState == RadarSessionState.GHOST_TAIL && ghost != null) {
             return buildGhostTailUpdate(ghost, nowMs, entered = false)
@@ -453,6 +628,32 @@ class SessionManager {
             if (active.band == RadarBand.KA && activeRfDurationMs < IO_HIT_MAX_ACTIVE_RF_MS) {
                 return enterGhostTail(active, nowMs)
             }
+            // Hold brief non-Ka null heartbeat dropouts while stationary (< 3 mph) so the active card & ID don't flicker
+            val sinceLastRfMs = (nowMs - active.lastRfSeenAtMs).coerceAtLeast(0L)
+            if (isStationary && active.band != RadarBand.KA && sinceLastRfMs < NON_KA_DROPOUT_BRIDGE_MS) {
+                return SessionUpdate(
+                    state = RadarSessionState.ACTIVE,
+                    displayAlert = active.latestAlert.copy(
+                        id = active.sessionId,
+                        isInstantOnHit = active.isInstantOnHit,
+                        isGhostTail = false,
+                        ghostTailRemainingSec = 0
+                    ),
+                    isInstantOnHit = active.isInstantOnHit,
+                    isGhostTail = false,
+                    suppressDuplicateTts = true
+                )
+            }
+            rememberClosedSession(
+                sessionId = active.sessionId,
+                band = active.band,
+                frequencyGhz = active.frequencyGhz,
+                frequencyMhz = active.frequencyMhz,
+                lastDirection = active.lastDirection,
+                closedAtMs = nowMs,
+                lat = active.anchorLat ?: lat,
+                lng = active.anchorLng ?: lng
+            )
             activeSession = null
             debounceCandidate = null
             currentState = RadarSessionState.IDLE
@@ -469,20 +670,49 @@ class SessionManager {
         return SessionUpdate(state = RadarSessionState.IDLE, displayAlert = null)
     }
 
+    private fun rememberClosedSession(
+        sessionId: String,
+        band: RadarBand,
+        frequencyGhz: Double?,
+        frequencyMhz: Int?,
+        lastDirection: RadarDirection,
+        closedAtMs: Long,
+        lat: Double?,
+        lng: Double?
+    ) {
+        lastClosedSession = ClosedSessionMemory(
+            sessionId = sessionId,
+            band = band,
+            frequencyGhz = frequencyGhz,
+            frequencyMhz = frequencyMhz,
+            lastDirection = lastDirection,
+            closedAtMs = closedAtMs,
+            anchorLat = lat,
+            anchorLng = lng
+        )
+    }
+
     private fun promoteImmediatelyToActive(
         alert: UnidenAlert,
         nowMs: Long,
-        bypassTriggered: Boolean
+        bypassTriggered: Boolean,
+        overrideSessionId: String? = null,
+        suppressDuplicateTts: Boolean = false,
+        lat: Double? = null,
+        lng: Double? = null
     ): SessionUpdate {
         debounceCandidate = null
         ghostSession = null
+        val stableId = overrideSessionId ?: alert.id
         val liveAlert = alert.copy(
+            id = stableId,
             isInstantOnHit = alert.isInstantOnHit,
             isGhostTail = false,
             ghostTailRemainingSec = 0
         )
         val resolvedMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
         activeSession = ActiveSession(
+            sessionId = stableId,
             band = alert.band,
             frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz),
             frequencyMhz = resolvedMhz,
@@ -492,7 +722,9 @@ class SessionManager {
             maxBars = alert.maxBars.coerceAtLeast(1),
             lastDirection = alert.direction,
             isInstantOnHit = alert.isInstantOnHit,
-            latestAlert = liveAlert
+            latestAlert = liveAlert,
+            anchorLat = lat,
+            anchorLng = lng
         )
         currentState = RadarSessionState.ACTIVE
         return SessionUpdate(
@@ -500,11 +732,17 @@ class SessionManager {
             displayAlert = liveAlert,
             isInstantOnHit = alert.isInstantOnHit,
             isGhostTail = false,
-            bypassDebounceTriggered = bypassTriggered
+            bypassDebounceTriggered = bypassTriggered,
+            suppressDuplicateTts = suppressDuplicateTts
         )
     }
 
-    private fun beginOrAdvanceDebounce(alert: UnidenAlert, nowMs: Long): SessionUpdate {
+    private fun beginOrAdvanceDebounce(
+        alert: UnidenAlert,
+        nowMs: Long,
+        lat: Double? = null,
+        lng: Double? = null
+    ): SessionUpdate {
         val incomingFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
         val existing = debounceCandidate
         val sameSource = existing != null &&
@@ -518,11 +756,16 @@ class SessionManager {
             if (alert.direction != RadarDirection.UNKNOWN) {
                 existing.lastDirection = alert.direction
             }
+            if (existing.anchorLat == null && lat != null && lng != null) {
+                existing.anchorLat = lat
+                existing.anchorLng = lng
+            }
             existing.latestAlert = alert
             val elapsedMs = (nowMs - existing.startedAtMs).coerceAtLeast(0L)
             if (elapsedMs >= PERSISTENCE_DEBOUNCE_MS) {
                 debounceCandidate = null
                 val liveAlert = alert.copy(
+                    id = existing.sessionId,
                     direction = existing.lastDirection,
                     isInstantOnHit = false,
                     isGhostTail = false,
@@ -530,6 +773,7 @@ class SessionManager {
                 )
                 val resolvedMhz = incomingFreqMhz ?: existing.frequencyMhz
                 activeSession = ActiveSession(
+                    sessionId = existing.sessionId,
                     band = alert.band,
                     frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(resolvedMhz) ?: existing.frequencyGhz,
                     frequencyMhz = resolvedMhz,
@@ -539,7 +783,9 @@ class SessionManager {
                     maxBars = existing.maxBars,
                     lastDirection = existing.lastDirection,
                     isInstantOnHit = false,
-                    latestAlert = liveAlert
+                    latestAlert = liveAlert,
+                    anchorLat = existing.anchorLat ?: lat,
+                    anchorLng = existing.anchorLng ?: lng
                 )
                 currentState = RadarSessionState.ACTIVE
                 return SessionUpdate(
@@ -555,6 +801,7 @@ class SessionManager {
         }
 
         debounceCandidate = DebounceCandidate(
+            sessionId = alert.id,
             band = alert.band,
             frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(incomingFreqMhz),
             frequencyMhz = incomingFreqMhz,
@@ -563,7 +810,9 @@ class SessionManager {
             peakSignalBars = alert.signalBars,
             maxBars = alert.maxBars.coerceAtLeast(1),
             lastDirection = alert.direction,
-            latestAlert = alert
+            latestAlert = alert,
+            anchorLat = lat,
+            anchorLng = lng
         )
         currentState = RadarSessionState.DEBOUNCING
         return SessionUpdate(state = RadarSessionState.DEBOUNCING, displayAlert = null)
@@ -573,7 +822,9 @@ class SessionManager {
         activeSession = null
         debounceCandidate = null
         val ghost = GhostTailSession(
+            sessionId = active.sessionId,
             templateAlert = active.latestAlert.copy(
+                id = active.sessionId,
                 band = active.band,
                 frequencyGhz = active.frequencyGhz,
                 signalBars = active.peakSignalBars,
@@ -591,7 +842,9 @@ class SessionManager {
             maxBars = active.maxBars,
             lastDirection = active.lastDirection,
             startedAtMs = nowMs,
-            expiresAtMs = nowMs + GHOST_TAIL_DURATION_MS
+            expiresAtMs = nowMs + GHOST_TAIL_DURATION_MS,
+            anchorLat = active.anchorLat,
+            anchorLng = active.anchorLng
         )
         ghostSession = ghost
         currentState = RadarSessionState.GHOST_TAIL
@@ -605,6 +858,16 @@ class SessionManager {
     ): SessionUpdate {
         val remainingMs = (ghost.expiresAtMs - nowMs).coerceAtLeast(0L)
         if (remainingMs <= 0L) {
+            rememberClosedSession(
+                sessionId = ghost.sessionId,
+                band = ghost.band,
+                frequencyGhz = ghost.frequencyGhz,
+                frequencyMhz = ghost.frequencyMhz,
+                lastDirection = ghost.lastDirection,
+                closedAtMs = nowMs,
+                lat = ghost.anchorLat,
+                lng = ghost.anchorLng
+            )
             ghostSession = null
             currentState = RadarSessionState.IDLE
             return SessionUpdate(
@@ -619,6 +882,7 @@ class SessionManager {
         }
         val remainingSec = ceil(remainingMs / 1_000.0).toInt().coerceIn(1, 6)
         val ghostAlert = ghost.templateAlert.copy(
+            id = ghost.sessionId,
             signalBars = ghost.peakSignalBars,
             maxBars = ghost.maxBars,
             frequencyGhz = ghost.frequencyGhz,

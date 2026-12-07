@@ -37,6 +37,7 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
     private val dotView: View
     private val labelView: TextView
     private var lastIsNight: Boolean? = null
+    private var lastIsBanditMode: Boolean? = null
     private var isCompactLowDpiMode: Boolean = false
 
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
@@ -92,16 +93,28 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
     }
 
     fun applyTheme(isNight: Boolean) {
-        if (lastIsNight == isNight) return
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        if (lastIsNight == isNight && lastIsBanditMode == isBandit) return
         lastIsNight = isNight
-        if (isNight) {
-            bgDrawable.setColor(Color.argb(236, 15, 23, 42))
-            bgDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(245, 158, 11))
-            labelView.setTextColor(Color.WHITE)
-        } else {
-            bgDrawable.setColor(Color.argb(246, 248, 250, 252))
-            bgDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(194, 94, 0))
-            labelView.setTextColor(Color.rgb(15, 23, 42))
+        lastIsBanditMode = isBandit
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(244, 9, 9, 11) // #09090B
+        when {
+            isBandit -> {
+                bgDrawable.setColor(banditGlossBlack)
+                bgDrawable.setStroke(dp(2.5f).coerceAtLeast(1), banditGold)
+                labelView.setTextColor(banditGold)
+            }
+            isNight -> {
+                bgDrawable.setColor(Color.argb(236, 15, 23, 42))
+                bgDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(245, 158, 11))
+                labelView.setTextColor(Color.WHITE)
+            }
+            else -> {
+                bgDrawable.setColor(Color.argb(246, 248, 250, 252))
+                bgDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(194, 94, 0))
+                labelView.setTextColor(Color.rgb(15, 23, 42))
+            }
         }
     }
 
@@ -155,6 +168,7 @@ class AutoIncidentReportOverlayView(context: Context) : LinearLayout(context) {
     private val optionViews = mutableListOf<Pair<IncidentOption, TextView>>()
     private val cancelButtonView: TextView
     private var lastIsNight: Boolean? = null
+    private var lastIsBanditMode: Boolean? = null
 
     val optionCount: Int get() = optionViews.size
 
@@ -239,22 +253,37 @@ class AutoIncidentReportOverlayView(context: Context) : LinearLayout(context) {
     }
 
     fun applyTheme(isNight: Boolean) {
-        if (lastIsNight == isNight) return
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        if (lastIsNight == isNight && lastIsBanditMode == isBandit) return
         lastIsNight = isNight
-        if (isNight) {
-            cardBackgroundDrawable.setColor(Color.argb(246, 11, 17, 30))
-            cardBackgroundDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(0, 229, 255))
-            headerView.setTextColor(Color.rgb(0, 229, 255))
-            cancelBackgroundDrawable.setColor(Color.rgb(30, 41, 59))
-            cancelBackgroundDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(140, 148, 163, 184))
-            cancelButtonView.setTextColor(Color.rgb(226, 232, 240))
-        } else {
-            cardBackgroundDrawable.setColor(Color.argb(250, 248, 250, 252))
-            cardBackgroundDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(3, 105, 161))
-            headerView.setTextColor(Color.rgb(3, 105, 161))
-            cancelBackgroundDrawable.setColor(Color.rgb(226, 232, 240))
-            cancelBackgroundDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(140, 71, 85, 105))
-            cancelButtonView.setTextColor(Color.rgb(15, 23, 42))
+        lastIsBanditMode = isBandit
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(246, 9, 9, 11) // #09090B
+        when {
+            isBandit -> {
+                cardBackgroundDrawable.setColor(banditGlossBlack)
+                cardBackgroundDrawable.setStroke(dp(2.5f).coerceAtLeast(1), banditGold)
+                headerView.setTextColor(banditGold)
+                cancelBackgroundDrawable.setColor(Color.rgb(20, 20, 23))
+                cancelBackgroundDrawable.setStroke(dp(1.2f).coerceAtLeast(1), banditGold)
+                cancelButtonView.setTextColor(banditGold)
+            }
+            isNight -> {
+                cardBackgroundDrawable.setColor(Color.argb(246, 11, 17, 30))
+                cardBackgroundDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(0, 229, 255))
+                headerView.setTextColor(Color.rgb(0, 229, 255))
+                cancelBackgroundDrawable.setColor(Color.rgb(30, 41, 59))
+                cancelBackgroundDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(140, 148, 163, 184))
+                cancelButtonView.setTextColor(Color.rgb(226, 232, 240))
+            }
+            else -> {
+                cardBackgroundDrawable.setColor(Color.argb(250, 248, 250, 252))
+                cardBackgroundDrawable.setStroke(dp(1.8f).coerceAtLeast(1), Color.rgb(3, 105, 161))
+                headerView.setTextColor(Color.rgb(3, 105, 161))
+                cancelBackgroundDrawable.setColor(Color.rgb(226, 232, 240))
+                cancelBackgroundDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.argb(140, 71, 85, 105))
+                cancelButtonView.setTextColor(Color.rgb(15, 23, 42))
+            }
         }
     }
 

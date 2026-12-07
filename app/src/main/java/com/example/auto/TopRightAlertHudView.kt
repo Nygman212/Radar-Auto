@@ -67,6 +67,75 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             val norm = detectorShortName.trim().uppercase(Locale.US)
             return norm != "R4" && norm != "R3" && norm != "R1"
         }
+
+        /**
+         * Returns true when [rawReason] contains an explicit radar mute / lockout / quiet-ride
+         * suppression keyword (distinguishing suppression reasons from gun-family hints like
+         * `"Stalker DSR 2X"` or `"Strong Front"`).
+         */
+        fun hasExplicitMuteReasonKeyword(rawReason: String?): Boolean {
+            val norm = rawReason?.trim()?.uppercase(Locale.US).orEmpty()
+            if (norm.isEmpty()) return false
+            return norm.contains("MUTE") ||
+                norm.contains("LOCKOUT") ||
+                norm.contains("LOCKED OUT") ||
+                norm.contains("LOW-SPEED") ||
+                norm.contains("LOW SPEED") ||
+                norm.contains("LOW SPD") ||
+                norm.contains("QUIET") ||
+                norm.contains("<=") ||
+                norm.contains("LIMIT") ||
+                norm.contains("GPS LOSS") ||
+                norm.contains("GPS DEAD") ||
+                norm.contains("DEAD ZONE") ||
+                norm.contains("BSM") ||
+                norm.contains("FILTERED")
+        }
+
+        /**
+         * Resolves the explicit single-line `MUTED` badge text for an active muted or locked-out
+         * radar card:
+         * - Timed mute (`mutedRemainingSeconds > 0`): `"MUTED ${mutedRemainingSeconds}s"`
+         * - GPS Lockout / Auto-Mute: `"MUTED · LOCKOUT"`
+         * - Low-Speed Quiet: `"MUTED · LOW SPD"`
+         * - Quiet `<=` Speed Limit: `"MUTED · <= LIMIT"`
+         * - GPS-Loss Mute: `"MUTED · GPS LOSS"`
+         * - Manual / Hardware / Instant / Other Mute: `"MUTED"`
+         */
+        fun resolveExplicitMuteBadgeLabel(
+            mutedRemainingSeconds: Int,
+            muteReason: String?,
+            primaryStatus: BogeyTelemetryStatus = BogeyTelemetryStatus.LIVE_THREAT
+        ): String {
+            if (mutedRemainingSeconds > 0) {
+                return "MUTED ${mutedRemainingSeconds}s"
+            }
+            val norm = muteReason?.trim()?.uppercase(Locale.US).orEmpty()
+            return when {
+                norm.contains("GPS LOSS") ||
+                    norm.contains("GPS DEAD") ||
+                    norm.contains("DEAD ZONE") ||
+                    (norm.contains("TUNNEL") && norm.contains("GPS")) ->
+                    "MUTED · GPS LOSS"
+                norm.contains("LOCKOUT") ||
+                    norm.contains("LOCKED OUT") ||
+                    norm.contains("AUTO-MUTE ZONE") ||
+                    norm.contains("AUTO MUTE ZONE") ->
+                    "MUTED · LOCKOUT"
+                norm.contains("LOW-SPEED") ||
+                    norm.contains("LOW SPEED") ||
+                    norm.contains("LOW SPD") ||
+                    (norm.contains("QUIET") && norm.contains("<") && !norm.contains("<=")) ->
+                    "MUTED · LOW SPD"
+                norm.contains("<=") ||
+                    norm.contains("LIMIT") ||
+                    norm.contains("MARGIN") ->
+                    "MUTED · <= LIMIT"
+                primaryStatus == BogeyTelemetryStatus.LOCKED_OUT ->
+                    "MUTED · LOCKOUT"
+                else -> "MUTED"
+            }
+        }
     }
 
     protected val density: Float = context.resources.displayMetrics.density
@@ -139,12 +208,13 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastIsCorrelatedThreat: Boolean = false
     private var lastGhostRemainingSec: Int = 0
     private var lastMutedSeconds: Int = 0
+    private var lastMuteReason: String? = null
     private var lastPrimaryBand: RadarBand = RadarBand.KA
     private var lastBogeys: List<TrackedBogey> = emptyList()
     private var lastIlluminatedDirections: Set<RadarDirection> = emptySet()
     private var lastPrimaryDirection: RadarDirection = RadarDirection.UNKNOWN
 
-    // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 verification
+    // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
     val maxCardWidthPx: Int
         get() = dp(if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP)
@@ -164,6 +234,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         .joinToString(" • ") { it.labelText }
     val directionText: String get() = RadarBandMeterRenderer.compactDirectionArrow(lastPrimaryDirection)
     open val muteHintText: String get() = muteHintView.text.toString()
+    open val isShowingMuteHint: Boolean get() = muteHintView.visibility == View.VISIBLE
+    val activeMuteReason: String? get() = lastMuteReason
     open val isShowingSilent: Boolean get() = lastIsSilent
     val isExpandedRadarLayout: Boolean get() = lastBogeys.isNotEmpty()
     val renderedSignalBars: Int get() = primarySignalMeterView.activeBars
@@ -298,6 +370,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             setPadding(dp(5f), dp(1.5f), dp(5f), dp(1.5f))
             background = muteHintDrawable
             maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -419,7 +493,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         driverMode: DriverMode = DriverMode.ENTHUSIAST,
         maxSecondaryRows: Int = MAX_SECONDARY_BOGEY_ROWS,
         capabilities: DetectorCapabilities? = null,
-        normalizedBogeys: List<Bogey> = emptyList()
+        normalizedBogeys: List<Bogey> = emptyList(),
+        muteReason: String? = null
     ) {
         if (capabilities != null) {
             activeCapabilities = capabilities
@@ -449,9 +524,15 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                     } else {
                         RadarDirection.UNKNOWN
                     }
+                    val mergedStatus = if (matched?.isMuted == true && tb.status == BogeyTelemetryStatus.LIVE_THREAT) {
+                        BogeyTelemetryStatus.LOCKED_OUT
+                    } else {
+                        tb.status
+                    }
                     tb.copy(
                         frequencyGhz = normalizedGhz,
                         direction = normalizedDir,
+                        status = mergedStatus,
                         isPriority = matched?.isPriority ?: tb.isPriority
                     )
                 }
@@ -486,6 +567,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             lastBogeys = emptyList()
             lastIlluminatedDirections = emptySet()
             lastPrimaryDirection = RadarDirection.UNKNOWN
+            lastMuteReason = null
             if (visibility != View.GONE) {
                 visibility = View.GONE
             }
@@ -520,10 +602,17 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             primary.band == RadarBand.LASER ||
             primary.band == RadarBand.KA ||
             primary.signalBars >= 5
+
+        val primaryDetailSuppression = primary.detailLabel?.takeIf { hasExplicitMuteReasonKeyword(it) }
+        val resolvedMuteReason = muteReason?.takeIf { it.isNotBlank() } ?: primaryDetailSuppression
+        lastMuteReason = resolvedMuteReason
         lastIsSilent = if (isGhostTail) {
             false
         } else {
-            isMuted || lastMutedSeconds > 0 || primary.status != BogeyTelemetryStatus.LIVE_THREAT
+            isMuted ||
+                lastMutedSeconds > 0 ||
+                primary.status != BogeyTelemetryStatus.LIVE_THREAT ||
+                hasExplicitMuteReasonKeyword(resolvedMuteReason)
         }
 
         // 1. Left V1 Directional Arrow Pod + Circular Bogey Counter
@@ -605,11 +694,16 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         confirmedThreatBadgeView.visibility = if (primary.isCorrelatedThreat) View.VISIBLE else View.GONE
 
-        if (lastMutedSeconds > 0) {
-            val mutedStr = "MUTE ${lastMutedSeconds}s"
+        if (lastIsSilent) {
+            val mutedStr = resolveExplicitMuteBadgeLabel(
+                mutedRemainingSeconds = lastMutedSeconds,
+                muteReason = resolvedMuteReason ?: primary.detailLabel,
+                primaryStatus = primary.status
+            )
             if (muteHintView.text != mutedStr) muteHintView.text = mutedStr
             muteHintView.visibility = View.VISIBLE
         } else {
+            if (muteHintView.text.isNotEmpty()) muteHintView.text = ""
             muteHintView.visibility = View.GONE
         }
 
@@ -653,6 +747,10 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (supportsArrows && primary.direction != RadarDirection.UNKNOWN) {
                 append(", ")
                 append(primary.direction.name.lowercase(Locale.US))
+            }
+            if (lastIsSilent && muteHintView.visibility == View.VISIBLE) {
+                append(", ")
+                append(muteHintView.text)
             }
             if (sorted.size > 1) {
                 append(", ")
@@ -795,19 +893,33 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     private fun applyRadarCardStyling(isNight: Boolean) {
         lastIsNight = isNight
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        val effectiveNight = isNight || isBandit
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(246, 9, 9, 11) // #09090B
         val pulseAmberPhase = lastIsGhostTail && (lastGhostRemainingSec % 2 == 1)
 
+        // Tactical safety invariant (User Clarification A1):
+        // Keep tactical red or amber border on active alerts; use metallic gold border only when muted/non-critical.
         val borderColor = when {
             lastIsGhostTail -> if (pulseAmberPhase) Color.rgb(245, 158, 11) else Color.rgb(239, 68, 68)
-            lastIsSilent -> if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
+            lastIsSilent -> if (isBandit) banditGold else if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
             lastPrimaryBand == RadarBand.LASER || lastPrimaryBand == RadarBand.KA || lastIsCritical ->
                 Color.rgb(239, 68, 68)
             lastPrimaryBand == RadarBand.K || lastPrimaryBand == RadarBand.MRCD ->
                 Color.rgb(245, 158, 11)
+            isBandit -> banditGold
             else -> Color.rgb(56, 189, 248)
         }
 
-        if (isNight) {
+        if (isBandit) {
+            cardBackgroundDrawable.setColor(banditGlossBlack)
+            primaryTitleView.setTextColor(Color.WHITE)
+            secondaryDividerView.setBackgroundColor(Color.argb(120, 212, 175, 55))
+            moreBadgeDrawable.setColor(Color.rgb(43, 34, 10))
+            moreBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), banditGold)
+            moreBadgeView.setTextColor(banditGold)
+        } else if (isNight) {
             val bg = when {
                 lastIsGhostTail -> Color.argb(244, 42, 16, 14)
                 lastIsCritical && !lastIsSilent -> Color.argb(244, 34, 10, 16)
@@ -829,7 +941,11 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             moreBadgeView.setTextColor(Color.rgb(15, 23, 42))
         }
 
-        val strokeDp = if (lastIsCritical && !lastIsSilent || lastIsGhostTail) 2.2f else 1.5f
+        val strokeDp = when {
+            isBandit -> 2.5f
+            lastIsCritical && !lastIsSilent || lastIsGhostTail -> 2.2f
+            else -> 1.5f
+        }
         if (lastIsGhostTail) {
             cardBackgroundDrawable.setStroke(
                 dp(strokeDp).coerceAtLeast(2),
@@ -1353,6 +1469,9 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         lastWazeCategory = category
         lastWazeCritical = isCritical
         lastWazeSilent = isSilent
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        val banditGold = Color.rgb(212, 175, 55)
+        val banditGlossBlack = Color.argb(246, 9, 9, 11)
 
         val badgeColor = when {
             isSilent -> Color.rgb(71, 85, 105)
@@ -1360,17 +1479,32 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             else -> Color.rgb(217, 119, 6)
         }
         val borderColor = when {
-            isSilent -> if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
+            isSilent -> if (isBandit) banditGold else if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
             category == ActiveThreatCategory.POLICE || isCritical -> Color.rgb(239, 68, 68)
             else -> Color.rgb(245, 158, 11)
         }
         cardBackgroundDrawable.setColor(
-            if (isNight) Color.argb(242, 11, 17, 30) else Color.argb(248, 248, 250, 252)
+            when {
+                isBandit -> banditGlossBlack
+                isNight -> Color.argb(242, 11, 17, 30)
+                else -> Color.argb(248, 248, 250, 252)
+            }
         )
-        cardBackgroundDrawable.setStroke(dp(if (isCritical && !isSilent) 1.8f else 1.3f).coerceAtLeast(1), borderColor)
+        val strokeDp = when {
+            isBandit -> 2.5f
+            isCritical && !isSilent -> 1.8f
+            else -> 1.3f
+        }
+        cardBackgroundDrawable.setStroke(dp(strokeDp).coerceAtLeast(1), borderColor)
         wazeBadgeDrawable.setColor(badgeColor)
 
-        if (isNight) {
+        if (isBandit) {
+            wazeMoreDrawable.setColor(Color.rgb(43, 34, 10))
+            wazeMoreDrawable.setStroke(dp(1f).coerceAtLeast(1), banditGold)
+            wazeMoreBadgeView.setTextColor(banditGold)
+            wazeTitleView.setTextColor(Color.WHITE)
+            wazeSubtitleView.setTextColor(Color.rgb(229, 216, 176))
+        } else if (isNight) {
             wazeMoreDrawable.setColor(Color.rgb(30, 41, 59))
             wazeMoreDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(71, 85, 105))
             wazeMoreBadgeView.setTextColor(Color.rgb(226, 232, 240))

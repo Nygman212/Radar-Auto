@@ -151,8 +151,16 @@ fun HudSpeedRadarGaugeOverlay(
         shape = RoundedCornerShape(if (compact) 16.dp else 20.dp),
         color = Color.Transparent,
         border = BorderStroke(
-            width = if (snapshot.speedZone == SpeedZone.NORMAL && !snapshot.isRadarAlertActive) 1.dp else 1.5.dp,
-            color = zoneBorderColor
+            width = when {
+                themeColors.isBanditMode -> themeColors.cardBorderWidth
+                snapshot.speedZone == SpeedZone.NORMAL && !snapshot.isRadarAlertActive -> 1.dp
+                else -> 1.5.dp
+            },
+            color = if (themeColors.isBanditMode && snapshot.speedZone == SpeedZone.NORMAL && !snapshot.isRadarAlertActive) {
+                themeColors.outline
+            } else {
+                zoneBorderColor
+            }
         )
     ) {
         BoxWithConstraints(

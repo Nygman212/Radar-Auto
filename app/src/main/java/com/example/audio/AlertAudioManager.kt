@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -18,6 +20,9 @@ import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.UnidenAlert
+import com.example.theme.ResolvedRuntimeTheme
+import com.example.theme.RuntimeThemeResolver
+import com.example.theme.ThemeAudioCuePreset
 import com.example.uniden.RadarSignalIntelligence
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -34,13 +39,69 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         private const val TAG = "AlertAudioManager"
         internal const val RADAR_CLEAR_REARM_MS = 6_000L
         private const val SABRE_COOLDOWN_MS = 180_000L
+        private const val AERIAL_COOLDOWN_MS = 300_000L
         internal const val KA_LETTER_PAUSE_MS = 120L
+        internal const val AUDIO_FOCUS_WATCHDOG_TIMEOUT_MS = 12_000L
+
+        const val CHANNEL_19_LASER_CALLOUT = "Laser! Smokey's got a bead on you!"
+        const val CHANNEL_19_INSTANT_ON_KA_CALLOUT = "Instant-on! Smokey just popped K A."
+        const val CHANNEL_19_CORRELATED_CALLOUT = "Confirmed Smokey at twelve o'clock!"
+        const val CHANNEL_19_POLICE_REPORT_CALLOUT = "Breaker 1-9, Smokey reported ahead."
+        const val CHANNEL_19_AERIAL_PATROL_CALLOUT = "Bear in the air!"
+        const val CHANNEL_19_CAMERA_CALLOUT = "Picture taker ahead."
+        const val CHANNEL_19_TEST_CALLOUT = "Smokey at twelve o'clock, K A."
 
         private val KA_TOKEN_REGEX = Regex("""\bK[\s\-]?A\b""", RegexOption.IGNORE_CASE)
 
         sealed interface TtsSpeechChunk {
             data class Speak(val text: String) : TtsSpeechChunk
             data class Pause(val durationMs: Long) : TtsSpeechChunk
+        }
+
+        fun isChannel19VoiceActive(
+            banditModeEnabled: Boolean = RadarAppState.banditModeEnabled.value,
+            banditVoicePromptsEnabled: Boolean = RadarAppState.banditVoicePromptsEnabled.value
+        ): Boolean = banditModeEnabled && banditVoicePromptsEnabled
+
+        fun isCbRogerBeepActive(
+            banditModeEnabled: Boolean = RadarAppState.banditModeEnabled.value,
+            banditVoicePromptsEnabled: Boolean = RadarAppState.banditVoicePromptsEnabled.value,
+            banditRogerBeepEnabled: Boolean = RadarAppState.banditRogerBeepEnabled.value
+        ): Boolean = banditModeEnabled && banditVoicePromptsEnabled && banditRogerBeepEnabled
+
+        fun channel19BandName(band: RadarBand): String = when (band) {
+            RadarBand.KA -> "K A"
+            RadarBand.K -> "K band"
+            RadarBand.X -> "X band"
+            RadarBand.MRCD -> "M R C D"
+            RadarBand.GATSO -> "Gatso"
+            RadarBand.POP -> "POP radar"
+            RadarBand.LASER -> "Laser"
+            RadarBand.UNKNOWN -> "Radar"
+        }
+
+        fun formatChannel19RadarSpeech(
+            alert: UnidenAlert,
+            isInstantOn: Boolean = false,
+            isCorrelatedThreat: Boolean = false
+        ): String {
+            if (isCorrelatedThreat) {
+                return CHANNEL_19_CORRELATED_CALLOUT
+            }
+            if (alert.band == RadarBand.LASER) {
+                return CHANNEL_19_LASER_CALLOUT
+            }
+            if (isInstantOn || alert.band == RadarBand.POP) {
+                val bandName = if (alert.band == RadarBand.POP) "K A" else channel19BandName(alert.band)
+                return "Instant-on! Smokey just popped $bandName."
+            }
+            val bandName = channel19BandName(alert.band)
+            return when (alert.direction) {
+                RadarDirection.FRONT -> "Smokey at twelve o'clock, $bandName."
+                RadarDirection.REAR -> "Smokey on your back door, $bandName."
+                RadarDirection.SIDE -> "Smokey alongside, $bandName."
+                RadarDirection.UNKNOWN -> "Smokey nearby, $bandName."
+            }
         }
 
         /**
@@ -76,19 +137,48 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             return chunks
         }
 
-        fun formatRadarSpeech(alert: UnidenAlert, concise: Boolean = false): String {
+        private fun renderThemeTemplate(
+            template: String?,
+            band: String = "",
+            direction: String = "",
+            distance: String = "",
+            road: String = "",
+            callsign: String = "",
+            frequency: String = ""
+        ): String? {
+            val raw = template?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return raw
+                .replace("{band}", band, ignoreCase = true)
+                .replace("{direction}", direction, ignoreCase = true)
+                .replace("{distance}", distance, ignoreCase = true)
+                .replace("{road}", road, ignoreCase = true)
+                .replace("{callsign}", callsign, ignoreCase = true)
+                .replace("{frequency}", frequency, ignoreCase = true)
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        }
+
+        fun formatRadarSpeech(
+            alert: UnidenAlert,
+            concise: Boolean = false,
+            isInstantOn: Boolean = false,
+            isCorrelatedThreat: Boolean = false,
+            channel19VoiceActive: Boolean = isChannel19VoiceActive(),
+            runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+        ): String {
+            if (channel19VoiceActive) {
+                return formatChannel19RadarSpeech(
+                    alert = alert,
+                    isInstantOn = isInstantOn,
+                    isCorrelatedThreat = isCorrelatedThreat
+                )
+            }
             val dirPhrase = when (alert.direction) {
                 RadarDirection.FRONT -> "ahead"
                 RadarDirection.REAR -> "behind"
                 RadarDirection.SIDE -> "to the side"
                 RadarDirection.UNKNOWN -> ""
-            }
-            if (alert.band == RadarBand.LASER) {
-                return if (dirPhrase.isNotEmpty()) {
-                    if (concise) "Laser, $dirPhrase" else "Laser alert, $dirPhrase"
-                } else {
-                    if (concise) "Laser" else "Laser alert"
-                }
             }
             val bandSpeech = when (alert.band) {
                 RadarBand.KA -> if (concise) "K A" else "K A band"
@@ -102,6 +192,34 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             }
             val freqPart = alert.frequencyGhz?.takeIf { it > 0.0 }?.let {
                 String.format(Locale.US, "%.1f", it)
+            }
+
+            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+                val templates = runtimeTheme.spec.audio.ttsTemplates
+                val rawTemplate = when {
+                    isCorrelatedThreat -> templates.correlatedThreat
+                    alert.band == RadarBand.LASER -> templates.laser
+                    isInstantOn || alert.band == RadarBand.POP -> templates.instantOnKa
+                    alert.direction == RadarDirection.FRONT -> templates.radarFront
+                    alert.direction == RadarDirection.REAR -> templates.radarRear
+                    alert.direction == RadarDirection.SIDE -> templates.radarSide
+                    else -> templates.radarOmni
+                }
+                val themed = renderThemeTemplate(
+                    template = rawTemplate,
+                    band = if (alert.band == RadarBand.KA) "K A" else bandSpeech,
+                    direction = dirPhrase,
+                    frequency = freqPart.orEmpty()
+                )
+                if (themed != null) return themed
+            }
+
+            if (alert.band == RadarBand.LASER) {
+                return if (dirPhrase.isNotEmpty()) {
+                    if (concise) "Laser, $dirPhrase" else "Laser alert, $dirPhrase"
+                } else {
+                    if (concise) "Laser" else "Laser alert"
+                }
             }
             if (concise) {
                 return buildList {
@@ -119,15 +237,110 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             }.joinToString(", ")
         }
 
-        fun formatSabreSpeech(alert: RoadAlert, concise: Boolean = false): String {
+        fun formatSabreSpeech(
+            alert: RoadAlert,
+            concise: Boolean = false,
+            channel19VoiceActive: Boolean = isChannel19VoiceActive(),
+            runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+        ): String {
             val spokenDistance = ThreatDistanceFormatter.formatSpokenDistanceMeters(
                 alert.distanceMiles.coerceAtLeast(0.0) * ThreatDistanceFormatter.METERS_PER_MILE
             )
-            val roadSuffix = alert.roadName.trim().takeIf { it.isNotBlank() }?.let { " on $it" } ?: ""
+            val cleanRoad = alert.roadName.trim()
+            val roadSuffix = cleanRoad.takeIf { it.isNotBlank() }?.let { " on $it" } ?: ""
+            if (channel19VoiceActive) {
+                return when (alert.type) {
+                    SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> CHANNEL_19_POLICE_REPORT_CALLOUT
+                    SabreAlertType.CAMERA -> CHANNEL_19_CAMERA_CALLOUT
+                    else -> {
+                        if (concise) "${alert.label}, $spokenDistance$roadSuffix"
+                        else "${alert.label} reported $spokenDistance ahead$roadSuffix"
+                    }
+                }
+            }
+            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+                val templates = runtimeTheme.spec.audio.ttsTemplates
+                val rawTemplate = when (alert.type) {
+                    SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> templates.policeReport
+                    SabreAlertType.CAMERA -> templates.camera
+                    else -> null
+                }
+                val themed = renderThemeTemplate(
+                    template = rawTemplate,
+                    distance = spokenDistance,
+                    road = cleanRoad
+                )
+                if (themed != null) return themed
+            }
             if (concise) {
                 return "${alert.label}, $spokenDistance$roadSuffix"
             }
             return "${alert.label} reported $spokenDistance ahead$roadSuffix"
+        }
+
+        fun formatCorrelatedThreatSpeech(
+            alert: UnidenAlert,
+            concise: Boolean = false,
+            isInstantOn: Boolean = false,
+            channel19VoiceActive: Boolean = isChannel19VoiceActive(),
+            runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+        ): String = if (channel19VoiceActive) {
+            CHANNEL_19_CORRELATED_CALLOUT
+        } else {
+            formatRadarSpeech(
+                alert = alert,
+                concise = concise,
+                isInstantOn = isInstantOn,
+                isCorrelatedThreat = true,
+                channel19VoiceActive = false,
+                runtimeTheme = runtimeTheme
+            )
+        }
+
+        fun formatAerialPatrolSpeech(
+            callsign: String = "patrol aircraft",
+            altitudeFeet: Int? = null,
+            channel19VoiceActive: Boolean = isChannel19VoiceActive(),
+            runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+        ): String {
+            if (channel19VoiceActive) {
+                return CHANNEL_19_AERIAL_PATROL_CALLOUT
+            }
+            val cleanCall = callsign.trim().ifBlank { "patrol aircraft" }
+            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+                val themed = renderThemeTemplate(
+                    template = runtimeTheme.spec.audio.ttsTemplates.aircraft,
+                    callsign = cleanCall
+                )
+                if (themed != null) return themed
+            }
+            val altSuffix = altitudeFeet?.takeIf { it > 0 }?.let { " at $it feet" } ?: ""
+            return "Aerial patrol $cleanCall overhead$altSuffix."
+        }
+
+        fun formatCameraSpeech(
+            label: String = "Speed camera",
+            isRedLightCamera: Boolean = false,
+            speedLimitMph: Int? = null,
+            channel19VoiceActive: Boolean = isChannel19VoiceActive(),
+            runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+        ): String {
+            if (channel19VoiceActive) {
+                return CHANNEL_19_CAMERA_CALLOUT
+            }
+            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+                val themed = renderThemeTemplate(
+                    template = runtimeTheme.spec.audio.ttsTemplates.camera
+                )
+                if (themed != null) return themed
+            }
+            return buildString {
+                append("$label ahead")
+                if (!isRedLightCamera && speedLimitMph != null) {
+                    append(", limit $speedLimitMph")
+                }
+                append(".")
+            }
         }
 
         fun geigerIntervalMs(signalBars: Int): Long {
@@ -175,17 +388,35 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         val onComplete: (() -> Unit)? = null
     )
 
+    private data class UtteranceCompletion(
+        val onDone: () -> Unit,
+        val onCancel: () -> Unit = {}
+    )
+
+    private class CueLease {
+        val cancelled = AtomicBoolean(false)
+        val released = AtomicBoolean(false)
+    }
+
+    private val appContext: Context = context.applicationContext
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private var tts: TextToSpeech? = TextToSpeech(context.applicationContext, this)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var tts: TextToSpeech? = TextToSpeech(appContext, this)
     private var ttsReady = false
     private val hasAudioFocus = AtomicBoolean(false)
 
     private val announcedSabreIds = ConcurrentHashMap<String, Long>()
     private val announcedRadarKeys = ConcurrentHashMap<String, Long>()
+    private val announcedAircraftIds = ConcurrentHashMap<String, Long>()
     private val activeUtteranceIds = ConcurrentHashMap.newKeySet<String>()
-    private val utteranceCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val activeCueLeases = ConcurrentHashMap.newKeySet<CueLease>()
+    private val utteranceCallbacks = ConcurrentHashMap<String, UtteranceCompletion>()
     private val pendingQueue = ArrayDeque<PendingSpeech>()
     @Volatile private var lastGeigerTickAtMs: Long = 0L
+
+    private val focusWatchdogRunnable = Runnable {
+        onAudioFocusWatchdogTimeout()
+    }
 
     val navAudioAttributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
@@ -197,7 +428,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             .setAudioAttributes(navAudioAttributes)
             .setAcceptsDelayedFocusGain(false)
             .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener { /* System handles transient ducking automatically */ }
+            .setOnAudioFocusChangeListener { focusChange ->
+                if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                    focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                ) {
+                    hasAudioFocus.set(false)
+                    cancelFocusWatchdog()
+                }
+            }
             .build()
 
     override fun onInit(status: Int) {
@@ -208,24 +446,27 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 override fun onStart(utteranceId: String?) {
                     if (utteranceId != null) {
                         activeUtteranceIds.add(utteranceId)
+                        if (hasAudioFocus.get()) {
+                            armFocusWatchdog()
+                        }
                     }
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    finishUtterance(utteranceId)
+                    finishUtterance(utteranceId, interrupted = false)
                 }
 
                 @Deprecated("Deprecated in API 21")
                 override fun onError(utteranceId: String?) {
-                    finishUtterance(utteranceId)
+                    finishUtterance(utteranceId, interrupted = false)
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
-                    finishUtterance(utteranceId)
+                    finishUtterance(utteranceId, interrupted = false)
                 }
 
                 override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                    finishUtterance(utteranceId)
+                    finishUtterance(utteranceId, interrupted = interrupted)
                 }
             })
             ttsReady = true
@@ -237,9 +478,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 pendingQueue.clear()
                 dropped.forEach { it.onComplete?.invoke() }
             }
-            if (activeUtteranceIds.isEmpty()) {
-                abandonFocus()
-            }
+            maybeAbandonFocusIfIdle()
         }
     }
 
@@ -324,7 +563,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speakRadarAlert(alert: UnidenAlert, isInstantOn: Boolean = false) {
+    fun speakRadarAlert(
+        alert: UnidenAlert,
+        isInstantOn: Boolean = false,
+        isCorrelatedThreat: Boolean = false
+    ) {
         val nowMs = System.currentTimeMillis()
         if (alert.isJunked ||
             alert.isMuted ||
@@ -335,28 +578,61 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         ) return
         val settings = RadarAppState.settings.value
         val useTone = settings.alertTonesEnabled
-        val conciseSpeech = formatRadarSpeech(alert, concise = useTone)
+        val channel19Active = isChannel19VoiceActive()
+        val conciseSpeech = formatRadarSpeech(
+            alert = alert,
+            concise = useTone,
+            isInstantOn = isInstantOn,
+            isCorrelatedThreat = isCorrelatedThreat,
+            channel19VoiceActive = channel19Active
+        )
         if (!useTone) {
-            speak(conciseSpeech, queueFlush = true, isAlertSpeech = true)
+            if (!settings.ttsEnabled) return
+            speak(
+                message = conciseSpeech,
+                queueFlush = true,
+                isAlertSpeech = true,
+                isChannel19Prompt = channel19Active
+            )
             return
         }
         val pattern = AlertToneSynthesizer.patternForRadar(alert.band, isInstantOn)
-        requestTransientDucking(settings.audioDuckingEnabled)
+        val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
         AlertToneSynthesizer.playPatternAsync(
             pattern = pattern,
             audioAttributes = navAudioAttributes,
             signalBars = alert.signalBars
         ) {
+            if (lease.cancelled.get()) {
+                releaseCueLease(lease)
+                return@playPatternAsync
+            }
             val latestSettings = RadarAppState.settings.value
             if (latestSettings.ttsEnabled &&
                 !isGlobalAudioMuted() &&
                 !RadarAppState.isInstantMuteActive() &&
                 !isStandaloneLockoutZoneMuted()
             ) {
-                speak(conciseSpeech, queueFlush = true, isAlertSpeech = true)
-            } else if (activeUtteranceIds.isEmpty()) {
-                abandonFocus()
+                val latestChannel19 = isChannel19VoiceActive()
+                val speechNow = if (latestChannel19 == channel19Active) {
+                    conciseSpeech
+                } else {
+                    formatRadarSpeech(
+                        alert = alert,
+                        concise = useTone,
+                        isInstantOn = isInstantOn,
+                        isCorrelatedThreat = isCorrelatedThreat,
+                        channel19VoiceActive = latestChannel19
+                    )
+                }
+                speak(
+                    message = speechNow,
+                    queueFlush = true,
+                    isAlertSpeech = true,
+                    isChannel19Prompt = latestChannel19
+                )
             }
+            releaseCueLease(lease)
         }
     }
 
@@ -395,31 +671,92 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         ) return
         val settings = RadarAppState.settings.value
         val useTone = settings.alertTonesEnabled
-        val msg = formatSabreSpeech(alert, concise = useTone)
+        val channel19Active = isChannel19VoiceActive()
+        val msg = formatSabreSpeech(alert, concise = useTone, channel19VoiceActive = channel19Active)
         val isPoliceOrTrap = alert.type == SabreAlertType.POLICE ||
             alert.type == SabreAlertType.SPEED_TRAP ||
             alert.type == SabreAlertType.CAMERA
         if (!useTone || !isPoliceOrTrap) {
-            speak(msg, queueFlush = false, isAlertSpeech = true)
+            if (!settings.ttsEnabled) return
+            speak(
+                message = msg,
+                queueFlush = false,
+                isAlertSpeech = true,
+                isChannel19Prompt = channel19Active
+            )
             return
         }
-        requestTransientDucking(settings.audioDuckingEnabled)
+        val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
         AlertToneSynthesizer.playPatternAsync(
             pattern = AlertTonePattern.POLICE_AHEAD_CHIME,
             audioAttributes = navAudioAttributes,
             signalBars = 5
         ) {
+            if (lease.cancelled.get()) {
+                releaseCueLease(lease)
+                return@playPatternAsync
+            }
             val latestSettings = RadarAppState.settings.value
             if (latestSettings.ttsEnabled &&
                 !isGlobalAudioMuted() &&
                 !RadarAppState.isInstantMuteActive() &&
                 !isStandaloneLockoutZoneMuted()
             ) {
-                speak(msg, queueFlush = false, isAlertSpeech = true)
-            } else if (activeUtteranceIds.isEmpty()) {
-                abandonFocus()
+                val latestChannel19 = isChannel19VoiceActive()
+                val speechNow = if (latestChannel19 == channel19Active) {
+                    msg
+                } else {
+                    formatSabreSpeech(alert, concise = useTone, channel19VoiceActive = latestChannel19)
+                }
+                speak(
+                    message = speechNow,
+                    queueFlush = false,
+                    isAlertSpeech = true,
+                    isChannel19Prompt = latestChannel19
+                )
             }
+            releaseCueLease(lease)
         }
+    }
+
+    /**
+     * Announces an orbiting law-enforcement aircraft detected by [com.example.overlays.AircraftOrbitTracker]
+     * with per-aircraft cooldown deduplication and full mute/speed-limit gating.
+     */
+    fun speakAerialPatrolAlert(
+        target: com.example.state.AircraftTarget,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (!target.isLikelyLawEnforcementOrbit) return
+        val settings = RadarAppState.settings.value
+        val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
+            currentSpeedMph = RadarAppState.currentSpeedMph.value,
+            speedLimitMph = RadarAppState.speedLimitMph.value,
+            settings = settings
+        )
+        if (speedQuiet ||
+            isGlobalAudioMuted(nowMs) ||
+            RadarAppState.isInstantMuteActive(nowMs) ||
+            isStandaloneLockoutZoneMuted()
+        ) return
+        val key = target.icao24.trim().ifBlank { target.callsign.trim() }.ifBlank { "le_aircraft" }
+        pruneExpiredEntries(announcedAircraftIds, nowMs, AERIAL_COOLDOWN_MS * 2L)
+        val last = announcedAircraftIds[key]
+        if (last != null && (nowMs - last) < AERIAL_COOLDOWN_MS) return
+        announcedAircraftIds[key] = nowMs
+
+        val channel19Active = isChannel19VoiceActive()
+        val spoken = formatAerialPatrolSpeech(
+            callsign = target.callsign,
+            altitudeFeet = target.altitudeFeet,
+            channel19VoiceActive = channel19Active
+        )
+        speak(
+            message = spoken,
+            queueFlush = false,
+            isAlertSpeech = true,
+            isChannel19Prompt = channel19Active
+        )
     }
 
     fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
@@ -438,26 +775,41 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         )
         val settings = RadarAppState.settings.value
         val pattern = AlertToneSynthesizer.patternForRadar(band, isInstantOn)
-        requestTransientDucking(settings.audioDuckingEnabled)
+        val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
         AlertToneSynthesizer.playPatternAsync(
             pattern = pattern,
             audioAttributes = navAudioAttributes,
             signalBars = sampleAlert.signalBars
         ) {
+            if (lease.cancelled.get()) {
+                releaseCueLease(lease)
+                return@playPatternAsync
+            }
             val latestSettings = RadarAppState.settings.value
             if (latestSettings.ttsEnabled) {
-                val label = if (isInstantOn) "Instant on, ${formatRadarSpeech(sampleAlert, concise = true)}"
-                else formatRadarSpeech(sampleAlert, concise = true)
+                val channel19Active = isChannel19VoiceActive()
+                val label = if (channel19Active) {
+                    formatRadarSpeech(
+                        alert = sampleAlert,
+                        concise = true,
+                        isInstantOn = isInstantOn,
+                        channel19VoiceActive = true
+                    )
+                } else if (isInstantOn) {
+                    "Instant on, ${formatRadarSpeech(sampleAlert, concise = true, channel19VoiceActive = false)}"
+                } else {
+                    formatRadarSpeech(sampleAlert, concise = true, channel19VoiceActive = false)
+                }
                 speak(
                     message = label,
                     queueFlush = true,
                     isAlertSpeech = false,
                     bypassMute = true,
-                    allowDucking = true
+                    allowDucking = true,
+                    isChannel19Prompt = channel19Active
                 )
-            } else if (activeUtteranceIds.isEmpty()) {
-                abandonFocus()
             }
+            releaseCueLease(lease)
         }
     }
 
@@ -467,32 +819,154 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             queueFlush = true,
             isAlertSpeech = false,
             bypassMute = true,
-            allowDucking = true
+            allowDucking = true,
+            isChannel19Prompt = false
         )
+    }
+
+    /**
+     * Auditions a sample CB roger beep + Channel 19 callout from the hidden Diagnostics
+     * Channel 19 / Bandit Mode control card, respecting the active Voice Prompts and CB Roger Beep
+     * sub-toggles without altering live trip state or requiring vehicle motion.
+     */
+    fun speakTestCbAudio() {
+        if (!isChannel19VoiceActive()) return
+        speak(
+            message = CHANNEL_19_TEST_CALLOUT,
+            queueFlush = true,
+            isAlertSpeech = false,
+            bypassMute = true,
+            allowDucking = true,
+            isChannel19Prompt = true
+        )
+    }
+
+    private fun beginCueLease(duckAudio: Boolean): CueLease {
+        val lease = CueLease()
+        activeCueLeases.add(lease)
+        requestTransientDucking(duckAudio)
+        return lease
+    }
+
+    private fun releaseCueLease(lease: CueLease) {
+        if (lease.released.compareAndSet(false, true)) {
+            activeCueLeases.remove(lease)
+        }
+        maybeAbandonFocusIfIdle()
+    }
+
+    private fun cancelAllCueLeases() {
+        val snapshot = activeCueLeases.toList()
+        activeCueLeases.clear()
+        snapshot.forEach {
+            it.cancelled.set(true)
+            it.released.set(true)
+        }
+    }
+
+    private fun isAnyPlaybackActive(): Boolean {
+        if (activeCueLeases.isNotEmpty() || activeUtteranceIds.isNotEmpty()) return true
+        return synchronized(pendingQueue) { pendingQueue.isNotEmpty() }
+    }
+
+    private fun armFocusWatchdog() {
+        runCatching {
+            mainHandler.removeCallbacks(focusWatchdogRunnable)
+            mainHandler.postDelayed(focusWatchdogRunnable, AUDIO_FOCUS_WATCHDOG_TIMEOUT_MS)
+        }
+    }
+
+    private fun cancelFocusWatchdog() {
+        runCatching {
+            mainHandler.removeCallbacks(focusWatchdogRunnable)
+        }
+    }
+
+    private fun onAudioFocusWatchdogTimeout() {
+        if (!hasAudioFocus.get()) return
+        Log.w(TAG, "Audio focus watchdog triggered after ${AUDIO_FOCUS_WATCHDOG_TIMEOUT_MS}ms; forcing focus release")
+        cancelAllCueLeases()
+        activeUtteranceIds.clear()
+        val pendingCallbacks = utteranceCallbacks.values.toList()
+        utteranceCallbacks.clear()
+        pendingCallbacks.forEach { runCatching { it.onCancel() } }
+        abandonFocus()
     }
 
     private fun requestTransientDucking(duckAudio: Boolean) {
         if (!duckAudio) return
-        val result = audioManager.requestAudioFocus(focusRequest)
+        if (hasAudioFocus.get()) {
+            armFocusWatchdog()
+            return
+        }
+        val result = runCatching { audioManager.requestAudioFocus(focusRequest) }
+            .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             hasAudioFocus.set(true)
+            armFocusWatchdog()
+        } else {
+            Log.w(TAG, "Audio focus not granted for alert (result=$result)")
         }
     }
 
     /**
-     * Immediately stops active TTS playback and drains queued speech (used by 60s Instant Mute).
+     * Immediately stops active TTS playback and drains queued speech (used by 30s Instant Mute).
      */
     fun silenceRadarSpeech() {
         synchronized(pendingQueue) {
             pendingQueue.forEach { it.onComplete?.invoke() }
             pendingQueue.clear()
         }
+        cancelAllCueLeases()
         AlertToneSynthesizer.stopActiveTone()
         activeUtteranceIds.clear()
-        utteranceCallbacks.values.forEach { it.invoke() }
+        val callbacks = utteranceCallbacks.values.toList()
         utteranceCallbacks.clear()
+        callbacks.forEach { runCatching { it.onCancel() } }
         runCatching { tts?.stop() }
         abandonFocus()
+    }
+
+    /**
+     * Plays a brief, subtle downward two-pip chirp after voice/shortcut/volume-key bogey mute.
+     * Honors [RadarHudSettings.alertTonesEnabled] (silent visual-only if off) without ducking audio.
+     */
+    fun playMuteConfirmationChirp() {
+        if (!RadarAppState.settings.value.alertTonesEnabled) return
+        AlertToneSynthesizer.playPatternAsync(
+            pattern = AlertTonePattern.MUTE_CONFIRM_CHIRP,
+            audioAttributes = navAudioAttributes,
+            signalBars = 2
+        )
+    }
+
+    /**
+     * Speaks short hands-free command confirmations/refusals ("Signal locked out", "Unmuted",
+     * "Cannot lock out Ka") without ducking background media or being suppressed by mute windows.
+     */
+    fun speakVoiceCommandFeedback(
+        message: String,
+        queueFlush: Boolean = true
+    ) {
+        speak(
+            message = message,
+            queueFlush = queueFlush,
+            isAlertSpeech = false,
+            bypassMute = true,
+            allowDucking = false,
+            isChannel19Prompt = false
+        )
+    }
+
+    /**
+     * Returns true when threat TTS utterances or primary alert tones are currently playing/queued.
+     */
+    fun isAlertAudioActivelySounding(): Boolean {
+        if (activeUtteranceIds.isNotEmpty() || AlertToneSynthesizer.isPrimaryTonePlaying()) {
+            return true
+        }
+        if (activeCueLeases.isNotEmpty()) return true
+        return synchronized(pendingQueue) { pendingQueue.isNotEmpty() }
     }
 
     fun speak(
@@ -507,6 +981,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             isAlertSpeech = isThreatAlert,
             bypassMute = false,
             allowDucking = isThreatAlert,
+            isChannel19Prompt = isThreatAlert && isChannel19VoiceActive(),
             onComplete = onComplete
         )
     }
@@ -517,18 +992,19 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         isAlertSpeech: Boolean,
         bypassMute: Boolean = false,
         allowDucking: Boolean = isAlertSpeech,
+        isChannel19Prompt: Boolean = isAlertSpeech && isChannel19VoiceActive(),
         onComplete: (() -> Unit)? = null
     ) {
         val clean = message.trim()
         if (clean.isEmpty()) {
             onComplete?.invoke()
-            if (activeUtteranceIds.isEmpty()) abandonFocus()
+            maybeAbandonFocusIfIdle()
             return
         }
         val settings = RadarAppState.settings.value
         if (!settings.ttsEnabled) {
             onComplete?.invoke()
-            if (activeUtteranceIds.isEmpty()) abandonFocus()
+            maybeAbandonFocusIfIdle()
             return
         }
         if (!bypassMute) {
@@ -537,11 +1013,194 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted())
             if (globallyMuted || alertMuted) {
                 onComplete?.invoke()
-                if (activeUtteranceIds.isEmpty()) abandonFocus()
+                maybeAbandonFocusIfIdle()
                 return
             }
         }
 
+        val playRogerBeep = isChannel19Prompt && isCbRogerBeepActive()
+        if (playRogerBeep) {
+            val lease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = allowDucking))
+            AlertToneSynthesizer.playPatternAsync(
+                pattern = AlertTonePattern.CB_ROGER_BEEP,
+                audioAttributes = navAudioAttributes,
+                signalBars = 5
+            ) {
+                if (lease.cancelled.get()) {
+                    onComplete?.invoke()
+                    releaseCueLease(lease)
+                    return@playPatternAsync
+                }
+                val latestSettings = RadarAppState.settings.value
+                val mutedAfterBeep = !bypassMute && (
+                    isGlobalAudioMuted() ||
+                        (isAlertSpeech &&
+                            (RadarAppState.isInstantMuteActive() || isStandaloneLockoutZoneMuted()))
+                    )
+                if (!latestSettings.ttsEnabled || mutedAfterBeep) {
+                    onComplete?.invoke()
+                } else {
+                    enqueueOrDispatchSpeech(
+                        clean = clean,
+                        queueFlush = queueFlush,
+                        isAlertSpeech = isAlertSpeech,
+                        bypassMute = bypassMute,
+                        allowDucking = allowDucking,
+                        onComplete = onComplete
+                    )
+                }
+                releaseCueLease(lease)
+            }
+            return
+        }
+
+        // Ephemeral Universal Theme Engine pre-cue / post-cue & use_system_voice handling
+        // (strictly beneath Bandit Mode precedence and strictly gated by mute/lockout/suppression checks above)
+        val runtimeTheme = RuntimeThemeResolver.current()
+        if (isAlertSpeech && !isChannel19Prompt && !runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+            val audioSpec = runtimeTheme.spec.audio
+            val cuesEnabled = runtimeTheme.themeAudioCuesEnabled
+            val hasPreCue = cuesEnabled && (
+                audioSpec.preCueFile != null ||
+                    (audioSpec.preCuePreset != ThemeAudioCuePreset.NONE && audioSpec.preCuePreset.supportsPreCue)
+                )
+            val hasPostCue = cuesEnabled && (
+                audioSpec.postCueFile != null ||
+                    audioSpec.postCuePreset != ThemeAudioCuePreset.NONE
+                )
+            val useSystemVoice = audioSpec.ttsTemplates.useSystemVoice
+
+            val postCueCompletion: (() -> Unit)? = if (hasPostCue) {
+                {
+                    val mutedBeforePost = !bypassMute && (
+                        isGlobalAudioMuted() ||
+                            RadarAppState.isInstantMuteActive() ||
+                            isStandaloneLockoutZoneMuted()
+                        )
+                    if (mutedBeforePost) {
+                        onComplete?.invoke()
+                        maybeAbandonFocusIfIdle()
+                    } else {
+                        val postLease = beginCueLease(
+                            shouldRequestAudioDucking(
+                                RadarAppState.settings.value,
+                                isThreatAlertSpeech = allowDucking
+                            )
+                        )
+                        AlertToneSynthesizer.playThemeCueAsync(
+                            context = appContext,
+                            themeId = runtimeTheme.spec.id,
+                            preset = audioSpec.postCuePreset,
+                            customAssetRelativePath = audioSpec.postCueFile,
+                            isPreCue = false,
+                            audioAttributes = navAudioAttributes
+                        ) {
+                            onComplete?.invoke()
+                            releaseCueLease(postLease)
+                        }
+                    }
+                }
+            } else {
+                onComplete
+            }
+
+            if (!useSystemVoice) {
+                if (hasPreCue) {
+                    val preLease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = allowDucking))
+                    AlertToneSynthesizer.playThemeCueAsync(
+                        context = appContext,
+                        themeId = runtimeTheme.spec.id,
+                        preset = audioSpec.preCuePreset,
+                        customAssetRelativePath = audioSpec.preCueFile,
+                        isPreCue = true,
+                        audioAttributes = navAudioAttributes
+                    ) {
+                        if (!preLease.cancelled.get()) {
+                            postCueCompletion?.invoke()
+                        } else {
+                            onComplete?.invoke()
+                        }
+                        releaseCueLease(preLease)
+                    }
+                } else if (postCueCompletion != null) {
+                    postCueCompletion.invoke()
+                } else {
+                    maybeAbandonFocusIfIdle()
+                }
+                return
+            }
+
+            if (hasPreCue) {
+                val preLease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = allowDucking))
+                AlertToneSynthesizer.playThemeCueAsync(
+                    context = appContext,
+                    themeId = runtimeTheme.spec.id,
+                    preset = audioSpec.preCuePreset,
+                    customAssetRelativePath = audioSpec.preCueFile,
+                    isPreCue = true,
+                    audioAttributes = navAudioAttributes
+                ) {
+                    if (preLease.cancelled.get()) {
+                        onComplete?.invoke()
+                        releaseCueLease(preLease)
+                        return@playThemeCueAsync
+                    }
+                    val latestSettings = RadarAppState.settings.value
+                    val mutedAfterCue = !bypassMute && (
+                        isGlobalAudioMuted() ||
+                            RadarAppState.isInstantMuteActive() ||
+                            isStandaloneLockoutZoneMuted()
+                        )
+                    if (!latestSettings.ttsEnabled || mutedAfterCue) {
+                        onComplete?.invoke()
+                    } else {
+                        enqueueOrDispatchSpeech(
+                            clean = clean,
+                            queueFlush = queueFlush,
+                            isAlertSpeech = isAlertSpeech,
+                            bypassMute = bypassMute,
+                            allowDucking = allowDucking,
+                            onComplete = postCueCompletion,
+                            onCancel = onComplete
+                        )
+                    }
+                    releaseCueLease(preLease)
+                }
+                return
+            }
+
+            enqueueOrDispatchSpeech(
+                clean = clean,
+                queueFlush = queueFlush,
+                isAlertSpeech = isAlertSpeech,
+                bypassMute = bypassMute,
+                allowDucking = allowDucking,
+                onComplete = postCueCompletion,
+                onCancel = onComplete
+            )
+            return
+        }
+
+        enqueueOrDispatchSpeech(
+            clean = clean,
+            queueFlush = queueFlush,
+            isAlertSpeech = isAlertSpeech,
+            bypassMute = bypassMute,
+            allowDucking = allowDucking,
+            onComplete = onComplete
+        )
+    }
+
+    private fun enqueueOrDispatchSpeech(
+        clean: String,
+        queueFlush: Boolean,
+        isAlertSpeech: Boolean,
+        bypassMute: Boolean,
+        allowDucking: Boolean,
+        onComplete: (() -> Unit)?,
+        onCancel: (() -> Unit)? = onComplete
+    ) {
+        val settings = RadarAppState.settings.value
         if (!ttsReady) {
             var droppedDueToOverflow = false
             synchronized(pendingQueue) {
@@ -566,14 +1225,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 }
             }
             if (droppedDueToOverflow) {
-                onComplete?.invoke()
-                if (activeUtteranceIds.isEmpty()) abandonFocus()
+                onCancel?.invoke()
+                maybeAbandonFocusIfIdle()
             }
             return
         }
 
         val duckAudio = shouldRequestAudioDucking(settings, isThreatAlertSpeech = allowDucking)
-        dispatchUtterance(clean, queueFlush, duckAudio, onComplete)
+        dispatchUtterance(clean, queueFlush, duckAudio, onComplete, onCancel)
     }
 
     private fun flushPendingQueue() {
@@ -593,13 +1252,13 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             if (settings.ttsEnabled && !mutedNow) {
                 dispatchedAny = true
                 val duckAudio = shouldRequestAudioDucking(settings, isThreatAlertSpeech = item.allowDucking)
-                dispatchUtterance(item.message, item.queueFlush, duckAudio, item.onComplete)
+                dispatchUtterance(item.message, item.queueFlush, duckAudio, item.onComplete, item.onComplete)
             } else {
                 item.onComplete?.invoke()
             }
         }
-        if (!dispatchedAny && activeUtteranceIds.isEmpty()) {
-            abandonFocus()
+        if (!dispatchedAny) {
+            maybeAbandonFocusIfIdle()
         }
     }
 
@@ -607,26 +1266,23 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         message: String,
         queueFlush: Boolean,
         duckAudio: Boolean,
-        onComplete: (() -> Unit)? = null
+        onComplete: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = onComplete
     ) {
-        if (duckAudio) {
-            val result = audioManager.requestAudioFocus(focusRequest)
-            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                hasAudioFocus.set(true)
-            } else {
-                Log.w(TAG, "Audio focus not granted for TTS alert (result=$result)")
-            }
-        }
         val chunks = buildSpeechChunksForKaPronunciation(message)
         if (chunks.isEmpty()) {
             onComplete?.invoke()
-            if (activeUtteranceIds.isEmpty()) abandonFocus()
+            maybeAbandonFocusIfIdle()
             return
+        }
+        if (duckAudio) {
+            requestTransientDucking(true)
         }
         if (queueFlush) {
             activeUtteranceIds.clear()
-            utteranceCallbacks.values.forEach { it.invoke() }
+            val staleCallbacks = utteranceCallbacks.values.toList()
             utteranceCallbacks.clear()
+            staleCallbacks.forEach { runCatching { it.onCancel() } }
         }
         val baseId = "radar_hud_${System.nanoTime()}"
         val lastIdx = chunks.lastIndex
@@ -634,30 +1290,45 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             val utteranceId = "${baseId}_$idx"
             val mode = if (idx == 0 && queueFlush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             activeUtteranceIds.add(utteranceId)
-            if (idx == lastIdx && onComplete != null) {
-                utteranceCallbacks[utteranceId] = onComplete
+            if (idx == lastIdx && (onComplete != null || onCancel != null)) {
+                utteranceCallbacks[utteranceId] = UtteranceCompletion(
+                    onDone = { onComplete?.invoke() },
+                    onCancel = { onCancel?.invoke() }
+                )
             }
             val result = when (chunk) {
                 is TtsSpeechChunk.Speak -> tts?.speak(chunk.text, mode, Bundle.EMPTY, utteranceId)
                 is TtsSpeechChunk.Pause -> tts?.playSilentUtterance(chunk.durationMs, mode, utteranceId)
             }
             if (result != TextToSpeech.SUCCESS) {
-                finishUtterance(utteranceId)
+                finishUtterance(utteranceId, interrupted = false)
             }
         }
     }
 
-    private fun finishUtterance(utteranceId: String?) {
+    private fun finishUtterance(utteranceId: String?, interrupted: Boolean = false) {
         if (utteranceId != null) {
             activeUtteranceIds.remove(utteranceId)
-            utteranceCallbacks.remove(utteranceId)?.invoke()
+            val completion = utteranceCallbacks.remove(utteranceId)
+            if (completion != null) {
+                if (interrupted) {
+                    runCatching { completion.onCancel() }
+                } else {
+                    runCatching { completion.onDone() }
+                }
+            }
         }
-        if (activeUtteranceIds.isEmpty()) {
+        maybeAbandonFocusIfIdle()
+    }
+
+    private fun maybeAbandonFocusIfIdle() {
+        if (!isAnyPlaybackActive()) {
             abandonFocus()
         }
     }
 
     private fun abandonFocus() {
+        cancelFocusWatchdog()
         if (hasAudioFocus.compareAndSet(true, false)) {
             runCatching { audioManager.abandonAudioFocusRequest(focusRequest) }
         }
@@ -671,10 +1342,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
     internal fun simulateUtteranceStartedForTest(utteranceId: String) {
         hasAudioFocus.set(true)
         activeUtteranceIds.add(utteranceId)
+        armFocusWatchdog()
     }
 
     internal fun simulateUtteranceStoppedForTest(utteranceId: String) {
-        finishUtterance(utteranceId)
+        finishUtterance(utteranceId, interrupted = false)
     }
 
     fun shutdown() {
@@ -682,10 +1354,12 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             pendingQueue.forEach { it.onComplete?.invoke() }
             pendingQueue.clear()
         }
+        cancelAllCueLeases()
         AlertToneSynthesizer.stopActiveTone()
         activeUtteranceIds.clear()
-        utteranceCallbacks.values.forEach { it.invoke() }
+        val callbacks = utteranceCallbacks.values.toList()
         utteranceCallbacks.clear()
+        callbacks.forEach { runCatching { it.onCancel() } }
         abandonFocus()
         runCatching {
             tts?.stop()

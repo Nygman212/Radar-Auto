@@ -245,10 +245,11 @@ object ActiveThreatResolver {
                 RadarBand.POP -> "POP"
                 RadarBand.UNKNOWN -> "Radar"
             }
+            val validRadarFreqGhz = sanitizeFrequencyGhzForBand(cleanActiveRadar.band, cleanActiveRadar.frequencyGhz)
             val primaryHeader = when {
                 cleanActiveRadar.band == RadarBand.LASER -> "LASER DETECTED"
-                cleanActiveRadar.frequencyGhz != null && cleanActiveRadar.frequencyGhz > 0.0 ->
-                    "$bandPrefix ${String.format(Locale.US, "%.3f GHz", cleanActiveRadar.frequencyGhz)}"
+                validRadarFreqGhz != null ->
+                    "$bandPrefix ${String.format(Locale.US, "%.3f GHz", validRadarFreqGhz)}"
                 else -> "$bandPrefix Radar"
             }
             val gunFamily = RadarSignalIntelligence.identifyGunFamilyHint(
@@ -282,8 +283,8 @@ object ActiveThreatResolver {
 
             val shortLabel = when {
                 cleanActiveRadar.band == RadarBand.LASER -> "Laser"
-                cleanActiveRadar.frequencyGhz != null && cleanActiveRadar.frequencyGhz > 0.0 ->
-                    "$bandPrefix ${String.format(Locale.US, "%.1f", cleanActiveRadar.frequencyGhz)}"
+                validRadarFreqGhz != null ->
+                    "$bandPrefix ${String.format(Locale.US, "%.1f", validRadarFreqGhz)}"
                 else -> cleanActiveRadar.band.displayName
             }
 
@@ -310,7 +311,7 @@ object ActiveThreatResolver {
                         cleanActiveRadar.signalBars >= 5,
                     isCorrelatedThreat = cleanActiveRadar.isCorrelatedThreat,
                     radarBand = cleanActiveRadar.band,
-                    radarFrequencyGhz = cleanActiveRadar.frequencyGhz,
+                    radarFrequencyGhz = validRadarFreqGhz,
                     radarSignalBars = cleanActiveRadar.signalBars,
                     radarMaxBars = maxBars,
                     radarDirection = cleanActiveRadar.direction,
@@ -461,7 +462,7 @@ object ActiveThreatResolver {
         }
 
         // 5. Historical Heatmap Hotspot (Priority Tier 1)
-        if (upcomingHotspot != null) {
+        if (upcomingHotspot != null && upcomingHotspot.cluster.dominantBand != RadarBand.UNKNOWN) {
             val hotspotId = "hotspot_${upcomingHotspot.cluster.id}"
             if (hotspotId !in dismissedHotspotIds) {
                 val distMeters = upcomingHotspot.distanceMeters.coerceAtLeast(0.0)
@@ -469,8 +470,9 @@ object ActiveThreatResolver {
                 val distMiles = distMeters / ThreatDistanceFormatter.METERS_PER_MILE
                 val formattedDist = ThreatDistanceFormatter.formatDistanceMeters(distMeters)
                 val cluster = upcomingHotspot.cluster
-                val freqHint = cluster.dominantFrequencyGhz?.let {
-                    String.format(Locale.US, " %.1f", it)
+                val validFreqGhz = sanitizeFrequencyGhzForBand(cluster.dominantBand, cluster.dominantFrequencyGhz)
+                val freqHint = validFreqGhz?.let {
+                    String.format(Locale.US, " %.1f GHz", it)
                 }.orEmpty()
                 val roadHint = cluster.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                 val contextSubtitle = "${cluster.dominantBand.displayName}$freqHint (${cluster.encounterCount} prior)$roadHint"

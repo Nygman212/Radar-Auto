@@ -139,8 +139,14 @@ internal class RadarNavStateObserver(
         screen.screenScope.launch {
             RadarAppState.rawSabreAlerts.collect { raw ->
                 screen.rawAlerts = raw
+                screen.hudBinder.onSabreFeedUpdated(raw)
                 screen.surfaceController.appendLiveSabreAlertsToHeatmap(raw)
                 screen.surfaceController.renderSabreMarkers()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.sabreIpcDiagnostics.collect { diag ->
+                screen.hudBinder.onSabreIpcResponse(diag)
             }
         }
         screen.screenScope.launch {
@@ -188,6 +194,7 @@ internal class RadarNavStateObserver(
             RadarAppState.currentLocation.collect { loc ->
                 if (loc != null) {
                     screen.surfaceController.updateVehiclePosition(loc)
+                    screen.hudBinder.evaluateAndDismissStaleWazeBanners(loc)
                 }
             }
         }
@@ -269,26 +276,45 @@ internal class RadarNavStateObserver(
                 syncClusterNavigation()
             }
         }
-        // Lightweight ~6 Hz Mystery (?) avatar ticker running ONLY when MYSTERY is selected
-        // and real driving speed, R8/police alert, or Night UFO requires animation
+        // Lightweight Mystery (?), Bandit, and Custom Theme alert flash ticker running ONLY when
+        // live frame animation or bogey-reactive alert flashing is required.
         screen.screenScope.launch {
             while (isActive) {
                 val loc = RadarAppState.currentLocation.value
                 val appearance = RadarAppState.settings.value.toVehicleAvatarAppearance()
+                val hasLiveAlert = screen.surfaceController.resolveLiveMysteryAlertActive()
+                val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
+                val needsThemeFlash = com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
+                    runtimeTheme = runtimeTheme,
+                    hasLiveBogeyOrPoliceAlert = hasLiveAlert
+                )
+                val needsCoreTick = com.example.overlays.BanditAvatarRenderState.needsAlertFlashTicker(
+                    banditModeEnabled = RadarAppState.banditModeEnabled.value,
+                    banditCarAvatarEnabled = RadarAppState.banditCarAvatarEnabled.value,
+                    banditAlertFlashesEnabled = RadarAppState.banditAlertFlashesEnabled.value,
+                    hasLiveBogeyOrPoliceAlert = hasLiveAlert
+                ) || MysteryAnimationFrame.needsAnimationTicker(
+                    appearance = appearance,
+                    speedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(loc),
+                    hasLiveBogeyOrPoliceAlert = hasLiveAlert,
+                    headlightsOn = screen.surfaceController.resolveVehicleHeadlightsOn(loc),
+                    isPreviewCard = false
+                )
                 val needsTick = screen.isScreenStarted &&
                     screen.osmMapView != null &&
                     screen.vehicleMarker != null &&
-                    MysteryAnimationFrame.needsAnimationTicker(
-                        appearance = appearance,
-                        speedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(loc),
-                        hasLiveBogeyOrPoliceAlert = screen.surfaceController.resolveLiveMysteryAlertActive(),
-                        headlightsOn = screen.surfaceController.resolveVehicleHeadlightsOn(loc),
-                        isPreviewCard = false
-                    )
+                    (needsCoreTick || needsThemeFlash)
                 if (needsTick) {
-                    delay(MysteryAnimationFrame.TICK_INTERVAL_MS)
-                    screen.mysteryAnimationPhaseTick =
-                        (screen.mysteryAnimationPhaseTick + 1) % MysteryAnimationFrame.PHASE_STEP_COUNT
+                    val intervalMs = if (needsCoreTick) {
+                        MysteryAnimationFrame.TICK_INTERVAL_MS
+                    } else {
+                        com.example.theme.ThemeVehicleOverlayCompositor.alertFlashToggleIntervalMs(runtimeTheme)
+                    }
+                    delay(intervalMs)
+                    if (needsCoreTick) {
+                        screen.mysteryAnimationPhaseTick =
+                            (screen.mysteryAnimationPhaseTick + 1) % MysteryAnimationFrame.PHASE_STEP_COUNT
+                    }
                     screen.surfaceController.refreshVehicleMarkerHeadlights(location = RadarAppState.currentLocation.value)
                 } else {
                     if (screen.mysteryAnimationPhaseTick != 0) {
@@ -298,6 +324,26 @@ internal class RadarNavStateObserver(
                     delay(450L)
                 }
             }
+        }
+        // React immediately when the ephemeral Universal Theme Engine state or Bandit override changes
+        screen.screenScope.launch {
+            combine(
+                RadarAppState.cockpitThemeState,
+                RadarAppState.banditModeEnabled
+            ) { themeState, banditOn ->
+                com.example.theme.RuntimeThemeResolver.resolve(
+                    driverMode = RadarAppState.driverMode.value,
+                    banditModeEnabled = banditOn,
+                    themeState = themeState
+                ).signature
+            }
+                .distinctUntilChanged()
+                .collect {
+                    screen.hudBinder.updateDrivingSessionOverlay()
+                    screen.hudBinder.updateHudOverlay()
+                    screen.surfaceController.renderRouteCorridor()
+                    screen.surfaceController.refreshVehicleMarkerHeadlights()
+                }
         }
         screen.screenScope.launch {
             RadarAppState.activeTrip.collect { trip ->
@@ -315,6 +361,7 @@ internal class RadarNavStateObserver(
                 if (screen.isScreenStarted && screen.osmMapView != null) {
                     if (screen.completedTripSummary == null && !screen.isRouteOverviewMode) {
                         screen.hudBinder.updateTurnManeuverOverlay()
+                        screen.hudBinder.evaluateAndDismissStaleWazeBanners(RadarAppState.currentLocation.value)
                     }
                     if (screen.drivingSessionPanelView?.visibility == View.VISIBLE) {
                         screen.hudBinder.updateDrivingSessionOverlay()
@@ -385,6 +432,8 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateDrivingSessionOverlay()
             screen.hudBinder.updateTopRightAlertOverlay()
             screen.surfaceController.renderMapOverlays()
+            screen.surfaceController.renderRouteCorridor()
+            screen.surfaceController.refreshVehicleMarkerHeadlights()
             screen.hudBinder.updateHudOverlay()
         }
         RadarAppState.activeStandaloneLockoutCueLiveData.observe(screen) { cue ->
@@ -423,6 +472,7 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateTopRightAlertOverlay()
             screen.hudBinder.updateTopCornerBadges()
             screen.hudBinder.updateHudOverlay()
+            screen.surfaceController.refreshVehicleMarkerHeadlights()
         }
         RadarAppState.activeHotspotAlertLiveData.observe(screen) { alert ->
             screen.activeHotspotAlert = alert
@@ -443,8 +493,13 @@ internal class RadarNavStateObserver(
         }
         RadarAppState.r8MutedLiveData.observe(screen) { muted ->
             screen.riskCircleBadgeView?.updateMuted(isMuted = muted)
+            screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
             screen.hudBinder.updateHudOverlay()
             screen.invalidateTemplateIfChanged()
+        }
+        RadarAppState.instantMuteUntilMsLiveData.observe(screen) {
+            screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
+            screen.hudBinder.updateHudOverlay()
         }
         RadarAppState.deadReckoningStateLiveData.observe(screen) { dr ->
             screen.deadReckoningState = dr
@@ -478,12 +533,12 @@ internal class RadarNavStateObserver(
         }
         RadarAppState.activePersistentSabreBannerLiveData.observe(screen) { sabreBanner ->
             screen.activePersistentSabreBanner = sabreBanner
-            if (screen.activeThreatUiState.primaryThreat == null && screen.activeRadar == null) {
-                if (sabreBanner != null) {
-                    screen.hudBinder.showTopRightAlertBanner(sabreBanner)
-                } else if (screen.activeTopRightBanner?.isSabreAlert == true) {
+            if (sabreBanner == null) {
+                if (screen.activeTopRightBanner?.isSabreAlert == true) {
                     screen.hudBinder.clearTopRightAlertBanner()
                 }
+            } else if (screen.activeThreatUiState.primaryThreat == null && screen.activeRadar == null) {
+                screen.hudBinder.showTopRightAlertBanner(sabreBanner)
             }
         }
         RadarAppState.activeThreatEvent.observe(screen) { threat ->
@@ -498,6 +553,7 @@ internal class RadarNavStateObserver(
             screen.surfaceController.appendLiveSabreAlertsToHeatmap(alerts)
             screen.surfaceController.renderSabreMarkers()
             screen.hudBinder.updateHudOverlay()
+            screen.surfaceController.refreshVehicleMarkerHeadlights()
         }
         RadarAppState.activeRadarAlertLiveData.observe(screen) { alert ->
             screen.activeRadar = alert
@@ -514,6 +570,7 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateTopRightAlertOverlay()
             screen.hudBinder.updateHudOverlay()
             screen.hudBinder.updateDrivingSessionOverlay()
+            screen.surfaceController.refreshVehicleMarkerHeadlights()
         }
         RadarAppState.unidenConnectionStateLiveData.observe(screen) { state ->
             screen.unidenState = state
@@ -573,6 +630,12 @@ internal class RadarNavStateObserver(
                 screen.surfaceController.renderIncidentMarkers(forceRefresh = true)
                 screen.surfaceController.renderTrafficCameras()
                 syncClusterNavigation()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.banditModePreferences.collect {
+                screen.hudBinder.updateHudOverlay()
+                screen.surfaceController.refreshVehicleMarkerHeadlights()
             }
         }
 
@@ -707,6 +770,21 @@ internal class RadarNavStateObserver(
             if (!notice.isNullOrBlank() && notice != lastTrafficNoticeShown) {
                 lastTrafficNoticeShown = notice
                 CarToast.makeText(screen.carContext, notice, CarToast.LENGTH_LONG).show()
+            }
+        }
+        RadarAppState.favoriteDestinationsLiveData.observe(screen) {
+            if (!screen.startupDestinationChipsTracker.isLatchedDismissed) {
+                screen.hudBinder.updateTurnManeuverOverlay()
+            }
+        }
+        RadarAppState.favoriteEtasLiveData.observe(screen) {
+            if (!screen.startupDestinationChipsTracker.isLatchedDismissed) {
+                screen.hudBinder.updateTurnManeuverOverlay()
+            }
+        }
+        RadarAppState.recentDestinationsLiveData.observe(screen) {
+            if (!screen.startupDestinationChipsTracker.isLatchedDismissed) {
+                screen.hudBinder.updateTurnManeuverOverlay()
             }
         }
     }

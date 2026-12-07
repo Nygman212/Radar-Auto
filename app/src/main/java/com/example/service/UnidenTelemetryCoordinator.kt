@@ -425,7 +425,14 @@ class UnidenTelemetryCoordinator(
         }
 
         // 4. SessionManager: 0ms IO Ka fast-path vs. 1,500ms persistence debounce vs. 6s GHOST_TAIL
-        val sessionUpdate = sessionManager.onPacket(effectiveAlert, nowMs)
+        //    plus stationary (< 3 mph) dropout bridging & ±15 MHz / 30s / <25m re-lock coalescing
+        val sessionUpdate = sessionManager.onPacket(
+            alert = effectiveAlert,
+            nowMs = nowMs,
+            speedMph = speedMph,
+            lat = loc?.latitude,
+            lng = loc?.longitude
+        )
 
         if (sessionUpdate.state == RadarSessionState.DEBOUNCING) {
             encounterFlushJob?.cancel()
@@ -645,9 +652,12 @@ class UnidenTelemetryCoordinator(
             tripTracker.onRadarAlert(
                 alertKey = promotedAlert.id,
                 band = promotedAlert.band,
+                nowMs = nowMs,
                 lat = radarLoc?.latitude,
                 lng = radarLoc?.longitude,
-                label = radarPinLabel
+                label = radarPinLabel,
+                frequencyMhz = promotedFreqMhz,
+                speedMph = speedMph
             )
         )
 
@@ -699,8 +709,13 @@ class UnidenTelemetryCoordinator(
                 audioManager.refreshRadarAnnouncementWindow(promotedAlert, nowMs)
                 audioManager.maybePlayGeigerTick(promotedAlert, nowMs)
             } else if (audioManager.shouldAnnounceRadar(promotedAlert, nowMs)) {
-                // Uses existing band tone (no extra TTS phrase for correlated threats)
-                audioManager.speakRadarAlert(promotedAlert, isInstantOn = isInstantOn)
+                // Uses existing band tone (no extra TTS phrase for correlated threats in standard mode;
+                // speaks Channel 19 correlated callout when Bandit Mode + Voice Prompts are active)
+                audioManager.speakRadarAlert(
+                    alert = promotedAlert,
+                    isInstantOn = isInstantOn,
+                    isCorrelatedThreat = isCorrelatedThreat
+                )
                 val tag = if (isCorrelatedThreat) "CORRELATED" else "R8 HIT"
                 RadarAppState.appendLog(tag, "$title ($barsText)", isWarning = true)
             } else {

@@ -12,6 +12,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.hardware.display.DisplayManager
 import android.location.Location
+import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
@@ -19,6 +20,7 @@ import android.widget.FrameLayout
 import androidx.car.app.SurfaceContainer
 import com.example.db.AutoMuteZoneEntity
 import com.example.lockout.LockoutEngine
+import com.example.overlays.BanditAvatarRenderState
 import com.example.overlays.MachEHeadlightController
 import com.example.overlays.MachEVehicleDrawable
 import com.example.overlays.MapOverlaysRepository
@@ -40,9 +42,11 @@ import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.MysteryAnimationFrame
 import com.example.state.RadarAppState
+import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreHistoricalAlert
+import com.example.state.TelemetryRenderDataHub
 import com.example.state.VehicleAvatarAppearance
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
@@ -137,7 +141,12 @@ internal class RadarNavSurfaceController(
         val convertibleTopDown: Boolean,
         val isDeadReckoning: Boolean,
         val mysteryAnimationFrame: MysteryAnimationFrame,
-        val avatarSizePx: Int
+        val avatarSizePx: Int,
+        val banditRenderState: BanditAvatarRenderState = BanditAvatarRenderState.INACTIVE,
+        val reactiveEffects: ReactiveAvatarEffectsState = ReactiveAvatarEffectsState.INACTIVE,
+        val themeSignature: String = "",
+        val themeAlertFlashOn: Boolean = false,
+        val hasLiveBogeyOrPoliceAlert: Boolean = false
     )
 
     private var lastVehicleAvatarKey: VehicleAvatarRenderKey? = null
@@ -311,6 +320,58 @@ internal class RadarNavSurfaceController(
         handlePanScroll(dx, dy)
     }
 
+    internal fun isEmptyMapTap(x: Float, y: Float): Boolean {
+        if (screen.completedTripSummary != null) return false
+        if (screen.incidentReportOverlay?.visibility == View.VISIBLE) return false
+        if (screen.isRouteOverviewMode) {
+            if (screen.routeOverviewOverlay?.hitTest(x, y) != null) return false
+            if (screen.hudBinder.hitTestViewBounds(screen.routeOverviewOverlay, x, y, padDp = 0f)) return false
+            if (hitTestRouteOverviewMapTap(x, y) != null) return false
+            return true
+        }
+        if (screen.turnManeuverView?.hitTestEndTripButton(x, y) == true) return false
+        if (screen.startupDestinationChipsView?.hitTest(x, y) != null ||
+            screen.startupDestinationChipsView?.hitTestBarBounds(x, y) == true
+        ) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.turnManeuverView, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.secondaryTurnPreviewView, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.thenTurnPreviewView, x, y, padDp = 0f)) return false
+        if (screen.fasterRoutePromptView?.hitTest(x, y) == true ||
+            screen.hudBinder.hitTestViewBounds(screen.fasterRoutePromptView, x, y, padDp = 0f)
+        ) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.quickReportButton, x, y, padDp = 10f) ||
+            screen.quickReportButton?.hitTest(x, y) == true
+        ) return false
+        if (screen.detectorStatusPillView?.hitTest(x, y) == true) return false
+        if (screen.autoTelemetryGaugeView?.hitTest(x, y) == true ||
+            screen.hudBinder.hitTestViewBounds(screen.autoTelemetryGaugeView, x, y, padDp = 0f)
+        ) return false
+        if (screen.autoAltimeterGaugeView?.hitTest(x, y) == true ||
+            screen.hudBinder.hitTestViewBounds(screen.autoAltimeterGaugeView, x, y, padDp = 0f)
+        ) return false
+        if (screen.riskCircleBadgeView?.hitTest(x, y) == true ||
+            screen.hudBinder.hitTestViewBounds(screen.riskCircleBadgeView, x, y, padDp = 10f)
+        ) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.compactBottomTickerText, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.hudContainer, x, y, padDp = 0f)) return false
+        if (screen.drivingSessionPanelView?.hitTestGpsLossSaveBanner(x, y) == true ||
+            screen.drivingSessionPanelView?.hitTestSessionBounds(x, y) == true ||
+            screen.hudBinder.hitTestViewBounds(screen.drivingSessionPanelView, x, y, padDp = 0f)
+        ) return false
+        if (screen.rightActionRailView?.hitTest(x, y) != null ||
+            screen.hudBinder.hitTestViewBounds(screen.rightActionRailView, x, y, padDp = 4f)
+        ) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.topRightAlertView, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.hotspotCountdownAlertView, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 12f)) return false
+        return true
+    }
+
+    internal fun wakeMapControlsOnEmptyTap() {
+        screen.wakeNavigationControls()
+    }
+
     internal fun handlePanScroll(distanceX: Float, distanceY: Float) {
         screen.isMapPanned = true
         screen.speedAutoZoomController.pauseForManualZoom()
@@ -464,28 +525,104 @@ internal class RadarNavSurfaceController(
             activeThreatUiState = screen.activeThreatUiState
         )
 
+    private fun resolveLiveReactiveAlertActive(): Boolean =
+        ReactiveAvatarEffectsState.hasActiveBogeyOrSabreAlert(
+            activeRadarAlert = RadarAppState.activeRadarAlert.value,
+            bandDashboard = RadarAppState.bandDashboardState.value,
+            sabreAlerts = RadarAppState.filteredSabreAlerts.value,
+            activeThreatUiState = screen.activeThreatUiState
+        )
+
+    private fun resolveLiveLongitudinalG(): Float {
+        return if (TelemetryRenderDataHub.lastGUpdateMs > 0L) {
+            TelemetryRenderDataHub.sanitizeAxisG(TelemetryRenderDataHub.liveLongG)
+        } else {
+            TelemetryRenderDataHub.sanitizeAxisG(
+                RadarAppState.telemetryGaugeState.value.currentLongitudinalG.toFloat()
+            )
+        }
+    }
+
     private fun buildVehicleAvatarRenderKey(location: Location? = RadarAppState.currentLocation.value): VehicleAvatarRenderKey {
         val currentSettings = RadarAppState.settings.value
         val appearance = currentSettings.toVehicleAvatarAppearance()
         val topDown = appearance.isConvertibleTopDown(RadarAppState.ambientWeather.value)
         val headlightsOn = resolveVehicleHeadlightsOn(location)
+        val speedMph = resolveLiveVehicleSpeedMph(location)
+        val hasLiveBogeyOrPoliceAlert = resolveLiveMysteryAlertActive()
         val mysteryFrame = MysteryAnimationFrame.resolve(
             appearance = appearance,
-            speedMph = resolveLiveVehicleSpeedMph(location),
-            hasLiveBogeyOrPoliceAlert = resolveLiveMysteryAlertActive(),
+            speedMph = speedMph,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
             headlightsOn = headlightsOn,
             rawPhaseTick = screen.mysteryAnimationPhaseTick,
             isPreviewCard = false
         )
+        val banditRenderState = BanditAvatarRenderState.resolve(
+            banditModeEnabled = RadarAppState.banditModeEnabled.value,
+            banditCarAvatarEnabled = RadarAppState.banditCarAvatarEnabled.value,
+            banditAlertFlashesEnabled = RadarAppState.banditAlertFlashesEnabled.value,
+            weather = RadarAppState.ambientWeather.value,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            rawPhaseTick = screen.mysteryAnimationPhaseTick
+        )
+        val reactiveEffects = ReactiveAvatarEffectsState.resolve(
+            appearance = appearance,
+            speedMph = speedMph,
+            longitudinalG = resolveLiveLongitudinalG(),
+            hasLiveBogeyOrPoliceAlert = resolveLiveReactiveAlertActive(),
+            headlightsOn = headlightsOn,
+            rawPhaseTick = screen.mysteryAnimationPhaseTick,
+            testEffectsOverride = false,
+            banditOverrideActive = banditRenderState.isOverrideActive
+        )
         val activeScale = RadarAppState.activeVehicleProfile.value.effectiveMapIconScale()
         val scaledAvatarSizePx = screen.viewportMetrics.resolveVehicleAvatarSizePx(activeScale)
+        val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
+        val themeAlertFlashOn = com.example.theme.ThemeVehicleOverlayCompositor.isAlertFlashOn(
+            runtimeTheme = runtimeTheme,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+        )
         return VehicleAvatarRenderKey(
             headlightsOn = headlightsOn,
             appearance = appearance,
             convertibleTopDown = topDown,
             isDeadReckoning = screen.deadReckoningState.isActive,
             mysteryAnimationFrame = mysteryFrame,
-            avatarSizePx = scaledAvatarSizePx
+            avatarSizePx = scaledAvatarSizePx,
+            banditRenderState = banditRenderState,
+            reactiveEffects = reactiveEffects,
+            themeSignature = runtimeTheme.signature,
+            themeAlertFlashOn = themeAlertFlashOn,
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+        )
+    }
+
+    private fun createVehicleMarkerDrawable(key: VehicleAvatarRenderKey): Drawable {
+        val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
+        val customDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
+            context = screen.carContext,
+            runtimeTheme = runtimeTheme,
+            pixelSizePx = key.avatarSizePx,
+            headlightsOn = key.headlightsOn,
+            weather = RadarAppState.ambientWeather.value,
+            hasLiveBogeyOrPoliceAlert = key.hasLiveBogeyOrPoliceAlert,
+            alertFlashOn = key.themeAlertFlashOn
+        )
+        return customDrawable ?: MachEVehicleDrawable.createWithPixelSize(
+            context = screen.carContext,
+            sizePx = key.avatarSizePx,
+            headlightsOn = key.headlightsOn,
+            model = key.appearance.model,
+            paintColor = key.appearance.effectivePaintColor,
+            stripeStyle = key.appearance.effectiveStripeStyle,
+            isDeadReckoning = key.isDeadReckoning,
+            appearance = key.appearance,
+            convertibleTopDown = key.convertibleTopDown,
+            mysteryAnimationFrame = key.mysteryAnimationFrame,
+            normalizePadding = true,
+            banditRenderState = key.banditRenderState,
+            reactiveEffects = key.reactiveEffects
         )
     }
 
@@ -497,19 +634,7 @@ internal class RadarNavSurfaceController(
         val desiredKey = buildVehicleAvatarRenderKey(location)
         if (lastVehicleAvatarKey != desiredKey) {
             lastVehicleAvatarKey = desiredKey
-            marker.icon = MachEVehicleDrawable.createWithPixelSize(
-                context = screen.carContext,
-                sizePx = desiredKey.avatarSizePx,
-                headlightsOn = desiredKey.headlightsOn,
-                model = desiredKey.appearance.model,
-                paintColor = desiredKey.appearance.effectivePaintColor,
-                stripeStyle = desiredKey.appearance.effectiveStripeStyle,
-                isDeadReckoning = desiredKey.isDeadReckoning,
-                appearance = desiredKey.appearance,
-                convertibleTopDown = desiredKey.convertibleTopDown,
-                mysteryAnimationFrame = desiredKey.mysteryAnimationFrame,
-                normalizePadding = true
-            )
+            marker.icon = createVehicleMarkerDrawable(desiredKey)
             if (invalidateMap) {
                 screen.osmMapView?.invalidate()
             }
@@ -530,6 +655,7 @@ internal class RadarNavSurfaceController(
         val next = when {
             !jumpMeters.isFinite() || jumpMeters > 120.0 -> {
                 screen.lastLiveTrailAnchorPoint = null
+                screen.overlayRenderer.clearLiveTailHistory()
                 rawPoint
             }
             // Suppress parked/idle GPS wander (< 2.2 m below 3 mph) to eliminate avatar micro-shake
@@ -590,19 +716,7 @@ internal class RadarNavSurfaceController(
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             val initialKey = buildVehicleAvatarRenderKey(location)
             lastVehicleAvatarKey = initialKey
-            icon = MachEVehicleDrawable.createWithPixelSize(
-                context = screen.carContext,
-                sizePx = initialKey.avatarSizePx,
-                headlightsOn = initialKey.headlightsOn,
-                model = initialKey.appearance.model,
-                paintColor = initialKey.appearance.effectivePaintColor,
-                stripeStyle = initialKey.appearance.effectiveStripeStyle,
-                isDeadReckoning = initialKey.isDeadReckoning,
-                appearance = initialKey.appearance,
-                convertibleTopDown = initialKey.convertibleTopDown,
-                mysteryAnimationFrame = initialKey.mysteryAnimationFrame,
-                normalizePadding = true
-            )
+            icon = createVehicleMarkerDrawable(initialKey)
             screen.vehicleMarker = this
         }
         refreshVehicleMarkerHeadlights(location = location, invalidateMap = false)
@@ -689,15 +803,27 @@ internal class RadarNavSurfaceController(
             screen.hudBinder.updateHudOverlay()
         }
 
+        val liveTailHeadingDeg = screen.smoothedHeadingDeg
+            ?: derivedBearing
+            ?: location.takeIf { it.hasBearing() }?.bearing
         if (isDeadReckonedFix) {
             screen.lastLiveTrailAnchorPoint = null
-        } else if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH) {
-            val prevTrailAnchor = screen.lastLiveTrailAnchorPoint
-            if (prevTrailAnchor == null ||
-                AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint) > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS
-            ) {
-                screen.lastLiveTrailAnchorPoint = smoothPoint
+            screen.overlayRenderer.clearLiveTailHistory()
+        } else {
+            if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH) {
+                val prevTrailAnchor = screen.lastLiveTrailAnchorPoint
+                if (prevTrailAnchor == null ||
+                    AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint) > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS
+                ) {
+                    screen.lastLiveTrailAnchorPoint = smoothPoint
+                }
             }
+            screen.overlayRenderer.recordLiveTailSample(
+                lat = smoothPoint.lat,
+                lng = smoothPoint.lng,
+                headingDeg = liveTailHeadingDeg,
+                isDeadReckoningActive = false
+            )
         }
         updateLiveBreadcrumbTailForPoint(map, smoothPoint)
         screen.overlayRenderer.renderDeadReckoningPreview(
@@ -1292,6 +1418,7 @@ internal class RadarNavSurfaceController(
                 screen.bringVehicleToFront(map)
                 map.invalidate()
             }
+            renderBreadcrumbs7Day()
         }
         RadarAppState.appendLog(
             "MAP THEME",
@@ -1368,7 +1495,9 @@ internal class RadarNavSurfaceController(
     }
 
     internal fun updateLiveBreadcrumbTailForPoint(map: MapView, avatarPoint: LatLngPoint?): Boolean {
-        val showBreadcrumbs = screen.completedTripSummary == null && RadarAppState.settings.value.showBreadcrumbs7Day
+        val currentSettings = RadarAppState.settings.value
+        val showBreadcrumbs = screen.completedTripSummary == null && currentSettings.showBreadcrumbs7Day
+        val isSatelliteOrHybrid = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val density = screen.carContext.resources.displayMetrics.density
         val activeRouteMask = if (RadarAppState.activeDestination.value != null && screen.routePoints.size >= 2) {
             screen.routePoints
@@ -1383,13 +1512,16 @@ internal class RadarNavSurfaceController(
             density = density,
             activeRoutePoints = activeRouteMask,
             sessionAnchorPoint = screen.lastLiveTrailAnchorPoint,
-            isDeadReckoningActive = screen.deadReckoningState.isActive
+            isDeadReckoningActive = screen.deadReckoningState.isActive,
+            isSatelliteOrHybrid = isSatelliteOrHybrid
         )
     }
 
     internal fun renderBreadcrumbs7Day() {
         val map = screen.osmMapView ?: return
-        val showBreadcrumbs = screen.completedTripSummary == null && RadarAppState.settings.value.showBreadcrumbs7Day
+        val currentSettings = RadarAppState.settings.value
+        val showBreadcrumbs = screen.completedTripSummary == null && currentSettings.showBreadcrumbs7Day
+        val isSatelliteOrHybrid = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val density = screen.carContext.resources.displayMetrics.density
         val activeRouteMask = if (RadarAppState.activeDestination.value != null && screen.routePoints.size >= 2) {
             screen.routePoints
@@ -1404,7 +1536,8 @@ internal class RadarNavSurfaceController(
             segments = screen.breadcrumbs7Day,
             density = density,
             activeRoutePoints = activeRouteMask,
-            activeSessionStartedAtMs = activeSessionStartedAtMs
+            activeSessionStartedAtMs = activeSessionStartedAtMs,
+            isSatelliteOrHybrid = isSatelliteOrHybrid
         )
         val livePoint = screen.interpolatedAvatarPoint ?: RadarAppState.currentLocation.value?.let {
             LatLngPoint(it.latitude, it.longitude)

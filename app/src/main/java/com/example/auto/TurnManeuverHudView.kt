@@ -167,11 +167,31 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             return (rem.toFloat() / baseline.toFloat()).coerceIn(0f, 1f)
         }
 
+        fun resolveUnifiedFreeDriveAltitudeMeters(
+            barometerFilteredAltitudeMeters: Double?,
+            isBarometerAltitudeLocked: Boolean = barometerFilteredAltitudeMeters != null,
+            rawLocationAltitudeMeters: Double? = null,
+            freeDriveLocationAltitudeFeet: Int? = null,
+            gpsAccuracyMeters: Float? = null
+        ): Double? = TurnSubPillBinder.resolveUnifiedFreeDriveAltitudeMeters(
+            barometerFilteredAltitudeMeters = barometerFilteredAltitudeMeters,
+            isBarometerAltitudeLocked = isBarometerAltitudeLocked,
+            rawLocationAltitudeMeters = rawLocationAltitudeMeters,
+            freeDriveLocationAltitudeFeet = freeDriveLocationAltitudeFeet,
+            gpsAccuracyMeters = gpsAccuracyMeters
+        )
+
         fun formatFreeDriveAltitude(
             altitudeMeters: Double?,
             gpsAccuracyMeters: Float?,
-            useMetricUnits: Boolean = false
-        ): String = TurnSubPillBinder.formatFreeDriveAltitude(altitudeMeters, gpsAccuracyMeters, useMetricUnits)
+            useMetricUnits: Boolean = false,
+            isBarometerAltitudeLocked: Boolean = false
+        ): String = TurnSubPillBinder.formatFreeDriveAltitude(
+            altitudeMeters = altitudeMeters,
+            gpsAccuracyMeters = gpsAccuracyMeters,
+            useMetricUnits = useMetricUnits,
+            isBarometerAltitudeLocked = isBarometerAltitudeLocked
+        )
 
         fun formatFreeDriveAmbientTemp(
             ambientWeather: AmbientWeatherSnapshot?,
@@ -251,6 +271,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     }
 
     internal var lastIsNight: Boolean? = null
+    internal var lastIsBanditMode: Boolean? = null
     internal var lastIsImminent: Boolean = false
     internal var lastRecalculating: Boolean = false
     internal var lastDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
@@ -1036,7 +1057,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     }
 
     fun refreshTheme(isNight: Boolean) {
-        if (lastIsNight == isNight) return
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        if (lastIsNight == isNight && lastIsBanditMode == isBandit) return
         applyStyling(isNight = isNight, imminent = lastIsImminent, recalculating = lastRecalculating, forceRefresh = true)
     }
 

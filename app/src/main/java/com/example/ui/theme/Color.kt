@@ -63,3 +63,15 @@ val HudPlaqueLightMuted = Color(0xFF94A3B8)
 val TextPrimary = Color(0xFFF8FAFC)
 val TextSecondary = Color(0xFFB0C1D9)
 val TextMuted = Color(0xFF7B8FA9)
+
+// Bandit / Channel 19 Mode Black & Gold Palette
+val BanditGlossBlack = Color(0xFF09090B)
+val BanditDeepCharcoal = Color(0xFF141417)
+val BanditCharcoalElevated = Color(0xFF1D1D22)
+val BanditMetallicGold = Color(0xFFD4AF37)
+val BanditGoldContainer = Color(0xFF2B220A)
+val BanditGoldDivider = Color(0xFF4A3D14)
+val BanditWarmGoldHeader = Color(0xFFD4AF37)
+val BanditWarmGoldSecondary = Color(0xFFE5D8B0)
+val BanditWarmGoldMuted = Color(0xFFA8996E)
+

@@ -235,7 +235,10 @@ internal fun CockpitNextTurnPreviewCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = tc.card),
-        border = BorderStroke(1.3.dp, tc.accent.copy(alpha = 0.65f)),
+        border = BorderStroke(
+            if (tc.isBanditMode) tc.cardBorderWidth else 1.3.dp,
+            if (tc.isBanditMode) tc.outline else tc.accent.copy(alpha = 0.65f)
+        ),
         shape = RoundedCornerShape(18.dp),
         modifier = modifier
             .fillMaxWidth()
@@ -632,7 +635,10 @@ internal fun CockpitActiveTripInfoBar(
     }
     Card(
         colors = CardDefaults.cardColors(containerColor = tc.card),
-        border = BorderStroke(1.2.dp, tc.accent.copy(alpha = 0.55f)),
+        border = BorderStroke(
+            if (tc.isBanditMode) tc.cardBorderWidth else 1.2.dp,
+            if (tc.isBanditMode) tc.outline else tc.accent.copy(alpha = 0.55f)
+        ),
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()

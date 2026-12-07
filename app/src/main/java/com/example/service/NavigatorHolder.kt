@@ -1,8 +1,14 @@
 package com.example.service
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
 import android.location.Location
+import android.location.LocationManager
+import androidx.core.content.ContextCompat
 import com.example.sabre.AheadFilter
 import com.example.state.ActiveNavigationState
 import com.example.state.FasterRouteOffer
@@ -18,6 +24,7 @@ import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
 import com.example.state.legDistanceMeters
+import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +32,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -142,25 +151,40 @@ object NavigatorHolder {
     private var initialized: Boolean = false
 
     @Volatile
+    private var appContext: Application? = null
+
+    @Volatile
+    private var lastKnownLocation: Location? = null
+
+    @Volatile
+    private var pendingFirstFixReroute: Boolean = false
+
+    @Volatile
     var onSimulatedLocationListener: ((Location) -> Unit)? = null
+
+    internal fun isPendingFirstFixReroute(): Boolean = pendingFirstFixReroute
 
     fun initializeWithActivity(activity: Activity, onReady: (() -> Unit)? = null) {
         initializeInBackground(activity.application)
         onReady?.invoke()
     }
 
-    fun initializeInBackground(@Suppress("UNUSED_PARAMETER") application: Application) {
+    fun initializeInBackground(application: Application) {
+        appContext = application
         val hasKey = MapsConfig.hasConfiguredTomTomKey()
         val statusLabel = if (hasKey) {
             "TomTom Navigation Ready"
         } else {
             "Add TOMTOM_API_KEY in Secrets"
         }
+        val hasActiveDestination = RadarAppState.activeDestination.value != null
         if (!initialized) {
             initialized = true
-            RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, statusLabel)
+            if (!hasActiveDestination) {
+                RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, statusLabel)
+            }
             RadarAppState.appendLog("NAV", statusLabel, isWarning = !hasKey)
-        } else if (RadarAppState.activeDestination.value == null &&
+        } else if (!hasActiveDestination &&
             RadarAppState.navSdkStatus.value != NavSdkStatus.READY
         ) {
             RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, statusLabel)
@@ -171,6 +195,73 @@ object NavigatorHolder {
         RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isRunning.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
+
+    private fun isValidCoordinate(lat: Double, lng: Double): Boolean =
+        lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0 && (lat != 0.0 || lng != 0.0)
+
+    private fun isValidLiveGnssFixForReroute(location: Location): Boolean {
+        if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
+        if (!isValidCoordinate(location.latitude, location.longitude)) return false
+        if (location.hasAccuracy()) {
+            val acc = location.accuracy
+            if (!acc.isFinite() || acc <= 0f || acc > TunnelDeadReckoningEngine.MAX_VALID_ACCURACY_METERS) {
+                return false
+            }
+        }
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun resolveSystemCachedLastLocation(): Location? {
+        val ctx = appContext ?: return null
+        val hasPerm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return null
+        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val providers = listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )
+        return providers.mapNotNull { provider ->
+            runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
+        }.filter { isValidCoordinate(it.latitude, it.longitude) }
+            .maxByOrNull { it.time }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun resolveFusedLastLocation(): Location? {
+        val ctx = appContext ?: return null
+        val hasPerm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return null
+        return runCatching {
+            withTimeoutOrNull(350L) {
+                LocationServices.getFusedLocationProviderClient(ctx).lastLocation.await()
+            }
+        }.getOrNull()?.takeIf { isValidCoordinate(it.latitude, it.longitude) }
+    }
+
+    private fun resolveCachedOriginPoint(): LatLngPoint? {
+        lastKnownLocation?.takeIf { isValidCoordinate(it.latitude, it.longitude) }?.let {
+            return LatLngPoint(it.latitude, it.longitude)
+        }
+        resolveSystemCachedLastLocation()?.let { sysLoc ->
+            lastKnownLocation = Location(sysLoc)
+            return LatLngPoint(sysLoc.latitude, sysLoc.longitude)
+        }
+        val settings = RadarAppState.settings.value
+        val persistedLat = settings.lastValidGpsLat
+        val persistedLng = settings.lastValidGpsLng
+        if (persistedLat != null && persistedLng != null && isValidCoordinate(persistedLat, persistedLng)) {
+            return LatLngPoint(persistedLat, persistedLng)
+        }
+        return null
+    }
 
     fun startRoute(destination: RouteDestination, autoSimulate: Boolean = false) {
         if (isSimulationActive()) return
@@ -190,10 +281,22 @@ object NavigatorHolder {
         RadarAppState.updateTrafficSavingsNotice(null)
         RadarAppState.updateFasterRouteOffer(null)
 
-        val origin = RadarAppState.currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
-            ?: LatLngPoint(destination.lat - 0.04, destination.lng - 0.04)
+        val liveLoc = RadarAppState.currentLocation.value
+            ?.takeIf { isValidCoordinate(it.latitude, it.longitude) }
+        val cachedOrigin = if (liveLoc == null) resolveCachedOriginPoint() else null
+        val usedFallbackOrigin = liveLoc == null
+        pendingFirstFixReroute = usedFallbackOrigin
+        if (liveLoc != null) {
+            lastKnownLocation = Location(liveLoc)
+        }
 
-        val directPreview = buildDirectCorridorPreview(origin, destination)
+        val initialOrigin = when {
+            liveLoc != null -> LatLngPoint(liveLoc.latitude, liveLoc.longitude)
+            cachedOrigin != null -> cachedOrigin
+            else -> LatLngPoint(destination.lat - 0.04, destination.lng - 0.04)
+        }
+
+        val directPreview = buildDirectCorridorPreview(initialOrigin, destination)
         applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
 
         if (!MapsConfig.hasConfiguredTomTomKey()) {
@@ -203,10 +306,32 @@ object NavigatorHolder {
         }
 
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "TomTom routing to ${destination.name}...")
-        RadarAppState.appendLog("NAV", "Computing fastest TomTom Traffic route -> ${destination.name}")
+        if (usedFallbackOrigin) {
+            RadarAppState.appendLog(
+                "NAV",
+                if (cachedOrigin != null) {
+                    "No live GNSS fix yet — routing from cached lastLocation and armed first-fix reroute -> ${destination.name}"
+                } else {
+                    "No live GNSS fix yet — using temporary origin and armed first-fix reroute -> ${destination.name}"
+                }
+            )
+        } else {
+            RadarAppState.appendLog("NAV", "Computing fastest TomTom Traffic route -> ${destination.name}")
+        }
 
         routeFetchJob = scope.launch {
-            val resolvedPlans = TomTomRoutingClient.fetchRoutes(origin, destination)
+            val resolvedOrigin = if (usedFallbackOrigin) {
+                val fusedLast = resolveFusedLastLocation()
+                if (fusedLast != null) {
+                    lastKnownLocation = Location(fusedLast)
+                    LatLngPoint(fusedLast.latitude, fusedLast.longitude)
+                } else {
+                    initialOrigin
+                }
+            } else {
+                initialOrigin
+            }
+            val resolvedPlans = TomTomRoutingClient.fetchRoutes(resolvedOrigin, destination)
                 .sortedBy { it.totalDurationSeconds }
                 .ifEmpty { listOf(directPreview) }
             if (routeRequestSeq.get() == requestToken &&
@@ -739,6 +864,57 @@ object NavigatorHolder {
         }
     }
 
+    private fun triggerFirstFixRecalculation(origin: LatLngPoint, destination: RouteDestination) {
+        pendingFirstFixReroute = false
+        offRouteStrikeCount = 0
+        lastRerouteAtMs = System.currentTimeMillis()
+        routeFetchJob?.cancel()
+        val requestToken = routeRequestSeq.incrementAndGet()
+        isRecalculatingRoute = true
+        val activeStop = RadarAppState.activePitStop.value
+
+        if (!MapsConfig.hasConfiguredTomTomKey()) {
+            val directPreview = buildDirectCorridorPreview(origin, destination)
+            applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
+            isRecalculatingRoute = false
+            return
+        }
+
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Locking route to live GPS...")
+        RadarAppState.appendLog(
+            "NAV",
+            "First live GNSS fix acquired — recalculating TomTom route from true position -> ${destination.name}"
+        )
+
+        routeFetchJob = scope.launch {
+            try {
+                val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
+                val resolved = TomTomRoutingClient.fetchRoutes(origin, destination, waypoint = waypoint)
+                    .sortedBy { it.totalDurationSeconds }
+                if (routeRequestSeq.get() != requestToken ||
+                    RadarAppState.activeDestination.value?.placeId != destination.placeId
+                ) {
+                    return@launch
+                }
+                val primary = resolved.firstOrNull()
+                if (primary != null) {
+                    applyPlan(primary, alternatives = resolved, selectedIndex = 0)
+                    lastTrafficReevalAtMs = System.currentTimeMillis()
+                    val altSuffix = if (resolved.size > 1) " (${resolved.size} routes)" else ""
+                    RadarAppState.updateNavSdkStatus(
+                        NavSdkStatus.NAVIGATING,
+                        "Guiding to ${destination.name}$altSuffix"
+                    )
+                    RadarAppState.appendLog("NAV", "First-fix route active -> ${destination.name}")
+                }
+            } finally {
+                if (routeRequestSeq.get() == requestToken) {
+                    isRecalculatingRoute = false
+                }
+            }
+        }
+    }
+
     internal fun shouldAutoSwitchTrafficRoute(
         currentRemainingSeconds: Int,
         candidateDurationSeconds: Int,
@@ -887,11 +1063,24 @@ object NavigatorHolder {
 
     fun onLocationUpdated(location: Location) {
         if (isSimulationActive()) return
+        if (location.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+            isValidCoordinate(location.latitude, location.longitude)
+        ) {
+            lastKnownLocation = Location(location)
+        }
+        val activeDest = RadarAppState.activeDestination.value ?: return
+        val carPt = LatLngPoint(location.latitude, location.longitude)
+
+        // If the route started before a live GNSS fix existed, immediately recalculate from the
+        // first valid live fix (even while Route Overview Preview is open).
+        if (pendingFirstFixReroute && isValidLiveGnssFixForReroute(location)) {
+            triggerFirstFixRecalculation(carPt, activeDest)
+            return
+        }
+
         val plan = activePlan ?: return
-        if (RadarAppState.activeDestination.value == null) return
         if (RadarAppState.routeOverviewPendingDestination.value != null) return
 
-        val carPt = LatLngPoint(location.latitude, location.longitude)
         val destPt = LatLngPoint(plan.destination.lat, plan.destination.lng)
         val distToDestMeters = AheadFilter.haversineMeters(carPt, destPt)
         val nowMs = System.currentTimeMillis()
@@ -1418,6 +1607,7 @@ object NavigatorHolder {
         activeAlternativeIndex = 0
         isRecalculatingRoute = false
         isTrafficReevaluating = false
+        pendingFirstFixReroute = false
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.clearActiveNavigationState()
@@ -1439,6 +1629,7 @@ object NavigatorHolder {
         offRouteStrikeCount = 0
         isRecalculatingRoute = false
         isTrafficReevaluating = false
+        pendingFirstFixReroute = false
         RadarAppState.updateRoutePoints(emptyList())
         RadarAppState.updateRouteTunnelPointRanges(emptyList())
         RadarAppState.updateRouteAlternatives(emptyList(), 0)

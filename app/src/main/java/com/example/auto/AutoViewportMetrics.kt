@@ -229,14 +229,14 @@ data class AutoViewportMetrics(
     }
 
     /**
-     * Applies Step 2's per-vehicle `Map Icon Scale` (`1.0x / 1.25x / 1.5x`) directly on top of
+     * Applies per-vehicle `Map Icon Scale` (`1.0x / 1.25x / 1.5x / 2.0x / 2.5x`) directly on top of
      * the display-gated base avatar size:
      * - Compact/low-DPI (`isCompactLowDpi`): `clamp(14% * stableArea.height, 72..140)` × `mapIconScale`
      * - Standard / SYNC 4A (`!isCompactLowDpi`): native `104dp * surfaceDensity` × `mapIconScale`
-     *   (keeping Mustang Mach-E locked at exact 150% / `156dp`).
+     *   (keeping Mustang Mach-E default at `1.5x` / `156dp`).
      */
     fun resolveVehicleAvatarSizePx(mapIconScale: Float): Int {
-        val clampedScale = mapIconScale.coerceIn(0.75f, 2.0f)
+        val clampedScale = mapIconScale.coerceIn(0.75f, 2.5f)
         val maxPx = if (isCompactLowDpi) AVATAR_SCALED_COMPACT_MAX_PX else AVATAR_SCALED_STANDARD_MAX_PX
         return (vehicleAvatarSizePx * clampedScale)
             .roundToInt()
@@ -251,8 +251,8 @@ data class AutoViewportMetrics(
         const val AVATAR_STABLE_HEIGHT_FRACTION: Float = 0.14f
         const val AVATAR_MIN_SIZE_PX: Int = 72
         const val AVATAR_MAX_SIZE_PX: Int = 140
-        const val AVATAR_SCALED_COMPACT_MAX_PX: Int = 210
-        const val AVATAR_SCALED_STANDARD_MAX_PX: Int = 420
+        const val AVATAR_SCALED_COMPACT_MAX_PX: Int = 350
+        const val AVATAR_SCALED_STANDARD_MAX_PX: Int = 680
         const val STANDARD_AVATAR_BASE_DP: Float = 104f
         private const val BEZEL_PAD_DP = 8f
         const val LEFT_SAFE_MARGIN_DP: Float = 12f
@@ -350,15 +350,21 @@ data class AutoViewportMetrics(
                 0
             }
             val templateLeftDeltaPx = (visLeftInset - trueLeftSafeInset).coerceAtLeast(0)
-            // Shift TopLeftCascadingTurnStackView horizontally strictly to layersButton.right + 12.dp
-            // (eliminating the ~120dp left dead space caused by double-adding safeLeftInset + 56dp or
-            // inflated visibleArea.left).
-            val layersButtonRightPx = trueLeftSafeInset + if (templateLeftDeltaPx > 0) {
-                templateLeftDeltaPx.coerceIn(dp(44f), layersButtonWidthPx)
+            // Only reserve TOP_LEFT_LAYERS_BUTTON_WIDTH_DP (56dp) + TOP_LEFT_LAYERS_BUTTON_GAP_DP (12dp)
+            // when Android Auto's left ActionStrip is actually visible (templateLeftDeltaPx > 0).
+            // When Android Auto auto-hides the left ActionStrip (templateLeftDeltaPx == 0), collapse
+            // cleanly to trueLeftSafeInset + 12dp so the top-left Free-Drive / Turn card sits flush
+            // to the left safe edge instead of leaving a dead 68dp gap.
+            val layersButtonRightPx = if (templateLeftDeltaPx > 0) {
+                trueLeftSafeInset + templateLeftDeltaPx.coerceIn(dp(44f), layersButtonWidthPx)
             } else {
-                layersButtonWidthPx
+                trueLeftSafeInset
             }
-            val topContainerLeftMargin = layersButtonRightPx + layersGapPx
+            val topContainerLeftMargin = layersButtonRightPx + if (templateLeftDeltaPx > 0) {
+                layersGapPx
+            } else {
+                dp(LEFT_SAFE_MARGIN_DP)
+            }
 
             // Strictly anchor both TopLeftCascadingTurnStackView and DrivingSessionPanelView (SESSION)
             // flush to the true top safe inset (topInset + 8.dp) with zero duplicate vertical padding

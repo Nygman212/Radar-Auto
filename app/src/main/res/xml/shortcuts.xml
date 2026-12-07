@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="mute_bogey"
+        android:enabled="true"
+        android:icon="@drawable/ic_volume_off"
+        android:shortcutShortLabel="@string/shortcut_mute_bogey_short"
+        android:shortcutLongLabel="@string/shortcut_mute_bogey_long">
+        <intent
+            android:action="com.aistudio.radarhud.v8k2m.action.MUTE_BOGEY"
+            android:targetPackage="com.aistudio.radarhud.v8k2m"
+            android:targetClass="com.example.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="lockout_signal"
+        android:enabled="true"
+        android:icon="@drawable/ic_report_alert"
+        android:shortcutShortLabel="@string/shortcut_lockout_signal_short"
+        android:shortcutLongLabel="@string/shortcut_lockout_signal_long">
+        <intent
+            android:action="com.aistudio.radarhud.v8k2m.action.LOCKOUT_SIGNAL"
+            android:targetPackage="com.aistudio.radarhud.v8k2m"
+            android:targetClass="com.example.MainActivity" />
+    </shortcut>
+</shortcuts>

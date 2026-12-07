@@ -29,7 +29,8 @@ internal class BackgroundPollingCoordinator(
     private val onRefreshThreatSegments: () -> Unit,
     private val onRoadLimitResolved: (ResolvedRoadLimit) -> Unit = { resolved ->
         RadarAppState.updateSpeedLimitMph(resolved.limitMph)
-    }
+    },
+    private val onAnnounceAerialPatrol: (com.example.state.AircraftTarget) -> Unit = {}
 ) {
     private val pollingWakeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
 
@@ -138,6 +139,9 @@ internal class BackgroundPollingCoordinator(
                 "LE Aircraft ${orbiting.callsign} ($detail • ${orbiting.altitudeFeet} ft, ${orbiting.speedKnots} kt)",
                 isWarning = true
             )
+            if (com.example.audio.AlertAudioManager.isChannel19VoiceActive()) {
+                onAnnounceAerialPatrol(orbiting)
+            }
         }
         onRefreshEnforcementRisk()
     }

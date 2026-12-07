@@ -13,11 +13,13 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.state.DetectorSessionMode
@@ -105,6 +107,81 @@ class UnidenR8BleManager(
         private const val RECONNECT_MAX_DELAY_MS = 30_000L
         private const val TX_SAFETY_TIMEOUT_MS = 220L
         private const val CCCD_SAFETY_TIMEOUT_MS = 1_500L
+        internal const val MAX_COLD_START_DISCOVERY_RETRIES = 3
+        private val COLD_START_RETRY_DELAYS_MS = longArrayOf(8_000L, 12_000L, 15_000L)
+
+        private val SUPPORTED_DETECTOR_ADVERTISED_NAMES = listOf(
+            "R8",
+            "R8w",
+            "R4",
+            "R4w",
+            "R9",
+            "R9w",
+            "Uniden R8",
+            "Uniden R8w",
+            "Uniden R4",
+            "Uniden R4w",
+            "Uniden R9",
+            "Uniden R9w"
+        )
+
+        internal fun buildHardwareScanFilters(
+            preferredAddress: String = "",
+            bondedDetectorAddresses: Set<String> = emptySet()
+        ): List<ScanFilter> {
+            val filters = mutableListOf<ScanFilter>()
+
+            // Known Uniden BLE service UUIDs (screen-off hardware offload on Android 8.1+ / targetSdk 36)
+            listOf(
+                UnidenPacketParser.R8W_SERVICE_UUID,
+                UnidenPacketParser.UNIDEN_SERVICE_UUID,
+                UnidenPacketParser.NUS_SERVICE_UUID
+            ).forEach { uuid ->
+                runCatching {
+                    filters.add(
+                        ScanFilter.Builder()
+                            .setServiceUuid(ParcelUuid(uuid))
+                            .build()
+                    )
+                }
+            }
+
+            // Known Uniden advertised device names
+            SUPPORTED_DETECTOR_ADVERTISED_NAMES.forEach { advertisedName ->
+                runCatching {
+                    filters.add(
+                        ScanFilter.Builder()
+                            .setDeviceName(advertisedName)
+                            .build()
+                    )
+                }
+            }
+
+            // Saved preferred MAC address and bonded Uniden MAC addresses for direct hardware matching
+            val candidateMacs = buildSet {
+                val cleanedPref = preferredAddress.trim().uppercase()
+                if (cleanedPref.isNotEmpty() && BluetoothAdapter.checkBluetoothAddress(cleanedPref)) {
+                    add(cleanedPref)
+                }
+                bondedDetectorAddresses.forEach { rawAddr ->
+                    val cleaned = rawAddr.trim().uppercase()
+                    if (cleaned.isNotEmpty() && BluetoothAdapter.checkBluetoothAddress(cleaned)) {
+                        add(cleaned)
+                    }
+                }
+            }
+            candidateMacs.forEach { mac ->
+                runCatching {
+                    filters.add(
+                        ScanFilter.Builder()
+                            .setDeviceAddress(mac)
+                            .build()
+                    )
+                }
+            }
+
+            return filters
+        }
 
         internal fun computeReconnectDelayMs(attempt: Int): Long {
             val clamped = attempt.coerceIn(0, 4)
@@ -186,6 +263,12 @@ class UnidenR8BleManager(
     private var isScanning = false
     private var isPassiveSessionDiscovery = false
     private var sessionDiscoveryDeadlineJob: Job? = null
+    private var sessionDiscoveryRetryJob: Job? = null
+    private var passiveDiscoveryRetryCount: Int = 0
+    private var lastPassivePreferredAddress: String = ""
+    private var lastPassiveDurationMs: Long = SESSION_DISCOVERY_SCAN_MS
+    private var passiveFastPathAttemptedThisWindow: Boolean = false
+    private var passiveScanAttemptedThisWindow: Boolean = false
     @Volatile
     private var wasDetectorConnectedThisSession = false
     private var packetCounter = 0L
@@ -284,11 +367,29 @@ class UnidenR8BleManager(
         durationMs: Long = SESSION_DISCOVERY_SCAN_MS,
         resetSessionConnectedFlag: Boolean = false
     ) {
+        startSessionDiscoveryScanInternal(
+            preferredAddress = preferredAddress,
+            durationMs = durationMs,
+            resetSessionConnectedFlag = resetSessionConnectedFlag,
+            isRetry = false
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startSessionDiscoveryScanInternal(
+        preferredAddress: String,
+        durationMs: Long,
+        resetSessionConnectedFlag: Boolean,
+        isRetry: Boolean
+    ) {
         if (resetSessionConnectedFlag) {
             wasDetectorConnectedThisSession = false
             RadarAppState.setWasDetectorConnectedThisSession(false)
         }
         if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+            sessionDiscoveryRetryJob?.cancel()
+            sessionDiscoveryRetryJob = null
+            passiveDiscoveryRetryCount = 0
             RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
             return
         }
@@ -297,7 +398,19 @@ class UnidenR8BleManager(
         reconnectJob = null
         sessionDiscoveryDeadlineJob?.cancel()
         sessionDiscoveryDeadlineJob = null
+        sessionDiscoveryRetryJob?.cancel()
+        sessionDiscoveryRetryJob = null
         manualDisconnect = false
+        if (!isRetry) {
+            passiveDiscoveryRetryCount = 0
+        }
+
+        val effectivePreferred = preferredAddress.trim()
+            .ifBlank { RadarAppState.settings.value.preferredR8Address.trim() }
+        lastPassivePreferredAddress = effectivePreferred
+        lastPassiveDurationMs = durationMs
+        passiveFastPathAttemptedThisWindow = false
+        passiveScanAttemptedThisWindow = false
 
         if (!hasBluetoothPermissions()) {
             transitionToStandaloneGps(logReason = "Bluetooth permission not granted; running Standalone GPS mode")
@@ -312,22 +425,63 @@ class UnidenR8BleManager(
         isPassiveSessionDiscovery = true
         RadarAppState.updateDetectorSessionMode(DetectorSessionMode.SCANNING)
 
-        // Check OS-level already-GATT-connected R8 peripheral first (instant attach without waiting)
+        // 1. Check OS-level already-GATT-connected R8 peripheral first (instant attach without waiting)
         val connectedGattDevices = runCatching {
             bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty()
         }.getOrElse { emptyList() }
         val activeGattMatch = connectedGattDevices.firstOrNull { device ->
-            val addr = device.address.orEmpty()
-            val name = runCatching { device.name }.getOrNull().orEmpty()
-            (preferredAddress.isNotBlank() && addr.equals(preferredAddress, ignoreCase = true)) ||
-                isLikelyUnidenName(name)
+            effectivePreferred.isNotBlank() && device.address.equals(effectivePreferred, ignoreCase = true)
+        } ?: connectedGattDevices.firstOrNull { device ->
+            isLikelyUnidenName(runCatching { device.name }.getOrNull().orEmpty())
         }
         if (activeGattMatch != null) {
+            passiveFastPathAttemptedThisWindow = true
             armSessionDiscoveryDeadline(durationMs)
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Fast-path attaching active GATT detector (${activeGattMatch.address})"
+            )
             connectDevice(activeGattMatch, passiveDiscovery = true)
             return
         }
 
+        // 2. Bonded & saved-MAC fast path: connect directly via connectGatt before scanning
+        val bondedDevices = runCatching { adapter.bondedDevices.orEmpty() }.getOrElse { emptySet() }
+        val fastPathCandidate = bondedDevices.firstOrNull { device ->
+            effectivePreferred.isNotBlank() && device.address.equals(effectivePreferred, ignoreCase = true)
+        } ?: bondedDevices.firstOrNull { device ->
+            isLikelyUnidenName(runCatching { device.name }.getOrNull().orEmpty())
+        } ?: effectivePreferred
+            .takeIf { it.isNotBlank() && BluetoothAdapter.checkBluetoothAddress(it.uppercase()) }
+            ?.let { mac -> runCatching { adapter.getRemoteDevice(mac.uppercase()) }.getOrNull() }
+
+        if (fastPathCandidate != null) {
+            passiveFastPathAttemptedThisWindow = true
+            armSessionDiscoveryDeadline(durationMs)
+            val candidateName = runCatching { fastPathCandidate.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: "Saved Detector"
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Fast-path direct GATT connect to $candidateName (${fastPathCandidate.address})"
+            )
+            connectDevice(fastPathCandidate, passiveDiscovery = true)
+            return
+        }
+
+        // 3. Hardware-filtered BLE discovery scan (works while screen is off/locked on Android 8.1+ / targetSdk 36)
+        startFilteredPassiveBleScan(
+            effectivePreferred = effectivePreferred,
+            bondedDevices = bondedDevices,
+            durationMs = durationMs
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startFilteredPassiveBleScan(
+        effectivePreferred: String,
+        bondedDevices: Set<BluetoothDevice>,
+        durationMs: Long
+    ) {
         val scanner = bleScanner
         if (scanner == null) {
             transitionToStandaloneGps(logReason = "BLE scanner unavailable; running Standalone GPS mode")
@@ -338,23 +492,85 @@ class UnidenR8BleManager(
             stopBleScanInternal(updateStandaloneIfIdle = false)
         }
 
+        passiveScanAttemptedThisWindow = true
         scannedEntries.clear()
         RadarAppState.updateScannedBleDevices(emptyList())
 
+        val bondedUnidenAddresses = bondedDevices
+            .filter { device ->
+                val name = runCatching { device.name }.getOrNull().orEmpty()
+                isLikelyUnidenName(name) ||
+                    (effectivePreferred.isNotBlank() && device.address.equals(effectivePreferred, ignoreCase = true))
+            }
+            .mapNotNull { it.address }
+            .toSet()
+        val filters = buildHardwareScanFilters(
+            preferredAddress = effectivePreferred,
+            bondedDetectorAddresses = bondedUnidenAddresses
+        )
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
         runCatching {
-            scanner.startScan(null, settings, leScanCallback)
+            scanner.startScan(filters, settings, leScanCallback)
             isScanning = true
             RadarAppState.updateScanningBle(true)
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Scanning)
-            RadarAppState.appendLog("R8 BLE", "Passive detector discovery started (${durationMs / 1000}s window)")
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Passive detector discovery started (${durationMs / 1000}s window, ${filters.size} HW filters)"
+            )
             armSessionDiscoveryDeadline(durationMs)
         }.onFailure { err ->
             Log.w(TAG, "Passive session BLE scan unavailable: ${err.message}")
             transitionToStandaloneGps(logReason = "Passive BLE scan unavailable; running Standalone GPS mode")
+            scheduleColdStartRetryIfConfigured()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun hasConfiguredOrBondedDetector(preferredAddress: String): Boolean {
+        val effectivePreferred = preferredAddress.trim()
+            .ifBlank { RadarAppState.settings.value.preferredR8Address.trim() }
+        if (effectivePreferred.isNotBlank()) return true
+        if (!hasBluetoothPermissions()) return false
+        val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrElse { emptySet() }
+        return bonded.any { isLikelyUnidenName(runCatching { it.name }.getOrNull().orEmpty()) }
+    }
+
+    private fun scheduleColdStartRetryIfConfigured() {
+        if (manualDisconnect || wasDetectorConnectedThisSession) return
+        if (!hasBluetoothPermissions() || bluetoothAdapter?.isEnabled != true) return
+        if (!hasConfiguredOrBondedDetector(lastPassivePreferredAddress)) return
+        if (passiveDiscoveryRetryCount >= MAX_COLD_START_DISCOVERY_RETRIES) {
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Configured detector not found after $MAX_COLD_START_DISCOVERY_RETRIES cold-start retries — staying in Standalone GPS"
+            )
+            return
+        }
+        val attemptIndex = passiveDiscoveryRetryCount
+        val delayMs = COLD_START_RETRY_DELAYS_MS[attemptIndex.coerceIn(0, COLD_START_RETRY_DELAYS_MS.lastIndex)]
+        passiveDiscoveryRetryCount += 1
+        sessionDiscoveryRetryJob?.cancel()
+        RadarAppState.appendLog(
+            "R8 BLE",
+            "Configured detector missed ${lastPassiveDurationMs / 1000}s window — scheduling retry #$passiveDiscoveryRetryCount in ${delayMs / 1000}s"
+        )
+        sessionDiscoveryRetryJob = scope.launch {
+            delay(delayMs)
+            if (manualDisconnect || wasDetectorConnectedThisSession) return@launch
+            if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+                return@launch
+            }
+            if (!hasBluetoothPermissions() || bluetoothAdapter?.isEnabled != true) return@launch
+            startSessionDiscoveryScanInternal(
+                preferredAddress = lastPassivePreferredAddress,
+                durationMs = lastPassiveDurationMs,
+                resetSessionConnectedFlag = false,
+                isRetry = true
+            )
         }
     }
 
@@ -372,6 +588,9 @@ class UnidenR8BleManager(
         if (!isPassiveSessionDiscovery) return
         if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
             isPassiveSessionDiscovery = false
+            sessionDiscoveryRetryJob?.cancel()
+            sessionDiscoveryRetryJob = null
+            passiveDiscoveryRetryCount = 0
             return
         }
         stopBleScanInternal(updateStandaloneIfIdle = false)
@@ -381,6 +600,7 @@ class UnidenR8BleManager(
         }
         targetDevice = null
         transitionToStandaloneGps(logReason = "No radar detector found within 6s — Standalone GPS mode active")
+        scheduleColdStartRetryIfConfigured()
     }
 
     private fun transitionToStandaloneGps(logReason: String) {
@@ -401,6 +621,9 @@ class UnidenR8BleManager(
         isPassiveSessionDiscovery = false
         sessionDiscoveryDeadlineJob?.cancel()
         sessionDiscoveryDeadlineJob = null
+        sessionDiscoveryRetryJob?.cancel()
+        sessionDiscoveryRetryJob = null
+        passiveDiscoveryRetryCount = 0
         if (!hasBluetoothPermissions()) {
             RadarAppState.updateUnidenConnectionState(
                 UnidenConnectionState.PairingRequired("Grant Bluetooth Scan & Connect permissions first.")
@@ -426,12 +649,26 @@ class UnidenR8BleManager(
         scannedEntries.clear()
         RadarAppState.updateScannedBleDevices(emptyList())
 
+        val preferred = RadarAppState.settings.value.preferredR8Address.trim()
+        val bondedUnidenAddresses = runCatching { adapter.bondedDevices.orEmpty() }
+            .getOrElse { emptySet() }
+            .filter { device ->
+                val name = runCatching { device.name }.getOrNull().orEmpty()
+                isLikelyUnidenName(name) ||
+                    (preferred.isNotBlank() && device.address.equals(preferred, ignoreCase = true))
+            }
+            .mapNotNull { it.address }
+            .toSet()
+        val filters = buildHardwareScanFilters(
+            preferredAddress = preferred,
+            bondedDetectorAddresses = bondedUnidenAddresses
+        )
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
         runCatching {
-            scanner.startScan(null, settings, leScanCallback)
+            scanner.startScan(filters, settings, leScanCallback)
             isScanning = true
             RadarAppState.updateScanningBle(true)
             if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Disconnected ||
@@ -439,7 +676,10 @@ class UnidenR8BleManager(
             ) {
                 RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Scanning)
             }
-            RadarAppState.appendLog("R8 BLE", "Started BLE scan for radar detector (${durationMs / 1000}s)")
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Started BLE scan for radar detector (${durationMs / 1000}s, ${filters.size} HW filters)"
+            )
 
             scanTimeoutJob?.cancel()
             scanTimeoutJob = scope.launch {
@@ -496,6 +736,7 @@ class UnidenR8BleManager(
             RadarAppState.updateScanningBle(false)
             if (isPassiveSessionDiscovery && !wasDetectorConnectedThisSession) {
                 transitionToStandaloneGps(logReason = "Passive BLE scan failed (code $errorCode) — Standalone GPS mode")
+                scheduleColdStartRetryIfConfigured()
             } else {
                 RadarAppState.updateUnidenConnectionState(
                     UnidenConnectionState.Error("BLE scan failed (code $errorCode)")
@@ -649,6 +890,9 @@ class UnidenR8BleManager(
         if (!passiveDiscovery) {
             sessionDiscoveryDeadlineJob?.cancel()
             sessionDiscoveryDeadlineJob = null
+            sessionDiscoveryRetryJob?.cancel()
+            sessionDiscoveryRetryJob = null
+            passiveDiscoveryRetryCount = 0
         }
         stopBleScanInternal(updateStandaloneIfIdle = false)
         manualDisconnect = false
@@ -674,6 +918,9 @@ class UnidenR8BleManager(
         isPassiveSessionDiscovery = false
         sessionDiscoveryDeadlineJob?.cancel()
         sessionDiscoveryDeadlineJob = null
+        sessionDiscoveryRetryJob?.cancel()
+        sessionDiscoveryRetryJob = null
+        passiveDiscoveryRetryCount = 0
         stopBleScanInternal(updateStandaloneIfIdle = false)
         reconnectJob?.cancel()
         reconnectJob = null
@@ -956,9 +1203,31 @@ class UnidenR8BleManager(
         // Mid-Drive Disconnect Guard: ONLY emit warnings and reconnect loops if a detector
         // actually established a GATT connection earlier in this driving session.
         if (!wasDetectorConnectedThisSession) {
+            if (isPassiveSessionDiscovery &&
+                passiveFastPathAttemptedThisWindow &&
+                !passiveScanAttemptedThisWindow &&
+                hasBluetoothPermissions() &&
+                bluetoothAdapter?.isEnabled == true
+            ) {
+                val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrElse { emptySet() }
+                RadarAppState.appendLog(
+                    "R8 BLE",
+                    "Fast-path GATT attempt ended (status=$status) — falling back to HW-filtered BLE scan"
+                )
+                startFilteredPassiveBleScan(
+                    effectivePreferred = lastPassivePreferredAddress,
+                    bondedDevices = bonded,
+                    durationMs = lastPassiveDurationMs
+                )
+                return false
+            }
+            val wasPassive = isPassiveSessionDiscovery
             transitionToStandaloneGps(
                 logReason = "No detector connected this session (status=$status) — Standalone GPS mode"
             )
+            if (wasPassive) {
+                scheduleColdStartRetryIfConfigured()
+            }
             return false
         }
         val hint = if (status == 133 || status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION) {
@@ -1174,6 +1443,9 @@ class UnidenR8BleManager(
             isPassiveSessionDiscovery = false
             sessionDiscoveryDeadlineJob?.cancel()
             sessionDiscoveryDeadlineJob = null
+            sessionDiscoveryRetryJob?.cancel()
+            sessionDiscoveryRetryJob = null
+            passiveDiscoveryRetryCount = 0
             wasDetectorConnectedThisSession = true
             RadarAppState.setWasDetectorConnectedThisSession(true)
             unidenAdapter.setGattProfileLabel(resolved.profileLabel)

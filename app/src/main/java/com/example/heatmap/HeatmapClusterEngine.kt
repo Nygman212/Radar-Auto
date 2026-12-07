@@ -3,6 +3,7 @@ package com.example.heatmap
 import com.example.sabre.AheadFilter
 import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
+import com.example.state.Bogey
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapFilterMode
 import com.example.state.LatLngPoint
@@ -10,6 +11,9 @@ import com.example.state.RadarBand
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
+import com.example.state.isValidFrequencyForBand
+import com.example.state.isValidFrequencyGhzForBand
+import com.example.state.sanitizeFrequencyMhzForBand
 import java.util.Calendar
 import kotlin.math.abs
 import kotlin.math.cos
@@ -68,9 +72,10 @@ object HeatmapClusterEngine {
         encounters: List<AlertEncounter>,
         radiusMeters: Double = CLUSTER_RADIUS_METERS
     ): List<HeatMapCluster> {
-        if (encounters.isEmpty()) return emptyList()
+        val validEncounters = encounters.filter { it.band != RadarBand.UNKNOWN }
+        if (validEncounters.isEmpty()) return emptyList()
 
-        val sorted = encounters.sortedByDescending { it.threatWeight }
+        val sorted = validEncounters.sortedByDescending { it.threatWeight }
         val consumed = BooleanArray(sorted.size)
         val clusters = ArrayList<HeatMapCluster>(sorted.size / 2 + 1)
         val reusableCal = Calendar.getInstance()
@@ -126,9 +131,12 @@ object HeatmapClusterEngine {
                     roadName = m.roadName
                 }
                 bandCounts[m.band.ordinal]++
-                val freq = m.frequencyGhz
-                if (freq != null) {
-                    val bucket = (freq * 100.0).toInt() / 100.0
+                val validFreqMhz = sanitizeFrequencyMhzForBand(
+                    m.band,
+                    m.frequencyMhz ?: Bogey.normalizeGhzToMhz(m.frequencyGhz)
+                )
+                if (validFreqMhz != null && isValidFrequencyForBand(m.band, validFreqMhz)) {
+                    val bucket = (validFreqMhz / 10) / 100.0
                     freqBuckets[bucket] = (freqBuckets[bucket] ?: 0) + 1
                 }
                 val mTags = m.tags
@@ -145,6 +153,7 @@ object HeatmapClusterEngine {
             var bestBand = seed.band
             var bestBandCount = -1
             for (b in RadarBand.entries) {
+                if (b == RadarBand.UNKNOWN) continue
                 val c = bandCounts[b.ordinal]
                 if (c > bestBandCount) {
                     bestBandCount = c
@@ -155,7 +164,7 @@ object HeatmapClusterEngine {
             var dominantFreq: Double? = null
             var bestFreqCount = 0
             for ((freqKey, c) in freqBuckets) {
-                if (c > bestFreqCount) {
+                if (isValidFrequencyGhzForBand(bestBand, freqKey) && c > bestFreqCount) {
                     bestFreqCount = c
                     dominantFreq = freqKey
                 }
@@ -326,6 +335,7 @@ object HeatmapClusterEngine {
         val matches = ArrayList<Pair<HeatMapCluster, Double>>()
         for (i in clusters.indices) {
             val cluster = clusters[i]
+            if (cluster.dominantBand == RadarBand.UNKNOWN) continue
             if (cluster.threatScore < minThreatScore) continue
             val isEnforcement = cluster.dominantTags.any { it.isThreat } ||
                 cluster.dominantBand == RadarBand.KA ||

@@ -35,14 +35,11 @@ object VoiceCommandParser {
         }
 
         return when {
-            lower == "unmute" || lower.contains("unmute radar") || lower.contains("unmute r8") ||
-                lower.contains("unmute detector") -> VoiceIntent.UnmuteRadar
+            matchesAnyPhrase(lower, UNMUTE_PHRASES) -> VoiceIntent.UnmuteRadar
 
-            lower == "mute" || lower.contains("mute radar") || lower.contains("mute r8") ||
-                lower.contains("silence radar") || lower.contains("mute alert") -> VoiceIntent.MuteRadar
+            matchesAnyPhrase(lower, MUTE_PHRASES) -> VoiceIntent.MuteRadar
 
-            lower.contains("lockout") || lower.contains("lock out") ||
-                lower.contains("ignore alert") -> VoiceIntent.LockoutAlert
+            matchesAnyPhrase(lower, LOCKOUT_PHRASES) -> VoiceIntent.LockoutAlert
 
             lower.contains("still there") || lower.contains("confirm police") ||
                 lower.contains("confirm alert") || lower.contains("thumbs up") -> VoiceIntent.ConfirmAlert
@@ -80,6 +77,48 @@ object VoiceCommandParser {
             }
         }
     }
+
+    private fun matchesAnyPhrase(normalizedLower: String, phrases: List<Regex>): Boolean {
+        return phrases.any { it.containsMatchIn(normalizedLower) }
+    }
+
+    private fun phraseRegex(phrase: String): Regex =
+        Regex("(?:^|\\s)" + Regex.escape(phrase) + "(?:\$|\\s)")
+
+    private val UNMUTE_PHRASES = listOf(
+        "unmute radar",
+        "unmute r8",
+        "unmute detector",
+        "resume alerts",
+        "resume radar",
+        "unmute"
+    ).map(::phraseRegex)
+
+    private val MUTE_PHRASES = listOf(
+        "mute bogey",
+        "mute radar",
+        "mute r8",
+        "mute alert",
+        "silence radar",
+        "silence alert",
+        "mute",
+        "quiet",
+        "silence"
+    ).map(::phraseRegex)
+
+    private val LOCKOUT_PHRASES = listOf(
+        "lockout signal",
+        "lock out signal",
+        "lockout bogey",
+        "lock out bogey",
+        "lockout alert",
+        "lock out alert",
+        "mark false",
+        "false alert",
+        "ignore alert",
+        "lockout",
+        "lock out"
+    ).map(::phraseRegex)
 
     private fun extractDestinationQuery(original: String): String? {
         val cleaned = original.replace(Regex("[^\\p{L}\\p{N}\\s'-]"), " ")

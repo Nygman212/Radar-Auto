@@ -32,7 +32,9 @@ import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.overlays.TomTomVectorLabelOverlay
 import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.service.DrivingEnvironmentMode
+import com.example.service.RadarForegroundService
 import com.example.service.SpeedAutoZoomController
+import com.example.service.WzSabreBannerManager
 import com.example.state.ActiveNavigationState
 import com.example.state.ActiveThreatItem
 import com.example.state.ActiveThreatUiState
@@ -265,6 +267,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var deadReckoningState: DeadReckoningState = RadarAppState.deadReckoningState.value
     internal var deadReckoningPreviewPath: List<LatLngPoint> = RadarAppState.deadReckoningPreviewPath.value
     internal var activePersistentSabreBanner: ThreatBanner? = RadarAppState.activePersistentSabreBanner.value
+    internal val wazeBannerLifecycleTracker = WzSabreBannerManager.BannerLifecycleTracker()
+    internal var lastRecordedSabreIpcResponseAtMs: Long? = null
     internal val clusterNavController = ClusterNavigationController(carContext) {
         stateObserver.handleClusterStopNavigation()
     }
@@ -314,6 +318,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var rightActionRailView: AutoRightActionRailView? = null
     internal var rightAlertStackContainer: LinearLayout? = null
     internal var topLeftTurnStackView: TopLeftCascadingTurnStackView? = null
+    internal var startupDestinationChipsView: StartupDestinationChipsHudView? = null
+    internal val startupDestinationChipsTracker = StartupDestinationChipsSessionTracker()
+    internal var startupChipsAutoDismissJob: Job? = null
     internal var topLeftWazeHazardView: TopLeftWazeHazardHudView? = null
     internal var turnManeuverView: TurnManeuverHudView? = null
     internal var secondaryTurnPreviewView: SecondaryTurnPreviewHudView? = null
@@ -419,6 +426,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var lastAppliedViewTheme: MapViewTheme? = null
     internal var lastAppliedBaseTileSourceName: String? = null
     internal var lastHudOverlayIsNight: Boolean? = null
+    internal var lastHudOverlayBanditMode: Boolean? = null
 
     internal val headingSession = HeadingSmoother.Session()
     internal val smoothedHeadingDeg: Float? get() = headingSession.currentHeadingDeg
@@ -431,6 +439,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var activeTopRightBanner: ThreatBanner? = null
     internal var alertAutoHideJob: Job? = null
     internal var isScreenStarted: Boolean = false
+    private var lastServiceStartRetryAtMs: Long = 0L
     private var lastTemplateRenderKey: String? = null
     internal var drivingEnvironmentMode: DrivingEnvironmentMode = RadarAppState.drivingEnvironmentMode.value
     internal val speedAutoZoomController = SpeedAutoZoomController()
@@ -444,12 +453,31 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal val surfaceController = RadarNavSurfaceController(this)
     internal val stateObserver = RadarNavStateObserver(this)
 
+    private fun ensureForegroundServiceRunning(trigger: String) {
+        if (RadarAppState.serviceRunning.value || RadarAppState.userStoppedService.value) return
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastServiceStartRetryAtMs < 2_500L) return
+        lastServiceStartRetryAtMs = nowMs
+        val started = runCatching {
+            RadarForegroundService.start(carContext.applicationContext)
+        }.getOrDefault(false)
+        if (started) {
+            RadarAppState.appendLog("AUTO", "Retried foreground telemetry service start ($trigger)")
+        }
+    }
+
     init {
         carContext.getCarService(AppManager::class.java).setSurfaceCallback(this)
 
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 isScreenStarted = true
+                ensureForegroundServiceRunning("ON_START")
+            }
+
+            override fun onResume(owner: LifecycleOwner) {
+                isScreenStarted = true
+                ensureForegroundServiceRunning("ON_RESUME")
             }
 
             override fun onStop(owner: LifecycleOwner) {
@@ -460,6 +488,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 isScreenStarted = false
                 alertAutoHideJob?.cancel()
                 reportOverlayAutoDismissJob?.cancel()
+                wazeBannerLifecycleTracker.clear()
+                lastRecordedSabreIpcResponseAtMs = null
                 stateObserver.unregisterCarHardwareSpeedListener()
                 screenScope.cancel()
                 clusterNavController.release()
@@ -493,6 +523,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
+        ensureForegroundServiceRunning("SURFACE_ATTACH")
         surfaceController.onSurfaceAvailable(surfaceContainer)
     }
 
@@ -505,7 +536,15 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     override fun onClick(x: Float, y: Float) {
+        if (surfaceController.isEmptyMapTap(x, y)) {
+            surfaceController.wakeMapControlsOnEmptyTap()
+            return
+        }
         hudBinder.handleClick(x, y)
+    }
+
+    internal fun wakeNavigationControls() {
+        invalidate()
     }
 
     internal fun handleAlertBannerTap(): Boolean = hudBinder.handleAlertBannerTap()

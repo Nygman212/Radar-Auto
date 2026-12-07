@@ -57,6 +57,7 @@ class TunnelDeadReckoningEngine(
     private var lastLiveGnssMs: Long = 0L
     private var lastSteadySpeedMps: Double = 0.0
     private var lastKnownBearingDeg: Double = 0.0
+    private var lastDegradedFixAccuracyMeters: Float? = null
 
     private var degradedLossStartedMs: Long? = null
     private var holdAnchorLat: Double? = null
@@ -123,20 +124,68 @@ class TunnelDeadReckoningEngine(
     }
 
     /**
-     * Returns true when an incoming GNSS fix has degraded accuracy (> 35m) and a valid prior
-     * anchor already exists, signaling the caller to hold the marker frozen instead of jumping.
+     * Returns true when an incoming GNSS fix has degraded accuracy (> 35m) and a valid, non-stale
+     * prior anchor already exists, signaling the caller to hold the marker frozen instead of jumping.
+     *
+     * Never blocks recovery from a noisy cold-start garage fix (> 35m) or a stale stationary
+     * garage anchor when a strictly better accuracy fix or fresh vehicle movement arrives.
      */
     @Synchronized
-    fun isDegradedAccuracyFix(location: Location): Boolean {
-        return lastLiveLocation != null &&
-            location.hasAccuracy() &&
-            location.accuracy > MAX_VALID_ACCURACY_METERS
+    fun isDegradedAccuracyFix(
+        location: Location,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val prev = lastLiveLocation ?: return false
+        if (!location.hasAccuracy() || location.accuracy <= MAX_VALID_ACCURACY_METERS) {
+            return false
+        }
+
+        // If the previous accepted anchor was itself > 35m, never lock out better/fresher/moving fixes
+        val prevWasDegraded = prev.hasAccuracy() && prev.accuracy > MAX_VALID_ACCURACY_METERS
+        val anchorAgeMs = (nowMs - lastLiveGnssMs).coerceAtLeast(0L)
+        val incomingSpeedMps = if (location.hasSpeed() && location.speed.isFinite()) {
+            location.speed.toDouble()
+        } else {
+            0.0
+        }
+        val freshCarHardwareMovement = carHardwareSpeedMps != null &&
+            (nowMs - carHardwareSpeedUpdatedMs) <= CAR_SPEED_STALE_MS &&
+            carHardwareSpeedMps!! >= STOP_SPEED_MPS
+        val movedMeters = AheadFilter.haversineMeters(
+            LatLngPoint(prev.latitude, prev.longitude),
+            LatLngPoint(location.latitude, location.longitude)
+        )
+        val hasFreshMovement = incomingSpeedMps >= STOP_SPEED_MPS ||
+            freshCarHardwareMovement ||
+            movedMeters >= GARAGE_ESCAPE_DISPLACEMENT_METERS
+        val prevAccuracyRef = lastDegradedFixAccuracyMeters
+            ?: prev.takeIf { it.hasAccuracy() }?.accuracy
+        val strictlyBetterAccuracy = prevAccuracyRef != null &&
+            prevAccuracyRef > MAX_VALID_ACCURACY_METERS &&
+            location.accuracy < (prevAccuracyRef - 1.0f)
+
+        if (prevWasDegraded) {
+            return !(strictlyBetterAccuracy || anchorAgeMs > STALE_FIX_TRIGGER_MS || hasFreshMovement)
+        }
+
+        // Escape stale parked/garage hold when exiting a garage with movement or strictly improving accuracy
+        val wasParkedOrLowSpeed = !drActive && lastSteadySpeedMps < STOP_SPEED_MPS
+        val isStaleStationaryAnchor = wasParkedOrLowSpeed && anchorAgeMs >= GARAGE_ANCHOR_STALE_MS
+        if (isStaleStationaryAnchor && (hasFreshMovement || strictlyBetterAccuracy)) {
+            return false
+        }
+
+        return true
     }
 
     @Synchronized
     fun onLiveGnssFix(location: Location, nowMs: Long = System.currentTimeMillis()): DeadReckoningState {
-        // Degraded fix (accuracy > 35m) triggers GPS signal loss hold instead of overwriting valid anchor
-        if (isDegradedAccuracyFix(location)) {
+        val isIncomingAboveAccuracyThreshold = location.hasAccuracy() &&
+            location.accuracy > MAX_VALID_ACCURACY_METERS
+
+        // Degraded fix (accuracy > 35m) triggers GPS signal loss hold instead of overwriting a valid anchor
+        if (isDegradedAccuracyFix(location, nowMs)) {
+            lastDegradedFixAccuracyMeters = location.accuracy
             if (degradedLossStartedMs == null) {
                 degradedLossStartedMs = nowMs
                 val seedSpeed = resolveBaseSpeed(nowMs).first
@@ -149,6 +198,35 @@ class TunnelDeadReckoningEngine(
         val wasDrActive = drActive
         val hadExtrapolatedDisplacement = wasDrActive && drImputedMeters > 0.5
         val prevLive = lastLiveLocation
+
+        // Cold-start or garage-exit noisy fix (> 35m): let it pass through to update UI/speed
+        // without anchoring lastLiveLocation to a degraded indoor fix.
+        if (isIncomingAboveAccuracyThreshold) {
+            lastDegradedFixAccuracyMeters = copy.accuracy
+            if (copy.hasBearing()) {
+                lastKnownBearingDeg = normalizeBearing(copy.bearing.toDouble())
+            }
+            if (copy.hasSpeed() && copy.speed.isFinite() && copy.speed >= 0f) {
+                if (copy.speed >= MIN_STEADY_SPEED_MPS) {
+                    lastSteadySpeedMps = copy.speed.toDouble()
+                } else if (copy.speed < 0.2f) {
+                    lastSteadySpeedMps = 0.0
+                }
+            }
+            // Release any stale stationary garage hold so the dead-reckoning loop doesn't
+            // snap the marker back to the old parked garage coordinate while exiting.
+            if (prevLive != null && !drActive) {
+                lastLiveLocation = null
+                lastLiveGnssMs = 0L
+                degradedLossStartedMs = null
+                holdAnchorLat = null
+                holdAnchorLng = null
+                holdAnchorRouteSnapped = false
+                lastIsImuStopped = false
+                lastSpeedSource = "GNSS"
+            }
+            return currentStateSnapshot(nowMs)
+        }
 
         if (copy.hasBearing()) {
             lastKnownBearingDeg = normalizeBearing(copy.bearing.toDouble())
@@ -175,6 +253,7 @@ class TunnelDeadReckoningEngine(
 
         lastLiveLocation = copy
         lastLiveGnssMs = nowMs
+        lastDegradedFixAccuracyMeters = null
         degradedLossStartedMs = null
         holdAnchorLat = null
         holdAnchorLng = null
@@ -652,6 +731,7 @@ class TunnelDeadReckoningEngine(
         lastLiveGnssMs = 0L
         lastSteadySpeedMps = 0.0
         lastKnownBearingDeg = 0.0
+        lastDegradedFixAccuracyMeters = null
         degradedLossStartedMs = null
         holdAnchorLat = null
         holdAnchorLng = null
@@ -827,6 +907,8 @@ class TunnelDeadReckoningEngine(
         const val RECONCILIATION_DURATION_MS: Long = 400L
         const val TICK_INTERVAL_MS: Long = 1_000L
         const val CAR_SPEED_STALE_MS: Long = 5_000L
+        private const val GARAGE_ANCHOR_STALE_MS: Long = 15_000L
+        private const val GARAGE_ESCAPE_DISPLACEMENT_METERS: Double = 8.0
         private const val MIN_STEADY_SPEED_MPS: Float = 0.5f
         private const val TUNNEL_MATCH_RADIUS_METERS: Double = 65.0
         private const val EARTH_RADIUS_METERS: Double = 6_371_000.0

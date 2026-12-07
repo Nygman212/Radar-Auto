@@ -7,6 +7,8 @@ import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.UnidenAlert
 import com.example.state.UnidenSensitivityMode
+import com.example.state.isValidFrequencyForBand
+import com.example.state.sanitizeFrequencyMhzForBand
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
@@ -500,9 +502,9 @@ object UnidenPacketParser {
 
         val bars = signalByte.coerceIn(1, 8)
 
-        val freqMhz: Int? = if (raw.size - offset >= 7) {
+        val freqMhz: Int? = if (raw.size - offset >= 7 && band != RadarBand.UNKNOWN && band != RadarBand.LASER) {
             val mhz = ((raw[offset + 5].toInt() and 0xFF) shl 8) or (raw[offset + 6].toInt() and 0xFF)
-            if (mhz in Bogey.MIN_VALID_RADAR_FREQ_MHZ..Bogey.MAX_VALID_RADAR_FREQ_MHZ) mhz else null
+            sanitizeFrequencyMhzForBand(band, mhz)
         } else {
             null
         }
@@ -563,12 +565,14 @@ object UnidenPacketParser {
         // Scan tokens after band for frequency, explicit direction letter, and signal strength
         var freqGhz: Double? = null
         var freqTokenIdx = -1
-        for (i in (bandIdx + 1) until tokens.size) {
-            val parsedFreq = parseFrequencyGhzToken(tokens[i])
-            if (parsedFreq != null) {
-                freqGhz = parsedFreq
-                freqTokenIdx = i
-                break
+        if (parsedBand != RadarBand.UNKNOWN && parsedBand != RadarBand.LASER) {
+            for (i in (bandIdx + 1) until tokens.size) {
+                val parsedFreq = parseFrequencyGhzToken(tokens[i], parsedBand)
+                if (parsedFreq != null) {
+                    freqGhz = parsedFreq
+                    freqTokenIdx = i
+                    break
+                }
             }
         }
 
@@ -620,18 +624,20 @@ object UnidenPacketParser {
 
         val resolvedDirection = direction ?: RadarDirection.FRONT
         val bars = normalizeR8wSignalBars(rawStrength, parsedBand)
-        val freqMhz = Bogey.normalizeGhzToMhz(freqGhz)
+        val freqMhz = sanitizeFrequencyMhzForBand(parsedBand, Bogey.normalizeGhzToMhz(freqGhz))
+        val validFreqGhz = freqMhz?.let { it / 1_000.0 }
 
-        val alertId = "r8w_${parsedBand.name}_${freqGhz?.let { String.format(Locale.US, "%.3f", it) } ?: "any"}_${resolvedDirection.name}"
+        val alertId = "r8w_${parsedBand.name}_${validFreqGhz?.let { String.format(Locale.US, "%.3f", it) } ?: "any"}_${resolvedDirection.name}"
         return ParsedR8Packet.Alert(
             alert = UnidenAlert(
                 id = alertId,
                 band = parsedBand,
-                frequencyGhz = freqGhz,
+                frequencyGhz = validFreqGhz,
                 signalBars = bars,
                 maxBars = 8,
                 direction = resolvedDirection,
-                isMuted = hasMuteFlag
+                isMuted = hasMuteFlag,
+                frequencyMhz = freqMhz
             ),
             rawStrength = rawStrength,
             frequencyMhz = freqMhz
@@ -657,7 +663,10 @@ object UnidenPacketParser {
                         RadarDirection.UNKNOWN
                     }
                     val freqMhz = if (capabilities.supportsFrequency && parsed.alert.band != RadarBand.LASER) {
-                        parsed.frequencyMhz ?: Bogey.normalizeGhzToMhz(parsed.alert.frequencyGhz)
+                        sanitizeFrequencyMhzForBand(
+                            parsed.alert.band,
+                            parsed.frequencyMhz ?: Bogey.normalizeGhzToMhz(parsed.alert.frequencyGhz)
+                        )
                     } else {
                         null
                     }
@@ -707,19 +716,29 @@ object UnidenPacketParser {
         }
     }
 
-    private fun parseFrequencyGhzToken(token: String): Double? {
+    internal fun parseFrequencyGhzToken(token: String, band: RadarBand? = null): Double? {
         if (token.isBlank()) return null
-        if (token.contains('.')) {
+        if (band == RadarBand.UNKNOWN || band == RadarBand.LASER) return null
+        val candidateMhz: Int = if (token.contains('.')) {
             val d = token.toDoubleOrNull() ?: return null
-            if (d in 9.0..38.0) return d
-            return null
+            if (!d.isFinite() || d <= 0.0) return null
+            (d * 1_000.0).roundToInt()
+        } else {
+            val intVal = token.toIntOrNull() ?: return null
+            when (intVal) {
+                in 10_450..36_100 -> intVal
+                in 1_045..3_610 -> intVal * 10
+                else -> return null
+            }
         }
-        val intVal = token.toIntOrNull() ?: return null
-        return when (intVal) {
-            in 9_000..38_000 -> intVal / 1000.0
-            in 900..3_800 -> intVal / 100.0
-            else -> null
+        val valid = if (band != null) {
+            isValidFrequencyForBand(band, candidateMhz)
+        } else {
+            isValidFrequencyForBand(RadarBand.X, candidateMhz) ||
+                isValidFrequencyForBand(RadarBand.K, candidateMhz) ||
+                isValidFrequencyForBand(RadarBand.KA, candidateMhz)
         }
+        return if (valid) candidateMhz / 1_000.0 else null
     }
 
     internal fun normalizeR8wSignalBars(rawStrength: Int?, band: RadarBand): Int {

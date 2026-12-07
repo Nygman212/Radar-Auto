@@ -4,6 +4,48 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+const val X_BAND_MIN_MHZ: Int = 10_450
+const val X_BAND_MAX_MHZ: Int = 10_600
+const val K_BAND_MIN_MHZ: Int = 23_950
+const val K_BAND_MAX_MHZ: Int = 24_350
+const val KA_BAND_MIN_MHZ: Int = 33_350
+const val KA_BAND_MAX_MHZ: Int = 36_100
+
+/**
+ * Validates whether an integer RF frequency in MHz falls inside the real police radar window
+ * for [band]:
+ * - X: 10,450..10,600 MHz
+ * - K / MRCD / Gatso: 23,950..24,350 MHz
+ * - Ka: 33,350..36,100 MHz
+ * - POP: K or Ka police radar windows
+ * - Laser / UNKNOWN: no valid numeric RF frequency
+ */
+fun isValidFrequencyForBand(band: RadarBand, freqMhz: Int?): Boolean {
+    if (freqMhz == null || freqMhz <= 0) return false
+    return when (band) {
+        RadarBand.X -> freqMhz in X_BAND_MIN_MHZ..X_BAND_MAX_MHZ
+        RadarBand.K, RadarBand.MRCD, RadarBand.GATSO -> freqMhz in K_BAND_MIN_MHZ..K_BAND_MAX_MHZ
+        RadarBand.KA -> freqMhz in KA_BAND_MIN_MHZ..KA_BAND_MAX_MHZ
+        RadarBand.POP -> (freqMhz in K_BAND_MIN_MHZ..K_BAND_MAX_MHZ) ||
+            (freqMhz in KA_BAND_MIN_MHZ..KA_BAND_MAX_MHZ)
+        RadarBand.LASER, RadarBand.UNKNOWN -> false
+    }
+}
+
+fun isValidFrequencyGhzForBand(band: RadarBand, freqGhz: Double?): Boolean {
+    if (freqGhz == null || !freqGhz.isFinite() || freqGhz <= 0.0) return false
+    val mhz = (freqGhz * 1_000.0).roundToInt()
+    return isValidFrequencyForBand(band, mhz)
+}
+
+fun sanitizeFrequencyMhzForBand(band: RadarBand, freqMhz: Int?): Int? {
+    return freqMhz?.takeIf { isValidFrequencyForBand(band, it) }
+}
+
+fun sanitizeFrequencyGhzForBand(band: RadarBand, freqGhz: Double?): Double? {
+    return freqGhz?.takeIf { isValidFrequencyGhzForBand(band, it) }
+}
+
 /**
  * Hardware-agnostic normalized radar bogey emitted at the [com.example.uniden.RadarDetectorAdapter]
  * boundary.
@@ -42,7 +84,7 @@ data class Bogey(
     fun formattedFrequency(): String {
         return when {
             band == RadarBand.LASER -> "LASER"
-            frequencyMhz != null && frequencyMhz > 0 ->
+            frequencyMhz != null && isValidFrequencyForBand(band, frequencyMhz) ->
                 String.format(Locale.US, "%.3f GHz", frequencyMhz / 1_000.0)
             else -> band.displayName
         }
@@ -96,6 +138,9 @@ data class Bogey(
             return mhz.takeIf { it in MIN_VALID_RADAR_FREQ_MHZ..MAX_VALID_RADAR_FREQ_MHZ }
         }
 
+        fun isValidFrequencyForBand(band: RadarBand, freqMhz: Int?): Boolean =
+            com.example.state.isValidFrequencyForBand(band, freqMhz)
+
         /**
          * Converts an integer MHz frequency (e.g., `34712`) to floating-point GHz (`34.712`).
          */
@@ -129,7 +174,10 @@ data class Bogey(
                 RadarDirection.UNKNOWN
             }
             val normalizedFreqMhz = if (capabilities.supportsFrequency && alert.band != RadarBand.LASER) {
-                alert.frequencyMhz ?: normalizeGhzToMhz(alert.frequencyGhz)
+                sanitizeFrequencyMhzForBand(
+                    alert.band,
+                    alert.frequencyMhz ?: normalizeGhzToMhz(alert.frequencyGhz)
+                )
             } else {
                 null
             }

@@ -64,6 +64,18 @@ class RadarCarAppService : CarAppService() {
                     RadarAppState.appendLog("AUTO", "Android Auto session initialized")
                 }
 
+                override fun onStart(owner: LifecycleOwner) {
+                    if (!RadarAppState.serviceRunning.value && !RadarAppState.userStoppedService.value) {
+                        runCatching { RadarForegroundService.start(carContext.applicationContext) }
+                    }
+                }
+
+                override fun onResume(owner: LifecycleOwner) {
+                    if (!RadarAppState.serviceRunning.value && !RadarAppState.userStoppedService.value) {
+                        runCatching { RadarForegroundService.start(carContext.applicationContext) }
+                    }
+                }
+
                 override fun onDestroy(owner: LifecycleOwner) {
                     commandJob?.cancel()
                     commandJob = null
@@ -86,7 +98,9 @@ class RadarCarAppService : CarAppService() {
         override fun onNewIntent(intent: Intent) {
             super.onNewIntent(intent)
             RadarAppState.onCarConnected()
-            runCatching { RadarForegroundService.start(carContext.applicationContext) }
+            if (!RadarAppState.serviceRunning.value && !RadarAppState.userStoppedService.value) {
+                runCatching { RadarForegroundService.start(carContext.applicationContext) }
+            }
             handleNavigationIntent(intent)
         }
 

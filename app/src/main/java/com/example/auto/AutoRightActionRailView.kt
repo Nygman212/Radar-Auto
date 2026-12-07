@@ -78,12 +78,18 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
     private val allSlots: List<RailButtonSlot>
 
     private var lastIsNight: Boolean? = null
+    private var lastIsBanditMode: Boolean? = null
     private var lastIsNavigating: Boolean? = null
     var isCompactLowDpiMode: Boolean = false
         private set
 
     val isNavigatingContext: Boolean get() = lastIsNavigating == true
-    val containerBackgroundColorArgb: Int get() = CONTAINER_BG_ARGB
+    val containerBackgroundColorArgb: Int
+        get() = if (com.example.state.RadarAppState.banditModeEnabled.value) {
+            Color.argb(242, 9, 9, 11)
+        } else {
+            CONTAINER_BG_ARGB
+        }
 
     init {
         orientation = VERTICAL
@@ -195,10 +201,12 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
     }
 
     fun updateState(isNight: Boolean, isNavigating: Boolean) {
-        val themeChanged = lastIsNight != isNight
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        val themeChanged = lastIsNight != isNight || lastIsBanditMode != isBandit
         val navChanged = lastIsNavigating != isNavigating
         if (!themeChanged && !navChanged) return
         lastIsNight = isNight
+        lastIsBanditMode = isBandit
         lastIsNavigating = isNavigating
 
         if (navChanged) {
@@ -213,17 +221,29 @@ class AutoRightActionRailView(context: Context) : LinearLayout(context) {
             }
         }
 
-        // High-contrast dark translucent backing container keeps icons crisp over heatmap blobs
-        containerBg.setColor(CONTAINER_BG_ARGB)
-        containerBg.setStroke(
-            dp(1.4f).coerceAtLeast(1),
-            if (isNight) CONTAINER_BORDER_NIGHT_ARGB else CONTAINER_BORDER_DAY_ARGB
-        )
+        val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
+        val banditGlossBlack = Color.argb(242, 9, 9, 11) // #09090B
 
-        val fillColor = Color.argb(235, 15, 23, 42)
-        val strokeColor = if (isNight) Color.argb(190, 0, 229, 255) else Color.argb(210, 148, 163, 184)
-        val iconTint = Color.WHITE
-        val accentTint = Color.rgb(0, 229, 255)
+        if (isBandit) {
+            containerBg.setColor(banditGlossBlack)
+            containerBg.setStroke(dp(2.5f).coerceAtLeast(1), banditGold)
+        } else {
+            // High-contrast dark translucent backing container keeps icons crisp over heatmap blobs
+            containerBg.setColor(CONTAINER_BG_ARGB)
+            containerBg.setStroke(
+                dp(1.4f).coerceAtLeast(1),
+                if (isNight) CONTAINER_BORDER_NIGHT_ARGB else CONTAINER_BORDER_DAY_ARGB
+            )
+        }
+
+        val fillColor = if (isBandit) Color.argb(238, 20, 20, 23) else Color.argb(235, 15, 23, 42)
+        val strokeColor = when {
+            isBandit -> Color.argb(210, 212, 175, 55)
+            isNight -> Color.argb(190, 0, 229, 255)
+            else -> Color.argb(210, 148, 163, 184)
+        }
+        val iconTint = if (isBandit) banditGold else Color.WHITE
+        val accentTint = if (isBandit) banditGold else Color.rgb(0, 229, 255)
         val strokePx = dp(1.2f).coerceAtLeast(1)
 
         allSlots.forEach { slot ->

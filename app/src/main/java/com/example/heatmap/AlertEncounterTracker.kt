@@ -11,6 +11,7 @@ import com.example.state.RadarDirection
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.UnidenAlert
+import com.example.state.sanitizeFrequencyMhzForBand
 import com.example.uniden.RadarSignalIntelligence
 import com.example.uniden.SessionManager
 import java.util.UUID
@@ -60,8 +61,14 @@ class AlertEncounterTracker(
         var lastSeenAtMs: Long
     )
 
+    private data class StationaryRecentSession(
+        val pending: PendingEncounter,
+        val closedAtMs: Long
+    )
+
     private val trackerLock = Any()
     private var active: PendingEncounter? = null
+    private var lastStationaryClosed: StationaryRecentSession? = null
     private var currentTripSessionId: String = initialTripSessionId
     private var lastActivityMs: Long = 0L
 
@@ -85,6 +92,7 @@ class AlertEncounterTracker(
      */
     fun reset() = synchronized(trackerLock) {
         active = null
+        lastStationaryClosed = null
         lastActivityMs = 0L
     }
 
@@ -93,10 +101,13 @@ class AlertEncounterTracker(
      * earlier packets from the same vehicle's blind-spot radar can never flush to the heatmap.
      */
     fun markActiveSessionAsBsm(band: RadarBand = RadarBand.K) = synchronized(trackerLock) {
-        val current = active ?: return
-        if (current.band == band) {
+        val current = active
+        if (current != null && current.band == band) {
             current.wasBsmFlagged = true
             active = null
+        }
+        if (lastStationaryClosed?.pending?.band == band) {
+            lastStationaryClosed = null
         }
     }
 
@@ -150,11 +161,22 @@ class AlertEncounterTracker(
             return null
         }
 
+        if (alert != null && alert.band == RadarBand.UNKNOWN) {
+            return null
+        }
+
+        val isStationary = speedMph.isFinite() && speedMph < STATIONARY_SPEED_THRESHOLD_MPH
+
         if (alert == null) {
             val current = active ?: return null
-            if (nowMs - current.lastSeenAtMs >= 1_500L) {
+            val closeGapMs = if (isStationary && current.band != RadarBand.KA) {
+                SessionManager.NON_KA_DROPOUT_BRIDGE_MS
+            } else {
+                1_500L
+            }
+            if (nowMs - current.lastSeenAtMs >= closeGapMs) {
                 active = null
-                return finalizeEncounter(current, weakSignalThresholdTen)
+                return finalizeAndRememberStationary(current, nowMs, weakSignalThresholdTen)
             }
             return null
         }
@@ -179,78 +201,102 @@ class AlertEncounterTracker(
         lastActivityMs = nowMs
         val current = active
         val corroborated = hasNearbyPoliceSabre(validLocation, sabreAlerts)
-        val alertFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val alertFreqMhz = sanitizeFrequencyMhzForBand(
+            alert.band,
+            alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        )
+        val alertFreqGhz = alertFreqMhz?.let { Bogey.mhzToGhz(it) }
 
         val freqContinuous = if (current != null) {
             if (current.frequencyMhz != null && alertFreqMhz != null) {
-                RadarSignalIntelligence.frequenciesMatchMhz(current.frequencyMhz, alertFreqMhz, 10)
+                val tolMhz = if (isStationary) STATIONARY_RELOCK_TOLERANCE_MHZ else 10
+                RadarSignalIntelligence.frequenciesMatchMhz(current.frequencyMhz, alertFreqMhz, tolMhz)
+            } else if (isStationary) {
+                true
             } else {
-                RadarSignalIntelligence.frequenciesMatch(current.frequencyGhz, alert.frequencyGhz, 0.010)
+                RadarSignalIntelligence.frequenciesMatch(current.frequencyGhz, alertFreqGhz, 0.010)
             }
         } else {
             false
         }
 
+        val sameSpotStationary = if (current != null && isStationary && validLocation != null) {
+            AheadFilter.haversineMeters(
+                LatLngPoint(current.peakLat, current.peakLng),
+                LatLngPoint(validLocation.latitude, validLocation.longitude)
+            ) < STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS
+        } else {
+            true
+        }
+        val maxContinueGapMs = if (isStationary && sameSpotStationary) {
+            STATIONARY_RELOCK_WINDOW_MS
+        } else {
+            6_000L
+        }
+
         if (current != null &&
             current.band == alert.band &&
             freqContinuous &&
-            (nowMs - current.lastSeenAtMs) <= 6_000L
+            (nowMs - current.lastSeenAtMs) <= maxContinueGapMs
         ) {
-            val dt = (nowMs - current.lastSeenAtMs).coerceAtLeast(1L)
-            if (alert.isInstantOnHit ||
-                RadarSignalIntelligence.isInstantOnJump(current.peakBars, alert.signalBars, dt)
-            ) {
-                current.isInstantOn = true
-            }
-            current.telemetryTickCount += 1
-            current.maxBars = maxOf(current.maxBars, alert.maxBars.coerceAtLeast(1))
-            if (alert.signalBars < current.minBars) {
-                current.minBars = alert.signalBars
-            }
-            if (alert.signalBars >= current.peakBars) {
-                current.peakBars = alert.signalBars
-                if (validLocation != null) {
-                    current.peakLat = validLocation.latitude
-                    current.peakLng = validLocation.longitude
-                    if (validLocation.hasBearing()) {
-                        current.bearingDeg = validLocation.bearing.toDouble()
-                    }
-                }
-            }
-            if (validLocation != null) {
-                val stepMeters = AheadFilter.haversineMeters(
-                    LatLngPoint(current.endLat, current.endLng),
-                    LatLngPoint(validLocation.latitude, validLocation.longitude)
-                )
-                if (stepMeters in 0.5..5_000.0) {
-                    current.travelDistanceMeters += stepMeters
-                }
-                current.endLat = validLocation.latitude
-                current.endLng = validLocation.longitude
-            }
-            if (isPassByTransition(current.startDirection, alert.direction) ||
-                isPassByTransition(current.endDirection, alert.direction)
-            ) {
-                current.hadDirectionPassBy = true
-            }
-            current.endDirection = alert.direction
-            current.speedMph = maxOf(current.speedMph, speedMph)
-            if (speedLimitMph != null) current.speedLimitMph = speedLimitMph
-            if (corroborated) current.sabreCorroborated = true
-            current.lastSeenAtMs = nowMs
+            updatePendingEncounter(
+                current = current,
+                alert = alert,
+                validLocation = validLocation,
+                speedMph = speedMph,
+                speedLimitMph = speedLimitMph,
+                corroborated = corroborated,
+                nowMs = nowMs
+            )
             // Strictly hold active in-progress sessions out of the heatmap until close.
             return null
         }
 
+        // Stationary re-lock coalescing: if a recent stopped-at-a-light encounter on the same band
+        // closed within 30s at the same spot (< 25m) and ±15 MHz (or null freq), resume its exact ID
+        // so Room upserts the single encounter row instead of creating duplicates.
+        val recentClosed = lastStationaryClosed
+        if (current == null &&
+            isStationary &&
+            recentClosed != null &&
+            (nowMs - recentClosed.closedAtMs) <= STATIONARY_RELOCK_WINDOW_MS &&
+            SessionManager.matchesStationaryRelockMhz(
+                recentClosed.pending.band,
+                recentClosed.pending.frequencyMhz,
+                alert.band,
+                alertFreqMhz
+            ) &&
+            SessionManager.isWithinStationaryDisplacement(
+                recentClosed.pending.peakLat,
+                recentClosed.pending.peakLng,
+                validLocation?.latitude,
+                validLocation?.longitude
+            )
+        ) {
+            val resumed = recentClosed.pending
+            lastStationaryClosed = null
+            updatePendingEncounter(
+                current = resumed,
+                alert = alert,
+                validLocation = validLocation,
+                speedMph = speedMph,
+                speedLimitMph = speedLimitMph,
+                corroborated = corroborated,
+                nowMs = nowMs
+            )
+            active = resumed
+            return null
+        }
+
         // Different band/freq or expired gap -> finalize previous at its peak-signal GPS, start new
-        val completed = current?.let { finalizeEncounter(it, weakSignalThresholdTen) }
+        val completed = current?.let { finalizeAndRememberStationary(it, nowMs, weakSignalThresholdTen) }
         val lat = validLocation?.latitude ?: return completed
         val lng = validLocation.longitude
         active = PendingEncounter(
             id = UUID.randomUUID().toString(),
             tripSessionId = currentTripSessionId,
             band = alert.band,
-            frequencyGhz = alert.frequencyGhz ?: Bogey.mhzToGhz(alertFreqMhz),
+            frequencyGhz = alertFreqGhz,
             frequencyMhz = alertFreqMhz,
             startLat = lat,
             startLng = lng,
@@ -281,6 +327,70 @@ class AlertEncounterTracker(
         return completed
     }
 
+    private fun updatePendingEncounter(
+        current: PendingEncounter,
+        alert: UnidenAlert,
+        validLocation: Location?,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        corroborated: Boolean,
+        nowMs: Long
+    ) {
+        val dt = (nowMs - current.lastSeenAtMs).coerceAtLeast(1L)
+        if (alert.isInstantOnHit ||
+            RadarSignalIntelligence.isInstantOnJump(current.peakBars, alert.signalBars, dt)
+        ) {
+            current.isInstantOn = true
+        }
+        current.telemetryTickCount += 1
+        current.maxBars = maxOf(current.maxBars, alert.maxBars.coerceAtLeast(1))
+        if (alert.signalBars < current.minBars) {
+            current.minBars = alert.signalBars
+        }
+        if (alert.signalBars >= current.peakBars) {
+            current.peakBars = alert.signalBars
+            if (validLocation != null) {
+                current.peakLat = validLocation.latitude
+                current.peakLng = validLocation.longitude
+                if (validLocation.hasBearing()) {
+                    current.bearingDeg = validLocation.bearing.toDouble()
+                }
+            }
+        }
+        if (validLocation != null) {
+            val stepMeters = AheadFilter.haversineMeters(
+                LatLngPoint(current.endLat, current.endLng),
+                LatLngPoint(validLocation.latitude, validLocation.longitude)
+            )
+            if (stepMeters in 0.5..5_000.0) {
+                current.travelDistanceMeters += stepMeters
+            }
+            current.endLat = validLocation.latitude
+            current.endLng = validLocation.longitude
+        }
+        if (isPassByTransition(current.startDirection, alert.direction) ||
+            isPassByTransition(current.endDirection, alert.direction)
+        ) {
+            current.hadDirectionPassBy = true
+        }
+        current.endDirection = alert.direction
+        current.speedMph = maxOf(current.speedMph, speedMph)
+        if (speedLimitMph != null) current.speedLimitMph = speedLimitMph
+        if (corroborated) current.sabreCorroborated = true
+        current.lastSeenAtMs = nowMs
+    }
+
+    private fun finalizeAndRememberStationary(
+        p: PendingEncounter,
+        nowMs: Long,
+        weakSignalThresholdTen: Int
+    ): AlertEncounter? {
+        if (!p.wasBsmFlagged && !p.wasJunked && p.speedMph < STATIONARY_SPEED_THRESHOLD_MPH) {
+            lastStationaryClosed = StationaryRecentSession(pending = p, closedAtMs = nowMs)
+        }
+        return finalizeEncounter(p, weakSignalThresholdTen)
+    }
+
     fun flushIfIdle(
         nowMs: Long = System.currentTimeMillis(),
         weakSignalThresholdTen: Int = DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
@@ -288,7 +398,7 @@ class AlertEncounterTracker(
         val current = active ?: return null
         if (nowMs - current.lastSeenAtMs >= 4_000L) {
             active = null
-            return finalizeEncounter(current, weakSignalThresholdTen)
+            return finalizeAndRememberStationary(current, nowMs, weakSignalThresholdTen)
         }
         return null
     }
@@ -395,6 +505,10 @@ class AlertEncounterTracker(
     companion object {
         const val DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN: Int = 2
         const val TRIP_IDLE_SPLIT_MS: Long = 15L * 60L * 1_000L
+        const val STATIONARY_SPEED_THRESHOLD_MPH: Double = 3.0
+        const val STATIONARY_RELOCK_WINDOW_MS: Long = 30_000L
+        const val STATIONARY_RELOCK_TOLERANCE_MHZ: Int = 15
+        const val STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS: Double = 25.0
 
         /**
          * Returns true when a finalized [AlertEncounter] is valid for heatmap commit

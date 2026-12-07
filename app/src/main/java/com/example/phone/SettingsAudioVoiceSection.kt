@@ -273,6 +273,15 @@ internal fun SettingsAudioVoiceSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(geigerTicksEnabled = it)) },
             testTag = "toggle_geiger_ticks"
         )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.AutoMirrored.Filled.VolumeOff,
+            title = stringResource(R.string.volume_key_quick_mute_title),
+            subtitle = stringResource(R.string.volume_key_quick_mute_subtitle),
+            checked = settings.volumeKeyQuickMuteEnabled,
+            onCheckedChange = { viewModel.saveSettings(settings.copy(volumeKeyQuickMuteEnabled = it)) },
+            testTag = "toggle_volume_key_quick_mute"
+        )
         if (uiPolicy.showGranularAudioSlidersAndPreviews) {
             Text(
                 text = "Preview band & Instant-On tones:",

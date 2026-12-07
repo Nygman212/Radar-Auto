@@ -344,7 +344,8 @@ class RadarForegroundService : Service() {
             onPollSabreOnce = { forceRefresh -> pollSabreOnce(forcePluginRefresh = forceRefresh) },
             onRefreshEnforcementRisk = { refreshEnforcementRiskState() },
             onRefreshThreatSegments = { refreshThreatSegmentsIfNeeded() },
-            onRoadLimitResolved = { resolved -> handleTomTomRoadLimitResolved(resolved) }
+            onRoadLimitResolved = { resolved -> handleTomTomRoadLimitResolved(resolved) },
+            onAnnounceAerialPatrol = { target -> audioManager.speakAerialPatrolAlert(target) }
         )
 
         serviceScope.launch(Dispatchers.IO) {
@@ -430,8 +431,10 @@ class RadarForegroundService : Service() {
         )
 
         startCommandCollector()
+        RadarAppState.setCommandCollectorAttached(true)
         RadarAppState.setServiceRunning(true)
         RadarAppState.appendLog("SERVICE", "RadarForegroundService started")
+        drainPendingStartupNavigationCommands()
 
         // Check installed SABRE plugin availability on startup
         val detectedPkg = sabreClient.detectInstalledPlugin(forceRefresh = true)
@@ -666,8 +669,17 @@ class RadarForegroundService : Service() {
         serviceScope.launch {
             RadarAppState.carHardwareSpeedMps.collect { speedMps ->
                 if (isSimulationIsolationActive()) return@collect
-                if (speedMps != null) {
-                    deadReckoningEngine.onCarHardwareSpeed(speedMps)
+                if (speedMps != null && speedMps.isFinite() && speedMps >= 0.0) {
+                    val nowMs = System.currentTimeMillis()
+                    deadReckoningEngine.onCarHardwareSpeed(speedMps, nowMs)
+                    val hwSpeedMph = speedMps * 2.23693629
+                    if (hwSpeedMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
+                        locationController.wakeFromExternalSpeed(
+                            speedMph = hwSpeedMph,
+                            isNavigating = RadarAppState.activeDestination.value != null,
+                            nowMs = nowMs
+                        )
+                    }
                 }
             }
         }
@@ -767,6 +779,19 @@ class RadarForegroundService : Service() {
         commandCollectorJob?.cancel()
         commandCollectorJob = serviceScope.launch {
             RadarAppState.commands.collect { command ->
+                handleRadarCommand(command)
+            }
+        }
+    }
+
+    private fun drainPendingStartupNavigationCommands() {
+        val pending = RadarAppState.drainPendingNavigationCommands()
+        if (pending.isNotEmpty()) {
+            RadarAppState.appendLog(
+                "NAV",
+                "Draining ${pending.size} queued cold-start navigation command(s)"
+            )
+            pending.forEach { command ->
                 handleRadarCommand(command)
             }
         }
@@ -899,6 +924,9 @@ class RadarForegroundService : Service() {
             )
             is RadarCommand.PreviewBandTone -> {
                 audioManager.previewBandTone(command.band, command.isInstantOn)
+            }
+            RadarCommand.TestCbAudio -> {
+                audioManager.speakTestCbAudio()
             }
             RadarCommand.StartVoiceRecognition -> voiceCoordinator.startListening()
             RadarCommand.StopVoiceRecognition -> voiceCoordinator.stopListening()
@@ -1108,13 +1136,33 @@ class RadarForegroundService : Service() {
                 return
             }
         }
-        val isDegradedFix = !fromSimulation && deadReckoningEngine.isDegradedAccuracyFix(enrichedLocation)
+        val isDegradedFix = !fromSimulation && deadReckoningEngine.isDegradedAccuracyFix(enrichedLocation, nowMs)
         if (isDegradedFix) {
             updateImuSensorRegistration(needImu = true, nowMs = nowMs)
         }
         val drState = deadReckoningEngine.onLiveGnssFix(enrichedLocation, nowMs)
         RadarAppState.updateDeadReckoningState(drState)
         if (isDegradedFix) {
+            // Even while holding marker steady during a > 35m fix, allow external speed signals
+            // (car hardware or R8 GPS >= 2.0 mph) to wake GPS polling out of 4s stationary cadence.
+            val carHwMph = RadarAppState.carHardwareSpeedMps.value
+                ?.takeIf { it.isFinite() && it >= 0.0 }
+                ?.times(2.23693629)
+                ?: 0.0
+            val r8ConnectedNow = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+            val arbitratedNow = speedSourceArbitrator.resolve(
+                r8Connected = r8ConnectedNow,
+                nowMs = nowMs,
+                supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
+            )
+            val externalWakeMph = maxOf(carHwMph, arbitratedNow.speedMph)
+            if (externalWakeMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
+                locationController.wakeFromExternalSpeed(
+                    speedMph = externalWakeMph,
+                    isNavigating = RadarAppState.activeDestination.value != null,
+                    nowMs = nowMs
+                )
+            }
             // Degraded accuracy (> 35m): keep vehicle marker frozen at last valid road-snapped coordinate
             return
         }
@@ -1168,7 +1216,10 @@ class RadarForegroundService : Service() {
         val gpsSpeedMph = if (enrichedLocation.hasSpeed()) {
             enrichedLocation.speed * 2.23693629
         } else {
-            RadarAppState.currentSpeedMph.value
+            RadarAppState.carHardwareSpeedMps.value
+                ?.takeIf { it.isFinite() && it >= 0.0 }
+                ?.times(2.23693629)
+                ?: RadarAppState.currentSpeedMph.value
         }
         speedSourceArbitrator.onGpsSpeed(gpsSpeedMph)
         val supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
@@ -1502,6 +1553,14 @@ class RadarForegroundService : Service() {
             snapshot = resolved.snapshot
         )
         if (r8SpeedMph != null) {
+            val externalWakeMph = maxOf(resolved.speedMph, r8SpeedMph)
+            if (externalWakeMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
+                locationController.wakeFromExternalSpeed(
+                    speedMph = externalWakeMph,
+                    isNavigating = RadarAppState.activeDestination.value != null,
+                    nowMs = nowMs
+                )
+            }
             feedPerformanceSample(speedMph = resolved.speedMph, nowMs = nowMs)
             val prevEnvMode = currentDrivingProfile.mode
             val roadNameForMode = RadarAppState.currentRoadName.value
@@ -1722,13 +1781,11 @@ class RadarForegroundService : Service() {
                 )
             )
             if (!muted && !speedQuiet) {
-                val spoken = buildString {
-                    append("$label ahead")
-                    if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA && cam.speedLimitMph != null) {
-                        append(", limit ${cam.speedLimitMph}")
-                    }
-                    append(".")
-                }
+                val spoken = AlertAudioManager.formatCameraSpeech(
+                    label = label,
+                    isRedLightCamera = cam.type == TrafficCameraType.RED_LIGHT_CAMERA,
+                    speedLimitMph = cam.speedLimitMph
+                )
                 audioManager.speak(spoken, queueFlush = false, isThreatAlert = true)
             }
             RadarAppState.appendLog("CAMERA", "$label $distLabel$limitSuffix$roadSuffix", isWarning = true)
@@ -2260,6 +2317,7 @@ class RadarForegroundService : Service() {
             lookaheadMiles = 0.5, // 2,640 ft ahead
             bearingDeg = bearingDeg
         ).firstOrNull { (cluster, distMi) ->
+            if (cluster.dominantBand == RadarBand.UNKNOWN) return@firstOrNull false
             val hotspotId = "hotspot_${cluster.id}"
             hotspotId !in dismissedHotspots &&
                 !passedAlertTracker.updateAndCheckPassed(
@@ -2287,7 +2345,8 @@ class RadarForegroundService : Service() {
             lastHotspotAnnouncedId = upcoming.first.id
             lastHotspotAnnouncedAtMs = nowMs
             val c = upcoming.first
-            val freqHint = c.dominantFrequencyGhz?.let { String.format(Locale.US, " %.1f", it) }.orEmpty()
+            val validFreqGhz = com.example.state.sanitizeFrequencyGhzForBand(c.dominantBand, c.dominantFrequencyGhz)
+            val freqHint = validFreqGhz?.let { String.format(Locale.US, " %.1f GHz", it) }.orEmpty()
             val msg = "Hotspot ahead (${alert.distanceFeet} ft): ${c.dominantBand.displayName}$freqHint on ${c.roadName} (${c.encounterCount} prior)"
             RadarAppState.appendLog("HEATMAP", msg, isWarning = true)
         }
@@ -2390,6 +2449,7 @@ class RadarForegroundService : Service() {
         RadarAppState.updateActiveTrip(com.example.state.ActiveTripTelemetry())
         RadarAppState.updateSpeedLimitMph(null)
         RadarAppState.updateCurrentRoadName(null)
+        RadarAppState.setCommandCollectorAttached(false)
         RadarAppState.setServiceRunning(false)
         pollingCoordinator.cancelAll()
         aiTaggingJob?.cancel()

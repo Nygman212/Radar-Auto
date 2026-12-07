@@ -309,6 +309,42 @@ object RadarAppState {
     private val _aiTaggingModelId = MutableStateFlow(AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID)
     val aiTaggingModelId: StateFlow<String> = _aiTaggingModelId.asStateFlow()
 
+    @Volatile
+    private var banditModePreferencesHydrated: Boolean = false
+    private val banditModeMutationVersion = AtomicLong(0L)
+    private val _banditModePreferences = MutableStateFlow(BanditModePreferences())
+    val banditModePreferences: StateFlow<BanditModePreferences> = _banditModePreferences.asStateFlow()
+
+    private val _banditModeEnabled = MutableStateFlow(BanditModePreferences.DEFAULT_BANDIT_MODE_ENABLED)
+    val banditModeEnabled: StateFlow<Boolean> = _banditModeEnabled.asStateFlow()
+
+    private val _banditCarAvatarEnabled = MutableStateFlow(BanditModePreferences.DEFAULT_BANDIT_CAR_AVATAR_ENABLED)
+    val banditCarAvatarEnabled: StateFlow<Boolean> = _banditCarAvatarEnabled.asStateFlow()
+
+    private val _banditAlertFlashesEnabled = MutableStateFlow(BanditModePreferences.DEFAULT_BANDIT_ALERT_FLASHES_ENABLED)
+    val banditAlertFlashesEnabled: StateFlow<Boolean> = _banditAlertFlashesEnabled.asStateFlow()
+
+    private val _banditVoicePromptsEnabled = MutableStateFlow(BanditModePreferences.DEFAULT_BANDIT_VOICE_PROMPTS_ENABLED)
+    val banditVoicePromptsEnabled: StateFlow<Boolean> = _banditVoicePromptsEnabled.asStateFlow()
+
+    private val _banditRogerBeepEnabled = MutableStateFlow(BanditModePreferences.DEFAULT_BANDIT_ROGER_BEEP_ENABLED)
+    val banditRogerBeepEnabled: StateFlow<Boolean> = _banditRogerBeepEnabled.asStateFlow()
+
+    @Volatile
+    private var cockpitThemeStateHydrated: Boolean = false
+    private val cockpitThemeMutationVersion = AtomicLong(0L)
+    private val _cockpitThemeState = MutableStateFlow(com.example.theme.CockpitThemeState())
+    val cockpitThemeState: StateFlow<com.example.theme.CockpitThemeState> = _cockpitThemeState.asStateFlow()
+
+    private val _activeCockpitThemeId = MutableStateFlow(com.example.theme.CockpitThemeSpec.DEFAULT_THEME_ID)
+    val activeCockpitThemeId: StateFlow<String> = _activeCockpitThemeId.asStateFlow()
+
+    private val _activeCockpitTheme = MutableStateFlow(com.example.theme.CockpitThemeSpec.DEFAULT)
+    val activeCockpitTheme: StateFlow<com.example.theme.CockpitThemeSpec> = _activeCockpitTheme.asStateFlow()
+
+    private val _installedCustomThemes = MutableStateFlow<List<com.example.theme.CockpitThemeSpec>>(emptyList())
+    val installedCustomThemes: StateFlow<List<com.example.theme.CockpitThemeSpec>> = _installedCustomThemes.asStateFlow()
+
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
     val recentDestinations: StateFlow<List<RouteDestination>> = _recentDestinations.asStateFlow()
 
@@ -607,6 +643,9 @@ object RadarAppState {
     private val _r8MutedLiveData = MutableLiveData(false)
     val r8MutedLiveData: LiveData<Boolean> = _r8MutedLiveData
 
+    private val _instantMuteUntilMsLiveData = MutableLiveData<Long?>(null)
+    val instantMuteUntilMsLiveData: LiveData<Long?> = _instantMuteUntilMsLiveData
+
     private val _enforcementRiskLiveData = MutableLiveData(EnforcementRiskState())
     val enforcementRiskLiveData: LiveData<EnforcementRiskState> = _enforcementRiskLiveData
 
@@ -675,7 +714,73 @@ object RadarAppState {
     private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = 32)
     val commands: SharedFlow<RadarCommand> = _commands.asSharedFlow()
 
-    fun dispatch(command: RadarCommand): Boolean = _commands.tryEmit(command)
+    private val pendingNavCommandLock = Any()
+    @Volatile
+    private var commandCollectorAttached: Boolean = false
+    private var pendingSaveDestination: RouteDestination? = null
+    private var pendingNavigateDestination: RouteDestination? = null
+
+    fun setCommandCollectorAttached(attached: Boolean) {
+        synchronized(pendingNavCommandLock) {
+            commandCollectorAttached = attached
+        }
+    }
+
+    fun drainPendingNavigationCommands(): List<RadarCommand> {
+        return synchronized(pendingNavCommandLock) {
+            val drained = buildList {
+                pendingSaveDestination?.let { add(RadarCommand.SaveSelectedDestination(it)) }
+                pendingNavigateDestination?.let { add(RadarCommand.NavigateToDestination(it)) }
+            }
+            pendingSaveDestination = null
+            pendingNavigateDestination = null
+            drained
+        }
+    }
+
+    internal fun clearPendingNavigationDestination() {
+        synchronized(pendingNavCommandLock) {
+            pendingNavigateDestination = null
+        }
+    }
+
+    fun dispatch(command: RadarCommand): Boolean {
+        when (command) {
+            is RadarCommand.SaveSelectedDestination -> {
+                val queued = synchronized(pendingNavCommandLock) {
+                    if (!_serviceRunning.value || !commandCollectorAttached) {
+                        pendingSaveDestination = command.destination
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (queued) return true
+            }
+            is RadarCommand.NavigateToDestination -> {
+                val queued = synchronized(pendingNavCommandLock) {
+                    if (!_serviceRunning.value || !commandCollectorAttached) {
+                        pendingNavigateDestination = command.destination
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (queued) {
+                    appendLog(
+                        "NAV",
+                        "Queued cold-start destination '${command.destination.name}' until service collector attaches"
+                    )
+                    return true
+                }
+            }
+            RadarCommand.StopGuidance -> {
+                clearPendingNavigationDestination()
+            }
+            else -> Unit
+        }
+        return _commands.tryEmit(command)
+    }
 
     fun requestSpeakTts(
         message: String,
@@ -716,6 +821,8 @@ object RadarAppState {
         _serviceRunning.value = running
         if (running) {
             _userStoppedService.value = false
+        } else {
+            setCommandCollectorAttached(false)
         }
     }
 
@@ -899,6 +1006,10 @@ object RadarAppState {
         dispatch(RadarCommand.PreviewBandTone(band, isInstantOn))
     }
 
+    fun requestTestCbAudio() {
+        dispatch(RadarCommand.TestCbAudio)
+    }
+
     private fun publishMutedLiveData(muted: Boolean) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             _r8MutedLiveData.value = muted
@@ -1068,6 +1179,14 @@ object RadarAppState {
             flexRoofRails = appearance.flexRoofRails,
             lucidRoofStyle = appearance.lucidRoofStyle,
             lucidRoofArchTrim = appearance.lucidRoofArchTrim,
+            genericRoofStyle = appearance.genericRoofStyle,
+            sunroofPanelType = appearance.sunroofPanelType,
+            roofCargoBoxStyle = appearance.roofCargoBoxStyle,
+            headlightTemp = appearance.headlightTemp,
+            pickupCabStyle = appearance.pickupCabStyle,
+            pickupBedLength = appearance.pickupBedLength,
+            specialModEnabled = appearance.specialModEnabled,
+            riderHelmetColor = appearance.riderHelmetColor,
             mysteryVehicleVariant = appearance.mysteryVehicleVariant,
             mysteryTestAnimationsEnabled = appearance.mysteryTestAnimationsEnabled,
             clusterTelemetryMode = normalized.clusterTelemetryMode
@@ -1244,6 +1363,7 @@ object RadarAppState {
         val safeDuration = durationMs.coerceIn(1_000L, MAX_MUTE_DURATION_MS)
         val deadline = nowMs + safeDuration
         _instantMuteUntilMs.value = deadline
+        _instantMuteUntilMsLiveData.setOrPost(deadline)
         dispatch(RadarCommand.SilenceAudio)
         val connState = _unidenConnectionState.value
         if (connState is UnidenConnectionState.Connected && !connState.isMuted && !_r8Muted.value) {
@@ -1253,9 +1373,102 @@ object RadarAppState {
         return deadline
     }
 
+    /**
+     * Quick hands-free bogey/alert mute hook (Voice / App Shortcut / Volume-key quick mute).
+     * Immediately engages the 30s timed mute deadline (causing TopRightAlertHudView to render
+     * "MUTED 30s"), silences active app alert audio, and dispatches BLE [DetectorCommand.Mute]
+     * only when a detector supporting remote mute is connected with an active unmuted alert.
+     */
+    fun activateQuickBogeyMute(
+        durationMs: Long = MAX_MUTE_DURATION_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val safeDuration = durationMs.coerceIn(1_000L, MAX_MUTE_DURATION_MS)
+        val deadline = nowMs + safeDuration
+        _instantMuteUntilMs.value = deadline
+        _instantMuteUntilMsLiveData.setOrPost(deadline)
+        dispatch(RadarCommand.SilenceAudio)
+
+        val connState = _unidenConnectionState.value
+        val caps = _activeDetectorCapabilities.value
+        val activeAlert = _activeRadarAlert.value
+        val hasActiveSignal = activeAlert != null || _activeTrackedBogeys.value.isNotEmpty()
+        val alreadyHardwareMuted = (connState is UnidenConnectionState.Connected && connState.isMuted) ||
+            _r8Muted.value ||
+            activeAlert?.isMuted == true
+        if (connState is UnidenConnectionState.Connected &&
+            caps.supportsRemoteMute &&
+            hasActiveSignal &&
+            !alreadyHardwareMuted
+        ) {
+            dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Mute))
+        }
+
+        appendLog("MUTE", "Quick bogey mute engaged for ${safeDuration / 1000L}s (MUTED ${safeDuration / 1000L}s)")
+        return deadline
+    }
+
+    /**
+     * Immediately clears active timed instant mute, manual mute latch, per-alert mute windows,
+     * and dispatches BLE [DetectorCommand.Unmute] if a remote-mute capable detector is muted.
+     */
+    fun unmuteFromQuickHook(nowMs: Long = System.currentTimeMillis()) {
+        val hadInstant = _instantMuteUntilMs.getAndUpdate { null } != null
+        if (hadInstant) {
+            _instantMuteUntilMsLiveData.setOrPost(null)
+        }
+        _manualMuteUntilMs.value = null
+        RadarAdapterCoordinator.clearManualMuteLatch()
+        if (_mutedAlertDeadlines.value.isNotEmpty()) {
+            _mutedAlertDeadlines.value = emptyMap()
+        }
+        val connState = _unidenConnectionState.value
+        val caps = _activeDetectorCapabilities.value
+        val wasMuted = _r8Muted.value || (connState is UnidenConnectionState.Connected && connState.isMuted)
+        if (wasMuted) {
+            updateR8MutedValue(false)
+            syncConnectedMuteFlag(false)
+            if (connState is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
+                dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
+            }
+        }
+        appendLog("MUTE", "Alerts unmuted via hands-free hook")
+    }
+
+    /**
+     * Returns true when an unmuted, non-junked, non-suppressed radar alert is currently active
+     * and audio alerts are enabled (used to safely gate optional volume-key quick mute).
+     */
+    fun isUnmutedRadarAlertActiveNow(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val alert = _activeRadarAlert.value ?: return false
+        if (alert.isJunked || alert.isMuted) return false
+        if (isInstantMuteActive(nowMs) || isManualMuteActive(nowMs) || isAlertMuted(alert.id, nowMs)) {
+            return false
+        }
+        if (isGpsLossRadarMuteActive() || _activeStandaloneLockoutCue.value != null) {
+            return false
+        }
+        val currentSettings = _settings.value
+        if (com.example.audio.AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
+                settings = currentSettings,
+                currentSpeedMph = _currentSpeedMph.value,
+                speedLimitMph = _speedLimitMph.value
+            )
+        ) {
+            return false
+        }
+        val suppressedByBand = (currentSettings.silentXBandAlerts && alert.band == RadarBand.X) ||
+            (currentSettings.silentKBandAlerts && alert.band == RadarBand.K)
+        if (suppressedByBand || !_activeAlertSuppressionReason.value.isNullOrBlank()) {
+            return false
+        }
+        return currentSettings.alertTonesEnabled || currentSettings.ttsEnabled
+    }
+
     fun cancelInstantMute() {
         val prev = _instantMuteUntilMs.getAndUpdate { null }
         if (prev != null) {
+            _instantMuteUntilMsLiveData.setOrPost(null)
             appendLog("MUTE", "Instant Mute ended — radar audio restored")
         }
     }
@@ -1265,7 +1478,9 @@ object RadarAppState {
         return if (nowMs < deadline) {
             true
         } else {
-            _instantMuteUntilMs.compareAndSet(deadline, null)
+            if (_instantMuteUntilMs.compareAndSet(deadline, null)) {
+                _instantMuteUntilMsLiveData.setOrPost(null)
+            }
             false
         }
     }
@@ -1274,7 +1489,9 @@ object RadarAppState {
         val deadline = _instantMuteUntilMs.value ?: return 0
         val remainingMs = deadline - nowMs
         if (remainingMs <= 0L) {
-            _instantMuteUntilMs.compareAndSet(deadline, null)
+            if (_instantMuteUntilMs.compareAndSet(deadline, null)) {
+                _instantMuteUntilMsLiveData.setOrPost(null)
+            }
             return 0
         }
         return ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
@@ -1605,6 +1822,88 @@ object RadarAppState {
 
     fun resetAiModelOverridesToDefaults() {
         updateAiModelOverrides(AiModelOverrides())
+    }
+
+    fun isBanditModePreferencesHydrated(): Boolean = banditModePreferencesHydrated
+
+    internal fun currentBanditModeMutationVersion(): Long = banditModeMutationVersion.get()
+
+    internal fun hydrateBanditModePreferencesIfUnchanged(
+        expectedVersion: Long,
+        preferences: BanditModePreferences
+    ): Boolean {
+        if (banditModeMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            applyBanditModePreferencesInternal(preferences)
+            banditModePreferencesHydrated = true
+            return true
+        }
+        return false
+    }
+
+    private fun applyBanditModePreferencesInternal(preferences: BanditModePreferences) {
+        _banditModePreferences.value = preferences
+        _banditModeEnabled.value = preferences.banditModeEnabled
+        _banditCarAvatarEnabled.value = preferences.banditCarAvatarEnabled
+        _banditAlertFlashesEnabled.value = preferences.banditAlertFlashesEnabled
+        _banditVoicePromptsEnabled.value = preferences.banditVoicePromptsEnabled
+        _banditRogerBeepEnabled.value = preferences.banditRogerBeepEnabled
+    }
+
+    fun updateBanditModePreferences(preferences: BanditModePreferences) {
+        banditModeMutationVersion.incrementAndGet()
+        applyBanditModePreferencesInternal(preferences)
+        banditModePreferencesHydrated = true
+    }
+
+    fun updateBanditModeEnabled(enabled: Boolean) {
+        updateBanditModePreferences(_banditModePreferences.value.copy(banditModeEnabled = enabled))
+    }
+
+    fun updateBanditCarAvatarEnabled(enabled: Boolean) {
+        updateBanditModePreferences(_banditModePreferences.value.copy(banditCarAvatarEnabled = enabled))
+    }
+
+    fun updateBanditAlertFlashesEnabled(enabled: Boolean) {
+        updateBanditModePreferences(_banditModePreferences.value.copy(banditAlertFlashesEnabled = enabled))
+    }
+
+    fun updateBanditVoicePromptsEnabled(enabled: Boolean) {
+        updateBanditModePreferences(_banditModePreferences.value.copy(banditVoicePromptsEnabled = enabled))
+    }
+
+    fun updateBanditRogerBeepEnabled(enabled: Boolean) {
+        updateBanditModePreferences(_banditModePreferences.value.copy(banditRogerBeepEnabled = enabled))
+    }
+
+    fun isCockpitThemeStateHydrated(): Boolean = cockpitThemeStateHydrated
+
+    internal fun currentCockpitThemeMutationVersion(): Long = cockpitThemeMutationVersion.get()
+
+    internal fun hydrateCockpitThemeStateIfUnchanged(
+        expectedVersion: Long,
+        state: com.example.theme.CockpitThemeState
+    ): Boolean {
+        val normalized = state.normalized()
+        if (cockpitThemeMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            applyCockpitThemeStateInternal(normalized)
+            cockpitThemeStateHydrated = true
+            return true
+        }
+        return false
+    }
+
+    private fun applyCockpitThemeStateInternal(state: com.example.theme.CockpitThemeState) {
+        _cockpitThemeState.value = state
+        _activeCockpitThemeId.value = state.activeThemeId
+        _activeCockpitTheme.value = state.activeTheme
+        _installedCustomThemes.value = state.customThemes
+    }
+
+    fun updateCockpitThemeState(state: com.example.theme.CockpitThemeState) {
+        val normalized = state.normalized()
+        cockpitThemeMutationVersion.incrementAndGet()
+        applyCockpitThemeStateInternal(normalized)
+        cockpitThemeStateHydrated = true
     }
 
     fun updatePairedDevices(devices: List<PairedBtDevice>) {
@@ -2747,6 +3046,7 @@ object RadarAppState {
         updateFasterRouteOffer(null)
         updateActiveHotspotAlert(null)
         _instantMuteUntilMs.value = null
+        _instantMuteUntilMsLiveData.setOrPost(null)
         _manualMuteUntilMs.value = null
         _autoMuteHoldUntilMs.value = null
         _mutedAlertDeadlines.value = emptyMap()

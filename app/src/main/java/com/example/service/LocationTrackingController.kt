@@ -144,9 +144,12 @@ internal class LocationTrackingController(
     fun updateMotionState(
         speedMph: Double,
         isNavigating: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        allowExternalWake: Boolean = false
     ) {
-        if (!locationTrackingStarted || !fusedFixReceived) return
+        if (!locationTrackingStarted) return
+        val isExternalWake = allowExternalWake && speedMph.isFinite() && speedMph >= STATIONARY_THRESHOLD_MPH
+        if (!fusedFixReceived && !isExternalWake) return
         val nextCadence = computeAdaptiveCadence(
             speedMph = speedMph,
             isNavigating = isNavigating,
@@ -161,6 +164,28 @@ internal class LocationTrackingController(
             requestFusedUpdates(nextCadence, fetchLastLocation = false)
         }
     }
+
+    /**
+     * Immediately wakes GPS polling out of [STATIONARY_CADENCE] (4,000ms) back to
+     * [ACTIVE_DRIVING_CADENCE] (1,500ms) when external speed telemetry (car hardware speed or
+     * Uniden R8 GPS speed >= 2.0 mph) confirms movement while exiting a garage.
+     */
+    @SuppressLint("MissingPermission")
+    fun wakeFromExternalSpeed(
+        speedMph: Double,
+        isNavigating: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (!speedMph.isFinite() || speedMph < STATIONARY_THRESHOLD_MPH) return
+        updateMotionState(
+            speedMph = speedMph,
+            isNavigating = isNavigating,
+            nowMs = nowMs,
+            allowExternalWake = true
+        )
+    }
+
+    internal fun currentCadenceForTest(): LocationCadence = activeCadence
 
     @SuppressLint("MissingPermission")
     private fun requestFusedUpdates(cadence: LocationCadence, fetchLastLocation: Boolean): Boolean {

@@ -65,6 +65,7 @@ import com.example.state.MustangBodyStyle
 import com.example.state.MysteryAnimationFrame
 import com.example.state.MysteryVehicleVariant
 import com.example.state.RadarHudSettings
+import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
 import com.example.state.VehicleIdentity
@@ -107,18 +108,60 @@ internal fun VehicleAvatarGalleryCard(
     val appearance = remember(editingProfile, settings) {
         editingProfile?.toAvatarAppearance() ?: settings.toVehicleAvatarAppearance()
     }
+    var previewOpenRoof by remember(
+        editingProfile?.id,
+        appearance.model,
+        appearance.effectiveGenericRoofStyle
+    ) {
+        mutableStateOf(false)
+    }
+    var testReactiveEffectsActive by remember(
+        editingProfile?.id,
+        appearance.model
+    ) {
+        mutableStateOf(false)
+    }
+
+    LaunchedEffect(
+        editingProfile?.id,
+        appearance.model,
+        appearance.effectiveGenericRoofStyle,
+        appearance.supportsPreviewOpenToggle,
+        appearance.isRoofCargoBoxBlockingSunroof,
+        appearance.supportsReactiveEffects
+    ) {
+        if (!appearance.supportsPreviewOpenToggle || appearance.isRoofCargoBoxBlockingSunroof) {
+            previewOpenRoof = false
+        }
+        if (!appearance.supportsReactiveEffects) {
+            testReactiveEffectsActive = false
+        }
+    }
+
     val selectedModel = appearance.model
     val resolvedSwatch = appearance.resolvedPaintSwatch
     val effectiveStripe = appearance.effectiveStripeStyle
     val convertibleTopDown = appearance.isConvertibleTopDown(ambientWeather)
+    val effectivePreviewTopDown = appearance.isRoofEffectivelyOpen(
+        convertibleTopDown || (
+            previewOpenRoof &&
+                appearance.supportsPreviewOpenToggle &&
+                !appearance.isRoofCargoBoxBlockingSunroof
+            )
+    )
 
-    val needsMysteryPreviewTicker = remember(appearance, previewHeadlightsOn) {
+    val needsMysteryPreviewTicker = remember(appearance, previewHeadlightsOn, testReactiveEffectsActive) {
         MysteryAnimationFrame.needsAnimationTicker(
             appearance = appearance,
             speedMph = 0.0,
             hasLiveBogeyOrPoliceAlert = false,
             headlightsOn = previewHeadlightsOn,
             isPreviewCard = true
+        ) || ReactiveAvatarEffectsState.needsAnimationTicker(
+            appearance = appearance,
+            speedMph = 0.0,
+            hasLiveBogeyOrPoliceAlert = false,
+            testEffectsOverride = testReactiveEffectsActive
         )
     }
 
@@ -144,6 +187,23 @@ internal fun VehicleAvatarGalleryCard(
         )
     }
 
+    val previewReactiveEffects = remember(
+        appearance,
+        previewHeadlightsOn,
+        mysteryPhaseTick,
+        testReactiveEffectsActive
+    ) {
+        ReactiveAvatarEffectsState.resolve(
+            appearance = appearance,
+            speedMph = 0.0,
+            longitudinalG = 0f,
+            hasLiveBogeyOrPoliceAlert = false,
+            headlightsOn = previewHeadlightsOn,
+            rawPhaseTick = mysteryPhaseTick,
+            testEffectsOverride = testReactiveEffectsActive
+        )
+    }
+
     val saveAppearanceMutation: (VehicleAvatarAppearance) -> Unit = { rawNext ->
         val normalized = rawNext.normalized()
         if (editingProfile != null && onSaveVehicleProfile != null) {
@@ -163,6 +223,21 @@ internal fun VehicleAvatarGalleryCard(
                     flexRoofRails = normalized.flexRoofRails,
                     lucidRoofStyle = normalized.lucidRoofStyle,
                     lucidRoofArchTrim = normalized.lucidRoofArchTrim,
+                    genericRoofStyle = normalized.genericRoofStyle,
+                    sunroofPanelType = normalized.sunroofPanelType,
+                    roofCargoBoxStyle = normalized.roofCargoBoxStyle,
+                    headlightTemp = normalized.headlightTemp,
+                    pickupCabStyle = normalized.pickupCabStyle,
+                    pickupBedLength = normalized.pickupBedLength,
+                    specialModEnabled = normalized.specialModEnabled,
+                    riderHelmetColor = normalized.riderHelmetColor,
+                    customBodyColorHex = normalized.customBodyColorHex,
+                    customStripeColorHex = normalized.customStripeColorHex,
+                    paintFinish = normalized.paintFinish,
+                    reactiveBrakeLightsEnabled = normalized.reactiveBrakeLightsEnabled,
+                    reactiveAlertHaloMode = normalized.reactiveAlertHaloMode,
+                    reactiveSlipstreamEnabled = normalized.reactiveSlipstreamEnabled,
+                    reactiveSlipstreamMinMph = normalized.clampedReactiveSlipstreamMinMph,
                     mysteryVehicleVariant = normalized.mysteryVehicleVariant,
                     mysteryTestAnimationsEnabled = normalized.mysteryTestAnimationsEnabled
                 )
@@ -170,7 +245,13 @@ internal fun VehicleAvatarGalleryCard(
         }
     }
 
-    val previewBitmap = remember(appearance, convertibleTopDown, previewHeadlightsOn, previewMysteryFrame) {
+    val previewBitmap = remember(
+        appearance,
+        effectivePreviewTopDown,
+        previewHeadlightsOn,
+        previewMysteryFrame,
+        previewReactiveEffects
+    ) {
         MachEVehicleDrawable.createBitmap(
             sizePx = 220,
             headlightsOn = previewHeadlightsOn,
@@ -179,8 +260,9 @@ internal fun VehicleAvatarGalleryCard(
             stripeStyle = appearance.effectiveStripeStyle,
             isDeadReckoning = false,
             appearance = appearance,
-            convertibleTopDown = convertibleTopDown,
-            mysteryAnimationFrame = previewMysteryFrame
+            convertibleTopDown = effectivePreviewTopDown,
+            mysteryAnimationFrame = previewMysteryFrame,
+            reactiveEffects = previewReactiveEffects
         ).asImageBitmap()
     }
 
@@ -194,74 +276,11 @@ internal fun VehicleAvatarGalleryCard(
         else -> selectedModel.displayName
     }
 
-    val previewSubtitle = when (selectedModel) {
-        VehicleAvatarModel.MYSTERY -> when (appearance.mysteryVehicleVariant) {
-            MysteryVehicleVariant.UFO -> when {
-                !previewHeadlightsOn -> stringResource(R.string.avatar_mystery_ufo_day_subtitle)
-                appearance.mysteryTestAnimationsEnabled -> stringResource(R.string.avatar_mystery_ufo_alert_subtitle)
-                else -> stringResource(R.string.avatar_mystery_ufo_night_subtitle)
-            }
-            MysteryVehicleVariant.BATMOBILE -> if (appearance.mysteryTestAnimationsEnabled) {
-                "Stage 3 Shock-Diamond Afterburner • Bat-Beacon"
-            } else {
-                "1966 Barris Silhouette • Pilot Nozzle Glow"
-            }
-            MysteryVehicleVariant.BLUESMOBILE -> if (appearance.mysteryTestAnimationsEnabled) {
-                "Roof PA Loudspeaker • 3 Hz Red Beacon Active"
-            } else {
-                "Black & White Cruiser • Roof PA Loudspeaker"
-            }
-            MysteryVehicleVariant.WIENERMOBILE -> "Oscar Mayer Silhouette • Road Headlights & Taillights"
-            MysteryVehicleVariant.TIME_MACHINE -> if (appearance.mysteryTestAnimationsEnabled) {
-                "Brushed Stainless • Cyan Flux Surge (> 74 mph)"
-            } else {
-                "Brushed Stainless • Rear Vents & Cyan Flux Bands"
-            }
-        }
-        VehicleAvatarModel.LUCID_AIR ->
-            "${resolvedSwatch.displayName} • ${appearance.lucidRoofStyle.shortLabel} • ${appearance.lucidRoofArchTrim.shortLabel}"
-        VehicleAvatarModel.FLEX -> {
-            val railsPart = if (appearance.flexRoofRails.name != "NONE") {
-                " • ${appearance.flexRoofRails.shortLabel} Rails"
-            } else {
-                ""
-            }
-            "${resolvedSwatch.displayName} • ${appearance.flexRoofFinish.shortLabel}$railsPart"
-        }
-        VehicleAvatarModel.BMW_E93 -> {
-            val roofState = if (convertibleTopDown) {
-                "Top Down (${appearance.convertibleInteriorColor.shortLabel})"
-            } else {
-                "Hardtop Up"
-            }
-            "${resolvedSwatch.displayName} • $roofState"
-        }
-        VehicleAvatarModel.MUSTANG -> {
-            val stripeSuffix = if (effectiveStripe != VehicleStripeStyle.NONE) {
-                " • ${effectiveStripe.displayName}"
-            } else {
-                ""
-            }
-            val convSuffix = if (appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE) {
-                if (convertibleTopDown) {
-                    " • Top Down (${appearance.convertibleInteriorColor.shortLabel})"
-                } else {
-                    " • ${appearance.convertibleSoftTopColor.shortLabel} Top"
-                }
-            } else {
-                ""
-            }
-            "${resolvedSwatch.displayName}$stripeSuffix$convSuffix"
-        }
-        else -> {
-            val stripeSuffix = if (effectiveStripe != VehicleStripeStyle.NONE) {
-                " • ${effectiveStripe.displayName}"
-            } else {
-                ""
-            }
-            "${resolvedSwatch.displayName}$stripeSuffix"
-        }
-    }
+    val previewSubtitle = buildVehicleAvatarPreviewSubtitle(
+        appearance = appearance,
+        convertibleTopDown = effectivePreviewTopDown,
+        previewHeadlightsOn = previewHeadlightsOn
+    )
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -337,7 +356,10 @@ internal fun VehicleAvatarGalleryCard(
                             val liveTag = if (isLiveConnected) " • Live" else ""
                             FilterChip(
                                 selected = isSelected,
-                                onClick = { onSelectProfileToEdit(profile.id) },
+                                onClick = {
+                                    previewOpenRoof = false
+                                    onSelectProfileToEdit(profile.id)
+                                },
                                 label = {
                                     Text(
                                         text = "${profile.displayName}$rentalTag$liveTag",
@@ -512,28 +534,60 @@ internal fun VehicleAvatarGalleryCard(
                             }
                         }
 
-                        // Weather-triggered convertible status pill when Auto (Weather) is active
-                        if (appearance.isConvertibleActive &&
+                        // Reactive Effects "Test Effects" active preview badge
+                        if (testReactiveEffectsActive && appearance.supportsReactiveEffects) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFF7F1D1D).copy(alpha = 0.65f),
+                                border = BorderStroke(1.dp, Color(0xFFEF4444)),
+                                modifier = Modifier.testTag("avatar_reactive_test_active_badge")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.avatar_reactive_test_effects_badge),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFFECACA),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        // Weather-triggered convertible / sunroof status pill when Auto (Weather) is active
+                        if (appearance.isOpenRoofWeatherApplicable &&
                             appearance.convertibleRoofMode == ConvertibleRoofMode.AUTO_WEATHER
                         ) {
+                            val isSunroofMode = appearance.isSunroofWeatherActive
                             val weatherBadgeText = when {
+                                appearance.isRoofCargoBoxBlockingSunroof ->
+                                    "Cargo Box Active • Sunroof Closed"
                                 ambientWeather == null ->
                                     stringResource(R.string.avatar_weather_pending_badge)
                                 ambientWeather.isPrecipitating ->
-                                    stringResource(
-                                        R.string.avatar_weather_rain_top_up_badge,
-                                        ambientWeather.temperatureF.roundToInt()
-                                    )
+                                    if (isSunroofMode) {
+                                        "${ambientWeather.temperatureF.roundToInt()}°F • Rain (Sunroof Closed)"
+                                    } else {
+                                        stringResource(
+                                            R.string.avatar_weather_rain_top_up_badge,
+                                            ambientWeather.temperatureF.roundToInt()
+                                        )
+                                    }
                                 convertibleTopDown ->
-                                    stringResource(
-                                        R.string.avatar_weather_top_down_badge,
-                                        ambientWeather.temperatureF.roundToInt()
-                                    )
+                                    if (isSunroofMode) {
+                                        "${ambientWeather.temperatureF.roundToInt()}°F • Clear (Sunroof Open)"
+                                    } else {
+                                        stringResource(
+                                            R.string.avatar_weather_top_down_badge,
+                                            ambientWeather.temperatureF.roundToInt()
+                                        )
+                                    }
                                 else ->
-                                    stringResource(
-                                        R.string.avatar_weather_cool_top_up_badge,
-                                        ambientWeather.temperatureF.roundToInt()
-                                    )
+                                    if (isSunroofMode) {
+                                        "${ambientWeather.temperatureF.roundToInt()}°F • Cool (Sunroof Closed)"
+                                    } else {
+                                        stringResource(
+                                            R.string.avatar_weather_cool_top_up_badge,
+                                            ambientWeather.temperatureF.roundToInt()
+                                        )
+                                    }
                             }
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
@@ -600,157 +654,51 @@ internal fun VehicleAvatarGalleryCard(
                 }
             }
 
-            // 1. Primary Model Picker (5 Family + 3 Generic Rental + ? Mystery slot)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.vehicle_avatar_model_label),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    VehicleAvatarModel.primarySelectorEntries.forEach { model ->
-                        val selected = model == selectedModel
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (selected) {
-                                colors.accent.copy(alpha = 0.18f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainer
-                            },
-                            border = BorderStroke(
-                                width = if (selected) 1.5.dp else 1.dp,
-                                color = if (selected) colors.accent else colors.outline
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable(role = Role.RadioButton) {
-                                    val nextInterior = when {
-                                        model == VehicleAvatarModel.BMW_E93 && selectedModel != VehicleAvatarModel.BMW_E93 ->
-                                            ConvertibleInteriorColor.CORAL_CARMINE_RED
-                                        model == VehicleAvatarModel.MUSTANG && selectedModel != VehicleAvatarModel.MUSTANG ->
-                                            ConvertibleInteriorColor.BLACK
-                                        else -> appearance.convertibleInteriorColor
-                                    }
-                                    saveAppearanceMutation(
-                                        appearance.copy(
-                                            model = model,
-                                            convertibleInteriorColor = nextInterior
-                                        )
-                                    )
-                                }
-                                .testTag("avatar_model_${model.name.lowercase()}")
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                            ) {
-                                Text(
-                                    text = model.shortName,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) colors.accent else colors.textPrimary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
+            // 1. 2-Tab Model Picker ("Custom Bodies" / "Featured Models" + "?" Mystery slot)
+            VehicleModelTwoTabPicker(
+                selectedModel = selectedModel,
+                onSelectModel = { model ->
+                    previewOpenRoof = false
+                    testReactiveEffectsActive = false
+                    val nextInterior = when {
+                        model == VehicleAvatarModel.BMW_E93 && selectedModel != VehicleAvatarModel.BMW_E93 ->
+                            ConvertibleInteriorColor.CORAL_CARMINE_RED
+                        model == VehicleAvatarModel.MUSTANG && selectedModel != VehicleAvatarModel.MUSTANG ->
+                            ConvertibleInteriorColor.BLACK
+                        else -> appearance.convertibleInteriorColor
                     }
-                }
-            }
+                    saveAppearanceMutation(
+                        appearance.copy(
+                            model = model,
+                            convertibleInteriorColor = nextInterior
+                        )
+                    )
+                },
+                modelChipTagPrefix = "avatar_model",
+                tabTagPrefix = "avatar_model_tab"
+            )
 
-            // 2. Model-Filtered Factory Paint Swatches (Hidden for Mystery ? slot)
+            // 2. Model-Filtered Factory Paint Swatches + "+ Custom" HSV Wheel / Hex Picker (Hidden for Mystery ? slot)
             AnimatedVisibility(visible = selectedModel != VehicleAvatarModel.MYSTERY) {
-                val modelSwatches = remember(selectedModel) {
-                    ModelPaintCatalog.swatchesFor(selectedModel)
-                }
-                val columnsPerRow = if (modelSwatches.size == 8) 4 else 5
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("vehicle_avatar_paint_section"),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = stringResource(R.string.vehicle_avatar_paint_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = resolvedSwatch.displayName,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.accent,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.testTag("vehicle_avatar_selected_paint_name")
-                        )
-                    }
-
-                    modelSwatches.chunked(columnsPerRow).forEach { rowSwatches ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly
-                        ) {
-                            rowSwatches.forEach { swatch ->
-                                val isSelected = swatch.paintColor == appearance.effectivePaintColor
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .semantics { contentDescription = swatch.displayName }
-                                        .clip(CircleShape)
-                                        .clickable(role = Role.RadioButton) {
-                                            saveAppearanceMutation(
-                                                appearance.copy(paintColor = swatch.paintColor)
-                                            )
-                                        }
-                                        .testTag("avatar_color_${swatch.paintColor.name.lowercase()}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(if (isSelected) 38.dp else 32.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(swatch.baseArgb))
-                                            .border(
-                                                width = if (isSelected) 3.dp else 1.5.dp,
-                                                color = if (isSelected) colors.accent else colors.outline,
-                                                shape = CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                tint = if (swatch.isLightPaint) Color(0xFF0F172A) else Color.White,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                BodyPaintPaletteSection(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation,
+                    swatchTagPrefix = "avatar_color",
+                    sectionTitle = stringResource(R.string.vehicle_avatar_paint_label),
+                    selectedNameTestTag = "vehicle_avatar_selected_paint_name",
+                    modifier = Modifier.testTag("vehicle_avatar_paint_section")
+                )
             }
 
             // 3. Model-Specific Controls (Mustang Body/Soft-Top, BMW E93 Hardtop, Shared Convertible
-            //    Interior & Weather Automation, Lucid Roof/Arch, Flex Roof/Rails, Clipped Stripes)
+            //    Interior & Weather Automation, Lucid Roof/Arch, Flex Roof/Rails, Clipped Stripes, Reactive Effects)
             VehicleAvatarModelControls(
                 appearance = appearance,
-                onUpdateAppearance = saveAppearanceMutation
+                onUpdateAppearance = saveAppearanceMutation,
+                previewOpenRoof = previewOpenRoof,
+                onTogglePreviewOpenRoof = { previewOpenRoof = it },
+                testReactiveEffectsActive = testReactiveEffectsActive,
+                onToggleTestReactiveEffects = { testReactiveEffectsActive = it }
             )
         }
     }

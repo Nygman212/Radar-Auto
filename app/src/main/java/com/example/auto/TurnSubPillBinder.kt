@@ -134,15 +134,46 @@ internal object TurnSubPillBinder {
         }
     }
 
-    fun formatFreeDriveAltitude(
-        altitudeMeters: Double?,
-        gpsAccuracyMeters: Float?,
-        useMetricUnits: Boolean = false
-    ): String {
+    /**
+     * Resolves the unified Free-Drive altitude in meters from the barometer + GPS complementary-filtered
+     * `TelemetryGaugeTracker` / `RadarAppState.telemetryGaugeState.value.currentAltitudeMeters` so the
+     * top-left Free-Drive `ALT` badge and bottom-right Altimeter match to the exact foot/meter with zero
+     * 2–10 ft divergence. Falls back to `freeDriveLocationInfo.altitudeFeet` or raw `Location.altitude`
+     * only when `barometerFilteredAltitudeMeters == null` and GPS accuracy is `< 15m`.
+     */
+    fun resolveUnifiedFreeDriveAltitudeMeters(
+        barometerFilteredAltitudeMeters: Double?,
+        isBarometerAltitudeLocked: Boolean = barometerFilteredAltitudeMeters != null,
+        rawLocationAltitudeMeters: Double? = null,
+        freeDriveLocationAltitudeFeet: Int? = null,
+        gpsAccuracyMeters: Float? = null
+    ): Double? {
+        val baroAlt = barometerFilteredAltitudeMeters?.takeIf { it.isFinite() }
+        if (baroAlt != null && isBarometerAltitudeLocked) {
+            return baroAlt
+        }
         val accuracyLocked = gpsAccuracyMeters != null &&
             gpsAccuracyMeters.isFinite() &&
             gpsAccuracyMeters > 0f &&
             gpsAccuracyMeters < TurnManeuverHudView.HDOP_ALTITUDE_GATE_MAX_ACCURACY_METERS
+        if (!accuracyLocked) return null
+        val fallbackFeetMeters = freeDriveLocationAltitudeFeet?.let { it / FEET_PER_METER }?.takeIf { it.isFinite() }
+        val fallbackRawMeters = rawLocationAltitudeMeters?.takeIf { it.isFinite() }
+        return fallbackFeetMeters ?: fallbackRawMeters
+    }
+
+    fun formatFreeDriveAltitude(
+        altitudeMeters: Double?,
+        gpsAccuracyMeters: Float?,
+        useMetricUnits: Boolean = false,
+        isBarometerAltitudeLocked: Boolean = false
+    ): String {
+        val accuracyLocked = isBarometerAltitudeLocked || (
+            gpsAccuracyMeters != null &&
+                gpsAccuracyMeters.isFinite() &&
+                gpsAccuracyMeters > 0f &&
+                gpsAccuracyMeters < TurnManeuverHudView.HDOP_ALTITUDE_GATE_MAX_ACCURACY_METERS
+            )
         if (!accuracyLocked || altitudeMeters == null || !altitudeMeters.isFinite()) {
             return "ALT --"
         }
@@ -620,6 +651,10 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         val NEXT_BORDER_COLOR_ARGB: Int = Color.rgb(56, 189, 248)    // #38BDF8
         val THEN_BORDER_COLOR_ARGB: Int = Color.rgb(71, 85, 105)     // #475569
         val ROAD_TEXT_COLOR_ARGB: Int = Color.rgb(241, 245, 249)     // #F1F5F9
+        val LIGHT_BACKGROUND_COLOR_ARGB: Int = Color.argb(246, 248, 250, 252) // #F8FAFC (matches Primary Turn Card)
+        val LIGHT_NEXT_BORDER_COLOR_ARGB: Int = Color.rgb(3, 105, 161)        // #0369A1
+        val LIGHT_THEN_BORDER_COLOR_ARGB: Int = Color.rgb(148, 163, 184)      // #94A3B8
+        val LIGHT_ROAD_TEXT_COLOR_ARGB: Int = Color.rgb(15, 23, 42)           // #0F172A
         const val ROAD_TEXT_SIZE_SP: Float = 14f
         const val BORDER_STROKE_DP: Float = 1f
     }
@@ -636,6 +671,7 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
     private var currentMode: SecondaryTurnPillMode? = null
     private var currentDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
     private var isCompactLowDpiMode: Boolean = false
+    private var lastIsNight: Boolean = true
     private var appliedBackgroundColorArgb: Int = BACKGROUND_COLOR_ARGB
     private var appliedBorderColorArgb: Int = NEXT_BORDER_COLOR_ARGB
     private var appliedBorderStrokeWidthPx: Int = dp(BORDER_STROKE_DP).coerceAtLeast(1)
@@ -668,6 +704,8 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             return roadView.textSize / (dm.density * fontScale)
         }
     val roadTextColorArgb: Int get() = roadView.currentTextColor
+    val distanceTextColorArgb: Int get() = distanceView.currentTextColor
+    val arrowColorArgb: Int get() = arrowView.currentArrowColorArgb
     val roadMaxLines: Int get() = roadView.maxLines
     val roadEllipsize: TextUtils.TruncateAt? get() = roadView.ellipsize
     val backgroundColorArgb: Int get() = appliedBackgroundColorArgb
@@ -778,7 +816,7 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         addView(exitBadgeView)
         addView(roadView)
 
-        applyPillChrome(mode = SecondaryTurnPillMode.NEXT)
+        applyPillChrome(mode = SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
     }
 
     fun setCompactLowDpiMode(enabled: Boolean) {
@@ -813,13 +851,19 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             minStageDp = if (enabled) 42f else 44f
         )
         roadView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
-        roadView.setTextColor(ROAD_TEXT_COLOR_ARGB)
+        applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
         requestLayout()
     }
 
-    fun updatePill(state: SecondaryTurnPillState) {
+    fun refreshTheme(isNight: Boolean) {
+        lastIsNight = isNight
+        applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = isNight)
+    }
+
+    fun updatePill(state: SecondaryTurnPillState, isNight: Boolean = true) {
         currentMode = state.mode
         currentDirection = state.maneuverDirection
+        lastIsNight = isNight
         if (badgeView.text != state.badgeLabel) {
             badgeView.text = state.badgeLabel
         }
@@ -867,32 +911,84 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             roadView.text = normalizedRoadOrExit
         }
         roadView.setTextSize(TypedValue.COMPLEX_UNIT_SP, ROAD_TEXT_SIZE_SP)
-        roadView.setTextColor(ROAD_TEXT_COLOR_ARGB)
 
-        applyPillChrome(mode = state.mode)
+        applyPillChrome(mode = state.mode, isNight = isNight)
     }
 
-    private fun applyPillChrome(mode: SecondaryTurnPillMode) {
-        appliedBackgroundColorArgb = BACKGROUND_COLOR_ARGB
-        appliedBorderColorArgb = mode.borderColorArgb
-        appliedBorderStrokeWidthPx = dp(BORDER_STROKE_DP).coerceAtLeast(1)
+    private fun applyPillChrome(mode: SecondaryTurnPillMode, isNight: Boolean) {
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        val effectiveNight = isNight || isBandit
+        val banditGold = Color.rgb(212, 175, 55)          // #D4AF37
+        val banditGlossBlack = Color.argb(242, 9, 9, 11) // #09090B
+        val strokeDp = if (isBandit) 2.5f else BORDER_STROKE_DP
+
+        appliedBackgroundColorArgb = when {
+            isBandit -> banditGlossBlack
+            effectiveNight -> BACKGROUND_COLOR_ARGB
+            else -> LIGHT_BACKGROUND_COLOR_ARGB
+        }
+        appliedBorderColorArgb = when {
+            isBandit -> banditGold
+            effectiveNight -> mode.borderColorArgb
+            mode == SecondaryTurnPillMode.NEXT -> LIGHT_NEXT_BORDER_COLOR_ARGB
+            else -> LIGHT_THEN_BORDER_COLOR_ARGB
+        }
+        appliedBorderStrokeWidthPx = dp(strokeDp).coerceAtLeast(1)
 
         pillBackgroundDrawable.setColor(appliedBackgroundColorArgb)
         pillBackgroundDrawable.setStroke(appliedBorderStrokeWidthPx, appliedBorderColorArgb)
 
-        modeBadgeDrawable.setColor(mode.badgeBackgroundArgb)
+        if (isBandit) {
+            modeBadgeDrawable.setColor(Color.rgb(43, 34, 10))
+            modeBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), banditGold)
+            badgeView.setTextColor(banditGold)
+        } else if (effectiveNight) {
+            modeBadgeDrawable.setColor(mode.badgeBackgroundArgb)
+            modeBadgeDrawable.setStroke(0, Color.TRANSPARENT)
+            badgeView.setTextColor(Color.WHITE)
+        } else {
+            val lightBadgeBg = if (mode == SecondaryTurnPillMode.NEXT) {
+                Color.rgb(3, 105, 161)
+            } else {
+                Color.rgb(71, 85, 105)
+            }
+            modeBadgeDrawable.setColor(lightBadgeBg)
+            modeBadgeDrawable.setStroke(0, Color.TRANSPARENT)
+            badgeView.setTextColor(Color.WHITE)
+        }
+
+        exitBadgeDrawable.setColor(
+            if (effectiveNight) Color.rgb(4, 120, 87) else Color.rgb(6, 95, 70)
+        )
+        exitBadgeDrawable.setStroke(
+            dp(1f).coerceAtLeast(1),
+            Color.rgb(167, 243, 208)
+        )
+
         distanceView.setTextColor(
-            when (mode) {
-                SecondaryTurnPillMode.NEXT -> NEXT_BORDER_COLOR_ARGB
-                SecondaryTurnPillMode.THEN -> Color.rgb(226, 232, 240)
+            when {
+                isBandit -> banditGold
+                effectiveNight -> if (mode == SecondaryTurnPillMode.NEXT) NEXT_BORDER_COLOR_ARGB else Color.rgb(226, 232, 240)
+                mode == SecondaryTurnPillMode.NEXT -> LIGHT_NEXT_BORDER_COLOR_ARGB
+                else -> Color.rgb(30, 41, 59)
             }
         )
+        roadView.setTextColor(
+            if (effectiveNight) ROAD_TEXT_COLOR_ARGB else LIGHT_ROAD_TEXT_COLOR_ARGB
+        )
         arrowView.setColors(
-            arrowColor = when (mode) {
-                SecondaryTurnPillMode.NEXT -> NEXT_BORDER_COLOR_ARGB
-                SecondaryTurnPillMode.THEN -> ROAD_TEXT_COLOR_ARGB
+            arrowColor = when {
+                isBandit -> banditGold
+                effectiveNight -> if (mode == SecondaryTurnPillMode.NEXT) NEXT_BORDER_COLOR_ARGB else ROAD_TEXT_COLOR_ARGB
+                mode == SecondaryTurnPillMode.NEXT -> LIGHT_NEXT_BORDER_COLOR_ARGB
+                else -> LIGHT_ROAD_TEXT_COLOR_ARGB
             },
-            bgColor = Color.rgb(22, 33, 52)
+            bgColor = when {
+                isBandit -> Color.rgb(20, 20, 23)
+                effectiveNight -> Color.rgb(22, 33, 52)
+                mode == SecondaryTurnPillMode.NEXT -> Color.rgb(224, 242, 254)
+                else -> Color.rgb(226, 232, 240)
+            }
         )
     }
 }
@@ -926,6 +1022,9 @@ class TopLeftCascadingTurnStackView(
         visibility = View.GONE
     },
     val thenPillView: SecondaryTurnPreviewHudView = SecondaryTurnPreviewHudView(context).apply {
+        visibility = View.GONE
+    },
+    val startupChipsView: StartupDestinationChipsHudView = StartupDestinationChipsHudView(context).apply {
         visibility = View.GONE
     }
 ) : LinearLayout(context) {
@@ -964,6 +1063,9 @@ class TopLeftCascadingTurnStackView(
     val isHazardAlertVisible: Boolean
         get() = hazardAlertView.visibility == View.VISIBLE
 
+    val isStartupChipsVisible: Boolean
+        get() = startupChipsView.visibility == View.VISIBLE
+
     init {
         orientation = VERTICAL
         gravity = Gravity.START or Gravity.TOP
@@ -975,6 +1077,13 @@ class TopLeftCascadingTurnStackView(
             primaryTurnView,
             LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        addView(
+            startupChipsView,
+            LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
@@ -1005,6 +1114,7 @@ class TopLeftCascadingTurnStackView(
     fun setCompactLowDpiMode(enabled: Boolean) {
         isCompactLowDpiMode = enabled
         primaryTurnView.setCompactLowDpiMode(enabled)
+        startupChipsView.setCompactLowDpiMode(enabled)
         nextPillView.setCompactLowDpiMode(enabled)
         thenPillView.setCompactLowDpiMode(enabled)
         hazardAlertView.setCompactLowDpiMode(enabled)
@@ -1013,6 +1123,14 @@ class TopLeftCascadingTurnStackView(
         }
         syncChildTopMargins()
         syncStackVisibility()
+    }
+
+    fun refreshTheme(isNight: Boolean) {
+        primaryTurnView.refreshTheme(isNight)
+        startupChipsView.refreshTheme(isNight)
+        nextPillView.refreshTheme(isNight)
+        thenPillView.refreshTheme(isNight)
+        hazardAlertView.refreshTheme(isNight)
     }
 
     /**
@@ -1104,6 +1222,9 @@ class TopLeftCascadingTurnStackView(
         if (primaryTurnView.visibility != View.VISIBLE) {
             primaryTurnView.visibility = View.VISIBLE
         }
+        if (navState.isActive && startupChipsView.visibility != View.GONE) {
+            startupChipsView.updateStartupChips(emptyList(), isNight = isNight)
+        }
 
         if (navState.isActive && !navState.isRerouting) {
             val primaryStep = navState.primaryStep
@@ -1171,7 +1292,7 @@ class TopLeftCascadingTurnStackView(
             }
 
             if (nextState != null) {
-                nextPillView.updatePill(nextState)
+                nextPillView.updatePill(nextState, isNight = isNight)
                 if (nextPillView.visibility != View.VISIBLE) {
                     nextPillView.visibility = View.VISIBLE
                 }
@@ -1278,7 +1399,7 @@ class TopLeftCascadingTurnStackView(
             }
 
             if (thenState != null && nextPillView.visibility == View.VISIBLE) {
-                thenPillView.updatePill(thenState)
+                thenPillView.updatePill(thenState, isNight = isNight)
                 if (thenPillView.visibility != View.VISIBLE) {
                     thenPillView.visibility = View.VISIBLE
                 }
@@ -1372,7 +1493,7 @@ class TopLeftCascadingTurnStackView(
         }
 
         if (firstPillState != null) {
-            nextPillView.updatePill(firstPillState)
+            nextPillView.updatePill(firstPillState, isNight = isNight)
             if (nextPillView.visibility != View.VISIBLE) {
                 nextPillView.visibility = View.VISIBLE
             }
@@ -1415,7 +1536,7 @@ class TopLeftCascadingTurnStackView(
         }
 
         if (secondPillState != null && nextPillView.visibility == View.VISIBLE) {
-            thenPillView.updatePill(secondPillState)
+            thenPillView.updatePill(secondPillState, isNight = isNight)
             if (thenPillView.visibility != View.VISIBLE) {
                 thenPillView.visibility = View.VISIBLE
             }
@@ -1425,6 +1546,15 @@ class TopLeftCascadingTurnStackView(
             }
         }
 
+        syncChildTopMargins()
+        syncStackVisibility()
+    }
+
+    fun updateStartupDestinationChips(
+        chips: List<StartupDestinationChip>,
+        isNight: Boolean
+    ) {
+        startupChipsView.updateStartupChips(chips, isNight = isNight)
         syncChildTopMargins()
         syncStackVisibility()
     }
@@ -1451,6 +1581,9 @@ class TopLeftCascadingTurnStackView(
         if (primaryTurnView.visibility != View.GONE) {
             primaryTurnView.visibility = View.GONE
         }
+        if (startupChipsView.visibility != View.GONE) {
+            startupChipsView.updateStartupChips(emptyList(), isNight = true)
+        }
         if (nextPillView.visibility != View.GONE) {
             nextPillView.visibility = View.GONE
         }
@@ -1469,6 +1602,7 @@ class TopLeftCascadingTurnStackView(
             thenPillView.visibility = View.GONE
         }
         val anyVisible = primaryTurnView.visibility == View.VISIBLE ||
+            startupChipsView.visibility == View.VISIBLE ||
             nextPillView.visibility == View.VISIBLE ||
             thenPillView.visibility == View.VISIBLE ||
             hazardAlertView.visibility == View.VISIBLE
@@ -1487,6 +1621,17 @@ class TopLeftCascadingTurnStackView(
             }
         }
         var hasVisibleAbove = primaryTurnView.visibility == View.VISIBLE
+
+        (startupChipsView.layoutParams as? LayoutParams)?.let { lp ->
+            val desiredTop = if (startupChipsView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0
+            if (lp.topMargin != desiredTop) {
+                lp.topMargin = desiredTop
+                startupChipsView.layoutParams = lp
+            }
+        }
+        if (startupChipsView.visibility == View.VISIBLE) {
+            hasVisibleAbove = true
+        }
 
         (nextPillView.layoutParams as? LayoutParams)?.let { lp ->
             val desiredTop = if (nextPillView.visibility == View.VISIBLE && hasVisibleAbove) gapPx else 0

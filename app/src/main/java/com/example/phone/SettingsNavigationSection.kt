@@ -194,6 +194,13 @@ internal fun SettingsAppearanceCard(
                 }
             }
 
+            // Universal Theme Engine selector, SAF .zip importer, swatches, audio cues toggle & Bandit auto-exit
+            val currentDriverMode by viewModel.driverMode.collectAsStateWithLifecycle()
+            SettingsCockpitThemeSection(
+                viewModel = viewModel,
+                driverMode = currentDriverMode
+            )
+
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
             // Distance Units (Imperial mi default vs Metric km)

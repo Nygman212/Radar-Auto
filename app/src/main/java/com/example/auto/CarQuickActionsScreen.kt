@@ -69,12 +69,14 @@ class CarQuickActionsScreen(carContext: CarContext) : Screen(carContext) {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
+            ensureServiceRunning()
             RadarAppState.startVoiceRecognition()
             CarToast.makeText(carContext, "Listening for voice command...", CarToast.LENGTH_SHORT).show()
             invalidate()
         } else {
             carContext.requestPermissions(listOf(Manifest.permission.RECORD_AUDIO)) { approved, _ ->
                 if (approved.contains(Manifest.permission.RECORD_AUDIO)) {
+                    ensureServiceRunning()
                     RadarAppState.startVoiceRecognition()
                 } else {
                     CarToast.makeText(
@@ -248,7 +250,7 @@ class CarQuickActionsScreen(carContext: CarContext) : Screen(carContext) {
             .addItem(
                 Row.Builder()
                     .setTitle(if (isListening) "Stop Voice Command" else "Voice Command")
-                    .addText("Say 'Mute Radar', 'Night Map', or 'Find Gas'")
+                    .addText("Say 'Mute', 'Unmute', 'Lockout', or 'Find Gas'")
                     .setOnClickListener {
                         triggerVoiceCommand()
                     }

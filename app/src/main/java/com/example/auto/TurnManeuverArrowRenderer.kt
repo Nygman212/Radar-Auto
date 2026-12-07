@@ -314,7 +314,8 @@ internal object TurnManeuverArrowRenderer {
     }
 
     /**
-     * Applies Day/Night, close-approach urgency, exit shield, and arrow colors to [host].
+     * Applies Day/Night, Bandit Mode (gloss-black #09090B + 2.5dp metallic gold #D4AF37 border),
+     * close-approach urgency, exit shield, and arrow colors to [host].
      */
     fun applyTurnCardStyling(
         host: TurnManeuverHudView,
@@ -323,90 +324,165 @@ internal object TurnManeuverArrowRenderer {
         recalculating: Boolean,
         forceRefresh: Boolean = false
     ) {
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        val effectiveNight = isNight || isBandit
         if (!forceRefresh &&
             host.lastIsNight == isNight &&
+            host.lastIsBanditMode == isBandit &&
             host.lastIsImminent == imminent &&
             host.lastRecalculating == recalculating
         ) {
             return
         }
         host.lastIsNight = isNight
+        host.lastIsBanditMode = isBandit
         host.lastIsImminent = imminent
         host.lastRecalculating = recalculating
 
+        val banditGold = Color.rgb(212, 175, 55)     // #D4AF37
+        val banditGlossBlack = Color.argb(244, 9, 9, 11) // #09090B
+
         val accentBorder = when {
             recalculating || imminent -> TurnManeuverHudView.CLOSE_APPROACH_AMBER_ARGB // #F59E0B
+            isBandit -> banditGold                                                     // #D4AF37
             isNight -> TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB                       // #00E5FF
             else -> Color.rgb(3, 105, 161)
         }
 
-        if (isNight) {
-            host.cardBackgroundDrawable.setColor(Color.argb(238, 11, 17, 30))
-        } else {
-            host.cardBackgroundDrawable.setColor(Color.argb(246, 248, 250, 252))
+        when {
+            isBandit -> host.cardBackgroundDrawable.setColor(banditGlossBlack)
+            isNight -> host.cardBackgroundDrawable.setColor(Color.argb(238, 11, 17, 30))
+            else -> host.cardBackgroundDrawable.setColor(Color.argb(246, 248, 250, 252))
+        }
+        val strokeDp = when {
+            isBandit -> 2.5f
+            imminent || recalculating -> 2.2f
+            else -> 1.4f
         }
         host.cardBackgroundDrawable.setStroke(
-            host.dp(if (imminent || recalculating) 2.2f else 1.4f),
+            host.dp(strokeDp).coerceAtLeast(1),
             accentBorder
         )
 
         val badgeColor = when {
             recalculating || imminent -> Color.rgb(194, 94, 0)
+            isBandit -> Color.rgb(66, 52, 14)
             isNight -> Color.rgb(3, 105, 161)
             else -> Color.rgb(15, 23, 42)
         }
-        host.exitBadgeDrawable.setColor(if (isNight) Color.rgb(4, 120, 87) else Color.rgb(6, 95, 70))
+        host.exitBadgeDrawable.setColor(if (effectiveNight) Color.rgb(4, 120, 87) else Color.rgb(6, 95, 70))
         host.exitBadgeDrawable.setStroke(host.dp(1.2f).coerceAtLeast(1), Color.rgb(167, 243, 208))
         host.actionBadgeDrawable.setColor(badgeColor)
+        if (isBandit && !(recalculating || imminent)) {
+            host.actionBadgeDrawable.setStroke(host.dp(1f).coerceAtLeast(1), banditGold)
+            host.actionView.setTextColor(banditGold)
+        } else {
+            host.actionBadgeDrawable.setStroke(0, Color.TRANSPARENT)
+            host.actionView.setTextColor(Color.WHITE)
+        }
         host.etaBadgeDrawable.setColor(
-            if (isNight) Color.argb(215, 18, 32, 50) else Color.rgb(226, 238, 235)
+            when {
+                isBandit -> Color.argb(230, 20, 20, 23)
+                isNight -> Color.argb(215, 18, 32, 50)
+                else -> Color.rgb(226, 238, 235)
+            }
         )
         host.etaBadgeDrawable.setStroke(
             host.dp(1f).coerceAtLeast(1),
-            if (isNight) Color.argb(120, 110, 231, 183) else Color.argb(120, 4, 120, 87)
+            when {
+                isBandit -> Color.argb(175, 212, 175, 55)
+                isNight -> Color.argb(120, 110, 231, 183)
+                else -> Color.argb(120, 4, 120, 87)
+            }
         )
         host.etaDividerView.setBackgroundColor(
-            if (isNight) Color.argb(85, 148, 163, 184) else Color.argb(95, 100, 116, 139)
+            when {
+                isBandit -> Color.argb(120, 212, 175, 55)
+                isNight -> Color.argb(85, 148, 163, 184)
+                else -> Color.argb(95, 100, 116, 139)
+            }
         )
-        host.etaView.setTextColor(if (isNight) Color.rgb(110, 231, 183) else Color.rgb(4, 120, 87))
+        host.etaView.setTextColor(
+            when {
+                isBandit -> banditGold
+                isNight -> Color.rgb(110, 231, 183)
+                else -> Color.rgb(4, 120, 87)
+            }
+        )
         host.etaRemainingDistanceView.setTextColor(
-            if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85)
+            when {
+                isBandit -> Color.rgb(229, 216, 176)
+                isNight -> Color.rgb(203, 213, 225)
+                else -> Color.rgb(51, 65, 85)
+            }
         )
 
         host.distanceView.setTextColor(
             when {
-                imminent && isNight -> TurnManeuverHudView.CLOSE_APPROACH_AMBER_ARGB
-                imminent && !isNight -> Color.rgb(180, 83, 9)
+                imminent && effectiveNight -> TurnManeuverHudView.CLOSE_APPROACH_AMBER_ARGB
+                imminent && !effectiveNight -> Color.rgb(180, 83, 9)
+                isBandit -> banditGold
                 isNight -> Color.WHITE
                 else -> Color.rgb(15, 23, 42)
             }
         )
-        host.roadView.setTextColor(if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85))
-        host.currentRoadNameView.setTextColor(if (isNight) Color.WHITE else Color.rgb(15, 23, 42))
+        host.roadView.setTextColor(
+            when {
+                isBandit -> Color.rgb(229, 216, 176)
+                isNight -> Color.rgb(203, 213, 225)
+                else -> Color.rgb(51, 65, 85)
+            }
+        )
+        host.currentRoadNameView.setTextColor(if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42))
         host.nowTravelingView.setTextColor(
-            if (isNight) Color.rgb(125, 211, 252) else Color.rgb(3, 105, 161)
+            when {
+                isBandit -> banditGold
+                isNight -> Color.rgb(125, 211, 252)
+                else -> Color.rgb(3, 105, 161)
+            }
         )
 
         // Free-Drive Status Card colors
-        host.freeDriveStreetView.setTextColor(if (isNight) Color.WHITE else Color.rgb(15, 23, 42))
+        host.freeDriveStreetView.setTextColor(if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42))
         host.freeDriveCityStateView.setTextColor(
-            if (isNight) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
+            when {
+                isBandit -> Color.rgb(229, 216, 176)
+                isNight -> Color.rgb(148, 163, 184)
+                else -> Color.rgb(71, 85, 105)
+            }
         )
         host.freeDriveAltitudeWeatherView.setTextColor(
-            if (isNight) Color.rgb(125, 211, 252) else Color.rgb(3, 105, 161)
+            when {
+                isBandit -> banditGold
+                isNight -> Color.rgb(125, 211, 252)
+                else -> Color.rgb(3, 105, 161)
+            }
         )
         host.freeDriveHeadingBadgeDrawable.setColor(
-            if (isNight) Color.rgb(18, 33, 54) else Color.rgb(224, 242, 254)
+            when {
+                isBandit -> Color.rgb(43, 34, 10)
+                isNight -> Color.rgb(18, 33, 54)
+                else -> Color.rgb(224, 242, 254)
+            }
         )
         host.freeDriveHeadingBadgeDrawable.setStroke(
             host.dp(1.2f).coerceAtLeast(1),
-            if (isNight) TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB else Color.rgb(2, 132, 199)
+            when {
+                isBandit -> banditGold
+                isNight -> TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB
+                else -> Color.rgb(2, 132, 199)
+            }
         )
         host.freeDriveHeadingBadgeView.setTextColor(
-            if (isNight) TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB else Color.rgb(3, 105, 161)
+            when {
+                isBandit -> banditGold
+                isNight -> TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB
+                else -> Color.rgb(3, 105, 161)
+            }
         )
 
-        if (isNight) {
+        // Tactical safety invariant: always keep END TRIP red regardless of Bandit Mode
+        if (effectiveNight) {
             host.endTripButtonDrawable.setColor(Color.argb(232, 153, 27, 27))
             host.endTripButtonDrawable.setStroke(
                 host.dp(1.4f).coerceAtLeast(1),
@@ -422,14 +498,16 @@ internal object TurnManeuverArrowRenderer {
             host.endTripButtonView.setTextColor(Color.WHITE)
         }
 
-        // Shift enlarged primary turn arrow from cyan (#00E5FF) to high-urgency amber-orange (#F59E0B)
+        // Shift enlarged primary turn arrow from cyan (#00E5FF) / gold (#D4AF37) to high-urgency amber-orange (#F59E0B)
         // inside close-approach threshold (<= 500 ft surface / <= 0.25 mi highway).
         val arrowTint = when {
             recalculating || imminent -> TurnManeuverHudView.CLOSE_APPROACH_AMBER_ARGB // #F59E0B
+            isBandit -> banditGold                                                     // #D4AF37
             else -> TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB                          // #00E5FF
         }
         val arrowBg = when {
-            recalculating || imminent -> if (isNight) Color.rgb(48, 28, 8) else Color.rgb(36, 22, 8)
+            recalculating || imminent -> if (effectiveNight) Color.rgb(48, 28, 8) else Color.rgb(36, 22, 8)
+            isBandit -> Color.rgb(20, 20, 23)
             isNight -> Color.rgb(22, 33, 52)
             else -> Color.rgb(15, 23, 42)
         }
@@ -437,7 +515,7 @@ internal object TurnManeuverArrowRenderer {
         host.directionProgressBar.updateProgress(
             progress = host.directionProgressBar.progress,
             imminent = imminent || recalculating,
-            isNight = isNight
+            isNight = effectiveNight
         )
     }
 

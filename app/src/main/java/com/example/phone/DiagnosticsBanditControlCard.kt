@@ -1,0 +1,599 @@
+package com.example.phone
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Radio
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.state.BanditModePreferences
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarAmberDim
+import com.example.ui.theme.RadarTheme
+import com.example.ui.theme.TextSecondary
+
+/**
+ * Hardcoded pool of 15 trademark-safe CB-radio / road-movie quips displayed in the
+ * top CH 19 status banner when Bandit Mode is enabled. Excluded from "Copy Full System Snapshot".
+ */
+val DIAGNOSTICS_CH19_QUIPS: List<String> = listOf(
+    "Breaker 1-9, you got your ears on? Telemetry nominal.",
+    "Eastbound and down. All sensors green.",
+    "Smokey's got his ears on. Stay sharp.",
+    "Keep the shiny side up and the greasy side down.",
+    "We got a clear ten-twenty ahead. Hammer down.",
+    "Mercy sakes alive, looks like we got us a clean corridor.",
+    "10-4 good buddy, radar sweep locked and loaded.",
+    "Watch for county mounties in the median strip.",
+    "Bear in the air reported on the far side of the loop.",
+    "Nothing but green lights and clean asphalt on Channel 19.",
+    "Plain wrapper clocked near the mile marker—ease off the throttle.",
+    "Put the pedal to the metal, all five bands scanning clean.",
+    "Front door is clear, back door is covered. Roll on.",
+    "Static's low and the antenna's tuned—10-2 loud and clear.",
+    "Long way to go and a short time to get there. Stay frosty."
+)
+
+/**
+ * Glowing amber `CH 19` badge paired with a single-line monospace tap-to-cycle quip banner
+ * rendered at the top of `DiagnosticsScreen.kt` when Bandit Mode is ON.
+ */
+@Composable
+fun DiagnosticsCh19StatusBanner(
+    quipIndex: Int,
+    onAdvanceQuip: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val safeQuips = DIAGNOSTICS_CH19_QUIPS
+    val activeQuip = safeQuips[quipIndex.mod(safeQuips.size)]
+    val tapCd = stringResource(R.string.diagnostics_bandit_quip_tap_cd)
+    val quipTextColor = if (colors.isDark) Color(0xFFFDE68A) else Color(0xFF92400E)
+
+    Surface(
+        color = if (colors.isDark) RadarAmberDim.copy(alpha = 0.32f) else RadarAmber.copy(alpha = 0.14f),
+        border = BorderStroke(colors.cardBorderWidth, if (colors.isBanditMode) colors.outline else RadarAmber.copy(alpha = 0.85f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onAdvanceQuip)
+            .semantics { contentDescription = tapCd }
+            .testTag("diagnostics_ch19_status_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            RadarAmber.copy(alpha = 0.22f),
+                            Color.Transparent
+                        )
+                    )
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                color = RadarAmber,
+                shape = RoundedCornerShape(8.dp),
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("diagnostics_ch19_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Radio,
+                        contentDescription = null,
+                        tint = Color(0xFF0F172A),
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.diagnostics_bandit_ch19_badge),
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color(0xFF0F172A),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            Text(
+                text = activeQuip,
+                fontFamily = MonoFontFamily,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = quipTextColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("diagnostics_ch19_quip_text")
+            )
+        }
+    }
+}
+
+/**
+ * Compact "Channel 19 / Bandit Mode" control card near the top of `DiagnosticsScreen.kt`
+ * (just below "Diagnostics Menu Active"). Responsive across folded (< 600dp) and unfolded (>= 600dp) panes.
+ */
+@Composable
+fun DiagnosticsChannel19BanditCard(
+    banditPreferences: BanditModePreferences,
+    onToggleBanditMode: (Boolean) -> Unit,
+    onToggleBanditCarAvatar: (Boolean) -> Unit,
+    onToggleBanditAlertFlashes: (Boolean) -> Unit,
+    onToggleBanditVoicePrompts: (Boolean) -> Unit,
+    onToggleBanditRogerBeep: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    onTestCbAudio: (() -> Unit)? = {},
+    isTestCbAudioEnabled: Boolean = banditPreferences.banditModeEnabled &&
+        banditPreferences.banditVoicePromptsEnabled
+) {
+    val colors = RadarTheme.colors
+    val isMasterOn = banditPreferences.banditModeEnabled
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            width = if (isMasterOn) 2.5.dp else 1.dp,
+            color = if (isMasterOn) colors.outline else ElectricCyan.copy(alpha = 0.45f)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_bandit_mode_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Card Header Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Radio,
+                        contentDescription = null,
+                        tint = if (isMasterOn) RadarAmber else ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.diagnostics_bandit_card_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isMasterOn) RadarAmber else ElectricCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    color = if (isMasterOn) RadarAmber else colors.cardElevated,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.testTag("diagnostics_bandit_mode_status_chip")
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (isMasterOn) {
+                                R.string.diagnostics_bandit_badge_on
+                            } else {
+                                R.string.diagnostics_bandit_badge_off
+                            }
+                        ),
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isMasterOn) Color(0xFF0F172A) else secondaryTextColor,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            // Master Switch Row: Bandit Mode (OFF by default)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .toggleable(
+                        value = isMasterOn,
+                        role = Role.Switch,
+                        onValueChange = onToggleBanditMode
+                    )
+                    .padding(vertical = 4.dp)
+                    .testTag("diagnostics_bandit_mode_toggle"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.diagnostics_bandit_master_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = primaryTextColor
+                    )
+                    Text(
+                        text = stringResource(
+                            if (isMasterOn) {
+                                R.string.diagnostics_bandit_master_subtitle_on
+                            } else {
+                                R.string.diagnostics_bandit_master_subtitle_off
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isMasterOn) RadarAmber else secondaryTextColor
+                    )
+                }
+                Switch(
+                    checked = isMasterOn,
+                    onCheckedChange = null,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF0F172A),
+                        checkedTrackColor = RadarAmber,
+                        checkedBorderColor = RadarAmber
+                    ),
+                    modifier = Modifier.testTag("diagnostics_bandit_mode_switch")
+                )
+            }
+
+            // Expandable 4 Sub-Toggles + "Test CB Audio" Placeholder Button Slot when Bandit Mode is ON
+            AnimatedVisibility(
+                visible = isMasterOn,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
+
+                    val isCarAvatarOn = banditPreferences.banditCarAvatarEnabled
+                    val isVoicePromptsOn = banditPreferences.banditVoicePromptsEnabled
+
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val isWideLayout = maxWidth >= 600.dp
+                        if (isWideLayout) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    BanditSubToggleRow(
+                                        icon = Icons.Default.DirectionsCar,
+                                        title = stringResource(R.string.diagnostics_bandit_car_avatar_title),
+                                        subtitle = stringResource(R.string.diagnostics_bandit_car_avatar_subtitle),
+                                        checked = isCarAvatarOn,
+                                        enabled = true,
+                                        onCheckedChange = onToggleBanditCarAvatar,
+                                        rowTestTag = "diagnostics_bandit_car_avatar_toggle",
+                                        switchTestTag = "diagnostics_bandit_car_avatar_switch",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    BanditSubToggleRow(
+                                        icon = Icons.Default.FlashOn,
+                                        title = stringResource(R.string.diagnostics_bandit_alert_flashes_title),
+                                        subtitle = stringResource(
+                                            if (isCarAvatarOn) {
+                                                R.string.diagnostics_bandit_alert_flashes_subtitle
+                                            } else {
+                                                R.string.diagnostics_bandit_alert_flashes_disabled_subtitle
+                                            }
+                                        ),
+                                        checked = banditPreferences.banditAlertFlashesEnabled,
+                                        enabled = isCarAvatarOn,
+                                        onCheckedChange = onToggleBanditAlertFlashes,
+                                        rowTestTag = "diagnostics_bandit_alert_flashes_toggle",
+                                        switchTestTag = "diagnostics_bandit_alert_flashes_switch",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    BanditSubToggleRow(
+                                        icon = Icons.Default.RecordVoiceOver,
+                                        title = stringResource(R.string.diagnostics_bandit_voice_prompts_title),
+                                        subtitle = stringResource(R.string.diagnostics_bandit_voice_prompts_subtitle),
+                                        checked = isVoicePromptsOn,
+                                        enabled = true,
+                                        onCheckedChange = onToggleBanditVoicePrompts,
+                                        rowTestTag = "diagnostics_bandit_voice_prompts_toggle",
+                                        switchTestTag = "diagnostics_bandit_voice_prompts_switch",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    BanditSubToggleRow(
+                                        icon = Icons.Default.GraphicEq,
+                                        title = stringResource(R.string.diagnostics_bandit_roger_beep_title),
+                                        subtitle = stringResource(
+                                            if (isVoicePromptsOn) {
+                                                R.string.diagnostics_bandit_roger_beep_subtitle
+                                            } else {
+                                                R.string.diagnostics_bandit_roger_beep_disabled_subtitle
+                                            }
+                                        ),
+                                        checked = banditPreferences.banditRogerBeepEnabled,
+                                        enabled = isVoicePromptsOn,
+                                        onCheckedChange = onToggleBanditRogerBeep,
+                                        rowTestTag = "diagnostics_bandit_roger_beep_toggle",
+                                        switchTestTag = "diagnostics_bandit_roger_beep_switch",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                BanditSubToggleRow(
+                                    icon = Icons.Default.DirectionsCar,
+                                    title = stringResource(R.string.diagnostics_bandit_car_avatar_title),
+                                    subtitle = stringResource(R.string.diagnostics_bandit_car_avatar_subtitle),
+                                    checked = isCarAvatarOn,
+                                    enabled = true,
+                                    onCheckedChange = onToggleBanditCarAvatar,
+                                    rowTestTag = "diagnostics_bandit_car_avatar_toggle",
+                                    switchTestTag = "diagnostics_bandit_car_avatar_switch"
+                                )
+                                BanditSubToggleRow(
+                                    icon = Icons.Default.FlashOn,
+                                    title = stringResource(R.string.diagnostics_bandit_alert_flashes_title),
+                                    subtitle = stringResource(
+                                        if (isCarAvatarOn) {
+                                            R.string.diagnostics_bandit_alert_flashes_subtitle
+                                        } else {
+                                            R.string.diagnostics_bandit_alert_flashes_disabled_subtitle
+                                        }
+                                    ),
+                                    checked = banditPreferences.banditAlertFlashesEnabled,
+                                    enabled = isCarAvatarOn,
+                                    onCheckedChange = onToggleBanditAlertFlashes,
+                                    rowTestTag = "diagnostics_bandit_alert_flashes_toggle",
+                                    switchTestTag = "diagnostics_bandit_alert_flashes_switch"
+                                )
+                                BanditSubToggleRow(
+                                    icon = Icons.Default.RecordVoiceOver,
+                                    title = stringResource(R.string.diagnostics_bandit_voice_prompts_title),
+                                    subtitle = stringResource(R.string.diagnostics_bandit_voice_prompts_subtitle),
+                                    checked = isVoicePromptsOn,
+                                    enabled = true,
+                                    onCheckedChange = onToggleBanditVoicePrompts,
+                                    rowTestTag = "diagnostics_bandit_voice_prompts_toggle",
+                                    switchTestTag = "diagnostics_bandit_voice_prompts_switch"
+                                )
+                                BanditSubToggleRow(
+                                    icon = Icons.Default.GraphicEq,
+                                    title = stringResource(R.string.diagnostics_bandit_roger_beep_title),
+                                    subtitle = stringResource(
+                                        if (isVoicePromptsOn) {
+                                            R.string.diagnostics_bandit_roger_beep_subtitle
+                                        } else {
+                                            R.string.diagnostics_bandit_roger_beep_disabled_subtitle
+                                        }
+                                    ),
+                                    checked = banditPreferences.banditRogerBeepEnabled,
+                                    enabled = isVoicePromptsOn,
+                                    onCheckedChange = onToggleBanditRogerBeep,
+                                    rowTestTag = "diagnostics_bandit_roger_beep_toggle",
+                                    switchTestTag = "diagnostics_bandit_roger_beep_switch"
+                                )
+                            }
+                        }
+                    }
+
+                    // Live "Test CB Audio" button (plays sample CB roger beep + Channel 19 callout)
+                    val buttonEnabled = isTestCbAudioEnabled && onTestCbAudio != null
+                    OutlinedButton(
+                        onClick = { onTestCbAudio?.invoke() },
+                        enabled = buttonEnabled,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (buttonEnabled) RadarAmber.copy(alpha = 0.75f) else colors.outline.copy(alpha = 0.35f)
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_bandit_test_cb_audio_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = if (buttonEnabled) RadarAmber else secondaryTextColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.diagnostics_bandit_test_cb_audio_button),
+                            color = if (buttonEnabled) RadarAmber else secondaryTextColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BanditSubToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    rowTestTag: String,
+    switchTestTag: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+
+    Surface(
+        color = colors.cardElevated.copy(alpha = if (enabled) 0.7f else 0.35f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (enabled && checked) RadarAmber.copy(alpha = 0.55f) else colors.outline.copy(alpha = 0.5f)
+        ),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.5f)
+            .clip(RoundedCornerShape(12.dp))
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .testTag(rowTestTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (enabled && checked) RadarAmber else secondaryTextColor,
+                    modifier = Modifier.size(17.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = primaryTextColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        color = secondaryTextColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Box(
+                contentAlignment = Alignment.Center
+            ) {
+                Switch(
+                    checked = checked,
+                    onCheckedChange = null,
+                    enabled = enabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF0F172A),
+                        checkedTrackColor = RadarAmber,
+                        checkedBorderColor = RadarAmber
+                    ),
+                    modifier = Modifier.testTag(switchTestTag)
+                )
+            }
+        }
+    }
+}

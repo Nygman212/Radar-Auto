@@ -8,6 +8,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
+import com.example.theme.ThemeFontFamily
+
 val DisplayFontFamily = FontFamily(
     Font(R.font.space_grotesk, FontWeight.Normal),
     Font(R.font.space_grotesk, FontWeight.SemiBold),
@@ -25,6 +27,36 @@ val MonoFontFamily = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Medium),
     Font(R.font.jetbrains_mono, FontWeight.Bold)
 )
+
+fun fontFamilyFor(themeFont: ThemeFontFamily): FontFamily = when (themeFont) {
+    ThemeFontFamily.INTER -> BodyFontFamily
+    ThemeFontFamily.SPACE_GROTESK -> DisplayFontFamily
+    ThemeFontFamily.JETBRAINS_MONO -> MonoFontFamily
+}
+
+fun buildCockpitTypography(
+    headerFont: ThemeFontFamily,
+    telemetryFont: ThemeFontFamily
+): Typography {
+    if (headerFont == ThemeFontFamily.SPACE_GROTESK &&
+        telemetryFont == ThemeFontFamily.JETBRAINS_MONO
+    ) {
+        return RadarHudTypography
+    }
+    val headerFamily = fontFamilyFor(headerFont)
+    val telemetryFamily = fontFamilyFor(telemetryFont)
+    return RadarHudTypography.copy(
+        displayLarge = RadarHudTypography.displayLarge.copy(fontFamily = headerFamily),
+        displayMedium = RadarHudTypography.displayMedium.copy(fontFamily = headerFamily),
+        displaySmall = RadarHudTypography.displaySmall.copy(fontFamily = headerFamily),
+        headlineLarge = RadarHudTypography.headlineLarge.copy(fontFamily = headerFamily),
+        headlineMedium = RadarHudTypography.headlineMedium.copy(fontFamily = headerFamily),
+        headlineSmall = RadarHudTypography.headlineSmall.copy(fontFamily = headerFamily),
+        titleLarge = RadarHudTypography.titleLarge.copy(fontFamily = headerFamily),
+        labelMedium = RadarHudTypography.labelMedium.copy(fontFamily = telemetryFamily),
+        labelSmall = RadarHudTypography.labelSmall.copy(fontFamily = telemetryFamily)
+    )
+}
 
 val RadarHudTypography = Typography(
     displayLarge = TextStyle(

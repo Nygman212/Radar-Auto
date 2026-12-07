@@ -19,6 +19,8 @@ import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Overlay
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Compact, high-contrast upright pill badge [Overlay] anchored directly at the center of each
@@ -102,7 +104,14 @@ class ZoneLabelBadgeOverlay(
 
     private val screenPt = Point()
     private val avatarScreenPt = Point()
-    private val occupiedRects = ArrayList<RectF>(MAX_ONSCREEN_BADGES + 4)
+    private val scratchGeoPoint = GeoPoint(0.0, 0.0)
+    private val occupiedRectPool = Array(MAX_ONSCREEN_BADGES + 4) { RectF() }
+    private var occupiedCount: Int = 0
+    private val scratchPillBounds = RectF()
+    private val scratchCheckRect = RectF()
+    private val scratchDrawRect = RectF()
+    private val scratchCandidatePhysYs = FloatArray(2)
+    private val scratchFontMetrics = Paint.FontMetrics()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(232, 10, 16, 28)
@@ -162,7 +171,8 @@ class ZoneLabelBadgeOverlay(
 
     fun currentVerticalAnchorOffsetDp(): Float = verticalAnchorOffsetDp
 
-    internal fun lastDrawnBadgeBounds(): List<RectF> = occupiedRects.map { RectF(it) }
+    internal fun lastDrawnBadgeBounds(): List<RectF> =
+        List(occupiedCount) { idx -> RectF(occupiedRectPool[idx]) }
 
     /**
      * Updates the live vehicle location/heading/route context so zone pills:
@@ -187,12 +197,22 @@ class ZoneLabelBadgeOverlay(
         if (snapshot.isEmpty()) return
 
         val projection = mapView.projection ?: return
-        val counterRotation = -mapView.mapOrientation + ICON_ROTATE_DEG
+        val mapOrientationDeg = mapView.mapOrientation
+        val counterRotation = -mapOrientationDeg + ICON_ROTATE_DEG
         val viewW = mapView.width.toFloat()
         val viewH = mapView.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
+
+        val isRotated = abs(mapOrientationDeg) > 0.05f
+        val centerX = viewW * 0.5f
+        val centerY = viewH * 0.5f
+        val orientRad = Math.toRadians(mapOrientationDeg.toDouble())
+        val cosOrient = if (isRotated) cos(orientRad).toFloat() else 1f
+        val sinOrient = if (isRotated) sin(orientRad).toFloat() else 0f
+
         val margin = 20f * density
         val collisionPad = 4f * density
+        val verticalAnchorOffsetPx = verticalAnchorOffsetDp * density
         val hudExclusions = exclusionRects
         val carPt = vehicleAvatarPoint
         val carHeading = vehicleHeadingDeg
@@ -202,14 +222,29 @@ class ZoneLabelBadgeOverlay(
             carPt.lat.isFinite() &&
             carPt.lng.isFinite() &&
             avatarRadiusPx > 0f
+        var avatarPhysX = 0f
+        var avatarPhysY = 0f
         if (hasAvatarExclusion && carPt != null) {
-            projection.toPixels(GeoPoint(carPt.lat, carPt.lng), avatarScreenPt)
+            scratchGeoPoint.setCoords(carPt.lat, carPt.lng)
+            projection.toPixels(scratchGeoPoint, avatarScreenPt)
+            val aux = avatarScreenPt.x.toFloat()
+            val auy = avatarScreenPt.y.toFloat()
+            if (isRotated) {
+                val dx = aux - centerX
+                val dy = auy - centerY
+                avatarPhysX = centerX + dx * cosOrient - dy * sinOrient
+                avatarPhysY = centerY + dx * sinOrient + dy * cosOrient
+            } else {
+                avatarPhysX = aux
+                avatarPhysY = auy
+            }
         }
 
-        occupiedRects.clear()
+        occupiedCount = 0
         var drawn = 0
 
-        for (badge in snapshot) {
+        for (bIdx in 0 until snapshot.size) {
+            val badge = snapshot[bIdx]
             if (drawn >= MAX_ONSCREEN_BADGES) break
             if (!badge.lat.isFinite() || !badge.lng.isFinite()) continue
             if (badge.autoDismissWhenPassed &&
@@ -224,10 +259,27 @@ class ZoneLabelBadgeOverlay(
             ) {
                 continue
             }
-            projection.toPixels(GeoPoint(badge.lat, badge.lng), screenPt)
-            val cx = screenPt.x.toFloat()
-            val baseCy = screenPt.y.toFloat() + (verticalAnchorOffsetDp * density)
-            if (cx < -margin || cx > viewW + margin || baseCy < -margin || baseCy > viewH + margin) {
+            scratchGeoPoint.setCoords(badge.lat, badge.lng)
+            projection.toPixels(scratchGeoPoint, screenPt)
+            val ux = screenPt.x.toFloat()
+            val uy = screenPt.y.toFloat()
+
+            // Transform unrotated canvas projection into physical screen space around the map center
+            // so HUD card exclusion rects, viewport clipping, and pill collisions match Heading-Up rendering.
+            val physX: Float
+            val physY: Float
+            if (isRotated) {
+                val dx = ux - centerX
+                val dy = uy - centerY
+                physX = centerX + dx * cosOrient - dy * sinOrient
+                physY = centerY + dx * sinOrient + dy * cosOrient
+            } else {
+                physX = ux
+                physY = uy
+            }
+
+            val basePhysY = physY + verticalAnchorOffsetPx
+            if (physX < -margin || physX > viewW + margin || basePhysY < -margin || basePhysY > viewH + margin) {
                 continue
             }
 
@@ -241,61 +293,69 @@ class ZoneLabelBadgeOverlay(
             val halfH = pillH * 0.5f
 
             // Try primary position cleanly below count circle; if co-located with another pill
-            // (e.g. MRCD + LOCKOUT at same cluster), step down one row so both stay legible.
-            val candidateYs = floatArrayOf(baseCy, baseCy + pillH + collisionPad)
-            var resolvedCy: Float? = null
-            var resolvedCheckRect: RectF? = null
-            for (candY in candidateYs) {
-                val pillBounds = RectF(
-                    cx - halfW,
-                    candY - halfH,
-                    cx + halfW,
-                    candY + halfH
+            // (e.g. MRCD + LOCKOUT at same cluster), step down one row in physical screen space.
+            scratchCandidatePhysYs[0] = basePhysY
+            scratchCandidatePhysYs[1] = basePhysY + pillH + collisionPad
+            var resolvedPhysY = Float.NaN
+            for (candIdx in 0 until 2) {
+                val candPhysY = scratchCandidatePhysYs[candIdx]
+                scratchPillBounds.set(
+                    physX - halfW,
+                    candPhysY - halfH,
+                    physX + halfW,
+                    candPhysY + halfH
                 )
-                if (overlapsAnyRect(hudExclusions, pillBounds)) continue
+                if (overlapsAnyRect(hudExclusions, scratchPillBounds)) continue
                 if (hasAvatarExclusion && TomTomVectorLabelOverlay.rectIntersectsCircle(
-                        rect = pillBounds,
-                        cx = avatarScreenPt.x.toFloat(),
-                        cy = avatarScreenPt.y.toFloat(),
+                        rect = scratchPillBounds,
+                        cx = avatarPhysX,
+                        cy = avatarPhysY,
                         radiusPx = avatarRadiusPx
                     )
                 ) {
                     continue
                 }
-                val checkRect = RectF(
-                    cx - halfW - collisionPad,
-                    candY - halfH - collisionPad,
-                    cx + halfW + collisionPad,
-                    candY + halfH + collisionPad
+                scratchCheckRect.set(
+                    physX - halfW - collisionPad,
+                    candPhysY - halfH - collisionPad,
+                    physX + halfW + collisionPad,
+                    candPhysY + halfH + collisionPad
                 )
-                if (overlapsAny(checkRect)) continue
-                resolvedCy = candY
-                resolvedCheckRect = checkRect
+                if (overlapsAnyOccupied(scratchCheckRect)) continue
+                resolvedPhysY = candPhysY
                 break
             }
-            val cy = resolvedCy ?: continue
-            occupiedRects.add(resolvedCheckRect ?: continue)
+            if (resolvedPhysY.isNaN()) continue
+            if (occupiedCount < occupiedRectPool.size) {
+                occupiedRectPool[occupiedCount++].set(scratchCheckRect)
+            }
+
+            // Map physical vertical offset back into unrotated canvas coordinates so the pill
+            // lands at (physX, resolvedPhysY) after OSMDroid's mapOrientation canvas rotation.
+            val dyPhys = resolvedPhysY - physY
+            val drawX = if (isRotated) ux + dyPhys * sinOrient else ux
+            val drawY = if (isRotated) uy + dyPhys * cosOrient else uy + dyPhys
 
             canvas.save()
-            canvas.translate(cx, cy)
+            canvas.translate(drawX, drawY)
             if (abs(counterRotationDeg(counterRotation)) > 0.05f) {
                 canvas.rotate(counterRotation)
             }
 
-            val pillRect = RectF(-halfW, -halfH, halfW, halfH)
+            scratchDrawRect.set(-halfW, -halfH, halfW, halfH)
             val cornerRadius = halfH
-            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
+            canvas.drawRoundRect(scratchDrawRect, cornerRadius, cornerRadius, bgPaint)
 
             borderPaint.color = badge.style.strokeArgb
-            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, borderPaint)
+            canvas.drawRoundRect(scratchDrawRect, cornerRadius, cornerRadius, borderPaint)
 
             dotPaint.color = badge.style.dotArgb
             val dotCx = -halfW + padH + dotRadius
             canvas.drawCircle(dotCx, 0f, dotRadius, dotPaint)
 
             textPaint.color = badge.style.textArgb
-            val fm = textPaint.fontMetrics
-            val baselineY = -(fm.ascent + fm.descent) * 0.5f
+            textPaint.getFontMetrics(scratchFontMetrics)
+            val baselineY = -(scratchFontMetrics.ascent + scratchFontMetrics.descent) * 0.5f
             val textX = dotCx + dotRadius + dotGap
             canvas.drawText(badge.label, textX, baselineY, textPaint)
 
@@ -306,9 +366,9 @@ class ZoneLabelBadgeOverlay(
 
     private fun counterRotationDeg(deg: Float): Float = deg
 
-    private fun overlapsAny(rect: RectF): Boolean {
-        for (i in occupiedRects.indices) {
-            if (RectF.intersects(occupiedRects[i], rect)) return true
+    private fun overlapsAnyOccupied(rect: RectF): Boolean {
+        for (i in 0 until occupiedCount) {
+            if (RectF.intersects(occupiedRectPool[i], rect)) return true
         }
         return false
     }

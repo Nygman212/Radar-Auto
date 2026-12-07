@@ -14,6 +14,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.UpcomingHotspotAlert
+import com.example.state.sanitizeFrequencyGhzForBand
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -251,7 +252,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             applyDensityStyling()
         }
         val c = alert.cluster
-        val freqPart = c.dominantFrequencyGhz?.let { String.format(Locale.US, " %.1f", it) }.orEmpty()
+        val validFreqGhz = sanitizeFrequencyGhzForBand(c.dominantBand, c.dominantFrequencyGhz)
+        val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.1f GHz", it) }.orEmpty()
         val roadPart = c.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
         val subtitle = "${c.dominantBand.displayName}$freqPart (${c.encounterCount} prior)$roadPart"
         val feetText = formatFeetCountdown(alert.distanceFeet)

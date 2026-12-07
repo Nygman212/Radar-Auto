@@ -143,7 +143,8 @@ internal fun RecordOwnerVehicleAvatar(
             headlightsOn = false,
             appearance = appearance,
             convertibleTopDown = topDown,
-            normalizePadding = true
+            normalizePadding = true,
+            compactMode = true
         ).asImageBitmap()
     }
     Image(
@@ -193,7 +194,10 @@ internal fun LivePerformanceBannerCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.2.dp, statusAccent.copy(alpha = 0.7f)),
+        border = BorderStroke(
+            width = if (colors.isBanditMode) colors.cardBorderWidth else 1.2.dp,
+            color = if (colors.isBanditMode && !perf.isLaunchArmed) colors.outline else statusAccent.copy(alpha = 0.7f)
+        ),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -214,7 +218,7 @@ internal fun LivePerformanceBannerCard(
                     Text(
                         text = "LIVE SPEED",
                         style = MaterialTheme.typography.labelSmall,
-                        color = colors.textSecondary
+                        color = if (colors.isBanditMode) colors.headerText else colors.textSecondary
                     )
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
@@ -293,7 +297,10 @@ internal fun AllTimeRecordsHeroCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+        border = BorderStroke(
+            width = colors.cardBorderWidth,
+            color = if (colors.isBanditMode) colors.outline else colors.accent.copy(alpha = 0.45f)
+        ),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -316,7 +323,7 @@ internal fun AllTimeRecordsHeroCard(
                 Text(
                     text = stringResource(R.string.perf_all_time_records),
                     style = MaterialTheme.typography.titleMedium,
-                    color = colors.textPrimary
+                    color = colors.headerText
                 )
             }
 
@@ -473,7 +480,7 @@ internal fun TripBestCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.outline),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -501,7 +508,7 @@ internal fun TripBestCard(
                     Text(
                         text = stringResource(R.string.perf_trip_bests),
                         style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary
+                        color = colors.headerText
                     )
                 }
                 SolidStatusBadge(
@@ -635,7 +642,7 @@ internal fun BenchmarkCategoryCard(
     val colors = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.outline),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -658,7 +665,7 @@ internal fun BenchmarkCategoryCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    color = colors.textPrimary
+                    color = colors.headerText
                 )
             }
 
@@ -1081,7 +1088,7 @@ internal fun CollapsibleRecentRunsCard(
     val colors = RadarTheme.colors
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(1.dp, colors.outline),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -1112,7 +1119,7 @@ internal fun CollapsibleRecentRunsCard(
                     Text(
                         text = stringResource(R.string.perf_recent_runs),
                         style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary,
+                        color = colors.headerText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
