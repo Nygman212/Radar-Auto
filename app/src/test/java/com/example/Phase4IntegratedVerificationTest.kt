@@ -92,8 +92,8 @@ class Phase4IntegratedVerificationTest {
         assertEquals(firstId, afterDown[0].id)
         assertEquals(secondId, afterDown[1].id)
 
-        // Per-vehicle Map Icon Scale options: 1.0x / 1.25x / 1.5x (Mach-E defaults to 1.5x, Flex to 1.0x)
-        assertEquals(listOf(1.0f, 1.25f, 1.5f), VehicleProfile.MAP_ICON_SCALE_OPTIONS)
+        // Per-vehicle Map Icon Scale options: 1.0x - 2.5x (Mach-E defaults to 1.5x, Flex to 1.0x)
+        assertEquals(listOf(1.0f, 1.25f, 1.5f, 2.0f, 2.5f), VehicleProfile.MAP_ICON_SCALE_OPTIONS)
         assertEquals(1.5f, VehicleProfile.presetMachE().effectiveMapIconScale(), 0.001f)
         assertEquals(1.0f, VehicleProfile.presetFordFlex().effectiveMapIconScale(), 0.001f)
         assertEquals(1.25f, VehicleProfile.presetFordFlex().copy(mapIconScale = 1.25f).effectiveMapIconScale(), 0.001f)
@@ -492,9 +492,13 @@ class Phase4IntegratedVerificationTest {
         // ~100 m gap between seg1 end and seg2 start (~0.0009 deg latitude)
         val seg1 = RenderedBreadcrumbSegment(40.7500, -73.9800, 40.7505, -73.9800, tripCount = 1, lastRecordedAtMs = 1_000L)
         val seg2 = RenderedBreadcrumbSegment(40.7514, -73.9800, 40.7520, -73.9800, tripCount = 1, lastRecordedAtMs = 2_000L)
-        val chains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(seg1, seg2))
-        assertEquals("100 m gap must bridge into a single continuous breadcrumb chain", 1, chains.size)
-        assertTrue(chains.single().points.size >= 4)
+        val activeChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(seg1, seg2), activeSessionCutoffMs = 0L)
+        assertEquals("100 m gap must bridge into a single continuous breadcrumb chain", 1, activeChains.size)
+        assertTrue(activeChains.single().points.size >= 4)
+
+        val archivedChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(seg1, seg2))
+        assertEquals("Archived collinear chain still bridges 100 m gap into 1 simplified chain", 1, archivedChains.size)
+        assertTrue(archivedChains.single().points.size >= 2)
 
         // Live tail anchors directly to interpolated avatar coordinate within 150 m
         val liveAvatar = LatLngPoint(40.7526, -73.9800) // ~66 m ahead of seg2 end

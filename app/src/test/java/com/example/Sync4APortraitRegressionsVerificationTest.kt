@@ -109,7 +109,7 @@ class Sync4APortraitRegressionsVerificationTest {
         stack.setCompactLowDpiMode(false)
         stack.applyViewportConstraints(sync4aMetrics, measuredBottomControlsHeightPx = 72)
         assertEquals(sync4aMetrics.topLeftTurnColumnMaxWidthPx, stack.maxConstrainedWidthPx)
-        assertEquals(4, stack.childCount)
+        assertEquals(5, stack.childCount)
         assertEquals(6f, TopLeftCascadingTurnStackView.STACK_GAP_STANDARD_DP, 0.001f)
         assertEquals(4f, TopLeftCascadingTurnStackView.STACK_GAP_COMPACT_DP, 0.001f)
 

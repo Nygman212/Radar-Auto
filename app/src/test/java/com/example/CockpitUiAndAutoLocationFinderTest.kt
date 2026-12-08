@@ -161,21 +161,23 @@ class CockpitUiAndAutoLocationFinderTest {
         assertTrue("RadarNavScreen.kt must exist", navScreenSource.exists())
         val content = navScreenSource.readText()
 
-        // Extract onGetTemplate() body and confirm zero vestigial ic_settings_gear reference
+        // Extract standard !playCompliant onGetTemplate() branch and confirm zero vestigial ic_settings_gear reference
         val templateStart = content.indexOf("override fun onGetTemplate(): Template")
         assertTrue("onGetTemplate must be present", templateStart > 0)
-        val templateBody = content.substring(templateStart)
+        val playCompliantStart = content.indexOf("// ── Play-Compliant AA Layout Mode", startIndex = templateStart)
+        assertTrue("Play-Compliant AA branch must be present", playCompliantStart > templateStart)
+        val standardTemplateBody = content.substring(templateStart, playCompliantStart)
         assertFalse(
-            "NavigationTemplate ActionStrip must NOT contain vestigial ic_settings_gear",
-            templateBody.contains("ic_settings_gear")
+            "Standard NavigationTemplate ActionStrip must NOT contain vestigial ic_settings_gear",
+            standardTemplateBody.contains("ic_settings_gear")
         )
         assertFalse(
-            "NavigationTemplate ActionStrip must NOT contain redundant top-right ic_voice_mic",
-            templateBody.contains("ic_voice_mic")
+            "Standard NavigationTemplate ActionStrip must NOT contain redundant top-right ic_voice_mic",
+            standardTemplateBody.contains("ic_voice_mic")
         )
         assertTrue(
-            "NavigationTemplate ActionStrip must expose Map Layers trigger",
-            templateBody.contains("ic_map_layers")
+            "Standard NavigationTemplate ActionStrip must expose Map Layers trigger",
+            standardTemplateBody.contains("ic_map_layers")
         )
 
         // Top HUD bezel remains locked at 8dp while upper-right ActionStrip clearance reserves 68dp

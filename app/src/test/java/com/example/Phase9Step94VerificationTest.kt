@@ -512,9 +512,9 @@ class Phase9Step94VerificationTest {
 
     @Test
     fun step93b_aiModelsGlobalPersistenceDiagnosticsPresetsAndV56ReleaseBump() {
-        // Release metadata & v56.0 invariants
-        assertEquals(56, BuildConfig.VERSION_CODE)
-        assertEquals("56.0", BuildConfig.VERSION_NAME)
+        // Release metadata & v61.9.9.3 invariants
+        assertEquals(61, BuildConfig.VERSION_CODE)
+        assertEquals("61.9.9.3", BuildConfig.VERSION_NAME)
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
 
         // Default AI model overrides

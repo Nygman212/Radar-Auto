@@ -190,7 +190,7 @@ class Phase75IntegratedVerificationTest {
             assertFalse(item.bitmap.isRecycled)
         }
 
-        // Theme switch (Night -> Day) regenerates & recycles previous batch bitmaps
+        // Theme switch (Night -> Day) regenerates a fresh batch cleanly without HWUI-unsafe manual .recycle()
         val batchDay = IntersectionThumbnailRenderer.regenerateNow(
             plan = plan,
             activeStepIndex = 0,
@@ -198,10 +198,11 @@ class Phase75IntegratedVerificationTest {
             density = 2.0f
         )
         assertNotNull(batchDay)
-        assertTrue(primaryNight.bitmap.isRecycled)
-        assertFalse(batchDay!!.primaryThumbnail!!.bitmap.isRecycled)
+        assertTrue(batchDay!! !== batchNight)
+        assertTrue(batchDay.primaryThumbnail!!.bitmap !== primaryNight.bitmap)
+        assertFalse(batchDay.primaryThumbnail!!.bitmap.isRecycled)
 
-        // Step advance recycles prior Day bitmaps
+        // Step advance replaces prior Day batch cleanly
         val prevDayBitmap = batchDay.primaryThumbnail!!.bitmap
         val batchStep1 = IntersectionThumbnailRenderer.regenerateNow(
             plan = plan,
@@ -210,11 +211,10 @@ class Phase75IntegratedVerificationTest {
             density = 2.0f
         )
         assertNotNull(batchStep1)
-        assertTrue(prevDayBitmap.isRecycled)
-        assertFalse(batchStep1!!.primaryThumbnail!!.bitmap.isRecycled)
+        assertTrue(batchStep1!!.primaryThumbnail!!.bitmap !== prevDayBitmap)
+        assertFalse(batchStep1.primaryThumbnail!!.bitmap.isRecycled)
 
-        // Route clear recycles active batch cleanly
-        val step1Bitmap = batchStep1.primaryThumbnail!!.bitmap
+        // Route clear drops active batch cleanly
         val cleared = IntersectionThumbnailRenderer.regenerateNow(
             plan = null,
             activeStepIndex = 0,
@@ -223,7 +223,6 @@ class Phase75IntegratedVerificationTest {
         )
         assertNull(cleared)
         assertNull(IntersectionThumbnailRenderer.currentBatch.value)
-        assertTrue(step1Bitmap.isRecycled)
     }
 
     @Test
@@ -558,13 +557,13 @@ class Phase75IntegratedVerificationTest {
     @Test
     fun item5_versionBump52_andCrossPhaseRegressionGuard() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(56, BuildConfig.VERSION_CODE)
-        assertEquals("56.0", BuildConfig.VERSION_NAME)
+        assertEquals(61, BuildConfig.VERSION_CODE)
+        assertEquals("61.9.9.3", BuildConfig.VERSION_NAME)
 
-        // AboutScreen & Diagnostics Full System Snapshot reflect 56.0 dynamically
+        // AboutScreen & Diagnostics Full System Snapshot reflect 61.9.9.3 dynamically
         val snapshotReport = buildDiagnosticsSystemSnapshot(context = appContext).formatFullSystemSnapshotReport()
-        assertTrue(snapshotReport.contains("56.0"))
-        assertTrue(snapshotReport.contains("Build 56"))
+        assertTrue(snapshotReport.contains("61.9.9.3"))
+        assertTrue(snapshotReport.contains("Build 61"))
 
         var stage by mutableIntStateOf(0)
         composeRule.setContent {
@@ -579,7 +578,7 @@ class Phase75IntegratedVerificationTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("v56.0 (Build 56) • Phase 6").assertIsDisplayed()
+        composeRule.onNodeWithText("v61.9.9.3 (Build 61)").assertIsDisplayed()
 
         // NavigateScreen composes cleanly
         composeRule.runOnUiThread { stage = 1 }

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.radarhud.v8k2m"
     minSdk = 26
     targetSdk = 36
-    versionCode = 60
-    versionName = "60.9.9.3a"
+    versionCode = 61
+    versionName = "61.9.9.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -69,7 +69,7 @@ android {
       isIncludeAndroidResources = true
       all {
         it.maxHeapSize = "1536m"
-        it.forkEvery = 4L
+        it.forkEvery = 1L
       }
     }
   }

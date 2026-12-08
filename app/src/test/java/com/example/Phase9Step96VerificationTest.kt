@@ -367,7 +367,7 @@ class Phase9Step96VerificationTest {
         val profileAfterTheme = RadarAppState.vehicleProfiles.value[savedGarageProfile.id]!!
         assertEquals(savedGarageProfile, profileAfterTheme)
 
-        // Precedence: ENTHUSIAST resolves custom theme; STANDARD suppresses to DEFAULT; BANDIT overrides all
+        // Precedence: ENTHUSIAST and STANDARD resolve imported .zip themes; Pit Wall falls back to DEFAULT in STANDARD; BANDIT overrides all
         val enthusiastResolved = RuntimeThemeResolver.resolve(
             driverMode = DriverMode.ENTHUSIAST,
             banditModeEnabled = false,
@@ -381,8 +381,16 @@ class Phase9Step96VerificationTest {
             banditModeEnabled = false,
             themeState = themeState
         )
-        assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, standardResolved.spec.id)
-        assertFalse(standardResolved.isCustomOrNonDefaultActive)
+        assertEquals("pilot1.track_day", standardResolved.spec.id)
+        assertTrue(standardResolved.isCustomOrNonDefaultActive)
+
+        val pitWallStandardResolved = RuntimeThemeResolver.resolve(
+            driverMode = DriverMode.STANDARD,
+            banditModeEnabled = false,
+            themeState = CockpitThemeState(activeThemeId = CockpitThemeSpec.PIT_WALL_THEME_ID)
+        )
+        assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, pitWallStandardResolved.spec.id)
+        assertFalse(pitWallStandardResolved.isCustomOrNonDefaultActive)
 
         val banditResolved = RuntimeThemeResolver.resolve(
             driverMode = DriverMode.ENTHUSIAST,

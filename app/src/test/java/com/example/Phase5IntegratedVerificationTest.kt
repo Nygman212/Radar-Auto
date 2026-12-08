@@ -138,9 +138,9 @@ class Phase5IntegratedVerificationTest {
         )
         assertTrue("800x480 @ 160dpi must classify as compact/low-DPI", sync3Metrics.isCompactLowDpi)
 
-        // Roomy SYNC 3 row -> COMPACT scaled tile
+        // Roomy SYNC 3 row with single gauge -> COMPACT scaled tile; BOTH defers to HIDDEN on compact SYNC 3
         val sync3Compact = AutoTelemetrySlotLayoutPolicy.resolvePresentation(
-            slotMode = TelemetrySlotMode.BOTH,
+            slotMode = TelemetrySlotMode.G_FORCE_ONLY,
             showOnAndroidAuto = true,
             isCompactLowDpi = true,
             availableBottomRowWidthPx = 640,
@@ -149,6 +149,16 @@ class Phase5IntegratedVerificationTest {
             density = 1.0f
         )
         assertEquals(AutoTelemetrySlotPresentation.COMPACT, sync3Compact)
+        val sync3BothCompact = AutoTelemetrySlotLayoutPolicy.resolvePresentation(
+            slotMode = TelemetrySlotMode.BOTH,
+            showOnAndroidAuto = true,
+            isCompactLowDpi = true,
+            availableBottomRowWidthPx = 640,
+            bottomLeftWidthPx = 180,
+            speedRadarWidthPx = 212,
+            density = 1.0f
+        )
+        assertEquals(AutoTelemetrySlotPresentation.HIDDEN, sync3BothCompact)
 
         // Tight SYNC 3 row -> HIDDEN so speedometer & bottom HUD bar never crowd or clip
         val sync3Tight = AutoTelemetrySlotLayoutPolicy.resolvePresentation(
@@ -352,19 +362,22 @@ class Phase5IntegratedVerificationTest {
         assertNotNull(firstDialBmp)
         assertFalse(firstDialBmp!!.isRecycled)
 
-        // Resize -> rebuilds once AND recycles previous bitmap cleanly
+        // Resize -> rebuilds once & drops reference cleanly without HWUI-unsafe manual .recycle()
         renderer.drawGForceDial(canvas, 0f, 0f, 160f, 160f, state1G, isNight = true, nowMs = 1_048L)
         assertEquals(2, renderer.gDialRebuildCount)
-        assertTrue("Previous cached bitmap must be recycled on resize", firstDialBmp.isRecycled)
+        val secondDialBmp = renderer.currentGDialBitmap()!!
+        assertTrue("Resize must allocate a fresh cached bitmap", secondDialBmp !== firstDialBmp)
+        assertFalse(secondDialBmp.isRecycled)
 
         // DPI change -> rebuilds cleanly
-        val secondDialBmp = renderer.currentGDialBitmap()!!
         renderer.updateDisplayMetrics(newDensity = 1.0f, newDensityDpi = 160)
         renderer.drawGForceDial(canvas, 0f, 0f, 160f, 160f, state1G, isNight = true, nowMs = 1_064L)
         assertEquals(3, renderer.gDialRebuildCount)
-        assertTrue("Previous cached bitmap must be recycled on DPI change", secondDialBmp.isRecycled)
+        val thirdDialBmp = renderer.currentGDialBitmap()!!
+        assertTrue("DPI change must allocate a fresh cached bitmap", thirdDialBmp !== secondDialBmp)
+        assertFalse(thirdDialBmp.isRecycled)
 
-        // Altimeter static grid cache hit + release recycling
+        // Altimeter static grid cache hit + release clearing references safely
         val altState = TelemetryGaugeState(
             slotMode = TelemetrySlotMode.BOTH,
             activeGauge = ActiveTelemetryGauge.ALTIMETER,
@@ -375,11 +388,9 @@ class Phase5IntegratedVerificationTest {
         renderer.drawAltimeterGraph(canvas, 0f, 0f, 160f, 80f, altState, useMetricUnits = false, isNight = true)
         assertEquals(1, renderer.altGridRebuildCount)
 
-        val dialBeforeRelease = renderer.currentGDialBitmap()!!
-        val altBeforeRelease = renderer.currentAltGridBitmap()!!
+        assertTrue(renderer.hasLiveGDialBitmap())
+        assertTrue(renderer.hasLiveAltGridBitmap())
         renderer.release()
-        assertTrue(dialBeforeRelease.isRecycled)
-        assertTrue(altBeforeRelease.isRecycled)
         assertFalse(renderer.hasLiveGDialBitmap())
         assertFalse(renderer.hasLiveAltGridBitmap())
         targetBitmap.recycle()
@@ -475,6 +486,7 @@ class Phase5IntegratedVerificationTest {
                 showOnAndroidAuto = true
             )
             tracker.onGpsAltitudeFix(hasAltitude = true, altitudeMeters = 250.0, hasAccuracy = true, accuracyMeters = 5.0f, nowMs = 1_000L)
+            tracker.onGravityVectorSample(gxMps2 = 0.0, gyMps2 = 0.0, gzMps2 = TelemetryGaugeTracker.STANDARD_GRAVITY_MPS2)
 
             // Simulate 2 seconds of mixed light cruising + sharp braking & cornering spike
             for (i in 0 until 20) {

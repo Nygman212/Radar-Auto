@@ -140,7 +140,7 @@ class Phase6IntegratedVerificationTest {
         composeRule.onNodeWithTag("about_expanded_right_pane").assertIsDisplayed()
         composeRule.onNodeWithTag("about_version_row").assertIsDisplayed()
         composeRule.onNodeWithTag("about_version_value", useUnmergedTree = true).assertIsDisplayed()
-        composeRule.onNodeWithText("v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • Phase 6")
+        composeRule.onNodeWithText("v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
             .assertIsDisplayed()
         composeRule.onNodeWithTag("about_attribution_row").assertIsDisplayed()
     }
@@ -602,8 +602,8 @@ class Phase6IntegratedVerificationTest {
 
         // Check package identity & version bump in BuildConfig
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(56, BuildConfig.VERSION_CODE)
-        assertEquals("56.0", BuildConfig.VERSION_NAME)
+        assertEquals(61, BuildConfig.VERSION_CODE)
+        assertEquals("61.9.9.3", BuildConfig.VERSION_NAME)
         val pkgInfo = appContext.packageManager.getPackageInfo(appContext.packageName, PackageManager.GET_META_DATA)
         assertNotNull(pkgInfo)
     }
