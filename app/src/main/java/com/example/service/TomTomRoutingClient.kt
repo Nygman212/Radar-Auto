@@ -11,33 +11,174 @@ import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RouteLaneSection
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
  * TomTom Extended Routing API v1 client providing real-time + historic traffic routing
  * (`computeTravelTimeFor=all`), traffic delay calculation (`trafficDelayInSeconds`),
- * Avoid Tolls / Avoid Highways preferences, and turn-by-turn guidance.
+ * Avoid Tolls / Avoid Highways preferences, sanitized `vehicleHeading`, anti-detour alternative
+ * ranking, and strict 12-second bounded turn-by-turn guidance requests.
  */
 object TomTomRoutingClient {
 
     private const val TAG = "TomTomRoutingClient"
     const val PROVIDER_LABEL = "TomTom Traffic"
+    const val ROUTE_REQUEST_TIMEOUT_MS: Long = 12_000L
+    const val DEFAULT_MAX_ALTERNATIVES: Int = 2
+    const val ANTI_DETOUR_MIN_DISTANCE_RATIO: Double = 1.25
+    const val ANTI_DETOUR_MAX_ETA_PENALTY_SECONDS: Int = 120
+
+    data class RouteFetchOutcome(
+        val routes: List<OpenRoutePlan>,
+        val timedOut: Boolean = false,
+        val networkError: Boolean = false
+    )
 
     private val httpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
         connectTimeoutSec = 7L,
         readTimeoutSec = 10L
-    )
+    ).newBuilder()
+        .callTimeout(ROUTE_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
+
+    /**
+     * Suspends until TomTom routing completes or the strict [timeoutMs] (`12,000 ms`) ceiling
+     * expires. Cancelling the parent coroutine or hitting [timeoutMs] immediately cancels the
+     * underlying OkHttp [Call] so cellular dead zones in garages/underpasses never wedge rerouting.
+     */
+    suspend fun fetchRoutesSuspend(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint? = null,
+        avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
+        avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
+        vehicleHeadingDeg: Int? = null,
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES,
+        timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
+    ): RouteFetchOutcome {
+        val apiKey = MapsConfig.tomTomApiKey()
+        if (apiKey == null) {
+            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Routing")
+            return RouteFetchOutcome(emptyList(), timedOut = false, networkError = true)
+        }
+        val url = buildRoutingUrl(
+            origin = origin,
+            destination = destination,
+            apiKey = apiKey,
+            waypoint = waypoint,
+            avoidTolls = avoidTolls,
+            avoidHighways = avoidHighways,
+            vehicleHeadingDeg = vehicleHeadingDeg,
+            maxAlternatives = maxAlternatives
+        )
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+
+        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1_000L)
+        val startMs = SystemClock.elapsedRealtime()
+        val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
+            suspendCancellableCoroutine<RouteFetchOutcome> { cont ->
+                val call = httpClient.newCall(req)
+                cont.invokeOnCancellation {
+                    runCatching { call.cancel() }
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!cont.isActive) return
+                        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                        val isCallTimeout = e is java.io.InterruptedIOException ||
+                            e.message?.contains("timeout", ignoreCase = true) == true
+                        RadarAppState.recordTomTomApiResult(
+                            latencyMs = elapsedMs,
+                            networkError = true,
+                            endpoint = "Routing"
+                        )
+                        Log.w(TAG, "TomTom routing request failed (timeout=$isCallTimeout)", e)
+                        cont.resume(
+                            RouteFetchOutcome(
+                                routes = emptyList(),
+                                timedOut = isCallTimeout,
+                                networkError = true
+                            )
+                        )
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                        val result = runCatching {
+                            response.use { resp ->
+                                if (!resp.isSuccessful) {
+                                    RadarAppState.recordTomTomApiResult(
+                                        httpCode = resp.code,
+                                        latencyMs = elapsedMs,
+                                        endpoint = "Routing"
+                                    )
+                                    Log.w(TAG, "TomTom routing HTTP ${resp.code}")
+                                    RouteFetchOutcome(emptyList(), timedOut = false, networkError = false)
+                                } else {
+                                    RadarAppState.recordTomTomApiResult(
+                                        httpCode = resp.code,
+                                        latencyMs = elapsedMs,
+                                        endpoint = "Routing"
+                                    )
+                                    val body = resp.body?.string().orEmpty()
+                                    val ranked = parseTomTomRoutesJson(body, destination, origin)
+                                    RouteFetchOutcome(routes = ranked, timedOut = false, networkError = false)
+                                }
+                            }
+                        }.getOrElse { err ->
+                            val isCallTimeout = err is java.io.InterruptedIOException ||
+                                err.message?.contains("timeout", ignoreCase = true) == true
+                            RadarAppState.recordTomTomApiResult(
+                                latencyMs = SystemClock.elapsedRealtime() - startMs,
+                                networkError = true,
+                                endpoint = "Routing"
+                            )
+                            Log.w(TAG, "TomTom routing response read failed", err)
+                            RouteFetchOutcome(emptyList(), timedOut = isCallTimeout, networkError = true)
+                        }
+                        if (cont.isActive) {
+                            cont.resume(result)
+                        }
+                    }
+                })
+            }
+        }
+        if (outcome != null) return outcome
+
+        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+        RadarAppState.recordTomTomApiResult(
+            latencyMs = elapsedMs,
+            networkError = true,
+            endpoint = "Routing"
+        )
+        Log.w(TAG, "TomTom routing timed out after ${effectiveTimeoutMs}ms")
+        return RouteFetchOutcome(emptyList(), timedOut = true, networkError = true)
+    }
 
     fun fetchRoutes(
         origin: LatLngPoint,
         destination: RouteDestination,
         waypoint: LatLngPoint? = null,
         avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
-        avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways
+        avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
+        vehicleHeadingDeg: Int? = null,
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
     ): List<OpenRoutePlan> {
         val apiKey = MapsConfig.tomTomApiKey()
         if (apiKey == null) {
@@ -50,7 +191,9 @@ object TomTomRoutingClient {
             apiKey = apiKey,
             waypoint = waypoint,
             avoidTolls = avoidTolls,
-            avoidHighways = avoidHighways
+            avoidHighways = avoidHighways,
+            vehicleHeadingDeg = vehicleHeadingDeg,
+            maxAlternatives = maxAlternatives
         )
 
         val req = Request.Builder()
@@ -96,7 +239,9 @@ object TomTomRoutingClient {
         apiKey: String,
         waypoint: LatLngPoint? = null,
         avoidTolls: Boolean = false,
-        avoidHighways: Boolean = false
+        avoidHighways: Boolean = false,
+        vehicleHeadingDeg: Int? = null,
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
     ): String {
         val locations = if (waypoint != null) {
             String.format(
@@ -119,7 +264,14 @@ object TomTomRoutingClient {
                 destination.lng
             )
         }
-        val alternativesParam = if (waypoint == null) "&maxAlternatives=3" else ""
+        val safeMaxAlternatives = maxAlternatives.coerceIn(0, 5)
+        val alternativesParam = if (waypoint == null && safeMaxAlternatives > 0) {
+            "&maxAlternatives=$safeMaxAlternatives"
+        } else {
+            ""
+        }
+        val normalizedHeading = vehicleHeadingDeg?.let { ((it % 360) + 360) % 360 }
+        val headingParam = if (normalizedHeading != null) "&vehicleHeading=$normalizedHeading" else ""
         val avoidList = buildList {
             if (avoidTolls) add("tollRoads")
             if (avoidHighways) add("motorways")
@@ -137,8 +289,44 @@ object TomTomRoutingClient {
             "&sectionType=tunnel" +
             "&routeType=fastest" +
             "&travelMode=car" +
+            headingParam +
             avoidParam +
             alternativesParam
+    }
+
+    /**
+     * Ranks returned TomTom routes while rejecting substantially longer detours (`>= 25%` longer
+     * distance than a shorter alternative that is within `<= 120 seconds` of the fastest ETA).
+     * Among qualifying non-detour routes, promotes the fastest ETA to index `0` while keeping all
+     * remaining alternatives available for Route Overview selection.
+     */
+    internal fun rankRoutesAntiDetour(routes: List<OpenRoutePlan>): List<OpenRoutePlan> {
+        if (routes.size <= 1) return routes
+        val byFastest = routes.sortedWith(
+            compareBy<OpenRoutePlan>({ it.totalDurationSeconds }, { it.totalDistanceMeters })
+        )
+        val fastestDurationSec = byFastest.first().totalDurationSeconds
+        val qualifyingWithinEta = byFastest.filter {
+            it.totalDurationSeconds <= fastestDurationSec + ANTI_DETOUR_MAX_ETA_PENALTY_SECONDS
+        }
+        val shortestQualifyingDist = qualifyingWithinEta
+            .filter { it.totalDistanceMeters > 0 }
+            .minOfOrNull { it.totalDistanceMeters }
+            ?: return byFastest
+
+        // A route is a longer detour if distance >= 1.25 * shortestQualifyingDist (exact: dist * 4 >= shortest * 5)
+        val nonDetourQualifying = qualifyingWithinEta.filter {
+            it.totalDistanceMeters <= 0 ||
+                it.totalDistanceMeters.toLong() * 4L < shortestQualifyingDist.toLong() * 5L
+        }
+        val primary = nonDetourQualifying.firstOrNull() ?: byFastest.first()
+        if (primary === byFastest.first()) return byFastest
+        return buildList(byFastest.size) {
+            add(primary)
+            byFastest.forEach { candidate ->
+                if (candidate !== primary) add(candidate)
+            }
+        }
     }
 
     private val EXIT_NUMBER_REGEX = Regex(
@@ -180,13 +368,14 @@ object TomTomRoutingClient {
         return runCatching {
             val root = JSONObject(rawJson)
             val routes = root.optJSONArray("routes") ?: return emptyList()
-            buildList {
+            val parsedList = buildList {
                 for (i in 0 until routes.length()) {
                     val routeObj = routes.optJSONObject(i) ?: continue
                     val parsed = parseSingleRoute(routeObj, destination, origin)
                     if (parsed != null) add(parsed)
                 }
-            }.sortedBy { it.totalDurationSeconds }
+            }
+            rankRoutesAntiDetour(parsedList)
         }.getOrDefault(emptyList())
     }
 

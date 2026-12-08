@@ -70,6 +70,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
     private var lastSelectedIndex: Int = 0
     private var lastSelectedDurationMinutes: Int? = null
     private var lastSnapshot: RouteOverviewSnapshot? = null
+    private var lastAlternatives: List<OpenRoutePlan> = emptyList()
 
     val goButtonText: String get() = goButtonView.text.toString()
     val destinationText: String get() = destinationTitleView.text.toString()
@@ -212,7 +213,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         if (isCompactLowDpiMode == enabled) return
         isCompactLowDpiMode = enabled
         applyDensityTypographyAndPadding()
-        lastSnapshot?.let { rebuildRouteChips(it, lastIsNight) }
+        lastSnapshot?.let { rebuildRouteChips(it, lastAlternatives, lastIsNight) }
         requestLayout()
     }
 
@@ -250,6 +251,7 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         precomputedSnapshot: RouteOverviewSnapshot? = null
     ) {
         lastIsNight = isNight
+        lastAlternatives = alternatives
         destinationTitleView.text = destination.name.ifBlank { destination.address.ifBlank { "Selected Destination" } }
 
         val snapshot = precomputedSnapshot
@@ -258,16 +260,19 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
         lastSelectedIndex = snapshot.selectedIndex
 
         val selectedEntry = snapshot.selectedEntry
+        val selectedPlan = alternatives.getOrNull(snapshot.selectedIndex)
+        val viaRoad = formatViaRoadLabel(selectedPlan?.routeSummary)
         lastSelectedDurationMinutes = selectedEntry?.canonicalMinutes
         summarySubtitleView.text = if (selectedEntry != null) {
             val distMiles = selectedEntry.distanceMeters.coerceAtLeast(0) / 1609.344
             val distStr = String.format(Locale.US, "%.1f mi", distMiles)
+            val viaTag = viaRoad?.let { " • via $it" }.orEmpty()
             val routeCountTag = if (snapshot.entries.size > 1) {
                 " • Route ${selectedEntry.routeNumber}/${snapshot.entries.size}"
             } else {
                 ""
             }
-            "${selectedEntry.canonicalMinutes} min • $distStr$routeCountTag"
+            "${selectedEntry.canonicalMinutes} min • $distStr$viaTag$routeCountTag"
         } else {
             "Calculating route alternatives..."
         }
@@ -279,12 +284,27 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             "Start navigation"
         }
 
-        rebuildRouteChips(snapshot, isNight)
+        rebuildRouteChips(snapshot, alternatives, isNight)
         applyTheme(isNight)
+    }
+
+    internal fun formatViaRoadLabel(routeSummary: String?): String? {
+        if (routeSummary.isNullOrBlank()) return null
+        val cleaned = routeSummary
+            .split("•")
+            .map { it.trim() }
+            .filter { segment ->
+                segment.isNotBlank() &&
+                    !segment.contains("traffic", ignoreCase = true)
+            }
+            .joinToString(" / ")
+            .trim()
+        return cleaned.takeIf { it.isNotBlank() }
     }
 
     private fun rebuildRouteChips(
         snapshot: RouteOverviewSnapshot,
+        alternatives: List<OpenRoutePlan>,
         isNight: Boolean
     ) {
         routeChipsRow.removeAllViews()
@@ -295,6 +315,9 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             return
         }
         routeChipsScrollView.visibility = View.VISIBLE
+        if (snapshot.entries.size <= 1 && routeChipsScrollView.scrollX != 0) {
+            routeChipsScrollView.scrollTo(0, 0)
+        }
 
         val buttonSizePx = dp(48f)
         val buttonGapPx = dp(if (isCompactLowDpiMode) 6f else 8f)
@@ -303,6 +326,10 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
             val idx = entry.routeIndex
             val isSelected = entry.isSelected
             val numberLabel = entry.routeNumber.toString()
+            val distMiles = entry.distanceMeters.coerceAtLeast(0) / 1609.344
+            val distStr = String.format(Locale.US, "%.1f mi", distMiles)
+            val viaRoad = formatViaRoadLabel(alternatives.getOrNull(idx)?.routeSummary)
+            val viaDesc = viaRoad?.let { " via $it" }.orEmpty()
 
             val chipBg = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -333,9 +360,9 @@ class AutoRouteOverviewOverlayView(context: Context) : LinearLayout(context) {
                 background = chipBg
                 setTextColor(if (isSelected || isNight) Color.WHITE else Color.rgb(15, 23, 42))
                 contentDescription = if (isSelected) {
-                    "Route $numberLabel selected, ${entry.canonicalMinutes} minutes"
+                    "Route $numberLabel selected, ${entry.canonicalMinutes} minutes, $distStr$viaDesc"
                 } else {
-                    "Select route $numberLabel, ${entry.mapPill.text}"
+                    "Select route $numberLabel, ${entry.mapPill.text}, $distStr$viaDesc"
                 }
                 layoutParams = LayoutParams(buttonSizePx, buttonSizePx).apply {
                     if (idx > 0) marginStart = buttonGapPx
