@@ -1072,6 +1072,7 @@ class TelemetryGaugeCanvasRenderer(
     }
 
     companion object {
+        const val POD_FOOTER_STRIP_REMOVED: Boolean = true
         const val EDGE_GLOW_MIN_G: Float = 0.15f
         const val EDGE_GLOW_MAX_G: Float = 0.80f
         const val MIN_PEAK_NUMERAL_TILE_WIDTH_DP: Float = 70f

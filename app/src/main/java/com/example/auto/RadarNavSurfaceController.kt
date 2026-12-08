@@ -294,6 +294,7 @@ internal class RadarNavSurfaceController(
     internal fun onVisibleAreaChanged(visibleArea: Rect) {
         screen.lastVisibleArea = Rect(visibleArea)
         screen.hudBinder.recomputeViewportMetrics()
+        screen.hudBinder.updateTopCornerBadges()
         screen.hudBinder.refreshAllOverlayBounds()
         ensurePersistentHeatmapLayersAttached(notifyViewportMoved = true)
         refreshVehicleMarkerHeadlights(invalidateMap = true)
@@ -302,6 +303,7 @@ internal class RadarNavSurfaceController(
     internal fun onStableAreaChanged(stableArea: Rect) {
         screen.lastStableArea = Rect(stableArea)
         screen.hudBinder.recomputeViewportMetrics()
+        screen.hudBinder.updateTopCornerBadges()
         screen.hudBinder.refreshAllOverlayBounds()
         ensurePersistentHeatmapLayersAttached(notifyViewportMoved = true)
         refreshVehicleMarkerHeadlights(invalidateMap = true)
@@ -371,8 +373,12 @@ internal class RadarNavSurfaceController(
             (screen.riskCircleBadgeView?.hitTest(x, y) == true ||
                 screen.hudBinder.hitTestViewBounds(screen.riskCircleBadgeView, x, y, padDp = 4f))
         ) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 0f)) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.compactBottomTickerText, x, y, padDp = 0f)) return false
+        if (screen.trafficStatusBoxView?.visibility == View.VISIBLE &&
+            screen.hudBinder.hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 0f)
+        ) return false
+        if (screen.compactBottomTickerText?.visibility == View.VISIBLE &&
+            screen.hudBinder.hitTestViewBounds(screen.compactBottomTickerText, x, y, padDp = 0f)
+        ) return false
         if (screen.hudBinder.hitTestViewBounds(screen.hudContainer, x, y, padDp = 0f)) return false
         if (screen.drivingSessionPanelView?.visibility == View.VISIBLE &&
             (screen.drivingSessionPanelView?.hitTestGpsLossSaveBanner(x, y) == true ||

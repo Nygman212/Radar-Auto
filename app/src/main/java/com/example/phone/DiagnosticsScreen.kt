@@ -532,8 +532,8 @@ fun DiagnosticsContent(
         // Header bar
         item(key = "diag_header") {
             val diagColors = RadarTheme.colors
-            val headerTitleColor = if (diagColors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
-            val headerSubtitleColor = if (diagColors.isDark) TextSecondary else Color(0xFF475569)
+            val headerTitleColor = diagColors.headerText
+            val headerSubtitleColor = diagColors.textSecondary
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -553,7 +553,7 @@ fun DiagnosticsContent(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
-                            tint = ElectricCyan
+                            tint = diagColors.accent
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -591,7 +591,7 @@ fun DiagnosticsContent(
                         Icon(
                             imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                             contentDescription = if (isPaused) "Resume stream" else "Pause stream",
-                            tint = if (isPaused) SignalEmerald else ElectricCyan
+                            tint = if (isPaused) SignalEmerald else diagColors.accent
                         )
                     }
                     IconButton(
@@ -656,13 +656,13 @@ fun DiagnosticsContent(
             Card(
                 colors = CardDefaults.cardColors(containerColor = colors.card),
                 border = BorderStroke(
-                    1.dp,
+                    colors.cardBorderWidth,
                     if (diagnosticsMenuActive) SignalEmerald.copy(alpha = 0.6f) else RadarAmber.copy(alpha = 0.6f)
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(colors.cardCornerRadius),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(colors.cardCornerRadius))
                     .toggleable(
                         value = diagnosticsMenuActive,
                         role = Role.Switch,
@@ -840,17 +840,18 @@ fun DiagnosticsContent(
 
         // BLE GATT Link & TX Command Probe Card
         item(key = "diag_status_card") {
+            val diagColors = RadarTheme.colors
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                colors = CardDefaults.cardColors(containerColor = diagColors.card),
                 border = BorderStroke(
-                    1.dp,
+                    diagColors.cardBorderWidth,
                     when {
                         unmappedCount > 0 -> RadarAmber.copy(alpha = 0.7f)
                         isConnected -> SignalEmerald.copy(alpha = 0.65f)
-                        else -> ElectricCyan.copy(alpha = 0.4f)
+                        else -> diagColors.outline
                     }
                 ),
-                shape = RoundedCornerShape(18.dp)
+                shape = RoundedCornerShape(diagColors.cardCornerRadius)
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -869,10 +870,9 @@ fun DiagnosticsContent(
                             Icon(
                                 imageVector = Icons.Default.Terminal,
                                 contentDescription = null,
-                                tint = ElectricCyan
+                                tint = diagColors.headerText
                             )
                             Column {
-                                val diagColors = RadarTheme.colors
                                 val statusText = when (unidenState) {
                                     is UnidenConnectionState.Connected ->
                                         "Connected: ${unidenState.deviceName} (${unidenState.deviceAddress})"
@@ -888,10 +888,10 @@ fun DiagnosticsContent(
                                 Text(
                                     text = statusText,
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = if (diagColors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+                                    color = diagColors.textPrimary
                                 )
                                 val rssiPart = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
-                                val statsMutedColor = if (diagColors.isDark) TextSecondary else Color(0xFF475569)
+                                val statsMutedColor = diagColors.textSecondary
                                 Text(
                                     text = "Captured $totalCaptured • Parsed ${telemetryStats.alertsParsed} • Buffered ${entries.size}/${BlePacketLogger.MAX_ENTRIES} (${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO)$rssiPart" +
                                         if (isPaused) " • PAUSED" else "",
@@ -903,11 +903,10 @@ fun DiagnosticsContent(
                         }
 
                         if (unmappedCount > 0) {
-                            val colors = RadarTheme.colors
                             SolidStatusBadge(
                                 text = "$unmappedCount MISSED",
-                                containerColor = colors.dangerBg,
-                                contentColor = colors.onDanger
+                                containerColor = diagColors.dangerBg,
+                                contentColor = diagColors.onDanger
                             )
                         }
                     }
@@ -1012,13 +1011,14 @@ fun DiagnosticsContent(
 
         // Intelligence & Quota Health Card
         item(key = "diag_intelligence_quota") {
+            val colors = RadarTheme.colors
             val leCount = aircraftTargets.count { it.isLikelyLawEnforcementOrbit }
             val orbitCount = aircraftTargets.count { it.orbitDetected }
             val feedName = aircraftTargets.firstOrNull()?.feedSource ?: "Standby"
             Surface(
-                color = CockpitCardElevated,
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
-                shape = RoundedCornerShape(14.dp),
+                color = colors.card,
+                border = BorderStroke(colors.cardBorderWidth, colors.outline),
+                shape = RoundedCornerShape(colors.cardCornerRadius),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("diagnostics_intelligence_card")
@@ -1030,7 +1030,7 @@ fun DiagnosticsContent(
                     Text(
                         text = "INTELLIGENCE, POLLING & QUOTA HEALTH",
                         style = MaterialTheme.typography.labelSmall,
-                        color = ElectricCyan
+                        color = colors.headerText
                     )
                     val sabreCadenceLabel = if (pollingMode.isSabrePaused || pollingMode.sabreIntervalSec <= 0) {
                         "PAUSED"
@@ -1041,14 +1041,14 @@ fun DiagnosticsContent(
                         text = "Polling: ${pollingMode.tier.label} (SABRE $sabreCadenceLabel • Air ${pollingMode.aircraftIntervalSec}s • Saved ${pollingMode.estimatedCallsSaved} calls)",
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        color = TextPrimary
+                        color = colors.textPrimary
                     )
                     if (pollingMode.lastTransitionReason.isNotBlank()) {
                         Text(
                             text = "Cadence Log: ${pollingMode.lastTransitionReason}",
                             fontFamily = MonoFontFamily,
                             fontSize = 10.5.sp,
-                            color = TextSecondary
+                            color = colors.textSecondary
                         )
                     }
                     val modePrefix = if (isConnected && !connectedShortName.isNullOrBlank()) {
@@ -1061,7 +1061,7 @@ fun DiagnosticsContent(
                             (unidenAutomation.lastBsmReason?.let { " [$it]" } ?: ""),
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        color = TextPrimary
+                        color = colors.textPrimary
                     )
                     Text(
                         text = "Risk Score: ${enforcementRisk.score}/100 (${enforcementRisk.tier.label})" +
@@ -1069,7 +1069,7 @@ fun DiagnosticsContent(
                             " • Aircraft: ${aircraftTargets.size} ($leCount LE / $orbitCount Orbit via $feedName)",
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        color = TextSecondary
+                        color = colors.textSecondary
                     )
                 }
             }
@@ -1115,10 +1115,11 @@ fun DiagnosticsContent(
                 )
             }
 
+            val exportColors = RadarTheme.colors
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
-                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = exportColors.card),
+                border = BorderStroke(exportColors.cardBorderWidth, exportColors.outline),
+                shape = RoundedCornerShape(exportColors.cardCornerRadius),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("diagnostics_session_export_card")
@@ -1135,20 +1136,20 @@ fun DiagnosticsContent(
                         Text(
                             text = stringResource(R.string.diagnostics_session_export_title),
                             style = MaterialTheme.typography.labelSmall,
-                            color = ElectricCyan
+                            color = exportColors.headerText
                         )
                         Text(
                             text = sessionExportStorageStats.formatCompactSummary(),
                             fontFamily = MonoFontFamily,
                             fontSize = 11.sp,
-                            color = if (RadarTheme.colors.isDark) TextSecondary else Color(0xFF475569),
+                            color = exportColors.textSecondary,
                             modifier = Modifier.testTag("diagnostics_session_export_fifo_readout")
                         )
                     }
                     Text(
                         text = stringResource(R.string.diagnostics_session_export_subtitle),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (RadarTheme.colors.isDark) TextSecondary else Color(0xFF475569)
+                        color = exportColors.textSecondary
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1252,16 +1253,16 @@ fun DiagnosticsContent(
         item(key = "diag_sabre_ipc_card") {
             val colors = RadarTheme.colors
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                colors = CardDefaults.cardColors(containerColor = colors.card),
                 border = BorderStroke(
-                    1.dp,
+                    colors.cardBorderWidth,
                     when {
                         !sabreIpc.lastErrorMessage.isNullOrBlank() -> LaserCrimson.copy(alpha = 0.75f)
                         sabreIpc.handshakeConfirmed -> SignalEmerald.copy(alpha = 0.65f)
-                        else -> ElectricCyan.copy(alpha = 0.45f)
+                        else -> colors.outline
                     }
                 ),
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(colors.cardCornerRadius),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("diagnostics_sabre_ipc_card")
@@ -1283,13 +1284,13 @@ fun DiagnosticsContent(
                             Icon(
                                 imageVector = Icons.Default.SyncAlt,
                                 contentDescription = null,
-                                tint = ElectricCyan
+                                tint = colors.headerText
                             )
                             Column {
                                 Text(
                                     text = "SABRE v1.2 IPC TRACE",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = ElectricCyan
+                                    color = colors.headerText
                                 )
                                 val pluginHeader = buildString {
                                     append(sabreIpc.pluginName ?: sabreIpc.pluginPackage ?: "No SABRE plugin")
@@ -1299,7 +1300,7 @@ fun DiagnosticsContent(
                                 Text(
                                     text = pluginHeader,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+                                    color = colors.textPrimary
                                 )
                             }
                         }
@@ -1334,7 +1335,7 @@ fun DiagnosticsContent(
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        color = if (colors.isDark) TextSecondary else Color(0xFF475569)
+                        color = colors.textSecondary
                     )
 
                     sabreIpc.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
@@ -1480,16 +1481,16 @@ fun DiagnosticsContent(
 
                         if (sabreTraceExpanded) {
                             Surface(
-                                color = CockpitObsidian,
-                                border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.8f)),
-                                shape = RoundedCornerShape(10.dp),
+                                color = colors.canvas,
+                                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.8f)),
+                                shape = RoundedCornerShape(colors.cardCornerRadius),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 if (sabreIpc.traceLog.isEmpty()) {
                                     Text(
                                         text = "No SABRE v1.2 TX/RX IPC events yet. Tap Test FETCH above or drive with GPS to inspect raw outgoing and incoming JSON payloads.",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = TextMuted,
+                                        color = colors.textMuted,
                                         modifier = Modifier.padding(10.dp)
                                     )
                                 } else {
@@ -1501,13 +1502,13 @@ fun DiagnosticsContent(
                                     ) {
                                         sabreIpc.traceLog.take(20).forEachIndexed { idx, trace ->
                                             val traceColor = when (trace.direction) {
-                                                RadarAppState.SabreIpcDirection.TX -> ElectricCyan
+                                                RadarAppState.SabreIpcDirection.TX -> colors.accent
                                                 RadarAppState.SabreIpcDirection.RX -> SignalEmerald
                                                 RadarAppState.SabreIpcDirection.FALLBACK -> RadarAmber
                                                 RadarAppState.SabreIpcDirection.WARN -> LaserCrimson
                                             }
                                             if (idx > 0) {
-                                                HorizontalDivider(color = CockpitDivider.copy(alpha = 0.45f))
+                                                HorizontalDivider(color = colors.divider.copy(alpha = 0.45f))
                                             }
                                             Text(
                                                 text = trace.formattedLine(),
@@ -1542,10 +1543,11 @@ fun DiagnosticsContent(
         if (bleConsoleExpanded) {
             // Uniden R8 Protocol Framing Reference Card
             item(key = "diag_protocol_spec") {
+                val colors = RadarTheme.colors
                 Surface(
-                    color = CockpitCardElevated,
-                    border = BorderStroke(1.dp, CockpitOutline),
-                    shape = RoundedCornerShape(14.dp),
+                    color = colors.cardElevated,
+                    border = BorderStroke(colors.cardBorderWidth, colors.outline),
+                    shape = RoundedCornerShape(colors.cardCornerRadius),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -1555,19 +1557,19 @@ fun DiagnosticsContent(
                         Text(
                             text = "R8 / R8w DUAL PROTOCOL SUPPORT • 5 MB / 3,000-FRAME FIFO",
                             style = MaterialTheme.typography.labelSmall,
-                            color = ElectricCyan
+                            color = colors.headerText
                         )
                         Text(
                             text = "R8w CSV (6EB675AB): <Active>,<Mute>,<Band:KA/K/X/LA>,<Dir>,<Sig>,[Freq] • POI: 15005991",
                             fontFamily = MonoFontFamily,
                             fontSize = 11.sp,
-                            color = TextPrimary
+                            color = colors.textPrimary
                         )
                         Text(
                             text = "Legacy Bin (B612/B611): AA 55 <Type> <Band: 01=X 02=K 03=Ka 04=Laser> <Sig> <Dir> <Flags>",
                             fontFamily = MonoFontFamily,
                             fontSize = 11.sp,
-                            color = TextSecondary
+                            color = colors.textSecondary
                         )
                     }
                 }
@@ -1575,6 +1577,7 @@ fun DiagnosticsContent(
 
             // Filter Chips + Export Log / Clear Log Actions + Hex Search Bar
             item(key = "diag_filters_search") {
+                val colors = RadarTheme.colors
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1665,16 +1668,27 @@ fun DiagnosticsContent(
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = colors.cardElevated,
+                                    labelColor = colors.textSecondary,
                                     selectedContainerColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
                                         RadarAmberDim
                                     } else {
-                                        ElectricCyanDim
-                                    }
-                                    ,
+                                        colors.accentContainer
+                                    },
                                     selectedLabelColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
                                         RadarAmber
                                     } else {
-                                        ElectricCyan
+                                        colors.onAccentContainer
+                                    }
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selectedFilter == filter,
+                                    borderColor = colors.outline,
+                                    selectedBorderColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
+                                        RadarAmber
+                                    } else {
+                                        colors.accent
                                     }
                                 ),
                                 modifier = Modifier
@@ -1692,8 +1706,16 @@ fun DiagnosticsContent(
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
+                                containerColor = colors.cardElevated,
+                                labelColor = colors.textSecondary,
                                 selectedContainerColor = RadarAmberDim,
                                 selectedLabelColor = RadarAmber
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = verboseRawBleEnabled,
+                                borderColor = colors.outline,
+                                selectedBorderColor = RadarAmber
                             ),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -1729,10 +1751,11 @@ fun DiagnosticsContent(
             // Raw Hex Packet List
             if (filteredEntries.isEmpty()) {
                 item(key = "diag_empty_state") {
+                    val colors = RadarTheme.colors
                     Surface(
-                        color = CockpitObsidian,
-                        border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.7f)),
-                        shape = RoundedCornerShape(16.dp),
+                        color = colors.canvas,
+                        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(colors.cardCornerRadius),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Box(
@@ -1748,7 +1771,7 @@ fun DiagnosticsContent(
                                 Icon(
                                     imageVector = Icons.Default.Terminal,
                                     contentDescription = null,
-                                    tint = TextMuted,
+                                    tint = colors.textMuted,
                                     modifier = Modifier.size(32.dp)
                                 )
                                 Text(
@@ -1759,7 +1782,7 @@ fun DiagnosticsContent(
                                             if (searchQuery.isNotBlank()) " and \"$searchQuery\"." else "."
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = TextMuted,
+                                    color = colors.textMuted,
                                     textAlign = TextAlign.Center
                                 )
                             }
@@ -1885,7 +1908,7 @@ private fun DiagnosticsHexPacketRow(
 
             if (entry.asciiPreview.isNotBlank()) {
                 Surface(
-                    color = CockpitCardElevated,
+                    color = colors.cardElevated,
                     shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -1894,7 +1917,7 @@ private fun DiagnosticsHexPacketRow(
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        color = ElectricCyan,
+                        color = colors.accent,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }

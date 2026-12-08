@@ -122,45 +122,22 @@ object AutoHudTextFit {
     ) {
         textView.maxLines = 1
         textView.ellipsize = TextUtils.TruncateAt.END
+        textView.includeFontPadding = false
         val effectiveScale = resolveEffectiveTopHudFontScale(
             topHudFontScale = topHudFontScale,
             isCompactLowDpi = isCompactLowDpi,
             playCompliantModeEnabled = playCompliantModeEnabled
         )
-        if (effectiveScale > 1.001f) {
-            val targetSp = baseSp * effectiveScale
-            val maxSp = targetSp.roundToInt().coerceAtLeast(8)
-            val minSp = (baseSp * minSpRatio).roundToInt().coerceIn(7, maxSp)
-            if (maxSp > minSp) {
-                runCatching {
-                    TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
-                        textView,
-                        minSp,
-                        maxSp,
-                        1,
-                        TypedValue.COMPLEX_UNIT_SP
-                    )
-                }.onFailure {
-                    textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
-                }
-            } else {
-                runCatching {
-                    TextViewCompat.setAutoSizeTextTypeWithDefaults(
-                        textView,
-                        TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
-                    )
-                }
-                textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
-            }
-        } else {
-            runCatching {
-                TextViewCompat.setAutoSizeTextTypeWithDefaults(
-                    textView,
-                    TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
-                )
-            }
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp)
+        val minFloorSp = (baseSp * minSpRatio).coerceAtLeast(7f)
+        val targetSp = (baseSp * effectiveScale).coerceAtLeast(minFloorSp)
+        runCatching {
+            TextViewCompat.setAutoSizeTextTypeWithDefaults(
+                textView,
+                TextViewCompat.AUTO_SIZE_TEXT_TYPE_NONE
+            )
         }
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
+        textView.requestLayout()
     }
 
     /**

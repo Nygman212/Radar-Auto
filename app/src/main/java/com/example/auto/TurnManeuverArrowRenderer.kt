@@ -172,77 +172,78 @@ internal object TurnManeuverArrowRenderer {
         val multiLaneTight = host.isMultiLaneTightPaddingActive
         if (compact) {
             if (lowDpi) {
-                val hPad = if (multiLaneTight) 5f else 6f
-                host.setPadding(host.dp(hPad), host.dp(5f), host.dp(hPad), host.dp(5f))
+                val hPad = if (multiLaneTight) 4.5f else 5.5f
+                host.setPadding(host.dp(hPad), host.dp(4f), host.dp(hPad), host.dp(4f))
             } else {
-                val hPad = if (multiLaneTight) 7f else 9f
-                host.setPadding(host.dp(hPad), host.dp(6f), host.dp(hPad), host.dp(6f))
+                val hPad = if (multiLaneTight) 6f else 7.5f
+                host.setPadding(host.dp(hPad), host.dp(4.5f), host.dp(hPad), host.dp(4.5f))
             }
             (host.arrowColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
                 host.dp(
                     when {
-                        lowDpi && multiLaneTight -> 4f
-                        lowDpi -> 5f
-                        multiLaneTight -> 5f
-                        else -> 7f
+                        lowDpi && multiLaneTight -> 3.5f
+                        lowDpi -> 4.5f
+                        multiLaneTight -> 4.5f
+                        else -> 6f
                     }
                 )
+            val scaledArrowDp = (if (lowDpi) 34f else 36f) * (1f + (fontScale - 1f) * 0.25f)
             (host.arrowView.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                width = host.dp(40f)
-                height = host.dp(40f)
+                width = host.dp(scaledArrowDp)
+                height = host.dp(scaledArrowDp)
             }
             (host.laneGuidanceStripView.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                height = host.dp(20f)
+                height = host.dp(19f)
                 bottomMargin = host.dp(2f)
             }
             AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 17.5f, lowDpi, topHudFontScale = fontScale)
-            host.exitBadgeView.setPadding(host.dp(6f), host.dp(2f), host.dp(6f), host.dp(2f))
+            host.exitBadgeView.setPadding(host.dp(5f), host.dp(1.5f), host.dp(5f), host.dp(1.5f))
             AutoHudTextFit.applyNonCrushingShieldOrExitBadge(
                 textView = host.exitBadgeView,
                 badgeText = host.exitBadgeView.text.toString().ifBlank { "EXIT 8E" },
                 baseSp = 11f,
                 isCompactLowDpi = lowDpi,
                 density = host.density,
-                minBadgeDp = 52f,
+                minBadgeDp = 50f,
                 topHudFontScale = fontScale
             )
             AutoHudTextFit.applyScaledSingleLineText(host.actionView, 10.5f, lowDpi, topHudFontScale = fontScale)
             host.actionView.ellipsize = null
-            host.actionView.setPadding(host.dp(5f), host.dp(2f), host.dp(5f), host.dp(2f))
+            host.actionView.setPadding(host.dp(4.5f), host.dp(1.5f), host.dp(4.5f), host.dp(1.5f))
             (host.etaDividerView.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                height = host.dp(28f)
-                val divMargin = if (multiLaneTight) 4f else 5f
+                height = host.dp(26f)
+                val divMargin = if (multiLaneTight) 3.5f else 4.5f
                 marginStart = host.dp(divMargin)
                 marginEnd = host.dp(divMargin)
             }
             host.etaContainer.setPadding(
-                host.dp(if (lowDpi || multiLaneTight) 5f else 6f),
-                host.dp(3f),
-                host.dp(if (lowDpi || multiLaneTight) 5f else 6f),
-                host.dp(3f)
+                host.dp(if (lowDpi || multiLaneTight) 4.5f else 5.5f),
+                host.dp(2.5f),
+                host.dp(if (lowDpi || multiLaneTight) 4.5f else 5.5f),
+                host.dp(2.5f)
             )
             AutoHudTextFit.applyScaledSingleLineText(host.etaView, 15f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.etaRemainingDistanceView, 10.5f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.roadView, 13.5f, lowDpi, topHudFontScale = fontScale)
             (host.directionProgressBar.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                height = host.dp(4f)
+                height = host.dp(3.5f)
                 topMargin = 0
-                marginStart = host.dp(4f)
-                marginEnd = host.dp(4f)
+                marginStart = host.dp(3f)
+                marginEnd = host.dp(3f)
             }
-            (host.footerRow.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(4f)
+            (host.footerRow.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(3f)
             (host.footerLeftColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
-                host.dp(if (lowDpi) 6f else 8f)
-            (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(3f)
+                host.dp(if (lowDpi) 5f else 7f)
+            (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(2f)
             AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 15.5f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 11.5f, lowDpi, topHudFontScale = fontScale)
             host.endTripButtonView.minHeight = host.dp(48f)
-            host.endTripButtonView.minWidth = host.dp(74f)
+            host.endTripButtonView.minWidth = host.dp(72f)
             host.endTripButtonView.setPadding(
-                host.dp(if (lowDpi) 7f else 9f),
-                host.dp(5f),
-                host.dp(if (lowDpi) 7f else 9f),
-                host.dp(5f)
+                host.dp(if (lowDpi) 6f else 8f),
+                host.dp(4f),
+                host.dp(if (lowDpi) 6f else 8f),
+                host.dp(4f)
             )
 
             AutoHudTextFit.applyScaledSingleLineText(host.freeDriveStreetView, 16.5f, lowDpi, topHudFontScale = fontScale)

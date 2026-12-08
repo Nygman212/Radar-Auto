@@ -73,7 +73,8 @@ object AutoTelemetrySlotLayoutPolicy {
 
     private const val TIER2_SINGLE_MIN_REMAINING_DP = 76f
     private const val TIER1_DUAL_MIN_REMAINING_DP = 84f
-    private const val TIER1_DUAL_MIN_VISIBLE_HEIGHT_DP = 360f
+    private const val TIER1_DUAL_MIN_VISIBLE_HEIGHT_DP = 332f
+    const val POD_RECLAIMED_FOOTER_HEIGHT_DP = 28f
     private const val STANDARD_MIN_REMAINING_DP = 96f
     private const val SAFE_HORIZONTAL_BUFFER_DP = 24f
 

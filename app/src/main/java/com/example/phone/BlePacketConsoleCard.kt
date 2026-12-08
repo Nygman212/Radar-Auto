@@ -50,19 +50,11 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ui.theme.CockpitCard
-import com.example.ui.theme.CockpitCardElevated
-import com.example.ui.theme.CockpitDivider
-import com.example.ui.theme.CockpitObsidian
-import com.example.ui.theme.CockpitOutline
-import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
+import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
-import com.example.ui.theme.TextMuted
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
 import com.example.uniden.BleHexPacketEntry
 import com.example.uniden.BlePacketDirection
 import com.example.uniden.BlePacketLogger
@@ -99,6 +91,7 @@ fun BleRawPacketConsoleCard(
     onExportLogFile: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val colors = RadarTheme.colors
     var selectedFilter by rememberSaveable { mutableStateOf(BleHexFilter.ALL) }
     var copiedNotice by remember { mutableStateOf(false) }
     var exportStatusNotice by remember { mutableStateOf<String?>(null) }
@@ -138,12 +131,12 @@ fun BleRawPacketConsoleCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("ble_hex_console_card"),
-        colors = CardDefaults.cardColors(containerColor = CockpitCard),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(
-            1.dp,
-            if (entries.any { !it.isParserMatch }) RadarAmber.copy(alpha = 0.55f) else CockpitOutline
+            colors.cardBorderWidth,
+            if (entries.any { !it.isParserMatch }) RadarAmber.copy(alpha = 0.55f) else colors.outline
         ),
-        shape = RoundedCornerShape(18.dp)
+        shape = RoundedCornerShape(colors.cardCornerRadius)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -162,7 +155,7 @@ fun BleRawPacketConsoleCard(
                     Icon(
                         imageVector = Icons.Default.Terminal,
                         contentDescription = null,
-                        tint = ElectricCyan
+                        tint = colors.headerText
                     )
                     Column {
                         Text(
@@ -172,14 +165,14 @@ fun BleRawPacketConsoleCard(
                                 "Radar Raw BLE Hex Log"
                             },
                             style = MaterialTheme.typography.titleMedium,
-                            color = Color(0xFFF1F5F9)
+                            color = colors.headerText
                         )
                         Text(
                             text = "Captured: $totalCaptured • Showing: ${filteredEntries.size}/${BlePacketLogger.MAX_ENTRIES} • ${BlePacketLogger.formatUsedSpace(bufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO" +
                                 if (isPaused) " • PAUSED" else "",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isPaused) RadarAmber else Color(0xFFCBD5E1)
+                            color = if (isPaused) RadarAmber else colors.textSecondary
                         )
                     }
                 }
@@ -193,7 +186,7 @@ fun BleRawPacketConsoleCard(
                         Icon(
                             imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                             contentDescription = if (isPaused) "Resume BLE packet capture" else "Pause BLE packet capture",
-                            tint = if (isPaused) SignalEmerald else ElectricCyan
+                            tint = if (isPaused) SignalEmerald else colors.accent
                         )
                     }
                     IconButton(
@@ -209,7 +202,7 @@ fun BleRawPacketConsoleCard(
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
                             contentDescription = "Copy raw BLE hex log",
-                            tint = if (copiedNotice) SignalEmerald else Color(0xFFCBD5E1)
+                            tint = if (copiedNotice) SignalEmerald else colors.textSecondary
                         )
                     }
                     IconButton(
@@ -225,7 +218,7 @@ fun BleRawPacketConsoleCard(
                         Icon(
                             imageVector = Icons.Default.DeleteSweep,
                             contentDescription = "Clear BLE packet log",
-                            tint = Color(0xFFCBD5E1)
+                            tint = colors.textSecondary
                         )
                     }
                 }
@@ -324,22 +317,22 @@ fun BleRawPacketConsoleCard(
                             Text(
                                 text = "${filter.label} ($count)",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isSelected) ElectricCyan else Color(0xFFCBD5E1),
+                                color = if (isSelected) colors.onAccentContainer else colors.textSecondary,
                                 maxLines = 1,
                                 softWrap = false
                             )
                         },
                         colors = FilterChipDefaults.filterChipColors(
-                            containerColor = CockpitObsidian,
-                            labelColor = Color(0xFFCBD5E1),
-                            selectedContainerColor = ElectricCyan.copy(alpha = 0.18f),
-                            selectedLabelColor = ElectricCyan
+                            containerColor = colors.canvas,
+                            labelColor = colors.textSecondary,
+                            selectedContainerColor = colors.accentContainer,
+                            selectedLabelColor = colors.onAccentContainer
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             enabled = true,
                             selected = isSelected,
-                            borderColor = Color(0xFF475569),
-                            selectedBorderColor = ElectricCyan,
+                            borderColor = colors.outline,
+                            selectedBorderColor = colors.accent,
                             borderWidth = 1.dp,
                             selectedBorderWidth = 1.2.dp
                         ),
@@ -355,21 +348,21 @@ fun BleRawPacketConsoleCard(
                         Text(
                             text = if (verboseRawBleEnabled) "Verbose Raw: ON" else "Verbose Raw: OFF",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (verboseRawBleEnabled) RadarAmber else Color(0xFFCBD5E1),
+                            color = if (verboseRawBleEnabled) RadarAmber else colors.textSecondary,
                             maxLines = 1,
                             softWrap = false
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
-                        containerColor = CockpitObsidian,
-                        labelColor = Color(0xFFCBD5E1),
+                        containerColor = colors.canvas,
+                        labelColor = colors.textSecondary,
                         selectedContainerColor = RadarAmber.copy(alpha = 0.18f),
                         selectedLabelColor = RadarAmber
                     ),
                     border = FilterChipDefaults.filterChipBorder(
                         enabled = true,
                         selected = verboseRawBleEnabled,
-                        borderColor = Color(0xFF475569),
+                        borderColor = colors.outline,
                         selectedBorderColor = RadarAmber,
                         borderWidth = 1.dp,
                         selectedBorderWidth = 1.2.dp
@@ -381,9 +374,9 @@ fun BleRawPacketConsoleCard(
             }
 
             Surface(
-                color = CockpitObsidian,
-                border = BorderStroke(1.dp, CockpitOutline.copy(alpha = 0.7f)),
-                shape = RoundedCornerShape(12.dp),
+                color = colors.canvas,
+                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(colors.cardCornerRadius),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(260.dp)
@@ -402,7 +395,7 @@ fun BleRawPacketConsoleCard(
                             Icon(
                                 imageVector = Icons.Default.Terminal,
                                 contentDescription = null,
-                                tint = TextMuted
+                                tint = colors.textMuted
                             )
                             Text(
                                 text = if (entries.isEmpty()) {
@@ -411,7 +404,7 @@ fun BleRawPacketConsoleCard(
                                     "No packets match ${selectedFilter.label}."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = TextMuted
+                                color = colors.textMuted
                             )
                         }
                     }
@@ -426,7 +419,7 @@ fun BleRawPacketConsoleCard(
                                 entry = entry,
                                 timeText = timeFormatter.format(Date(entry.timestampMs))
                             )
-                            HorizontalDivider(color = CockpitDivider.copy(alpha = 0.6f))
+                            HorizontalDivider(color = colors.divider.copy(alpha = 0.6f))
                         }
                     }
                 }
@@ -440,19 +433,20 @@ private fun BlePacketRow(
     entry: BleHexPacketEntry,
     timeText: String
 ) {
+    val colors = RadarTheme.colors
     val badgeColor = when {
         !entry.isParserMatch -> LaserCrimson
         entry.direction == BlePacketDirection.TX_WRITE -> RadarAmber
         entry.direction == BlePacketDirection.RX_NOTIFY -> SignalEmerald
-        entry.direction == BlePacketDirection.RX_READ -> ElectricCyan
-        else -> TextSecondary
+        entry.direction == BlePacketDirection.RX_READ -> colors.accent
+        else -> colors.textSecondary
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(
-                if (!entry.isParserMatch) LaserCrimson.copy(alpha = 0.08f) else CockpitObsidian
+                if (!entry.isParserMatch) LaserCrimson.copy(alpha = 0.08f) else colors.canvas
             )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -466,7 +460,7 @@ private fun BlePacketRow(
                 text = timeText,
                 fontFamily = MonoFontFamily,
                 fontSize = 10.sp,
-                color = TextMuted
+                color = colors.textMuted
             )
             Surface(
                 color = badgeColor.copy(alpha = 0.18f),
@@ -485,7 +479,7 @@ private fun BlePacketRow(
                 text = entry.characteristicUuid,
                 fontFamily = MonoFontFamily,
                 fontSize = 11.sp,
-                color = ElectricCyan,
+                color = colors.accent,
                 fontWeight = FontWeight.SemiBold
             )
             if (entry.byteCount > 0) {
@@ -493,7 +487,7 @@ private fun BlePacketRow(
                     text = "${entry.byteCount}B",
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
-                    color = TextSecondary
+                    color = colors.textSecondary
                 )
             }
             Spacer(modifier = Modifier.weight(1f))
@@ -511,18 +505,18 @@ private fun BlePacketRow(
                 fontFamily = MonoFontFamily,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = TextPrimary
+                color = colors.textPrimary
             )
             if (entry.asciiPreview.isNotBlank()) {
                 Surface(
-                    color = CockpitCardElevated,
+                    color = colors.cardElevated,
                     shape = RoundedCornerShape(4.dp)
                 ) {
                     Text(
                         text = entry.asciiPreview,
                         fontFamily = MonoFontFamily,
                         fontSize = 11.sp,
-                        color = TextSecondary,
+                        color = colors.textSecondary,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                     )
                 }
@@ -533,7 +527,7 @@ private fun BlePacketRow(
             text = entry.parseSummary,
             fontFamily = MonoFontFamily,
             fontSize = 11.sp,
-            color = if (!entry.isParserMatch) RadarAmber else TextSecondary
+            color = if (!entry.isParserMatch) RadarAmber else colors.textSecondary
         )
     }
 }

@@ -214,7 +214,7 @@ fun DevicesScreen(
                             else -> colors.warningAccent.copy(alpha = 0.5f)
                         }
                     ),
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(colors.cardCornerRadius)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Row(
@@ -298,10 +298,10 @@ fun DevicesScreen(
                         when {
                             colors.isBanditMode -> colors.outline
                             isConnected -> colors.successAccent.copy(alpha = 0.6f)
-                            else -> colors.accent.copy(alpha = 0.35f)
+                            else -> colors.outline
                         }
                     ),
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(colors.cardCornerRadius)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -460,7 +460,7 @@ fun DevicesScreen(
                         colors.cardBorderWidth,
                         if (isSelectedConnected && !colors.isBanditMode) colors.successAccent.copy(alpha = 0.65f) else colors.outline
                     ),
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(colors.cardCornerRadius),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("bluetooth_device_selector_card")
@@ -816,14 +816,14 @@ fun DevicesScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
-                        1.dp,
+                        colors.cardBorderWidth,
                         when {
                             sabreIpc.handshakeConfirmed -> colors.successAccent.copy(alpha = 0.5f)
                             sabrePluginPkg != null -> colors.accent.copy(alpha = 0.45f)
                             else -> colors.outline
                         }
                     ),
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(colors.cardCornerRadius)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),

@@ -820,6 +820,8 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         addView(exitBadgeView)
         addView(roadView)
 
+        setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+        applyPillTypography()
         applyPillChrome(mode = SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
     }
 
@@ -827,25 +829,25 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
         if (isCompactLowDpiMode == enabled) return
         isCompactLowDpiMode = enabled
         if (enabled) {
+            setPadding(dp(7f), dp(3.5f), dp(7f), dp(3.5f))
+            (arrowView.layoutParams as? LayoutParams)?.apply {
+                width = dp(21f)
+                height = dp(21f)
+                marginEnd = dp(4.5f)
+            }
+            (badgeView.layoutParams as? LayoutParams)?.marginEnd = dp(4.5f)
+            (distanceView.layoutParams as? LayoutParams)?.marginEnd = dp(4.5f)
+            (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(4.5f)
+        } else {
             setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
             (arrowView.layoutParams as? LayoutParams)?.apply {
-                width = dp(22f)
-                height = dp(22f)
+                width = dp(23f)
+                height = dp(23f)
                 marginEnd = dp(5f)
             }
             (badgeView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
             (distanceView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
             (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(5f)
-        } else {
-            setPadding(dp(9f), dp(5f), dp(10f), dp(5f))
-            (arrowView.layoutParams as? LayoutParams)?.apply {
-                width = dp(24f)
-                height = dp(24f)
-                marginEnd = dp(6f)
-            }
-            (badgeView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
-            (distanceView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
-            (exitBadgeView.layoutParams as? LayoutParams)?.marginEnd = dp(6f)
         }
         applyPillTypography()
         applyPillChrome(mode = currentMode ?: SecondaryTurnPillMode.NEXT, isNight = lastIsNight)
@@ -854,7 +856,6 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
 
     fun setTopHudFontScale(scale: Float) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
-        if (kotlin.math.abs(topHudFontScale - snapped) < 0.001f) return
         topHudFontScale = snapped
         applyPillTypography()
         requestLayout()

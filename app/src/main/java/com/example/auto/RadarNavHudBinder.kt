@@ -774,10 +774,10 @@ internal class RadarNavHudBinder(
                 container.setPadding(hPad, vPad, hPad, vPad)
             } else {
                 container.setPadding(
-                    (14f * density).roundToInt(),
-                    (10f * density).roundToInt(),
-                    (14f * density).roundToInt(),
-                    (14f * density).roundToInt()
+                    (12f * density).roundToInt(),
+                    (8f * density).roundToInt(),
+                    (12f * density).roundToInt(),
+                    (8f * density).roundToInt()
                 )
             }
         }
@@ -961,7 +961,11 @@ internal class RadarNavHudBinder(
         val podHeightPx = when {
             pod != null && pod.height > 0 -> pod.height
             pod != null && pod.measuredHeight > 0 -> pod.measuredHeight
-            else -> ((if (metrics.isCompactLowDpi) 128f else 156f) * density).roundToInt()
+            else -> ((if (metrics.isCompactLowDpi) {
+                HudSpeedRadarGaugeView.COMPACT_POD_ESTIMATED_HEIGHT_DP
+            } else {
+                HudSpeedRadarGaugeView.POD_ESTIMATED_HEIGHT_DP
+            }) * density).roundToInt()
         }
         return (metrics.surfaceHeightPx - bottomMarginPx - podHeightPx).coerceAtLeast(0)
     }
@@ -1080,37 +1084,17 @@ internal class RadarNavHudBinder(
     }
 
     internal fun syncCompactBottomTickerVisibility() {
-        val ticker = screen.compactBottomTickerText ?: return
-        val slot = screen.compactBottomTickerSlot
-        val sabreView = screen.hudSabreText
-        val isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
-        val hudActive = screen.completedTripSummary == null && !screen.isRouteOverviewMode
-
-        if (!isCompactLowDpi) {
+        // Phase 9.9 Step 9.9.2d: Permanently remove the bottom-right `SATELLITE • Hotspot Zone`
+        // footer strip and compact ticker to reclaim vertical pod height.
+        screen.hudSabreText?.let { sabreView ->
+            if (sabreView.visibility != View.GONE) {
+                sabreView.visibility = View.GONE
+            }
+        }
+        screen.compactBottomTickerText?.let { ticker ->
             if (ticker.visibility != View.GONE) {
                 ticker.visibility = View.GONE
             }
-            if (sabreView != null) {
-                val targetVis = if (hudActive && screen.lastCompactTickerText.isNotBlank()) View.VISIBLE else View.GONE
-                if (sabreView.visibility != targetVis) {
-                    sabreView.visibility = targetVis
-                }
-            }
-            return
-        }
-
-        if (sabreView != null && sabreView.visibility != View.GONE) {
-            sabreView.visibility = View.GONE
-        }
-
-        val density = screen.viewportMetrics.surfaceDensity.coerceAtLeast(1f)
-        val minReadableSlotPx = (88f * density).roundToInt()
-        val slotWidth = slot?.width ?: 0
-        val hasEnoughSpace = slotWidth == 0 || slotWidth >= minReadableSlotPx
-        val shouldShow = hudActive && screen.lastCompactTickerText.isNotBlank() && hasEnoughSpace
-        val targetVis = if (shouldShow) View.VISIBLE else View.GONE
-        if (ticker.visibility != targetVis) {
-            ticker.visibility = targetVis
         }
     }
 
@@ -2056,14 +2040,69 @@ internal class RadarNavHudBinder(
             if (riskBadge.visibility != View.VISIBLE) riskBadge.visibility = View.VISIBLE
             riskBadge.invalidate()
         }
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val isActiveNavigation = RadarAppState.activeDestination.value != null
         if (trafficBox != null) {
-            val activeDelaySeconds = if (RadarAppState.activeDestination.value != null) {
-                screen.navStepPreview?.trafficDelaySeconds ?: 0
+            val shouldShowTraffic = TrafficStatusBoxView.shouldShowTrafficPill(
+                playCompliantModeEnabled = playCompliant,
+                isActiveNavigation = isActiveNavigation
+            )
+            if (!shouldShowTraffic) {
+                if (trafficBox.visibility != View.GONE) {
+                    trafficBox.visibility = View.GONE
+                }
             } else {
-                screen.trafficIncidents.maxOfOrNull { it.delaySeconds } ?: 0
+                val activeDelaySeconds = if (isActiveNavigation) {
+                    screen.navStepPreview?.trafficDelaySeconds ?: 0
+                } else {
+                    screen.trafficIncidents.maxOfOrNull { it.delaySeconds } ?: 0
+                }
+                trafficBox.updateTrafficDelay(delaySeconds = activeDelaySeconds, isNight = isNight)
+                if (trafficBox.visibility != View.VISIBLE) trafficBox.visibility = View.VISIBLE
             }
-            trafficBox.updateTrafficDelay(delaySeconds = activeDelaySeconds, isNight = isNight)
-            if (trafficBox.visibility != View.VISIBLE) trafficBox.visibility = View.VISIBLE
+        }
+        syncPlayCompliantBottomLeftClearance(
+            playCompliantModeEnabled = playCompliant,
+            isActiveNavigation = isActiveNavigation
+        )
+    }
+
+    private fun syncPlayCompliantBottomLeftClearance(
+        playCompliantModeEnabled: Boolean,
+        isActiveNavigation: Boolean
+    ) {
+        val bottomLeft = screen.bottomLeftContainer ?: return
+        val lp = bottomLeft.layoutParams as? LinearLayout.LayoutParams ?: return
+        val metrics = screen.viewportMetrics
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val desiredBottomMarginPx = if (playCompliantModeEnabled && isActiveNavigation) {
+            val stableBottomInset = if (metrics.surfaceHeightPx > 0 && metrics.stableRect.bottom in 1 until metrics.surfaceHeightPx) {
+                metrics.surfaceHeightPx - metrics.stableRect.bottom
+            } else {
+                0
+            }
+            val visibleBottomInset = if (metrics.surfaceHeightPx > 0 && metrics.visibleRect.bottom in 1 until metrics.surfaceHeightPx) {
+                metrics.surfaceHeightPx - metrics.visibleRect.bottom
+            } else {
+                0
+            }
+            val nativeEtaCardHeightPx = (TrafficStatusBoxView.PLAY_COMPLIANT_NATIVE_ETA_CLEARANCE_DP * density).roundToInt()
+            val gapPx = (8f * density).roundToInt()
+            if (visibleBottomInset >= stableBottomInset + (48f * density).roundToInt()) {
+                // visibleArea.bottom already clears the native TravelEstimate card; row margin already includes >= 8.dp float
+                0
+            } else {
+                // Stack REPORT / RISK strictly above the native bottom-left TravelEstimate card with >= 8.dp gap
+                nativeEtaCardHeightPx + gapPx
+            }
+        } else {
+            0
+        }
+        if (lp.bottomMargin != desiredBottomMarginPx) {
+            lp.bottomMargin = desiredBottomMarginPx
+            bottomLeft.layoutParams = lp
+            bottomLeft.requestLayout()
+            screen.osmMapView?.post { syncHudSafeZones() }
         }
     }
 
@@ -2499,7 +2538,12 @@ internal class RadarNavHudBinder(
             pod.getLocationInWindow(podLoc)
             podLoc[1].takeIf { it > 0 } ?: (screen.bottomHudBarRow?.top?.takeIf { it > 0 })
         } ?: if (screen.surfaceHeight > 0) {
-            screen.surfaceHeight - screen.viewportMetrics.bottomSafeMarginPx - (150f * density).roundToInt()
+            val estPodDp = if (screen.viewportMetrics.isCompactLowDpi) {
+                HudSpeedRadarGaugeView.COMPACT_POD_ESTIMATED_HEIGHT_DP
+            } else {
+                HudSpeedRadarGaugeView.POD_ESTIMATED_HEIGHT_DP
+            }
+            screen.surfaceHeight - screen.viewportMetrics.bottomSafeMarginPx - (estPodDp * density).roundToInt()
         } else {
             0
         }
@@ -2632,49 +2676,48 @@ internal class RadarNavHudBinder(
                 }
             }
         } else if (hotspotCard != null) {
-            // 3. Right-Side Silent Hotspot Countdown Coordination (custom HUD mode)
+            // 3. Right-Side Silent Hotspot Countdown Coordination (custom HUD mode):
+            // Strictly mutually exclusive with active TopRightAlertHudView so no red hotspot bar
+            // or sliver ever peeks out underneath a live radar bogey card.
             val hotspot = screen.activeHotspotAlert
             val radarVisible = radarCard?.visibility == View.VISIBLE
-            val estimatedRadarBottom = if (radarVisible) {
-                val secRows = radarCard?.displayedSecondaryRowCount ?: 0
-                val fallbackHeightPx = ((60f + 22f * secRows) * density).roundToInt()
-                val h = radarCard?.height?.takeIf { it > 0 } ?: fallbackHeightPx
-                radarStackTop + h
+            if (radarVisible || hotspot == null) {
+                hotspotCard.stopFlashing()
+                hotspotCard.visibility = View.GONE
             } else {
-                0
-            }
-            val placement = HotspotCountdownAlertView.resolveRightSidePlacement(
-                hasActiveHotspot = hotspot != null,
-                radarCardVisible = radarVisible,
-                radarCardBottomPx = estimatedRadarBottom,
-                bottomPodTopPx = bottomPodTop,
-                density = density,
-                sessionBottomPx = radarStackTop
-            )
-            when (placement) {
-                HotspotRightSidePlacement.FULL_BELOW_SESSION -> {
-                    (hotspotCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                        if (lp.topMargin != 0) {
-                            lp.topMargin = 0
-                            hotspotCard.layoutParams = lp
+                val placement = HotspotCountdownAlertView.resolveRightSidePlacement(
+                    hasActiveHotspot = true,
+                    radarCardVisible = false,
+                    radarCardBottomPx = 0,
+                    bottomPodTopPx = bottomPodTop,
+                    density = density,
+                    sessionBottomPx = radarStackTop
+                )
+                when (placement) {
+                    HotspotRightSidePlacement.FULL_BELOW_SESSION -> {
+                        (hotspotCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                            if (lp.topMargin != 0) {
+                                lp.topMargin = 0
+                                hotspotCard.layoutParams = lp
+                            }
                         }
+                        hotspotCard.updateAlert(hotspot, isNight = isNight, compactStrip = false)
+                        hotspotCard.visibility = View.VISIBLE
                     }
-                    hotspotCard.updateAlert(hotspot!!, isNight = isNight, compactStrip = false)
-                    hotspotCard.visibility = View.VISIBLE
-                }
-                HotspotRightSidePlacement.COMPACT_BELOW_RADAR -> {
-                    val desiredTopMargin = if (radarVisible) (6f * density).roundToInt() else 0
-                    (hotspotCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                        if (lp.topMargin != desiredTopMargin) {
-                            lp.topMargin = desiredTopMargin
-                            hotspotCard.layoutParams = lp
+                    HotspotRightSidePlacement.COMPACT_BELOW_RADAR -> {
+                        (hotspotCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                            if (lp.topMargin != 0) {
+                                lp.topMargin = 0
+                                hotspotCard.layoutParams = lp
+                            }
                         }
+                        hotspotCard.updateAlert(hotspot, isNight = isNight, compactStrip = true)
+                        hotspotCard.visibility = View.VISIBLE
                     }
-                    hotspotCard.updateAlert(hotspot!!, isNight = isNight, compactStrip = true)
-                    hotspotCard.visibility = View.VISIBLE
-                }
-                HotspotRightSidePlacement.DEFERRED_HIDDEN -> {
-                    hotspotCard.visibility = View.GONE
+                    HotspotRightSidePlacement.DEFERRED_HIDDEN -> {
+                        hotspotCard.stopFlashing()
+                        hotspotCard.visibility = View.GONE
+                    }
                 }
             }
         }
@@ -3368,10 +3411,10 @@ internal class RadarNavHudBinder(
         }.apply {
             orientation = LinearLayout.VERTICAL
             background = bg
-            setPadding(hPad, vPad, hPad, (10 * density).toInt())
+            setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
             addView(podTopRow)
             addView(podBottomRow)
-            addView(sabreView)
+            sabreView.visibility = View.GONE
             addView(voiceView)
         }
     }

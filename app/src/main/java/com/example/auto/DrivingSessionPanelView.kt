@@ -90,6 +90,23 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         fun formatDistance(distanceMiles: Double): String {
             return String.format(Locale.US, "%.1f mi", distanceMiles.coerceAtLeast(0.0))
         }
+
+        fun formatConciseGarageMuteBanner(rawZoneLabel: String?): String {
+            val cleaned = rawZoneLabel
+                ?.trim()
+                ?.replace(Regex("(?i)\\s*[/•-]\\s*dead\\s+zone\\b.*"), "")
+                ?.replace(Regex("(?i)\\b(?:parking\\s+)?garage\\s*/\\s*dead\\s+zone\\b"), "")
+                ?.replace(Regex("(?i)\\b(?:parking\\s+)?garage\\s+dead\\s+zone\\b"), "")
+                ?.replace(Regex("(?i)\\b(?:saved\\s+|gps\\s+)?dead\\s+zone\\b"), "")
+                ?.replace(Regex("(?i)\\s+garage$"), "")
+                ?.trim(' ', '•', '-', '/', '(', ')')
+                .orEmpty()
+            return if (cleaned.isNotEmpty() && !cleaned.equals("Garage", ignoreCase = true)) {
+                "GARAGE MUTE • $cleaned"
+            } else {
+                "GARAGE MUTE"
+            }
+        }
     }
 
     private val density = context.resources.displayMetrics.density
@@ -460,18 +477,20 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         // ── 5. GPS-Loss Garage Mute / 1-Tap Save Banner ──
         gpsLossBannerView = TextView(context).apply {
             text = ""
-            textSize = 12.5f
+            textSize = 11f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            maxLines = 2
+            maxLines = 1
+            isSingleLine = true
+            includeFontPadding = false
             ellipsize = TextUtils.TruncateAt.END
             background = gpsLossBannerDrawable
-            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            setPadding(dp(7f), dp(3.5f), dp(7f), dp(3.5f))
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(7f)
+                topMargin = dp(4f)
             }
         }
 
@@ -528,6 +547,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         addView(standaloneLockoutBannerView)
         addView(nowTravelingBarView)
 
+        applyDensityTypographyAndPadding()
         applyThemeAndValues(
             trip = ActiveTripTelemetry(),
             isNight = true,
@@ -562,7 +582,6 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
      */
     fun setTopHudFontScale(scale: Float) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
-        if (kotlin.math.abs(topHudFontScale - snapped) < 0.001f) return
         topHudFontScale = snapped
         applyDensityTypographyAndPadding()
     }
@@ -573,7 +592,6 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
      * without extending down into the center of the map.
      */
     fun setCompactTopBarMode(compact: Boolean) {
-        if (compactTopBarMode == compact) return
         compactTopBarMode = compact
         applyDensityTypographyAndPadding()
     }
@@ -592,11 +610,11 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         )
         if (compact) {
             if (lowDpi) {
-                setPadding(dp(5.5f), dp(4.5f), dp(5.5f), dp(4.5f))
-                freeDriveLocationBox.setPadding(dp(6f), dp(3.5f), dp(6f), dp(3.5f))
+                setPadding(dp(5f), dp(3.5f), dp(5f), dp(3.5f))
+                freeDriveLocationBox.setPadding(dp(5f), dp(3f), dp(5f), dp(3f))
             } else {
-                setPadding(dp(6.5f), dp(5.5f), dp(6.5f), dp(5.5f))
-                freeDriveLocationBox.setPadding(dp(7f), dp(3.5f), dp(7f), dp(3.5f))
+                setPadding(dp(6f), dp(4.5f), dp(6f), dp(4.5f))
+                freeDriveLocationBox.setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
             }
             (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = 0
             freeDriveLocationBox.visibility = View.GONE
@@ -607,13 +625,13 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             headerTitleView.text = resolveSessionHeaderTitle(compact = true, runtime = RuntimeThemeResolver.current())
             AutoHudTextFit.applyScaledSingleLineText(headerTitleView, 10f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(drivingModeBadgeView, 9.5f, lowDpi, topHudFontScale = fontScale)
-            drivingModeBadgeView.setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
+            drivingModeBadgeView.setPadding(dp(4f), dp(1f), dp(4f), dp(1f))
             AutoHudTextFit.applyScaledSingleLineText(distanceView, 11f, lowDpi, topHudFontScale = fontScale)
 
             statusSummaryPillView.visibility = View.GONE
             nowTravelingBarView.visibility = View.GONE
 
-            (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(3.5f)
+            (statsRow.layoutParams as? LayoutParams)?.topMargin = dp(2.5f)
             AutoHudTextFit.applyScaledSingleLineText(timeLabelView, 9f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(avgLabelView, 9f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(maxLabelView, 9f, lowDpi, topHudFontScale = fontScale)
@@ -625,8 +643,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             AutoHudTextFit.applyScaledSingleLineText(maxValueView, 13.5f, lowDpi, topHudFontScale = fontScale)
 
             (dividerView.layoutParams as? LayoutParams)?.apply {
-                topMargin = dp(3.5f)
-                bottomMargin = dp(3.5f)
+                topMargin = dp(2.5f)
+                bottomMargin = dp(2.5f)
             }
             allCounterBadges.forEachIndexed { idx, badge ->
                 AutoHudTextFit.applyScaledSingleLineText(
@@ -636,21 +654,29 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                     minSpRatio = 0.68f,
                     topHudFontScale = fontScale
                 )
-                val hPadDp = if (lowDpi) 2.5f else 3f
-                badge.setPadding(dp(hPadDp), dp(1.5f), dp(hPadDp), dp(1.5f))
+                val hPadDp = if (lowDpi) 1.5f else 2f
+                badge.setPadding(dp(hPadDp), dp(1f), dp(hPadDp), dp(1f))
                 (badge.layoutParams as? LayoutParams)?.let { lp ->
                     lp.marginStart = 0
-                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) dp(2f) else 0
+                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) dp(1.5f) else 0
                 }
             }
+            AutoHudTextFit.applyScaledSingleLineText(gpsLossBannerView, 10f, lowDpi, topHudFontScale = fontScale)
+            gpsLossBannerView.setPadding(
+                dp(if (lowDpi) 5f else 6f),
+                dp(if (lowDpi) 2.5f else 3f),
+                dp(if (lowDpi) 5f else 6f),
+                dp(if (lowDpi) 2.5f else 3f)
+            )
+            (gpsLossBannerView.layoutParams as? LayoutParams)?.topMargin = dp(3f)
             AutoHudTextFit.applyScaledSingleLineText(standaloneLockoutBannerView, 10f, lowDpi, topHudFontScale = fontScale)
             standaloneLockoutBannerView.setPadding(
-                dp(if (lowDpi) 6f else 7f),
-                dp(if (lowDpi) 3f else 3.5f),
-                dp(if (lowDpi) 6f else 7f),
-                dp(if (lowDpi) 3f else 3.5f)
+                dp(if (lowDpi) 5f else 6f),
+                dp(if (lowDpi) 2.5f else 3f),
+                dp(if (lowDpi) 5f else 6f),
+                dp(if (lowDpi) 2.5f else 3f)
             )
-            (standaloneLockoutBannerView.layoutParams as? LayoutParams)?.topMargin = dp(3.5f)
+            (standaloneLockoutBannerView.layoutParams as? LayoutParams)?.topMargin = dp(3f)
         } else {
             if (lowDpi) {
                 setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
@@ -1245,8 +1271,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         // GPS-Loss Garage Mute Status / Prompt Banner
         when {
             gpsLossMuteState.isMutedForGpsLoss -> {
-                val label = gpsLossMuteState.matchedZoneLabel ?: "Garage Dead Zone"
-                val text = "GARAGE MUTE ON ($label) • Waiting for GPS"
+                val text = formatConciseGarageMuteBanner(gpsLossMuteState.matchedZoneLabel)
                 if (gpsLossBannerView.text != text) gpsLossBannerView.text = text
                 gpsLossBannerView.setTextColor(Color.WHITE)
                 gpsLossBannerDrawable.setColor(Color.rgb(6, 95, 70))
@@ -1254,7 +1279,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 if (gpsLossBannerView.visibility != View.VISIBLE) gpsLossBannerView.visibility = View.VISIBLE
             }
             gpsLossMuteState.shouldPromptSaveZone -> {
-                val text = "GPS SIGNAL LOST • Tap to Mute & Save Garage Zone"
+                val text = "GPS LOST • Tap to Save Garage Mute"
                 if (gpsLossBannerView.text != text) gpsLossBannerView.text = text
                 gpsLossBannerView.setTextColor(Color.WHITE)
                 gpsLossBannerDrawable.setColor(Color.rgb(194, 94, 0))

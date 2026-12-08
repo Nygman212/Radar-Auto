@@ -640,7 +640,7 @@ private fun CockpitGpsLossBannerSlot(viewModel: RadarHudViewModel) {
             containerColor = if (isMuted) colors.successBg.copy(alpha = 0.25f) else colors.warningBg.copy(alpha = 0.22f)
         ),
         border = BorderStroke(1.2.dp, borderColor),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cockpit_gps_loss_banner")
@@ -724,7 +724,7 @@ private fun CockpitActiveCameraBannerSlot(viewModel: RadarHudViewModel) {
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.dangerBg.copy(alpha = 0.24f)),
         border = BorderStroke(1.2.dp, colors.dangerAccent),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cockpit_active_camera_banner")
@@ -827,8 +827,8 @@ private fun CockpitStandaloneLockoutBannerSlot(
         colors = CardDefaults.cardColors(
             containerColor = colors.cardElevated.copy(alpha = 0.88f)
         ),
-        border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.85f)),
-        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline.copy(alpha = 0.85f)),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("cockpit_standalone_lockout_pill")

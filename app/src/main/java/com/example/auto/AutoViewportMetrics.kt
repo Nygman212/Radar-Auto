@@ -303,6 +303,8 @@ data class AutoViewportMetrics(
         const val TOP_LEFT_LAYERS_BUTTON_GAP_DP: Float = 12f
         private const val ROUTE_OVERVIEW_SIDE_PAD_DP = 16f
         private const val ACTION_STRIP_CLEARANCE_DP = 68f
+        const val PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP: Float = 76f
+        const val PLAY_COMPLIANT_TRAVEL_ESTIMATE_HEIGHT_DP: Float = 68f
         private const val ULTRAWIDE_TOP_BAR_MAX_DP = 760f
         private const val THREAT_BANNER_MAX_DP = 224f
         private const val THREAT_BANNER_MIN_DP = 188f
@@ -435,9 +437,11 @@ data class AutoViewportMetrics(
             // Strictly anchor both TopLeftCascadingTurnStackView and DrivingSessionPanelView (SESSION)
             // flush to the true top safe inset (topInset + 8.dp) with zero duplicate vertical padding
             // from NavigationTemplate's top-left ActionStrip header reservation (~35-40dp).
-            // In Play-Compliant AA Layout mode, anchor SESSION strictly to visibleArea.top + 8dp and visibleArea.right - 8dp.
+            // In Play-Compliant AA Layout mode, clear the native 4-button top-right ActionStrip using
+            // max(visibleArea.top, stableArea.top + 76.dp) + 8.dp (which equals visibleArea.top + 8.dp
+            // whenever visibleArea.top already accounts for the ActionStrip).
             val trueTopSafeInset = if (playCompliantModeEnabled) {
-                visTopInset
+                maxOf(visTopInset, stableTopInset + dp(PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP))
             } else {
                 when {
                     hasExplicitStableArea -> minOf(visTopInset, stableTopInset)
@@ -481,7 +485,7 @@ data class AutoViewportMetrics(
             val rawRightRailTopOffsetPx = topContainerTopMargin + fixedTopRowClearance
             val rightRailTopOffsetPx = if (isCompactLowDpi && safeH > 0) {
                 val expectedRailH = AutoRightActionRailView.expectedHeightPx(density, isCompactLowDpi = true)
-                val estimatedCompactPodH = dp(128f)
+                val estimatedCompactPodH = dp(HudSpeedRadarGaugeView.COMPACT_POD_ESTIMATED_HEIGHT_DP)
                 val estimatedPodTop = safeH - bottomSafeMargin - estimatedCompactPodH
                 val minClearancePx = dp(8f)
                 val minTopPx = maxOf(topContainerTopMargin, visTopInset + minClearancePx)
@@ -545,7 +549,14 @@ data class AutoViewportMetrics(
 
             val cornerSidePadDp = if (isCompactLowDpi) 10f else PORTRAIT_CORNER_SAFE_INSET_DP
             val bottomLeftMargin = safeLeftInset + dp(if (isCompactLowDpi) 16f else 22f)
-            val bottomRightMargin = maxOf(dp(if (isCompactLowDpi) 16f else 18f), safeRightInset + dp(cornerSidePadDp))
+            val bottomRightMargin = if (playCompliantModeEnabled) {
+                maxOf(
+                    maxOf(safeRightInset, visRightInset) + bezelPad,
+                    actionStripClearance
+                )
+            } else {
+                maxOf(dp(if (isCompactLowDpi) 16f else 18f), safeRightInset + dp(cornerSidePadDp))
+            }
 
             val innerBottomUsableWidth = (safeW - bottomLeftMargin - bottomRightMargin)
                 .coerceAtLeast(dp(220f))

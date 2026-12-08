@@ -105,11 +105,12 @@ fun HudSpeedRadarGaugeOverlay(
         )
     }
 
+    val themeColors = RadarTheme.colors
     val targetBorderColor = when {
         snapshot.isLaserAlert || snapshot.speedZone == SpeedZone.DANGER_RED -> LaserCrimson
         snapshot.speedZone == SpeedZone.WARNING_ORANGE -> HudSpeedOrange
         snapshot.isRadarAlertActive -> RadarAmber
-        else -> ElectricCyan.copy(alpha = 0.42f)
+        else -> themeColors.outline
     }
     val zoneBorderColor by animateColorAsState(
         targetValue = targetBorderColor,
@@ -117,7 +118,6 @@ fun HudSpeedRadarGaugeOverlay(
         label = "hudBorderColor"
     )
 
-    val themeColors = RadarTheme.colors
     val containerBrush = remember(compact, themeColors) {
         if (compact) {
             Brush.verticalGradient(
@@ -129,7 +129,7 @@ fun HudSpeedRadarGaugeOverlay(
         } else {
             Brush.verticalGradient(
                 listOf(
-                    themeColors.cardElevated,
+                    themeColors.card,
                     themeColors.card
                 )
             )
@@ -148,19 +148,15 @@ fun HudSpeedRadarGaugeOverlay(
                     }
                 }
             },
-        shape = RoundedCornerShape(if (compact) 16.dp else 20.dp),
+        shape = RoundedCornerShape(themeColors.cardCornerRadius),
         color = Color.Transparent,
         border = BorderStroke(
             width = when {
+                snapshot.speedZone == SpeedZone.NORMAL && !snapshot.isRadarAlertActive -> themeColors.cardBorderWidth
                 themeColors.isBanditMode -> themeColors.cardBorderWidth
-                snapshot.speedZone == SpeedZone.NORMAL && !snapshot.isRadarAlertActive -> 1.dp
-                else -> 1.5.dp
+                else -> maxOf(themeColors.cardBorderWidth, 1.5.dp)
             },
-            color = if (themeColors.isBanditMode && snapshot.speedZone == SpeedZone.NORMAL && !snapshot.isRadarAlertActive) {
-                themeColors.outline
-            } else {
-                zoneBorderColor
-            }
+            color = zoneBorderColor
         )
     ) {
         BoxWithConstraints(
@@ -200,7 +196,7 @@ fun HudSpeedRadarGaugeOverlay(
                         Text(
                             text = "INSTRUMENT CLUSTER",
                             style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary
+                            color = themeColors.headerText
                         )
                         SpeedZoneStatusChip(snapshot = snapshot)
                     }
@@ -425,6 +421,9 @@ private fun RadarIntensityArcGauge(
         label = "radarAccentColor"
     )
 
+    val themeColors = RadarTheme.colors
+    val inactiveSegmentColor = themeColors.cardElevated
+    val idleNeedleColor = themeColors.textMuted
     val clickLabel = if (snapshot.isR8Muted) "Unmute radar detector" else "Mute radar detector"
     Box(
         modifier = Modifier
@@ -466,7 +465,7 @@ private fun RadarIntensityArcGauge(
             for (i in 0 until segments) {
                 val active = snapshot.isLaserAlert || i < snapshot.radarBars
                 val segColor = when {
-                    !active -> CockpitCardElevated
+                    !active -> inactiveSegmentColor
                     i >= segments - 2 || snapshot.isLaserAlert -> disconnectRed
                     i >= segments / 2 -> mutedAmber
                     else -> pairedEmerald
@@ -487,7 +486,7 @@ private fun RadarIntensityArcGauge(
             val needleAngleRad = (startAngle + totalSweep * animatedIntensity) * (PI / 180.0)
             val needleLen = radius - strokePx * 1.15f
             drawLine(
-                color = if (snapshot.isRadarAlertActive) accent else TextMuted,
+                color = if (snapshot.isRadarAlertActive) accent else idleNeedleColor,
                 start = center,
                 end = Offset(
                     center.x + (needleLen * cos(needleAngleRad)).toFloat(),

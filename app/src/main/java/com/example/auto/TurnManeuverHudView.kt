@@ -684,6 +684,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         addView(footerRow)
         addView(freeDriveContainer)
 
+        TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         applyStyling(isNight = true, imminent = false, recalculating = false)
     }
 
@@ -703,7 +704,6 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
      */
     fun setTopHudFontScale(scale: Float) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
-        if (kotlin.math.abs(topHudFontScale - snapped) < 0.001f) return
         topHudFontScale = snapped
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
     }
@@ -714,7 +714,6 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
      * obstructing the center of the portrait map.
      */
     fun setCompactTopBarMode(compact: Boolean) {
-        if (compactTopBarMode == compact) return
         compactTopBarMode = compact
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
     }

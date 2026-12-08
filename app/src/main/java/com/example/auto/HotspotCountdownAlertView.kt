@@ -67,32 +67,20 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
             density: Float,
             sessionBottomPx: Int = 0
         ): HotspotRightSidePlacement {
-            if (!hasActiveHotspot) return HotspotRightSidePlacement.DEFERRED_HIDDEN
+            if (!hasActiveHotspot || radarCardVisible) return HotspotRightSidePlacement.DEFERRED_HIDDEN
             val safeDensity = density.coerceAtLeast(1f)
             val compactMinPx = (COMPACT_STRIP_MIN_CLEARANCE_DP * safeDensity).roundToInt()
-            if (!radarCardVisible) {
-                val anchorBottomPx = if (sessionBottomPx > 0) sessionBottomPx else radarCardBottomPx
-                if (bottomPodTopPx > 0 && anchorBottomPx > 0) {
-                    val fullMinPx = (FULL_CARD_MIN_CLEARANCE_DP * safeDensity).roundToInt()
-                    val availablePx = bottomPodTopPx - anchorBottomPx
-                    return when {
-                        availablePx >= fullMinPx -> HotspotRightSidePlacement.FULL_BELOW_SESSION
-                        availablePx >= compactMinPx -> HotspotRightSidePlacement.COMPACT_BELOW_RADAR
-                        else -> HotspotRightSidePlacement.DEFERRED_HIDDEN
-                    }
+            val anchorBottomPx = if (sessionBottomPx > 0) sessionBottomPx else radarCardBottomPx
+            if (bottomPodTopPx > 0 && anchorBottomPx > 0) {
+                val fullMinPx = (FULL_CARD_MIN_CLEARANCE_DP * safeDensity).roundToInt()
+                val availablePx = bottomPodTopPx - anchorBottomPx
+                return when {
+                    availablePx >= fullMinPx -> HotspotRightSidePlacement.FULL_BELOW_SESSION
+                    availablePx >= compactMinPx -> HotspotRightSidePlacement.COMPACT_BELOW_RADAR
+                    else -> HotspotRightSidePlacement.DEFERRED_HIDDEN
                 }
-                return HotspotRightSidePlacement.FULL_BELOW_SESSION
             }
-            // If layout has not measured bottomPodTopPx yet, allow compact strip unless explicitly tight.
-            if (bottomPodTopPx <= 0 || radarCardBottomPx <= 0) {
-                return HotspotRightSidePlacement.COMPACT_BELOW_RADAR
-            }
-            val verticalClearancePx = bottomPodTopPx - radarCardBottomPx
-            return if (verticalClearancePx >= compactMinPx) {
-                HotspotRightSidePlacement.COMPACT_BELOW_RADAR
-            } else {
-                HotspotRightSidePlacement.DEFERRED_HIDDEN
-            }
+            return HotspotRightSidePlacement.FULL_BELOW_SESSION
         }
 
         /**

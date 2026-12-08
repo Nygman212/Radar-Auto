@@ -236,10 +236,10 @@ internal fun CockpitNextTurnPreviewCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = tc.card),
         border = BorderStroke(
-            if (tc.isBanditMode) tc.cardBorderWidth else 1.3.dp,
+            tc.cardBorderWidth,
             if (tc.isBanditMode) tc.outline else tc.accent.copy(alpha = 0.65f)
         ),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(tc.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
             .testTag("cockpit_next_turn_preview_card")
@@ -361,13 +361,13 @@ internal fun CockpitNextTurnPreviewCard(
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
                                     color = if (recommended) {
-                                        Color(0xFF00E5FF).copy(alpha = 0.20f)
+                                        tc.accentContainer
                                     } else {
                                         tc.cardElevated
                                     },
                                     border = BorderStroke(
                                         1.dp,
-                                        if (recommended) Color(0xFF00E5FF) else tc.outline
+                                        if (recommended) tc.accent else tc.outline
                                     ),
                                     modifier = Modifier.testTag("cockpit_next_turn_lane_$laneIdx")
                                 ) {
@@ -376,7 +376,7 @@ internal fun CockpitNextTurnPreviewCard(
                                         fontFamily = MonoFontFamily,
                                         fontWeight = if (recommended) FontWeight.ExtraBold else FontWeight.Medium,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (recommended) Color(0xFF00E5FF) else tc.textMuted,
+                                        color = if (recommended) tc.onAccentContainer else tc.textMuted,
                                         maxLines = 1,
                                         softWrap = false,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -605,7 +605,7 @@ private fun CockpitIntersectionThumbnailBox(
             Icon(
                 imageVector = maneuverVectorIcon(direction),
                 contentDescription = contentDescription,
-                tint = Color(0xFF00E5FF),
+                tint = tc.accent,
                 modifier = Modifier.size(size * 0.42f)
             )
         }
@@ -636,13 +636,13 @@ internal fun CockpitActiveTripInfoBar(
     Card(
         colors = CardDefaults.cardColors(containerColor = tc.card),
         border = BorderStroke(
-            if (tc.isBanditMode) tc.cardBorderWidth else 1.2.dp,
+            tc.cardBorderWidth,
             if (tc.isBanditMode) tc.outline else tc.accent.copy(alpha = 0.55f)
         ),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(tc.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(tc.cardCornerRadius))
             .clickable(onClick = onOpenNavigateTab)
             .heightIn(min = 48.dp)
             .testTag("cockpit_active_trip_info_card")

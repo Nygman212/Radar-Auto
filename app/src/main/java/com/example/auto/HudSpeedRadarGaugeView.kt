@@ -45,6 +45,8 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         const val COMPACT_TILE_HEIGHT_DP: Float = 72f
         const val STANDARD_TILE_GAP_DP: Float = 8f
         const val COMPACT_TILE_GAP_DP: Float = 6f
+        const val POD_ESTIMATED_HEIGHT_DP: Float = 116f
+        const val COMPACT_POD_ESTIMATED_HEIGHT_DP: Float = 96f
         private const val MPH_TO_KMH: Double = 1.609344
     }
 

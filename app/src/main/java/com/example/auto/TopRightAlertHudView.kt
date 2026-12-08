@@ -486,6 +486,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         radarRootRow.addView(rightThreatColumn)
         addView(radarRootRow)
 
+        applyRadarDensityAndTypography()
         applyRadarCardStyling(isNight = true)
     }
 
@@ -501,7 +502,6 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     open fun setTopHudFontScale(scale: Float) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
-        if (kotlin.math.abs(topHudFontScaleValue - snapped) < 0.001f) return
         topHudFontScaleValue = snapped
         applyRadarDensityAndTypography()
     }
@@ -509,14 +509,20 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private fun applyRadarDensityAndTypography() {
         val enabled = compactLowDpiEnabled
         val fontScale = topHudFontScaleValue
-        val hPad = if (enabled) dp(8f) else dp(10f)
-        val vPad = if (enabled) dp(6f) else dp(8f)
+        val hPad = if (enabled) dp(7f) else dp(9f)
+        val vPad = if (enabled) dp(5f) else dp(6f)
         setPadding(hPad, vPad, hPad, vPad)
 
         (v1ArrowClusterView.layoutParams as? LayoutParams)?.let { lp ->
-            lp.width = dp(if (enabled) 28f else 34f)
-            lp.height = dp(if (enabled) 46f else 54f)
+            lp.width = dp((if (enabled) 28f else 32f) * (1f + (fontScale - 1f) * 0.2f))
+            lp.height = dp((if (enabled) 44f else 50f) * (1f + (fontScale - 1f) * 0.2f))
             v1ArrowClusterView.layoutParams = lp
+        }
+        (bogeyCountBadgeView.layoutParams as? LayoutParams)?.let { lp ->
+            val badgeDim = dp((if (enabled) 20f else 22f) * (1f + (fontScale - 1f) * 0.45f))
+            lp.width = badgeDim
+            lp.height = badgeDim
+            bogeyCountBadgeView.layoutParams = lp
         }
         AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(ioHitBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
@@ -1386,6 +1392,7 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         wazeContainer.addView(wazeSubtitleView)
         addView(wazeContainer)
 
+        applyWazeDensityAndTypography()
         applyWazeStyling(
             isNight = true,
             category = ActiveThreatCategory.HAZARD,
@@ -1418,7 +1425,6 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
 
     override fun setTopHudFontScale(scale: Float) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
-        if (kotlin.math.abs(topHudFontScaleValue - snapped) < 0.001f) return
         topHudFontScaleValue = snapped
         applyWazeDensityAndTypography()
     }
@@ -1426,8 +1432,8 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
     private fun applyWazeDensityAndTypography() {
         val enabled = compactLowDpiEnabled
         val fontScale = topHudFontScaleValue
-        val hPad = if (enabled) dp(AutoHudTextFit.COMPACT_CARD_PADDING_DP) else dp(11f)
-        val vPad = if (enabled) dp(AutoHudTextFit.COMPACT_CARD_VERTICAL_PADDING_DP) else dp(6f)
+        val hPad = if (enabled) dp(7f) else dp(9f)
+        val vPad = if (enabled) dp(4.5f) else dp(5.5f)
         setPadding(hPad, vPad, hPad, vPad)
         AutoHudTextFit.applyScaledSingleLineText(wazeBadgeView, 11f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(wazeMuteHintView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)

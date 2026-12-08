@@ -138,20 +138,19 @@ internal fun HeroTelemetryBanner(
     }
 
     val themeColors = RadarTheme.colors
+    val cardShape = RoundedCornerShape(themeColors.cardCornerRadius)
+    val topScrimAlpha = if (themeColors.isDark) 0.58f else 0.78f
+    val bottomScrimAlpha = if (themeColors.isDark) 0.94f else 0.96f
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
+            .clip(cardShape)
             .border(
                 themeColors.cardBorderWidth,
-                when {
-                    themeColors.isBanditMode -> themeColors.outline
-                    serviceRunning -> ElectricCyan.copy(alpha = 0.45f)
-                    else -> CockpitOutline
-                },
-                RoundedCornerShape(22.dp)
+                themeColors.outline,
+                cardShape
             )
-            .background(if (themeColors.isBanditMode) themeColors.card else CockpitCard)
+            .background(themeColors.card)
     ) {
         Image(
             painter = painterResource(id = R.drawable.img_radar_cockpit_banner_1794623437717),
@@ -165,8 +164,8 @@ internal fun HeroTelemetryBanner(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            (if (themeColors.isBanditMode) themeColors.canvas else CockpitObsidian).copy(alpha = 0.58f),
-                            (if (themeColors.isBanditMode) themeColors.canvas else CockpitObsidian).copy(alpha = 0.94f)
+                            themeColors.canvas.copy(alpha = topScrimAlpha),
+                            themeColors.canvas.copy(alpha = bottomScrimAlpha)
                         )
                     )
                 )
@@ -186,7 +185,7 @@ internal fun HeroTelemetryBanner(
                     Text(
                         text = "RADAR HUD",
                         style = MaterialTheme.typography.titleLarge,
-                        color = if (themeColors.isBanditMode) themeColors.headerText else Color.White,
+                        color = themeColors.headerText,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -200,20 +199,19 @@ internal fun HeroTelemetryBanner(
                                 .clip(CircleShape)
                                 .background(
                                     if (serviceRunning) SignalEmerald.copy(alpha = pulseAlpha)
-                                    else TextMuted
+                                    else themeColors.textMuted
                                 )
                         )
                         Text(
                             text = if (serviceRunning) "Telemetry Active" else "Service Standby",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = if (serviceRunning) SignalEmerald else TextSecondary,
+                            color = if (serviceRunning) SignalEmerald else themeColors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                val themeColors = RadarTheme.colors
                 FilledTonalButton(
                     onClick = onToggleService,
                     modifier = Modifier
@@ -245,14 +243,14 @@ internal fun HeroTelemetryBanner(
                 Text(
                     text = if (destinationName != null) "ACTIVE ROUTE" else "MODE",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
+                    color = themeColors.textMuted,
                     maxLines = 1,
                     softWrap = false
                 )
                 Text(
                     text = destinationName ?: "Cruise Protection",
                     style = MaterialTheme.typography.titleMedium,
-                    color = ElectricCyan,
+                    color = themeColors.accent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -268,12 +266,12 @@ internal fun HeroTelemetryBanner(
                 StatusDotPill(
                     label = drivingMode.shortCode,
                     active = true,
-                    activeColor = if (drivingMode == DrivingEnvironmentMode.HIGHWAY) ElectricCyan else SignalEmerald
+                    activeColor = if (drivingMode == DrivingEnvironmentMode.HIGHWAY) themeColors.accent else SignalEmerald
                 )
                 StatusDotPill(
                     label = "NAV",
                     active = navStatus == NavSdkStatus.READY || navStatus == NavSdkStatus.NAVIGATING,
-                    activeColor = ElectricCyan
+                    activeColor = themeColors.accent
                 )
                 val isDetectorActive = unidenState is UnidenConnectionState.Connected ||
                     detectorSessionMode == DetectorSessionMode.R8_ACTIVE
@@ -287,11 +285,7 @@ internal fun HeroTelemetryBanner(
                 StatusDotPill(
                     label = detectorPillLabel,
                     active = isDetectorActive || isScanningDetector,
-                    activeColor = when {
-                        isDetectorActive -> SignalEmerald
-                        isScanningDetector -> ElectricCyan
-                        else -> ElectricCyan
-                    },
+                    activeColor = if (isDetectorActive) SignalEmerald else themeColors.accent,
                     modifier = Modifier.testTag("cockpit_detector_status_pill")
                 )
                 StatusDotPill(
@@ -306,14 +300,15 @@ internal fun HeroTelemetryBanner(
                 unidenState !is UnidenConnectionState.Connecting &&
                 detectorSessionMode == DetectorSessionMode.STANDALONE_GPS
             AnimatedVisibility(visible = showScanForDetectorChip) {
+                val barShape = RoundedCornerShape(themeColors.cardCornerRadius)
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = CockpitCardElevated.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.32f)),
+                    shape = barShape,
+                    color = themeColors.cardElevated.copy(alpha = 0.88f),
+                    border = BorderStroke(themeColors.cardBorderWidth, themeColors.outline),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(barShape)
                         .clickable(onClick = onScanForDetector)
                         .testTag("cockpit_scan_detector_chip")
                 ) {
@@ -332,7 +327,7 @@ internal fun HeroTelemetryBanner(
                             Icon(
                                 imageVector = Icons.Default.GpsFixed,
                                 contentDescription = stringResource(R.string.detector_scan_chip_cd),
-                                tint = ElectricCyan,
+                                tint = themeColors.accent,
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
@@ -340,7 +335,7 @@ internal fun HeroTelemetryBanner(
                                 fontFamily = MonoFontFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFFF1F5F9),
+                                color = themeColors.textPrimary,
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
@@ -350,8 +345,8 @@ internal fun HeroTelemetryBanner(
                         Spacer(modifier = Modifier.width(6.dp))
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = ElectricCyan.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f))
+                            color = themeColors.accentContainer,
+                            border = BorderStroke(1.dp, themeColors.accent.copy(alpha = 0.55f))
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -361,14 +356,14 @@ internal fun HeroTelemetryBanner(
                                 Icon(
                                     imageVector = Icons.Default.Radar,
                                     contentDescription = null,
-                                    tint = ElectricCyan,
+                                    tint = themeColors.onAccentContainer,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
                                     text = stringResource(R.string.detector_scan_chip_action),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = ElectricCyan,
+                                    color = themeColors.onAccentContainer,
                                     maxLines = 1,
                                     softWrap = false
                                 )
@@ -388,12 +383,13 @@ private fun StatusDotPill(
     activeColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val themeColors = RadarTheme.colors
     Surface(
         shape = RoundedCornerShape(50),
-        color = if (active) activeColor.copy(alpha = 0.18f) else CockpitCardElevated.copy(alpha = 0.85f),
+        color = if (active) activeColor.copy(alpha = 0.18f) else themeColors.cardElevated.copy(alpha = 0.85f),
         border = BorderStroke(
             1.dp,
-            if (active) activeColor.copy(alpha = 0.6f) else CockpitOutline
+            if (active) activeColor.copy(alpha = 0.6f) else themeColors.outline
         ),
         modifier = modifier
     ) {
@@ -406,13 +402,13 @@ private fun StatusDotPill(
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(if (active) activeColor else TextMuted)
+                    .background(if (active) activeColor else themeColors.textMuted)
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
-                color = if (active) activeColor else Color(0xFFCBD5E1),
+                color = if (active) activeColor else themeColors.textSecondary,
                 maxLines = 1,
                 softWrap = false
             )

@@ -576,6 +576,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     internal fun wakeNavigationControls() {
         invalidate()
+        if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+            hudBinder.updateTopCornerBadges()
+            hudBinder.refreshAllOverlayBounds()
+        }
     }
 
     internal fun handleAlertBannerTap(): Boolean = hudBinder.handleAlertBannerTap()

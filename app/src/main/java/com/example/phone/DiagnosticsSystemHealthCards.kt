@@ -1027,22 +1027,14 @@ fun DiagnosticsCollapsibleTraceHeader(
     isWarning: Boolean = false
 ) {
     val colors = RadarTheme.colors
-    val headerAccent = when {
-        isWarning -> RadarAmber
-        colors.isBanditMode -> colors.headerText
-        else -> ElectricCyan
-    }
+    val headerAccent = if (isWarning) RadarAmber else colors.headerText
     Surface(
         color = colors.cardElevated,
         border = BorderStroke(
             width = colors.cardBorderWidth,
-            color = when {
-                isWarning -> RadarAmber.copy(alpha = 0.65f)
-                colors.isBanditMode -> colors.outline
-                else -> ElectricCyan.copy(alpha = 0.45f)
-            }
+            color = if (isWarning) RadarAmber.copy(alpha = 0.65f) else colors.outline
         ),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
@@ -1074,7 +1066,7 @@ fun DiagnosticsCollapsibleTraceHeader(
                     text = summaryOneLine,
                     fontFamily = MonoFontFamily,
                     fontSize = 11.sp,
-                    color = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF475569),
+                    color = colors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1104,25 +1096,20 @@ fun DiagnosticsSelfModeReplayCard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
-    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val primaryTextColor = colors.textPrimary
+    val secondaryTextColor = colors.textSecondary
     val anyReplayActive = replayState.isRunning || replayState.isSimulationLoopActive
     val borderColor = when {
         replayState.activeFault != ReplayFaultMode.NONE -> RadarAmber.copy(alpha = 0.75f)
         anyReplayActive -> SignalEmerald.copy(alpha = 0.7f)
-        colors.isBanditMode -> colors.outline
-        else -> ElectricCyan.copy(alpha = 0.45f)
+        else -> colors.outline
     }
-    val headerAccent = when {
-        anyReplayActive -> SignalEmerald
-        colors.isBanditMode -> colors.headerText
-        else -> ElectricCyan
-    }
+    val headerAccent = if (anyReplayActive) SignalEmerald else colors.headerText
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(colors.cardBorderWidth, borderColor),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
             .testTag("diagnostics_self_mode_replay_card")
@@ -1240,8 +1227,8 @@ fun DiagnosticsSelfModeReplayCard(
                             )
                         },
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmberDim else ElectricCyanDim,
-                            selectedLabelColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmber else ElectricCyan,
+                            selectedContainerColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmberDim else colors.accentContainer,
+                            selectedLabelColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmber else colors.onAccentContainer,
                             containerColor = colors.cardElevated,
                             labelColor = primaryTextColor
                         ),
@@ -1249,7 +1236,7 @@ fun DiagnosticsSelfModeReplayCard(
                             enabled = true,
                             selected = selected,
                             borderColor = colors.outline,
-                            selectedBorderColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmber else ElectricCyan
+                            selectedBorderColor = if (profile == LoopDetectorProfile.STANDALONE_GPS) RadarAmber else colors.accent
                         ),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
@@ -1497,8 +1484,8 @@ fun DiagnosticsClusterPacketMirrorCard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
-    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val primaryTextColor = colors.textPrimary
+    val secondaryTextColor = colors.textSecondary
     val tsFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
     val heartbeatText = if (snapshot.heartbeatTimestampMs > 0L) {
         tsFormatter.format(Date(snapshot.heartbeatTimestampMs))
@@ -1508,12 +1495,12 @@ fun DiagnosticsClusterPacketMirrorCard(
     val gateActive = snapshot.gateState == ClusterPacketMirrorGateState.FULL_TRIP
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(
-            1.dp,
-            if (gateActive) SignalEmerald.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f)
+            colors.cardBorderWidth,
+            if (gateActive) SignalEmerald.copy(alpha = 0.65f) else colors.outline
         ),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
             .testTag("diagnostics_cluster_packet_mirror_card")
@@ -1535,14 +1522,14 @@ fun DiagnosticsClusterPacketMirrorCard(
                     Icon(
                         imageVector = Icons.Default.Speed,
                         contentDescription = null,
-                        tint = if (gateActive) SignalEmerald else ElectricCyan,
+                        tint = if (gateActive) SignalEmerald else colors.headerText,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
                         text = "CLUSTER TBT PACKET MIRROR",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = if (gateActive) SignalEmerald else ElectricCyan
+                        color = if (gateActive) SignalEmerald else colors.headerText
                     )
                 }
                 DiagnosticsStatusChip(
@@ -1749,7 +1736,7 @@ fun DiagnosticsAiRuntimeModelsCard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val secondaryTextColor = colors.textSecondary
     val normalizedCopilotId = AiModelOverrides.normalizeModelId(
         aiCopilotModelId,
         AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID
@@ -1763,12 +1750,12 @@ fun DiagnosticsAiRuntimeModelsCard(
             normalizedTaggingId != AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(
-            width = 1.dp,
-            color = if (isCustomOverride) RadarAmber.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f)
+            width = colors.cardBorderWidth,
+            color = if (isCustomOverride) RadarAmber.copy(alpha = 0.65f) else colors.outline
         ),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
             .testTag("diagnostics_ai_models_card")
@@ -1790,14 +1777,14 @@ fun DiagnosticsAiRuntimeModelsCard(
                     Icon(
                         imageVector = Icons.Default.AutoAwesome,
                         contentDescription = null,
-                        tint = if (isCustomOverride) RadarAmber else ElectricCyan,
+                        tint = if (isCustomOverride) RadarAmber else colors.headerText,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
                         text = stringResource(R.string.diagnostics_ai_models_title),
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = if (isCustomOverride) RadarAmber else ElectricCyan,
+                        color = if (isCustomOverride) RadarAmber else colors.headerText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1834,8 +1821,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                             activeModelId = normalizedCopilotId,
                             defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
                             useGridLayout = true,
-                            accentColor = ElectricCyan,
-                            selectedContainerColor = ElectricCyanDim,
+                            accentColor = colors.onAccentContainer,
+                            selectedContainerColor = colors.accentContainer,
                             roleTestTagPrefix = "diagnostics_ai_copilot",
                             onSelectModel = onSelectCopilotModel,
                             modifier = Modifier.weight(1f)
@@ -1845,8 +1832,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                             activeModelId = normalizedTaggingId,
                             defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
                             useGridLayout = true,
-                            accentColor = SignalEmerald,
-                            selectedContainerColor = SignalEmerald.copy(alpha = 0.18f),
+                            accentColor = colors.onAccentContainer,
+                            selectedContainerColor = colors.accentContainer,
                             roleTestTagPrefix = "diagnostics_ai_tagging",
                             onSelectModel = onSelectTaggingModel,
                             modifier = Modifier.weight(1f)
@@ -1862,8 +1849,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                             activeModelId = normalizedCopilotId,
                             defaultModelId = AiModelOverrides.DEFAULT_AI_COPILOT_MODEL_ID,
                             useGridLayout = false,
-                            accentColor = ElectricCyan,
-                            selectedContainerColor = ElectricCyanDim,
+                            accentColor = colors.onAccentContainer,
+                            selectedContainerColor = colors.accentContainer,
                             roleTestTagPrefix = "diagnostics_ai_copilot",
                             onSelectModel = onSelectCopilotModel,
                             modifier = Modifier.fillMaxWidth()
@@ -1874,8 +1861,8 @@ fun DiagnosticsAiRuntimeModelsCard(
                             activeModelId = normalizedTaggingId,
                             defaultModelId = AiModelOverrides.DEFAULT_AI_TAGGING_MODEL_ID,
                             useGridLayout = false,
-                            accentColor = SignalEmerald,
-                            selectedContainerColor = SignalEmerald.copy(alpha = 0.18f),
+                            accentColor = colors.onAccentContainer,
+                            selectedContainerColor = colors.accentContainer,
                             roleTestTagPrefix = "diagnostics_ai_tagging",
                             onSelectModel = onSelectTaggingModel,
                             modifier = Modifier.fillMaxWidth()
@@ -1925,7 +1912,7 @@ private fun DiagnosticsAiRoleSelectorBlock(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val primaryTextColor = colors.textPrimary
     val isDefaultActive = activeModelId == defaultModelId
     val isKnownOption = remember(activeModelId) {
         DIAGNOSTICS_AI_MODEL_OPTIONS.any { it.modelId == activeModelId }
@@ -1952,7 +1939,7 @@ private fun DiagnosticsAiRoleSelectorBlock(
                     .padding(end = 8.dp)
             )
             Surface(
-                color = if (isDefaultActive) colors.infoBg else colors.warningBg,
+                color = if (isDefaultActive) colors.accentContainer else colors.warningBg,
                 shape = RoundedCornerShape(6.dp),
                 modifier = Modifier.testTag("${roleTestTagPrefix}_active_badge")
             ) {
@@ -1961,7 +1948,7 @@ private fun DiagnosticsAiRoleSelectorBlock(
                     fontFamily = MonoFontFamily,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (isDefaultActive) colors.onInfo else colors.onWarning,
+                    color = if (isDefaultActive) colors.onAccentContainer else colors.onWarning,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -2036,7 +2023,7 @@ private fun DiagnosticsAiModelOptionChip(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val unselectedTextColor = if (colors.isDark) TextPrimary else Color(0xFF0F172A)
+    val unselectedTextColor = colors.textPrimary
     FilterChip(
         selected = isSelected,
         onClick = onClick,
@@ -2060,7 +2047,7 @@ private fun DiagnosticsAiModelOptionChip(
             enabled = true,
             selected = isSelected,
             borderColor = colors.outline,
-            selectedBorderColor = accentColor.copy(alpha = 0.8f),
+            selectedBorderColor = colors.accent.copy(alpha = 0.8f),
             borderWidth = 1.dp,
             selectedBorderWidth = 1.5.dp
         ),
@@ -2078,24 +2065,24 @@ fun DiagnosticsPlayCompliantAaLayoutCard(
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
-    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
-    val accentColor = if (playCompliantAaLayoutEnabled) SignalEmerald else ElectricCyan
+    val primaryTextColor = colors.textPrimary
+    val secondaryTextColor = colors.textSecondary
+    val accentColor = if (playCompliantAaLayoutEnabled) SignalEmerald else colors.headerText
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(
-            width = 1.dp,
+            width = colors.cardBorderWidth,
             color = if (playCompliantAaLayoutEnabled) {
                 SignalEmerald.copy(alpha = 0.65f)
             } else {
-                ElectricCyan.copy(alpha = 0.45f)
+                colors.outline
             }
         ),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(colors.cardCornerRadius))
             .toggleable(
                 value = playCompliantAaLayoutEnabled,
                 role = Role.Switch,
