@@ -3,6 +3,7 @@ package com.example.phone
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,11 +25,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.ExpandLess
@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Radar
@@ -90,18 +89,14 @@ import com.example.service.VehicleProfileMonitor
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.ConvertibleInteriorColor
 import com.example.state.ConvertibleRoofMode
-import com.example.state.ModelPaintCatalog
 import com.example.state.MustangBodyStyle
 import com.example.state.MysteryAnimationFrame
-import com.example.state.MysteryVehicleVariant
 import com.example.state.PairedBtDevice
 import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
-import com.example.state.VehicleProfileClassifier
-import com.example.state.VehicleStripeStyle
 import com.example.ui.theme.RadarTheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -110,6 +105,19 @@ import kotlin.math.roundToInt
 
 private const val FORGET_HOLD_DURATION_MS = 1_500L
 private const val FORGET_TICK_MS = 20L
+
+internal const val EDITOR_SECTION_COLOR_FINISH = "color_finish"
+internal const val EDITOR_SECTION_STRIPES = "stripes"
+internal const val EDITOR_SECTION_VEHICLE_MODEL = "vehicle_model"
+internal const val EDITOR_SECTION_ROOF_TRIM_CABIN = "roof_trim_cabin"
+internal const val EDITOR_SECTION_REACTIVE_EFFECTS = "reactive_effects"
+internal const val EDITOR_SECTION_MAP_SCALE_STORAGE = "map_scale_storage"
+
+/**
+ * High-contrast dark asphalt inner road backdrop used inside the theme-framed vehicle preview
+ * medallion so white, silver, and blue cars as well as headlight beams remain crisp across all themes.
+ */
+private val PreviewInnerAsphaltBackdrop = Color(0xFF0A0E17)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -145,7 +153,7 @@ internal fun GarageVehicleCard(
         profile.guestDaysRemaining()
     }
 
-    val miniAvatarBitmap = remember(appearance, convertibleTopDown) {
+    val miniAvatarRawBitmap = remember(appearance, convertibleTopDown) {
         MachEVehicleDrawable.createBitmap(
             sizePx = 112,
             headlightsOn = true,
@@ -157,7 +165,10 @@ internal fun GarageVehicleCard(
             convertibleTopDown = convertibleTopDown,
             mysteryAnimationFrame = MysteryAnimationFrame.STATIC,
             compactMode = true
-        ).asImageBitmap()
+        )
+    }
+    val miniAvatarBitmap = remember(miniAvatarRawBitmap) {
+        miniAvatarRawBitmap.takeIf { !it.isRecycled }?.asImageBitmap()
     }
 
     val isHighlighted = (allowInlineExpand && isExpanded) || isSelectedInMasterPane
@@ -216,20 +227,31 @@ internal fun GarageVehicleCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Compact live mini-avatar in dark cockpit medallion
-                    Box(
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF0F172A))
-                            .border(1.dp, Color(0xFF334155), RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center
+                    // Theme-aware compact mini-avatar medallion with high-contrast inner asphalt well
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isHighlighted) colors.accent.copy(alpha = 0.75f) else colors.outline
+                        ),
+                        modifier = Modifier.size(54.dp)
                     ) {
-                        Image(
-                            bitmap = miniAvatarBitmap,
-                            contentDescription = null,
-                            modifier = Modifier.size(48.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .padding(2.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(PreviewInnerAsphaltBackdrop),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (miniAvatarBitmap != null && !miniAvatarRawBitmap.isRecycled) {
+                                Image(
+                                    bitmap = miniAvatarBitmap,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(48.dp)
+                                )
+                            }
+                        }
                     }
 
                     Column(
@@ -467,6 +489,14 @@ internal fun GarageVehicleCard(
     }
 }
 
+/**
+ * Multi-open collapsible vehicle customization editor used both inline on folded (`< 600dp`)
+ * screens and inside the right-hand master-detail pane on unfolded (`>= 600dp`) screens.
+ *
+ * When [scrollableSectionsState] is provided (unfolded right pane), the theme-aware Live Car
+ * Preview card stays pinned at the top of the editor column while the 6 multi-open collapsible
+ * sections scroll smoothly beneath it.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GarageVehicleExpandedEditor(
@@ -482,7 +512,9 @@ internal fun GarageVehicleExpandedEditor(
     onSetGaragePin: (Boolean) -> Unit,
     onForgetVehicle: () -> Unit,
     onRefreshPairedDevices: () -> Unit,
-    showTopDivider: Boolean = true
+    showTopDivider: Boolean = true,
+    scrollableSectionsState: ScrollState? = null,
+    modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
     var previewHeadlightsOn by remember(profile.id) { mutableStateOf(true) }
@@ -498,6 +530,26 @@ internal fun GarageVehicleExpandedEditor(
     }
     var mysteryPhaseTick by remember(profile.id) { mutableIntStateOf(0) }
     var nameDraft by remember(profile.id) { mutableStateOf(profile.displayName) }
+
+    // Multi-open collapsible section state: Color & Finish is expanded by default
+    // (or Vehicle Model if the profile is currently set to Mystery '?').
+    var expandedSections by remember(profile.id) {
+        mutableStateOf(
+            if (appearance.model == VehicleAvatarModel.MYSTERY) {
+                setOf(EDITOR_SECTION_COLOR_FINISH, EDITOR_SECTION_VEHICLE_MODEL)
+            } else {
+                setOf(EDITOR_SECTION_COLOR_FINISH)
+            }
+        )
+    }
+
+    val toggleSection: (String) -> Unit = { sectionKey ->
+        expandedSections = if (sectionKey in expandedSections) {
+            expandedSections - sectionKey
+        } else {
+            expandedSections + sectionKey
+        }
+    }
 
     LaunchedEffect(
         profile.id,
@@ -523,7 +575,6 @@ internal fun GarageVehicleExpandedEditor(
 
     val selectedModel = appearance.model
     val resolvedSwatch = appearance.resolvedPaintSwatch
-    val effectiveStripe = appearance.effectiveStripeStyle
     val effectivePreviewTopDown = appearance.isRoofEffectivelyOpen(
         convertibleTopDown || (
             previewOpenRoof &&
@@ -586,7 +637,7 @@ internal fun GarageVehicleExpandedEditor(
         )
     }
 
-    val previewBitmap = remember(
+    val previewRawBitmap = remember(
         appearance,
         effectivePreviewTopDown,
         previewHeadlightsOn,
@@ -604,7 +655,10 @@ internal fun GarageVehicleExpandedEditor(
             convertibleTopDown = effectivePreviewTopDown,
             mysteryAnimationFrame = previewMysteryFrame,
             reactiveEffects = previewReactiveEffects
-        ).asImageBitmap()
+        )
+    }
+    val previewBitmap = remember(previewRawBitmap) {
+        previewRawBitmap.takeIf { !it.isRecycled }?.asImageBitmap()
     }
 
     val saveAppearanceMutation: (VehicleAvatarAppearance) -> Unit = { rawNext ->
@@ -628,268 +682,163 @@ internal fun GarageVehicleExpandedEditor(
         previewHeadlightsOn = previewHeadlightsOn
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp)
-            .padding(bottom = 16.dp)
-            .testTag("garage_vehicle_editor_${profile.id}"),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        if (showTopDivider) {
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        }
+    val currentScale = profile.effectiveMapIconScale()
+    val defaultScale = VehicleProfile.defaultMapIconScaleForModel(profile.avatarModel)
+    val currentHazardScale = profile.effectiveHazardIconScale()
+    var hazardSliderPosition by remember(profile.id, currentHazardScale) {
+        mutableFloatStateOf(currentHazardScale)
+    }
+    val formattedHazardScale = VehicleProfile.formatHazardIconScale(hazardSliderPosition)
 
-        // 1. Live Dark Cockpit Preview Stage
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = Color(0xFF0F172A),
-            border = BorderStroke(1.dp, Color(0xFF334155)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("garage_preview_stage_${profile.id}")
-        ) {
-            BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
+    val renderCollapsibleSections: @Composable () -> Unit = {
+        // 1. Color & Finish (Expanded by default; hidden for Mystery '?')
+        AnimatedVisibility(visible = selectedModel != VehicleAvatarModel.MYSTERY) {
+            GarageCollapsibleEditorSection(
+                title = "Color & Finish",
+                summary = "${resolvedSwatch.displayName} • ${appearance.paintFinish.displayName}",
+                expanded = EDITOR_SECTION_COLOR_FINISH in expandedSections,
+                onToggleExpanded = { toggleSection(EDITOR_SECTION_COLOR_FINISH) },
+                sectionTestTag = "garage_section_color_finish_${profile.id}",
+                headerTestTag = "garage_section_color_finish_header_${profile.id}",
+                summaryTestTag = "garage_section_color_finish_summary_${profile.id}",
+                bodyTestTag = "garage_section_color_finish_body_${profile.id}"
             ) {
-                val isNarrow = maxWidth < 300.dp
-                val boxSize = if (isNarrow) 80.dp else 94.dp
-                val imgSize = if (isNarrow) 76.dp else 90.dp
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (isNarrow) 10.dp else 12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier.size(boxSize),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Image(
-                            bitmap = previewBitmap,
-                            contentDescription = "$previewTitle in ${resolvedSwatch.displayName}",
-                            modifier = Modifier.size(imgSize)
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = previewTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFFF8FAFC),
-                            maxLines = 2,
-                            softWrap = true,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = previewSubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1),
-                            maxLines = 3,
-                            softWrap = true,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (testReactiveEffectsActive && appearance.supportsReactiveEffects) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color(0xFF7F1D1D).copy(alpha = 0.65f),
-                                border = BorderStroke(1.dp, Color(0xFFEF4444)),
-                                modifier = Modifier.testTag("garage_reactive_test_active_badge_${profile.id}")
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.avatar_reactive_test_effects_badge),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFFECACA),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                        if (appearance.isOpenRoofWeatherApplicable &&
-                            appearance.convertibleRoofMode == ConvertibleRoofMode.AUTO_WEATHER
-                        ) {
-                            val isSunroofMode = appearance.isSunroofWeatherActive
-                            val weatherBadgeText = when {
-                                appearance.isRoofCargoBoxBlockingSunroof ->
-                                    "Cargo Box Active • Sunroof Closed"
-                                ambientWeather == null ->
-                                    stringResource(R.string.avatar_weather_pending_badge)
-                                ambientWeather.isPrecipitating ->
-                                    if (isSunroofMode) {
-                                        "${ambientWeather.temperatureF.roundToInt()}°F • Rain (Sunroof Closed)"
-                                    } else {
-                                        stringResource(
-                                            R.string.avatar_weather_rain_top_up_badge,
-                                            ambientWeather.temperatureF.roundToInt()
-                                        )
-                                    }
-                                convertibleTopDown ->
-                                    if (isSunroofMode) {
-                                        "${ambientWeather.temperatureF.roundToInt()}°F • Clear (Sunroof Open)"
-                                    } else {
-                                        stringResource(
-                                            R.string.avatar_weather_top_down_badge,
-                                            ambientWeather.temperatureF.roundToInt()
-                                        )
-                                    }
-                                else ->
-                                    if (isSunroofMode) {
-                                        "${ambientWeather.temperatureF.roundToInt()}°F • Cool (Sunroof Closed)"
-                                    } else {
-                                        stringResource(
-                                            R.string.avatar_weather_cool_top_up_badge,
-                                            ambientWeather.temperatureF.roundToInt()
-                                        )
-                                    }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (convertibleTopDown) Color(0xFF14532D) else Color(0xFF1E293B),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (convertibleTopDown) Color(0xFF22C55E) else Color(0xFF475569)
-                                )
-                            ) {
-                                Text(
-                                    text = weatherBadgeText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (convertibleTopDown) Color(0xFFDCFCE7) else Color(0xFFCBD5E1),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-
-                        FilterChip(
-                            selected = previewHeadlightsOn,
-                            onClick = { previewHeadlightsOn = !previewHeadlightsOn },
-                            label = {
-                                Text(
-                                    text = stringResource(
-                                        if (previewHeadlightsOn) {
-                                            R.string.vehicle_avatar_preview_night
-                                        } else {
-                                            R.string.vehicle_avatar_preview_day
-                                        }
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (previewHeadlightsOn) {
-                                        Icons.Default.NightlightRound
-                                    } else {
-                                        Icons.Default.LightMode
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = Color(0xFF1E293B),
-                                labelColor = Color(0xFFE2E8F0),
-                                iconColor = Color(0xFFFBBF24),
-                                selectedContainerColor = Color(0xFF1E3A5F),
-                                selectedLabelColor = Color(0xFFE0F2FE),
-                                selectedLeadingIconColor = Color(0xFF38BDF8)
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = previewHeadlightsOn,
-                                borderColor = Color(0xFF475569),
-                                selectedBorderColor = Color(0xFF38BDF8)
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("garage_headlight_toggle_${profile.id}")
-                        )
-                    }
-                }
+                VehiclePaintFinishSelector(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation
+                )
+                BodyPaintPaletteSection(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation,
+                    swatchTagPrefix = "garage_color_${profile.id}",
+                    sectionTitle = stringResource(R.string.vehicle_avatar_paint_label)
+                )
             }
         }
 
-        // 2. Vehicle Display Name
-        OutlinedTextField(
-            value = nameDraft,
-            onValueChange = { updated ->
-                nameDraft = updated
-                val edited = profile.withEditedDisplayName(updated)
-                if (edited.displayName != profile.displayName || edited.hasCustomName != profile.hasCustomName) {
-                    onSaveProfile(edited)
-                }
-            },
-            label = { Text(stringResource(R.string.garage_field_name_label)) },
-            placeholder = { Text(stringResource(R.string.garage_field_name_placeholder)) },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = colors.accent,
-                unfocusedBorderColor = colors.outline,
-                focusedTextColor = colors.textPrimary,
-                unfocusedTextColor = colors.textPrimary,
-                focusedLabelColor = colors.accent,
-                unfocusedLabelColor = colors.textSecondary
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("garage_name_input_${profile.id}")
-        )
-
-        // 3. 2-Tab Avatar Model Picker ("Custom Bodies" / "Featured Models" + "?" Mystery slot)
-        VehicleModelTwoTabPicker(
-            selectedModel = selectedModel,
-            onSelectModel = { model ->
-                previewOpenRoof = false
-                testReactiveEffectsActive = false
-                val nextInterior = when {
-                    model == VehicleAvatarModel.BMW_E93 && selectedModel != VehicleAvatarModel.BMW_E93 ->
-                        ConvertibleInteriorColor.CORAL_CARMINE_RED
-                    model == VehicleAvatarModel.MUSTANG && selectedModel != VehicleAvatarModel.MUSTANG ->
-                        ConvertibleInteriorColor.BLACK
-                    else -> appearance.convertibleInteriorColor
-                }
-                saveAppearanceMutation(
-                    appearance.copy(
-                        model = model,
-                        convertibleInteriorColor = nextInterior
-                    )
+        // 2. Stripes (Collapsed by default; hidden on models without stripes)
+        AnimatedVisibility(visible = selectedModel.supportsStripes) {
+            GarageCollapsibleEditorSection(
+                title = "Stripes",
+                summary = appearance.resolvedStripeDisplayName,
+                expanded = EDITOR_SECTION_STRIPES in expandedSections,
+                onToggleExpanded = { toggleSection(EDITOR_SECTION_STRIPES) },
+                sectionTestTag = "garage_section_stripes_${profile.id}",
+                headerTestTag = "garage_section_stripes_header_${profile.id}",
+                summaryTestTag = "garage_section_stripes_summary_${profile.id}",
+                bodyTestTag = "garage_section_stripes_body_${profile.id}"
+            ) {
+                VehicleStripesSectionContent(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation
                 )
-            },
-            modelChipTagPrefix = "garage_model_${profile.id}",
-            tabTagPrefix = "garage_model_tab_${profile.id}"
-        )
+            }
+        }
 
-        // 4. Model-Filtered Factory Paint Swatches + "+ Custom" HSV Wheel / Hex Picker (Hidden for Mystery)
-        AnimatedVisibility(visible = selectedModel != VehicleAvatarModel.MYSTERY) {
-            BodyPaintPaletteSection(
+        // 3. Vehicle Model (Collapsed by default)
+        val modelSectionSummary = when {
+            selectedModel == VehicleAvatarModel.MYSTERY ->
+                "Mystery • ${appearance.mysteryVehicleVariant.shortLabel}"
+            selectedModel == VehicleAvatarModel.MUSTANG ->
+                "Ford Mustang • ${appearance.mustangBodyStyle.displayName}"
+            selectedModel == VehicleAvatarModel.PICKUP_TRUCK ->
+                "${selectedModel.displayName} • ${appearance.pickupCabStyle.shortLabel} • ${appearance.pickupBedLength.shortLabel}"
+            else -> selectedModel.displayName
+        }
+        GarageCollapsibleEditorSection(
+            title = "Vehicle Model",
+            summary = modelSectionSummary,
+            expanded = EDITOR_SECTION_VEHICLE_MODEL in expandedSections,
+            onToggleExpanded = { toggleSection(EDITOR_SECTION_VEHICLE_MODEL) },
+            sectionTestTag = "garage_section_vehicle_model_${profile.id}",
+            headerTestTag = "garage_section_vehicle_model_header_${profile.id}",
+            summaryTestTag = "garage_section_vehicle_model_summary_${profile.id}",
+            bodyTestTag = "garage_section_vehicle_model_body_${profile.id}"
+        ) {
+            VehicleModelTwoTabPicker(
+                selectedModel = selectedModel,
+                onSelectModel = { model ->
+                    previewOpenRoof = false
+                    testReactiveEffectsActive = false
+                    val nextInterior = when {
+                        model == VehicleAvatarModel.BMW_E93 && selectedModel != VehicleAvatarModel.BMW_E93 ->
+                            ConvertibleInteriorColor.CORAL_CARMINE_RED
+                        model == VehicleAvatarModel.MUSTANG && selectedModel != VehicleAvatarModel.MUSTANG ->
+                            ConvertibleInteriorColor.BLACK
+                        else -> appearance.convertibleInteriorColor
+                    }
+                    saveAppearanceMutation(
+                        appearance.copy(
+                            model = model,
+                            convertibleInteriorColor = nextInterior
+                        )
+                    )
+                },
+                modelChipTagPrefix = "garage_model_${profile.id}",
+                tabTagPrefix = "garage_model_tab_${profile.id}",
+                showHeaderTitle = false
+            )
+            VehicleModelBodyVariantSectionContent(
                 appearance = appearance,
                 onUpdateAppearance = saveAppearanceMutation,
-                swatchTagPrefix = "garage_color_${profile.id}",
-                sectionTitle = stringResource(R.string.vehicle_avatar_paint_label)
+                includeMustangSoftTopSelectorInline = false
             )
         }
 
-        // 5. Racing Stripes & Model-Specific Phase 3 + Reactive Effects Controls
-        VehicleAvatarModelControls(
-            appearance = appearance,
-            onUpdateAppearance = saveAppearanceMutation,
-            previewOpenRoof = previewOpenRoof,
-            onTogglePreviewOpenRoof = { previewOpenRoof = it },
-            testReactiveEffectsActive = testReactiveEffectsActive,
-            onToggleTestReactiveEffects = { testReactiveEffectsActive = it }
-        )
-
-        // 6. Per-Vehicle Map Icon Scale [1.0x / 1.25x / 1.5x / 2.0x / 2.5x] & Hazard & Police Icon Scale [1.0x – 4.0x]
-        val currentScale = profile.effectiveMapIconScale()
-        val defaultScale = VehicleProfile.defaultMapIconScaleForModel(profile.avatarModel)
-        val currentHazardScale = profile.effectiveHazardIconScale()
-        var hazardSliderPosition by remember(profile.id, currentHazardScale) {
-            mutableFloatStateOf(currentHazardScale)
+        // 4. Roof, Trim & Cabin (Collapsed by default; shown only when applicable)
+        val showRoofTrimCabinSection = hasRoofTrimCabinControls(appearance)
+        AnimatedVisibility(visible = showRoofTrimCabinSection) {
+            GarageCollapsibleEditorSection(
+                title = "Roof, Trim & Cabin",
+                summary = buildRoofTrimCabinSummary(
+                    appearance = appearance,
+                    convertibleTopDown = effectivePreviewTopDown
+                ),
+                expanded = EDITOR_SECTION_ROOF_TRIM_CABIN in expandedSections,
+                onToggleExpanded = { toggleSection(EDITOR_SECTION_ROOF_TRIM_CABIN) },
+                sectionTestTag = "garage_section_roof_trim_cabin_${profile.id}",
+                headerTestTag = "garage_section_roof_trim_cabin_header_${profile.id}",
+                summaryTestTag = "garage_section_roof_trim_cabin_summary_${profile.id}",
+                bodyTestTag = "garage_section_roof_trim_cabin_body_${profile.id}"
+            ) {
+                VehicleRoofTrimCabinSectionContent(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation,
+                    previewOpenRoof = previewOpenRoof,
+                    onTogglePreviewOpenRoof = { previewOpenRoof = it },
+                    includeMustangSoftTopSelector = true
+                )
+            }
         }
-        val formattedHazardScale = VehicleProfile.formatHazardIconScale(hazardSliderPosition)
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
+        // 5. Reactive Effects (Existing collapsible card, collapsed by default)
+        AnimatedVisibility(visible = appearance.supportsReactiveEffects) {
+            VehicleReactiveEffectsSection(
+                appearance = appearance,
+                onUpdateAppearance = saveAppearanceMutation,
+                testReactiveEffectsActive = testReactiveEffectsActive,
+                onToggleTestReactiveEffects = { testReactiveEffectsActive = it },
+                expandedOverride = EDITOR_SECTION_REACTIVE_EFFECTS in expandedSections,
+                onToggleExpandedOverride = { toggleSection(EDITOR_SECTION_REACTIVE_EFFECTS) }
+            )
+        }
+
+        // 6. Map Scale & Storage (Collapsed by default)
+        val storageBadgeSummary = stringResource(
+            if (profile.isRentalGuest) R.string.garage_guest_badge_label else R.string.garage_badge_label
+        )
+        val scaleSummary = VehicleProfile.formatMapIconScale(currentScale, profile.avatarModel)
+        GarageCollapsibleEditorSection(
+            title = "Map Scale & Storage",
+            summary = "$scaleSummary • $storageBadgeSummary • ${appearance.headlightTemp.shortLabel}",
+            expanded = EDITOR_SECTION_MAP_SCALE_STORAGE in expandedSections,
+            onToggleExpanded = { toggleSection(EDITOR_SECTION_MAP_SCALE_STORAGE) },
+            sectionTestTag = "garage_section_map_scale_storage_${profile.id}",
+            headerTestTag = "garage_section_map_scale_storage_header_${profile.id}",
+            summaryTestTag = "garage_section_map_scale_storage_summary_${profile.id}",
+            bodyTestTag = "garage_section_map_scale_storage_body_${profile.id}"
+        ) {
+            // 6a. Per-Vehicle Map Icon Scale [1.0x / 1.25x / 1.5x / 2.0x / 2.5x]
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.garage_map_scale_label),
@@ -954,7 +903,7 @@ internal fun GarageVehicleExpandedEditor(
             // 6b. Per-Vehicle Hazard & Police Icon Scale Slider (1.0x – 4.0x, step 0.25x, default 2.0x)
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, colors.outline),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1052,79 +1001,374 @@ internal fun GarageVehicleExpandedEditor(
                     }
                 }
             }
-        }
 
-        // 7. Garage / Guest Pin Toggle
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = stringResource(R.string.garage_pin_section_label),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary
+            // 6c. Headlight Beam Temp (Cool LED / Warm Halogen / French Yellow)
+            VehicleHeadlightBeamTempSectionContent(
+                appearance = appearance,
+                onUpdateAppearance = saveAppearanceMutation
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val pinnedGarage = !profile.isRentalGuest
-                GaragePinOptionPill(
-                    label = stringResource(R.string.garage_pin_garage_option),
-                    icon = Icons.Default.Garage,
-                    selected = pinnedGarage,
-                    onClick = { onSetGaragePin(true) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("garage_pin_garage_${profile.id}")
+
+            // 6d. Storage Slot (Garage / Guest)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.garage_pin_section_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
                 )
-                GaragePinOptionPill(
-                    label = stringResource(R.string.garage_pin_guest_option),
-                    icon = Icons.Default.Schedule,
-                    selected = !pinnedGarage,
-                    onClick = { onSetGaragePin(false) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("garage_pin_guest_${profile.id}")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val pinnedGarage = !profile.isRentalGuest
+                    GaragePinOptionPill(
+                        label = stringResource(R.string.garage_pin_garage_option),
+                        icon = Icons.Default.Garage,
+                        selected = pinnedGarage,
+                        onClick = { onSetGaragePin(true) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("garage_pin_garage_${profile.id}")
+                    )
+                    GaragePinOptionPill(
+                        label = stringResource(R.string.garage_pin_guest_option),
+                        icon = Icons.Default.Schedule,
+                        selected = !pinnedGarage,
+                        onClick = { onSetGaragePin(false) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("garage_pin_guest_${profile.id}")
+                    )
+                }
+                Text(
+                    text = stringResource(
+                        if (profile.isRentalGuest) {
+                            R.string.garage_pin_guest_caption
+                        } else {
+                            R.string.garage_pin_garage_caption
+                        }
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
                 )
             }
-            Text(
-                text = stringResource(
-                    if (profile.isRentalGuest) {
-                        R.string.garage_pin_guest_caption
-                    } else {
-                        R.string.garage_pin_garage_caption
+
+            // 6e. Vehicle Display Name
+            OutlinedTextField(
+                value = nameDraft,
+                onValueChange = { updated ->
+                    nameDraft = updated
+                    val edited = profile.withEditedDisplayName(updated)
+                    if (edited.displayName != profile.displayName || edited.hasCustomName != profile.hasCustomName) {
+                        onSaveProfile(edited)
                     }
+                },
+                label = { Text(stringResource(R.string.garage_field_name_label)) },
+                placeholder = { Text(stringResource(R.string.garage_field_name_placeholder)) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = colors.accent,
+                    unfocusedBorderColor = colors.outline,
+                    focusedTextColor = colors.textPrimary,
+                    unfocusedTextColor = colors.textPrimary,
+                    focusedLabelColor = colors.accent,
+                    unfocusedLabelColor = colors.textSecondary
                 ),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("garage_name_input_${profile.id}")
+            )
+
+            // 6f. Bluetooth Binding Selector
+            GarageBluetoothBindingSelector(
+                profile = profile,
+                connectedIdentity = connectedIdentity,
+                pairedDevices = pairedDevices,
+                hasBluetoothPermission = hasBluetoothPermission,
+                onSelectBinding = { address, name ->
+                    onSaveProfile(
+                        profile.copy(
+                            bluetoothAddress = address,
+                            bluetoothName = name
+                        )
+                    )
+                },
+                onRefreshPairedDevices = onRefreshPairedDevices
+            )
+
+            // 6g. 1.5-Second Hold-to-Confirm "Forget Vehicle" Button
+            HoldToForgetVehicleButton(
+                vehicleName = profile.displayName,
+                canForget = !isActiveVehicle,
+                onConfirmedForget = onForgetVehicle,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("garage_forget_button_${profile.id}")
             )
         }
+    }
 
-        // 8. Bluetooth Binding Selector
-        GarageBluetoothBindingSelector(
-            profile = profile,
-            connectedIdentity = connectedIdentity,
-            pairedDevices = pairedDevices,
-            hasBluetoothPermission = hasBluetoothPermission,
-            onSelectBinding = { address, name ->
-                onSaveProfile(
-                    profile.copy(
-                        bluetoothAddress = address,
-                        bluetoothName = name
-                    )
-                )
-            },
-            onRefreshPairedDevices = onRefreshPairedDevices
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp)
+            .padding(bottom = if (scrollableSectionsState == null) 16.dp else 0.dp)
+            .testTag("garage_vehicle_editor_${profile.id}"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (showTopDivider) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        }
+
+        // Pinned / Top Theme-Aware Live Vehicle Preview Stage
+        GarageThemeAwareVehiclePreviewCard(
+            profileId = profile.id,
+            previewTitle = previewTitle,
+            previewSubtitle = previewSubtitle,
+            resolvedSwatchDisplayName = resolvedSwatch.displayName,
+            previewRawBitmap = previewRawBitmap,
+            previewBitmap = previewBitmap,
+            previewHeadlightsOn = previewHeadlightsOn,
+            onTogglePreviewHeadlights = { previewHeadlightsOn = !previewHeadlightsOn },
+            appearance = appearance,
+            convertibleTopDown = convertibleTopDown,
+            ambientWeather = ambientWeather,
+            testReactiveEffectsActive = testReactiveEffectsActive
         )
 
-        // 9. 1.5-Second Hold-to-Confirm "Forget Vehicle" Button
-        HoldToForgetVehicleButton(
-            vehicleName = profile.displayName,
-            canForget = !isActiveVehicle,
-            onConfirmedForget = onForgetVehicle,
+        if (scrollableSectionsState != null) {
+            // Unfolded Master-Detail Right Pane: preview stays pinned at the top while sections scroll below
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(scrollableSectionsState)
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                renderCollapsibleSections()
+            }
+        } else {
+            // Folded Inline Accordion: preview sits directly above Color & Finish (expanded by default)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                renderCollapsibleSections()
+            }
+        }
+    }
+}
+
+/**
+ * Theme-aware live vehicle preview stage card rendered at the top of [GarageVehicleExpandedEditor].
+ *
+ * Uses the active theme's surface (`MaterialTheme.colorScheme.surface` / `cardSurfaceColor`),
+ * border (`colors.outline` / `colors.accent`), and accent tokens (`headerAccentColor`) for the card
+ * container, border, and `Night Headlights` / `Daytime DRL` button, while keeping the inner car
+ * road well dark enough (`PreviewInnerAsphaltBackdrop`) for white/silver/blue cars and headlight
+ * beams to remain crisp across Default, Pit Wall, Bandit, and imported `.zip` themes.
+ */
+@Composable
+private fun GarageThemeAwareVehiclePreviewCard(
+    profileId: String,
+    previewTitle: String,
+    previewSubtitle: String,
+    resolvedSwatchDisplayName: String,
+    previewRawBitmap: android.graphics.Bitmap,
+    previewBitmap: androidx.compose.ui.graphics.ImageBitmap?,
+    previewHeadlightsOn: Boolean,
+    onTogglePreviewHeadlights: () -> Unit,
+    appearance: VehicleAvatarAppearance,
+    convertibleTopDown: Boolean,
+    ambientWeather: AmbientWeatherSnapshot?,
+    testReactiveEffectsActive: Boolean
+) {
+    val colors = RadarTheme.colors
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (colors.isBanditMode) colors.cardBorderWidth else 1.2.dp,
+            color = colors.accent.copy(alpha = 0.65f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("garage_preview_stage_$profileId")
+    ) {
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("garage_forget_button_${profile.id}")
-        )
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            val isNarrow = maxWidth < 300.dp
+            val boxSize = if (isNarrow) 80.dp else 94.dp
+            val imgSize = if (isNarrow) 76.dp else 90.dp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (isNarrow) 10.dp else 12.dp)
+            ) {
+                // High-contrast dark asphalt road well framed by active theme border token
+                Box(
+                    modifier = Modifier
+                        .size(boxSize)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PreviewInnerAsphaltBackdrop)
+                        .border(1.dp, colors.outline, RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (previewBitmap != null && !previewRawBitmap.isRecycled) {
+                        Image(
+                            bitmap = previewBitmap,
+                            contentDescription = "$previewTitle in $resolvedSwatchDisplayName",
+                            modifier = Modifier.size(imgSize)
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = previewTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = previewSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 3,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (testReactiveEffectsActive && appearance.supportsReactiveEffects) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF7F1D1D).copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, Color(0xFFEF4444)),
+                            modifier = Modifier.testTag("garage_reactive_test_active_badge_$profileId")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.avatar_reactive_test_effects_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFFECACA),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    if (appearance.isOpenRoofWeatherApplicable &&
+                        appearance.convertibleRoofMode == ConvertibleRoofMode.AUTO_WEATHER
+                    ) {
+                        val isSunroofMode = appearance.isSunroofWeatherActive
+                        val weatherBadgeText = when {
+                            appearance.isRoofCargoBoxBlockingSunroof ->
+                                "Cargo Box Active • Sunroof Closed"
+                            ambientWeather == null ->
+                                stringResource(R.string.avatar_weather_pending_badge)
+                            ambientWeather.isPrecipitating ->
+                                if (isSunroofMode) {
+                                    "${ambientWeather.temperatureF.roundToInt()}°F • Rain (Sunroof Closed)"
+                                } else {
+                                    stringResource(
+                                        R.string.avatar_weather_rain_top_up_badge,
+                                        ambientWeather.temperatureF.roundToInt()
+                                    )
+                                }
+                            convertibleTopDown ->
+                                if (isSunroofMode) {
+                                    "${ambientWeather.temperatureF.roundToInt()}°F • Clear (Sunroof Open)"
+                                } else {
+                                    stringResource(
+                                        R.string.avatar_weather_top_down_badge,
+                                        ambientWeather.temperatureF.roundToInt()
+                                    )
+                                }
+                            else ->
+                                if (isSunroofMode) {
+                                    "${ambientWeather.temperatureF.roundToInt()}°F • Cool (Sunroof Closed)"
+                                } else {
+                                    stringResource(
+                                        R.string.avatar_weather_cool_top_up_badge,
+                                        ambientWeather.temperatureF.roundToInt()
+                                    )
+                                }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (convertibleTopDown) {
+                                colors.successBg.copy(alpha = 0.32f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (convertibleTopDown) colors.successAccent else colors.outline
+                            )
+                        ) {
+                            Text(
+                                text = weatherBadgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (convertibleTopDown) colors.successAccent else colors.textSecondary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    FilterChip(
+                        selected = previewHeadlightsOn,
+                        onClick = onTogglePreviewHeadlights,
+                        label = {
+                            Text(
+                                text = stringResource(
+                                    if (previewHeadlightsOn) {
+                                        R.string.vehicle_avatar_preview_night
+                                    } else {
+                                        R.string.vehicle_avatar_preview_day
+                                    }
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (previewHeadlightsOn) {
+                                    Icons.Default.NightlightRound
+                                } else {
+                                    Icons.Default.LightMode
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            labelColor = colors.textPrimary,
+                            iconColor = colors.accent,
+                            selectedContainerColor = colors.accent.copy(alpha = 0.20f),
+                            selectedLabelColor = colors.accent,
+                            selectedLeadingIconColor = colors.accent
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = previewHeadlightsOn,
+                            borderColor = colors.outline,
+                            selectedBorderColor = colors.accent
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("garage_headlight_toggle_$profileId")
+                    )
+                }
+            }
+        }
     }
 }
 

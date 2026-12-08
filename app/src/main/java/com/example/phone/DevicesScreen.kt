@@ -1268,9 +1268,12 @@ private fun R8TelemetryStatsTextSlot(
 
 @Composable
 private fun BleRawPacketConsoleSlot(viewModel: RadarHudViewModel) {
+    val context = LocalContext.current
     val bleHexPackets by viewModel.bleHexPackets.collectAsStateWithLifecycle()
+    val bleBufferUsedBytes by viewModel.bleBufferUsedBytes.collectAsStateWithLifecycle()
     val bleHexPaused by viewModel.bleHexPaused.collectAsStateWithLifecycle()
     val bleTotalPacketsCaptured by viewModel.bleTotalPacketsCaptured.collectAsStateWithLifecycle()
+    val bleVerboseRawDebug by viewModel.bleVerboseRawDebug.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val connectedModelName = if (unidenState is UnidenConnectionState.Connected) {
@@ -1284,9 +1287,13 @@ private fun BleRawPacketConsoleSlot(viewModel: RadarHudViewModel) {
         totalCaptured = bleTotalPacketsCaptured,
         isPaused = bleHexPaused,
         connectedModelName = connectedModelName,
+        verboseRawBleEnabled = bleVerboseRawDebug,
+        onToggleVerboseRawBle = { viewModel.toggleBleVerboseRawDebug() },
         onTogglePause = { viewModel.toggleBleHexPause() },
         onClear = { viewModel.clearBleHexPackets() },
-        onExportText = { viewModel.exportBleHexReport() }
+        onExportText = { viewModel.exportBleHexReport() },
+        bufferUsedBytes = bleBufferUsedBytes,
+        onExportLogFile = { viewModel.shareBleHexLog(context) }
     )
 }
 

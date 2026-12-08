@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -50,14 +51,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -2066,4 +2070,90 @@ private fun DiagnosticsAiModelOptionChip(
             .testTag(testTag)
     )
 }
+
+@Composable
+fun DiagnosticsPlayCompliantAaLayoutCard(
+    playCompliantAaLayoutEnabled: Boolean,
+    onTogglePlayCompliantAaLayout: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
+    val secondaryTextColor = if (colors.isDark) TextSecondary else Color(0xFF475569)
+    val accentColor = if (playCompliantAaLayoutEnabled) SignalEmerald else ElectricCyan
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (playCompliantAaLayoutEnabled) {
+                SignalEmerald.copy(alpha = 0.65f)
+            } else {
+                ElectricCyan.copy(alpha = 0.45f)
+            }
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .toggleable(
+                value = playCompliantAaLayoutEnabled,
+                role = Role.Switch,
+                onValueChange = onTogglePlayCompliantAaLayout
+            )
+            .testTag("diagnostics_play_compliant_aa_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DirectionsCar,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.diagnostics_play_compliant_aa_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = primaryTextColor
+                        )
+                        DiagnosticsStatusChip(
+                            text = if (playCompliantAaLayoutEnabled) "PREVIEW ON" else "CUSTOM HUD",
+                            isOk = !playCompliantAaLayoutEnabled
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.diagnostics_play_compliant_aa_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = secondaryTextColor
+                    )
+                }
+            }
+            Switch(
+                checked = playCompliantAaLayoutEnabled,
+                onCheckedChange = null,
+                modifier = Modifier.testTag("diagnostics_play_compliant_aa_switch")
+            )
+        }
+    }
+}
+
 

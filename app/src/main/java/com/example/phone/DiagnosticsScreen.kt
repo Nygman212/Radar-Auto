@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SyncAlt
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,6 +87,7 @@ import com.example.service.MapTileCacheManager
 import com.example.service.ReplayBogeyPreset
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
+import com.example.service.SessionGeospatialExporter.SessionExportStorageStats
 import com.example.state.AiModelOverrides
 import com.example.state.AircraftTarget
 import com.example.state.BanditModePreferences
@@ -112,6 +115,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.uniden.BleHexPacketEntry
 import com.example.uniden.BlePacketDirection
+import com.example.uniden.BlePacketLogger
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -163,13 +167,18 @@ fun DiagnosticsScreen(
     val aiCopilotModelId by viewModel.aiCopilotModelId.collectAsStateWithLifecycle()
     val aiTaggingModelId by viewModel.aiTaggingModelId.collectAsStateWithLifecycle()
     val banditPreferences by viewModel.banditModePreferences.collectAsStateWithLifecycle()
+    val playCompliantAaLayoutEnabled by viewModel.playCompliantAaLayoutEnabled.collectAsStateWithLifecycle()
     val mapTileCacheStats by MapTileCacheManager.stats.collectAsStateWithLifecycle()
     val replayState by SelfModeDriveReplayEngine.state.collectAsStateWithLifecycle()
     val clusterPacketMirror by ClusterPacketMirrorBus.latestPacket.collectAsStateWithLifecycle()
     val crashRingEntries by CrashRingBuffer.entries.collectAsStateWithLifecycle()
+    val bleVerboseRawDebug by viewModel.bleVerboseRawDebug.collectAsStateWithLifecycle()
+    val bleBufferUsedBytes by viewModel.bleBufferUsedBytes.collectAsStateWithLifecycle()
+    val sessionExportStorageStats by viewModel.sessionExportStorageStats.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
+    var bleExportStatusMessage by remember { mutableStateOf<String?>(null) }
     var manualRefreshTick by remember { mutableIntStateOf(0) }
 
     // One-shot refresh on screen entry (zero background polling loops)
@@ -257,6 +266,8 @@ fun DiagnosticsScreen(
         r8Muted = r8Muted,
         onNavigateBack = onNavigateBack,
         onTogglePause = { viewModel.toggleBleHexPause() },
+        verboseRawBleEnabled = bleVerboseRawDebug,
+        onToggleVerboseRawBle = { viewModel.toggleBleVerboseRawDebug() },
         onClear = { viewModel.clearBleHexPackets() },
         onExportText = { viewModel.exportBleHexReport() },
         onSendMuteTx = { viewModel.toggleMuteR8() },
@@ -285,9 +296,11 @@ fun DiagnosticsScreen(
         onClearSabreIpc = { viewModel.clearSabreIpcLog() },
         onExportSabreIpcText = { viewModel.formatSabreDiagnosticsReport() },
         exportStatusMessage = exportStatusMessage,
+        sessionExportStorageStats = sessionExportStorageStats,
         onExportSessionGpx = {
             exportStatusMessage = "Building 24h GPX 1.1 export..."
             viewModel.exportSessionGpx(context) { result ->
+                viewModel.refreshSessionExportStorageStats()
                 exportStatusMessage = result.fold(
                     onSuccess = { it },
                     onFailure = { "GPX export failed: ${it.localizedMessage ?: "unknown error"}" }
@@ -297,9 +310,31 @@ fun DiagnosticsScreen(
         onExportSessionGeoJson = {
             exportStatusMessage = "Building 24h GeoJSON export..."
             viewModel.exportSessionGeoJson(context) { result ->
+                viewModel.refreshSessionExportStorageStats()
                 exportStatusMessage = result.fold(
                     onSuccess = { it },
                     onFailure = { "GeoJSON export failed: ${it.localizedMessage ?: "unknown error"}" }
+                )
+            }
+        },
+        onClearSessionExportsAndBreadcrumbs = {
+            exportStatusMessage = "Clearing session exports & breadcrumbs..."
+            viewModel.clearSessionExportsAndBreadcrumbs { result ->
+                exportStatusMessage = result.fold(
+                    onSuccess = { it },
+                    onFailure = { "Clear failed: ${it.localizedMessage ?: "unknown error"}" }
+                )
+            }
+        },
+        bleBufferUsedBytes = bleBufferUsedBytes,
+        bleExportStatusMessage = bleExportStatusMessage,
+        onShareBleHexLog = {
+            viewModel.shareBleHexLog(context) { result ->
+                bleExportStatusMessage = result.fold(
+                    onSuccess = { it },
+                    onFailure = { err ->
+                        "BLE export failed: ${err.localizedMessage ?: "unknown error"}"
+                    }
                 )
             }
         },
@@ -339,7 +374,9 @@ fun DiagnosticsScreen(
         onTestCbAudio = { viewModel.testCbAudio() },
         isTestCbAudioEnabled = banditPreferences.banditModeEnabled &&
             banditPreferences.banditVoicePromptsEnabled &&
-            settings.ttsEnabled
+            settings.ttsEnabled,
+        playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
+        onTogglePlayCompliantAaLayout = { viewModel.setPlayCompliantAaLayoutEnabled(it) }
     )
 }
 
@@ -408,7 +445,16 @@ fun DiagnosticsContent(
     onToggleBanditRogerBeep: (Boolean) -> Unit = {},
     onTestCbAudio: (() -> Unit)? = {},
     isTestCbAudioEnabled: Boolean = banditPreferences.banditModeEnabled &&
-        banditPreferences.banditVoicePromptsEnabled
+        banditPreferences.banditVoicePromptsEnabled,
+    playCompliantAaLayoutEnabled: Boolean = false,
+    onTogglePlayCompliantAaLayout: (Boolean) -> Unit = {},
+    verboseRawBleEnabled: Boolean = false,
+    onToggleVerboseRawBle: () -> Unit = {},
+    sessionExportStorageStats: SessionExportStorageStats = SessionExportStorageStats(),
+    onClearSessionExportsAndBreadcrumbs: () -> Unit = {},
+    bleBufferUsedBytes: Long = 0L,
+    bleExportStatusMessage: String? = null,
+    onShareBleHexLog: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -417,6 +463,7 @@ fun DiagnosticsContent(
     var sabreCopiedNotice by remember { mutableStateOf(false) }
     var fullSnapshotCopiedNotice by remember { mutableStateOf(false) }
     var crashLogCopiedNotice by remember { mutableStateOf(false) }
+    var showClearExportsConfirmDialog by remember { mutableStateOf(false) }
     var bleConsoleExpanded by rememberSaveable { mutableStateOf(initialBleConsoleExpanded) }
     var sabreTraceExpanded by rememberSaveable { mutableStateOf(initialSabreTraceExpanded) }
     var ch19QuipIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -687,6 +734,14 @@ fun DiagnosticsContent(
             )
         }
 
+        // Play-Compliant AA Layout (Preview) Toggle Card
+        item(key = "diag_play_compliant_aa_card") {
+            DiagnosticsPlayCompliantAaLayoutCard(
+                playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
+                onTogglePlayCompliantAaLayout = onTogglePlayCompliantAaLayout
+            )
+        }
+
         // Copy Full System Snapshot + Manual Refresh Action Row
         item(key = "diag_full_snapshot_action") {
             DiagnosticsSnapshotActionRow(
@@ -838,7 +893,7 @@ fun DiagnosticsContent(
                                 val rssiPart = telemetryStats.rssiDbm?.let { " • RSSI $it dBm" } ?: ""
                                 val statsMutedColor = if (diagColors.isDark) TextSecondary else Color(0xFF475569)
                                 Text(
-                                    text = "Captured $totalCaptured • Parsed ${telemetryStats.alertsParsed} • Buffered ${entries.size}/250$rssiPart" +
+                                    text = "Captured $totalCaptured • Parsed ${telemetryStats.alertsParsed} • Buffered ${entries.size}/${BlePacketLogger.MAX_ENTRIES} (${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO)$rssiPart" +
                                         if (isPaused) " • PAUSED" else "",
                                     fontFamily = MonoFontFamily,
                                     style = MaterialTheme.typography.labelSmall,
@@ -1022,6 +1077,44 @@ fun DiagnosticsContent(
 
         // One-Tap GPX 1.1 / GeoJSON Geospatial Session Export Card (Last 24h)
         item(key = "diag_session_export_card") {
+            if (showClearExportsConfirmDialog) {
+                AlertDialog(
+                    onDismissRequest = { showClearExportsConfirmDialog = false },
+                    title = {
+                        Text(
+                            text = "Clear Session Exports & Breadcrumbs?",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = "This permanently deletes cached .gpx and .geojson export files and clears stored route breadcrumb history (${sessionExportStorageStats.formatCompactSummary()}). Radar alerts and vehicle profiles are preserved.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showClearExportsConfirmDialog = false
+                                onClearSessionExportsAndBreadcrumbs()
+                            },
+                            modifier = Modifier.testTag("diagnostics_confirm_clear_exports_button")
+                        ) {
+                            Text("Clear All", color = LaserCrimson)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { showClearExportsConfirmDialog = false },
+                            modifier = Modifier.testTag("diagnostics_cancel_clear_exports_button")
+                        ) {
+                            Text("Cancel")
+                        }
+                    },
+                    modifier = Modifier.testTag("diagnostics_clear_exports_confirm_dialog")
+                )
+            }
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
@@ -1034,11 +1127,24 @@ fun DiagnosticsContent(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = stringResource(R.string.diagnostics_session_export_title),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ElectricCyan
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.diagnostics_session_export_title),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ElectricCyan
+                        )
+                        Text(
+                            text = sessionExportStorageStats.formatCompactSummary(),
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = if (RadarTheme.colors.isDark) TextSecondary else Color(0xFF475569),
+                            modifier = Modifier.testTag("diagnostics_session_export_fifo_readout")
+                        )
+                    }
                     Text(
                         text = stringResource(R.string.diagnostics_session_export_subtitle),
                         style = MaterialTheme.typography.bodySmall,
@@ -1095,12 +1201,41 @@ fun DiagnosticsContent(
                             )
                         }
                     }
+                    OutlinedButton(
+                        onClick = { showClearExportsConfirmDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_clear_exports_breadcrumbs_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Clear session exports and breadcrumbs",
+                            tint = LaserCrimson,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Clear / Delete Exports & Breadcrumbs",
+                            color = LaserCrimson,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                     if (!exportStatusMessage.isNullOrBlank()) {
                         Text(
                             text = exportStatusMessage,
                             fontFamily = MonoFontFamily,
                             fontSize = 11.sp,
-                            color = if (exportStatusMessage.startsWith("Exported")) SignalEmerald else RadarAmber,
+                            color = if (exportStatusMessage.startsWith("Exported") || exportStatusMessage.startsWith("Cleared")) {
+                                SignalEmerald
+                            } else {
+                                RadarAmber
+                            },
                             modifier = Modifier.testTag("diagnostics_export_status")
                         )
                     }
@@ -1396,7 +1531,7 @@ fun DiagnosticsContent(
         item(key = "diag_ble_console_toggle") {
             DiagnosticsCollapsibleTraceHeader(
                 title = stringResource(R.string.diagnostics_raw_ble_console_header),
-                summaryOneLine = "Captured $totalCaptured • Buffered ${entries.size}/250 • Unmapped $unmappedCount",
+                summaryOneLine = "Captured $totalCaptured • Buffered ${entries.size}/${BlePacketLogger.MAX_ENTRIES} (${BlePacketLogger.formatUsedSpace(bleBufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO) • Unmapped $unmappedCount",
                 expanded = bleConsoleExpanded,
                 onToggleExpanded = { bleConsoleExpanded = !bleConsoleExpanded },
                 testTag = "diagnostics_ble_console_toggle",
@@ -1418,7 +1553,7 @@ fun DiagnosticsContent(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = "R8 / R8w DUAL PROTOCOL SUPPORT",
+                            text = "R8 / R8w DUAL PROTOCOL SUPPORT • 5 MB / 3,000-FRAME FIFO",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricCyan
                         )
@@ -1438,9 +1573,72 @@ fun DiagnosticsContent(
                 }
             }
 
-            // Filter Chips + Hex Search Bar
+            // Filter Chips + Export Log / Clear Log Actions + Hex Search Bar
             item(key = "diag_filters_search") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onShareBleHexLog,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_ble_export_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = "Export BLE Hex Log",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Export Log (.txt)",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onClear,
+                            enabled = entries.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_ble_clear_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = "Clear BLE Hex Log",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Clear Log",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    if (!bleExportStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = bleExportStatusMessage,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = if (bleExportStatusMessage.startsWith("Exported")) SignalEmerald else RadarAmber,
+                            modifier = Modifier.testTag("diagnostics_ble_export_status")
+                        )
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1471,7 +1669,8 @@ fun DiagnosticsContent(
                                         RadarAmberDim
                                     } else {
                                         ElectricCyanDim
-                                    },
+                                    }
+                                    ,
                                     selectedLabelColor = if (filter == DiagnosticsPacketFilter.UNMAPPED && count > 0) {
                                         RadarAmber
                                     } else {
@@ -1483,6 +1682,23 @@ fun DiagnosticsContent(
                                     .testTag("diagnostics_filter_${filter.name.lowercase(Locale.US)}")
                             )
                         }
+                        FilterChip(
+                            selected = verboseRawBleEnabled,
+                            onClick = onToggleVerboseRawBle,
+                            label = {
+                                Text(
+                                    text = if (verboseRawBleEnabled) "Verbose Raw: ON" else "Verbose Raw: OFF",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = RadarAmberDim,
+                                selectedLabelColor = RadarAmber
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_verbose_raw_ble_toggle")
+                        )
                     }
 
                     OutlinedTextField(

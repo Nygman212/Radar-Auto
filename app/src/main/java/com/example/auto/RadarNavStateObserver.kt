@@ -64,6 +64,11 @@ internal class RadarNavStateObserver(
             ?: speed.displaySpeedMetersPerSecond.value?.toDouble()
         if (rawMps != null && rawMps.isFinite() && rawMps >= 0.0) {
             RadarAppState.updateCarHardwareSpeedMps(rawMps)
+            if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+                screen.hudBinder.syncAutoTelemetrySlotLayout()
+                screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
+                screen.invalidateTemplateIfChanged()
+            }
         }
     }
 
@@ -251,6 +256,9 @@ internal class RadarNavStateObserver(
                 screen.hudBinder.updateHudOverlay()
                 screen.surfaceController.refreshVehicleMarkerHeadlights()
                 syncClusterNavigation(forceUpdate = true)
+                if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+                    screen.invalidateTemplateIfChanged()
+                }
             }
         }
         // Re-evaluate local GPS sunrise/sunset headlight window every 2 minutes for dawn/dusk drives
@@ -260,7 +268,7 @@ internal class RadarNavStateObserver(
                 screen.surfaceController.refreshVehicleMarkerHeadlights()
             }
         }
-        // Re-evaluate weather-automated convertible top and Free-Drive ambient temp when ambient weather updates
+        // Re-evaluate weather-automated convertible top, rain-activated headlights, and Free-Drive ambient temp when ambient weather updates
         screen.screenScope.launch {
             RadarAppState.ambientWeather.collect { weather ->
                 screen.ambientWeatherSnapshot = weather
@@ -274,6 +282,9 @@ internal class RadarNavStateObserver(
                 screen.hudBinder.updateTurnManeuverOverlay()
                 screen.hudBinder.updateTopCornerBadges()
                 syncClusterNavigation()
+                if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+                    screen.invalidateTemplateIfChanged()
+                }
             }
         }
         // Lightweight Mystery (?), Bandit, Custom Theme, and Pit Wall Rain Light ticker running ONLY when
@@ -282,11 +293,13 @@ internal class RadarNavStateObserver(
             while (isActive) {
                 val loc = RadarAppState.currentLocation.value
                 val appearance = RadarAppState.settings.value.toVehicleAvatarAppearance()
+                val alertFlashesAllowed = appearance.isAlertFlashesAllowed
                 val hasLiveAlert = screen.surfaceController.resolveLiveMysteryAlertActive()
                 val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
                 val needsThemeFlash = com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
                     runtimeTheme = runtimeTheme,
-                    hasLiveBogeyOrPoliceAlert = hasLiveAlert
+                    hasLiveBogeyOrPoliceAlert = hasLiveAlert,
+                    alertFlashesAllowed = alertFlashesAllowed
                 )
                 val isWetTrack = com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(
                     RadarAppState.ambientWeather.value
@@ -299,13 +312,15 @@ internal class RadarNavStateObserver(
                 val needsPitWallRainLight = com.example.overlays.PitWallVehicleAvatarRenderer.needsRainLightTicker(
                     runtimeTheme = runtimeTheme,
                     isWetTrack = isWetTrack,
-                    hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail
+                    hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
+                    alertFlashesAllowed = alertFlashesAllowed
                 )
                 val needsCoreTick = com.example.overlays.BanditAvatarRenderState.needsAlertFlashTicker(
                     banditModeEnabled = RadarAppState.banditModeEnabled.value,
                     banditCarAvatarEnabled = RadarAppState.banditCarAvatarEnabled.value,
                     banditAlertFlashesEnabled = RadarAppState.banditAlertFlashesEnabled.value,
-                    hasLiveBogeyOrPoliceAlert = hasLiveAlert
+                    hasLiveBogeyOrPoliceAlert = hasLiveAlert,
+                    alertFlashesAllowed = alertFlashesAllowed
                 ) || MysteryAnimationFrame.needsAnimationTicker(
                     appearance = appearance,
                     speedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(loc),
@@ -321,7 +336,8 @@ internal class RadarNavStateObserver(
                     val intervalMs = when {
                         needsCoreTick -> MysteryAnimationFrame.TICK_INTERVAL_MS
                         needsPitWallRainLight -> com.example.overlays.PitWallVehicleAvatarRenderer.rainLightTickerIntervalMs(
-                            hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail
+                            hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
+                            alertFlashesAllowed = alertFlashesAllowed
                         )
                         else -> com.example.theme.ThemeVehicleOverlayCompositor.alertFlashToggleIntervalMs(runtimeTheme)
                     }
@@ -390,6 +406,7 @@ internal class RadarNavStateObserver(
                             screen.activeHotspotAlert != null) &&
                         (screen.topRightAlertView?.visibility == View.VISIBLE ||
                             screen.topLeftWazeHazardView?.visibility == View.VISIBLE ||
+                            screen.playCompliantWazeAlertView?.visibility == View.VISIBLE ||
                             screen.hotspotCountdownAlertView?.visibility == View.VISIBLE)
                     ) {
                         screen.hudBinder.updateTopRightAlertOverlay()
@@ -461,6 +478,22 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateTopRightAlertOverlay()
             screen.hudBinder.syncHudSafeZones()
         }
+        RadarAppState.playCompliantAaLayoutEnabledLiveData.observe(screen) {
+            screen.hudBinder.refreshAllOverlayBounds()
+            screen.hudBinder.updateTurnManeuverOverlay()
+            screen.hudBinder.updateDrivingSessionOverlay()
+            screen.hudBinder.updateTopRightAlertOverlay()
+            screen.hudBinder.updateRightActionRail()
+            screen.hudBinder.updateHudOverlay()
+            screen.hudBinder.syncHudSafeZones()
+            screen.invalidateTemplateIfChanged()
+            screen.invalidate()
+        }
+        RadarAppState.ambientWeatherLiveData.observe(screen) { weather ->
+            screen.ambientWeatherSnapshot = weather
+            screen.surfaceController.refreshVehicleMarkerHeadlights()
+            screen.hudBinder.updateTurnManeuverOverlay()
+        }
         RadarAppState.activeStandaloneLockoutCueLiveData.observe(screen) { cue ->
             screen.activeStandaloneLockoutCue = cue
             screen.hudBinder.updateDrivingSessionOverlay()
@@ -516,15 +549,21 @@ internal class RadarNavStateObserver(
             screen.surfaceController.renderIncidentMarkers()
             screen.hudBinder.updateTopCornerBadges()
         }
-        RadarAppState.r8MutedLiveData.observe(screen) { muted ->
-            screen.riskCircleBadgeView?.updateMuted(isMuted = muted)
+        RadarAppState.r8MutedLiveData.observe(screen) {
+            screen.riskCircleBadgeView?.updateMuted(isMuted = RadarAppState.isUnifiedHudMuted())
+            screen.riskCircleBadgeView?.invalidate()
+            screen.hudBinder.updateTopCornerBadges()
             screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
             screen.hudBinder.updateHudOverlay()
             screen.invalidateTemplateIfChanged()
         }
         RadarAppState.instantMuteUntilMsLiveData.observe(screen) {
+            screen.riskCircleBadgeView?.updateMuted(isMuted = RadarAppState.isUnifiedHudMuted())
+            screen.riskCircleBadgeView?.invalidate()
+            screen.hudBinder.updateTopCornerBadges()
             screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
             screen.hudBinder.updateHudOverlay()
+            screen.invalidateTemplateIfChanged()
         }
         RadarAppState.deadReckoningStateLiveData.observe(screen) { dr ->
             screen.deadReckoningState = dr
@@ -609,6 +648,9 @@ internal class RadarNavStateObserver(
         RadarAppState.currentSpeedMphLiveData.observe(screen) { mph ->
             screen.speedMph = mph
             screen.hudBinder.updateHudOverlay()
+            if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+                screen.invalidateTemplateIfChanged()
+            }
         }
         RadarAppState.speedLimitMphLiveData.observe(screen) { limit ->
             screen.speedLimitMph = resolveActiveSegmentLockedSpeedLimit(limit)

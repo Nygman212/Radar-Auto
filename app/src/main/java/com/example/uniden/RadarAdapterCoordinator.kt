@@ -102,6 +102,9 @@ class RadarAdapterCoordinator(
             RadarAppState.updateR8MutedValue(nextMuted)
             manualMuteLatched = nextMuted
             manualMuteTimestampMs = nowMs
+            if (!nextMuted) {
+                lastHardwareMuteFlag = false
+            }
             RadarAppState.setManualMuteDeadline(
                 if (nextMuted) nowMs + RadarAppState.MAX_MUTE_DURATION_MS else null
             )
@@ -121,7 +124,7 @@ class RadarAdapterCoordinator(
             val deliveredOptimistic = RadarAppState.serviceRunning.value && isConnected
             val feedback = if (deliveredOptimistic) {
                 R8CommandFeedback(
-                    command = "MUTE",
+                    command = if (nextMuted) "MUTE" else "UNMUTE",
                     deliveredToHardware = true,
                     message = if (nextMuted) {
                         "$shortLabel & App Audio Muted"
@@ -144,7 +147,7 @@ class RadarAdapterCoordinator(
                 }
                 RadarAppState.appendLog("R8 CMD", msg, isWarning = true)
                 R8CommandFeedback(
-                    command = "MUTE",
+                    command = if (nextMuted) "MUTE" else "UNMUTE",
                     deliveredToHardware = false,
                     message = msg
                 )
@@ -154,6 +157,51 @@ class RadarAdapterCoordinator(
         }
 
         fun toggleUnifiedHudMute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback {
+            val anyMuteActive = manualMuteLatched || RadarAppState.isUnifiedHudMuted(nowMs)
+            if (anyMuteActive) {
+                // Atomic unmute of ALL unified, manual, instant, auto-hold, per-alert, and hardware mutes
+                manualMuteLatched = false
+                lastHardwareMuteFlag = false
+                manualMuteTimestampMs = nowMs
+                RadarAppState.setManualMuteDeadline(null)
+                RadarAppState.cancelInstantMute()
+                RadarAppState.clearAutoMuteHold()
+                RadarAppState.clearMutedAlertDeadlines()
+                RadarAppState.clearManualAlertSuppressionReason()
+                RadarAppState.setR8Muted(muted = false, dispatchHardwareCommand = false)
+
+                val conn = RadarAppState.unidenConnectionState.value
+                val isConnected = conn is UnidenConnectionState.Connected
+                val caps = RadarAppState.activeDetectorCapabilities.value
+                val shortLabel = if (isConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
+                if (isConnected && caps.supportsRemoteMute) {
+                    RadarAppState.dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
+                }
+
+                val deliveredOptimistic = RadarAppState.serviceRunning.value && isConnected
+                val feedback = if (deliveredOptimistic) {
+                    R8CommandFeedback(
+                        command = "UNMUTE",
+                        deliveredToHardware = true,
+                        message = "$shortLabel & App Audio Unmuted"
+                    )
+                } else {
+                    val msg = if (isConnected) {
+                        "App unmuted • $shortLabel BLE service inactive"
+                    } else {
+                        "Audio unmuted locally"
+                    }
+                    RadarAppState.appendLog("R8 CMD", msg)
+                    R8CommandFeedback(
+                        command = "UNMUTE",
+                        deliveredToHardware = false,
+                        message = msg
+                    )
+                }
+                RadarAppState.publishR8CommandFeedback(feedback)
+                return feedback
+            }
+
             val feedback = sendR8Mute(nowMs = nowMs)
             if (RadarAppState.r8Muted.value) {
                 // Keep unified HUD mute latched until user taps MUTE again (no 30s auto-expiry).
@@ -433,14 +481,20 @@ class RadarAdapterCoordinator(
             is RadarCommand.MuteR8 -> {
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
                 val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
-                val sent = bleManager.sendMuteCommand()
+                val targetMuted = command.targetMuted ?: RadarAppState.r8Muted.value
+                val sent = if (targetMuted) {
+                    bleManager.sendMuteCommand()
+                } else {
+                    bleManager.sendUnmuteCommand()
+                }
                 if (connected) {
+                    val verb = if (targetMuted) "MUTE" else "UNMUTE"
                     RadarAppState.publishR8CommandFeedback(
                         R8CommandFeedback(
-                            command = "MUTE",
+                            command = verb,
                             deliveredToHardware = sent,
                             message = if (sent) {
-                                "MUTE sent to $modelName"
+                                "$verb sent to $modelName"
                             } else {
                                 "$modelName BLE write busy — try again"
                             }

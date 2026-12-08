@@ -253,6 +253,8 @@ internal fun RouteAndTripCombinedCard(
                 )
             }
 
+            SessionBandCounterPillsRow(trip = trip)
+
             if (trip.isActive || latestSavedTrip != null) {
                 Row(
                     modifier = Modifier
@@ -350,6 +352,107 @@ private fun TripStatColumn(
                 softWrap = false
             )
         }
+    }
+}
+
+@Composable
+internal fun SessionBandCounterPillsRow(
+    trip: ActiveTripTelemetry,
+    modifier: Modifier = Modifier
+) {
+    val filteredAlerts by RadarAppState.filteredSabreAlerts.collectAsStateWithLifecycle()
+    val wazeCount = maxOf(trip.hazardAlertsCount, trip.speedTrapsCount)
+    val isWazeAlertLive = filteredAlerts.isNotEmpty()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("session_band_counter_pills_row"),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        SessionBandCounterPill(
+            label = "Ka ${trip.kaBandCount}",
+            isActive = trip.kaBandCount > 0,
+            activeFillColor = Color(0xFFDC2626),
+            activeStrokeColor = Color(0xFFFCA5A5),
+            testTag = "session_pill_ka",
+            modifier = Modifier.weight(1f)
+        )
+        SessionBandCounterPill(
+            label = "K ${trip.kBandCount}",
+            isActive = trip.kBandCount > 0,
+            activeFillColor = Color(0xFFD97706),
+            activeStrokeColor = Color(0xFFFCD34D),
+            testTag = "session_pill_k",
+            modifier = Modifier.weight(1f)
+        )
+        SessionBandCounterPill(
+            label = "LSR ${trip.laserBandCount}",
+            isActive = trip.laserBandCount > 0,
+            activeFillColor = Color(0xFF9333EA),
+            activeStrokeColor = Color(0xFFD8B4FE),
+            testTag = "session_pill_lsr",
+            modifier = Modifier.weight(1f)
+        )
+        SessionBandCounterPill(
+            label = "X ${trip.xBandCount}",
+            isActive = trip.xBandCount > 0,
+            activeFillColor = Color(0xFF059669),
+            activeStrokeColor = Color(0xFF6EE7B7),
+            testTag = "session_pill_x",
+            modifier = Modifier.weight(1f)
+        )
+        SessionBandCounterPill(
+            label = "MRCD ${trip.mrcdPopCount}",
+            isActive = trip.mrcdPopCount > 0,
+            activeFillColor = Color(0xFFB45309),
+            activeStrokeColor = Color(0xFFFDE68A),
+            testTag = "session_pill_mrcd",
+            modifier = Modifier.weight(1f)
+        )
+        SessionBandCounterPill(
+            label = "W $wazeCount",
+            isActive = wazeCount > 0 || isWazeAlertLive,
+            activeFillColor = Color(0xFF0EA5E9),
+            activeStrokeColor = Color(0xFF7DD3FC),
+            testTag = "session_pill_waze",
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun SessionBandCounterPill(
+    label: String,
+    isActive: Boolean,
+    activeFillColor: Color,
+    activeStrokeColor: Color,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = if (isActive) activeFillColor else Color(0xFF1E293B)
+    val borderColor = if (isActive) activeStrokeColor else Color(0xFF334155)
+    val textColor = if (isActive) Color.White else Color(0xFF94A3B8)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 3.dp, vertical = 4.dp)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = MonoFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            color = textColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            textAlign = TextAlign.Center
+        )
     }
 }
 

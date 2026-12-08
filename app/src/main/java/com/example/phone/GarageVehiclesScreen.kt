@@ -477,6 +477,15 @@ fun GarageVehiclesScreen(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    // Always-visible Theme Engine slot at the top of Garage in both Standard and Enthusiast modes
+                    item(key = "top_of_garage_theme_engine") {
+                        GarageCockpitThemeSection(
+                            viewModel = viewModel,
+                            areSetupEditsLocked = areSetupEditsLocked,
+                            onRequestPassengerUnlock = { showPassengerPromptDialog = true }
+                        )
+                    }
+
                     item(key = "header_garage") {
                         GarageSectionHeader(
                             icon = Icons.Default.Garage,
@@ -619,6 +628,14 @@ fun GarageVehiclesScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                item(key = "top_of_garage_theme_engine") {
+                    GarageCockpitThemeSection(
+                        viewModel = viewModel,
+                        areSetupEditsLocked = areSetupEditsLocked,
+                        onRequestPassengerUnlock = { showPassengerPromptDialog = true }
+                    )
+                }
+
                 item(key = "header_garage") {
                     GarageSectionHeader(
                         icon = Icons.Default.Garage,
@@ -829,11 +846,9 @@ private fun GarageUnfoldedDetailPane(
             key(selectedProfile.id) {
                 val scrollState = rememberScrollState()
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(scrollState)
+                    modifier = Modifier.fillMaxSize()
                 ) {
-                    // Selected vehicle header bar inside right pane
+                    // Selected vehicle header bar inside right pane (pinned at top)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -908,6 +923,7 @@ private fun GarageUnfoldedDetailPane(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .verticalScroll(scrollState)
                                 .padding(20.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -960,7 +976,9 @@ private fun GarageUnfoldedDetailPane(
                             onSetGaragePin = { pin -> onSetGaragePin(selectedProfile.id, pin) },
                             onForgetVehicle = { onForgetVehicle(selectedProfile.id) },
                             onRefreshPairedDevices = onRefreshPairedDevices,
-                            showTopDivider = true
+                            showTopDivider = true,
+                            scrollableSectionsState = scrollState,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }

@@ -124,13 +124,14 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private val maxValueView: TextView
     private val dividerView: View
 
-    // 4. Radar Band Frequency Badges
+    // 4. Radar Band Frequency + Waze Counter Badges (Ka, K, LSR, X, MRCD, W)
     private val bandsRow: LinearLayout
     private val kaBadgeView: TextView
     private val kBadgeView: TextView
     private val laserBadgeView: TextView
     private val xBadgeView: TextView
     private val mrcdBadgeView: TextView
+    private val wazeBadgeView: TextView
 
     // 5. GPS-Loss Garage Mute / 1-Tap Save Prompt Banner
     private val gpsLossBannerView: TextView
@@ -174,6 +175,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private val laserBadgeDrawable = createBadgeDrawable()
     private val xBadgeDrawable = createBadgeDrawable()
     private val mrcdBadgeDrawable = createBadgeDrawable()
+    private val wazeBadgeDrawable = createBadgeDrawable()
 
     private fun createBadgeDrawable(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -197,6 +199,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private var lastActiveRadarBand: RadarBand? = null
     private var lastDriverMode: DriverMode = DriverMode.ENTHUSIAST
     private var lastStandaloneLockoutCue: StandaloneLockoutCue? = null
+    private var lastIsWazeAlertLive: Boolean = false
     private var compactTopBarMode: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
@@ -225,6 +228,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     val laserBadgeText: String get() = laserBadgeView.text.toString()
     val xBadgeText: String get() = xBadgeView.text.toString()
     val mrcdBadgeText: String get() = mrcdBadgeView.text.toString()
+    val wazeBadgeText: String get() = wazeBadgeView.text.toString()
+    val isMrcdBadgeVisible: Boolean get() = mrcdBadgeView.visibility == View.VISIBLE
+    val isWazeBadgeVisible: Boolean get() = wazeBadgeView.visibility == View.VISIBLE
 
     init {
         orientation = VERTICAL
@@ -427,30 +433,29 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
-        // ── 4. Radar Band Frequency Row: Ka, K, LSR, X, (+ MRCD when active) ──
+        // ── 4. Radar Band Frequency + Waze Counter Row: Ka, K, LSR, X, MRCD, W ──
         bandsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
 
-        kaBadgeView = createBandBadge(context, "Ka 0", endMarginDp = 5f)
-        kBadgeView = createBandBadge(context, "K 0", endMarginDp = 5f)
-        laserBadgeView = createBandBadge(context, "LSR 0", endMarginDp = 5f)
-        xBadgeView = createBandBadge(context, "X 0", endMarginDp = 0f)
-        mrcdBadgeView = createBandBadge(context, "MRCD 0", endMarginDp = 0f).apply {
-            visibility = View.GONE
-            (layoutParams as LayoutParams).marginStart = dp(5f)
-        }
+        kaBadgeView = createBandBadge(context, "Ka 0", endMarginDp = 3f)
+        kBadgeView = createBandBadge(context, "K 0", endMarginDp = 3f)
+        laserBadgeView = createBandBadge(context, "LSR 0", endMarginDp = 3f)
+        xBadgeView = createBandBadge(context, "X 0", endMarginDp = 3f)
+        mrcdBadgeView = createBandBadge(context, "MRCD 0", endMarginDp = 3f)
+        wazeBadgeView = createBandBadge(context, "W 0", endMarginDp = 0f)
 
         bandsRow.addView(kaBadgeView)
         bandsRow.addView(kBadgeView)
         bandsRow.addView(laserBadgeView)
         bandsRow.addView(xBadgeView)
         bandsRow.addView(mrcdBadgeView)
+        bandsRow.addView(wazeBadgeView)
 
         // ── 5. GPS-Loss Garage Mute / 1-Tap Save Banner ──
         gpsLossBannerView = TextView(context).apply {
@@ -510,6 +515,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         laserBadgeView.background = laserBadgeDrawable
         xBadgeView.background = xBadgeDrawable
         mrcdBadgeView.background = mrcdBadgeDrawable
+        wazeBadgeView.background = wazeBadgeDrawable
         background = cardBackgroundDrawable
 
         addView(freeDriveLocationBox)
@@ -535,7 +541,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             gpsLossMuteState = GpsLossMuteState(),
             activeRadarBand = null,
             driverMode = DriverMode.ENTHUSIAST,
-            standaloneLockoutCue = null
+            standaloneLockoutCue = null,
+            isWazeAlertLive = false
         )
     }
 
@@ -575,12 +582,20 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         val compact = compactTopBarMode
         val lowDpi = isCompactLowDpiMode
         val fontScale = topHudFontScale
+        val allCounterBadges = listOf(
+            kaBadgeView,
+            kBadgeView,
+            laserBadgeView,
+            xBadgeView,
+            mrcdBadgeView,
+            wazeBadgeView
+        )
         if (compact) {
             if (lowDpi) {
-                setPadding(dp(6f), dp(4.5f), dp(6f), dp(4.5f))
+                setPadding(dp(5.5f), dp(4.5f), dp(5.5f), dp(4.5f))
                 freeDriveLocationBox.setPadding(dp(6f), dp(3.5f), dp(6f), dp(3.5f))
             } else {
-                setPadding(dp(7.5f), dp(5.5f), dp(7.5f), dp(5.5f))
+                setPadding(dp(6.5f), dp(5.5f), dp(6.5f), dp(5.5f))
                 freeDriveLocationBox.setPadding(dp(7f), dp(3.5f), dp(7f), dp(3.5f))
             }
             (freeDriveLocationBox.layoutParams as? LayoutParams)?.bottomMargin = 0
@@ -613,15 +628,19 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 topMargin = dp(3.5f)
                 bottomMargin = dp(3.5f)
             }
-            listOf(kaBadgeView, kBadgeView, laserBadgeView, xBadgeView, mrcdBadgeView).forEach { badge ->
-                AutoHudTextFit.applyScaledSingleLineText(badge, 10.5f, lowDpi, topHudFontScale = fontScale)
-                badge.setPadding(dp(if (lowDpi) 4.5f else 5f), dp(2f), dp(if (lowDpi) 4.5f else 5f), dp(2f))
+            allCounterBadges.forEachIndexed { idx, badge ->
+                AutoHudTextFit.applyScaledSingleLineText(
+                    textView = badge,
+                    baseSp = 9f,
+                    isCompactLowDpi = lowDpi,
+                    minSpRatio = 0.68f,
+                    topHudFontScale = fontScale
+                )
+                val hPadDp = if (lowDpi) 2.5f else 3f
+                badge.setPadding(dp(hPadDp), dp(1.5f), dp(hPadDp), dp(1.5f))
                 (badge.layoutParams as? LayoutParams)?.let { lp ->
-                    if (badge !== xBadgeView && badge !== mrcdBadgeView) {
-                        lp.marginEnd = dp(3.5f)
-                    } else if (badge === mrcdBadgeView) {
-                        lp.marginStart = dp(3.5f)
-                    }
+                    lp.marginStart = 0
+                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) dp(2f) else 0
                 }
             }
             AutoHudTextFit.applyScaledSingleLineText(standaloneLockoutBannerView, 10f, lowDpi, topHudFontScale = fontScale)
@@ -640,7 +659,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 nowTravelingBarView.setPadding(dp(6f), dp(4.5f), dp(6f), dp(4.5f))
                 standaloneLockoutBannerView.setPadding(dp(6f), dp(3.5f), dp(6f), dp(3.5f))
             } else {
-                setPadding(dp(13f), dp(10f), dp(13f), dp(11f))
+                setPadding(dp(11f), dp(10f), dp(11f), dp(11f))
                 freeDriveLocationBox.setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
                 statusSummaryPillView.setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
                 nowTravelingBarView.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
@@ -679,9 +698,20 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
                 topMargin = dp(if (lowDpi) 5f else 7f)
                 bottomMargin = dp(if (lowDpi) 5f else 7f)
             }
-            listOf(kaBadgeView, kBadgeView, laserBadgeView, xBadgeView, mrcdBadgeView).forEach { badge ->
-                AutoHudTextFit.applyScaledSingleLineText(badge, 12.5f, lowDpi, topHudFontScale = fontScale)
-                badge.setPadding(dp(if (lowDpi) 6f else 8f), dp(3f), dp(if (lowDpi) 6f else 8f), dp(3f))
+            allCounterBadges.forEachIndexed { idx, badge ->
+                AutoHudTextFit.applyScaledSingleLineText(
+                    textView = badge,
+                    baseSp = 10f,
+                    isCompactLowDpi = lowDpi,
+                    minSpRatio = 0.68f,
+                    topHudFontScale = fontScale
+                )
+                val hPadDp = if (lowDpi) 3.5f else 4f
+                badge.setPadding(dp(hPadDp), dp(2.5f), dp(hPadDp), dp(2.5f))
+                (badge.layoutParams as? LayoutParams)?.let { lp ->
+                    lp.marginStart = 0
+                    lp.marginEnd = if (idx < allCounterBadges.lastIndex) dp(2.5f) else 0
+                }
             }
         }
         requestLayout()
@@ -709,14 +739,16 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
     private fun createBandBadge(context: Context, initial: String, endMarginDp: Float): TextView {
         return TextView(context).apply {
             text = initial
-            textSize = 12.5f
+            textSize = 10f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             maxLines = 1
+            includeFontPadding = false
             gravity = Gravity.CENTER
-            setPadding(dp(8f), dp(3.5f), dp(8f), dp(3.5f))
+            setPadding(dp(4f), dp(2.5f), dp(4f), dp(2.5f))
             layoutParams = LayoutParams(
+                0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                1f
             ).apply {
                 if (endMarginDp > 0f) {
                     marginEnd = dp(endMarginDp)
@@ -799,7 +831,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         gpsLossMuteState: GpsLossMuteState = lastGpsLossState,
         activeRadarBand: RadarBand? = lastActiveRadarBand,
         driverMode: DriverMode = lastDriverMode,
-        standaloneLockoutCue: StandaloneLockoutCue? = lastStandaloneLockoutCue
+        standaloneLockoutCue: StandaloneLockoutCue? = lastStandaloneLockoutCue,
+        isWazeAlertLive: Boolean = lastIsWazeAlertLive
     ) {
         lastTrip = trip
         lastIsNight = isNight
@@ -814,6 +847,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         lastActiveRadarBand = activeRadarBand
         lastDriverMode = driverMode
         lastStandaloneLockoutCue = standaloneLockoutCue
+        lastIsWazeAlertLive = isWazeAlertLive
         applyThemeAndValues(
             trip = trip,
             isNight = isNight,
@@ -827,7 +861,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             gpsLossMuteState = gpsLossMuteState,
             activeRadarBand = activeRadarBand,
             driverMode = driverMode,
-            standaloneLockoutCue = standaloneLockoutCue
+            standaloneLockoutCue = standaloneLockoutCue,
+            isWazeAlertLive = isWazeAlertLive
         )
     }
 
@@ -871,7 +906,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             gpsLossMuteState = lastGpsLossState,
             activeRadarBand = lastActiveRadarBand,
             driverMode = lastDriverMode,
-            standaloneLockoutCue = lastStandaloneLockoutCue
+            standaloneLockoutCue = lastStandaloneLockoutCue,
+            isWazeAlertLive = lastIsWazeAlertLive
         )
     }
 
@@ -888,7 +924,8 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         gpsLossMuteState: GpsLossMuteState,
         activeRadarBand: RadarBand?,
         driverMode: DriverMode,
-        standaloneLockoutCue: StandaloneLockoutCue?
+        standaloneLockoutCue: StandaloneLockoutCue?,
+        isWazeAlertLive: Boolean = false
     ) {
         val modeCode = drivingMode.shortCode
         if (drivingModeBadgeView.text != modeCode) {
@@ -1120,6 +1157,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         val laser = trip.laserBandCount
         val x = trip.xBandCount
         val mrcd = trip.mrcdPopCount
+        val wazeCount = maxOf(trip.hazardAlertsCount, trip.speedTrapsCount)
 
         val kaLive = activeRadarBand == RadarBand.KA
         val kLive = activeRadarBand == RadarBand.K
@@ -1127,10 +1165,12 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         val xLive = activeRadarBand == RadarBand.X
         val mrcdLive = activeRadarBand == RadarBand.MRCD || activeRadarBand == RadarBand.POP
 
-        val activeRedBg = Color.rgb(239, 68, 68)       // #EF4444
-        val activeRedBorder = Color.rgb(252, 165, 165) // #FCA5A5
-        val activeAmberBg = Color.rgb(245, 158, 11)    // #F59E0B
+        val activeRedBg = Color.rgb(239, 68, 68)        // #EF4444
+        val activeRedBorder = Color.rgb(252, 165, 165)  // #FCA5A5
+        val activeAmberBg = Color.rgb(245, 158, 11)     // #F59E0B
         val activeAmberBorder = Color.rgb(253, 230, 138) // #FDE68A
+        val activeWazeBg = Color.rgb(14, 165, 233)      // #0EA5E9 Waze cyan-blue accent
+        val activeWazeBorder = Color.rgb(125, 211, 252) // #7DD3FC
 
         styleBandBadge(
             view = kaBadgeView,
@@ -1173,22 +1213,29 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             isNight = isNight
         )
 
-        if (mrcd > 0 || mrcdLive) {
-            if (mrcdBadgeView.visibility != View.VISIBLE) mrcdBadgeView.visibility = View.VISIBLE
-            styleBandBadge(
-                view = mrcdBadgeView,
-                drawable = mrcdBadgeDrawable,
-                text = "MRCD $mrcd",
-                active = true,
-                activeBgColor = activeAmberBg,
-                activeBorderColor = activeAmberBorder,
-                activeTextColor = Color.rgb(15, 23, 42),
-                isNight = isNight
-            )
-        } else {
-            if (mrcdBadgeView.visibility != View.GONE) mrcdBadgeView.visibility = View.GONE
-            if (mrcdBadgeView.text != "MRCD 0") mrcdBadgeView.text = "MRCD 0"
-        }
+        if (mrcdBadgeView.visibility != View.VISIBLE) mrcdBadgeView.visibility = View.VISIBLE
+        styleBandBadge(
+            view = mrcdBadgeView,
+            drawable = mrcdBadgeDrawable,
+            text = "MRCD $mrcd",
+            active = mrcd > 0 || mrcdLive,
+            activeBgColor = activeAmberBg,
+            activeBorderColor = activeAmberBorder,
+            activeTextColor = Color.rgb(15, 23, 42),
+            isNight = isNight
+        )
+
+        if (wazeBadgeView.visibility != View.VISIBLE) wazeBadgeView.visibility = View.VISIBLE
+        styleBandBadge(
+            view = wazeBadgeView,
+            drawable = wazeBadgeDrawable,
+            text = "W $wazeCount",
+            active = wazeCount > 0 || isWazeAlertLive,
+            activeBgColor = activeWazeBg,
+            activeBorderColor = activeWazeBorder,
+            activeTextColor = Color.WHITE,
+            isNight = isNight
+        )
 
         val uiPolicy = DriverModeSilo.uiPolicyFor(driverMode)
         val bandRowVis = if (uiPolicy.showSessionBandHitCounterBadges) View.VISIBLE else View.GONE

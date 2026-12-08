@@ -3065,9 +3065,15 @@ internal object VehicleAvatarSilhouetteRenderer {
         canvas: Canvas,
         bodyPath: Path,
         size: Int,
-        stage: ReactiveAlertHaloStage
+        stage: ReactiveAlertHaloStage,
+        alertFlashesAllowed: Boolean = true
     ) {
         if (stage == ReactiveAlertHaloStage.NONE) return
+        if (!alertFlashesAllowed &&
+            (stage == ReactiveAlertHaloStage.ALERT_PULSE_A || stage == ReactiveAlertHaloStage.ALERT_PULSE_B)
+        ) {
+            return
+        }
         when (stage) {
             ReactiveAlertHaloStage.NIGHT_AMBIENT -> {
                 reactiveHaloOuterPaint.color = Color.argb(115, 56, 189, 248)
@@ -3088,6 +3094,34 @@ internal object VehicleAvatarSilhouetteRenderer {
                 reactiveHaloCorePaint.strokeWidth = (size * 0.078f).coerceAtLeast(3.9f)
             }
             ReactiveAlertHaloStage.NONE -> return
+        }
+        canvas.drawPath(bodyPath, reactiveHaloOuterPaint)
+        canvas.drawPath(bodyPath, reactiveHaloCorePaint)
+    }
+
+    /**
+     * Renders an alternating ketchup-red (`#DC2626`) and mustard-amber (`#F59E0B`) perimeter halo
+     * around the Mystery Wienermobile silhouette during active alerts or animation previews.
+     */
+    @Synchronized
+    fun drawWienermobileCondimentAlertHalo(
+        canvas: Canvas,
+        bodyPath: Path,
+        size: Int,
+        isKetchupPhase: Boolean
+    ) {
+        if (isKetchupPhase) {
+            // Ketchup-Red (#DC2626) outer halo + warm Mustard-Amber (#F59E0B) inner rim
+            reactiveHaloOuterPaint.color = Color.argb(184, 0xDC, 0x26, 0x26)
+            reactiveHaloOuterPaint.strokeWidth = (size * 0.146f).coerceAtLeast(7.2f)
+            reactiveHaloCorePaint.color = Color.argb(228, 0xF5, 0x9E, 0x0B)
+            reactiveHaloCorePaint.strokeWidth = (size * 0.078f).coerceAtLeast(3.9f)
+        } else {
+            // Mustard-Amber (#F59E0B) outer halo + crisp Ketchup-Red (#DC2626) inner rim
+            reactiveHaloOuterPaint.color = Color.argb(184, 0xF5, 0x9E, 0x0B)
+            reactiveHaloOuterPaint.strokeWidth = (size * 0.142f).coerceAtLeast(7.0f)
+            reactiveHaloCorePaint.color = Color.argb(228, 0xDC, 0x26, 0x26)
+            reactiveHaloCorePaint.strokeWidth = (size * 0.080f).coerceAtLeast(4.0f)
         }
         canvas.drawPath(bodyPath, reactiveHaloOuterPaint)
         canvas.drawPath(bodyPath, reactiveHaloCorePaint)

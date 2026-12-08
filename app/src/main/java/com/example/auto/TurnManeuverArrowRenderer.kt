@@ -169,14 +169,24 @@ internal object TurnManeuverArrowRenderer {
         val compact = host.compactTopBarMode
         val lowDpi = host.isCompactLowDpiMode
         val fontScale = host.topHudFontScale
+        val multiLaneTight = host.isMultiLaneTightPaddingActive
         if (compact) {
             if (lowDpi) {
-                host.setPadding(host.dp(6f), host.dp(5f), host.dp(6f), host.dp(5f))
+                val hPad = if (multiLaneTight) 5f else 6f
+                host.setPadding(host.dp(hPad), host.dp(5f), host.dp(hPad), host.dp(5f))
             } else {
-                host.setPadding(host.dp(9f), host.dp(6f), host.dp(9f), host.dp(6f))
+                val hPad = if (multiLaneTight) 7f else 9f
+                host.setPadding(host.dp(hPad), host.dp(6f), host.dp(hPad), host.dp(6f))
             }
             (host.arrowColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
-                host.dp(if (lowDpi) 5f else 7f)
+                host.dp(
+                    when {
+                        lowDpi && multiLaneTight -> 4f
+                        lowDpi -> 5f
+                        multiLaneTight -> 5f
+                        else -> 7f
+                    }
+                )
             (host.arrowView.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 width = host.dp(40f)
                 height = host.dp(40f)
@@ -201,13 +211,14 @@ internal object TurnManeuverArrowRenderer {
             host.actionView.setPadding(host.dp(5f), host.dp(2f), host.dp(5f), host.dp(2f))
             (host.etaDividerView.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 height = host.dp(28f)
-                marginStart = host.dp(5f)
-                marginEnd = host.dp(5f)
+                val divMargin = if (multiLaneTight) 4f else 5f
+                marginStart = host.dp(divMargin)
+                marginEnd = host.dp(divMargin)
             }
             host.etaContainer.setPadding(
-                host.dp(if (lowDpi) 5f else 6f),
+                host.dp(if (lowDpi || multiLaneTight) 5f else 6f),
                 host.dp(3f),
-                host.dp(if (lowDpi) 5f else 6f),
+                host.dp(if (lowDpi || multiLaneTight) 5f else 6f),
                 host.dp(3f)
             )
             AutoHudTextFit.applyScaledSingleLineText(host.etaView, 15f, lowDpi, topHudFontScale = fontScale)
@@ -240,12 +251,22 @@ internal object TurnManeuverArrowRenderer {
             AutoHudTextFit.applyScaledSingleLineText(host.freeDriveAltitudeWeatherView, 11.5f, lowDpi, topHudFontScale = fontScale)
         } else {
             if (lowDpi) {
-                host.setPadding(host.dp(6f), host.dp(5f), host.dp(6f), host.dp(5f))
+                val hPad = if (multiLaneTight) 5f else 6f
+                host.setPadding(host.dp(hPad), host.dp(5f), host.dp(hPad), host.dp(5f))
+            } else if (multiLaneTight) {
+                host.setPadding(host.dp(10f), host.dp(10f), host.dp(10f), host.dp(10f))
             } else {
                 host.setPadding(host.dp(13f), host.dp(10f), host.dp(14f), host.dp(10f))
             }
             (host.arrowColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
-                host.dp(if (lowDpi) 6f else 10f)
+                host.dp(
+                    when {
+                        lowDpi && multiLaneTight -> 5f
+                        lowDpi -> 6f
+                        multiLaneTight -> 7f
+                        else -> 10f
+                    }
+                )
             (host.arrowView.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 width = host.dp(50f)
                 height = host.dp(50f)
@@ -275,13 +296,19 @@ internal object TurnManeuverArrowRenderer {
             )
             (host.etaDividerView.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 height = host.dp(40f)
-                marginStart = host.dp(if (lowDpi) 5f else 8f)
-                marginEnd = host.dp(if (lowDpi) 5f else 8f)
+                val divMargin = when {
+                    lowDpi && multiLaneTight -> 4f
+                    lowDpi -> 5f
+                    multiLaneTight -> 5f
+                    else -> 8f
+                }
+                marginStart = host.dp(divMargin)
+                marginEnd = host.dp(divMargin)
             }
             host.etaContainer.setPadding(
-                host.dp(if (lowDpi) 6f else 9f),
+                host.dp(if (lowDpi || multiLaneTight) 6f else 9f),
                 host.dp(4f),
-                host.dp(if (lowDpi) 6f else 9f),
+                host.dp(if (lowDpi || multiLaneTight) 6f else 9f),
                 host.dp(4f)
             )
             AutoHudTextFit.applyScaledSingleLineText(host.etaView, 19.5f, lowDpi, topHudFontScale = fontScale)
@@ -545,7 +572,7 @@ internal object TurnManeuverArrowRenderer {
         if (lanes.isEmpty()) return
         val w = widthPx.toFloat().coerceAtLeast(1f)
         val h = heightPx.toFloat().coerceAtLeast(1f)
-        val padH = 4f * density
+        val padH = (if (lanes.size >= 4) 3f else 4f) * density
         val cornerRadius = 7f * density
 
         bgPaint.color = if (isNight) Color.argb(215, 18, 29, 48) else Color.argb(235, 226, 232, 240)

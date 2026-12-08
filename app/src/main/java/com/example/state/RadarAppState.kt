@@ -82,6 +82,8 @@ object RadarAppState {
 
     private val _ambientWeather = MutableStateFlow<AmbientWeatherSnapshot?>(null)
     val ambientWeather: StateFlow<AmbientWeatherSnapshot?> = _ambientWeather.asStateFlow()
+    private val _ambientWeatherLiveData = MutableLiveData<AmbientWeatherSnapshot?>(null)
+    val ambientWeatherLiveData: LiveData<AmbientWeatherSnapshot?> = _ambientWeatherLiveData
 
     private val _activeRadarAlert = MutableStateFlow<UnidenAlert?>(null)
     val activeRadarAlert: StateFlow<UnidenAlert?> = _activeRadarAlert.asStateFlow()
@@ -379,6 +381,15 @@ object RadarAppState {
 
     private val _topHudFontScaleLiveData = MutableLiveData(TopHudFontScale.DEFAULT_SCALE)
     val topHudFontScaleLiveData: LiveData<Float> = _topHudFontScaleLiveData
+
+    @Volatile
+    private var playCompliantAaLayoutEnabledHydrated: Boolean = false
+    private val playCompliantAaLayoutMutationVersion = AtomicLong(0L)
+    private val _playCompliantAaLayoutEnabled = MutableStateFlow(false)
+    val playCompliantAaLayoutEnabled: StateFlow<Boolean> = _playCompliantAaLayoutEnabled.asStateFlow()
+
+    private val _playCompliantAaLayoutEnabledLiveData = MutableLiveData(false)
+    val playCompliantAaLayoutEnabledLiveData: LiveData<Boolean> = _playCompliantAaLayoutEnabledLiveData
 
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
     val recentDestinations: StateFlow<List<RouteDestination>> = _recentDestinations.asStateFlow()
@@ -1049,6 +1060,10 @@ object RadarAppState {
         dispatch(RadarCommand.TestPitRadioAudio)
     }
 
+    fun requestTestThemeAudio() {
+        dispatch(RadarCommand.TestThemeAudio)
+    }
+
     private fun publishMutedLiveData(muted: Boolean) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             _r8MutedLiveData.value = muted
@@ -1198,6 +1213,7 @@ object RadarAppState {
 
     fun updateAmbientWeather(snapshot: AmbientWeatherSnapshot?) {
         _ambientWeather.value = snapshot
+        _ambientWeatherLiveData.setOrPost(snapshot)
     }
 
     fun applyActiveVehicleProfile(profile: VehicleProfile) {
@@ -1510,6 +1526,55 @@ object RadarAppState {
             _instantMuteUntilMsLiveData.setOrPost(null)
             appendLog("MUTE", "Instant Mute ended — radar audio restored")
         }
+    }
+
+    fun clearAutoMuteHold() {
+        _autoMuteHoldUntilMs.value = null
+    }
+
+    fun clearMutedAlertDeadlines() {
+        if (_mutedAlertDeadlines.value.isNotEmpty()) {
+            _mutedAlertDeadlines.value = emptyMap()
+        }
+    }
+
+    fun isManualAlertSuppressionReason(reason: String?): Boolean {
+        val norm = reason?.trim()?.lowercase() ?: return false
+        if (norm.isEmpty()) return false
+        return norm.contains("manual") ||
+            norm.contains("instant") ||
+            norm.contains("tap") ||
+            norm.contains("user") ||
+            norm.contains("hud")
+    }
+
+    fun clearManualAlertSuppressionReason() {
+        val current = _activeAlertSuppressionReason.value
+        if (!current.isNullOrBlank()) {
+            // Clear manual/instant/user/tap mute suppression reasons (never leave stale manual mute text)
+            val norm = current.trim().lowercase()
+            if (isManualAlertSuppressionReason(current) ||
+                (norm.contains("mute") && !norm.contains("auto-mute") && !norm.contains("lockout") && !norm.contains("gps"))
+            ) {
+                _activeAlertSuppressionReason.value = null
+            }
+        }
+    }
+
+    /**
+     * Returns true when ANY unified, manual, instant, auto-mute hold, active per-alert mute,
+     * manual suppression reason, or connected detector mute is currently active.
+     */
+    fun isUnifiedHudMuted(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (_r8Muted.value) return true
+        if (isManualMuteActive(nowMs)) return true
+        if (isInstantMuteActive(nowMs)) return true
+        if (isAutoMuteHoldActive(nowMs)) return true
+        if (_mutedAlertDeadlines.value.values.any { it > nowMs }) return true
+        if (isManualAlertSuppressionReason(_activeAlertSuppressionReason.value)) return true
+        val conn = _unidenConnectionState.value
+        if (conn is UnidenConnectionState.Connected && conn.isMuted) return true
+        return false
     }
 
     fun isInstantMuteActive(nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -2042,6 +2107,39 @@ object RadarAppState {
         topHudFontScaleHydrated = true
     }
 
+    fun isPlayCompliantAaLayoutEnabledHydrated(): Boolean = playCompliantAaLayoutEnabledHydrated
+
+    internal fun currentPlayCompliantAaLayoutMutationVersion(): Long = playCompliantAaLayoutMutationVersion.get()
+
+    internal fun hydratePlayCompliantAaLayoutEnabledIfUnchanged(
+        expectedVersion: Long,
+        enabled: Boolean
+    ): Boolean {
+        if (playCompliantAaLayoutMutationVersion.compareAndSet(expectedVersion, expectedVersion + 1L)) {
+            applyPlayCompliantAaLayoutEnabledInternal(enabled)
+            playCompliantAaLayoutEnabledHydrated = true
+            return true
+        }
+        return false
+    }
+
+    private fun applyPlayCompliantAaLayoutEnabledInternal(enabled: Boolean) {
+        if (_playCompliantAaLayoutEnabled.value != enabled) {
+            _playCompliantAaLayoutEnabled.value = enabled
+            _playCompliantAaLayoutEnabledLiveData.setOrPost(enabled)
+        }
+        val curSettings = _settings.value
+        if (curSettings.playCompliantAaLayoutEnabled != enabled) {
+            _settings.value = curSettings.copy(playCompliantAaLayoutEnabled = enabled)
+        }
+    }
+
+    fun updatePlayCompliantAaLayoutEnabled(enabled: Boolean) {
+        playCompliantAaLayoutMutationVersion.incrementAndGet()
+        applyPlayCompliantAaLayoutEnabledInternal(enabled)
+        playCompliantAaLayoutEnabledHydrated = true
+    }
+
     fun updatePairedDevices(devices: List<PairedBtDevice>) {
         _pairedDevices.value = devices
     }
@@ -2317,10 +2415,21 @@ object RadarAppState {
             } else {
                 TopHudFontScale.snap(loaded.topHudFontScale)
             }
-            val normalizedLoaded = loaded.copy(topHudFontScale = effectiveScale)
+            val effectivePlayCompliant = if (playCompliantAaLayoutEnabledHydrated) {
+                _playCompliantAaLayoutEnabled.value
+            } else {
+                loaded.playCompliantAaLayoutEnabled
+            }
+            val normalizedLoaded = loaded.copy(
+                topHudFontScale = effectiveScale,
+                playCompliantAaLayoutEnabled = effectivePlayCompliant
+            )
             _settings.value = normalizedLoaded
             if (!topHudFontScaleHydrated) {
                 applyTopHudFontScaleInternal(effectiveScale)
+            }
+            if (!playCompliantAaLayoutEnabledHydrated) {
+                applyPlayCompliantAaLayoutEnabledInternal(effectivePlayCompliant)
             }
             _driverModeProfiles.update { current ->
                 DriverModeSilo.recordSettingsEdit(current, normalizedLoaded)
@@ -2356,12 +2465,20 @@ object RadarAppState {
     fun updateSettings(newSettings: RadarHudSettings) {
         val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
         val snappedTopScale = TopHudFontScale.snap(newSettings.topHudFontScale)
+        val effectivePlayCompliant = if (playCompliantAaLayoutEnabledHydrated &&
+            newSettings.playCompliantAaLayoutEnabled == _settings.value.playCompliantAaLayoutEnabled
+        ) {
+            _playCompliantAaLayoutEnabled.value
+        } else {
+            newSettings.playCompliantAaLayoutEnabled
+        }
         val normalized = newSettings.copy(
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = newSettings.vehicleAvatarModel,
                 stripe = newSettings.vehicleStripeStyle
             ),
-            topHudFontScale = snappedTopScale
+            topHudFontScale = snappedTopScale,
+            playCompliantAaLayoutEnabled = effectivePlayCompliant
         )
         settingsMutationVersion.incrementAndGet()
         _settings.value = normalized
@@ -2369,6 +2486,11 @@ object RadarAppState {
             _topHudFontScale.value = snappedTopScale
             _topHudFontScaleLiveData.setOrPost(snappedTopScale)
             topHudFontScaleHydrated = true
+        }
+        if (_playCompliantAaLayoutEnabled.value != effectivePlayCompliant) {
+            _playCompliantAaLayoutEnabled.value = effectivePlayCompliant
+            _playCompliantAaLayoutEnabledLiveData.setOrPost(effectivePlayCompliant)
+            playCompliantAaLayoutEnabledHydrated = true
         }
         _driverModeProfiles.update { current ->
             DriverModeSilo.recordSettingsEdit(current, normalized)
@@ -2730,8 +2852,21 @@ object RadarAppState {
         _activeTrip.value = trip
     }
 
-    fun setR8Muted(muted: Boolean) {
-        if (_r8Muted.value != muted) {
+    fun setR8Muted(muted: Boolean, dispatchHardwareCommand: Boolean = true) {
+        if (!muted) {
+            _manualMuteUntilMs.value = null
+            RadarAdapterCoordinator.clearManualMuteLatch()
+            val conn = _unidenConnectionState.value
+            val wasMuted = _r8Muted.value || (conn is UnidenConnectionState.Connected && conn.isMuted)
+            updateR8MutedValue(false)
+            syncConnectedMuteFlag(false)
+            if (dispatchHardwareCommand && wasMuted) {
+                val caps = _activeDetectorCapabilities.value
+                if (conn is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
+                    dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
+                }
+            }
+        } else if (!_r8Muted.value) {
             sendR8Mute()
         }
     }

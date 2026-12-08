@@ -119,12 +119,18 @@ class AutoQuickReportButtonView(context: Context) : LinearLayout(context) {
     }
 
     fun hitTest(screenX: Float, screenY: Float): Boolean {
-        if (visibility != View.VISIBLE) return false
+        if (visibility != View.VISIBLE || width <= 0 || height <= 0) return false
+        var p = parent
+        while (p is View) {
+            if (p.visibility != View.VISIBLE) return false
+            p = p.parent
+        }
         val loc = IntArray(2)
         getLocationInWindow(loc)
-        val pad = 10f * density
-        return screenX in (loc[0] - pad)..(loc[0] + width + pad) &&
-            screenY in (loc[1] - pad)..(loc[1] + height + pad)
+        val padLeftTopBottom = 10f * density
+        val padRight = 3f * density
+        return screenX in (loc[0] - padLeftTopBottom)..(loc[0] + width + padRight) &&
+            screenY in (loc[1] - padLeftTopBottom)..(loc[1] + height + padLeftTopBottom)
     }
 }
 

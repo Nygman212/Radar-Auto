@@ -325,6 +325,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     val isEtaBlockVisible: Boolean get() = !freeDriveModeActive && etaContainer.visibility == View.VISIBLE
     val isLaneGuidanceVisible: Boolean get() = !freeDriveModeActive && laneGuidanceStripView.visibility == View.VISIBLE
     val renderedLaneCount: Int get() = laneGuidanceStripView.laneCount
+    val isMultiLaneTightPaddingActive: Boolean get() = isLaneGuidanceVisible && renderedLaneCount >= 4
     val nowTravelingText: String get() = nowTravelingView.text.toString()
     val progressFraction: Float get() = directionProgressBar.progress
     val activeArrowColorArgb: Int get() = arrowView.currentArrowColorArgb
@@ -890,6 +891,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         lastDirection = step.maneuverDirection
         arrowView.setDirection(step.maneuverDirection)
 
+        val prevMultiLaneTight = isMultiLaneTightPaddingActive
         val showLanes = shouldShowLaneGuidance(
             step = step,
             highwayAdvanceMiles = highwayAdvanceMiles,
@@ -907,6 +909,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else if (laneGuidanceStripView.visibility != View.GONE) {
             laneGuidanceStripView.updateLanes(emptyList(), isNight = isNight, imminent = imminent)
             laneGuidanceStripView.visibility = View.GONE
+        }
+        if (prevMultiLaneTight != isMultiLaneTightPaddingActive) {
+            TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
         }
 
         TurnManeuverArrowRenderer.bindExitShieldBadge(
@@ -1124,8 +1129,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val count = lanes.size.coerceIn(1, 6)
-            val laneSlotW = (18f * density).roundToInt()
-            val padH = (6f * density).roundToInt()
+            val laneSlotW = ((if (count >= 4) 15.5f else 18f) * density).roundToInt()
+            val padH = ((if (count >= 4) 4f else 6f) * density).roundToInt()
             val desiredW = count * laneSlotW + padH * 2
             val desiredH = (26f * density).roundToInt()
             setMeasuredDimension(

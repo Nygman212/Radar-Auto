@@ -25,6 +25,8 @@ class RouteBreadcrumbRepository(
 
     companion object {
         const val RETENTION_MS: Long = 7L * 24L * 60L * 60L * 1_000L
+        const val MAX_STORAGE_BYTES: Long = 20L * 1_048_576L // 20 MB FIFO cap for breadcrumb/export history
+        const val ESTIMATED_BYTES_PER_SEGMENT: Long = 160L
         const val MIN_SEGMENT_METERS: Double = 25.0
         const val MAX_GAP_DURATION_MS: Long = 30_000L // 30-second time gap split threshold
         const val MAX_GAP_DISTANCE_METERS: Double = 150.0 // 150-meter distance jump split threshold
@@ -436,6 +438,7 @@ class RouteBreadcrumbRepository(
         if (nowMs - lastPrunedAtMs > 6L * 60L * 60L * 1_000L) {
             lastPrunedAtMs = nowMs
             dao.pruneBefore(nowMs - RETENTION_MS)
+            enforceFifoStorageCap()
         }
         true
     }
@@ -445,9 +448,20 @@ class RouteBreadcrumbRepository(
         nowMs: Long,
         tripSessionId: String
     ) {
-        for (i in 0 until path.lastIndex) {
-            val a = path[i]
-            val b = path[i + 1]
+        val deduped = ArrayList<LatLngPoint>(path.size)
+        for (pt in path) {
+            val prev = deduped.lastOrNull()
+            if (prev != null &&
+                kotlin.math.abs(prev.lat - pt.lat) < 1e-7 &&
+                kotlin.math.abs(prev.lng - pt.lng) < 1e-7
+            ) {
+                continue
+            }
+            deduped.add(pt)
+        }
+        for (i in 0 until deduped.lastIndex) {
+            val a = deduped[i]
+            val b = deduped[i + 1]
             if (AheadFilter.haversineMeters(a, b) < 1.5) continue
             val key = buildCorridorKey(a.lat, a.lng, b.lat, b.lng)
             dao.insertSegment(
@@ -464,17 +478,43 @@ class RouteBreadcrumbRepository(
         }
     }
 
+    /**
+     * Enforces the 20 MB FIFO (oldest-first) storage cap on stored route breadcrumbs,
+     * accounting for any cached `.gpx` / `.geojson` export files occupying [existingExportBytes].
+     */
+    suspend fun enforceFifoStorageCap(
+        maxBytes: Long = MAX_STORAGE_BYTES,
+        existingExportBytes: Long = 0L
+    ): Int = withContext(Dispatchers.IO) {
+        val budgetBytes = (maxBytes - existingExportBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
+        val maxAllowedSegments = (budgetBytes / ESTIMATED_BYTES_PER_SEGMENT).toInt().coerceAtLeast(0)
+        val totalSegments = dao.countAll()
+        val excess = totalSegments - maxAllowedSegments
+        if (excess > 0) {
+            dao.deleteOldestSegments(excess)
+        } else {
+            0
+        }
+    }
+
+    suspend fun estimateStorageFootprint(): Pair<Int, Long> =
+        withContext(Dispatchers.IO) {
+            val count = dao.countAll()
+            count to (count.toLong() * ESTIMATED_BYTES_PER_SEGMENT)
+        }
+
     suspend fun loadAggregated7DayTrail(nowMs: Long = System.currentTimeMillis()): List<RenderedBreadcrumbSegment> =
         withContext(Dispatchers.IO) {
             val cutoff = nowMs - RETENTION_MS
             dao.pruneBefore(cutoff)
+            enforceFifoStorageCap()
             val rows = dao.getRecentSince(cutoff)
             aggregateSegments(rows, nowMs)
         }
 
     suspend fun getBreadcrumbsSince(cutoffMs: Long): List<RouteBreadcrumbEntity> =
         withContext(Dispatchers.IO) {
-            dao.getRecentSince(cutoffMs)
+            SessionGeospatialExporter.orderBreadcrumbsForward(dao.getRecentSince(cutoffMs))
         }
 
     suspend fun countActiveSegments(nowMs: Long = System.currentTimeMillis()): Int =

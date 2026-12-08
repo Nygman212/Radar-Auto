@@ -288,13 +288,22 @@ class UnidenTelemetryCoordinator(
         }
 
         // 2. Live Uniden R8 + WzSabre Police/Speed-Trap Cross-Correlation (0.5 mi, ±30° heading)
+        // Restricted to KA, LASER, MRCD/MRCT, GATSO, or strong non-BSM K (>= 3/8 bars).
         val candidateSabreAlerts = RadarAppState.filteredSabreAlerts.value.ifEmpty {
             RadarAppState.rawSabreAlerts.value
         }
-        val correlation = if (capabilityNormalizedAlert != null) {
+        val correlation = if (capabilityNormalizedAlert != null &&
+            RadarSignalIntelligence.isEligibleForSabrePoliceCorroboration(
+                band = capabilityNormalizedAlert.band,
+                signalBars = capabilityNormalizedAlert.signalBars,
+                maxBars = capabilityNormalizedAlert.maxBars,
+                isLikelyBsm = bsmEval?.isLikelyBsm == true,
+                isJunked = capabilityNormalizedAlert.isJunked
+            )
+        ) {
             RadarSignalIntelligence.correlateWithSabrePolice(
                 alert = capabilityNormalizedAlert,
-                isLikelyBsm = false,
+                isLikelyBsm = bsmEval?.isLikelyBsm == true,
                 carLocation = loc,
                 aheadSabreAlerts = candidateSabreAlerts
             )

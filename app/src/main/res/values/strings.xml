@@ -492,8 +492,19 @@
     <string name="theme_delete_confirm_action">Delete Theme</string>
     <string name="theme_cancel_action">Cancel</string>
     <string name="theme_swatches_label">Theme Vehicle Color</string>
+    <string name="theme_car_avatar_title">Theme Car Avatar</string>
+    <string name="theme_car_avatar_subtitle">Use theme vehicle layers on map; turn off to keep your Garage vehicle with theme HUD &amp; audio</string>
+    <string name="theme_preview_garage_active_hint">Garage vehicle active on map • Theme HUD &amp; Audio remain enabled</string>
+    <string name="theme_voice_prompts_title">Theme Voice Prompts</string>
+    <string name="theme_voice_prompts_subtitle">Use theme TTS callout phrasing; turn off for standard RadarHUD voice</string>
     <string name="theme_audio_cues_title">Theme Audio Cues</string>
     <string name="theme_audio_cues_subtitle">Play theme pre-alert and post-alert cues</string>
+    <string name="theme_preview_chip_headlights_night">Night Headlights</string>
+    <string name="theme_preview_chip_headlights_day">Daytime DRL</string>
+    <string name="theme_preview_chip_test_flash">Test Alert Flash</string>
+    <string name="theme_preview_chip_preview_open">Preview Open</string>
+    <string name="theme_preview_chip_test_audio">Test Theme Audio</string>
+    <string name="theme_preview_park_hint">Park to test</string>
     <string name="theme_bandit_override_notice">Channel 19 override active</string>
     <string name="theme_bandit_exit_button">Exit</string>
     <string name="theme_bandit_exit_cd">Exit Channel 19 override</string>
@@ -522,4 +533,6 @@
     <string name="pit_wall_car_number_reset_default">Default #%1$s</string>
     <string name="pit_wall_test_radio_button">Test Pit Radio</string>
     <string name="pit_wall_test_radio_park_hint">Park to test</string>
+    <string name="diagnostics_play_compliant_aa_title">Play-Compliant AA Layout (Preview)</string>
+    <string name="diagnostics_play_compliant_aa_subtitle">Uses native Android Auto RoutingInfo, TravelEstimate, and ActionStrip cards while keeping custom map &amp; R8 arrow overlays.</string>
 </resources>

@@ -334,42 +334,59 @@ internal class RadarNavSurfaceController(
             if (hitTestRouteOverviewMapTap(x, y) != null) return false
             return true
         }
-        if (screen.turnManeuverView?.hitTestEndTripButton(x, y) == true) return false
-        if (screen.startupDestinationChipsView?.hitTest(x, y) != null ||
-            screen.startupDestinationChipsView?.hitTestBarBounds(x, y) == true
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        if (!playCompliant && screen.topLeftTurnStackView?.visibility == View.VISIBLE) {
+            if (screen.turnManeuverView?.visibility == View.VISIBLE &&
+                screen.turnManeuverView?.hitTestEndTripButton(x, y) == true
+            ) return false
+            if (screen.startupDestinationChipsView?.visibility == View.VISIBLE &&
+                (screen.startupDestinationChipsView?.hitTest(x, y) != null ||
+                    screen.startupDestinationChipsView?.hitTestBarBounds(x, y) == true)
+            ) return false
+            if (screen.hudBinder.hitTestViewBounds(screen.turnManeuverView, x, y, padDp = 0f)) return false
+            if (screen.hudBinder.hitTestViewBounds(screen.secondaryTurnPreviewView, x, y, padDp = 0f)) return false
+            if (screen.hudBinder.hitTestViewBounds(screen.thenTurnPreviewView, x, y, padDp = 0f)) return false
+            if (screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 12f)) return false
+        }
+        if (screen.fasterRoutePromptView?.visibility == View.VISIBLE &&
+            (screen.fasterRoutePromptView?.hitTest(x, y) == true ||
+                screen.hudBinder.hitTestViewBounds(screen.fasterRoutePromptView, x, y, padDp = 0f))
         ) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.turnManeuverView, x, y, padDp = 0f)) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.secondaryTurnPreviewView, x, y, padDp = 0f)) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.thenTurnPreviewView, x, y, padDp = 0f)) return false
-        if (screen.fasterRoutePromptView?.hitTest(x, y) == true ||
-            screen.hudBinder.hitTestViewBounds(screen.fasterRoutePromptView, x, y, padDp = 0f)
+        if (screen.quickReportButton?.visibility == View.VISIBLE &&
+            (screen.quickReportButton?.hitTest(x, y) == true ||
+                screen.hudBinder.hitTestViewBounds(screen.quickReportButton, x, y, padDp = 3f))
         ) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.quickReportButton, x, y, padDp = 10f) ||
-            screen.quickReportButton?.hitTest(x, y) == true
+        if (screen.detectorStatusPillView?.visibility == View.VISIBLE &&
+            screen.detectorStatusPillView?.hitTest(x, y) == true
         ) return false
-        if (screen.detectorStatusPillView?.hitTest(x, y) == true) return false
-        if (screen.autoTelemetryGaugeView?.hitTest(x, y) == true ||
-            screen.hudBinder.hitTestViewBounds(screen.autoTelemetryGaugeView, x, y, padDp = 0f)
+        if (screen.autoTelemetryGaugeView?.visibility == View.VISIBLE &&
+            (screen.autoTelemetryGaugeView?.hitTest(x, y) == true ||
+                screen.hudBinder.hitTestViewBounds(screen.autoTelemetryGaugeView, x, y, padDp = 0f))
         ) return false
-        if (screen.autoAltimeterGaugeView?.hitTest(x, y) == true ||
-            screen.hudBinder.hitTestViewBounds(screen.autoAltimeterGaugeView, x, y, padDp = 0f)
+        if (screen.autoAltimeterGaugeView?.visibility == View.VISIBLE &&
+            (screen.autoAltimeterGaugeView?.hitTest(x, y) == true ||
+                screen.hudBinder.hitTestViewBounds(screen.autoAltimeterGaugeView, x, y, padDp = 0f))
         ) return false
-        if (screen.riskCircleBadgeView?.hitTest(x, y) == true ||
-            screen.hudBinder.hitTestViewBounds(screen.riskCircleBadgeView, x, y, padDp = 10f)
+        if (screen.riskCircleBadgeView?.visibility == View.VISIBLE &&
+            (screen.riskCircleBadgeView?.hitTest(x, y) == true ||
+                screen.hudBinder.hitTestViewBounds(screen.riskCircleBadgeView, x, y, padDp = 4f))
         ) return false
         if (screen.hudBinder.hitTestViewBounds(screen.trafficStatusBoxView, x, y, padDp = 0f)) return false
         if (screen.hudBinder.hitTestViewBounds(screen.compactBottomTickerText, x, y, padDp = 0f)) return false
         if (screen.hudBinder.hitTestViewBounds(screen.hudContainer, x, y, padDp = 0f)) return false
-        if (screen.drivingSessionPanelView?.hitTestGpsLossSaveBanner(x, y) == true ||
-            screen.drivingSessionPanelView?.hitTestSessionBounds(x, y) == true ||
-            screen.hudBinder.hitTestViewBounds(screen.drivingSessionPanelView, x, y, padDp = 0f)
+        if (screen.drivingSessionPanelView?.visibility == View.VISIBLE &&
+            (screen.drivingSessionPanelView?.hitTestGpsLossSaveBanner(x, y) == true ||
+                screen.drivingSessionPanelView?.hitTestSessionBounds(x, y) == true ||
+                screen.hudBinder.hitTestViewBounds(screen.drivingSessionPanelView, x, y, padDp = 0f))
         ) return false
-        if (screen.rightActionRailView?.hitTest(x, y) != null ||
-            screen.hudBinder.hitTestViewBounds(screen.rightActionRailView, x, y, padDp = 4f)
+        if (!playCompliant &&
+            screen.rightActionRailView?.visibility == View.VISIBLE &&
+            (screen.rightActionRailView?.hitTest(x, y) != null ||
+                screen.hudBinder.hitTestViewBounds(screen.rightActionRailView, x, y, padDp = 4f))
         ) return false
         if (screen.hudBinder.hitTestViewBounds(screen.topRightAlertView, x, y, padDp = 0f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.playCompliantWazeAlertView, x, y, padDp = 12f)) return false
         if (screen.hudBinder.hitTestViewBounds(screen.hotspotCountdownAlertView, x, y, padDp = 0f)) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 12f)) return false
         return true
     }
 
@@ -505,13 +522,15 @@ internal class RadarNavSurfaceController(
 
     internal fun resolveVehicleHeadlightsOn(location: Location? = RadarAppState.currentLocation.value): Boolean {
         val currentSettings = RadarAppState.settings.value
+        val weather = screen.ambientWeatherSnapshot ?: RadarAppState.ambientWeather.value
         return MachEHeadlightController.shouldEnableHeadlights(
             mode = currentSettings.machEHeadlightMode,
             offsetMinutes = currentSettings.headlightSolarOffsetMinutes,
             location = location,
             carIsDarkMode = screen.carContext.isDarkMode || RadarAppState.carDarkMode.value,
             persistedLatitude = currentSettings.lastValidGpsLat,
-            persistedLongitude = currentSettings.lastValidGpsLng
+            persistedLongitude = currentSettings.lastValidGpsLng,
+            isPrecipitating = weather?.isPrecipitating == true
         )
     }
 
@@ -569,7 +588,8 @@ internal class RadarNavSurfaceController(
             banditAlertFlashesEnabled = RadarAppState.banditAlertFlashesEnabled.value,
             weather = RadarAppState.ambientWeather.value,
             hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
-            rawPhaseTick = screen.mysteryAnimationPhaseTick
+            rawPhaseTick = screen.mysteryAnimationPhaseTick,
+            alertFlashesAllowed = appearance.isAlertFlashesAllowed
         )
         val reactiveEffects = ReactiveAvatarEffectsState.resolve(
             appearance = appearance,
@@ -586,7 +606,8 @@ internal class RadarNavSurfaceController(
         val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
         val themeAlertFlashOn = com.example.theme.ThemeVehicleOverlayCompositor.isAlertFlashOn(
             runtimeTheme = runtimeTheme,
-            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert
+            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            alertFlashesAllowed = appearance.isAlertFlashesAllowed
         )
         val isWetTrack = com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(
             RadarAppState.ambientWeather.value
@@ -600,7 +621,7 @@ internal class RadarNavSurfaceController(
             com.example.overlays.PitWallVehicleAvatarRenderer.resolveRainLightState(
                 isWetTrack = isWetTrack,
                 hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
-                alertFlashesAllowed = true
+                alertFlashesAllowed = appearance.isAlertFlashesAllowed
             )
         } else {
             com.example.overlays.PitWallVehicleAvatarRenderer.RainLightRenderState(
@@ -627,6 +648,7 @@ internal class RadarNavSurfaceController(
     private fun createVehicleMarkerDrawable(key: VehicleAvatarRenderKey): Drawable {
         val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
         val weather = RadarAppState.ambientWeather.value
+        val alertFlashesAllowed = key.appearance.isAlertFlashesAllowed
         val customDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
             context = screen.carContext,
             runtimeTheme = runtimeTheme,
@@ -634,7 +656,8 @@ internal class RadarNavSurfaceController(
             headlightsOn = key.headlightsOn,
             weather = weather,
             hasLiveBogeyOrPoliceAlert = key.hasLiveBogeyOrPoliceAlert,
-            alertFlashOn = key.themeAlertFlashOn
+            alertFlashOn = key.themeAlertFlashOn,
+            alertFlashesAllowed = alertFlashesAllowed
         )
         val pitWallDrawable = if (customDrawable == null) {
             CarMapOverlayRenderer.resolveEphemeralPitWallDrawable(
@@ -649,6 +672,7 @@ internal class RadarNavSurfaceController(
                     bandDashboard = RadarAppState.bandDashboardState.value,
                     activeThreatUiState = screen.activeThreatUiState
                 ),
+                alertFlashesAllowed = alertFlashesAllowed,
                 isBraking = key.reactiveEffects.brakeLightsActive,
                 normalizePadding = true
             )

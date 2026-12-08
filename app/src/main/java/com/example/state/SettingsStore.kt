@@ -154,12 +154,15 @@ class SettingsStore(private val context: Context) {
         val INSTALLED_CUSTOM_THEMES_JSON = stringPreferencesKey("installed_custom_themes_json")
         val THEME_SELECTED_SWATCHES_JSON = stringPreferencesKey("theme_selected_swatches_json")
         val THEME_AUDIO_CUES_ENABLED = booleanPreferencesKey("theme_audio_cues_enabled")
+        val THEME_CAR_AVATAR_ENABLED = booleanPreferencesKey("theme_car_avatar_enabled")
+        val THEME_VOICE_PROMPTS_ENABLED = booleanPreferencesKey("theme_voice_prompts_enabled")
         val VOLUME_KEY_QUICK_MUTE_ENABLED = booleanPreferencesKey("volume_key_quick_mute_enabled")
         val PIT_WALL_CAR_AVATAR_ENABLED = booleanPreferencesKey("pit_wall_car_avatar_enabled")
         val PIT_WALL_RACE_CLASS = stringPreferencesKey("pit_wall_race_class")
         val PIT_WALL_LIVERY_INDEX = intPreferencesKey("pit_wall_livery_index")
         val PIT_WALL_CAR_NUMBER = stringPreferencesKey("pit_wall_car_number")
         val TOP_HUD_FONT_SCALE = floatPreferencesKey("top_hud_font_scale")
+        val PLAY_COMPLIANT_AA_LAYOUT_ENABLED = booleanPreferencesKey("play_compliant_aa_layout_enabled")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -392,7 +395,8 @@ class SettingsStore(private val context: Context) {
             volumeKeyQuickMuteEnabled = prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] ?: false,
             topHudFontScale = TopHudFontScale.snap(
                 prefs[Keys.TOP_HUD_FONT_SCALE] ?: TopHudFontScale.DEFAULT_SCALE
-            )
+            ),
+            playCompliantAaLayoutEnabled = prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false
         )
     }
 
@@ -541,7 +545,9 @@ class SettingsStore(private val context: Context) {
             activeThemeId = activeId,
             customThemes = customThemes,
             selectedSwatchIndices = swatches,
-            themeAudioCuesEnabled = prefs[Keys.THEME_AUDIO_CUES_ENABLED] ?: true
+            themeAudioCuesEnabled = prefs[Keys.THEME_AUDIO_CUES_ENABLED] ?: true,
+            themeCarAvatarEnabled = prefs[Keys.THEME_CAR_AVATAR_ENABLED] ?: true,
+            themeVoicePromptsEnabled = prefs[Keys.THEME_VOICE_PROMPTS_ENABLED] ?: true
         ).normalized()
     }
 
@@ -595,6 +601,15 @@ class SettingsStore(private val context: Context) {
             parseTopHudFontScaleFromPreferences(prefs)
         }
 
+    private fun parsePlayCompliantAaLayoutEnabledFromPreferences(prefs: Preferences): Boolean {
+        return prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false
+    }
+
+    val playCompliantAaLayoutEnabledFlow: Flow<Boolean> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
+        }
+
     val driverModeStateFlow: Flow<DriverModeProfilesState> = context.radarSettingsDataStore.data.map { prefs ->
         val liveSettings = parseSettingsFromPreferences(prefs)
         val state = parseDriverModeProfilesFromPreferences(prefs, liveSettings)
@@ -620,6 +635,11 @@ class SettingsStore(private val context: Context) {
         }
         if (!RadarAppState.isTopHudFontScaleHydrated()) {
             RadarAppState.updateTopHudFontScale(parseTopHudFontScaleFromPreferences(prefs))
+        }
+        if (!RadarAppState.isPlayCompliantAaLayoutEnabledHydrated()) {
+            RadarAppState.updatePlayCompliantAaLayoutEnabled(
+                parsePlayCompliantAaLayoutEnabledFromPreferences(prefs)
+            )
         }
         liveSettings
     }
@@ -771,6 +791,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.UNIDEN_DETECTOR_MODEL] = settings.unidenDetectorModel.name
         prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] = settings.volumeKeyQuickMuteEnabled
         prefs[Keys.TOP_HUD_FONT_SCALE] = TopHudFontScale.snap(settings.topHudFontScale)
+        prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = settings.playCompliantAaLayoutEnabled
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -1323,6 +1344,8 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.THEME_SELECTED_SWATCHES_JSON] =
             com.example.theme.CockpitThemePersistenceCodec.encodeSelectedSwatches(normalized.selectedSwatchIndices)
         prefs[Keys.THEME_AUDIO_CUES_ENABLED] = normalized.themeAudioCuesEnabled
+        prefs[Keys.THEME_CAR_AVATAR_ENABLED] = normalized.themeCarAvatarEnabled
+        prefs[Keys.THEME_VOICE_PROMPTS_ENABLED] = normalized.themeVoicePromptsEnabled
     }
 
     suspend fun getCockpitThemeState(): com.example.theme.CockpitThemeState {
@@ -1337,6 +1360,30 @@ class SettingsStore(private val context: Context) {
         context.radarSettingsDataStore.edit { prefs ->
             val current = parseCockpitThemeStateFromPreferences(prefs)
             val next = current.copy(themeAudioCuesEnabled = enabled).normalized()
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
+    }
+
+    suspend fun saveThemeCarAvatarEnabled(enabled: Boolean): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val next = current.copy(themeCarAvatarEnabled = enabled).normalized()
+            writeCockpitThemeStateToPreferences(prefs, next)
+            updated = next
+        }
+        RadarAppState.updateCockpitThemeState(updated)
+        return updated
+    }
+
+    suspend fun saveThemeVoicePromptsEnabled(enabled: Boolean): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val next = current.copy(themeVoicePromptsEnabled = enabled).normalized()
             writeCockpitThemeStateToPreferences(prefs, next)
             updated = next
         }
@@ -1545,6 +1592,21 @@ class SettingsStore(private val context: Context) {
         }
         RadarAppState.updateTopHudFontScale(snapped)
         return snapped
+    }
+
+    suspend fun getPlayCompliantAaLayoutEnabled(): Boolean {
+        val version = RadarAppState.currentPlayCompliantAaLayoutMutationVersion()
+        return playCompliantAaLayoutEnabledFlow.first().also { enabled ->
+            RadarAppState.hydratePlayCompliantAaLayoutEnabledIfUnchanged(version, enabled)
+        }
+    }
+
+    suspend fun savePlayCompliantAaLayoutEnabled(enabled: Boolean): Boolean {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = enabled
+        }
+        RadarAppState.updatePlayCompliantAaLayoutEnabled(enabled)
+        return enabled
     }
 
     private companion object {

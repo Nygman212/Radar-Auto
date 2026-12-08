@@ -77,6 +77,11 @@ object MachEHeadlightController {
      * Evaluates whether the blue Mach-E map icon should render with headlights ON (nighttime)
      * or OFF (daytime, subtle nose DRLs only).
      *
+     * Rain-activated headlights ("wipers on, lights on"): whenever [isPrecipitating] is `true`,
+     * forces `headlightsOn = true` across BOTH [MachEHeadlightMode.SUNRISE_SUNSET] and
+     * [MachEHeadlightMode.AUTO_CAR_DARK_MODE], returning to normal solar/dark-mode evaluation
+     * once precipitation clears.
+     *
      * Cold-boot safety: rejects `(0.0, 0.0)` and coarse fixes (`accuracy >= 500m`), falls back to
      * persisted last valid GPS coordinates if available, and otherwise strictly defaults to
      * `headlightsOn = true` (nighttime mode) to prevent daytime cold-boot flashes.
@@ -88,7 +93,8 @@ object MachEHeadlightController {
         carIsDarkMode: Boolean,
         now: ZonedDateTime = ZonedDateTime.now(),
         persistedLatitude: Double? = null,
-        persistedLongitude: Double? = null
+        persistedLongitude: Double? = null,
+        isPrecipitating: Boolean = false
     ): Boolean {
         val validLive = if (isValidGpsFix(location)) location else null
         return shouldEnableHeadlights(
@@ -99,7 +105,8 @@ object MachEHeadlightController {
             carIsDarkMode = carIsDarkMode,
             now = now,
             persistedLatitude = persistedLatitude,
-            persistedLongitude = persistedLongitude
+            persistedLongitude = persistedLongitude,
+            isPrecipitating = isPrecipitating
         )
     }
 
@@ -115,8 +122,12 @@ object MachEHeadlightController {
         carIsDarkMode: Boolean,
         now: ZonedDateTime = ZonedDateTime.now(),
         persistedLatitude: Double? = null,
-        persistedLongitude: Double? = null
+        persistedLongitude: Double? = null,
+        isPrecipitating: Boolean = false
     ): Boolean {
+        if (isPrecipitating) {
+            return true
+        }
         if (mode == MachEHeadlightMode.AUTO_CAR_DARK_MODE) {
             return carIsDarkMode
         }

@@ -32,6 +32,10 @@ object UnidenPacketParser {
     val R8W_POI_STATUS_CHAR_UUID: UUID = UUID.fromString("15005991-b131-3396-014c-664c9867b917")
     const val R8W_ALERTS_SHORT_UUID: String = "6eb675ab"
     const val R8W_POI_STATUS_SHORT_UUID: String = "15005991"
+    const val R8W_SECONDARY_NON_ALERT_SHORT_UUID: String = "4d3f832c"
+    const val R8W_RAW_STATUS_DUMP_SHORT_UUID: String = "c05217f8"
+    const val R8W_SECONDARY_NON_ALERT_FRAME_BYTES: Int = 24
+    const val R8W_RAW_STATUS_DUMP_FRAME_BYTES: Int = 79
 
     // Standard Bluetooth Base 128-bit UUIDs for B611 / B612
     val UNIDEN_SERVICE_UUID: UUID = UUID.fromString("0000b610-0000-1000-8000-00805f9b34fb")
@@ -88,6 +92,26 @@ object UnidenPacketParser {
     fun isR8wPoiStatusCharacteristic(uuid: UUID?): Boolean {
         if (uuid == null) return false
         return uuid == R8W_POI_STATUS_CHAR_UUID || matchesShortUuid(uuid, R8W_POI_STATUS_SHORT_UUID)
+    }
+
+    fun isR8wSecondaryNonAlertCharacteristic(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_SECONDARY_NON_ALERT_SHORT_UUID)
+    }
+
+    fun isR8wRawStatusDumpCharacteristic(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_RAW_STATUS_DUMP_SHORT_UUID)
+    }
+
+    fun isKnownR8wSecondaryCharacteristic(uuid: UUID?): Boolean {
+        return isR8wSecondaryNonAlertCharacteristic(uuid) || isR8wRawStatusDumpCharacteristic(uuid)
+    }
+
+    fun isKnownR8wSecondaryNonAlertFrame(uuid: UUID?, byteCount: Int): Boolean {
+        if (uuid == null) return false
+        return (isR8wSecondaryNonAlertCharacteristic(uuid) && byteCount == R8W_SECONDARY_NON_ALERT_FRAME_BYTES) ||
+            (isR8wRawStatusDumpCharacteristic(uuid) && byteCount == R8W_RAW_STATUS_DUMP_FRAME_BYTES)
     }
 
     fun isKnownUnidenServiceUuid(uuid: UUID): Boolean {

@@ -228,13 +228,18 @@ object PitWallVehicleAvatarRenderer {
     fun needsRainLightTicker(
         runtimeTheme: ResolvedRuntimeTheme,
         isWetTrack: Boolean,
-        hasActiveBogeyOrGhostTail: Boolean
+        hasActiveBogeyOrGhostTail: Boolean,
+        alertFlashesAllowed: Boolean = true
     ): Boolean {
-        return runtimeTheme.isPitWallVectorAvatarActive && (isWetTrack || hasActiveBogeyOrGhostTail)
+        return runtimeTheme.isPitWallVectorAvatarActive &&
+            (isWetTrack || (hasActiveBogeyOrGhostTail && alertFlashesAllowed))
     }
 
-    fun rainLightTickerIntervalMs(hasActiveBogeyOrGhostTail: Boolean): Long {
-        return if (hasActiveBogeyOrGhostTail) {
+    fun rainLightTickerIntervalMs(
+        hasActiveBogeyOrGhostTail: Boolean,
+        alertFlashesAllowed: Boolean = true
+    ): Long {
+        return if (hasActiveBogeyOrGhostTail && alertFlashesAllowed) {
             BOGEY_STROBE_TICK_INTERVAL_MS
         } else {
             WET_PULSE_TICK_INTERVAL_MS
@@ -243,9 +248,12 @@ object PitWallVehicleAvatarRenderer {
 
     /**
      * Resolves the weather- and bogey-reactive FIA rear rain light state:
-     * - Active radar bogey or `GHOST_TAIL` hold -> rapid high-visibility red strobe (`~4.0 Hz`).
-     * - Rain/wet track conditions (no active bogey) -> steady pulsing red rear FIA rain light (`~1.5 Hz`).
-     * - Dry conditions & no bogey -> `OFF` (dim unlit FIA housing only).
+     * - Active radar bogey or `GHOST_TAIL` hold (when [alertFlashesAllowed] is true) ->
+     *   rapid high-visibility red strobe (`~4.0 Hz`).
+     * - When [alertFlashesAllowed] is false (`Alert Perimeter Halo = Off`), suppresses the `~4.0 Hz`
+     *   bogey strobe while preserving the normal `~1.5 Hz` wet-track FIA rain light during precipitation.
+     * - Rain/wet track conditions -> steady pulsing red rear FIA rain light (`~1.5 Hz`).
+     * - Dry conditions & no allowed bogey flash -> `OFF` (dim unlit FIA housing only).
      */
     fun resolveRainLightState(
         isWetTrack: Boolean,
@@ -254,21 +262,14 @@ object PitWallVehicleAvatarRenderer {
         nowMs: Long = System.currentTimeMillis()
     ): RainLightRenderState {
         return when {
-            hasActiveBogeyOrGhostTail -> {
-                if (!alertFlashesAllowed) {
-                    RainLightRenderState(
-                        mode = RainLightMode.BOGEY_STROBE_4_0HZ,
-                        intensityBucket = INTENSITY_STEPS
-                    )
-                } else {
-                    val phaseMs = ((nowMs % BOGEY_STROBE_PERIOD_MS) + BOGEY_STROBE_PERIOD_MS) % BOGEY_STROBE_PERIOD_MS
-                    // Crisp 4.0 Hz double-duty FIA strobe (high visibility on-phase, dim ember off-phase)
-                    val isHighPhase = phaseMs < (BOGEY_STROBE_PERIOD_MS * 58L / 100L)
-                    RainLightRenderState(
-                        mode = RainLightMode.BOGEY_STROBE_4_0HZ,
-                        intensityBucket = if (isHighPhase) INTENSITY_STEPS else 2
-                    )
-                }
+            hasActiveBogeyOrGhostTail && alertFlashesAllowed -> {
+                val phaseMs = ((nowMs % BOGEY_STROBE_PERIOD_MS) + BOGEY_STROBE_PERIOD_MS) % BOGEY_STROBE_PERIOD_MS
+                // Crisp 4.0 Hz double-duty FIA strobe (high visibility on-phase, dim ember off-phase)
+                val isHighPhase = phaseMs < (BOGEY_STROBE_PERIOD_MS * 58L / 100L)
+                RainLightRenderState(
+                    mode = RainLightMode.BOGEY_STROBE_4_0HZ,
+                    intensityBucket = if (isHighPhase) INTENSITY_STEPS else 2
+                )
             }
             isWetTrack -> {
                 val phaseMs = ((nowMs % WET_PULSE_PERIOD_MS) + WET_PULSE_PERIOD_MS) % WET_PULSE_PERIOD_MS
@@ -360,7 +361,7 @@ object PitWallVehicleAvatarRenderer {
             normalizePadding = normalizePadding
         )
         val bitmap = synchronized(renderLock) {
-            bitmapCache.get(key) ?: run {
+            bitmapCache.get(key)?.takeIf { !it.isRecycled } ?: run {
                 val raw = renderBitmapLocked(
                     sizePx = safeSize,
                     raceClass = normalizedPrefs.pitWallRaceClass,

@@ -47,11 +47,13 @@ data class BanditAvatarRenderState(
             banditModeEnabled: Boolean,
             banditCarAvatarEnabled: Boolean,
             banditAlertFlashesEnabled: Boolean,
-            hasLiveBogeyOrPoliceAlert: Boolean
+            hasLiveBogeyOrPoliceAlert: Boolean,
+            alertFlashesAllowed: Boolean = true
         ): Boolean {
             return banditModeEnabled &&
                 banditCarAvatarEnabled &&
                 banditAlertFlashesEnabled &&
+                alertFlashesAllowed &&
                 hasLiveBogeyOrPoliceAlert
         }
 
@@ -61,13 +63,14 @@ data class BanditAvatarRenderState(
             banditAlertFlashesEnabled: Boolean,
             weather: AmbientWeatherSnapshot?,
             hasLiveBogeyOrPoliceAlert: Boolean,
-            rawPhaseTick: Int = 0
+            rawPhaseTick: Int = 0,
+            alertFlashesAllowed: Boolean = true
         ): BanditAvatarRenderState {
             if (!banditModeEnabled || !banditCarAvatarEnabled) {
                 return INACTIVE
             }
             val tTopsOpen = isBanditTTopWeatherFavorable(weather)
-            val flashPhase = if (banditAlertFlashesEnabled && hasLiveBogeyOrPoliceAlert) {
+            val flashPhase = if (banditAlertFlashesEnabled && alertFlashesAllowed && hasLiveBogeyOrPoliceAlert) {
                 val normalizedTick = ((rawPhaseTick % MysteryAnimationFrame.PHASE_STEP_COUNT) +
                     MysteryAnimationFrame.PHASE_STEP_COUNT) % MysteryAnimationFrame.PHASE_STEP_COUNT
                 if (normalizedTick % 2 == 0) FLASH_PHASE_LEFT else FLASH_PHASE_RIGHT

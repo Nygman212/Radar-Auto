@@ -282,11 +282,40 @@ class UnidenAdapter(
         bytes: ByteArray,
         nowMs: Long = currentClockMs()
     ): Boolean {
+        if (UnidenPacketParser.isKnownR8wSecondaryNonAlertFrame(characteristicUuid, bytes.size)) {
+            if (BlePacketLogger.isVerboseRawBleDebugEnabled()) {
+                val summary = if (UnidenPacketParser.isR8wRawStatusDumpCharacteristic(characteristicUuid)) {
+                    "${capabilities.shortName} Raw Status Dump (${bytes.size}B)"
+                } else {
+                    "${capabilities.shortName} Secondary Frame (${bytes.size}B — non-alert)"
+                }
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.RX_NOTIFY,
+                    characteristicUuid = characteristicUuid,
+                    bytes = bytes,
+                    parseSummary = summary,
+                    isParserMatch = true
+                )
+            }
+            return true
+        }
         return ingestRawPacket(
             bytes = bytes,
             characteristicUuid = characteristicUuid,
             nowMs = nowMs
         )
+    }
+
+    override fun onMalformedPacketDropped(
+        bytes: ByteArray,
+        characteristicUuid: UUID?
+    ) {
+        if (UnidenPacketParser.isKnownR8wSecondaryNonAlertFrame(characteristicUuid, bytes.size) &&
+            !BlePacketLogger.isVerboseRawBleDebugEnabled()
+        ) {
+            return
+        }
+        super.onMalformedPacketDropped(bytes, characteristicUuid)
     }
 
     override fun parseValidatedPacket(

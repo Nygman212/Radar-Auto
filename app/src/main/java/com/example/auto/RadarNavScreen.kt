@@ -242,6 +242,18 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             topOccupiedPx = topOccupiedPx,
             bottomOccupiedPx = bottomOccupiedPx
         )
+
+        internal fun isDrivingUxRestricted(
+            speedMph: Double,
+            carHardwareSpeedMps: Double? = RadarAppState.carHardwareSpeedMps.value
+        ): Boolean {
+            val effectiveMph = if (carHardwareSpeedMps != null && carHardwareSpeedMps.isFinite() && carHardwareSpeedMps >= 0.0) {
+                carHardwareSpeedMps * 2.23693629
+            } else {
+                speedMph
+            }
+            return effectiveMph.isFinite() && effectiveMph >= SpeedAutoZoomController.STATIONARY_SPEED_THRESHOLD_MPH
+        }
     }
 
     internal val screenScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -322,6 +334,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal val startupDestinationChipsTracker = StartupDestinationChipsSessionTracker()
     internal var startupChipsAutoDismissJob: Job? = null
     internal var topLeftWazeHazardView: TopLeftWazeHazardHudView? = null
+    internal var playCompliantWazeAlertView: TopLeftWazeHazardHudView? = null
     internal var turnManeuverView: TurnManeuverHudView? = null
     internal var secondaryTurnPreviewView: SecondaryTurnPreviewHudView? = null
     internal var thenTurnPreviewView: SecondaryTurnPreviewHudView? = null
@@ -511,7 +524,25 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             is VoiceListeningState.Listening -> "L:${voice.partialTranscript}"
             else -> voice.javaClass.simpleName
         }
-        return "${summary?.id}|${routeOverviewPendingDestination?.placeId}|${activeDest?.placeId}|$voiceKey|$isInPanMode"
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        if (!playCompliant) {
+            return "${summary?.id}|${routeOverviewPendingDestination?.placeId}|${activeDest?.placeId}|$voiceKey|$isInPanMode|false"
+        }
+        val step = navStepPreview
+        val navState = activeNavigationState
+        val drivingRestricted = isDrivingUxRestricted(speedMph)
+        val muted = RadarAppState.isUnifiedHudMuted()
+        val useMetric = RadarAppState.settings.value.useMetricUnits
+        val navSig = if (activeDest != null && summary == null && !isRouteOverviewMode) {
+            "${step?.maneuverDirection?.name}:${step?.instruction}:${step?.roadName}:${step?.distanceMeters}:" +
+                "${step?.remainingMeters}:${step?.remainingSeconds}:${step?.isRecalculating}:" +
+                "${step?.nextStep?.maneuverDirection?.name}:${step?.nextStep?.instruction}:${step?.nextStep?.distanceMeters}:" +
+                "${navState.activeStepIndex}:${navState.isRerouting}"
+        } else {
+            "IDLE"
+        }
+        return "${summary?.id}|${routeOverviewPendingDestination?.placeId}|${activeDest?.placeId}|$voiceKey|" +
+            "$isInPanMode|true|$muted|$drivingRestricted|$useMetric|$navSig"
     }
 
     internal fun invalidateTemplateIfChanged() {
@@ -647,13 +678,92 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     override fun onGetTemplate(): Template {
         val summary = completedTripSummary
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
 
-        // Map actions (Search, Detour/Radar Bands, Settings) live cleanly in the right-edge
-        // vertical rail below the locked top HUD. Android Auto's NavigationTemplate requires a
-        // non-empty ActionStrip, so we provide a single one-tap Map Layers control (replacing the
-        // redundant top-right microphone button since Android Auto provides native voice on the
-        // bottom dock) while preserving the 68dp right-edge clearance on topMergedRow.
-        val actionStrip = if (summary != null) {
+        if (!playCompliant) {
+            // Map actions (Search, Detour/Radar Bands, Settings) live cleanly in the right-edge
+            // vertical rail below the locked top HUD. Android Auto's NavigationTemplate requires a
+            // non-empty ActionStrip, so we provide a single one-tap Map Layers control (replacing the
+            // redundant top-right microphone button since Android Auto provides native voice on the
+            // bottom dock) while preserving the 68dp right-edge clearance on topMergedRow.
+            val actionStrip = if (summary != null) {
+                ActionStrip.Builder()
+                    .addAction(
+                        Action.Builder()
+                            .setTitle("Dismiss")
+                            .setIcon(carIcon(R.drawable.ic_stop_nav))
+                            .setOnClickListener {
+                                hudBinder.handleDismissTripSummary()
+                            }
+                            .build()
+                    )
+                    .build()
+            } else {
+                ActionStrip.Builder()
+                    .addAction(
+                        Action.Builder()
+                            .setIcon(carIcon(R.drawable.ic_map_layers))
+                            .setOnClickListener {
+                                screenManager.push(CarMapThemeScreen(carContext))
+                            }
+                            .build()
+                    )
+                    .build()
+            }
+
+            val builder = NavigationTemplate.Builder()
+                .setActionStrip(actionStrip)
+
+            // Interactive Map Action Strip & Pan Mode require Car App API Level >= 2
+            if (carContext.carAppApiLevel >= 2) {
+                val mapActionStrip = ActionStrip.Builder()
+                    .addAction(Action.PAN)
+                    .addAction(
+                        Action.Builder()
+                            .setIcon(carIcon(R.drawable.ic_zoom_in))
+                            .setOnClickListener {
+                                handleZoomIn()
+                            }
+                            .build()
+                    )
+                    .addAction(
+                        Action.Builder()
+                            .setIcon(carIcon(R.drawable.ic_zoom_out))
+                            .setOnClickListener {
+                                handleZoomOut()
+                            }
+                            .build()
+                    )
+                    .addAction(
+                        Action.Builder()
+                            .setIcon(carIcon(R.drawable.ic_recenter))
+                            .setOnClickListener {
+                                handleRecenter()
+                                CarToast.makeText(carContext, "Map recentered", CarToast.LENGTH_SHORT).show()
+                            }
+                            .build()
+                    )
+                    .build()
+
+                builder.setMapActionStrip(mapActionStrip)
+                builder.setPanModeListener { panMode ->
+                    isInPanMode = panMode
+                    if (!panMode && !isMapPanned) {
+                        handleRecenter()
+                    } else {
+                        hudBinder.updateHudOverlay()
+                    }
+                    invalidate()
+                }
+            }
+
+            return builder.build()
+        }
+
+        // ── Play-Compliant AA Layout Mode (playCompliantAaLayoutEnabled == true) ──
+        val drivingRestricted = isDrivingUxRestricted(speedMph)
+        val isMuted = RadarAppState.isUnifiedHudMuted()
+        val playCompliantActionStrip = if (summary != null) {
             ActionStrip.Builder()
                 .addAction(
                     Action.Builder()
@@ -666,22 +776,97 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 )
                 .build()
         } else {
+            val settingsActionBuilder = Action.Builder()
+                .setIcon(carIcon(R.drawable.ic_settings_gear))
+                .setOnClickListener {
+                    if (isDrivingUxRestricted(speedMph)) {
+                        CarToast.makeText(
+                            carContext,
+                            "Settings locked while driving (CarUxRestrictions)",
+                            CarToast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        screenManager.push(CarSettingsScreen(carContext))
+                    }
+                }
+            if (carContext.carAppApiLevel >= 5) {
+                settingsActionBuilder.setEnabled(!drivingRestricted)
+            }
             ActionStrip.Builder()
                 .addAction(
                     Action.Builder()
-                        .setIcon(carIcon(R.drawable.ic_map_layers))
+                        .setIcon(carIcon(R.drawable.ic_route_search))
                         .setOnClickListener {
-                            screenManager.push(CarMapThemeScreen(carContext))
+                            if (RadarAppState.isSimulationLoopActive.value) {
+                                CarToast.makeText(
+                                    carContext,
+                                    "Route search locked during simulation loop",
+                                    CarToast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                screenManager.push(DestinationSearchScreen(carContext))
+                            }
                         }
                         .build()
                 )
+                .addAction(
+                    Action.Builder()
+                        .setIcon(carIcon(R.drawable.ic_recenter))
+                        .setOnClickListener {
+                            handleRecenter()
+                            CarToast.makeText(carContext, "Map recentered", CarToast.LENGTH_SHORT).show()
+                        }
+                        .build()
+                )
+                .addAction(
+                    Action.Builder()
+                        .setIcon(carIcon(if (isMuted) R.drawable.ic_volume_off else R.drawable.ic_volume_up))
+                        .setOnClickListener {
+                            if (!RadarAppState.serviceRunning.value) {
+                                runCatching { RadarForegroundService.start(carContext.applicationContext) }
+                            }
+                            val fb = RadarAppState.toggleUnifiedHudMute()
+                            hudBinder.updateTopCornerBadges()
+                            hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
+                            hudBinder.updateHudOverlay()
+                            CarToast.makeText(carContext, fb.message, CarToast.LENGTH_SHORT).show()
+                            invalidateTemplateIfChanged()
+                        }
+                        .build()
+                )
+                .addAction(settingsActionBuilder.build())
                 .build()
         }
 
         val builder = NavigationTemplate.Builder()
-            .setActionStrip(actionStrip)
+            .setActionStrip(playCompliantActionStrip)
 
-        // Interactive Map Action Strip & Pan Mode require Car App API Level >= 2
+        val activeDest = RadarAppState.activeDestination.value
+        if (summary == null && !isRouteOverviewMode && activeDest != null) {
+            val activePlan = routeAlternatives.getOrNull(
+                selectedRouteIndex.coerceIn(0, (routeAlternatives.size - 1).coerceAtLeast(0))
+            ) ?: RadarAppState.activeRoutePlan.value
+            val effectiveNavState = hudBinder.resolveEffectiveActiveNavigationState()
+            val loc = RadarAppState.currentLocation.value
+            val currentSpeedMps = when {
+                loc != null && loc.hasSpeed() && loc.speed > 0f -> loc.speed.toDouble()
+                speedMph > 0.0 -> speedMph / 2.23693629
+                else -> 0.0
+            }
+            val models = ClusterNavigationController.buildPlayCompliantNavigationModels(
+                destination = activeDest,
+                step = navStepPreview,
+                currentRoadName = currentRoadName,
+                currentSpeedMps = currentSpeedMps,
+                activeRoutePlan = activePlan,
+                useMetricUnits = RadarAppState.settings.value.useMetricUnits,
+                activeStepIndex = RadarAppState.activeRouteStepIndex.value,
+                activeNavigationState = effectiveNavState
+            )
+            builder.setNavigationInfo(models.routingInfo)
+            builder.setDestinationTravelEstimate(models.destinationTravelEstimate)
+        }
+
         if (carContext.carAppApiLevel >= 2) {
             val mapActionStrip = ActionStrip.Builder()
                 .addAction(Action.PAN)

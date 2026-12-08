@@ -166,10 +166,48 @@ object RadarSignalIntelligence {
         )
     }
 
+    const val MIN_K_BAND_CORROBORATION_BARS: Int = 3
+
+    fun normalizeSignalBarsToEightScale(signalBars: Int, maxBars: Int = 8): Int {
+        if (signalBars <= 0) return 0
+        val safeMax = maxBars.coerceAtLeast(1)
+        return if (safeMax == 8) {
+            signalBars.coerceIn(0, 8)
+        } else {
+            ((signalBars.toDouble() / safeMax.toDouble()) * 8.0).roundToInt().coerceIn(0, 8)
+        }
+    }
+
     /**
-     * Cross-correlates a live Uniden R8 hit (`KA`, `MRCD`, `POP`, `LASER`, or non-BSM `K` — even
-     * at 1–2 signal bars) against active forward-corridor WzSabre `POLICE` / `SPEED_TRAP` alerts
-     * within 0.5 miles ([CORRELATION_MAX_DISTANCE_METERS]) and ±30° heading alignment.
+     * Restricts automatic WzSabre police corroboration to enforcement-grade bands
+     * (`KA`, `LASER`, `MRCD`/`MRCT`, `GATSO`) or strong non-BSM `K` (`>= 3/8` bars).
+     * Weak `1/8`–`2/8` bar `K`-band or any `X`-band falses are never corroborated.
+     */
+    fun isEligibleForSabrePoliceCorroboration(
+        band: RadarBand,
+        signalBars: Int,
+        maxBars: Int = 8,
+        isLikelyBsm: Boolean = false,
+        isJunked: Boolean = false
+    ): Boolean {
+        if (isJunked) return false
+        val barsOnEightScale = normalizeSignalBarsToEightScale(signalBars, maxBars)
+        return when (band) {
+            RadarBand.KA,
+            RadarBand.LASER,
+            RadarBand.MRCD,
+            RadarBand.GATSO -> true
+            RadarBand.K -> !isLikelyBsm && barsOnEightScale >= MIN_K_BAND_CORROBORATION_BARS
+            RadarBand.X,
+            RadarBand.POP,
+            RadarBand.UNKNOWN -> false
+        }
+    }
+
+    /**
+     * Cross-correlates a live Uniden R8 hit (`KA`, `LASER`, `MRCD`/`MRCT`, `GATSO`, or strong
+     * non-BSM `K` >= 3/8 bars) against active forward-corridor WzSabre `POLICE` / `SPEED_TRAP`
+     * alerts within 0.5 miles ([CORRELATION_MAX_DISTANCE_METERS]) and ±30° heading alignment.
      */
     fun correlateWithSabrePolice(
         alert: UnidenAlert,
@@ -177,13 +215,14 @@ object RadarSignalIntelligence {
         carLocation: Location?,
         aheadSabreAlerts: List<RoadAlert>
     ): SabreCorrelationResult {
-        if (alert.isJunked) return SabreCorrelationResult(isCorrelated = false)
-        val eligibleBand = when (alert.band) {
-            RadarBand.KA, RadarBand.MRCD, RadarBand.GATSO, RadarBand.POP, RadarBand.LASER -> true
-            RadarBand.K -> !isLikelyBsm
-            else -> false
-        }
-        if (!eligibleBand || carLocation == null || aheadSabreAlerts.isEmpty()) {
+        val eligible = isEligibleForSabrePoliceCorroboration(
+            band = alert.band,
+            signalBars = alert.signalBars,
+            maxBars = alert.maxBars,
+            isLikelyBsm = isLikelyBsm,
+            isJunked = alert.isJunked
+        )
+        if (!eligible || carLocation == null || aheadSabreAlerts.isEmpty()) {
             return SabreCorrelationResult(isCorrelated = false)
         }
 

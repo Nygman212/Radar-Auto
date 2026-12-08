@@ -73,9 +73,10 @@ object ThemeVehicleOverlayCompositor {
 
     fun needsAlertFlashTicker(
         runtimeTheme: ResolvedRuntimeTheme,
-        hasLiveBogeyOrPoliceAlert: Boolean
+        hasLiveBogeyOrPoliceAlert: Boolean,
+        alertFlashesAllowed: Boolean = true
     ): Boolean {
-        return runtimeTheme.hasCustomVehicleArtwork && hasLiveBogeyOrPoliceAlert
+        return alertFlashesAllowed && runtimeTheme.hasCustomVehicleArtwork && hasLiveBogeyOrPoliceAlert
     }
 
     /**
@@ -95,9 +96,16 @@ object ThemeVehicleOverlayCompositor {
     fun isAlertFlashOn(
         runtimeTheme: ResolvedRuntimeTheme,
         hasLiveBogeyOrPoliceAlert: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        alertFlashesAllowed: Boolean = true,
+        ignoreCarAvatarToggle: Boolean = false
     ): Boolean {
-        if (!hasLiveBogeyOrPoliceAlert || !runtimeTheme.hasCustomVehicleArtwork) return false
+        val hasArtwork = if (ignoreCarAvatarToggle) {
+            runtimeTheme.hasAvailableCustomVehicleArtwork
+        } else {
+            runtimeTheme.hasCustomVehicleArtwork
+        }
+        if (!alertFlashesAllowed || !hasLiveBogeyOrPoliceAlert || !hasArtwork) return false
         val halfPeriodMs = alertFlashToggleIntervalMs(runtimeTheme).coerceAtLeast(1L)
         return ((nowMs / halfPeriodMs) % 2L) == 0L
     }
@@ -114,14 +122,22 @@ object ThemeVehicleOverlayCompositor {
         headlightsOn: Boolean,
         weather: AmbientWeatherSnapshot?,
         hasLiveBogeyOrPoliceAlert: Boolean,
-        alertFlashOn: Boolean
+        alertFlashOn: Boolean,
+        alertFlashesAllowed: Boolean = true,
+        openRoofOverride: Boolean? = null,
+        ignoreCarAvatarToggle: Boolean = false
     ): BitmapDrawable? {
-        if (!runtimeTheme.hasCustomVehicleArtwork) return null
+        val hasArtwork = if (ignoreCarAvatarToggle) {
+            runtimeTheme.hasAvailableCustomVehicleArtwork
+        } else {
+            runtimeTheme.hasCustomVehicleArtwork
+        }
+        if (!hasArtwork) return null
         val appContext = context.applicationContext
         val spec = runtimeTheme.spec
         val targetPx = pixelSizePx.coerceIn(28, 512)
-        val openRoof = isOpenRoofWeatherFavorable(weather)
-        val effectiveFlashOn = hasLiveBogeyOrPoliceAlert && alertFlashOn
+        val openRoof = openRoofOverride ?: isOpenRoofWeatherFavorable(weather)
+        val effectiveFlashOn = alertFlashesAllowed && hasLiveBogeyOrPoliceAlert && alertFlashOn
         val baseAsset = spec.vehicle.resolveAssetForSwatch(runtimeTheme.activeSwatchIndex)
             ?: return null
 
@@ -181,6 +197,7 @@ object ThemeVehicleOverlayCompositor {
         } else {
             drawPaint.colorFilter = null
         }
+        if (baseBitmap.isRecycled) return null
         canvas.drawBitmap(
             baseBitmap,
             Rect(0, 0, baseBitmap.width, baseBitmap.height),
@@ -190,7 +207,7 @@ object ThemeVehicleOverlayCompositor {
         drawPaint.colorFilter = null
 
         // 3. Weather-gated roofDown / sunroofOpen overlay
-        if (roofBitmap != null) {
+        if (roofBitmap != null && !roofBitmap.isRecycled) {
             canvas.drawBitmap(
                 roofBitmap,
                 Rect(0, 0, roofBitmap.width, roofBitmap.height),
@@ -200,7 +217,7 @@ object ThemeVehicleOverlayCompositor {
         }
 
         // 4. Optional stripes overlay
-        if (stripesBitmap != null) {
+        if (stripesBitmap != null && !stripesBitmap.isRecycled) {
             canvas.drawBitmap(
                 stripesBitmap,
                 Rect(0, 0, stripesBitmap.width, stripesBitmap.height),
@@ -211,7 +228,7 @@ object ThemeVehicleOverlayCompositor {
 
         // 5. Bogey-reactive alertFlash overlay (or crisp colored alert flash pulse)
         if (effectiveFlashOn) {
-            if (alertFlashBitmap != null) {
+            if (alertFlashBitmap != null && !alertFlashBitmap.isRecycled) {
                 canvas.drawBitmap(
                     alertFlashBitmap,
                     Rect(0, 0, alertFlashBitmap.width, alertFlashBitmap.height),

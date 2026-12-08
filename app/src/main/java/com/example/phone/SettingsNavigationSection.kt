@@ -199,13 +199,6 @@ internal fun SettingsAppearanceCard(
                 viewModel = viewModel
             )
 
-            // Universal Theme Engine selector, SAF .zip importer, swatches, audio cues toggle & Bandit auto-exit
-            val currentDriverMode by viewModel.driverMode.collectAsStateWithLifecycle()
-            SettingsCockpitThemeSection(
-                viewModel = viewModel,
-                driverMode = currentDriverMode
-            )
-
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
             // Distance Units (Imperial mi default vs Metric km)
@@ -670,6 +663,7 @@ internal fun SettingsMapStyleSection(
     val colors = RadarTheme.colors
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
     val currentLocation by RadarAppState.currentLocation.collectAsStateWithLifecycle()
+    val ambientWeather by RadarAppState.ambientWeather.collectAsStateWithLifecycle()
     val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
     val resolvedMap = MapThemeResolver.resolve(
         mode = settings.mapStyleMode,
@@ -684,7 +678,8 @@ internal fun SettingsMapStyleSection(
         location = currentLocation,
         carIsDarkMode = carDarkMode,
         persistedLatitude = settings.lastValidGpsLat,
-        persistedLongitude = settings.lastValidGpsLng
+        persistedLongitude = settings.lastValidGpsLng,
+        isPrecipitating = ambientWeather?.isPrecipitating == true
     )
     val daytimeWindowSummary = MachEHeadlightController.formatDaytimeWindowSummary(
         latitude = currentLocation?.takeIf { MachEHeadlightController.isValidGpsFix(it) }?.latitude,

@@ -107,11 +107,14 @@ interface RejectedSuggestionDao {
 
 @Dao
 interface RouteBreadcrumbDao {
-    @Query("SELECT * FROM route_breadcrumbs WHERE recordedAtMs >= :cutoffMs ORDER BY recordedAtMs DESC LIMIT :limit")
+    @Query("SELECT * FROM route_breadcrumbs WHERE recordedAtMs >= :cutoffMs ORDER BY recordedAtMs DESC, id DESC LIMIT :limit")
     suspend fun getRecentSince(cutoffMs: Long, limit: Int = 12_000): List<RouteBreadcrumbEntity>
 
     @Query("SELECT COUNT(*) FROM route_breadcrumbs WHERE recordedAtMs >= :cutoffMs")
     suspend fun countSince(cutoffMs: Long): Int
+
+    @Query("SELECT COUNT(*) FROM route_breadcrumbs")
+    suspend fun countAll(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSegment(entity: RouteBreadcrumbEntity)
@@ -121,6 +124,13 @@ interface RouteBreadcrumbDao {
 
     @Query("DELETE FROM route_breadcrumbs WHERE recordedAtMs < :cutoffMs")
     suspend fun pruneBefore(cutoffMs: Long): Int
+
+    @Query(
+        "DELETE FROM route_breadcrumbs WHERE id IN (" +
+            "SELECT id FROM route_breadcrumbs ORDER BY recordedAtMs ASC, id ASC LIMIT :count" +
+            ")"
+    )
+    suspend fun deleteOldestSegments(count: Int): Int
 
     @Query("DELETE FROM route_breadcrumbs")
     suspend fun deleteAll()

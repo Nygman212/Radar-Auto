@@ -884,7 +884,7 @@ class TelemetryGaugeCanvasRenderer(
             return existing
         }
 
-        existing?.recycle()
+        // Drop reference for GC instead of calling recycle() while HWUI RenderThread may still draw it.
         gDialBitmap = null
 
         val bmp = runCatching {
@@ -996,7 +996,7 @@ class TelemetryGaugeCanvasRenderer(
             return existing
         }
 
-        existing?.recycle()
+        // Drop reference for GC instead of calling recycle() while HWUI RenderThread may still draw it.
         altGridBitmap = null
 
         val bmp = runCatching {
@@ -1042,16 +1042,16 @@ class TelemetryGaugeCanvasRenderer(
     }
 
     /**
-     * Releases all cached offscreen bitmaps cleanly on resize/detach/surface destroy.
+     * Releases all cached offscreen bitmap references cleanly on resize/detach/surface destroy.
+     * Relies on GC instead of manual recycle() so in-flight HWUI/Compose RenderThread frames
+     * never encounter a recycled bitmap.
      */
     fun release() {
-        gDialBitmap?.recycle()
         gDialBitmap = null
         gDialCacheW = -1
         gDialCacheH = -1
         gDialCacheDpi = -1
 
-        altGridBitmap?.recycle()
         altGridBitmap = null
         altGridCacheW = -1
         altGridCacheH = -1

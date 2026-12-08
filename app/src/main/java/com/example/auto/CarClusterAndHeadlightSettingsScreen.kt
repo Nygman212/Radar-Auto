@@ -60,6 +60,11 @@ class CarClusterAndHeadlightSettingsScreen(carContext: CarContext) : Screen(carC
                 }
             }
         }
+        screenScope.launch {
+            RadarAppState.ambientWeather.collect {
+                invalidate()
+            }
+        }
     }
 
     private fun persistSettings(updated: RadarHudSettings, toastMessage: String) {
@@ -81,7 +86,8 @@ class CarClusterAndHeadlightSettingsScreen(carContext: CarContext) : Screen(carC
             location = location,
             carIsDarkMode = carContext.isDarkMode || RadarAppState.carDarkMode.value,
             persistedLatitude = current.lastValidGpsLat,
-            persistedLongitude = current.lastValidGpsLng
+            persistedLongitude = current.lastValidGpsLng,
+            isPrecipitating = RadarAppState.ambientWeather.value?.isPrecipitating == true
         )
         val headlightsStateLabel = if (headlightsNowOn) "Headlights ON" else "Daytime (No Headlights)"
 

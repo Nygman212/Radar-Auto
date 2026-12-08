@@ -18,6 +18,7 @@ import androidx.car.app.navigation.model.Destination
 import androidx.car.app.navigation.model.Lane
 import androidx.car.app.navigation.model.LaneDirection as CarLaneDirection
 import androidx.car.app.navigation.model.Maneuver
+import androidx.car.app.navigation.model.RoutingInfo
 import androidx.car.app.navigation.model.Step
 import androidx.car.app.navigation.model.TravelEstimate
 import androidx.car.app.navigation.model.Trip
@@ -452,12 +453,13 @@ class ClusterNavigationController(
                 .setRemainingTimeSeconds(safeRemainingSec)
                 .build()
 
+            val isLoading = effectiveStep.isRecalculating
             val stepRoad = effectiveStep.roadName.trim()
             val tripBuilder = Trip.Builder()
                 .addDestination(destBuilder.build(), destEstimate)
-                .setLoading(effectiveStep.isRecalculating)
+                .setLoading(isLoading)
 
-            if (includeManeuverStep) {
+            if (includeManeuverStep && !isLoading) {
                 val stepEtaSec = if (currentSpeedMps > 1.0) {
                     (safeStepMeters / currentSpeedMps).roundToInt().coerceAtLeast(1).toLong()
                 } else {
@@ -616,6 +618,127 @@ class ClusterNavigationController(
                 tripBuilder.setCurrentRoad(normalizedRoad)
             }
             return tripBuilder.build()
+        }
+
+        internal data class PlayCompliantNavigationModels(
+            val routingInfo: RoutingInfo,
+            val destinationTravelEstimate: TravelEstimate
+        )
+
+        /**
+         * Builds native Android Auto [RoutingInfo] (`Step` + `Maneuver` + `Distance` + optional
+         * `nextStep` preview) and destination [TravelEstimate] for Play-Compliant `NavigationTemplate`
+         * mode (`playCompliantAaLayoutEnabled == true`).
+         */
+        internal fun buildPlayCompliantNavigationModels(
+            destination: RouteDestination,
+            step: NavStepPreview?,
+            currentRoadName: String?,
+            currentSpeedMps: Double,
+            nowEpochMs: Long = System.currentTimeMillis(),
+            timeZone: TimeZone = TimeZone.getDefault(),
+            activeRoutePlan: OpenRoutePlan? = null,
+            useMetricUnits: Boolean = false,
+            heldLastValidStep: NavStepPreview? = null,
+            activeStepIndex: Int = 0,
+            activeNavigationState: ActiveNavigationState? = null
+        ): PlayCompliantNavigationModels {
+            val effectiveStep = resolveEffectiveStep(
+                step = step,
+                activeRoutePlan = activeRoutePlan,
+                destination = destination,
+                heldLastValidStep = heldLastValidStep,
+                activeStepIndex = activeStepIndex,
+                activeNavigationState = activeNavigationState
+            )
+            val safeRemainingMeters = max(
+                effectiveStep?.remainingMeters ?: activeRoutePlan?.totalDistanceMeters ?: 10,
+                effectiveStep?.distanceMeters ?: 10
+            ).coerceAtLeast(10)
+            val safeStepMeters = (effectiveStep?.distanceMeters ?: safeRemainingMeters).coerceIn(10, safeRemainingMeters)
+            val safeRemainingSec = effectiveStep?.remainingSeconds?.takeIf { it > 0 }?.toLong()
+                ?: activeRoutePlan?.totalDurationSeconds?.takeIf { it > 0 }?.toLong()
+                ?: (safeRemainingMeters / max(currentSpeedMps, 13.4)).roundToInt().coerceAtLeast(1).toLong()
+
+            val destArrival = DateTimeWithZone.create(nowEpochMs + safeRemainingSec * 1000L, timeZone)
+            val destEstimate = TravelEstimate.Builder(
+                buildCarDistance(safeRemainingMeters, useMetricUnits),
+                destArrival
+            )
+                .setRemainingTimeSeconds(safeRemainingSec)
+                .build()
+
+            if (effectiveStep == null) {
+                return PlayCompliantNavigationModels(
+                    routingInfo = RoutingInfo.Builder().setLoading(true).build(),
+                    destinationTravelEstimate = destEstimate
+                )
+            }
+
+            val stepRoad = effectiveStep.roadName.trim().ifBlank { currentRoadName?.trim().orEmpty() }
+            val maneuverType = mapManeuverType(effectiveStep.maneuverDirection, effectiveStep.exitNumber)
+            val maneuverBuilder = Maneuver.Builder(maneuverType)
+                .setIcon(getOrCreateManeuverCarIcon(effectiveStep.maneuverDirection))
+
+            if (maneuverType == Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CCW) {
+                val parsedExit = effectiveStep.exitNumber?.filter { it.isDigit() }?.toIntOrNull()
+                if (parsedExit != null && parsedExit > 0) {
+                    maneuverBuilder.setRoundaboutExitNumber(parsedExit)
+                }
+            }
+
+            val cueText = buildStepCueText(
+                instruction = effectiveStep.instruction,
+                roadName = stepRoad,
+                direction = effectiveStep.maneuverDirection,
+                exitNumber = effectiveStep.exitNumber
+            )
+
+            val stepBuilder = Step.Builder(cueText)
+                .setManeuver(maneuverBuilder.build())
+            if (stepRoad.isNotEmpty()) {
+                stepBuilder.setRoad(stepRoad)
+            }
+
+            val carLanes = buildCarLanes(effectiveStep.laneGuidance)
+            if (carLanes.isNotEmpty()) {
+                carLanes.forEach { lane -> stepBuilder.addLane(lane) }
+                stepBuilder.setLanesImage(getOrCreateLanesCarIcon(effectiveStep.laneGuidance))
+            }
+
+            val routingBuilder = RoutingInfo.Builder()
+                .setCurrentStep(stepBuilder.build(), buildCarDistance(safeStepMeters, useMetricUnits))
+
+            val preview = effectiveStep.nextStep
+            if (preview != null && (preview.instruction.isNotBlank() || preview.roadName.isNotBlank())) {
+                val previewRoad = preview.roadName.trim()
+                val previewCue = buildStepCueText(
+                    instruction = preview.instruction,
+                    roadName = previewRoad,
+                    direction = preview.maneuverDirection,
+                    exitNumber = preview.exitNumber
+                )
+                val previewManeuverType = mapManeuverType(preview.maneuverDirection, preview.exitNumber)
+                val previewManeuverBuilder = Maneuver.Builder(previewManeuverType)
+                    .setIcon(getOrCreateManeuverCarIcon(preview.maneuverDirection))
+                if (previewManeuverType == Maneuver.TYPE_ROUNDABOUT_ENTER_AND_EXIT_CCW) {
+                    val parsedExit = preview.exitNumber?.filter { it.isDigit() }?.toIntOrNull()
+                    if (parsedExit != null && parsedExit > 0) {
+                        previewManeuverBuilder.setRoundaboutExitNumber(parsedExit)
+                    }
+                }
+                val previewStepBuilder = Step.Builder(previewCue)
+                    .setManeuver(previewManeuverBuilder.build())
+                if (previewRoad.isNotEmpty()) {
+                    previewStepBuilder.setRoad(previewRoad)
+                }
+                routingBuilder.setNextStep(previewStepBuilder.build())
+            }
+
+            return PlayCompliantNavigationModels(
+                routingInfo = routingBuilder.build(),
+                destinationTravelEstimate = destEstimate
+            )
         }
 
         private fun getOrCreateLanesCarIcon(lanes: List<LaneGuidanceOption>): CarIcon {

@@ -575,7 +575,8 @@ object DriverModeSilo {
             mysteryVehicleVariant = currentGlobal.mysteryVehicleVariant,
             mysteryTestAnimationsEnabled = currentGlobal.mysteryTestAnimationsEnabled,
             clusterTelemetryMode = currentGlobal.clusterTelemetryMode,
-            topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale)
+            topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale),
+            playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled
         )
     }
 

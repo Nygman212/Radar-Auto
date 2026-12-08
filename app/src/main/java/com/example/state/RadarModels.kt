@@ -697,7 +697,8 @@ data class RadarHudSettings(
     val lastPairedBleUuid: String = "",
     val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8,
     val volumeKeyQuickMuteEnabled: Boolean = false,
-    val topHudFontScale: Float = TopHudFontScale.DEFAULT_SCALE
+    val topHudFontScale: Float = TopHudFontScale.DEFAULT_SCALE,
+    val playCompliantAaLayoutEnabled: Boolean = false
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
@@ -745,10 +746,8 @@ data class RadarHudSettings(
         } else {
             reactiveBrakeLightsEnabled
         }
-        val resolvedHaloMode = if (reactiveAlertHaloMode != ReactiveAlertHaloMode.OFF) {
-            reactiveAlertHaloMode
-        } else if (matchesActiveProfile) {
-            activeProfile?.reactiveAlertHaloMode ?: ReactiveAlertHaloMode.OFF
+        val resolvedHaloMode = if (matchesActiveProfile) {
+            activeProfile?.reactiveAlertHaloMode ?: reactiveAlertHaloMode
         } else {
             reactiveAlertHaloMode
         }

@@ -89,8 +89,8 @@ private val PitWallAsphaltDark = Color(0xFF0A0D13)
 private val PitWallAsphaltMid = Color(0xFF141923)
 
 /**
- * Ephemeral Pit Wall race-car customizer card rendered inline beneath the Theme selector inside
- * Settings → Appearance ONLY when `driverMode == DriverMode.ENTHUSIAST` and the active theme is
+ * Ephemeral Pit Wall race-car customizer card rendered inline inside the top-of-Garage
+ * Theme Engine card ONLY when `driverMode == DriverMode.ENTHUSIAST` and the active theme is
  * the built-in `Pit Wall` theme (with Bandit Mode off).
  *
  * Strictly isolated from persisted Garage [com.example.state.VehicleProfile] records.
@@ -581,7 +581,7 @@ private fun PitWallLiveMiniPreview(
     val previewSizePx = remember(density) {
         with(density) { 88.dp.toPx().roundToInt().coerceIn(72, 320) }
     }
-    val previewBitmap = remember(
+    val previewRawBitmap = remember(
         preferences.pitWallRaceClass,
         preferences.clampedLiveryIndex,
         preferences.effectiveCarNumber,
@@ -601,7 +601,10 @@ private fun PitWallLiveMiniPreview(
             isBraking = false,
             compactDpiMode = false,
             normalizePadding = false
-        ).bitmap.asImageBitmap()
+        ).bitmap
+    }
+    val previewBitmap = remember(previewRawBitmap) {
+        previewRawBitmap.takeIf { !it.isRecycled }?.asImageBitmap()
     }
 
     val activeLivery = preferences.activeLivery
@@ -673,11 +676,13 @@ private fun PitWallLiveMiniPreview(
                         }
                         val dstSize = (size.minDimension * 0.92f).roundToInt().coerceAtLeast(36)
                         val offsetPx = ((size.minDimension - dstSize) * 0.5f).roundToInt()
-                        drawImage(
-                            image = previewBitmap,
-                            dstOffset = IntOffset(offsetPx, offsetPx),
-                            dstSize = IntSize(dstSize, dstSize)
-                        )
+                        if (previewBitmap != null && !previewRawBitmap.isRecycled) {
+                            drawImage(
+                                image = previewBitmap,
+                                dstOffset = IntOffset(offsetPx, offsetPx),
+                                dstSize = IntSize(dstSize, dstSize)
+                            )
+                        }
                     }
                 }
 

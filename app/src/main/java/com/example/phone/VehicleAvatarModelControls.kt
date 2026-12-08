@@ -1,6 +1,7 @@
 package com.example.phone
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -83,6 +85,98 @@ internal enum class ModelPickerTab {
 }
 
 /**
+ * Shared theme-aware collapsible section card used across the Multi-Open Garage Vehicle Editor.
+ * Matches the `Reactive Effects` collapsible card style: single-line title, compact active-value
+ * summary subtitle in `colors.accent`, expand/collapse chevron, and `Modifier.animateContentSize()`.
+ */
+@Composable
+internal fun GarageCollapsibleEditorSection(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    sectionTestTag: String,
+    headerTestTag: String,
+    summaryTestTag: String,
+    bodyTestTag: String,
+    modifier: Modifier = Modifier,
+    highlightBorderColor: Color? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = RadarTheme.colors
+    val borderColor = when {
+        highlightBorderColor != null -> highlightBorderColor
+        expanded -> colors.accent
+        else -> colors.outline
+    }
+    val borderWidth = if (expanded || highlightBorderColor != null) 1.5.dp else 1.dp
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(width = borderWidth, color = borderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .testTag(sectionTestTag)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(role = Role.Button, onClick = onToggleExpanded)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag(headerTestTag),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag(summaryTestTag)
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = colors.textSecondary
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 14.dp)
+                        .testTag(bodyTestTag),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+/**
  * Clean 2-tab Model Picker strip for Phone Garage Editor (`GarageVehicleCard`) and
  * Settings Vehicle Avatar Studio (`VehicleAvatarGalleryCard`):
  * - Tab 1: "Custom Bodies" (10 modular generic archetypes)
@@ -95,7 +189,8 @@ internal fun VehicleModelTwoTabPicker(
     selectedModel: VehicleAvatarModel,
     onSelectModel: (VehicleAvatarModel) -> Unit,
     modelChipTagPrefix: String,
-    tabTagPrefix: String
+    tabTagPrefix: String,
+    showHeaderTitle: Boolean = true
 ) {
     val colors = RadarTheme.colors
     var activeTab by remember {
@@ -124,12 +219,14 @@ internal fun VehicleModelTwoTabPicker(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            text = stringResource(R.string.vehicle_avatar_model_label),
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = colors.textPrimary
-        )
+        if (showHeaderTitle) {
+            Text(
+                text = stringResource(R.string.vehicle_avatar_model_label),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+        }
 
         // Compact 2-Tab Strip + trailing "?" (Mystery) button
         Row(
@@ -444,87 +541,283 @@ internal fun buildVehicleAvatarPreviewSubtitle(
 }
 
 /**
- * Model-conditional configuration sections rendered inside [GarageVehicleCard] and [VehicleAvatarGalleryCard]:
- * - Context-aware controls for the 10 modular generic archetypes (Cab/Bed, Roof, Sunroof Panel & Weather,
- *   Rails, Cargo Box, Convertible Soft-Top, Special Mod, Rider Helmet Color, Accent/Racing Stripes,
- *   Headlight Beam Temp)
- * - 5 Featured Model controls (Mustang Body/Soft-Top, BMW E93 Hardtop, Lucid Roof/Arch, Flex Roof/Rails)
- * - Mystery (?) 5-option novelty sub-selector + "Test Animations" preview toggle
+ * Per-Vehicle Paint Finish Selector (`GLOSS` | `MATTE` | `METALLIC`, default `GLOSS`).
+ * Placed inside Section 1 (**Color & Finish**) directly above Factory Paint Color swatches.
+ */
+@Composable
+internal fun VehiclePaintFinishSelector(
+    appearance: VehicleAvatarAppearance,
+    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit
+) {
+    val colors = RadarTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vehicle_avatar_paint_finish_section"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Paint Finish",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+            Text(
+                text = appearance.paintFinish.displayName,
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.accent,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.testTag("vehicle_avatar_selected_paint_finish")
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PaintFinish.entries.forEach { finish ->
+                val selected = appearance.paintFinish == finish
+                FilterChip(
+                    selected = selected,
+                    onClick = {
+                        onUpdateAppearance(appearance.copy(paintFinish = finish))
+                    },
+                    label = {
+                        Text(
+                            text = finish.displayName,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                        selectedLabelColor = colors.accent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("avatar_paint_finish_${finish.name.lowercase()}")
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Racing Stripes / Motorcycle Accent Stripe swatches, `+ Custom` HSV wheel/hex picker,
+ * and Mustang / Mach-E quick presets (`White + Blue Stripes`, `Black + Gold Stripes`).
+ * Placed inside Section 2 (**Stripes**).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun VehicleAvatarModelControls(
+internal fun VehicleStripesSectionContent(
     appearance: VehicleAvatarAppearance,
-    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit,
-    previewOpenRoof: Boolean = false,
-    onTogglePreviewOpenRoof: ((Boolean) -> Unit)? = null,
-    testReactiveEffectsActive: Boolean = false,
-    onToggleTestReactiveEffects: ((Boolean) -> Unit)? = null
+    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit
 ) {
     val colors = RadarTheme.colors
     val model = appearance.model
-    val resolvedSwatch = appearance.resolvedPaintSwatch
+    val effectiveStripe = appearance.effectiveStripeStyle
+    val isMotorcycle = model == VehicleAvatarModel.MOTORCYCLE
+    val showClassicMustangMachEPresets =
+        model == VehicleAvatarModel.MUSTANG || model == VehicleAvatarModel.MACH_E
+    var showCustomStripeColorDialog by remember { mutableStateOf(false) }
+    val isCustomStripeActive = appearance.isCustomStripeColorActive
+    val customStripeHexDisplay = appearance.normalizedCustomStripeColorHex
+        ?: CustomColorHexUtils.DEFAULT_CUSTOM_STRIPE_HEX
 
-    // Per-Vehicle Paint Finish Selector (GLOSS | MATTE | METALLIC, default GLOSS)
-    AnimatedVisibility(visible = model != VehicleAvatarModel.MYSTERY) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("vehicle_avatar_paint_finish_section"),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vehicle_avatar_stripes_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isMotorcycle) {
+                    "Accent Stripe"
+                } else {
+                    stringResource(R.string.vehicle_avatar_stripes_label)
+                },
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary
+            )
+            Text(
+                text = appearance.resolvedStripeDisplayName,
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.accent,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.testTag("vehicle_avatar_selected_stripe_name")
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Paint Finish",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
-                Text(
-                    text = appearance.paintFinish.displayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accent,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.testTag("vehicle_avatar_selected_paint_finish")
+            VehicleStripeStyle.standardSwatches.forEach { stripe ->
+                val isSelected = !isCustomStripeActive && stripe == effectiveStripe
+                FilterChip(
+                    selected = isSelected,
+                    onClick = {
+                        onUpdateAppearance(
+                            appearance.copy(
+                                stripeStyle = stripe,
+                                customStripeColorHex = null
+                            )
+                        )
+                    },
+                    leadingIcon = if (stripe.stripeArgb != null) {
+                        {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(stripe.stripeArgb))
+                                    .border(1.dp, colors.outline, CircleShape)
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    label = { Text(stripe.shortLabel) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                        selectedLabelColor = colors.accent
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("avatar_stripe_${stripe.name.lowercase()}")
                 )
             }
+
+            // "+ Custom" swatch tile in unified Racing Stripe row
+            CustomColorSwatchTile(
+                isSelected = isCustomStripeActive,
+                activeHex = appearance.normalizedCustomStripeColorHex,
+                label = if (isCustomStripeActive) {
+                    "+ Custom ($customStripeHexDisplay)"
+                } else {
+                    "+ Custom"
+                },
+                contentDesc = "Custom racing stripe color picker",
+                onClick = { showCustomStripeColorDialog = true },
+                testTag = "avatar_stripe_custom"
+            )
+        }
+
+        if (showClassicMustangMachEPresets) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                PaintFinish.entries.forEach { finish ->
-                    val selected = appearance.paintFinish == finish
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            onUpdateAppearance(appearance.copy(paintFinish = finish))
-                        },
-                        label = {
-                            Text(
-                                text = finish.displayName,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                val isWhiteBlue = !appearance.isCustomBodyColorActive &&
+                    !isCustomStripeActive &&
+                    appearance.effectivePaintColor == VehiclePaintColor.OXFORD_WHITE &&
+                    effectiveStripe == VehicleStripeStyle.BLUE
+                val isBlackGold = !appearance.isCustomBodyColorActive &&
+                    !isCustomStripeActive &&
+                    appearance.effectivePaintColor == VehiclePaintColor.SHADOW_BLACK &&
+                    effectiveStripe == VehicleStripeStyle.GOLD
+
+                FilterChip(
+                    selected = isWhiteBlue,
+                    onClick = {
+                        onUpdateAppearance(
+                            appearance.copy(
+                                paintColor = VehiclePaintColor.OXFORD_WHITE,
+                                customBodyColorHex = null,
+                                stripeStyle = VehicleStripeStyle.BLUE,
+                                customStripeColorHex = null
                             )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = colors.accent.copy(alpha = 0.2f),
-                            selectedLabelColor = colors.accent
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("avatar_paint_finish_${finish.name.lowercase()}")
-                    )
-                }
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.vehicle_avatar_preset_white_blue),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("avatar_preset_white_blue")
+                )
+                FilterChip(
+                    selected = isBlackGold,
+                    onClick = {
+                        onUpdateAppearance(
+                            appearance.copy(
+                                paintColor = VehiclePaintColor.SHADOW_BLACK,
+                                customBodyColorHex = null,
+                                stripeStyle = VehicleStripeStyle.GOLD,
+                                customStripeColorHex = null
+                            )
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.vehicle_avatar_preset_black_gold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("avatar_preset_black_gold")
+                )
             }
         }
     }
 
-    // Mystery (?) 5-Option Novelty Sub-Selector + "Test Animations" Preview Toggle (Phase 3B2)
+    if (showCustomStripeColorDialog) {
+        VehicleCustomColorPickerDialog(
+            title = if (isMotorcycle) "Custom Accent Stripe Color" else "Custom Racing Stripe Color",
+            initialHex = customStripeHexDisplay,
+            isBodyPaintPreview = false,
+            onDismiss = { showCustomStripeColorDialog = false },
+            onApplyHex = { normalizedHex ->
+                showCustomStripeColorDialog = false
+                onUpdateAppearance(
+                    appearance.copy(
+                        stripeStyle = VehicleStripeStyle.CUSTOM,
+                        customStripeColorHex = normalizedHex
+                    )
+                )
+            },
+            tagPrefix = "avatar_stripe_picker"
+        )
+    }
+}
+
+/**
+ * Body-style and sub-variant selectors placed inside Section 3 (**Vehicle Model**) directly below
+ * [VehicleModelTwoTabPicker]:
+ * - Mustang Body Style (`Fastback` vs. `Convertible`)
+ * - Pickup Truck Cab Style (`Crew Cab` / `Regular Cab`) & Bed Length (`Short Bed` / `Long Bed`)
+ * - Mystery (`?`) 5-option novelty sub-selector + `Test Animations` preview toggle
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VehicleModelBodyVariantSectionContent(
+    appearance: VehicleAvatarAppearance,
+    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit,
+    includeMustangSoftTopSelectorInline: Boolean = false
+) {
+    val colors = RadarTheme.colors
+    val model = appearance.model
+
+    // Mystery (?) 5-Option Novelty Sub-Selector + "Test Animations" Preview Toggle
     AnimatedVisibility(visible = model == VehicleAvatarModel.MYSTERY) {
         Column(
             modifier = Modifier
@@ -623,7 +916,7 @@ internal fun VehicleAvatarModelControls(
         }
     }
 
-    // Mustang Body Style Toggle (Fastback vs. Convertible) + Soft-Top Roof Color (Convertible only)
+    // Mustang Body Style Toggle (Fastback vs. Convertible)
     AnimatedVisibility(visible = model == VehicleAvatarModel.MUSTANG) {
         Column(
             modifier = Modifier
@@ -663,13 +956,206 @@ internal fun VehicleAvatarModelControls(
                 }
             }
 
-            // Soft-Top Roof Color strictly visible in Convertible mode only
-            AnimatedVisibility(visible = appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE) {
-                SoftTopColorSelectorSection(
-                    appearance = appearance,
-                    onUpdateAppearance = onUpdateAppearance
-                )
+            if (includeMustangSoftTopSelectorInline) {
+                AnimatedVisibility(visible = appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE) {
+                    SoftTopColorSelectorSection(
+                        appearance = appearance,
+                        onUpdateAppearance = onUpdateAppearance
+                    )
+                }
             }
+        }
+    }
+
+    // Pickup Truck Cab Style (Crew Cab / Regular Cab) & Bed Length (Short Bed / Long Bed)
+    AnimatedVisibility(visible = model.supportsPickupCabAndBed) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("vehicle_avatar_pickup_section"),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Cab Style",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PickupCabStyle.entries.forEach { cab ->
+                        val selected = appearance.pickupCabStyle == cab
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onUpdateAppearance(appearance.copy(pickupCabStyle = cab))
+                            },
+                            label = { Text(cab.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                                selectedLabelColor = colors.accent
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("avatar_pickup_cab_${cab.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Bed Length",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PickupBedLength.entries.forEach { bed ->
+                        val selected = appearance.pickupBedLength == bed
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onUpdateAppearance(appearance.copy(pickupBedLength = bed))
+                            },
+                            label = { Text(bed.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                                selectedLabelColor = colors.accent
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("avatar_pickup_bed_${bed.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * True when the active vehicle model / body style has at least one control belonging to
+ * Section 4 (**Roof, Trim & Cabin**).
+ */
+internal fun hasRoofTrimCabinControls(appearance: VehicleAvatarAppearance): Boolean {
+    val model = appearance.model
+    if (model == VehicleAvatarModel.MYSTERY) return false
+    return (model == VehicleAvatarModel.MUSTANG && appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE) ||
+        model == VehicleAvatarModel.CONVERTIBLE ||
+        model == VehicleAvatarModel.BMW_E93 ||
+        model == VehicleAvatarModel.LUCID_AIR ||
+        model == VehicleAvatarModel.FLEX ||
+        model.supportsGenericRoofSelector ||
+        model.supportsGenericRoofRails ||
+        model.supportsRoofCargoBox ||
+        model.supportsSpecialMod ||
+        model.supportsRiderHelmetColor ||
+        appearance.isConvertibleActive
+}
+
+/**
+ * Compact active-value summary subtitle for the **Roof, Trim & Cabin** collapsible section header.
+ */
+internal fun buildRoofTrimCabinSummary(
+    appearance: VehicleAvatarAppearance,
+    convertibleTopDown: Boolean
+): String {
+    val model = appearance.model
+    val parts = mutableListOf<String>()
+
+    when (model) {
+        VehicleAvatarModel.MUSTANG -> {
+            if (appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE) {
+                parts += "${appearance.convertibleSoftTopColor.shortLabel} Top"
+                parts += appearance.convertibleInteriorColor.shortLabel
+                parts += if (convertibleTopDown) "Top Down" else appearance.convertibleRoofMode.labelFor(isSunroof = false)
+            }
+        }
+        VehicleAvatarModel.CONVERTIBLE -> {
+            parts += "${appearance.convertibleSoftTopColor.shortLabel} Top"
+            parts += appearance.convertibleInteriorColor.shortLabel
+            parts += if (convertibleTopDown) "Top Down" else appearance.convertibleRoofMode.labelFor(isSunroof = false)
+        }
+        VehicleAvatarModel.BMW_E93 -> {
+            parts += if (convertibleTopDown) "Top Down" else "Hardtop Up"
+            parts += appearance.convertibleInteriorColor.shortLabel
+        }
+        VehicleAvatarModel.LUCID_AIR -> {
+            parts += appearance.lucidRoofStyle.shortLabel
+            parts += appearance.lucidRoofArchTrim.shortLabel
+        }
+        VehicleAvatarModel.FLEX -> {
+            parts += appearance.flexRoofFinish.shortLabel
+            if (appearance.flexRoofRails != FlexRoofRails.NONE) {
+                parts += "${appearance.flexRoofRails.shortLabel} Rails"
+            }
+        }
+        VehicleAvatarModel.MOTORCYCLE -> {
+            parts += "${appearance.riderHelmetColor.shortLabel} Helmet"
+        }
+        else -> {
+            if (model.supportsGenericRoofSelector) {
+                val roofStyle = appearance.effectiveGenericRoofStyle
+                if (roofStyle == GenericRoofStyle.SUNROOF) {
+                    parts += "${appearance.sunroofPanelType.shortLabel} Sunroof"
+                    parts += appearance.convertibleInteriorColor.shortLabel
+                } else {
+                    parts += "${roofStyle.shortLabel} Roof"
+                }
+            }
+            if (model.supportsRoofCargoBox && appearance.effectiveRoofCargoBoxStyle != RoofCargoBoxStyle.NONE) {
+                parts += "${appearance.effectiveRoofCargoBoxStyle.shortLabel} Box"
+            } else if (model.supportsGenericRoofRails && appearance.effectiveRoofRails != FlexRoofRails.NONE) {
+                parts += "${appearance.effectiveRoofRails.shortLabel} Rails"
+            }
+            if (model == VehicleAvatarModel.PICKUP_TRUCK) {
+                parts += if (appearance.specialModEnabled) "Tonneau Cover" else "Open Bed"
+            } else if (model.supportsSpecialMod && appearance.specialModEnabled) {
+                model.specialModLabel?.let { parts += it }
+            }
+        }
+    }
+
+    return if (parts.isEmpty()) "Standard" else parts.joinToString(" • ")
+}
+
+/**
+ * Roof finish/color, sunroof, roof rails, cargo box, special exterior mod, motorcycle helmet,
+ * cabin interior, weather-automated top slider, and `Preview Open` controls.
+ * Placed inside Section 4 (**Roof, Trim & Cabin**).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VehicleRoofTrimCabinSectionContent(
+    appearance: VehicleAvatarAppearance,
+    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit,
+    previewOpenRoof: Boolean = false,
+    onTogglePreviewOpenRoof: ((Boolean) -> Unit)? = null,
+    includeMustangSoftTopSelector: Boolean = true
+) {
+    val colors = RadarTheme.colors
+    val model = appearance.model
+    val resolvedSwatch = appearance.resolvedPaintSwatch
+
+    // Mustang Convertible Soft-Top Roof Color
+    if (includeMustangSoftTopSelector) {
+        AnimatedVisibility(
+            visible = model == VehicleAvatarModel.MUSTANG &&
+                appearance.mustangBodyStyle == MustangBodyStyle.CONVERTIBLE
+        ) {
+            SoftTopColorSelectorSection(
+                appearance = appearance,
+                onUpdateAppearance = onUpdateAppearance
+            )
         }
     }
 
@@ -701,7 +1187,6 @@ internal fun VehicleAvatarModelControls(
                 .testTag("vehicle_avatar_convertible_controls"),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Cabin Interior Color + temporary "Preview Open" chip (strictly for generic Convertible / Roadster)
             CabinInteriorAndWeatherControlsSection(
                 appearance = appearance,
                 onUpdateAppearance = onUpdateAppearance,
@@ -864,80 +1349,6 @@ internal fun VehicleAvatarModelControls(
         }
     }
 
-    // Pickup Truck Cab Style (Crew Cab / Regular Cab) & Bed Length (Short Bed / Long Bed)
-    AnimatedVisibility(visible = model.supportsPickupCabAndBed) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("vehicle_avatar_pickup_section"),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Cab Style",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    PickupCabStyle.entries.forEach { cab ->
-                        val selected = appearance.pickupCabStyle == cab
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                onUpdateAppearance(appearance.copy(pickupCabStyle = cab))
-                            },
-                            label = { Text(cab.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = colors.accent.copy(alpha = 0.2f),
-                                selectedLabelColor = colors.accent
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("avatar_pickup_cab_${cab.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Bed Length",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    PickupBedLength.entries.forEach { bed ->
-                        val selected = appearance.pickupBedLength == bed
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                onUpdateAppearance(appearance.copy(pickupBedLength = bed))
-                            },
-                            label = { Text(bed.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = colors.accent.copy(alpha = 0.2f),
-                                selectedLabelColor = colors.accent
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("avatar_pickup_bed_${bed.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     // Modular Generic Roof Style Selector (Solid / Gloss Black / Sunroof / Pano, filtered per body style)
     // + Weather-Automated Sunroof Controls when GenericRoofStyle.SUNROOF is selected
     AnimatedVisibility(visible = model.supportsGenericRoofSelector) {
@@ -988,7 +1399,6 @@ internal fun VehicleAvatarModelControls(
                         .testTag("vehicle_avatar_sunroof_controls"),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Sunroof Panel Toggle (Glass vs. Body-Color)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = "Sunroof Panel",
@@ -1027,7 +1437,6 @@ internal fun VehicleAvatarModelControls(
                         }
                     }
 
-                    // Cabin Interior Swatches + temporary "Preview Open" chip + Shared Weather Control
                     CabinInteriorAndWeatherControlsSection(
                         appearance = appearance,
                         onUpdateAppearance = onUpdateAppearance,
@@ -1041,7 +1450,7 @@ internal fun VehicleAvatarModelControls(
         }
     }
 
-    // Modular Generic Roof Rails Selector (Station Wagon, Hot Hatch, Crossover / EV Fastback, SUV / 4x4, Pickup Truck)
+    // Modular Generic Roof Rails Selector
     AnimatedVisibility(visible = model.supportsGenericRoofRails) {
         Column(
             modifier = Modifier
@@ -1081,7 +1490,7 @@ internal fun VehicleAvatarModelControls(
         }
     }
 
-    // Modular Roof Cargo Box Selector (Station Wagon, Crossover / EV Fastback, SUV / 4x4)
+    // Modular Roof Cargo Box Selector
     AnimatedVisibility(visible = model.supportsRoofCargoBox) {
         Column(
             modifier = Modifier
@@ -1281,195 +1690,24 @@ internal fun VehicleAvatarModelControls(
             }
         }
     }
+}
 
-    // Racing Stripes / Motorcycle Accent Stripe + Custom Hex/Wheel Picker + Classic Mustang/Mach-E Presets
-    AnimatedVisibility(visible = model.supportsStripes) {
-        val effectiveStripe = appearance.effectiveStripeStyle
-        val isMotorcycle = model == VehicleAvatarModel.MOTORCYCLE
-        val showClassicMustangMachEPresets =
-            model == VehicleAvatarModel.MUSTANG || model == VehicleAvatarModel.MACH_E
-        var showCustomStripeColorDialog by remember { mutableStateOf(false) }
-        val isCustomStripeActive = appearance.isCustomStripeColorActive
-        val customStripeHexDisplay = appearance.normalizedCustomStripeColorHex
-            ?: CustomColorHexUtils.DEFAULT_CUSTOM_STRIPE_HEX
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("vehicle_avatar_stripes_section"),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isMotorcycle) {
-                        "Accent Stripe"
-                    } else {
-                        stringResource(R.string.vehicle_avatar_stripes_label)
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
-                Text(
-                    text = appearance.resolvedStripeDisplayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accent,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.testTag("vehicle_avatar_selected_stripe_name")
-                )
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                VehicleStripeStyle.standardSwatches.forEach { stripe ->
-                    val isSelected = !isCustomStripeActive && stripe == effectiveStripe
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = {
-                            onUpdateAppearance(
-                                appearance.copy(
-                                    stripeStyle = stripe,
-                                    customStripeColorHex = null
-                                )
-                            )
-                        },
-                        leadingIcon = if (stripe.stripeArgb != null) {
-                            {
-                                Box(
-                                    modifier = Modifier
-                                        .size(12.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(stripe.stripeArgb))
-                                        .border(1.dp, colors.outline, CircleShape)
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        label = { Text(stripe.shortLabel) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = colors.accent.copy(alpha = 0.2f),
-                            selectedLabelColor = colors.accent
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("avatar_stripe_${stripe.name.lowercase()}")
-                    )
-                }
-
-                // "+ Custom" swatch tile in unified Racing Stripe row
-                CustomColorSwatchTile(
-                    isSelected = isCustomStripeActive,
-                    activeHex = appearance.normalizedCustomStripeColorHex,
-                    label = if (isCustomStripeActive) {
-                        "+ Custom ($customStripeHexDisplay)"
-                    } else {
-                        "+ Custom"
-                    },
-                    contentDesc = "Custom racing stripe color picker",
-                    onClick = { showCustomStripeColorDialog = true },
-                    testTag = "avatar_stripe_custom"
-                )
-            }
-
-            // Two one-tap classic preset chips (White / Blue and Black / Gold) right beside stripe controls
-            // whenever Mustang or Mach-E is selected—setting both body paint and matching stripes in one tap
-            // while still allowing manual color overrides afterward.
-            if (showClassicMustangMachEPresets) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val isWhiteBlue = !appearance.isCustomBodyColorActive &&
-                        !isCustomStripeActive &&
-                        appearance.effectivePaintColor == VehiclePaintColor.OXFORD_WHITE &&
-                        effectiveStripe == VehicleStripeStyle.BLUE
-                    val isBlackGold = !appearance.isCustomBodyColorActive &&
-                        !isCustomStripeActive &&
-                        appearance.effectivePaintColor == VehiclePaintColor.SHADOW_BLACK &&
-                        effectiveStripe == VehicleStripeStyle.GOLD
-
-                    FilterChip(
-                        selected = isWhiteBlue,
-                        onClick = {
-                            onUpdateAppearance(
-                                appearance.copy(
-                                    paintColor = VehiclePaintColor.OXFORD_WHITE,
-                                    customBodyColorHex = null,
-                                    stripeStyle = VehicleStripeStyle.BLUE,
-                                    customStripeColorHex = null
-                                )
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = stringResource(R.string.vehicle_avatar_preset_white_blue),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("avatar_preset_white_blue")
-                    )
-                    FilterChip(
-                        selected = isBlackGold,
-                        onClick = {
-                            onUpdateAppearance(
-                                appearance.copy(
-                                    paintColor = VehiclePaintColor.SHADOW_BLACK,
-                                    customBodyColorHex = null,
-                                    stripeStyle = VehicleStripeStyle.GOLD,
-                                    customStripeColorHex = null
-                                )
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = stringResource(R.string.vehicle_avatar_preset_black_gold),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("avatar_preset_black_gold")
-                    )
-                }
-            }
-        }
-
-        if (showCustomStripeColorDialog) {
-            VehicleCustomColorPickerDialog(
-                title = if (isMotorcycle) "Custom Accent Stripe Color" else "Custom Racing Stripe Color",
-                initialHex = customStripeHexDisplay,
-                isBodyPaintPreview = false,
-                onDismiss = { showCustomStripeColorDialog = false },
-                onApplyHex = { normalizedHex ->
-                    showCustomStripeColorDialog = false
-                    onUpdateAppearance(
-                        appearance.copy(
-                            stripeStyle = VehicleStripeStyle.CUSTOM,
-                            customStripeColorHex = normalizedHex
-                        )
-                    )
-                },
-                tagPrefix = "avatar_stripe_picker"
-            )
-        }
-    }
-
-    // Per-Vehicle 3-Way Headlight Beam Temperature Selector (Cool LED / Warm Halogen / French Yellow)
+/**
+ * Per-Vehicle 3-Way Headlight Beam Temperature Selector (`Cool LED` / `Warm Halogen` / `French Yellow`).
+ * Placed inside Section 6 (**Map Scale & Storage**) in the Garage editor (and rendered in `VehicleAvatarModelControls`
+ * for `VehicleAvatarGalleryCard`).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VehicleHeadlightBeamTempSectionContent(
+    appearance: VehicleAvatarAppearance,
+    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val model = appearance.model
     val supportsHeadlightBeam = model != VehicleAvatarModel.MYSTERY ||
         appearance.mysteryVehicleVariant.usesAutomotiveHeadlights
+
     AnimatedVisibility(visible = supportsHeadlightBeam) {
         Column(
             modifier = Modifier
@@ -1528,8 +1766,57 @@ internal fun VehicleAvatarModelControls(
             }
         }
     }
+}
 
-    // Step 9.6.5: Collapsible "Reactive Effects" Section (hidden for Mystery "?" since it keeps its own animations)
+/**
+ * Full model-conditional configuration sections rendered inside [VehicleAvatarGalleryCard]
+ * (Settings Vehicle Map Avatar Studio).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VehicleAvatarModelControls(
+    appearance: VehicleAvatarAppearance,
+    onUpdateAppearance: (VehicleAvatarAppearance) -> Unit,
+    previewOpenRoof: Boolean = false,
+    onTogglePreviewOpenRoof: ((Boolean) -> Unit)? = null,
+    testReactiveEffectsActive: Boolean = false,
+    onToggleTestReactiveEffects: ((Boolean) -> Unit)? = null
+) {
+    val model = appearance.model
+
+    AnimatedVisibility(visible = model != VehicleAvatarModel.MYSTERY) {
+        VehiclePaintFinishSelector(
+            appearance = appearance,
+            onUpdateAppearance = onUpdateAppearance
+        )
+    }
+
+    VehicleModelBodyVariantSectionContent(
+        appearance = appearance,
+        onUpdateAppearance = onUpdateAppearance,
+        includeMustangSoftTopSelectorInline = true
+    )
+
+    VehicleRoofTrimCabinSectionContent(
+        appearance = appearance,
+        onUpdateAppearance = onUpdateAppearance,
+        previewOpenRoof = previewOpenRoof,
+        onTogglePreviewOpenRoof = onTogglePreviewOpenRoof,
+        includeMustangSoftTopSelector = false
+    )
+
+    AnimatedVisibility(visible = model.supportsStripes) {
+        VehicleStripesSectionContent(
+            appearance = appearance,
+            onUpdateAppearance = onUpdateAppearance
+        )
+    }
+
+    VehicleHeadlightBeamTempSectionContent(
+        appearance = appearance,
+        onUpdateAppearance = onUpdateAppearance
+    )
+
     AnimatedVisibility(visible = appearance.supportsReactiveEffects) {
         VehicleReactiveEffectsSection(
             appearance = appearance,
@@ -1542,14 +1829,24 @@ internal fun VehicleAvatarModelControls(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun VehicleReactiveEffectsSection(
+internal fun VehicleReactiveEffectsSection(
     appearance: VehicleAvatarAppearance,
     onUpdateAppearance: (VehicleAvatarAppearance) -> Unit,
     testReactiveEffectsActive: Boolean,
-    onToggleTestReactiveEffects: ((Boolean) -> Unit)?
+    onToggleTestReactiveEffects: ((Boolean) -> Unit)?,
+    expandedOverride: Boolean? = null,
+    onToggleExpandedOverride: (() -> Unit)? = null
 ) {
     val colors = RadarTheme.colors
-    var expanded by remember(appearance.model) { mutableStateOf(false) }
+    var internalExpanded by remember(appearance.model) { mutableStateOf(false) }
+    val expanded = expandedOverride ?: internalExpanded
+    val onToggleExpanded: () -> Unit = {
+        if (onToggleExpandedOverride != null) {
+            onToggleExpandedOverride()
+        } else {
+            internalExpanded = !internalExpanded
+        }
+    }
 
     val activeSummaryLabel = remember(
         appearance.reactiveBrakeLightsEnabled,
@@ -1568,342 +1865,284 @@ private fun VehicleReactiveEffectsSection(
         if (parts.isEmpty()) "All Off" else parts.joinToString(" • ")
     }
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(
-            width = if (expanded || testReactiveEffectsActive) 1.5.dp else 1.dp,
-            color = if (testReactiveEffectsActive) {
-                Color(0xFFEF4444)
-            } else if (expanded) {
-                colors.accent
-            } else {
-                colors.outline
-            }
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("vehicle_avatar_reactive_effects_section")
+    GarageCollapsibleEditorSection(
+        title = stringResource(R.string.avatar_reactive_effects_title),
+        summary = activeSummaryLabel,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        sectionTestTag = "vehicle_avatar_reactive_effects_section",
+        headerTestTag = "vehicle_avatar_reactive_effects_header",
+        summaryTestTag = "vehicle_avatar_reactive_effects_summary",
+        bodyTestTag = "vehicle_avatar_reactive_effects_body",
+        highlightBorderColor = if (testReactiveEffectsActive) Color(0xFFEF4444) else null
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            // Collapsible header bar
+        // Temporary "Test Effects" chip (Phone Garage preview card ONLY; never mutates saved state)
+        if (onToggleTestReactiveEffects != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(
+                    selected = testReactiveEffectsActive,
+                    onClick = {
+                        onToggleTestReactiveEffects(!testReactiveEffectsActive)
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (testReactiveEffectsActive) {
+                                Icons.Default.Bolt
+                            } else {
+                                Icons.Default.PlayArrow
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(
+                                if (testReactiveEffectsActive) {
+                                    R.string.avatar_reactive_test_effects_active
+                                } else {
+                                    R.string.avatar_reactive_test_effects_label
+                                }
+                            ),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFF7F1D1D).copy(alpha = 0.32f),
+                        selectedLabelColor = Color(0xFFFCA5A5),
+                        selectedLeadingIconColor = Color(0xFFF87171)
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = testReactiveEffectsActive,
+                        borderColor = colors.outline,
+                        selectedBorderColor = Color(0xFFEF4444)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("avatar_reactive_test_effects_toggle")
+                )
+                Text(
+                    text = "Simulates -0.32G braking, an active bogey alert, and 95 mph cruise in the preview card above without changing saved settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+        }
+
+        // 1. Reactive Brake Lights + CHMSL (default true)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(role = Role.Switch) {
+                    onUpdateAppearance(
+                        appearance.copy(
+                            reactiveBrakeLightsEnabled = !appearance.reactiveBrakeLightsEnabled
+                        )
+                    )
+                }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Reactive Brake Lights + CHMSL",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = "Flares rear taillights & center third brake light at -0.15G decel (-0.08G release, > 3 mph gate).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+            Switch(
+                checked = appearance.reactiveBrakeLightsEnabled,
+                onCheckedChange = { enabled ->
+                    onUpdateAppearance(
+                        appearance.copy(reactiveBrakeLightsEnabled = enabled)
+                    )
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.accent,
+                    checkedTrackColor = colors.accent.copy(alpha = 0.28f)
+                ),
+                modifier = Modifier.testTag("avatar_reactive_brake_lights_switch")
+            )
+        }
+
+        // 2. Alert Perimeter Halo (OFF | ALERT_PULSE | NIGHT_GLOW_AND_ALERT, default OFF)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Alert Perimeter Halo",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = appearance.reactiveAlertHaloMode.displayName,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.accent,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ReactiveAlertHaloMode.entries.forEach { mode ->
+                    val selected = appearance.reactiveAlertHaloMode == mode
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            onUpdateAppearance(
+                                appearance.copy(reactiveAlertHaloMode = mode)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = mode.displayName,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                            selectedLabelColor = colors.accent
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("avatar_reactive_halo_${mode.name.lowercase()}")
+                    )
+                }
+            }
+            Text(
+                text = "Opt-in red/amber pulsing perimeter halo during active radar/laser bogeys or WzSabre alerts. Setting this to Off also suppresses vehicle alert flashes across all active themes.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        }
+
+        // 3. Aero Slipstream Streaks (default false) + Trigger Speed (55..90 mph, step 5, default 75)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable(role = Role.Button) { expanded = !expanded }
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .testTag("vehicle_avatar_reactive_effects_header"),
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(role = Role.Switch) {
+                        onUpdateAppearance(
+                            appearance.copy(
+                                reactiveSlipstreamEnabled = !appearance.reactiveSlipstreamEnabled
+                            )
+                        )
+                    }
+                    .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(end = 8.dp),
+                        .padding(end = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = stringResource(R.string.avatar_reactive_effects_title),
+                        text = "Aero Slipstream Streaks",
                         style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = colors.textPrimary
                     )
                     Text(
-                        text = activeSummaryLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("vehicle_avatar_reactive_effects_summary")
+                        text = "Renders faint animated aerodynamic wind streaks off front fenders and mirrors at highway speeds.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
                     )
                 }
-                Icon(
-                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (expanded) "Collapse Reactive Effects" else "Expand Reactive Effects",
-                    tint = colors.textSecondary
+                Switch(
+                    checked = appearance.reactiveSlipstreamEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateAppearance(
+                            appearance.copy(reactiveSlipstreamEnabled = enabled)
+                        )
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.accent,
+                        checkedTrackColor = colors.accent.copy(alpha = 0.28f)
+                    ),
+                    modifier = Modifier.testTag("avatar_reactive_slipstream_switch")
                 )
             }
 
-            AnimatedVisibility(visible = expanded) {
+            AnimatedVisibility(visible = appearance.reactiveSlipstreamEnabled) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 14.dp)
-                        .testTag("vehicle_avatar_reactive_effects_body"),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .testTag("avatar_reactive_slipstream_speed_section"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Temporary "Test Effects" chip (Phone Garage preview card ONLY; never mutates saved state)
-                    if (onToggleTestReactiveEffects != null) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Slipstream Trigger Speed",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = "${appearance.clampedReactiveSlipstreamMinMph} mph",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.accent,
+                            modifier = Modifier.testTag("avatar_reactive_slipstream_mph_readout")
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        VehicleAvatarAppearance.REACTIVE_SLIPSTREAM_MPH_OPTIONS.forEach { mph ->
+                            val selected = appearance.clampedReactiveSlipstreamMinMph == mph
                             FilterChip(
-                                selected = testReactiveEffectsActive,
+                                selected = selected,
                                 onClick = {
-                                    onToggleTestReactiveEffects(!testReactiveEffectsActive)
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = if (testReactiveEffectsActive) {
-                                            Icons.Default.Bolt
-                                        } else {
-                                            Icons.Default.PlayArrow
-                                        },
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
+                                    onUpdateAppearance(
+                                        appearance.copy(reactiveSlipstreamMinMph = mph)
                                     )
                                 },
                                 label = {
                                     Text(
-                                        text = stringResource(
-                                            if (testReactiveEffectsActive) {
-                                                R.string.avatar_reactive_test_effects_active
-                                            } else {
-                                                R.string.avatar_reactive_test_effects_label
-                                            }
-                                        ),
-                                        fontWeight = FontWeight.SemiBold,
+                                        text = "$mph mph",
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        softWrap = false
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Color(0xFF7F1D1D).copy(alpha = 0.32f),
-                                    selectedLabelColor = Color(0xFFFCA5A5),
-                                    selectedLeadingIconColor = Color(0xFFF87171)
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = testReactiveEffectsActive,
-                                    borderColor = colors.outline,
-                                    selectedBorderColor = Color(0xFFEF4444)
+                                    selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+                                    selectedLabelColor = colors.accent
                                 ),
                                 modifier = Modifier
-                                    .fillMaxWidth()
                                     .heightIn(min = 48.dp)
-                                    .testTag("avatar_reactive_test_effects_toggle")
+                                    .testTag("avatar_reactive_slipstream_mph_$mph")
                             )
-                            Text(
-                                text = "Simulates -0.32G braking, an active bogey alert, and 95 mph cruise in the preview card above without changing saved settings.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-
-                    // 1. Reactive Brake Lights + CHMSL (default true)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Switch) {
-                                onUpdateAppearance(
-                                    appearance.copy(
-                                        reactiveBrakeLightsEnabled = !appearance.reactiveBrakeLightsEnabled
-                                    )
-                                )
-                            }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = "Reactive Brake Lights + CHMSL",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary
-                            )
-                            Text(
-                                text = "Flares rear taillights & center third brake light at -0.15G decel (-0.08G release, > 3 mph gate).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary
-                            )
-                        }
-                        Switch(
-                            checked = appearance.reactiveBrakeLightsEnabled,
-                            onCheckedChange = { enabled ->
-                                onUpdateAppearance(
-                                    appearance.copy(reactiveBrakeLightsEnabled = enabled)
-                                )
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = colors.accent,
-                                checkedTrackColor = colors.accent.copy(alpha = 0.28f)
-                            ),
-                            modifier = Modifier.testTag("avatar_reactive_brake_lights_switch")
-                        )
-                    }
-
-                    // 2. Alert Perimeter Halo (OFF | ALERT_PULSE | NIGHT_GLOW_AND_ALERT, default OFF)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Alert Perimeter Halo",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary
-                            )
-                            Text(
-                                text = appearance.reactiveAlertHaloMode.displayName,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.accent,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            ReactiveAlertHaloMode.entries.forEach { mode ->
-                                val selected = appearance.reactiveAlertHaloMode == mode
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = {
-                                        onUpdateAppearance(
-                                            appearance.copy(reactiveAlertHaloMode = mode)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = mode.displayName,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = colors.accent.copy(alpha = 0.2f),
-                                        selectedLabelColor = colors.accent
-                                    ),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("avatar_reactive_halo_${mode.name.lowercase()}")
-                                )
-                            }
-                        }
-                        Text(
-                            text = "Opt-in red/amber pulsing perimeter halo during active radar/laser bogeys or WzSabre alerts.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                    }
-
-                    // 3. Aero Slipstream Streaks (default false) + Trigger Speed (55..90 mph, step 5, default 75)
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(role = Role.Switch) {
-                                    onUpdateAppearance(
-                                        appearance.copy(
-                                            reactiveSlipstreamEnabled = !appearance.reactiveSlipstreamEnabled
-                                        )
-                                    )
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = "Aero Slipstream Streaks",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.textPrimary
-                                )
-                                Text(
-                                    text = "Renders faint animated aerodynamic wind streaks off front fenders and mirrors at highway speeds.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.textSecondary
-                                )
-                            }
-                            Switch(
-                                checked = appearance.reactiveSlipstreamEnabled,
-                                onCheckedChange = { enabled ->
-                                    onUpdateAppearance(
-                                        appearance.copy(reactiveSlipstreamEnabled = enabled)
-                                    )
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = colors.accent,
-                                    checkedTrackColor = colors.accent.copy(alpha = 0.28f)
-                                ),
-                                modifier = Modifier.testTag("avatar_reactive_slipstream_switch")
-                            )
-                        }
-
-                        AnimatedVisibility(visible = appearance.reactiveSlipstreamEnabled) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("avatar_reactive_slipstream_speed_section"),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Slipstream Trigger Speed",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = colors.textPrimary
-                                    )
-                                    Text(
-                                        text = "${appearance.clampedReactiveSlipstreamMinMph} mph",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.accent,
-                                        modifier = Modifier.testTag("avatar_reactive_slipstream_mph_readout")
-                                    )
-                                }
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    VehicleAvatarAppearance.REACTIVE_SLIPSTREAM_MPH_OPTIONS.forEach { mph ->
-                                        val selected = appearance.clampedReactiveSlipstreamMinMph == mph
-                                        FilterChip(
-                                            selected = selected,
-                                            onClick = {
-                                                onUpdateAppearance(
-                                                    appearance.copy(reactiveSlipstreamMinMph = mph)
-                                                )
-                                            },
-                                            label = {
-                                                Text(
-                                                    text = "$mph mph",
-                                                    maxLines = 1,
-                                                    softWrap = false
-                                                )
-                                            },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = colors.accent.copy(alpha = 0.2f),
-                                                selectedLabelColor = colors.accent
-                                            ),
-                                            modifier = Modifier
-                                                .heightIn(min = 48.dp)
-                                                .testTag("avatar_reactive_slipstream_mph_$mph")
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1914,7 +2153,7 @@ private fun VehicleReactiveEffectsSection(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SoftTopColorSelectorSection(
+internal fun SoftTopColorSelectorSection(
     appearance: VehicleAvatarAppearance,
     onUpdateAppearance: (VehicleAvatarAppearance) -> Unit
 ) {
@@ -1967,7 +2206,7 @@ private fun SoftTopColorSelectorSection(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CabinInteriorAndWeatherControlsSection(
+internal fun CabinInteriorAndWeatherControlsSection(
     appearance: VehicleAvatarAppearance,
     onUpdateAppearance: (VehicleAvatarAppearance) -> Unit,
     isSunroof: Boolean,

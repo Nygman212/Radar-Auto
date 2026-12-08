@@ -193,6 +193,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val pitWallLiveryIndex: StateFlow<Int> = RadarAppState.pitWallLiveryIndex
     val pitWallCarNumber: StateFlow<String> = RadarAppState.pitWallCarNumber
     val topHudFontScale: StateFlow<Float> = RadarAppState.topHudFontScale
+    val playCompliantAaLayoutEnabled: StateFlow<Boolean> = RadarAppState.playCompliantAaLayoutEnabled
 
     private val cockpitThemeRepository = com.example.theme.CockpitThemeRepository(application, settingsStore)
 
@@ -274,8 +275,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activeThreatUiState = RadarAppState.activeThreatUiState
     val isSimulationLoopActive = RadarAppState.isSimulationLoopActive
     val bleHexPackets = BlePacketLogger.entries
+    val bleBufferUsedBytes = BlePacketLogger.bufferUsedBytes
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
+    val bleVerboseRawDebug = BlePacketLogger.verboseRawBleDebugLogging
+
+    private val _sessionExportStorageStats = MutableStateFlow(
+        com.example.service.SessionGeospatialExporter.SessionExportStorageStats()
+    )
+    val sessionExportStorageStats: StateFlow<com.example.service.SessionGeospatialExporter.SessionExportStorageStats> =
+        _sessionExportStorageStats.asStateFlow()
 
     private val heatmapDelegate = HeatmapViewModelDelegate(
         scope = viewModelScope,
@@ -515,6 +524,21 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        val playCompliantVersionBeforeLoad = RadarAppState.currentPlayCompliantAaLayoutMutationVersion()
+        var isFirstPlayCompliantEmission = true
+        viewModelScope.launch {
+            settingsStore.playCompliantAaLayoutEnabledFlow.collect { enabled ->
+                if (isFirstPlayCompliantEmission) {
+                    isFirstPlayCompliantEmission = false
+                    RadarAppState.hydratePlayCompliantAaLayoutEnabledIfUnchanged(
+                        playCompliantVersionBeforeLoad,
+                        enabled
+                    )
+                } else {
+                    RadarAppState.updatePlayCompliantAaLayoutEnabled(enabled)
+                }
+            }
+        }
         viewModelScope.launch {
             favoriteDestinationsStore.favoriteDestinationsFlow.collect { saved ->
                 RadarAppState.updateFavoriteDestinations(saved)
@@ -646,6 +670,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
 
     fun clearR8CommandFeedback() = RadarAppState.clearR8CommandFeedback()
     fun toggleBleHexPause() = BlePacketLogger.togglePaused()
+    fun toggleBleVerboseRawDebug() = BlePacketLogger.toggleVerboseRawBleDebugLogging()
     fun clearBleHexPackets() = BlePacketLogger.clear()
     fun exportBleHexReport(): String = BlePacketLogger.exportTextReport()
 
@@ -941,6 +966,19 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Plays a parked sample of the active imported theme's preCue -> sample TTS -> postCue sequence.
+     * Guarded to parked state (`speedMph < 3f`).
+     */
+    fun testThemeAudioSample() {
+        if (RadarAppState.currentSpeedMph.value >= 3.0) return
+        if (serviceRunning.value) {
+            RadarAppState.requestTestThemeAudio()
+        } else {
+            audioManager.speakTestThemeAudio()
+        }
+    }
+
     fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
         if (serviceRunning.value) {
             RadarAppState.requestPreviewBandTone(band, isInstantOn)
@@ -1085,20 +1123,51 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         if (RadarAppState.banditModeEnabled.value) {
             setBanditModeEnabled(false)
         }
+        RadarAppState.updateCockpitThemeState(
+            RadarAppState.cockpitThemeState.value.copy(activeThemeId = themeId)
+        )
         viewModelScope.launch(Dispatchers.IO) {
             cockpitThemeRepository.selectTheme(themeId)
         }
     }
 
     fun selectCockpitThemeSwatch(themeId: String, swatchIndex: Int) {
+        val current = RadarAppState.cockpitThemeState.value
+        val theme = current.themeById(themeId)
+        if (theme != null && theme.vehicle.colorSwatches.isNotEmpty()) {
+            val nextSwatches = LinkedHashMap(current.selectedSwatchIndices)
+            nextSwatches[themeId] = swatchIndex.coerceIn(0, theme.vehicle.colorSwatches.lastIndex)
+            RadarAppState.updateCockpitThemeState(current.copy(selectedSwatchIndices = nextSwatches))
+        }
         viewModelScope.launch(Dispatchers.IO) {
             cockpitThemeRepository.selectThemeSwatch(themeId, swatchIndex)
         }
     }
 
     fun setThemeAudioCuesEnabled(enabled: Boolean) {
+        RadarAppState.updateCockpitThemeState(
+            RadarAppState.cockpitThemeState.value.copy(themeAudioCuesEnabled = enabled)
+        )
         viewModelScope.launch(Dispatchers.IO) {
             cockpitThemeRepository.setThemeAudioCuesEnabled(enabled)
+        }
+    }
+
+    fun setThemeCarAvatarEnabled(enabled: Boolean) {
+        RadarAppState.updateCockpitThemeState(
+            RadarAppState.cockpitThemeState.value.copy(themeCarAvatarEnabled = enabled)
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            cockpitThemeRepository.setThemeCarAvatarEnabled(enabled)
+        }
+    }
+
+    fun setThemeVoicePromptsEnabled(enabled: Boolean) {
+        RadarAppState.updateCockpitThemeState(
+            RadarAppState.cockpitThemeState.value.copy(themeVoicePromptsEnabled = enabled)
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            cockpitThemeRepository.setThemeVoicePromptsEnabled(enabled)
         }
     }
 
@@ -1166,6 +1235,13 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.updateTopHudFontScale(snapped)
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveTopHudFontScale(snapped)
+        }
+    }
+
+    fun setPlayCompliantAaLayoutEnabled(enabled: Boolean) {
+        RadarAppState.updatePlayCompliantAaLayoutEnabled(enabled)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePlayCompliantAaLayoutEnabled(enabled)
         }
     }
 
@@ -2085,6 +2161,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                         content = payload,
                         nowMs = nowMs
                     )
+                    _sessionExportStorageStats.value =
+                        com.example.service.SessionGeospatialExporter.refreshStorageStats(appCtx, breadcrumbRepo)
                     val shareIntent = com.example.service.SessionGeospatialExporter.buildShareIntent(
                         context = appCtx,
                         file = file,
@@ -2095,6 +2173,65 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     }
                     val summary = "Exported ${format.label}: ${breadcrumbs.size} track segs, ${encounters.size} R8 hits, ${activeSabre.size} WzSabre"
                     RadarAppState.appendLog("EXPORT", "$summary (${file.name})")
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun refreshSessionExportStorageStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val appCtx = getApplication<Application>()
+                val stats = com.example.service.SessionGeospatialExporter.refreshStorageStats(appCtx)
+                _sessionExportStorageStats.value = stats
+            }
+        }
+    }
+
+    fun clearSessionExportsAndBreadcrumbs(
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val breadcrumbRepo = com.example.service.RouteBreadcrumbRepository(appCtx)
+                    val (prevCrumbCount, _) = breadcrumbRepo.estimateStorageFootprint()
+                    val deletedExports = com.example.service.SessionGeospatialExporter.clearSessionExportFiles(appCtx)
+                    breadcrumbRepo.clearAll()
+                    if (serviceRunning.value) {
+                        RadarAppState.dispatch(RadarCommand.ClearBreadcrumbs)
+                    }
+                    RadarAppState.updateBreadcrumbs7Day(emptyList(), rawCount = 0)
+                    _sessionExportStorageStats.value =
+                        com.example.service.SessionGeospatialExporter.refreshStorageStats(appCtx, breadcrumbRepo)
+                    val summary = "Cleared $deletedExports export file(s) and $prevCrumbCount breadcrumb segment(s)"
+                    RadarAppState.appendLog("EXPORT", summary)
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun shareBleHexLog(
+        activityContext: android.content.Context,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val frameCount = BlePacketLogger.entries.value.size
+                    val file = BlePacketLogger.writeExportLogFile(context = appCtx)
+                    val shareIntent = BlePacketLogger.buildShareLogIntent(context = appCtx, file = file)
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        activityContext.startActivity(shareIntent)
+                    }
+                    val summary = "Exported BLE Hex Log: $frameCount frame(s) (${file.name})"
+                    RadarAppState.appendLog("EXPORT", summary)
                     summary
                 }
             }
@@ -2119,6 +2256,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun refreshDiagnosticsSnapshot() {
         refreshPermissions()
         refreshTelemetryLogStorageStats()
+        refreshSessionExportStorageStats()
         runCatching {
             com.example.service.MapTileCacheManager.refreshStatsAsync(getApplication<Application>())
         }

@@ -1635,28 +1635,52 @@ class UnidenR8BleManager(
             return
         }
 
+        // Known non-alert R8w secondary frames: 24B keepalive/meta on 4d3f832c and 79B raw status dumps on c05217f8.
+        // Suppress malformed/unmapped log spam unless verbose raw BLE debug logging is explicitly enabled.
+        if (UnidenPacketParser.isKnownR8wSecondaryNonAlertFrame(characteristic.uuid, value.size)) {
+            if (BlePacketLogger.isVerboseRawBleDebugEnabled()) {
+                val summary = if (UnidenPacketParser.isR8wRawStatusDumpCharacteristic(characteristic.uuid)) {
+                    "R8w Raw Status Dump (${value.size}B)"
+                } else {
+                    "R8w Secondary Frame (${value.size}B — non-alert)"
+                }
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.RX_NOTIFY,
+                    characteristicUuid = characteristic.uuid,
+                    bytes = value,
+                    parseSummary = summary,
+                    isParserMatch = true
+                )
+            }
+            return
+        }
+
+        val isKnownSecondaryChar = UnidenPacketParser.isKnownR8wSecondaryCharacteristic(characteristic.uuid)
         val matchesActive = notifyCharacteristic?.uuid == characteristic.uuid
         val matchesKnown = UnidenPacketParser.isR8wAlertsCharacteristic(characteristic.uuid) ||
             UnidenPacketParser.matchesShortUuid(characteristic.uuid, UnidenPacketParser.NOTIFY_CHAR_SHORT_UUID) ||
             characteristic.uuid == UnidenPacketParser.NUS_TX_NOTIFY_UUID
-        val hasUnidenFrameHeader = value.size >= 4 &&
+        val hasUnidenFrameHeader = !isKnownSecondaryChar &&
+            value.size >= 4 &&
             value[0] == 0xAA.toByte() &&
             value[1] == 0x55.toByte()
-        val isAsciiCsv = UnidenPacketParser.looksLikeAsciiCsvFrame(value)
+        val isAsciiCsv = !isKnownSecondaryChar && UnidenPacketParser.looksLikeAsciiCsvFrame(value)
 
         // Log EVERY incoming notification packet BEFORE filtering so unmapped UUIDs or unparsed
         // byte frames are immediately visible in the raw Hex diagnostic view.
         if (!matchesActive && !matchesKnown && !hasUnidenFrameHeader && !isAsciiCsv) {
-            BlePacketLogger.logPacket(
-                direction = BlePacketDirection.RX_NOTIFY,
-                characteristicUuid = characteristic.uuid,
-                bytes = value,
-                parseSummary = "Unmapped UUID (missed by active filter)",
-                isParserMatch = false
-            )
+            if (!isKnownSecondaryChar || BlePacketLogger.isVerboseRawBleDebugEnabled()) {
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.RX_NOTIFY,
+                    characteristicUuid = characteristic.uuid,
+                    bytes = value,
+                    parseSummary = "Unmapped UUID (missed by active filter)",
+                    isParserMatch = false
+                )
+            }
             return
         }
-        if (!matchesActive && (matchesKnown || hasUnidenFrameHeader || isAsciiCsv)) {
+        if (!matchesActive && !isKnownSecondaryChar && (matchesKnown || hasUnidenFrameHeader || isAsciiCsv)) {
             notifyCharacteristic = characteristic
             val reason = when {
                 UnidenPacketParser.isR8wAlertsCharacteristic(characteristic.uuid) -> "R8w 6EB675AB"

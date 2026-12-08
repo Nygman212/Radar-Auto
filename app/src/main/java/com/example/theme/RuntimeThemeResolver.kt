@@ -7,7 +7,13 @@ import com.example.state.RadarAppState
  * Single immutable ephemeral runtime theme snapshot consumed by Phone Compose UI,
  * Phone & Android Auto maps, Android Auto HUD views, telemetry gauges, and alert audio.
  *
- * Precedence: Bandit Mode > active Settings Theme (in ENTHUSIAST mode) > Default.
+ * Precedence:
+ * 1. Bandit Mode (highest priority, forces Channel 19 styling until exited)
+ * 2. Active Settings Theme:
+ *    - Custom `.zip` packs apply in both `STANDARD` and `ENTHUSIAST` modes.
+ *    - Built-in `Pit Wall` applies ONLY in `ENTHUSIAST` mode (falls back to `Default` in `STANDARD` mode without erasing stored selection).
+ * 3. Default theme.
+ *
  * Never mutates saved Garage [com.example.state.VehicleProfile] records or Performance avatars.
  */
 data class ResolvedRuntimeTheme(
@@ -17,6 +23,8 @@ data class ResolvedRuntimeTheme(
     val activeSwatchIndex: Int,
     val activeSwatch: ThemeColorSwatch?,
     val themeAudioCuesEnabled: Boolean,
+    val themeCarAvatarEnabled: Boolean = true,
+    val themeVoicePromptsEnabled: Boolean = true,
     val pitWallPreferences: PitWallPreferences = PitWallPreferences()
 ) {
     val backgroundArgb: Int
@@ -55,11 +63,23 @@ data class ResolvedRuntimeTheme(
     val sessionCardTitle: String
         get() = spec.labels.sessionCardTitle
 
-    val hasCustomVehicleArtwork: Boolean
+    /**
+     * True when an imported `.zip` pack with vehicle PNG layers is active (regardless of
+     * whether [themeCarAvatarEnabled] is toggled ON or OFF). Used by the Garage mini-preview card.
+     */
+    val hasAvailableCustomVehicleArtwork: Boolean
         get() = !isBanditOverride &&
             isCustomOrNonDefaultActive &&
             !spec.isBuiltIn &&
             (spec.vehicle.resolveAssetForSwatch(activeSwatchIndex) != null || spec.vehicle.layers.base != null)
+
+    /**
+     * True when an imported `.zip` pack with vehicle PNG layers is active AND [themeCarAvatarEnabled]
+     * is ON. When `themeCarAvatarEnabled == false`, the theme's HUD colors/audio remain active while
+     * the map renders the user's own Garage [com.example.state.VehicleProfile].
+     */
+    val hasCustomVehicleArtwork: Boolean
+        get() = hasAvailableCustomVehicleArtwork && themeCarAvatarEnabled
 
     /**
      * True when the built-in **Pit Wall** theme is active in `ENTHUSIAST` mode (with Bandit Mode OFF)
@@ -85,6 +105,10 @@ data class ResolvedRuntimeTheme(
             append(if (isCustomOrNonDefaultActive) '1' else '0')
             append(':')
             append(if (themeAudioCuesEnabled) '1' else '0')
+            append(':')
+            append(if (themeCarAvatarEnabled) '1' else '0')
+            append(':')
+            append(if (themeVoicePromptsEnabled) '1' else '0')
             if (!isBanditOverride && isCustomOrNonDefaultActive && spec.id == CockpitThemeSpec.PIT_WALL_THEME_ID) {
                 append(':')
                 append(pitWallPreferences.renderSignature)
@@ -105,6 +129,8 @@ data class ResolvedRuntimeTheme(
             activeSwatchIndex = 0,
             activeSwatch = null,
             themeAudioCuesEnabled = true,
+            themeCarAvatarEnabled = true,
+            themeVoicePromptsEnabled = true,
             pitWallPreferences = PitWallPreferences()
         )
     }
@@ -115,11 +141,15 @@ object RuntimeThemeResolver {
     /**
      * Resolves the effective ephemeral runtime theme according to strict precedence:
      * 1. Bandit Mode (highest priority, forces Channel 19 styling until exited)
-     * 2. Active Settings Theme (only when [driverMode] == [DriverMode.ENTHUSIAST])
-     * 3. Default theme (fallback and STANDARD mode suppression without deleting saved themes)
+     * 2. Active Settings Theme:
+     *    - Custom `.zip` packs apply in both [DriverMode.STANDARD] and [DriverMode.ENTHUSIAST]
+     *    - Built-in `Pit Wall` applies ONLY when [driverMode] == [DriverMode.ENTHUSIAST]; when
+     *      [driverMode] == [DriverMode.STANDARD], falls back cleanly to `Default` without erasing
+     *      the stored `Pit Wall` selection
+     * 3. Default theme
      *
      * Vehicle Map Avatar Precedence:
-     * `Bandit` > `Custom .zip PNG` > `Pit Wall Vector Race Car` (when `Pit Wall` active + `ENTHUSIAST` + `pitWallCarAvatarEnabled`) > `Garage VehicleProfile`.
+     * `Bandit` > `Custom .zip PNG` (when `themeCarAvatarEnabled`) > `Pit Wall Vector Race Car` (when `Pit Wall` active + `ENTHUSIAST` + `pitWallCarAvatarEnabled`) > `Garage VehicleProfile`.
      */
     fun resolve(
         driverMode: DriverMode = RadarAppState.driverMode.value,
@@ -136,23 +166,13 @@ object RuntimeThemeResolver {
                 activeSwatchIndex = 0,
                 activeSwatch = null,
                 themeAudioCuesEnabled = themeState.themeAudioCuesEnabled,
+                themeCarAvatarEnabled = themeState.themeCarAvatarEnabled,
+                themeVoicePromptsEnabled = themeState.themeVoicePromptsEnabled,
                 pitWallPreferences = normalizedPitWall
             )
         }
 
-        if (driverMode != DriverMode.ENTHUSIAST) {
-            return ResolvedRuntimeTheme(
-                isBanditOverride = false,
-                isCustomOrNonDefaultActive = false,
-                spec = CockpitThemeSpec.DEFAULT,
-                activeSwatchIndex = 0,
-                activeSwatch = null,
-                themeAudioCuesEnabled = themeState.themeAudioCuesEnabled,
-                pitWallPreferences = normalizedPitWall
-            )
-        }
-
-        val active = themeState.activeTheme
+        val active = themeState.effectiveActiveThemeFor(driverMode)
         val isNonDefault = active.id != CockpitThemeSpec.DEFAULT_THEME_ID
         val swatchIndex = if (isNonDefault) themeState.selectedSwatchIndexFor(active.id) else 0
         val swatch = if (isNonDefault) active.vehicle.colorSwatches.getOrNull(swatchIndex) else null
@@ -164,6 +184,8 @@ object RuntimeThemeResolver {
             activeSwatchIndex = swatchIndex,
             activeSwatch = swatch,
             themeAudioCuesEnabled = themeState.themeAudioCuesEnabled,
+            themeCarAvatarEnabled = themeState.themeCarAvatarEnabled,
+            themeVoicePromptsEnabled = themeState.themeVoicePromptsEnabled,
             pitWallPreferences = normalizedPitWall
         )
     }

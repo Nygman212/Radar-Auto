@@ -70,6 +70,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.platform.LocalContext
+
 enum class BleHexFilter(val label: String) {
     ALL("All"),
     RX("RX Only"),
@@ -86,10 +92,16 @@ fun BleRawPacketConsoleCard(
     onClear: () -> Unit,
     onExportText: () -> String,
     modifier: Modifier = Modifier,
-    connectedModelName: String? = null
+    connectedModelName: String? = null,
+    verboseRawBleEnabled: Boolean = false,
+    onToggleVerboseRawBle: () -> Unit = {},
+    bufferUsedBytes: Long = BlePacketLogger.computeTotalBytes(entries),
+    onExportLogFile: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(BleHexFilter.ALL) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var exportStatusNotice by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
@@ -101,6 +113,24 @@ fun BleRawPacketConsoleCard(
             }
             BleHexFilter.TX -> entries.filter { it.direction == BlePacketDirection.TX_WRITE }
             BleHexFilter.UNPARSED -> entries.filter { !it.isParserMatch }
+        }
+    }
+
+    val triggerExportLog: () -> Unit = {
+        copiedNotice = false
+        if (onExportLogFile != null) {
+            onExportLogFile()
+            exportStatusNotice = "Exported ${entries.size} BLE frame(s) (.txt share)"
+        } else {
+            runCatching {
+                val file = BlePacketLogger.shareExportLog(context)
+                "Exported ${entries.size} BLE frame(s) (${file.name})"
+            }.fold(
+                onSuccess = { exportStatusNotice = it },
+                onFailure = { err ->
+                    exportStatusNotice = "Export failed: ${err.localizedMessage ?: "unknown error"}"
+                }
+            )
         }
     }
 
@@ -145,7 +175,7 @@ fun BleRawPacketConsoleCard(
                             color = Color(0xFFF1F5F9)
                         )
                         Text(
-                            text = "Captured: $totalCaptured • Showing: ${filteredEntries.size}" +
+                            text = "Captured: $totalCaptured • Showing: ${filteredEntries.size}/${BlePacketLogger.MAX_ENTRIES} • ${BlePacketLogger.formatUsedSpace(bufferUsedBytes)} / ${BlePacketLogger.formatMaxSpace()} FIFO" +
                                 if (isPaused) " • PAUSED" else "",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
@@ -168,6 +198,7 @@ fun BleRawPacketConsoleCard(
                     }
                     IconButton(
                         onClick = {
+                            exportStatusNotice = null
                             clipboard.setText(AnnotatedString(onExportText()))
                             copiedNotice = true
                         },
@@ -184,6 +215,7 @@ fun BleRawPacketConsoleCard(
                     IconButton(
                         onClick = {
                             copiedNotice = false
+                            exportStatusNotice = null
                             onClear()
                         },
                         modifier = Modifier
@@ -199,11 +231,73 @@ fun BleRawPacketConsoleCard(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = triggerExportLog,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("ble_hex_export_log_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Export Log (.txt)",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        copiedNotice = false
+                        exportStatusNotice = "Cleared BLE hex log buffer."
+                        onClear()
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("ble_hex_clear_log_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteSweep,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Clear Log",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
             if (copiedNotice) {
                 Text(
                     text = "Copied ${entries.size} BLE frame(s) to clipboard.",
                     style = MaterialTheme.typography.labelSmall,
                     color = SignalEmerald
+                )
+            }
+            if (!exportStatusNotice.isNullOrBlank()) {
+                Text(
+                    text = exportStatusNotice!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (exportStatusNotice!!.startsWith("Export failed")) RadarAmber else SignalEmerald,
+                    modifier = Modifier.testTag("ble_hex_export_status")
                 )
             }
 
@@ -254,6 +348,36 @@ fun BleRawPacketConsoleCard(
                             .testTag("ble_hex_filter_${filter.name.lowercase(Locale.US)}")
                     )
                 }
+                FilterChip(
+                    selected = verboseRawBleEnabled,
+                    onClick = onToggleVerboseRawBle,
+                    label = {
+                        Text(
+                            text = if (verboseRawBleEnabled) "Verbose Raw: ON" else "Verbose Raw: OFF",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (verboseRawBleEnabled) RadarAmber else Color(0xFFCBD5E1),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = CockpitObsidian,
+                        labelColor = Color(0xFFCBD5E1),
+                        selectedContainerColor = RadarAmber.copy(alpha = 0.18f),
+                        selectedLabelColor = RadarAmber
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = verboseRawBleEnabled,
+                        borderColor = Color(0xFF475569),
+                        selectedBorderColor = RadarAmber,
+                        borderWidth = 1.dp,
+                        selectedBorderWidth = 1.2.dp
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("ble_hex_verbose_raw_toggle")
+                )
             }
 
             Surface(

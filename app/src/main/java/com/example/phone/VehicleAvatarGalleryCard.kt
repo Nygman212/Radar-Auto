@@ -245,7 +245,7 @@ internal fun VehicleAvatarGalleryCard(
         }
     }
 
-    val previewBitmap = remember(
+    val previewRawBitmap = remember(
         appearance,
         effectivePreviewTopDown,
         previewHeadlightsOn,
@@ -263,7 +263,10 @@ internal fun VehicleAvatarGalleryCard(
             convertibleTopDown = effectivePreviewTopDown,
             mysteryAnimationFrame = previewMysteryFrame,
             reactiveEffects = previewReactiveEffects
-        ).asImageBitmap()
+        )
+    }
+    val previewBitmap = remember(previewRawBitmap) {
+        previewRawBitmap.takeIf { !it.isRecycled }?.asImageBitmap()
     }
 
     val previewTitle = when {
@@ -487,11 +490,13 @@ internal fun VehicleAvatarGalleryCard(
                                 .testTag("vehicle_avatar_preview_image"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Image(
-                                bitmap = previewBitmap,
-                                contentDescription = "$previewTitle in ${resolvedSwatch.displayName}",
-                                modifier = Modifier.size(stageImgSize)
-                            )
+                            if (previewBitmap != null && !previewRawBitmap.isRecycled) {
+                                Image(
+                                    bitmap = previewBitmap,
+                                    contentDescription = "$previewTitle in ${resolvedSwatch.displayName}",
+                                    modifier = Modifier.size(stageImgSize)
+                                )
+                            }
                         }
 
                         Column(

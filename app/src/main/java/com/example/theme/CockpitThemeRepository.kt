@@ -2,6 +2,7 @@ package com.example.theme
 
 import android.content.Context
 import android.net.Uri
+import com.example.state.DriverMode
 import com.example.state.RadarAppState
 import com.example.state.SettingsStore
 import kotlinx.coroutines.Dispatchers
@@ -20,10 +21,24 @@ data class CockpitThemeState(
     val activeThemeId: String = CockpitThemeSpec.DEFAULT_THEME_ID,
     val customThemes: List<CockpitThemeSpec> = emptyList(),
     val selectedSwatchIndices: Map<String, Int> = emptyMap(),
-    val themeAudioCuesEnabled: Boolean = true
+    val themeAudioCuesEnabled: Boolean = true,
+    val themeCarAvatarEnabled: Boolean = true,
+    val themeVoicePromptsEnabled: Boolean = true
 ) {
     val builtInThemes: List<CockpitThemeSpec>
         get() = CockpitThemeSpec.BUILT_IN_THEMES
+
+    /**
+     * Built-in themes available for [driverMode]:
+     * - `ENTHUSIAST`: `Default` + `Pit Wall`
+     * - `STANDARD`: `Default` only (`Pit Wall` stays strictly Enthusiast-only)
+     */
+    fun builtInThemesFor(driverMode: DriverMode): List<CockpitThemeSpec> =
+        if (driverMode == DriverMode.ENTHUSIAST) {
+            builtInThemes
+        } else {
+            listOf(CockpitThemeSpec.DEFAULT)
+        }
 
     /**
      * Complete selectable catalog: built-in themes first (`Default`, `Pit Wall`),
@@ -32,8 +47,29 @@ data class CockpitThemeState(
     val catalogThemes: List<CockpitThemeSpec>
         get() = builtInThemes + customThemes
 
+    /**
+     * Selectable catalog for [driverMode]: built-in theme(s) for that mode pinned first,
+     * followed by installed custom `.zip` themes sorted A–Z by display name.
+     */
+    fun catalogThemesFor(driverMode: DriverMode): List<CockpitThemeSpec> =
+        builtInThemesFor(driverMode) + customThemes
+
     val activeTheme: CockpitThemeSpec
         get() = catalogThemes.firstOrNull { it.id == activeThemeId } ?: CockpitThemeSpec.DEFAULT
+
+    /**
+     * Resolves the effective active theme for [driverMode] without mutating [activeThemeId]:
+     * if [activeTheme] is `Pit Wall` while in [DriverMode.STANDARD], falls back cleanly to `Default`
+     * so switching back to [DriverMode.ENTHUSIAST] restores `Pit Wall` untouched.
+     */
+    fun effectiveActiveThemeFor(driverMode: DriverMode): CockpitThemeSpec {
+        val stored = activeTheme
+        return if (driverMode != DriverMode.ENTHUSIAST && stored.id == CockpitThemeSpec.PIT_WALL_THEME_ID) {
+            CockpitThemeSpec.DEFAULT
+        } else {
+            stored
+        }
+    }
 
     val activeSwatchIndex: Int
         get() = selectedSwatchIndexFor(activeTheme.id)
@@ -98,7 +134,9 @@ data class CockpitThemeState(
             activeThemeId = resolvedActiveId,
             customThemes = sortedCustom,
             selectedSwatchIndices = cleanedSwatches,
-            themeAudioCuesEnabled = themeAudioCuesEnabled
+            themeAudioCuesEnabled = themeAudioCuesEnabled,
+            themeCarAvatarEnabled = themeCarAvatarEnabled,
+            themeVoicePromptsEnabled = themeVoicePromptsEnabled
         )
     }
 }
@@ -264,6 +302,22 @@ class CockpitThemeRepository(
      */
     suspend fun setThemeAudioCuesEnabled(enabled: Boolean): CockpitThemeState {
         return settingsStore.saveThemeAudioCuesEnabled(enabled)
+    }
+
+    /**
+     * Toggles global Theme Car Avatar On/Off (when Off, keeps the theme's HUD colors/audio while
+     * rendering the user's own Garage car on the map).
+     */
+    suspend fun setThemeCarAvatarEnabled(enabled: Boolean): CockpitThemeState {
+        return settingsStore.saveThemeCarAvatarEnabled(enabled)
+    }
+
+    /**
+     * Toggles global Theme Voice Prompts On/Off (when Off, falls back to standard RadarHUD TTS
+     * phrasing while still playing theme preCue/postCue sounds if Theme Audio Cues is On).
+     */
+    suspend fun setThemeVoicePromptsEnabled(enabled: Boolean): CockpitThemeState {
+        return settingsStore.saveThemeVoicePromptsEnabled(enabled)
     }
 
     /**

@@ -931,6 +931,9 @@ class RadarForegroundService : Service() {
             RadarCommand.TestPitRadioAudio -> {
                 audioManager.speakTestPitRadio()
             }
+            RadarCommand.TestThemeAudio -> {
+                audioManager.speakTestThemeAudio()
+            }
             RadarCommand.StartVoiceRecognition -> voiceCoordinator.startListening()
             RadarCommand.StopVoiceRecognition -> voiceCoordinator.stopListening()
             is RadarCommand.ProcessVoiceTranscript -> voiceCoordinator.handleTranscript(command.transcript)

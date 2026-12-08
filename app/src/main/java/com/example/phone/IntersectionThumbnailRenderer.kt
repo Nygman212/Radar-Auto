@@ -1061,12 +1061,10 @@ object IntersectionThumbnailRenderer {
     }
 
     fun recycleBatch(batch: IntersectionThumbnailBatch?) {
+        // Intentionally do not call Bitmap.recycle() on thumbnails handed to Jetpack Compose
+        // ImageBitmap / RenderThread; dropping references allows GC to reclaim native pixel
+        // memory safely once in-flight HWUI frames finish drawing.
         if (batch == null) return
-        batch.allItems().forEach { item ->
-            if (!item.bitmap.isRecycled) {
-                runCatching { item.bitmap.recycle() }
-            }
-        }
     }
 
     internal fun resetForTesting(dispatcher: CoroutineDispatcher = Dispatchers.Default) {

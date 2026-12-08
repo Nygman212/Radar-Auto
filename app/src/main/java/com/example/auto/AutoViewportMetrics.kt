@@ -93,15 +93,53 @@ data class AutoViewportMetrics(
 ) {
     /**
      * Computes the exact right margin from the surface right edge so right-side alert overlays
-     * (Multi-Bogey Radar Card and Hotspot Countdown) strictly satisfy `right <= actionRail.left - 8.dp`.
+     * (Multi-Bogey Radar Card and Hotspot Countdown) strictly satisfy `right <= actionRail.left - 8.dp`
+     * whenever the right action rail is visible (even before `actionRail.left` is measured on first frame).
      */
-    fun computeRightAlertRightMarginPx(actionRailLeftPx: Int): Int {
-        val gapPx = (8f * surfaceDensity.coerceAtLeast(1f)).roundToInt()
-        return if (surfaceWidthPx > 0 && actionRailLeftPx in 1 until surfaceWidthPx) {
-            maxOf(rightAlertRightMarginPx, (surfaceWidthPx - actionRailLeftPx) + gapPx)
+    fun computeRightAlertRightMarginPx(
+        actionRailLeftPx: Int = 0,
+        actionRailWidthPx: Int = 0,
+        isRailVisible: Boolean = actionRailLeftPx > 0 || actionRailWidthPx > 0
+    ): Int {
+        val gapPx = (RIGHT_ALERT_RAIL_GAP_DP * surfaceDensity.coerceAtLeast(1f)).roundToInt()
+        val expectedRailWidthPx = if (actionRailWidthPx > 0) {
+            actionRailWidthPx
+        } else {
+            val expectedDp = if (isCompactLowDpi) COMPACT_RIGHT_RAIL_WIDTH_DP else RIGHT_RAIL_WIDTH_DP
+            (expectedDp * surfaceDensity.coerceAtLeast(1f)).roundToInt()
+        }
+        val minRailClearanceMarginPx = if (isRailVisible) {
+            rightRailRightMarginPx + expectedRailWidthPx + gapPx
         } else {
             rightAlertRightMarginPx
         }
+        return if (surfaceWidthPx > 0 && actionRailLeftPx in 1 until surfaceWidthPx) {
+            maxOf(minRailClearanceMarginPx, (surfaceWidthPx - actionRailLeftPx) + gapPx)
+        } else {
+            maxOf(rightAlertRightMarginPx, minRailClearanceMarginPx)
+        }
+    }
+
+    /**
+     * Computes the right-side alert column width constrained strictly within the available
+     * corridor to the left of [AutoRightActionRailView] (`right <= actionRail.left - 8.dp`)
+     * while preserving `topHudFontScale` and `playCompliantAaLayoutEnabled`.
+     */
+    fun computeRightAlertMaxWidthPx(
+        actionRailLeftPx: Int = 0,
+        actionRailWidthPx: Int = 0,
+        isRailVisible: Boolean = actionRailLeftPx > 0 || actionRailWidthPx > 0
+    ): Int {
+        val effectiveRightMarginPx = computeRightAlertRightMarginPx(
+            actionRailLeftPx = actionRailLeftPx,
+            actionRailWidthPx = actionRailWidthPx,
+            isRailVisible = isRailVisible
+        )
+        if (surfaceWidthPx <= 0) return rightAlertMaxWidthPx
+        val minFloorPx = (140f * surfaceDensity.coerceAtLeast(1f)).roundToInt()
+        val availableCorridorPx = (surfaceWidthPx - topContainerLeftMarginPx - effectiveRightMarginPx - minCenterGapPx)
+            .coerceAtLeast(minFloorPx)
+        return minOf(rightAlertMaxWidthPx, availableCorridorPx)
     }
 
     /**
@@ -268,8 +306,9 @@ data class AutoViewportMetrics(
         private const val ULTRAWIDE_TOP_BAR_MAX_DP = 760f
         private const val THREAT_BANNER_MAX_DP = 224f
         private const val THREAT_BANNER_MIN_DP = 188f
-        private const val RIGHT_RAIL_WIDTH_DP = 60f
-        private const val RIGHT_ALERT_RAIL_GAP_DP = 8f
+        const val RIGHT_RAIL_WIDTH_DP: Float = 60f
+        const val COMPACT_RIGHT_RAIL_WIDTH_DP: Float = 54f
+        const val RIGHT_ALERT_RAIL_GAP_DP: Float = 8f
         private const val RIGHT_RAIL_AND_GAP_DP = 68f
         private const val FIXED_TOP_ROW_CLEARANCE_DP = 88f
         private const val COMPACT_TOP_ROW_CLEARANCE_DP = 78f
@@ -383,38 +422,47 @@ data class AutoViewportMetrics(
             } else {
                 trueLeftSafeInset
             }
-            val topContainerLeftMargin = layersButtonRightPx + if (templateLeftDeltaPx > 0) {
-                layersGapPx
+            val topContainerLeftMargin = if (playCompliantModeEnabled) {
+                visLeftInset + bezelPad
             } else {
-                dp(LEFT_SAFE_MARGIN_DP)
+                layersButtonRightPx + if (templateLeftDeltaPx > 0) {
+                    layersGapPx
+                } else {
+                    dp(LEFT_SAFE_MARGIN_DP)
+                }
             }
 
             // Strictly anchor both TopLeftCascadingTurnStackView and DrivingSessionPanelView (SESSION)
             // flush to the true top safe inset (topInset + 8.dp) with zero duplicate vertical padding
             // from NavigationTemplate's top-left ActionStrip header reservation (~35-40dp).
-            val trueTopSafeInset = when {
-                hasExplicitStableArea -> minOf(visTopInset, stableTopInset)
-                visTopInset <= actionStripClearance -> 0
-                else -> visTopInset
+            // In Play-Compliant AA Layout mode, anchor SESSION strictly to visibleArea.top + 8dp and visibleArea.right - 8dp.
+            val trueTopSafeInset = if (playCompliantModeEnabled) {
+                visTopInset
+            } else {
+                when {
+                    hasExplicitStableArea -> minOf(visTopInset, stableTopInset)
+                    visTopInset <= actionStripClearance -> 0
+                    else -> visTopInset
+                }
             }
             val topContainerTopMargin = trueTopSafeInset + bezelPad
-            // Anchor top row container >= 8.dp inside the right safe edge
-            val topContainerRightMargin = safeRightInset + bezelPad
+            // Anchor top row container >= 8.dp inside the right safe edge (visibleArea.right - 8dp in Play-Compliant mode)
+            val topContainerRightMargin = (if (playCompliantModeEnabled) visRightInset else safeRightInset) + bezelPad
             val topContainerWidth = (safeW - topContainerLeftMargin - topContainerRightMargin)
                 .coerceAtLeast(dp(220f))
 
             val usableTopBarWidth = topContainerWidth.coerceAtLeast(dp(180f))
 
             // Cap max top HUD bar width inside stableArea on ultrawide screens so banners never stretch
-            val topMergedBarMaxWidth = when (viewportClass) {
-                AutoViewportClass.ULTRAWIDE -> {
+            val topMergedBarMaxWidth = when {
+                playCompliantModeEnabled -> usableTopBarWidth
+                viewportClass == AutoViewportClass.ULTRAWIDE -> {
                     val proportionalCap = (visW * 0.72f).roundToInt()
                     val hardMaxPx = dp((ULTRAWIDE_TOP_BAR_MAX_DP * topBoxWidthMultiplier).coerceAtMost(880f))
                     val desiredCap = minOf(hardMaxPx, maxOf(dp(520f), proportionalCap))
                     minOf(usableTopBarWidth, desiredCap)
                 }
-                AutoViewportClass.STANDARD_LANDSCAPE,
-                AutoViewportClass.PORTRAIT -> usableTopBarWidth
+                else -> usableTopBarWidth
             }
 
             // Bottom float & corner safe margin: keeps REPORT, RISK, +N min detour pill, and INSTANT MUTE clear of rounded corners
@@ -443,13 +491,17 @@ data class AutoViewportMetrics(
             } else {
                 rawRightRailTopOffsetPx
             }
-            val rightRailRightMarginPx = safeRightInset + bezelPad
+            val rightRailRightMarginPx = (if (playCompliantModeEnabled) visRightInset else safeRightInset) + bezelPad
             val transientBannerTopMarginPx = rawRightRailTopOffsetPx
 
             // Right-side column (SESSION + Multi-Bogey Radar + Hotspot alert): aligned clear of
-            // AutoRightActionRailView (`right <= actionRail.left - 8.dp`) and permitted to expand
-            // modestly (+10% at 1.15x, +20% at 1.30x) up to the hard zero-touch center-gap budget.
-            val rightAlertRightMarginPx = rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP)
+            // AutoRightActionRailView (`right <= actionRail.left - 8.dp`) in custom mode, or flush
+            // with SESSION at `visibleArea.right - 8dp` in Play-Compliant mode (where AutoRightActionRailView is hidden).
+            val rightAlertRightMarginPx = if (playCompliantModeEnabled) {
+                topContainerRightMargin
+            } else {
+                rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP)
+            }
             val sessionEndMarginFromRailPx = (rightAlertRightMarginPx - topContainerRightMargin).coerceAtLeast(0)
 
             // Hard horizontal viewport budget inside stableArea:

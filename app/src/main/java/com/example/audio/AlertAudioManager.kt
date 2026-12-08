@@ -51,6 +51,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         const val CHANNEL_19_CAMERA_CALLOUT = "Picture taker ahead."
         const val CHANNEL_19_TEST_CALLOUT = "Smokey at twelve o'clock, K A."
         const val PIT_WALL_TEST_CALLOUT = "Copy, K A band ahead."
+        const val STANDARD_THEME_TEST_CALLOUT = "K A band ahead."
 
         private val KA_TOKEN_REGEX = Regex("""\bK[\s\-]?A\b""", RegexOption.IGNORE_CASE)
 
@@ -195,7 +196,10 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 String.format(Locale.US, "%.1f", it)
             }
 
-            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+            if (!runtimeTheme.isBanditOverride &&
+                runtimeTheme.isCustomOrNonDefaultActive &&
+                runtimeTheme.themeVoicePromptsEnabled
+            ) {
                 val templates = runtimeTheme.spec.audio.ttsTemplates
                 val rawTemplate = when {
                     isCorrelatedThreat -> templates.correlatedThreat
@@ -259,7 +263,10 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                     }
                 }
             }
-            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+            if (!runtimeTheme.isBanditOverride &&
+                runtimeTheme.isCustomOrNonDefaultActive &&
+                runtimeTheme.themeVoicePromptsEnabled
+            ) {
                 val templates = runtimeTheme.spec.audio.ttsTemplates
                 val rawTemplate = when (alert.type) {
                     SabreAlertType.POLICE, SabreAlertType.SPEED_TRAP -> templates.policeReport
@@ -308,7 +315,10 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 return CHANNEL_19_AERIAL_PATROL_CALLOUT
             }
             val cleanCall = callsign.trim().ifBlank { "patrol aircraft" }
-            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+            if (!runtimeTheme.isBanditOverride &&
+                runtimeTheme.isCustomOrNonDefaultActive &&
+                runtimeTheme.themeVoicePromptsEnabled
+            ) {
                 val themed = renderThemeTemplate(
                     template = runtimeTheme.spec.audio.ttsTemplates.aircraft,
                     callsign = cleanCall
@@ -329,7 +339,10 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             if (channel19VoiceActive) {
                 return CHANNEL_19_CAMERA_CALLOUT
             }
-            if (!runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
+            if (!runtimeTheme.isBanditOverride &&
+                runtimeTheme.isCustomOrNonDefaultActive &&
+                runtimeTheme.themeVoicePromptsEnabled
+            ) {
                 val themed = renderThemeTemplate(
                     template = runtimeTheme.spec.audio.ttsTemplates.camera
                 )
@@ -887,6 +900,112 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Auditions an imported custom `.zip` theme's `preCue` -> sample TTS -> `postCue` sequence while
+     * parked (`speedMph < 3f`), respecting both live toggles (`Theme Voice Prompts` and `Theme Audio Cues`)
+     * and transient `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` audio-ducking discipline.
+     *
+     * - When `Theme Voice Prompts` is ON: speaks the pack's sample `radar_front` TTS phrase
+     *   (with phonetic "K [120ms pause] A" substitution, honoring `use_system_voice`).
+     * - When `Theme Voice Prompts` is OFF: falls back to standard RadarHUD phrasing ("K [120ms pause] A band ahead.").
+     * - Wraps with `preCue` / `postCue` only when `Theme Audio Cues` is ON.
+     */
+    fun speakTestThemeAudio(
+        runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+    ) {
+        val settings = RadarAppState.settings.value
+        val themeState = RadarAppState.cockpitThemeState.value
+        val spec = if (runtimeTheme.isCustomOrNonDefaultActive && !runtimeTheme.spec.isBuiltIn) {
+            runtimeTheme.spec
+        } else {
+            themeState.effectiveActiveThemeFor(RadarAppState.driverMode.value)
+        }
+        val audioSpec = spec.audio
+        val cuesEnabled = runtimeTheme.themeAudioCuesEnabled
+        val voicePromptsEnabled = runtimeTheme.themeVoicePromptsEnabled
+
+        val hasPreCue = cuesEnabled && (
+            audioSpec.preCueFile != null ||
+                (audioSpec.preCuePreset != ThemeAudioCuePreset.NONE && audioSpec.preCuePreset.supportsPreCue)
+            )
+        val hasPostCue = cuesEnabled && (
+            audioSpec.postCueFile != null ||
+                audioSpec.postCuePreset != ThemeAudioCuePreset.NONE
+            )
+        val useSystemVoice = if (voicePromptsEnabled) {
+            audioSpec.ttsTemplates.useSystemVoice
+        } else {
+            true
+        }
+        val samplePhrase = if (voicePromptsEnabled) {
+            renderThemeTemplate(
+                template = audioSpec.ttsTemplates.radarFront ?: audioSpec.ttsTemplates.radarOmni,
+                band = "K A",
+                direction = "ahead",
+                frequency = "34.7"
+            ) ?: STANDARD_THEME_TEST_CALLOUT
+        } else {
+            STANDARD_THEME_TEST_CALLOUT
+        }
+
+        val playPostCueIfNeeded: () -> Unit = {
+            if (hasPostCue) {
+                val postLease = beginCueLease(
+                    shouldRequestAudioDucking(
+                        RadarAppState.settings.value,
+                        isThreatAlertSpeech = true
+                    )
+                )
+                AlertToneSynthesizer.playThemeCueAsync(
+                    context = appContext,
+                    themeId = spec.id,
+                    preset = audioSpec.postCuePreset,
+                    customAssetRelativePath = audioSpec.postCueFile,
+                    isPreCue = false,
+                    audioAttributes = navAudioAttributes
+                ) {
+                    releaseCueLease(postLease)
+                }
+            } else {
+                maybeAbandonFocusIfIdle()
+            }
+        }
+
+        val playSampleTtsThenPostCue: () -> Unit = {
+            if (useSystemVoice && RadarAppState.settings.value.ttsEnabled) {
+                enqueueOrDispatchSpeech(
+                    clean = samplePhrase,
+                    queueFlush = true,
+                    isAlertSpeech = false,
+                    bypassMute = true,
+                    allowDucking = true,
+                    onComplete = if (hasPostCue) ({ playPostCueIfNeeded() }) else null
+                )
+            } else {
+                playPostCueIfNeeded()
+            }
+        }
+
+        if (hasPreCue) {
+            val preLease = beginCueLease(shouldRequestAudioDucking(settings, isThreatAlertSpeech = true))
+            AlertToneSynthesizer.playThemeCueAsync(
+                context = appContext,
+                themeId = spec.id,
+                preset = audioSpec.preCuePreset,
+                customAssetRelativePath = audioSpec.preCueFile,
+                isPreCue = true,
+                audioAttributes = navAudioAttributes
+            ) {
+                if (!preLease.cancelled.get()) {
+                    playSampleTtsThenPostCue()
+                }
+                releaseCueLease(preLease)
+            }
+        } else {
+            playSampleTtsThenPostCue()
+        }
+    }
+
     private fun beginCueLease(duckAudio: Boolean): CueLease {
         val lease = CueLease()
         activeCueLeases.add(lease)
@@ -1114,7 +1233,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 audioSpec.postCueFile != null ||
                     audioSpec.postCuePreset != ThemeAudioCuePreset.NONE
                 )
-            val useSystemVoice = audioSpec.ttsTemplates.useSystemVoice
+            val useSystemVoice = if (runtimeTheme.themeVoicePromptsEnabled) {
+                audioSpec.ttsTemplates.useSystemVoice
+            } else {
+                true
+            }
 
             val postCueCompletion: (() -> Unit)? = if (hasPostCue) {
                 {

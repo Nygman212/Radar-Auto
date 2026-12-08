@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -127,16 +128,23 @@ class RiskCircleBadgeView(context: Context) : View(context) {
         strokeWidth = 1.8f * density
     }
     private val speakerPath = android.graphics.Path()
+    private val scratchHitRect = RectF()
+    private val scratchLocation = IntArray(2)
 
     init {
         elevation = dp(6f).toFloat()
         isClickable = true
+        minimumWidth = dp(48f)
+        minimumHeight = dp(48f)
         contentDescription = "Enforcement Risk 0. Tap to mute alerts"
     }
 
     fun setBottomBarCompactMode(compact: Boolean) {
         if (bottomBarCompactMode == compact) return
         bottomBarCompactMode = compact
+        val minPx = dp(if (compact) 48f else 60f)
+        minimumWidth = minPx
+        minimumHeight = minPx
         requestLayout()
         invalidate()
     }
@@ -168,23 +176,57 @@ class RiskCircleBadgeView(context: Context) : View(context) {
     }
 
     /**
-     * Generous driving-ergonomics touch hit test expanding 12dp beyond the visible circle bounds.
-     * Supports both attached windows and offscreen Android Auto Surface FrameLayouts.
+     * Computes the aligned screen-space hit-test [RectF] identically in both Risk-score and
+     * Muted-icon visual states, with balanced 4dp horizontal padding (respecting the 8dp gap
+     * between REPORT and +N min) and 12dp vertical driving-ergonomics padding.
      */
-    fun hitTest(screenX: Float, screenY: Float): Boolean {
-        if (visibility != View.VISIBLE || width <= 0 || height <= 0) return false
-        var absLeft = left
-        var absTop = top
+    fun computeHitRect(outRect: RectF, horizontalPadDp: Float = 4f, verticalPadDp: Float = 12f): Boolean {
+        if (visibility != View.VISIBLE || width <= 0 || height <= 0) {
+            outRect.setEmpty()
+            return false
+        }
         var p = parent
         while (p is View) {
-            if (p.visibility != View.VISIBLE) return false
-            absLeft += p.left - p.scrollX
-            absTop += p.top - p.scrollY
+            if (p.visibility != View.VISIBLE) {
+                outRect.setEmpty()
+                return false
+            }
             p = p.parent
         }
-        val pad = 12f * density
-        return screenX in (absLeft - pad)..(absLeft + width + pad) &&
-            screenY in (absTop - pad)..(absTop + height + pad)
+        getLocationInWindow(scratchLocation)
+        var absLeft = scratchLocation[0].toFloat()
+        var absTop = scratchLocation[1].toFloat()
+        if (absLeft == 0f && absTop == 0f && (left != 0 || top != 0 || parent is View)) {
+            var cur: View? = this
+            var accX = 0f
+            var accY = 0f
+            while (cur != null) {
+                accX += cur.left - cur.scrollX + cur.translationX
+                accY += cur.top - cur.scrollY + cur.translationY
+                cur = cur.parent as? View
+            }
+            absLeft = accX
+            absTop = accY
+        }
+        val hPad = horizontalPadDp * density
+        val vPad = verticalPadDp * density
+        outRect.set(
+            absLeft - hPad,
+            absTop - vPad,
+            absLeft + width + hPad,
+            absTop + height + vPad
+        )
+        return true
+    }
+
+    /**
+     * Driving-ergonomics touch hit test using [computeHitRect], identical in Risk-score and
+     * Muted-icon states and compatible with both attached windows and offscreen AA surfaces.
+     */
+    fun hitTest(screenX: Float, screenY: Float): Boolean {
+        if (!computeHitRect(scratchHitRect)) return false
+        return screenX in scratchHitRect.left..scratchHitRect.right &&
+            screenY in scratchHitRect.top..scratchHitRect.bottom
     }
 
     internal fun hitTestLocal(localX: Float, localY: Float, padDp: Float = 12f): Boolean {
@@ -196,9 +238,19 @@ class RiskCircleBadgeView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val sizePx = dp(if (bottomBarCompactMode) 48f else 60f)
+        val measuredW = maxOf(sizePx, suggestedMinimumWidth)
+        val measuredH = maxOf(sizePx, suggestedMinimumHeight)
         setMeasuredDimension(
-            resolveSize(sizePx, widthMeasureSpec),
-            resolveSize(sizePx, heightMeasureSpec)
+            if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) {
+                maxOf(MeasureSpec.getSize(widthMeasureSpec), dp(48f))
+            } else {
+                measuredW
+            },
+            if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+                maxOf(MeasureSpec.getSize(heightMeasureSpec), dp(48f))
+            } else {
+                measuredH
+            }
         )
     }
 

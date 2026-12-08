@@ -75,6 +75,7 @@ internal object MysteryVehicleAvatarRenderer {
                 cx = cx,
                 size = size,
                 headlightsOn = headlightsOn,
+                frame = animationFrame,
                 isDeadReckoning = isDeadReckoning,
                 drawGlass = drawGlass,
                 drawHeadlights = drawHeadlights,
@@ -689,6 +690,7 @@ internal object MysteryVehicleAvatarRenderer {
         cx: Float,
         size: Int,
         headlightsOn: Boolean,
+        frame: MysteryAnimationFrame,
         isDeadReckoning: Boolean,
         drawGlass: (Path, Float, Float, Boolean) -> Unit,
         drawHeadlights: (Float, Float, Float, Float) -> Unit,
@@ -704,6 +706,16 @@ internal object MysteryVehicleAvatarRenderer {
             addRoundRect(bunRect, w * 0.22f, h * 0.14f, Path.Direction.CW)
         }
         drawSilhouetteAuraAndRim(canvas, bunPath, w, h, cx, size, isLightBody = true, isDeadReckoning = isDeadReckoning)
+
+        // Alternating Ketchup-Red (#DC2626) & Mustard-Amber (#F59E0B) contoured alert flash halo (~3 Hz)
+        if (frame.alertActive) {
+            VehicleAvatarSilhouetteRenderer.drawWienermobileCondimentAlertHalo(
+                canvas = canvas,
+                bodyPath = bunPath,
+                size = size,
+                isKetchupPhase = frame.isKetchupFlashPhase
+            )
+        }
 
         val bunFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -766,6 +778,68 @@ internal object MysteryVehicleAvatarRenderer {
             )
         }
         drawGlass(roofHatch, h * 0.49f, h * 0.655f, false)
+
+        // Active alert flashes: alternating Ketchup-Red (#DC2626) & Mustard-Amber (#F59E0B) wig-wag beacons (~3 Hz)
+        if (frame.alertActive) {
+            val isKetchupPhase = frame.isKetchupFlashPhase
+            val ketchupRed = Color.rgb(0xDC, 0x26, 0x26)
+            val mustardAmber = Color.rgb(0xF5, 0x9E, 0x0B)
+            val frontBeaconColor = if (isKetchupPhase) ketchupRed else mustardAmber
+            val rearBeaconColor = if (isKetchupPhase) mustardAmber else ketchupRed
+
+            // Wavy condiment ribbon along the frankfurter spine alternating ketchup/mustard
+            val ribbonPath = Path().apply {
+                moveTo(cx, h * 0.405f)
+                cubicTo(cx - w * 0.085f, h * 0.48f, cx + w * 0.085f, h * 0.57f, cx, h * 0.645f)
+                cubicTo(cx - w * 0.085f, h * 0.715f, cx + w * 0.085f, h * 0.79f, cx, h * 0.855f)
+            }
+            val ribbonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                strokeWidth = (size * 0.026f).coerceAtLeast(1.6f)
+                color = frontBeaconColor
+            }
+            canvas.drawPath(ribbonPath, ribbonPaint)
+
+            val beaconR = (size * 0.085f).coerceAtLeast(4.5f)
+            val frontY = h * 0.195f
+            val rearY = h * 0.765f
+
+            val frontGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                shader = RadialGradient(
+                    cx,
+                    frontY,
+                    beaconR,
+                    intArrayOf(
+                        Color.argb(250, 255, 255, 255),
+                        Color.argb(235, Color.red(frontBeaconColor), Color.green(frontBeaconColor), Color.blue(frontBeaconColor)),
+                        Color.argb(0, Color.red(frontBeaconColor), Color.green(frontBeaconColor), Color.blue(frontBeaconColor))
+                    ),
+                    floatArrayOf(0f, 0.46f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawCircle(cx, frontY, beaconR, frontGlowPaint)
+
+            val rearGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                shader = RadialGradient(
+                    cx,
+                    rearY,
+                    beaconR,
+                    intArrayOf(
+                        Color.argb(250, 255, 255, 255),
+                        Color.argb(235, Color.red(rearBeaconColor), Color.green(rearBeaconColor), Color.blue(rearBeaconColor)),
+                        Color.argb(0, Color.red(rearBeaconColor), Color.green(rearBeaconColor), Color.blue(rearBeaconColor))
+                    ),
+                    floatArrayOf(0f, 0.46f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawCircle(cx, rearY, beaconR, rearGlowPaint)
+        }
 
         // Standard front headlights (Night beams ON / Daytime DRL OFF) + crimson rear taillights
         drawHeadlights(0.31f, 0.395f, 0.205f, 0.19f)

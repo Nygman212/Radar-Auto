@@ -94,16 +94,51 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
                 HotspotRightSidePlacement.DEFERRED_HIDDEN
             }
         }
+
+        /**
+         * Resolves the right margin in pixels from the surface right edge using [metrics] so
+         * [HotspotCountdownAlertView] strictly maintains a `>= 8.dp` horizontal gap from
+         * [AutoRightActionRailView] when the right rail is visible.
+         */
+        fun computeRightMarginFromRailPx(
+            metrics: AutoViewportMetrics,
+            actionRailLeftPx: Int = 0,
+            actionRailWidthPx: Int = 0,
+            isRailVisible: Boolean = true
+        ): Int = metrics.computeRightAlertRightMarginPx(
+            actionRailLeftPx = actionRailLeftPx,
+            actionRailWidthPx = actionRailWidthPx,
+            isRailVisible = isRailVisible
+        )
     }
 
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
+    private var viewportMaxWidthOverridePx: Int = 0
     val maxCardWidthPx: Int
         get() {
             val baseDp = if (isCompactLowDpiMode) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP
             val mult = AutoHudTextFit.resolveTopBoxWidthMultiplier(topHudFontScale)
-            return dp(baseDp * mult)
+            val desiredPx = dp(baseDp * mult)
+            return if (viewportMaxWidthOverridePx > 0) minOf(desiredPx, viewportMaxWidthOverridePx) else desiredPx
         }
+
+    fun applyViewportRightClearance(
+        metrics: AutoViewportMetrics,
+        actionRailLeftPx: Int = 0,
+        actionRailWidthPx: Int = 0,
+        isRailVisible: Boolean = true
+    ) {
+        val nextMaxW = metrics.computeRightAlertMaxWidthPx(
+            actionRailLeftPx = actionRailLeftPx,
+            actionRailWidthPx = actionRailWidthPx,
+            isRailVisible = isRailVisible
+        )
+        if (viewportMaxWidthOverridePx != nextMaxW) {
+            viewportMaxWidthOverridePx = nextMaxW
+            requestLayout()
+        }
+    }
 
     private val cardDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -123,6 +158,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     private var isCompactStripMode: Boolean = false
     private var isCompactLowDpiMode: Boolean = false
     private var topHudFontScale: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
+    private var staticHighContrastMode: Boolean = false
     private var flashFraction: Float = 1f
     private var pulseAnimator: ValueAnimator? = null
 
@@ -130,6 +166,7 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
     val subtitleText: String get() = subtitleView.text.toString()
     val countdownText: String get() = countdownView.text.toString()
     val isFlashingActive: Boolean get() = pulseAnimator?.isRunning == true
+    val isStaticHighContrastMode: Boolean get() = staticHighContrastMode
     val isCompactStrip: Boolean get() = isCompactStripMode
     val isCompactLowDpi: Boolean get() = isCompactLowDpiMode
     val currentTopHudFontScale: Float get() = topHudFontScale
@@ -195,6 +232,17 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         addView(textCol)
         addView(countdownView)
         applyFlashFrame(1f)
+    }
+
+    fun setStaticHighContrastMode(enabled: Boolean) {
+        if (staticHighContrastMode == enabled) return
+        staticHighContrastMode = enabled
+        if (enabled) {
+            stopFlashing()
+            applyFlashFrame(1f)
+        } else if (visibility == View.VISIBLE) {
+            startFlashingIfVisible()
+        }
     }
 
     fun setCompactStripMode(compact: Boolean) {
@@ -281,13 +329,16 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         if (subtitleView.text != subtitle) subtitleView.text = subtitle
         if (countdownView.text != feetText) countdownView.text = feetText
         contentDescription = "Hotspot ahead in $feetText, $subtitle"
-        applyFlashFrame(flashFraction)
+        applyFlashFrame(if (staticHighContrastMode) 1f else flashFraction)
         startFlashingIfVisible()
     }
 
     fun startFlashingIfVisible() {
-        if (visibility != View.VISIBLE) {
+        if (visibility != View.VISIBLE || staticHighContrastMode) {
             stopFlashing()
+            if (staticHighContrastMode) {
+                applyFlashFrame(1f)
+            }
             return
         }
         if (pulseAnimator?.isRunning == true) return

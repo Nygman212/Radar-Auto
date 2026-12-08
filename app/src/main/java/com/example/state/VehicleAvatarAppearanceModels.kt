@@ -653,6 +653,14 @@ data class MysteryAnimationFrame(
     val isBeaconFlashOn: Boolean
         get() = alertActive && (phaseStep % 2 == 0)
 
+    /** Ketchup-red (#DC2626) phase for Wienermobile alternating alert flash (~3 Hz). */
+    val isKetchupFlashPhase: Boolean
+        get() = alertActive && (phaseStep % 2 == 0)
+
+    /** Mustard-amber (#F59E0B) phase for Wienermobile alternating alert flash (~3 Hz). */
+    val isMustardFlashPhase: Boolean
+        get() = alertActive && (phaseStep % 2 != 0)
+
     companion object {
         val STATIC = MysteryAnimationFrame()
         const val PHASE_STEP_COUNT: Int = 6
@@ -710,7 +718,8 @@ data class MysteryAnimationFrame(
             }
             val simulateTest = isPreviewCard && appearance.mysteryTestAnimationsEnabled
             val effectiveSpeed = if (simulateTest) TEST_SIMULATED_SPEED_MPH else speedMph.coerceAtLeast(0.0)
-            val effectiveAlert = simulateTest || hasLiveBogeyOrPoliceAlert
+            val effectiveAlert = appearance.isAlertFlashesAllowed &&
+                (simulateTest || hasLiveBogeyOrPoliceAlert)
             val stage = resolveSpeedStage(effectiveSpeed)
             return needsAnimationForVariant(
                 variant = appearance.mysteryVehicleVariant,
@@ -731,7 +740,7 @@ data class MysteryAnimationFrame(
             MysteryVehicleVariant.BLUESMOBILE ->
                 alertActive
             MysteryVehicleVariant.WIENERMOBILE ->
-                false
+                alertActive
             MysteryVehicleVariant.UFO ->
                 headlightsOn // Night mode pulses dome ring (faster on alert); Day mode is brushed silver disc
             MysteryVehicleVariant.TIME_MACHINE ->
@@ -749,7 +758,8 @@ data class MysteryAnimationFrame(
             if (appearance.model != VehicleAvatarModel.MYSTERY) return STATIC
             val simulateTest = isPreviewCard && appearance.mysteryTestAnimationsEnabled
             val effectiveSpeed = if (simulateTest) TEST_SIMULATED_SPEED_MPH else speedMph.coerceAtLeast(0.0)
-            val effectiveAlert = simulateTest || hasLiveBogeyOrPoliceAlert
+            val effectiveAlert = appearance.isAlertFlashesAllowed &&
+                (simulateTest || hasLiveBogeyOrPoliceAlert)
             val stage = resolveSpeedStage(effectiveSpeed)
             val animated = needsAnimationForVariant(
                 variant = appearance.mysteryVehicleVariant,
@@ -1213,7 +1223,10 @@ data class VehicleAvatarAppearance(
         get() = normalizeSlipstreamMinMph(reactiveSlipstreamMinMph)
 
     val supportsReactiveEffects: Boolean
-        get() = model != VehicleAvatarModel.MYSTERY
+        get() = true
+
+    val isAlertFlashesAllowed: Boolean
+        get() = reactiveAlertHaloMode != ReactiveAlertHaloMode.OFF
 
     val normalizedCustomBodyColorHex: String?
         get() = CustomColorHexUtils.normalizeHex(customBodyColorHex)

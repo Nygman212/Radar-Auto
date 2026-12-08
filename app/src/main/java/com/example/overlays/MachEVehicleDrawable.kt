@@ -98,8 +98,13 @@ object MachEVehicleDrawable {
             paintColor = paintColor,
             stripeStyle = stripeStyle
         )).normalized()
+        val alertFlashesAllowed = resolvedAppearance.isAlertFlashesAllowed
         val effectiveBanditState = if (banditRenderState.isOverrideActive) {
-            banditRenderState
+            if (alertFlashesAllowed) {
+                banditRenderState
+            } else {
+                banditRenderState.copy(alertFlashPhase = BanditAvatarRenderState.FLASH_PHASE_OFF)
+            }
         } else {
             BanditAvatarRenderState.INACTIVE
         }
@@ -108,7 +113,11 @@ object MachEVehicleDrawable {
             !effectiveBanditState.isOverrideActive &&
             resolvedAppearance.model == VehicleAvatarModel.MYSTERY
         ) {
-            mysteryAnimationFrame
+            if (alertFlashesAllowed) {
+                mysteryAnimationFrame
+            } else {
+                mysteryAnimationFrame.copy(alertActive = false)
+            }
         } else {
             MysteryAnimationFrame.STATIC
         }
@@ -119,6 +128,11 @@ object MachEVehicleDrawable {
             effectiveCompactMode
         ) {
             ReactiveAvatarEffectsState.INACTIVE
+        } else if (!alertFlashesAllowed &&
+            (reactiveEffects.alertHaloStage == com.example.state.ReactiveAlertHaloStage.ALERT_PULSE_A ||
+                reactiveEffects.alertHaloStage == com.example.state.ReactiveAlertHaloStage.ALERT_PULSE_B)
+        ) {
+            reactiveEffects.copy(alertHaloStage = com.example.state.ReactiveAlertHaloStage.NONE)
         } else {
             reactiveEffects
         }
@@ -178,9 +192,12 @@ object MachEVehicleDrawable {
         targetSizePx: Int = source.width,
         fillFraction: Float = NORMALIZED_CONTENT_FILL_FRACTION
     ): Bitmap {
+        val dstSize = targetSizePx.coerceIn(48, 720)
+        if (source.isRecycled) {
+            return Bitmap.createBitmap(dstSize, dstSize, Bitmap.Config.ARGB_8888)
+        }
         val srcW = source.width
         val srcH = source.height
-        val dstSize = targetSizePx.coerceIn(48, 720)
         if (srcW <= 0 || srcH <= 0) return source
 
         val pixels = IntArray(srcW * srcH)

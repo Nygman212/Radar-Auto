@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -13,6 +14,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
 
 enum class GeospatialExportFormat(
     val extension: String,
@@ -56,6 +58,151 @@ object SessionGeospatialExporter {
             }
         }
         return sb.toString()
+    }
+
+    private const val VERTEX_EPSILON_DEG = 1e-7
+    private const val CHAIN_LINK_EPSILON_DEG = 1e-5
+
+    private fun coordsMatch(lat1: Double, lng1: Double, lat2: Double, lng2: Double, epsilon: Double): Boolean {
+        return abs(lat1 - lat2) <= epsilon && abs(lng1 - lng2) <= epsilon
+    }
+
+    private fun sameFormattedGpxVertex(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Boolean {
+        if (coordsMatch(lat1, lng1, lat2, lng2, VERTEX_EPSILON_DEG)) return true
+        return String.format(Locale.US, "%.6f", lat1) == String.format(Locale.US, "%.6f", lat2) &&
+            String.format(Locale.US, "%.6f", lng1) == String.format(Locale.US, "%.6f", lng2)
+    }
+
+    /**
+     * Sorts breadcrumb segments chronologically while preserving true forward traversal order
+     * for multi-segment batches sharing identical [RouteBreadcrumbEntity.recordedAtMs] timestamps
+     * (never reversed by `ORDER BY recordedAtMs DESC` + stable sort).
+     */
+    fun orderBreadcrumbsForward(breadcrumbs: List<RouteBreadcrumbEntity>): List<RouteBreadcrumbEntity> {
+        if (breadcrumbs.size <= 1) return breadcrumbs
+
+        val bySession = breadcrumbs.groupBy { it.tripSessionId.ifBlank { "default" } }
+        val orderedSessions = bySession.values.sortedBy { group ->
+            group.minOfOrNull { it.recordedAtMs } ?: Long.MAX_VALUE
+        }
+        val result = ArrayList<RouteBreadcrumbEntity>(breadcrumbs.size)
+
+        for (sessionCrumbs in orderedSessions) {
+            val groupedByTime = sessionCrumbs.groupBy { it.recordedAtMs }.toSortedMap()
+            var prevEndLat: Double? = null
+            var prevEndLng: Double? = null
+
+            for ((_, batch) in groupedByTime) {
+                val orderedBatch = if (batch.size == 1) {
+                    batch
+                } else {
+                    orderEqualTimestampBatchForward(batch, prevEndLat, prevEndLng)
+                }
+                result.addAll(orderedBatch)
+                orderedBatch.lastOrNull()?.let { tail ->
+                    prevEndLat = tail.endLat
+                    prevEndLng = tail.endLng
+                }
+            }
+        }
+        return result
+    }
+
+    private fun isContinuousForwardChain(segments: List<RouteBreadcrumbEntity>): Boolean {
+        for (i in 0 until segments.lastIndex) {
+            val curr = segments[i]
+            val next = segments[i + 1]
+            if (!coordsMatch(curr.endLat, curr.endLng, next.startLat, next.startLng, CHAIN_LINK_EPSILON_DEG)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun orderEqualTimestampBatchForward(
+        batch: List<RouteBreadcrumbEntity>,
+        prevEndLat: Double?,
+        prevEndLng: Double?
+    ): List<RouteBreadcrumbEntity> {
+        val hasDistinctRoomIds = batch.all { it.id > 0L } && batch.map { it.id }.distinct().size == batch.size
+        val base = if (hasDistinctRoomIds) batch.sortedBy { it.id } else batch
+        if (isContinuousForwardChain(base)) {
+            return base
+        }
+
+        // Reconstruct forward directed traversal chain (seg.end -> next.start) so equal-timestamp
+        // road-snapped segments never backtrack even when input rows arrived reversed or without IDs.
+        val n = base.size
+        val used = BooleanArray(n)
+        val ordered = ArrayList<RouteBreadcrumbEntity>(n)
+        var anchorLat = prevEndLat
+        var anchorLng = prevEndLng
+
+        while (ordered.size < n) {
+            var headIdx = -1
+
+            // 1. Prefer an unused segment whose start continues from the previous emitted end vertex
+            if (anchorLat != null && anchorLng != null) {
+                for (i in 0 until n) {
+                    if (!used[i] && coordsMatch(anchorLat, anchorLng, base[i].startLat, base[i].startLng, CHAIN_LINK_EPSILON_DEG)) {
+                        headIdx = i
+                        break
+                    }
+                }
+            }
+
+            // 2. Otherwise prefer a true chain head (in-degree 0 among remaining segments)
+            if (headIdx == -1) {
+                for (i in 0 until n) {
+                    if (used[i]) continue
+                    val startLat = base[i].startLat
+                    val startLng = base[i].startLng
+                    var hasPredecessor = false
+                    for (j in 0 until n) {
+                        if (j == i || used[j]) continue
+                        if (coordsMatch(base[j].endLat, base[j].endLng, startLat, startLng, CHAIN_LINK_EPSILON_DEG)) {
+                            hasPredecessor = true
+                            break
+                        }
+                    }
+                    if (!hasPredecessor) {
+                        headIdx = i
+                        break
+                    }
+                }
+            }
+
+            // 3. Fallback: earliest remaining segment in deterministic base order
+            if (headIdx == -1) {
+                for (i in 0 until n) {
+                    if (!used[i]) {
+                        headIdx = i
+                        break
+                    }
+                }
+            }
+
+            if (headIdx == -1) break
+
+            var currIdx = headIdx
+            while (currIdx != -1) {
+                used[currIdx] = true
+                val curr = base[currIdx]
+                ordered.add(curr)
+                anchorLat = curr.endLat
+                anchorLng = curr.endLng
+
+                var nextIdx = -1
+                for (j in 0 until n) {
+                    if (!used[j] && coordsMatch(curr.endLat, curr.endLng, base[j].startLat, base[j].startLng, CHAIN_LINK_EPSILON_DEG)) {
+                        nextIdx = j
+                        break
+                    }
+                }
+                currIdx = nextIdx
+            }
+        }
+        return ordered
     }
 
     /**
@@ -135,8 +282,8 @@ object SessionGeospatialExporter {
             sb.append("  </wpt>\n")
         }
 
-        // Track: Chronological route breadcrumbs grouped by tripSessionId
-        val sortedCrumbs = breadcrumbs.sortedBy { it.recordedAtMs }
+        // Track: Chronological route breadcrumbs grouped by tripSessionId in forward traversal order
+        val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
         if (sortedCrumbs.isNotEmpty()) {
             sb.append("  <trk>\n")
             sb.append("    <name>RadarHUD Driven Breadcrumbs (Last 24h)</name>\n")
@@ -146,28 +293,35 @@ object SessionGeospatialExporter {
                 var lastLat: Double? = null
                 var lastLng: Double? = null
                 sessionCrumbs.forEach { seg ->
-                    if (lastLat != seg.startLat || lastLng != seg.startLng) {
+                    val tsIso = formatIsoUtc(seg.recordedAtMs)
+                    if (lastLat == null || lastLng == null ||
+                        !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.startLat, seg.startLng)
+                    ) {
                         sb.append(
                             String.format(
                                 Locale.US,
                                 "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
                                 seg.startLat,
                                 seg.startLng,
-                                formatIsoUtc(seg.recordedAtMs)
+                                tsIso
                             )
                         )
+                        lastLat = seg.startLat
+                        lastLng = seg.startLng
                     }
-                    sb.append(
-                        String.format(
-                            Locale.US,
-                            "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
-                            seg.endLat,
-                            seg.endLng,
-                            formatIsoUtc(seg.recordedAtMs)
+                    if (!sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.endLat, seg.endLng)) {
+                        sb.append(
+                            String.format(
+                                Locale.US,
+                                "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
+                                seg.endLat,
+                                seg.endLng,
+                                tsIso
+                            )
                         )
-                    )
-                    lastLat = seg.endLat
-                    lastLng = seg.endLng
+                        lastLat = seg.endLat
+                        lastLng = seg.endLng
+                    }
                 }
                 sb.append("    </trkseg>\n")
             }
@@ -192,8 +346,8 @@ object SessionGeospatialExporter {
     ): String {
         val features = JSONArray()
 
-        // 1. LineString feature per tripSessionId
-        val sortedCrumbs = breadcrumbs.sortedBy { it.recordedAtMs }
+        // 1. LineString feature per tripSessionId (forward traversal order, deduplicated vertices)
+        val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
         if (sortedCrumbs.isNotEmpty()) {
             val bySession = sortedCrumbs.groupBy { it.tripSessionId.ifBlank { "default" } }
             bySession.forEach { (sessionId, sessionCrumbs) ->
@@ -201,12 +355,18 @@ object SessionGeospatialExporter {
                 var lastLat: Double? = null
                 var lastLng: Double? = null
                 sessionCrumbs.forEach { seg ->
-                    if (lastLat != seg.startLat || lastLng != seg.startLng) {
+                    if (lastLat == null || lastLng == null ||
+                        !coordsMatch(lastLat!!, lastLng!!, seg.startLat, seg.startLng, VERTEX_EPSILON_DEG)
+                    ) {
                         coords.put(JSONArray().put(seg.startLng).put(seg.startLat))
+                        lastLat = seg.startLat
+                        lastLng = seg.startLng
                     }
-                    coords.put(JSONArray().put(seg.endLng).put(seg.endLat))
-                    lastLat = seg.endLat
-                    lastLng = seg.endLng
+                    if (!coordsMatch(lastLat!!, lastLng!!, seg.endLat, seg.endLng, VERTEX_EPSILON_DEG)) {
+                        coords.put(JSONArray().put(seg.endLng).put(seg.endLat))
+                        lastLat = seg.endLat
+                        lastLng = seg.endLng
+                    }
                 }
                 if (coords.length() >= 2) {
                     val feature = JSONObject().apply {
@@ -317,6 +477,118 @@ object SessionGeospatialExporter {
         }.toString(2)
     }
 
+    const val MAX_STORAGE_BYTES: Long = RouteBreadcrumbRepository.MAX_STORAGE_BYTES // 20 MB FIFO cap
+
+    data class SessionExportStorageStats(
+        val exportFilesBytes: Long = 0L,
+        val exportFileCount: Int = 0,
+        val breadcrumbSegmentCount: Int = 0,
+        val breadcrumbEstimatedBytes: Long = 0L,
+        val maxBytes: Long = MAX_STORAGE_BYTES
+    ) {
+        val usedBytes: Long
+            get() = (exportFilesBytes + breadcrumbEstimatedBytes).coerceAtLeast(0L)
+
+        val usageFraction: Float
+            get() = if (maxBytes <= 0L) 0f else (usedBytes.toFloat() / maxBytes.toFloat()).coerceIn(0f, 1f)
+
+        fun formatUsedSpace(): String = formatByteCount(usedBytes)
+
+        fun formatMaxSpace(): String = String.format(Locale.US, "%.0f MB", maxBytes / 1_048_576.0)
+
+        fun formatCompactSummary(): String =
+            "${formatUsedSpace()} / ${formatMaxSpace()} FIFO • $exportFileCount export(s) • $breadcrumbSegmentCount crumb(s)"
+    }
+
+    fun formatByteCount(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe >= 1_048_576L -> String.format(Locale.US, "%.2f MB", safe / 1_048_576.0)
+            safe >= 1_024L -> String.format(Locale.US, "%.1f KB", safe / 1_024.0)
+            else -> "$safe B"
+        }
+    }
+
+    private fun isSessionGeospatialExportFile(file: File): Boolean {
+        if (!file.isFile) return false
+        val lower = file.name.lowercase(Locale.US)
+        return lower.endsWith(".gpx") || lower.endsWith(".geojson")
+    }
+
+    /**
+     * Enforces oldest-first FIFO eviction on cached `.gpx` / `.geojson` session export files
+     * so total retained bytes never exceed [maxBytes] (default 20 MB).
+     */
+    fun enforceExportFilesFifoCap(
+        dir: File,
+        maxBytes: Long = MAX_STORAGE_BYTES
+    ): Pair<Int, Long> {
+        if (!dir.exists() || !dir.isDirectory) return 0 to 0L
+        val files = dir.listFiles()
+            ?.filter { isSessionGeospatialExportFile(it) }
+            ?.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+            ?.toMutableList()
+            ?: return 0 to 0L
+
+        var totalBytes = files.sumOf { it.length().coerceAtLeast(0L) }
+        val budget = maxBytes.coerceAtLeast(0L)
+        val iterator = files.iterator()
+        while (totalBytes > budget && iterator.hasNext()) {
+            val oldest = iterator.next()
+            val len = oldest.length().coerceAtLeast(0L)
+            if (runCatching { oldest.delete() }.getOrDefault(false)) {
+                totalBytes = (totalBytes - len).coerceAtLeast(0L)
+                iterator.remove()
+            }
+        }
+        return files.size to totalBytes
+    }
+
+    fun enforceExportFilesFifoCap(
+        context: Context,
+        maxBytes: Long = MAX_STORAGE_BYTES
+    ): Pair<Int, Long> {
+        val dir = File(context.cacheDir, EXPORTS_SUBDIR)
+        return enforceExportFilesFifoCap(dir, maxBytes)
+    }
+
+    /**
+     * Deletes all cached `.gpx` and `.geojson` session export files from `cacheDir/exports/`.
+     * Returns the number of files deleted.
+     */
+    fun clearSessionExportFiles(context: Context): Int {
+        val dir = File(context.cacheDir, EXPORTS_SUBDIR)
+        if (!dir.exists() || !dir.isDirectory) return 0
+        var deleted = 0
+        dir.listFiles()
+            ?.filter { isSessionGeospatialExportFile(it) }
+            ?.forEach { file ->
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deleted++
+                }
+            }
+        return deleted
+    }
+
+    suspend fun refreshStorageStats(
+        context: Context,
+        breadcrumbRepository: RouteBreadcrumbRepository = RouteBreadcrumbRepository(context)
+    ): SessionExportStorageStats {
+        val (exportCount, exportBytes) = enforceExportFilesFifoCap(context, MAX_STORAGE_BYTES)
+        breadcrumbRepository.enforceFifoStorageCap(
+            maxBytes = MAX_STORAGE_BYTES,
+            existingExportBytes = exportBytes
+        )
+        val (crumbCount, crumbBytes) = breadcrumbRepository.estimateStorageFootprint()
+        return SessionExportStorageStats(
+            exportFilesBytes = exportBytes,
+            exportFileCount = exportCount,
+            breadcrumbSegmentCount = crumbCount,
+            breadcrumbEstimatedBytes = crumbBytes,
+            maxBytes = MAX_STORAGE_BYTES
+        )
+    }
+
     fun writeExportFile(
         context: Context,
         format: GeospatialExportFormat,
@@ -330,6 +602,7 @@ object SessionGeospatialExporter {
         val stamp = FILE_TS_FORMATTER.format(Instant.ofEpochMilli(nowMs))
         val file = File(dir, "radarhud_session_${stamp}.${format.extension}")
         file.writeText(content, Charsets.UTF_8)
+        enforceExportFilesFifoCap(dir, MAX_STORAGE_BYTES)
         return file
     }
 
@@ -343,7 +616,9 @@ object SessionGeospatialExporter {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = format.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(format.mimeType))
             putExtra(Intent.EXTRA_SUBJECT, "RadarHUD ${format.label} Session Export (Last 24h)")
+            clipData = ClipData(file.name, arrayOf(format.mimeType), ClipData.Item(uri))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         return Intent.createChooser(sendIntent, "Share RadarHUD ${format.label} Export").apply {

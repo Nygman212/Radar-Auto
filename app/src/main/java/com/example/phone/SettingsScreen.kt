@@ -499,7 +499,7 @@ internal fun SettingsActiveVehicleSummaryCard(
     val profile = summary.profile
     val appearance = remember(profile) { profile?.toAvatarAppearance() }
     val topDown = appearance?.isConvertibleTopDown(ambientWeather) ?: false
-    val miniAvatar = remember(appearance, topDown) {
+    val miniAvatarRaw = remember(appearance, topDown) {
         appearance?.let {
             MachEVehicleDrawable.createBitmap(
                 sizePx = 96,
@@ -512,8 +512,11 @@ internal fun SettingsActiveVehicleSummaryCard(
                 convertibleTopDown = topDown,
                 mysteryAnimationFrame = MysteryAnimationFrame.STATIC,
                 compactMode = true
-            ).asImageBitmap()
+            )
         }
+    }
+    val miniAvatar = remember(miniAvatarRaw) {
+        miniAvatarRaw?.takeIf { !it.isRecycled }?.asImageBitmap()
     }
 
     val clusterPillText = stringResource(R.string.settings_vehicle_summary_pill_full_trip)
@@ -550,7 +553,7 @@ internal fun SettingsActiveVehicleSummaryCard(
                     .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                if (miniAvatar != null) {
+                if (miniAvatar != null && miniAvatarRaw?.isRecycled == false) {
                     Image(
                         bitmap = miniAvatar,
                         contentDescription = profile?.displayName,

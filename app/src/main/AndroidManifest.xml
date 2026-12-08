@@ -156,7 +156,7 @@
             </intent-filter>
         </receiver>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="com.example.service.RadarHudFileProvider"
             android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">

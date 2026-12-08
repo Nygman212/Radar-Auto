@@ -2145,6 +2145,7 @@ class CarMapOverlayRenderer {
             headlightTemp: com.example.state.HeadlightTemp,
             isWetTrack: Boolean,
             hasActiveBogeyOrGhostTail: Boolean,
+            alertFlashesAllowed: Boolean = true,
             isBraking: Boolean,
             normalizePadding: Boolean,
             nowMs: Long = System.currentTimeMillis()
@@ -2159,7 +2160,7 @@ class CarMapOverlayRenderer {
                 headlightTemp = headlightTemp,
                 isWetTrack = isWetTrack,
                 hasActiveBogeyOrGhostTail = hasActiveBogeyOrGhostTail,
-                alertFlashesAllowed = true,
+                alertFlashesAllowed = alertFlashesAllowed,
                 isBraking = isBraking,
                 compactDpiMode = safeSizePx <= com.example.overlays.MachEVehicleDrawable.COMPACT_MODE_AUTO_MAX_PX,
                 normalizePadding = normalizePadding,

@@ -200,7 +200,13 @@ class AlertEncounterTracker(
 
         lastActivityMs = nowMs
         val current = active
-        val corroborated = hasNearbyPoliceSabre(validLocation, sabreAlerts)
+        val corroborated = RadarSignalIntelligence.isEligibleForSabrePoliceCorroboration(
+            band = alert.band,
+            signalBars = alert.signalBars,
+            maxBars = alert.maxBars,
+            isLikelyBsm = false,
+            isJunked = alert.isJunked
+        ) && hasNearbyPoliceSabre(validLocation, sabreAlerts)
         val alertFreqMhz = sanitizeFrequencyMhzForBand(
             alert.band,
             alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
@@ -439,6 +445,15 @@ class AlertEncounterTracker(
             endDirection = p.endDirection,
             hadDirectionPassBy = p.hadDirectionPassBy
         )
+        val eligibleSabreCorroborated = p.sabreCorroborated &&
+            RadarSignalIntelligence.isEligibleForSabrePoliceCorroboration(
+                band = p.band,
+                signalBars = p.peakBars,
+                maxBars = p.maxBars,
+                isLikelyBsm = p.wasBsmFlagged,
+                isJunked = p.wasJunked
+            )
+        p.sabreCorroborated = eligibleSabreCorroborated
         val isUnflaggedMovingBsm = isMovingBsmHeuristic(
             band = p.band,
             travelDistanceMeters = p.travelDistanceMeters,
@@ -448,7 +463,7 @@ class AlertEncounterTracker(
             hadDirectionPassBy = p.hadDirectionPassBy,
             barSpread = barSpread,
             peakStrengthTen = peakStrengthTen,
-            sabreCorroborated = p.sabreCorroborated
+            sabreCorroborated = eligibleSabreCorroborated
         )
         val excludedWeak = peakStrengthTen <= weakSignalThresholdTen.coerceIn(1, 4)
         val heuristicTags = inferDeterministicTags(p)
@@ -471,7 +486,7 @@ class AlertEncounterTracker(
             durationMs = durationMs,
             speedMph = p.speedMph,
             speedLimitMph = p.speedLimitMph,
-            sabreCorroborated = p.sabreCorroborated,
+            sabreCorroborated = eligibleSabreCorroborated,
             startedAtMs = p.startedAtMs,
             endedAtMs = p.lastSeenAtMs,
             tags = heuristicTags,

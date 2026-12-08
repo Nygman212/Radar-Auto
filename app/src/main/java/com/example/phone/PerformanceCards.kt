@@ -137,7 +137,7 @@ internal fun RecordOwnerVehicleAvatar(
     val topDown = remember(appearance, ambientWeather) {
         appearance.isConvertibleTopDown(ambientWeather)
     }
-    val bitmap = remember(appearance, topDown) {
+    val rawBitmap = remember(appearance, topDown) {
         MachEVehicleDrawable.createBitmap(
             sizePx = 96,
             headlightsOn = false,
@@ -145,16 +145,19 @@ internal fun RecordOwnerVehicleAvatar(
             convertibleTopDown = topDown,
             normalizePadding = true,
             compactMode = true
-        ).asImageBitmap()
+        )
     }
-    Image(
-        bitmap = bitmap,
-        contentDescription = stringResource(R.string.perf_record_owner_avatar_cd, ownerName),
-        contentScale = ContentScale.Fit,
-        modifier = modifier
-            .requiredSize(22.dp)
-            .testTag(testTag)
-    )
+    val bitmap = remember(rawBitmap) { rawBitmap.takeIf { !it.isRecycled }?.asImageBitmap() }
+    if (bitmap != null && !rawBitmap.isRecycled) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = stringResource(R.string.perf_record_owner_avatar_cd, ownerName),
+            contentScale = ContentScale.Fit,
+            modifier = modifier
+                .requiredSize(22.dp)
+                .testTag(testTag)
+        )
+    }
 }
 
 @Composable

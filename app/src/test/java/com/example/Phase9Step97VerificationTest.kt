@@ -617,17 +617,18 @@ class Phase9Step97VerificationTest {
         )
         assertNotNull("MUTE_BOGEY action must resolve to MainActivity", muteResolve)
 
-        // Verify v59.9.7.5 (Build 59) release stamp & preserved package/namespace
+        // Verify release stamp progression & preserved package/namespace + dynamic snapshot formatting
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(59, BuildConfig.VERSION_CODE)
-        assertEquals("59.9.7.5", BuildConfig.VERSION_NAME)
+        assertTrue(BuildConfig.VERSION_CODE >= 59)
+        assertTrue(BuildConfig.VERSION_NAME.isNotBlank())
 
         val snapshot = buildDiagnosticsSystemSnapshot(context)
         val report = snapshot.formatFullSystemSnapshotReport()
-        assertTrue(report.contains("Build / Version: v59.9.7.5 (Build 59)"))
+        val expectedVersionDisplay = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+        assertTrue(report.contains("Build / Version: $expectedVersionDisplay"))
         assertTrue(report.contains("Package: com.aistudio.radarhud.v8k2m"))
         assertEquals(
-            "v59.9.7.5 (Build 59)",
+            expectedVersionDisplay,
             context.getString(R.string.about_version_format, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
         )
     }

@@ -136,6 +136,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 else -> "MUTED"
             }
         }
+
+        /**
+         * Resolves the right margin in pixels from the surface right edge using [metrics] so
+         * [TopRightAlertHudView] strictly maintains a `>= 8.dp` horizontal gap from
+         * [AutoRightActionRailView] when the right rail is visible.
+         */
+        fun computeRightMarginFromRailPx(
+            metrics: AutoViewportMetrics,
+            actionRailLeftPx: Int = 0,
+            actionRailWidthPx: Int = 0,
+            isRailVisible: Boolean = true
+        ): Int = metrics.computeRightAlertRightMarginPx(
+            actionRailLeftPx = actionRailLeftPx,
+            actionRailWidthPx = actionRailWidthPx,
+            isRailVisible = isRailVisible
+        )
     }
 
     protected val density: Float = context.resources.displayMetrics.density
@@ -218,12 +234,31 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 / Step 9.8.3a verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
     val currentTopHudFontScale: Float get() = topHudFontScaleValue
+    private var viewportMaxWidthOverridePx: Int = 0
     open val maxCardWidthPx: Int
         get() {
             val baseDp = if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP
             val mult = AutoHudTextFit.resolveTopBoxWidthMultiplier(topHudFontScaleValue)
-            return dp(baseDp * mult)
+            val desiredPx = dp(baseDp * mult)
+            return if (viewportMaxWidthOverridePx > 0) minOf(desiredPx, viewportMaxWidthOverridePx) else desiredPx
         }
+
+    fun applyViewportRightClearance(
+        metrics: AutoViewportMetrics,
+        actionRailLeftPx: Int = 0,
+        actionRailWidthPx: Int = 0,
+        isRailVisible: Boolean = true
+    ) {
+        val nextMaxW = metrics.computeRightAlertMaxWidthPx(
+            actionRailLeftPx = actionRailLeftPx,
+            actionRailWidthPx = actionRailWidthPx,
+            isRailVisible = isRailVisible
+        )
+        if (viewportMaxWidthOverridePx != nextMaxW) {
+            viewportMaxWidthOverridePx = nextMaxW
+            requestLayout()
+        }
+    }
     val maxCardHeightPx: Int get() = dp(MAX_CARD_HEIGHT_DP)
     open val badgeText: String get() = if (lastIsGhostTail) "IO HIT" else "RADAR"
     val ioHitBadgeText: String get() = ioHitBadgeView.text.toString()
@@ -911,13 +946,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
     }
 
+    private var staticHighContrastWhileMoving: Boolean = false
+    val isStaticHighContrastMode: Boolean get() = staticHighContrastWhileMoving
+
+    open fun setStaticHighContrastMode(enabled: Boolean) {
+        if (staticHighContrastWhileMoving == enabled) return
+        staticHighContrastWhileMoving = enabled
+        applyRadarCardStyling(isNight = lastIsNight)
+    }
+
     private fun applyRadarCardStyling(isNight: Boolean) {
         lastIsNight = isNight
         val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
         val effectiveNight = isNight || isBandit
         val banditGold = Color.rgb(212, 175, 55)         // #D4AF37
         val banditGlossBlack = Color.argb(246, 9, 9, 11) // #09090B
-        val pulseAmberPhase = lastIsGhostTail && (lastGhostRemainingSec % 2 == 1)
+        val pulseAmberPhase = !staticHighContrastWhileMoving && lastIsGhostTail && (lastGhostRemainingSec % 2 == 1)
 
         // Tactical safety invariant (User Clarification A1):
         // Keep tactical red or amber border on active alerts; use metallic gold border only when muted/non-critical.
@@ -966,7 +1010,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             lastIsCritical && !lastIsSilent || lastIsGhostTail -> 2.2f
             else -> 1.5f
         }
-        if (lastIsGhostTail) {
+        if (lastIsGhostTail && !staticHighContrastWhileMoving) {
             cardBackgroundDrawable.setStroke(
                 dp(strokeDp).coerceAtLeast(2),
                 borderColor,
@@ -1350,9 +1394,13 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         )
     }
 
+    var useRightSlotWidth: Boolean = false
+
     override val maxCardWidthPx: Int
         get() {
-            val baseDp = if (compactLowDpiEnabled) {
+            val baseDp = if (useRightSlotWidth) {
+                if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP
+            } else if (compactLowDpiEnabled) {
                 AutoViewportMetrics.COMPACT_LEFT_TURN_MAX_WIDTH_DP
             } else {
                 AutoViewportMetrics.STANDARD_LEFT_TURN_MAX_WIDTH_DP
@@ -1446,6 +1494,9 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             isCritical = threat.isCritical,
             isSilent = threat.isSilent || mutedSec > 0
         )
+        if (visibility != View.VISIBLE) {
+            visibility = View.VISIBLE
+        }
     }
 
     override fun updateThreat(
