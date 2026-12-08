@@ -1,9 +1,26 @@
 package com.example
 
+import android.app.Application
 import android.content.Context
 import android.graphics.Rect
 import android.location.Location
 import android.location.LocationManager
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.example.auto.AutoHudTextFit
 import com.example.auto.AutoViewportMetrics
@@ -11,6 +28,8 @@ import com.example.auto.ClusterNavigationController
 import com.example.db.RouteBreadcrumbEntity
 import com.example.overlays.BanditAvatarRenderState
 import com.example.overlays.PitWallVehicleAvatarRenderer
+import com.example.phone.GarageCockpitThemeSection
+import com.example.phone.RadarHudViewModel
 import com.example.phone.buildDiagnosticsSystemSnapshot
 import com.example.service.NavigatorHolder
 import com.example.service.SessionGeospatialExporter
@@ -19,6 +38,7 @@ import com.example.service.TomTomRoutingClient
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DeadReckoningState
 import com.example.state.DriverMode
+import com.example.state.DriverModeProfilesState
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteSlotType
 import com.example.state.GpsLossMuteState
@@ -33,16 +53,21 @@ import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.ReactiveAlertHaloMode
 import com.example.state.RouteDestination
+import com.example.state.SettingsStore
 import com.example.state.TelemetrySpeedSource
 import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
+import com.example.theme.CockpitThemeRepository
 import com.example.theme.CockpitThemeSpec
 import com.example.theme.CockpitThemeState
 import com.example.theme.RuntimeThemeResolver
+import com.example.theme.ThemeImportResult
+import com.example.theme.ThemePackImporter
 import com.example.theme.ThemeUiSpec
 import com.example.theme.ThemeVehicleLayers
 import com.example.theme.ThemeVehicleSpec
 import com.example.theme.ThemeVehicleOverlayCompositor
+import com.example.ui.theme.RadarHudTheme
 import com.example.uniden.RadarSignalIntelligence
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -52,14 +77,21 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class Phase9Step99VerificationTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
 
     private lateinit var appContext: Context
 
@@ -570,21 +602,290 @@ class Phase9Step99VerificationTest {
     }
 
     // -------------------------------------------------------------------------
-    // 11. Build 61 Release Stamp & Immutable Identity Checks
+    // 11. Build 62 Release Stamp & Immutable Identity Checks
     // -------------------------------------------------------------------------
 
     @Test
-    fun `11 build 61 release stamp and application identity are intact`() {
+    fun `11 build 62 release stamp and application identity are intact`() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(61, BuildConfig.VERSION_CODE)
-        assertEquals("61.9.9.3", BuildConfig.VERSION_NAME)
+        assertEquals(62, BuildConfig.VERSION_CODE)
+        assertEquals("61.9.9.4", BuildConfig.VERSION_NAME)
 
         val snapshot = buildDiagnosticsSystemSnapshot(appContext).formatFullSystemSnapshotReport()
-        assertTrue(snapshot.contains("Build / Version: v61.9.9.3 (Build 61)"))
+        assertTrue(snapshot.contains("Build / Version: v61.9.9.4 (Build 62)"))
         assertTrue(snapshot.contains("Package: com.aistudio.radarhud.v8k2m"))
         assertEquals(
-            "v61.9.9.3 (Build 61)",
+            "v61.9.9.4 (Build 62)",
             appContext.getString(R.string.about_version_format, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Round-Trip Theme Selection Across Standard & Enthusiast Modes
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `12 round trip theme switching default zipA zipB default preserves garage profiles`(): Unit = runBlocking {
+        ThemePackImporter.themesRootDir(appContext).deleteRecursively()
+        val settingsStore = SettingsStore(appContext)
+        val repository = CockpitThemeRepository(appContext, settingsStore)
+        RadarAppState.updateBanditModeEnabled(false)
+        settingsStore.saveCockpitThemeState(CockpitThemeState())
+
+        val vehicleProfilesBefore = RadarAppState.vehicleProfiles.value
+
+        val alphaZip = buildTestThemeZipBytes(
+            id = "driver.alpha_track",
+            name = "Alpha Track",
+            author = "TrackLab",
+            accentHex = "#FF6B00",
+            backgroundHex = "#10080C"
+        )
+        val bravoZip = buildTestThemeZipBytes(
+            id = "driver.bravo_night",
+            name = "Bravo Night",
+            author = "NightOps",
+            accentHex = "#22C55E",
+            backgroundHex = "#07130C"
+        )
+
+        val importA = repository.importThemeZipBytes(alphaZip, "alpha_track.zip")
+        val importB = repository.importThemeZipBytes(bravoZip, "bravo_night.zip")
+        assertTrue("Alpha theme import must succeed", importA is ThemeImportResult.Success)
+        assertTrue("Bravo theme import must succeed", importB is ThemeImportResult.Success)
+
+        for (mode in listOf(DriverMode.STANDARD, DriverMode.ENTHUSIAST)) {
+            RadarAppState.updateDriverModeState(DriverModeProfilesState(activeMode = mode))
+
+            // Start on default
+            repository.selectTheme(CockpitThemeSpec.DEFAULT_THEME_ID)
+            assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, RadarAppState.activeCockpitThemeId.value)
+            assertEquals(
+                CockpitThemeSpec.DEFAULT_THEME_ID,
+                RuntimeThemeResolver.resolve(driverMode = mode, banditModeEnabled = false).spec.id
+            )
+
+            // default -> zip A
+            repository.selectTheme("driver.alpha_track")
+            assertEquals("driver.alpha_track", RadarAppState.activeCockpitThemeId.value)
+            assertEquals("driver.alpha_track", settingsStore.getCockpitThemeState().activeThemeId)
+            assertEquals(
+                "driver.alpha_track",
+                RuntimeThemeResolver.resolve(driverMode = mode, banditModeEnabled = false).spec.id
+            )
+
+            // zip A -> zip B
+            repository.selectTheme("driver.bravo_night")
+            assertEquals("driver.bravo_night", RadarAppState.activeCockpitThemeId.value)
+            assertEquals("driver.bravo_night", settingsStore.getCockpitThemeState().activeThemeId)
+            assertEquals(
+                "driver.bravo_night",
+                RuntimeThemeResolver.resolve(driverMode = mode, banditModeEnabled = false).spec.id
+            )
+
+            // zip B -> default
+            repository.selectTheme(CockpitThemeSpec.DEFAULT_THEME_ID)
+            assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, RadarAppState.activeCockpitThemeId.value)
+            assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, settingsStore.getCockpitThemeState().activeThemeId)
+            assertEquals(
+                CockpitThemeSpec.DEFAULT_THEME_ID,
+                RuntimeThemeResolver.resolve(driverMode = mode, banditModeEnabled = false).spec.id
+            )
+        }
+
+        // Verify Pit Wall remains selectable in Enthusiast and falls back non-destructively in Standard
+        repository.selectTheme(CockpitThemeSpec.PIT_WALL_THEME_ID)
+        assertEquals(
+            CockpitThemeSpec.PIT_WALL_THEME_ID,
+            RuntimeThemeResolver.resolve(driverMode = DriverMode.ENTHUSIAST, banditModeEnabled = false).spec.id
+        )
+        assertEquals(
+            CockpitThemeSpec.DEFAULT_THEME_ID,
+            RuntimeThemeResolver.resolve(driverMode = DriverMode.STANDARD, banditModeEnabled = false).spec.id
+        )
+        assertEquals(CockpitThemeSpec.PIT_WALL_THEME_ID, RadarAppState.activeCockpitThemeId.value)
+
+        // Switching themes must NEVER mutate Garage VehicleProfiles
+        assertEquals(vehicleProfilesBefore, RadarAppState.vehicleProfiles.value)
+
+        // Clean up back to Default
+        repository.selectTheme(CockpitThemeSpec.DEFAULT_THEME_ID)
+        ThemePackImporter.themesRootDir(appContext).deleteRecursively()
+        Unit
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. Compose UI Dropdown Interaction While Imported .zip Theme Is Active
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `13 garage theme dropdown opens and switches themes while zip theme is active`() {
+        ThemePackImporter.themesRootDir(appContext).deleteRecursively()
+        val settingsStore = SettingsStore(appContext)
+        val repository = CockpitThemeRepository(appContext, settingsStore)
+
+        runBlocking {
+            settingsStore.switchDriverMode(DriverMode.STANDARD)
+            RadarAppState.updateBanditModeEnabled(false)
+            settingsStore.saveCockpitThemeState(CockpitThemeState())
+            val importA = repository.importThemeZipBytes(
+                buildTestThemeZipBytes(
+                    id = "driver.alpha_track",
+                    name = "Alpha Track",
+                    author = "TrackLab",
+                    accentHex = "#FF6B00",
+                    backgroundHex = "#10080C"
+                ),
+                "alpha_track.zip"
+            )
+            val importB = repository.importThemeZipBytes(
+                buildTestThemeZipBytes(
+                    id = "driver.bravo_night",
+                    name = "Bravo Night",
+                    author = "NightOps",
+                    accentHex = "#22C55E",
+                    backgroundHex = "#07130C"
+                ),
+                "bravo_night.zip"
+            )
+            assertTrue(importA is ThemeImportResult.Success)
+            assertTrue(importB is ThemeImportResult.Success)
+            repository.selectTheme("driver.alpha_track")
+        }
+
+        val viewModelStore = ViewModelStore()
+        val viewModel = ViewModelProvider(
+            viewModelStore,
+            ViewModelProvider.AndroidViewModelFactory.getInstance(appContext as Application)
+        )[RadarHudViewModel::class.java]
+
+        try {
+            composeRule.setContent {
+                RadarHudTheme {
+                    // Constrain to compact 360dp phone width to verify expanded header never crushes the trigger
+                    Box(
+                        modifier = Modifier
+                            .width(360.dp)
+                            .padding(16.dp)
+                    ) {
+                        GarageCockpitThemeSection(
+                            viewModel = viewModel,
+                            areSetupEditsLocked = false,
+                            onRequestPassengerUnlock = {}
+                        )
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Expanded card must show full-width clickable Theme trigger while custom .zip theme is active
+            composeRule.onNodeWithTag("garage_expanded_theme_card").assertIsDisplayed()
+            val triggerNode = composeRule.onNodeWithTag("appearance_theme_dropdown_trigger")
+            triggerNode.assertIsDisplayed()
+            val triggerBounds = triggerNode.getUnclippedBoundsInRoot()
+            assertTrue(
+                "Dropdown trigger width (${triggerBounds.width}) must stay full-width (>= 240.dp) on compact 360dp screen",
+                triggerBounds.width >= 240.dp
+            )
+            assertTrue(
+                "Dropdown trigger height (${triggerBounds.height}) must be >= 48.dp",
+                triggerBounds.height >= 48.dp
+            )
+            composeRule.onNodeWithTag("appearance_active_theme_header", useUnmergedTree = true)
+                .assertTextEquals("Theme: Alpha Track")
+
+            // Open dropdown in STANDARD mode: Default + custom themes A/B visible, Pit Wall hidden
+            triggerNode.performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("appearance_theme_dropdown_menu").assertIsDisplayed()
+            composeRule.onNodeWithTag("theme_option_default").assertIsDisplayed()
+            composeRule.onNodeWithTag("theme_option_driver.alpha_track").assertIsDisplayed()
+            composeRule.onNodeWithTag("theme_option_driver.bravo_night").assertIsDisplayed()
+            assertTrue(
+                "Pit Wall must remain hidden in STANDARD mode",
+                composeRule.onAllNodesWithTag("theme_option_pit_wall").fetchSemanticsNodes().isEmpty()
+            )
+
+            // Switch from custom theme A -> custom theme B
+            composeRule.onNodeWithTag("theme_option_driver.bravo_night").performClick()
+            composeRule.waitForIdle()
+            assertEquals("driver.bravo_night", RadarAppState.activeCockpitThemeId.value)
+            composeRule.onNodeWithTag("garage_expanded_theme_card").assertIsDisplayed()
+            composeRule.onNodeWithTag("appearance_active_theme_header", useUnmergedTree = true)
+                .assertTextEquals("Theme: Bravo Night")
+
+            // Re-open dropdown while custom theme B is active -> switch back to Default -> collapses to slim bar
+            composeRule.onNodeWithTag("appearance_theme_dropdown_trigger").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("theme_option_default").performClick()
+            composeRule.waitForIdle()
+            assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, RadarAppState.activeCockpitThemeId.value)
+            composeRule.onNodeWithTag("garage_collapsed_default_theme_bar").assertIsDisplayed()
+
+            // Switch to ENTHUSIAST mode -> Default, Pit Wall, and custom packs all selectable
+            runBlocking { settingsStore.switchDriverMode(DriverMode.ENTHUSIAST) }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("appearance_theme_dropdown_trigger").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("theme_option_default").assertIsDisplayed()
+            composeRule.onNodeWithTag("theme_option_pit_wall").assertIsDisplayed()
+            composeRule.onNodeWithTag("theme_option_driver.alpha_track").assertIsDisplayed()
+            composeRule.onNodeWithTag("theme_option_driver.bravo_night").assertIsDisplayed()
+
+            // Select Pit Wall -> re-open dropdown -> switch back to Default
+            composeRule.onNodeWithTag("theme_option_pit_wall").performClick()
+            composeRule.waitForIdle()
+            assertEquals(CockpitThemeSpec.PIT_WALL_THEME_ID, RadarAppState.activeCockpitThemeId.value)
+            composeRule.onNodeWithTag("garage_expanded_theme_card").assertIsDisplayed()
+            composeRule.onNodeWithTag("appearance_active_theme_header", useUnmergedTree = true)
+                .assertTextEquals("Theme: Pit Wall")
+
+            composeRule.onNodeWithTag("appearance_theme_dropdown_trigger").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("theme_option_default").performClick()
+            composeRule.waitForIdle()
+            assertEquals(CockpitThemeSpec.DEFAULT_THEME_ID, RadarAppState.activeCockpitThemeId.value)
+            composeRule.onNodeWithTag("garage_collapsed_default_theme_bar").assertIsDisplayed()
+        } finally {
+            viewModelStore.clear()
+            runBlocking { settingsStore.saveCockpitThemeState(CockpitThemeState()) }
+            ThemePackImporter.themesRootDir(appContext).deleteRecursively()
+        }
+    }
+
+    private fun buildTestThemeZipBytes(
+        id: String,
+        name: String,
+        author: String,
+        accentHex: String,
+        backgroundHex: String
+    ): ByteArray {
+        val manifestJson = """
+            {
+              "schemaVersion": 1,
+              "id": "$id",
+              "name": "$name",
+              "author": "$author",
+              "version": "1.0.0",
+              "ui": {
+                "backgroundColor": "$backgroundHex",
+                "cardSurfaceColor": "#1A2234",
+                "borderColor": "$accentHex",
+                "borderWidthDp": 1.5,
+                "cornerRadiusDp": 10,
+                "headerAccentColor": "$accentHex",
+                "routeColorPreset": "electric_cyan",
+                "headerFont": "space_grotesk",
+                "telemetryFont": "jetbrains_mono"
+              }
+            }
+        """.trimIndent()
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(ZipEntry(ThemePackImporter.THEME_MANIFEST_FILE))
+            zos.write(manifestJson.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        return baos.toByteArray()
     }
 }

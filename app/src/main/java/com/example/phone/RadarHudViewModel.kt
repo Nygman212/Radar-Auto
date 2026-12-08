@@ -196,6 +196,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val playCompliantAaLayoutEnabled: StateFlow<Boolean> = RadarAppState.playCompliantAaLayoutEnabled
 
     private val cockpitThemeRepository = com.example.theme.CockpitThemeRepository(application, settingsStore)
+    private val cockpitThemePersistenceQueue =
+        kotlinx.coroutines.channels.Channel<suspend () -> Unit>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED
+        )
 
     private val _themeImportDialogResult = MutableStateFlow<com.example.theme.ThemeImportResult?>(null)
     val themeImportDialogResult: StateFlow<com.example.theme.ThemeImportResult?> = _themeImportDialogResult.asStateFlow()
@@ -497,8 +501,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        val cockpitThemeVersionBeforeLoad = RadarAppState.currentCockpitThemeMutationVersion()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { cockpitThemeRepository.hydrate() }
+            runCatching {
+                cockpitThemeRepository.hydrate(expectedMutationVersion = cockpitThemeVersionBeforeLoad)
+            }
+            for (task in cockpitThemePersistenceQueue) {
+                runCatching { task() }
+            }
         }
         val pitWallVersionBeforeLoad = RadarAppState.currentPitWallMutationVersion()
         var isFirstPitWallEmission = true
@@ -1126,8 +1136,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.updateCockpitThemeState(
             RadarAppState.cockpitThemeState.value.copy(activeThemeId = themeId)
         )
-        viewModelScope.launch(Dispatchers.IO) {
-            cockpitThemeRepository.selectTheme(themeId)
+        val expectedVersion = RadarAppState.currentCockpitThemeMutationVersion()
+        cockpitThemePersistenceQueue.trySend {
+            cockpitThemeRepository.selectTheme(themeId, expectedMutationVersion = expectedVersion)
         }
     }
 
@@ -1139,8 +1150,13 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             nextSwatches[themeId] = swatchIndex.coerceIn(0, theme.vehicle.colorSwatches.lastIndex)
             RadarAppState.updateCockpitThemeState(current.copy(selectedSwatchIndices = nextSwatches))
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            cockpitThemeRepository.selectThemeSwatch(themeId, swatchIndex)
+        val expectedVersion = RadarAppState.currentCockpitThemeMutationVersion()
+        cockpitThemePersistenceQueue.trySend {
+            cockpitThemeRepository.selectThemeSwatch(
+                themeId = themeId,
+                swatchIndex = swatchIndex,
+                expectedMutationVersion = expectedVersion
+            )
         }
     }
 
@@ -1148,8 +1164,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.updateCockpitThemeState(
             RadarAppState.cockpitThemeState.value.copy(themeAudioCuesEnabled = enabled)
         )
-        viewModelScope.launch(Dispatchers.IO) {
-            cockpitThemeRepository.setThemeAudioCuesEnabled(enabled)
+        val expectedVersion = RadarAppState.currentCockpitThemeMutationVersion()
+        cockpitThemePersistenceQueue.trySend {
+            cockpitThemeRepository.setThemeAudioCuesEnabled(
+                enabled = enabled,
+                expectedMutationVersion = expectedVersion
+            )
         }
     }
 
@@ -1157,8 +1177,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.updateCockpitThemeState(
             RadarAppState.cockpitThemeState.value.copy(themeCarAvatarEnabled = enabled)
         )
-        viewModelScope.launch(Dispatchers.IO) {
-            cockpitThemeRepository.setThemeCarAvatarEnabled(enabled)
+        val expectedVersion = RadarAppState.currentCockpitThemeMutationVersion()
+        cockpitThemePersistenceQueue.trySend {
+            cockpitThemeRepository.setThemeCarAvatarEnabled(
+                enabled = enabled,
+                expectedMutationVersion = expectedVersion
+            )
         }
     }
 
@@ -1166,15 +1190,19 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         RadarAppState.updateCockpitThemeState(
             RadarAppState.cockpitThemeState.value.copy(themeVoicePromptsEnabled = enabled)
         )
-        viewModelScope.launch(Dispatchers.IO) {
-            cockpitThemeRepository.setThemeVoicePromptsEnabled(enabled)
+        val expectedVersion = RadarAppState.currentCockpitThemeMutationVersion()
+        cockpitThemePersistenceQueue.trySend {
+            cockpitThemeRepository.setThemeVoicePromptsEnabled(
+                enabled = enabled,
+                expectedMutationVersion = expectedVersion
+            )
         }
     }
 
     fun importCockpitThemeZip(uri: android.net.Uri) {
         if (_isImportingTheme.value) return
         _isImportingTheme.value = true
-        viewModelScope.launch(Dispatchers.IO) {
+        cockpitThemePersistenceQueue.trySend {
             val result = runCatching { cockpitThemeRepository.importThemeZip(uri) }
                 .getOrElse { err ->
                     com.example.theme.ThemeImportResult.Failure(
@@ -1196,7 +1224,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteCustomCockpitTheme(themeId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        cockpitThemePersistenceQueue.trySend {
             cockpitThemeRepository.deleteCustomTheme(themeId)
         }
     }

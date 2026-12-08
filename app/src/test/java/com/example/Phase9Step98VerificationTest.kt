@@ -526,15 +526,15 @@ class Phase9Step98VerificationTest {
     fun `v60_9_8_4 release stamp and dynamic About and Diagnostics formatting are preserved`() {
         val context: Context = ApplicationProvider.getApplicationContext()
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(61, BuildConfig.VERSION_CODE)
-        assertEquals("61.9.9.3", BuildConfig.VERSION_NAME)
+        assertEquals(62, BuildConfig.VERSION_CODE)
+        assertEquals("61.9.9.4", BuildConfig.VERSION_NAME)
 
         val snapshot = buildDiagnosticsSystemSnapshot(context)
         val report = snapshot.formatFullSystemSnapshotReport()
-        assertTrue(report.contains("Build / Version: v61.9.9.3 (Build 61)"))
+        assertTrue(report.contains("Build / Version: v61.9.9.4 (Build 62)"))
         assertTrue(report.contains("Package: com.aistudio.radarhud.v8k2m"))
         assertEquals(
-            "v61.9.9.3 (Build 61)",
+            "v61.9.9.4 (Build 62)",
             context.getString(R.string.about_version_format, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
         )
     }

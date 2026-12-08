@@ -7,6 +7,9 @@ import com.example.state.RadarAppState
 import com.example.state.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -223,21 +226,28 @@ class CockpitThemeRepository(
 
     /**
      * Loads persisted theme state from [SettingsStore], reconciles on-disk custom theme folders
-     * under `filesDir/themes/<id>/`, and hydrates [RadarAppState].
+     * under `filesDir/themes/<id>/`, and hydrates [RadarAppState] without overwriting newer
+     * in-memory user selections.
      */
-    suspend fun hydrate(): CockpitThemeState = withContext(Dispatchers.IO) {
-        val stored = settingsStore.getCockpitThemeState()
-        val reconciledCustom = stored.customThemes.filter { theme ->
-            val manifest = File(ThemePackImporter.themeDirectory(appContext, theme.id), ThemePackImporter.THEME_MANIFEST_FILE)
-            manifest.isFile
+    suspend fun hydrate(expectedMutationVersion: Long? = null): CockpitThemeState = withContext(Dispatchers.IO) {
+        val versionBeforeHydrate = expectedMutationVersion ?: RadarAppState.currentCockpitThemeMutationVersion()
+        persistenceMutex.withLock {
+            val stored = settingsStore.cockpitThemeStateFlow.first()
+            val reconciledCustom = stored.customThemes.filter { theme ->
+                val manifest = File(ThemePackImporter.themeDirectory(appContext, theme.id), ThemePackImporter.THEME_MANIFEST_FILE)
+                manifest.isFile
+            }
+            val reconciled = stored.copy(customThemes = reconciledCustom).normalized()
+            if (reconciled != stored) {
+                settingsStore.reconcileInstalledCustomThemes(
+                    validCustomThemeIds = reconciledCustom.map { it.id }.toSet(),
+                    expectedMutationVersion = versionBeforeHydrate
+                )
+            } else {
+                RadarAppState.hydrateCockpitThemeStateIfUnchanged(versionBeforeHydrate, reconciled)
+                reconciled
+            }
         }
-        val reconciled = stored.copy(customThemes = reconciledCustom).normalized()
-        if (reconciled != stored) {
-            settingsStore.saveCockpitThemeState(reconciled)
-        } else {
-            RadarAppState.updateCockpitThemeState(reconciled)
-        }
-        reconciled
     }
 
     /**
@@ -245,18 +255,20 @@ class CockpitThemeRepository(
      * Installs into the catalog without auto-activating so the Settings UI controls activation.
      */
     suspend fun importThemeZip(uri: Uri): ThemeImportResult = withContext(Dispatchers.IO) {
-        val currentState = settingsStore.getCockpitThemeState()
-        val existingIds = currentState.customThemes.map { it.id }.toSet()
-        val result = ThemePackImporter.importFromUri(
-            context = appContext,
-            uri = uri,
-            existingCustomThemeIds = existingIds
-        )
-        if (result is ThemeImportResult.Success) {
-            ThemeVehicleOverlayCompositor.evictTheme(result.theme.id)
-            settingsStore.upsertCustomThemeMetadata(result.theme)
+        persistenceMutex.withLock {
+            val currentState = settingsStore.cockpitThemeStateFlow.first()
+            val existingIds = currentState.customThemes.map { it.id }.toSet()
+            val result = ThemePackImporter.importFromUri(
+                context = appContext,
+                uri = uri,
+                existingCustomThemeIds = existingIds
+            )
+            if (result is ThemeImportResult.Success) {
+                ThemeVehicleOverlayCompositor.evictTheme(result.theme.id)
+                settingsStore.upsertCustomThemeMetadata(result.theme)
+            }
+            result
         }
-        result
     }
 
     /**
@@ -267,57 +279,79 @@ class CockpitThemeRepository(
         archiveBytes: ByteArray,
         displayName: String? = null
     ): ThemeImportResult = withContext(Dispatchers.IO) {
-        val currentState = settingsStore.getCockpitThemeState()
-        val existingIds = currentState.customThemes.map { it.id }.toSet()
-        val result = ThemePackImporter.importFromBytes(
-            context = appContext,
-            archiveBytes = archiveBytes,
-            displayName = displayName,
-            existingCustomThemeIds = existingIds
-        )
-        if (result is ThemeImportResult.Success) {
-            ThemeVehicleOverlayCompositor.evictTheme(result.theme.id)
-            settingsStore.upsertCustomThemeMetadata(result.theme)
+        persistenceMutex.withLock {
+            val currentState = settingsStore.cockpitThemeStateFlow.first()
+            val existingIds = currentState.customThemes.map { it.id }.toSet()
+            val result = ThemePackImporter.importFromBytes(
+                context = appContext,
+                archiveBytes = archiveBytes,
+                displayName = displayName,
+                existingCustomThemeIds = existingIds
+            )
+            if (result is ThemeImportResult.Success) {
+                ThemeVehicleOverlayCompositor.evictTheme(result.theme.id)
+                settingsStore.upsertCustomThemeMetadata(result.theme)
+            }
+            result
         }
-        result
     }
 
     /**
      * Selects [themeId] as the active ephemeral cockpit theme (falling back to Default if unavailable).
      */
-    suspend fun selectTheme(themeId: String): CockpitThemeState {
-        return settingsStore.saveActiveCockpitThemeId(themeId)
+    suspend fun selectTheme(
+        themeId: String,
+        expectedMutationVersion: Long? = null
+    ): CockpitThemeState = persistenceMutex.withLock {
+        settingsStore.saveActiveCockpitThemeId(themeId, expectedMutationVersion = expectedMutationVersion)
     }
 
     /**
      * Persists the selected color swatch index for [themeId].
      * No-op for locked-artwork themes whose `colorSwatches` list is empty.
      */
-    suspend fun selectThemeSwatch(themeId: String, swatchIndex: Int): CockpitThemeState {
-        return settingsStore.saveThemeSelectedSwatchIndex(themeId, swatchIndex)
+    suspend fun selectThemeSwatch(
+        themeId: String,
+        swatchIndex: Int,
+        expectedMutationVersion: Long? = null
+    ): CockpitThemeState = persistenceMutex.withLock {
+        settingsStore.saveThemeSelectedSwatchIndex(
+            themeId = themeId,
+            swatchIndex = swatchIndex,
+            expectedMutationVersion = expectedMutationVersion
+        )
     }
 
     /**
      * Toggles global Theme Audio Cues (preCue/postCue presets and custom `.wav`/`.ogg` clips) On/Off.
      */
-    suspend fun setThemeAudioCuesEnabled(enabled: Boolean): CockpitThemeState {
-        return settingsStore.saveThemeAudioCuesEnabled(enabled)
+    suspend fun setThemeAudioCuesEnabled(
+        enabled: Boolean,
+        expectedMutationVersion: Long? = null
+    ): CockpitThemeState = persistenceMutex.withLock {
+        settingsStore.saveThemeAudioCuesEnabled(enabled, expectedMutationVersion = expectedMutationVersion)
     }
 
     /**
      * Toggles global Theme Car Avatar On/Off (when Off, keeps the theme's HUD colors/audio while
      * rendering the user's own Garage car on the map).
      */
-    suspend fun setThemeCarAvatarEnabled(enabled: Boolean): CockpitThemeState {
-        return settingsStore.saveThemeCarAvatarEnabled(enabled)
+    suspend fun setThemeCarAvatarEnabled(
+        enabled: Boolean,
+        expectedMutationVersion: Long? = null
+    ): CockpitThemeState = persistenceMutex.withLock {
+        settingsStore.saveThemeCarAvatarEnabled(enabled, expectedMutationVersion = expectedMutationVersion)
     }
 
     /**
      * Toggles global Theme Voice Prompts On/Off (when Off, falls back to standard RadarHUD TTS
      * phrasing while still playing theme preCue/postCue sounds if Theme Audio Cues is On).
      */
-    suspend fun setThemeVoicePromptsEnabled(enabled: Boolean): CockpitThemeState {
-        return settingsStore.saveThemeVoicePromptsEnabled(enabled)
+    suspend fun setThemeVoicePromptsEnabled(
+        enabled: Boolean,
+        expectedMutationVersion: Long? = null
+    ): CockpitThemeState = persistenceMutex.withLock {
+        settingsStore.saveThemeVoicePromptsEnabled(enabled, expectedMutationVersion = expectedMutationVersion)
     }
 
     /**
@@ -326,22 +360,24 @@ class CockpitThemeRepository(
      * was active, safely falls back to [CockpitThemeSpec.DEFAULT_THEME_ID].
      */
     suspend fun deleteCustomTheme(themeId: String): CockpitThemeState = withContext(Dispatchers.IO) {
-        if (CockpitThemeSpec.builtInById(themeId) != null ||
-            !CockpitThemeSpec.isValidCustomThemeId(themeId)
-        ) {
-            return@withContext settingsStore.getCockpitThemeState()
-        }
+        persistenceMutex.withLock {
+            if (CockpitThemeSpec.builtInById(themeId) != null ||
+                !CockpitThemeSpec.isValidCustomThemeId(themeId)
+            ) {
+                return@withLock settingsStore.cockpitThemeStateFlow.first()
+            }
 
-        val themeDir = ThemePackImporter.themeDirectory(appContext, themeId)
-        val themesRoot = ThemePackImporter.themesRootDir(appContext)
-        val rootCanonical = runCatching { themesRoot.canonicalPath + File.separator }.getOrNull()
-        val targetCanonical = runCatching { themeDir.canonicalPath }.getOrNull()
-        if (rootCanonical != null && targetCanonical != null && targetCanonical.startsWith(rootCanonical)) {
-            themeDir.deleteRecursively()
-        }
+            val themeDir = ThemePackImporter.themeDirectory(appContext, themeId)
+            val themesRoot = ThemePackImporter.themesRootDir(appContext)
+            val rootCanonical = runCatching { themesRoot.canonicalPath + File.separator }.getOrNull()
+            val targetCanonical = runCatching { themeDir.canonicalPath }.getOrNull()
+            if (rootCanonical != null && targetCanonical != null && targetCanonical.startsWith(rootCanonical)) {
+                themeDir.deleteRecursively()
+            }
 
-        ThemeVehicleOverlayCompositor.evictTheme(themeId)
-        settingsStore.removeCustomThemeMetadata(themeId)
+            ThemeVehicleOverlayCompositor.evictTheme(themeId)
+            settingsStore.removeCustomThemeMetadata(themeId)
+        }
     }
 
     /**
@@ -359,5 +395,9 @@ class CockpitThemeRepository(
         val fileCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return null
         if (!fileCanonical.startsWith(rootCanonical)) return null
         return candidate.takeIf { it.isFile }
+    }
+
+    private companion object {
+        val persistenceMutex = Mutex()
     }
 }

@@ -1348,6 +1348,17 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.THEME_VOICE_PROMPTS_ENABLED] = normalized.themeVoicePromptsEnabled
     }
 
+    private fun applyCockpitThemeStateToAppState(
+        updated: com.example.theme.CockpitThemeState,
+        expectedMutationVersion: Long?
+    ) {
+        if (expectedMutationVersion != null) {
+            RadarAppState.hydrateCockpitThemeStateIfUnchanged(expectedMutationVersion, updated)
+        } else {
+            RadarAppState.updateCockpitThemeState(updated)
+        }
+    }
+
     suspend fun getCockpitThemeState(): com.example.theme.CockpitThemeState {
         val version = RadarAppState.currentCockpitThemeMutationVersion()
         return cockpitThemeStateFlow.first().also { state ->
@@ -1355,7 +1366,10 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun saveThemeAudioCuesEnabled(enabled: Boolean): com.example.theme.CockpitThemeState {
+    suspend fun saveThemeAudioCuesEnabled(
+        enabled: Boolean,
+        expectedMutationVersion: Long? = null
+    ): com.example.theme.CockpitThemeState {
         var updated = RadarAppState.cockpitThemeState.value
         context.radarSettingsDataStore.edit { prefs ->
             val current = parseCockpitThemeStateFromPreferences(prefs)
@@ -1363,11 +1377,14 @@ class SettingsStore(private val context: Context) {
             writeCockpitThemeStateToPreferences(prefs, next)
             updated = next
         }
-        RadarAppState.updateCockpitThemeState(updated)
+        applyCockpitThemeStateToAppState(updated, expectedMutationVersion)
         return updated
     }
 
-    suspend fun saveThemeCarAvatarEnabled(enabled: Boolean): com.example.theme.CockpitThemeState {
+    suspend fun saveThemeCarAvatarEnabled(
+        enabled: Boolean,
+        expectedMutationVersion: Long? = null
+    ): com.example.theme.CockpitThemeState {
         var updated = RadarAppState.cockpitThemeState.value
         context.radarSettingsDataStore.edit { prefs ->
             val current = parseCockpitThemeStateFromPreferences(prefs)
@@ -1375,11 +1392,14 @@ class SettingsStore(private val context: Context) {
             writeCockpitThemeStateToPreferences(prefs, next)
             updated = next
         }
-        RadarAppState.updateCockpitThemeState(updated)
+        applyCockpitThemeStateToAppState(updated, expectedMutationVersion)
         return updated
     }
 
-    suspend fun saveThemeVoicePromptsEnabled(enabled: Boolean): com.example.theme.CockpitThemeState {
+    suspend fun saveThemeVoicePromptsEnabled(
+        enabled: Boolean,
+        expectedMutationVersion: Long? = null
+    ): com.example.theme.CockpitThemeState {
         var updated = RadarAppState.cockpitThemeState.value
         context.radarSettingsDataStore.edit { prefs ->
             val current = parseCockpitThemeStateFromPreferences(prefs)
@@ -1387,36 +1407,67 @@ class SettingsStore(private val context: Context) {
             writeCockpitThemeStateToPreferences(prefs, next)
             updated = next
         }
-        RadarAppState.updateCockpitThemeState(updated)
+        applyCockpitThemeStateToAppState(updated, expectedMutationVersion)
         return updated
     }
 
     suspend fun saveCockpitThemeState(
-        state: com.example.theme.CockpitThemeState
+        state: com.example.theme.CockpitThemeState,
+        expectedMutationVersion: Long? = null
     ): com.example.theme.CockpitThemeState {
         val normalized = state.normalized()
         context.radarSettingsDataStore.edit { prefs ->
             writeCockpitThemeStateToPreferences(prefs, normalized)
         }
-        RadarAppState.updateCockpitThemeState(normalized)
+        applyCockpitThemeStateToAppState(normalized, expectedMutationVersion)
         return normalized
     }
 
-    suspend fun saveActiveCockpitThemeId(themeId: String): com.example.theme.CockpitThemeState {
+    suspend fun saveActiveCockpitThemeId(
+        themeId: String,
+        expectedMutationVersion: Long? = null
+    ): com.example.theme.CockpitThemeState {
+        var updated = RadarAppState.cockpitThemeState.value
+        var shouldReconcileAppState = true
+        context.radarSettingsDataStore.edit { prefs ->
+            val current = parseCockpitThemeStateFromPreferences(prefs)
+            val inMemoryHasTheme = RadarAppState.cockpitThemeState.value.themeById(themeId) != null
+            if (expectedMutationVersion != null && current.themeById(themeId) == null && inMemoryHasTheme) {
+                // Preserve in-memory custom catalog if it hasn't been written to DataStore yet.
+                shouldReconcileAppState = false
+                updated = RadarAppState.cockpitThemeState.value
+            } else {
+                val next = current.copy(activeThemeId = themeId).normalized()
+                writeCockpitThemeStateToPreferences(prefs, next)
+                updated = next
+            }
+        }
+        if (shouldReconcileAppState) {
+            applyCockpitThemeStateToAppState(updated, expectedMutationVersion)
+        }
+        return updated
+    }
+
+    suspend fun reconcileInstalledCustomThemes(
+        validCustomThemeIds: Set<String>,
+        expectedMutationVersion: Long? = null
+    ): com.example.theme.CockpitThemeState {
         var updated = RadarAppState.cockpitThemeState.value
         context.radarSettingsDataStore.edit { prefs ->
             val current = parseCockpitThemeStateFromPreferences(prefs)
-            val next = current.copy(activeThemeId = themeId).normalized()
+            val reconciledCustom = current.customThemes.filter { it.id in validCustomThemeIds }
+            val next = current.copy(customThemes = reconciledCustom).normalized()
             writeCockpitThemeStateToPreferences(prefs, next)
             updated = next
         }
-        RadarAppState.updateCockpitThemeState(updated)
+        applyCockpitThemeStateToAppState(updated, expectedMutationVersion)
         return updated
     }
 
     suspend fun saveThemeSelectedSwatchIndex(
         themeId: String,
-        swatchIndex: Int
+        swatchIndex: Int,
+        expectedMutationVersion: Long? = null
     ): com.example.theme.CockpitThemeState {
         var updated = RadarAppState.cockpitThemeState.value
         context.radarSettingsDataStore.edit { prefs ->
@@ -1433,7 +1484,7 @@ class SettingsStore(private val context: Context) {
             writeCockpitThemeStateToPreferences(prefs, next)
             updated = next
         }
-        RadarAppState.updateCockpitThemeState(updated)
+        applyCockpitThemeStateToAppState(updated, expectedMutationVersion)
         return updated
     }
 

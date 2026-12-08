@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -151,6 +152,16 @@ internal fun GarageCockpitThemeSection(
     val isPitWallActive = activeTheme.isBuiltIn && activeTheme.id == CockpitThemeSpec.PIT_WALL_THEME_ID
     val isCustomThemeActive = !activeTheme.isBuiltIn
 
+    // Guarantee dropdown never remains stuck across collapsed<->expanded, driver mode, Bandit, or >5 mph transitions.
+    LaunchedEffect(areSetupEditsLocked) {
+        if (areSetupEditsLocked) {
+            dropdownExpanded = false
+        }
+    }
+    LaunchedEffect(activeTheme.id, driverMode, banditModeEnabled) {
+        dropdownExpanded = false
+    }
+
     val onLaunchZipImport: () -> Unit = {
         if (areSetupEditsLocked) {
             onRequestPassengerUnlock()
@@ -241,7 +252,7 @@ internal fun GarageCockpitThemeSection(
                     if (areSetupEditsLocked) {
                         onRequestPassengerUnlock()
                     } else {
-                        dropdownExpanded = true
+                        dropdownExpanded = !dropdownExpanded
                     }
                 },
                 onDismissDropdown = { dropdownExpanded = false },
@@ -267,89 +278,126 @@ internal fun GarageCockpitThemeSection(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Expanded Card Header: Always-visible Active Theme dropdown trigger + (Custom only) Delete + Import action
+                    // Expanded Card Header Row 1: Full-width Active Theme dropdown trigger + anchored catalog menu
+                    // Dedicated full-width row guarantees Delete + Import buttons can NEVER crush the switcher on compact/folded panes.
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        val headerTitle = stringResource(R.string.theme_header_format, activeTheme.name)
+                        val dropdownCd = stringResource(R.string.theme_dropdown_cd)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.cardElevated.copy(alpha = 0.72f))
+                                .border(1.dp, colors.outline, RoundedCornerShape(12.dp))
+                                .clickable(role = Role.DropdownList) {
+                                    if (areSetupEditsLocked) {
+                                        onRequestPassengerUnlock()
+                                    } else {
+                                        dropdownExpanded = !dropdownExpanded
+                                    }
+                                }
+                                .semantics { contentDescription = dropdownCd }
+                                .testTag("appearance_theme_dropdown_trigger")
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Palette,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = headerTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("appearance_active_theme_header")
+                                    )
+                                    if (isCustomThemeActive) {
+                                        Text(
+                                            text = "${activeTheme.author} • v${activeTheme.version}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("garage_custom_theme_author_subtitle")
+                                        )
+                                    }
+                                }
+                            }
+                            Icon(
+                                imageVector = Icons.Default.ArrowDropDown,
+                                contentDescription = dropdownCd,
+                                tint = colors.accent,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .testTag("appearance_theme_dropdown_chevron")
+                            )
+                        }
+
+                        GarageThemeCatalogDropdownMenu(
+                            expanded = dropdownExpanded,
+                            themeState = themeState,
+                            driverMode = driverMode,
+                            activeTheme = activeTheme,
+                            banditModeEnabled = banditModeEnabled,
+                            onDismissRequest = { dropdownExpanded = false },
+                            onSelectTheme = { themeId ->
+                                dropdownExpanded = false
+                                viewModel.selectCockpitTheme(themeId)
+                            }
+                        )
+                    }
+
+                    // Expanded Card Header Row 2: Dedicated action buttons (Import + conditional Delete for custom packs)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("garage_expanded_theme_actions_row"),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(modifier = Modifier.weight(1f)) {
-                            val headerTitle = stringResource(R.string.theme_header_format, activeTheme.name)
-                            val dropdownCd = stringResource(R.string.theme_dropdown_cd)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(colors.cardElevated.copy(alpha = 0.72f))
-                                    .border(1.dp, colors.outline, RoundedCornerShape(12.dp))
-                                    .clickable(role = Role.DropdownList) {
-                                        if (areSetupEditsLocked) {
-                                            onRequestPassengerUnlock()
-                                        } else {
-                                            dropdownExpanded = true
-                                        }
-                                    }
-                                    .semantics { contentDescription = dropdownCd }
-                                    .testTag("appearance_theme_dropdown_trigger")
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Palette,
-                                        contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = headerTitle,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("appearance_active_theme_header")
-                                        )
-                                        if (isCustomThemeActive) {
-                                            Text(
-                                                text = "${activeTheme.author} • v${activeTheme.version}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.textSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.testTag("garage_custom_theme_author_subtitle")
-                                            )
-                                        }
-                                    }
-                                }
-                                Icon(
-                                    imageVector = Icons.Default.ArrowDropDown,
-                                    contentDescription = dropdownCd,
-                                    tint = colors.accent,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .testTag("appearance_theme_dropdown_chevron")
-                                )
-                            }
-
-                            GarageThemeCatalogDropdownMenu(
-                                expanded = dropdownExpanded,
-                                themeState = themeState,
-                                driverMode = driverMode,
-                                activeTheme = activeTheme,
-                                banditModeEnabled = banditModeEnabled,
-                                onDismissRequest = { dropdownExpanded = false },
-                                onSelectTheme = { themeId ->
-                                    dropdownExpanded = false
-                                    viewModel.selectCockpitTheme(themeId)
-                                }
+                        OutlinedButton(
+                            onClick = onLaunchZipImport,
+                            enabled = !isImporting,
+                            border = BorderStroke(1.dp, colors.outline),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("import_theme_zip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FileUpload,
+                                contentDescription = stringResource(R.string.theme_import_zip_cd),
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isImporting) {
+                                    stringResource(R.string.theme_importing_label)
+                                } else {
+                                    "Import (${themeState.customSlotCount}/${themeState.customSlotLimit})"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = MonoFontFamily,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("custom_themes_counter")
                             )
                         }
 
@@ -363,8 +411,9 @@ internal fun GarageCockpitThemeSection(
                                     }
                                 },
                                 border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.7f)),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 modifier = Modifier
+                                    .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag("delete_custom_theme_button")
                             ) {
@@ -374,46 +423,16 @@ internal fun GarageCockpitThemeSection(
                                     tint = colors.dangerAccent,
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = stringResource(R.string.theme_delete_button),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = colors.dangerAccent,
                                     maxLines = 1,
-                                    softWrap = false
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-
-                        OutlinedButton(
-                            onClick = onLaunchZipImport,
-                            enabled = !isImporting,
-                            border = BorderStroke(1.dp, colors.outline),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("import_theme_zip_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FileUpload,
-                                contentDescription = stringResource(R.string.theme_import_zip_cd),
-                                tint = colors.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (isImporting) {
-                                    stringResource(R.string.theme_importing_label)
-                                } else {
-                                    "Import (${themeState.customSlotCount}/${themeState.customSlotLimit})"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = MonoFontFamily,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.testTag("custom_themes_counter")
-                            )
                         }
                     }
 
@@ -1291,7 +1310,11 @@ private fun GarageCollapsedDefaultThemeBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(min = 140.dp)
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1400,6 +1423,7 @@ private fun GarageThemeCatalogDropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
         modifier = Modifier
+            .widthIn(min = 220.dp)
             .background(colors.cardElevated)
             .testTag("appearance_theme_dropdown_menu")
     ) {
