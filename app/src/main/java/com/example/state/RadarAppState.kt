@@ -541,6 +541,9 @@ object RadarAppState {
     private val _carHardwareSpeedMps = MutableStateFlow<Double?>(null)
     val carHardwareSpeedMps: StateFlow<Double?> = _carHardwareSpeedMps.asStateFlow()
 
+    private val _carHardwareSpeedSample = MutableStateFlow<CarHardwareSpeedSample?>(null)
+    val carHardwareSpeedSample: StateFlow<CarHardwareSpeedSample?> = _carHardwareSpeedSample.asStateFlow()
+
     private val _clusterHandedOffToExternalNav = MutableStateFlow(false)
     val clusterHandedOffToExternalNav: StateFlow<Boolean> = _clusterHandedOffToExternalNav.asStateFlow()
 
@@ -2672,7 +2675,10 @@ object RadarAppState {
         _deadReckoningPreviewPathLiveData.setOrPost(points)
     }
 
-    fun updateCarHardwareSpeedMps(speedMps: Double?) {
+    fun updateCarHardwareSpeedMps(
+        speedMps: Double?,
+        updatedAtMs: Long = System.currentTimeMillis()
+    ) {
         if (_isSimulationLoopActive.value ||
             com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
             com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
@@ -2681,6 +2687,9 @@ object RadarAppState {
         }
         val clean = speedMps?.takeIf { it.isFinite() && it >= 0.0 }
         _carHardwareSpeedMps.value = clean
+        _carHardwareSpeedSample.value = clean?.let {
+            CarHardwareSpeedSample(speedMps = it, updatedAtMs = updatedAtMs)
+        }
     }
 
     fun updateActiveSabreBannerQueue(queue: List<ThreatBanner>) {
@@ -3373,6 +3382,7 @@ object RadarAppState {
         _deadReckoningPreviewPath.value = emptyList()
         _deadReckoningPreviewPathLiveData.setOrPost(emptyList())
         _carHardwareSpeedMps.value = null
+        _carHardwareSpeedSample.value = null
         _clusterHandedOffToExternalNav.value = false
         _clusterHandedOffToExternalNavLiveData.setOrPost(false)
         _routeTunnelPointRanges.value = emptyList()

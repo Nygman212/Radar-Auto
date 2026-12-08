@@ -1,14 +1,14 @@
 # RadarHUD Universal Theme Engine Specification (Schema v1)
 
-RadarHUD supports shareable, ephemeral **`.zip` theme packs** that restyle the Enthusiast cockpit palette, card geometry, bundled typography, navigation route accent, telemetry gauges, top-down map vehicle artwork, and optional alert audio cues / TTS callout templates across both the Phone UI and Android Auto.
+RadarHUD supports shareable, ephemeral **`.zip` theme packs** that restyle the cockpit palette, card geometry, bundled typography, navigation route accent, telemetry gauges, top-down map vehicle artwork, and optional alert audio cues / TTS callout templates across both the Phone UI and Android Auto.
 
-> **Ephemeral Isolation Guarantee:** Importing, activating, switching, or deleting a theme pack **never** mutates your saved Garage `VehicleProfile` records or Performance tab avatars. Switching back to **Default** (or switching to **Standard** driver mode) immediately restores your saved Garage vehicle and stock HUD without deleting installed packs.
+> **Ephemeral Isolation Guarantee:** Importing, activating, switching, or deleting a theme pack **never** mutates your saved Garage `VehicleProfile` records or Performance tab avatars. Switching back to **Default** immediately restores your saved Garage vehicle and stock HUD without deleting installed packs.
 
 ---
 
 ## 1. Packaging & Security Rules
 
-Theme packs must be distributed and imported as standard **`.zip`** archives via **Settings → Appearance → Import Theme (.zip)** (available in **Enthusiast** mode).
+Theme packs must be distributed and imported as standard **`.zip`** archives via the top-of-Garage **`Theme: <Active> ▾ → Import`** bar (available in both **Standard** and **Enthusiast** modes; the built-in **Pit Wall** suite remains **Enthusiast-only**).
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -17,7 +17,7 @@ Theme packs must be distributed and imported as standard **`.zip`** archives via
 | **Payload size cap** | `<= 5 MB` total uncompressed payload (and `<= 6 MB` compressed archive, max `256` entries). |
 | **Path hygiene** | All referenced image and audio assets must use relative paths under `assets/...` (forward slashes only). Path traversal (`../`), leading `/` or `\`, drive prefixes, and UNIX symlinks (`S_IFLNK`) are rejected. |
 | **Mandatory visual gate** | Every pack must include **at least one** valid wired vehicle PNG in `assets/` **or** a `ui` block whose palette/geometry/typography materially differs from the built-in **Default** theme. |
-| **Install cap & sorting** | Up to **10** custom themes installed at once (`Custom Themes (X/10)`). Built-in themes (**Default**, **Pit Wall**) are pinned at the top of the Settings picker; installed custom themes sort **A–Z** by display name. |
+| **Install cap & sorting** | Up to **10** custom themes installed at once (`Import (X/10)`). Built-in themes (**Default**, plus **Pit Wall** in Enthusiast mode) are pinned above a divider in the Garage theme picker; installed custom themes sort **A–Z** by display name. |
 | **In-place updates** | Importing a `.zip` whose `id` matches an already-installed custom theme cleanly replaces it in place (even when at `10/10` slots) while preserving the user's selected swatch index if still valid. |
 
 ### Recommended Folder Tree
@@ -99,7 +99,6 @@ Omitted optional fields fall back to safe defaults; numeric and string values ou
 | Field | Type | Constraints | Default |
 | :--- | :--- | :--- | :--- |
 | `sessionCardTitle` | `String` | Max `10` chars (trimmed) | `"SESSION"` |
-| `diagnosticsQuips` | `List<String>` | Max `20` entries, `<= 80` chars each | `[]` |
 
 ### 3.4 `vehicle` — Top-Down PNG Layers, Lighting & Swatches
 
@@ -122,15 +121,27 @@ On import, RadarHUD inspects opaque pixel bounds across `layers.base` and all sa
 | `colorSwatches` | `List<Swatch>` | Up to `10` entries `{ "name", "hex", "asset"? }` | `[]` |
 
 #### Locked Artwork Rule vs. Paint Swatches
-- **Locked Artwork (`colorSwatches` omitted, `null`, or `[]`):** Settings **hides** the theme color picker completely and renders `layers.base` in its exact baked-in livery/colors with zero tinting.
+- **Locked Artwork (`colorSwatches` omitted, `null`, or `[]`):** Garage **hides** the theme color picker completely and renders `layers.base` in its exact baked-in livery/colors with zero tinting.
 - **Per-Swatch PNG (`colorSwatches[i].asset` provided):** Renders that specific normalized PNG untouched whenever the user selects that swatch dot.
 - **Tint Swatch (`colorSwatches[i].asset` omitted/`null`):** Multiplies `layers.base` by `colorSwatches[i].hex`.
+
+#### Live Dark-Asphalt Mini-Preview & Independent Theme Toggles (v61)
+Inside the top-of-Garage active theme card, packs with vehicle artwork display a **Live Dark-Asphalt Mini-Preview** stage with ephemeral preview-only chips (resetting automatically when switching themes or leaving Garage):
+- **Daytime DRL / Night Headlights:** Starts in Daytime DRL (`Headlights OFF`) and toggles live headlight beams using the pack's `headlightTemp` (`cool_led`, `warm_halogen`, or `french_yellow`).
+- **Test Alert Flash:** Pulses `layers.alertFlash` at `alertFlashHz` (`1.5–3.5 Hz`) strictly in the preview stage—even if the active Garage car's `Alert Perimeter Halo` is set to `Off`.
+- **Preview Open:** Shown conditionally only when the pack provides `layers.roofDown` or `layers.sunroofOpen`.
+- **Test Theme Audio:** Parked-only (`< 3 mph`) audition button for pre/post cues and sample TTS phrasing.
+
+Users also get three independent persisted theme toggles without editing any Garage profile:
+- **`Theme Car Avatar`:** Turn off to keep your saved Garage vehicle avatar on the map while keeping the custom theme's HUD palette, route accent, and audio active.
+- **`Theme Audio Cues`:** Enable or disable the theme's pre-alert and post-alert cues.
+- **`Theme Voice Prompts`:** Enable or disable the theme's custom TTS callout phrasing (falls back to standard RadarHUD voice when off).
 
 ---
 
 ## 4. `audio` — Pre/Post Cues & TTS Callout Templates
 
-Users have a single **Theme Audio Cues** On/Off toggle in Settings → Appearance; the specific cue sounds are defined by the theme pack.
+Users control cue playback with the **Theme Audio Cues** and **Theme Voice Prompts** toggles in the top-of-Garage Theme card; the specific cue sounds and templates are defined by the theme pack.
 
 | Field | Type | Constraints / Limits | Default |
 | :--- | :--- | :--- | :--- |
@@ -192,9 +203,10 @@ Supported placeholder tokens: `{band}`, `{direction}`, `{frequency}`, `{distance
 For driver safety and glanceability, the following elements are strictly locked and **cannot** be overridden by any theme pack:
 
 1. **Tactical Threat Colors:** Active **Ka / Laser** crimson red, **K / X** amber, **`RISK >= 70`** red badges, **`END TRIP`** red actions, and **emerald green** live detector connection status.
-2. **Audio Suppression & Ducking Gates:** Manual Mute, 60-second Instant Mute, GPS-Loss Garage Mute, Standalone Lockout Zones, low-speed quiet suppression, mute-under-speed-limit, and Android navigation audio focus ducking.
-3. **Phonetic `"K [pause] A"` Spacing:** Every spoken utterance containing `Ka` / `KA` / `K A` is automatically split with a `120 ms` silence break between `K` and `A` so TTS voices never mispronounce `Ka` as *"car"*.
-4. **Garage & Performance Isolation:** Saved Garage vehicles, scales, paint/stripe selections, and Performance tab avatars remain completely untouched by theme packs.
+2. **Audio Suppression & Ducking Gates:** Manual Mute, 30-second Instant Mute, GPS-Loss Garage Mute, Standalone Lockout Zones, low-speed quiet suppression, mute-under-speed-limit, and Android navigation audio focus ducking.
+3. **Per-Vehicle `Alert Perimeter Halo: Off` Flash Suppression:** When the active Garage vehicle sets **Alert Perimeter Halo** to **Off** under Reactive Effects, live map bogey/police alert flashes are suppressed across all themes—including custom `.zip` `layers.alertFlash` overlays—while the Garage **Test Alert Flash** preview chip remains available for inspection.
+4. **Phonetic `"K [pause] A"` Spacing:** Every spoken utterance containing `Ka` / `KA` / `K A` is automatically split with a `120 ms` silence break between `K` and `A` so TTS voices never mispronounce `Ka` as *"car"*.
+5. **Garage & Performance Isolation:** Saved Garage vehicles, scales, paint/stripe selections, and Performance tab avatars remain completely untouched by theme packs.
 
 ---
 
@@ -224,11 +236,7 @@ For driver safety and glanceability, the following elements are strictly locked 
     }
   },
   "labels": {
-    "sessionCardTitle": "NIGHT RUN",
-    "diagnosticsQuips": [
-      "Telemetry nominal. Clear road ahead.",
-      "Sensors green. Keep your eyes up."
-    ]
+    "sessionCardTitle": "NIGHT RUN"
   },
   "vehicle": {
     "ephemeralOverride": true,

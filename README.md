@@ -1,51 +1,46 @@
-# RadarHUD (v55.0)
+# RadarHUD (v61.9.9.3)
 
 Android companion and Android Auto radar/navigation HUD built with Kotlin, Jetpack Compose, and the Jetpack Car App Library. Built around a **Bring Your Own Key (BYOK)** model with zero hardcoded credentials or personal vehicle identifiers.
 
 ## Architecture
 
-- **Jetpack Compose Phone Companion**: Adaptive Material 3 companion interface offering `Enthusiast` and `Standard` siloed experience modes tailored to driver preference, featuring an `About` tab with an integrated user Help Guide.
-- **RadarForegroundService (`com.example.service.RadarForegroundService`)**: Continuous background telemetry service executing GPS/IMU sensor fusion, multi-detector BLE streaming, WzSabre IPC messaging, directional and omni auto-lockout evaluation, and high-frequency sensor buffer management.
-- **Android Auto Surface (`NavigationTemplate` HUD)**: Jetpack Car App Library `NavigationTemplate` integration providing a driver-focused heads-up display, live turn-by-turn guidance, threat radar gauge banners, single-slot telemetry monitoring, and instrument cluster projection.
-- **Room + DataStore Persistence**: Room SQLite database handling alert encounter histories, lockout records, and telemetry logs, alongside DataStore Preferences for vehicle profiles, garage settings, and user preferences.
-
-## BYOK Setup
-
-RadarHUD operates entirely with user-supplied credentials:
-
-1. **TomTom API Key (`.env`)**:
-   - Provide your own TomTom Maps API key for mapping, Orbis traffic feeds, search, and routing services.
-   - Configure in `.env` (or via AI Studio Secrets):
-     ```properties
-     TOMTOM_API_KEY=your_tomtom_api_key_here
-     ```
-   - Injected safely via the Secrets Gradle Plugin into `BuildConfig.TOMTOM_API_KEY`.
-
-2. **Local Firebase Credentials (`app/google-services.json`)**:
-   - Place your personal `app/google-services.json` in the `app/` module for Firebase AI Logic (`Firebase.ai`) threat analysis and App Check integrity verification.
-   - No cloud API keys or private secrets are bundled into the codebase or source repository.
+- **Jetpack Compose Phone Companion:** Adaptive Material 3 interface across `Cockpit`, `Map`, `Heatmap`, `Co-Pilot`, `Perf`, `Garage`, `Devices`, `Settings`, and `About`, with siloed `Enthusiast` and `Standard` experience modes.
+- **RadarForegroundService (`com.example.service.RadarForegroundService`):** Continuous foreground telemetry engine coordinating GPS/IMU sensor fusion, barometer-filtered elevation, multi-detector BLE streaming, WzSabre IPC, directional and omnidirectional auto-lockouts, and ring-buffered logging.
+- **Android Auto Surface (`NavigationTemplate` HUD):** Driver-focused heads-up display for Ford SYNC 3, SYNC 4A, and standard Android Auto head units with live turn guidance, radar threat banners, full-bleed telemetry pod, and 1 Hz instrument cluster projection.
+- **Room + DataStore Persistence:** Room SQLite database for radar encounter heatmaps and lockout rules, paired with DataStore Preferences for vehicle profiles, experience snapshots, and theme selections.
 
 ## Core Features
 
-- **Multi-Detector `RadarDetectorAdapter`**:
-  - Unified adapter supporting Uniden R4/R4w, R8/R8w, and R9/R9w radar detectors over BLE.
-  - Specialized Uniden R4/R4w omnidirectional radius lockouts, paired with directional arrow lockouts for R8/R9 series.
-  - Frequency integer MHz normalization across all hardware variants.
-  - Manufacturer-grade K-band Blind Spot Monitoring (BSM) filtering and 30-second floating Instant Mute control.
-- **WzSabre v2.3 Integration (`SABRE v1.2` IPC)**:
-  - Real-time ahead-on-my-road corridor filtering for law enforcement, traffic hazards, and speed enforcement cameras via `SABRE v1.2` broadcast IPC.
-- **Garage & 45-Day Guest Bluetooth Vehicle Profiles**:
-  - Auto-switching vehicle profiles keyed to whitelisted in-car Bluetooth HFP MAC addresses or Android Auto connection metadata.
-  - Permanent Garage vehicles alongside automatically pruned 45-day Guest profiles.
-  - Customizable top-down vehicle avatars with proportional map scaling and passenger safety edit restrictions.
-- **Dual-Unit Imperial/Metric Performance Benchmarks**:
-  - Simultaneous dual-unit capture recording Imperial (`0–30`, `0–60`, `0–100 mph`, `1/8 mi`, `1/4 mi`) and Metric (`0–50`, `0–100`, `0–160 km/h`, `200 m`, `400 m`, `500 m`) acceleration intervals within a single benchmark pass.
-  - Performance filtering by vehicle profile and session.
-- **Single-Slot G-Force & Altimeter Gauges**:
-  - Configurable companion HUD gauge featuring single-slot Altimeter and G-force readouts with `L / 1 / 2` trip bucket tracking, parked zero-level calibration, and peak-hold indicators.
-  - Ring-buffered 25 MB FIFO telemetry export supporting CSV and JSON formats via the Android Share Sheet and Storage Access Framework (SAF).
-  - High-resolution 24-hour GPX and GeoJSON trip session exports.
-- **Android Auto SYNC 3 & SYNC 4A Cluster Projection**:
-  - Continuous Full-Trip cluster projection optimized for Ford SYNC 3 (1 Hz full-trip updates) and SYNC 4A displays.
-  - Multi-tiered dead reckoning for tunnels, covered bridges, and parking garages.
-  - Automated EV battery preheat handoff triggering route-aware battery conditioning upon approaching high-speed charging waypoints.
+### Multi-Detector BLE (`RadarDetectorAdapter`) & WzSabre v2.3 (`SABRE v1.2` IPC)
+- **Unified Adapter Contract:** Supports Uniden **R4/R4w** (omnidirectional radius lockouts), **R8/R8w**, and **R9/R9w** (directional arrow lockouts) over BLE GATT with an extensible `RadarDetectorAdapter` interface.
+- **Signal Hygiene & Discovery:** Screen-off pocket BLE discovery, integer MHz frequency normalization, manufacturer-aware K-band BSM filtering (with 24.125 / 24.150 GHz police safeguards), stationary re-lock coalescing, GPS/directional auto-lockouts, and speed-based sensitivity modes.
+- **Alert Controls & Voice:** Floating 30-second Instant Mute, hands-free voice commands (`mute`, `unmute`, and `lockout` for K/X/MRCD with Ka/Laser lockout safety refusal), and ahead-on-my-road WzSabre corridor alerts (`SABRE v1.2` IPC) with auto-dismissal.
+- **Devices BLE Hex Console:** Live raw BLE hex packet inspection in `Devices` backed by a 5 MB / 3,000-frame FIFO cap with `.txt` export and clear actions.
+
+### Android Auto HUD (SYNC 3 & SYNC 4A)
+- **Guidance & Turn Stack:** Always-on Primary Turn Card paired with Light/Dark theme-aware `NEXT`/`THEN` cascading pills, Top HUD Text Scaling (`1.0x / 1.15x / 1.30x`), Smart Home/Work Startup Destination Chips, and Favorite **Entrance Pin** coordinate overrides for exact garage or ramp routing.
+- **Threat & Session Telemetry:** `SESSION` counter bar (`Ka`, `K`, `LSR`, `X`, `MRCD`, `W`), explicit `MUTED` radar badges, and a clean unified telemetry pod combining a barometer-filtered Altimeter with a Full-Bleed Telemetry Grid G-Meter featuring 4-way peak pips and directional edge glow.
+- **Mapping, Cluster & Headlights:** 7-day Satellite-cased breadcrumbs with multi-vertex live tail, 21-day TomTom tile caching, Continuous 1 Hz Full-Trip instrument cluster projection, reroute timeout and anti-detour guardrails, in-garage `CarHardware` wheel-speed dead-zone fallback, and solar + rain-activated headlights.
+
+### Garage 2.0 & Universal Theme Engine
+- **Garage & Guest Profiles:** Permanent `Garage` and 45-day auto-pruned `Guest` Bluetooth vehicle profiles with a pinned live car preview and multi-open collapsible editor sections (`Color & Finish`, `Stripes`, `Vehicle Model`, `Roof/Trim`, `Reactive Effects`, `Map Scale & Storage`), plus SAF JSON Garage backup/restore.
+- **Vehicle Customization & Reactive Effects:** 10 vehicle bodies, custom HSV/Hex paint with Gloss/Matte/Metallic finishes, panel-clipped racing stripes, weather-automated convertible/sunroof & cargo box, and Reactive Effects (`G-Force Brake Lights + CHMSL`, `Alert Perimeter Halo` acting as a cross-theme flash gate, and `Aero Slipstream Streaks`).
+- **Universal Theme Engine (`.zip`) & Pit Wall:** Import shareable SAF `.zip` Custom Theme Packs in both **Standard** and **Enthusiast** modes (see [`THEME_SPEC.md`](THEME_SPEC.md); `schemaVersion: 1`), alongside the Enthusiast-exclusive **Pit Wall Motorsport Suite** (5 race classes, 27 grid liveries, custom race numbers, and wet-track FIA rain light).
+
+### Experience Modes, Performance & Exports
+- **Experience Modes:** Siloed `Enthusiast` and `Standard` modes preserving independent preference snapshots.
+- **Performance Benchmarks:** Dual-unit Imperial & Metric capture (`0–30`, `0–60`, `0–100 mph`, `0–X–0` Accel-Brake, `1/8 mi`, `1/4 mi`, and Metric equivalents) with Global record-owner mini avatars and 2-second hold-to-reset.
+- **FIFO Storage & Exports:** 25 MB FIFO telemetry buffer with CSV/JSON export, 20 MB FIFO breadcrumb/export storage with on-demand clear, and 24-hour GPX 1.1 (`application/gpx+xml`) and GeoJSON trip exports.
+
+## BYOK Setup & Permissions
+
+1. **TomTom API Key (`.env` / AI Studio Secrets):**
+   ```properties
+   TOMTOM_API_KEY=your_tomtom_api_key_here
+   ```
+   Injected into `BuildConfig.TOMTOM_API_KEY` via the Secrets Gradle Plugin for maps, Orbis traffic, search, speed limits, and routing.
+2. **Firebase / Gemini Credentials (`app/google-services.json`):**
+   Place your own `app/google-services.json` in `app/` to enable Firebase AI Logic (`Firebase.ai`) Co-Pilot briefings, Q&A, and encounter tagging with App Check.
+3. **Permissions & System Settings:**
+   - Grant **Fine Location**, **Bluetooth Scan/Connect**, **Notifications**, and **Microphone** (for voice commands).
+   - Set **Android Settings > Apps > Battery > Unrestricted** for RadarHUD (and optional **WzSabre**, `app.sabre.wzsabre`) so background telemetry and IPC stay reliable.

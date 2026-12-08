@@ -16,17 +16,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.EditLocationAlt
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -54,17 +59,21 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.state.FavoriteDestination
+import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteEtaSummary
 import com.example.state.FavoriteSlotType
+import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RouteDestination
 import com.example.state.UnidenAlert
+import java.util.Locale
 import com.example.ui.theme.CockpitCardElevated
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
@@ -105,6 +114,7 @@ internal fun FavoriteSpeedDialsSection(
     onRemoveFavorite: (String) -> Unit,
     onRequestAssignSlot: (FavoriteSlotType) -> Unit,
     favoriteEtas: Map<String, FavoriteEtaSummary> = emptyMap(),
+    onEditEntrancePin: ((FavoriteDestination) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val homeFav = remember(favorites) { favorites.firstOrNull { it.slotType == FavoriteSlotType.HOME } }
@@ -170,6 +180,11 @@ internal fun FavoriteSpeedDialsSection(
                         onRequestAssignSlot(FavoriteSlotType.HOME)
                     }
                 },
+                onEditEntrancePin = if (homeFav != null && onEditEntrancePin != null) {
+                    { onEditEntrancePin(homeFav) }
+                } else {
+                    null
+                },
                 modifier = Modifier
                     .weight(1f)
                     .testTag("speed_dial_home")
@@ -194,6 +209,11 @@ internal fun FavoriteSpeedDialsSection(
                     } else {
                         onRequestAssignSlot(FavoriteSlotType.WORK)
                     }
+                },
+                onEditEntrancePin = if (workFav != null && onEditEntrancePin != null) {
+                    { onEditEntrancePin(workFav) }
+                } else {
+                    null
                 },
                 modifier = Modifier
                     .weight(1f)
@@ -234,12 +254,19 @@ internal fun FavoriteSpeedDialsSection(
                                 tint = RadarAmber,
                                 modifier = Modifier.size(16.dp)
                             )
-                            Text(
-                                text = fav.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = fav.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (fav.hasEntrancePin) {
+                                    EntrancePinActiveBadge(
+                                        modifier = Modifier.testTag("entrance_pin_active_badge_${fav.id}")
+                                    )
+                                }
+                            }
                             if (eta != null) {
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
@@ -255,6 +282,21 @@ internal fun FavoriteSpeedDialsSection(
                                         color = etaTint,
                                         maxLines = 1,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            if (onEditEntrancePin != null) {
+                                IconButton(
+                                    onClick = { onEditEntrancePin(fav) },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("edit_entrance_pin_${fav.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.EditLocationAlt,
+                                        contentDescription = "Edit Entrance Pin for ${fav.label}",
+                                        tint = if (fav.hasEntrancePin) ElectricCyan else TextSecondary,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
@@ -280,6 +322,40 @@ internal fun FavoriteSpeedDialsSection(
 }
 
 @Composable
+private fun EntrancePinActiveBadge(
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = ElectricCyan.copy(alpha = 0.15f),
+        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.PushPin,
+                contentDescription = null,
+                tint = ElectricCyan,
+                modifier = Modifier.size(10.dp)
+            )
+            Text(
+                text = "Entrance Pin Active",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ElectricCyan,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun SpeedDialSlotCard(
     slotLabel: String,
     icon: ImageVector,
@@ -288,6 +364,7 @@ private fun SpeedDialSlotCard(
     etaSummary: FavoriteEtaSummary? = null,
     onClick: () -> Unit,
     onEditOrClear: () -> Unit,
+    onEditEntrancePin: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -301,88 +378,287 @@ private fun SpeedDialSlotCard(
             .heightIn(min = 64.dp)
             .clickable(onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = accent.copy(alpha = if (favorite != null) 0.18f else 0.08f),
-                modifier = Modifier.size(36.dp)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, top = 10.dp, bottom = if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin)) 2.dp else 10.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = slotLabel,
-                        tint = if (favorite != null) accent else TextSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = accent.copy(alpha = if (favorite != null) 0.18f else 0.08f),
+                    modifier = Modifier.size(36.dp)
                 ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = slotLabel,
+                            tint = if (favorite != null) accent else TextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = slotLabel,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (etaSummary != null) {
+                            val etaColor = when {
+                                etaSummary.delayMinutes >= 5 -> LaserCrimson
+                                etaSummary.delayMinutes >= 1 -> RadarAmber
+                                else -> SignalEmerald
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = etaColor.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, etaColor.copy(alpha = 0.55f)),
+                                modifier = Modifier.testTag("speed_dial_eta_${slotLabel.lowercase()}")
+                            ) {
+                                Text(
+                                    text = etaSummary.formattedEtaLabel(),
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = etaColor,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        text = slotLabel,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
+                        text = favorite?.destination?.name ?: stringResource(R.string.favorite_tap_to_set),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (favorite != null) accent else TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (etaSummary != null) {
-                        val etaColor = when {
-                            etaSummary.delayMinutes >= 5 -> LaserCrimson
-                            etaSummary.delayMinutes >= 1 -> RadarAmber
-                            else -> SignalEmerald
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = etaColor.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, etaColor.copy(alpha = 0.55f)),
-                            modifier = Modifier.testTag("speed_dial_eta_${slotLabel.lowercase()}")
+                }
+                if (favorite != null) {
+                    IconButton(
+                        onClick = onEditOrClear,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("clear_${slotLabel.lowercase()}_favorite")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear $slotLabel",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+            if (favorite != null && (onEditEntrancePin != null || favorite.hasEntrancePin)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    if (favorite.hasEntrancePin) {
+                        EntrancePinActiveBadge(
+                            modifier = Modifier.testTag("entrance_pin_active_badge_${favorite.id}")
+                        )
+                    } else {
+                        Text(
+                            text = "Entrance Pin",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (onEditEntrancePin != null) {
+                        IconButton(
+                            onClick = onEditEntrancePin,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("edit_entrance_pin_${favorite.id}")
                         ) {
-                            Text(
-                                text = etaSummary.formattedEtaLabel(),
-                                fontFamily = MonoFontFamily,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = etaColor,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            Icon(
+                                imageVector = Icons.Default.EditLocationAlt,
+                                contentDescription = "Edit Entrance Pin for $slotLabel",
+                                tint = if (favorite.hasEntrancePin) ElectricCyan else TextSecondary,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
                 }
-                Text(
-                    text = favorite?.destination?.name ?: stringResource(R.string.favorite_tap_to_set),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (favorite != null) accent else TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (favorite != null) {
-                IconButton(
-                    onClick = onEditOrClear,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .testTag("clear_${slotLabel.lowercase()}_favorite")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Clear $slotLabel",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
             }
         }
     }
+}
+
+@Composable
+internal fun EntrancePinEditorDialog(
+    favorite: FavoriteDestination,
+    pinHereCoordinates: LatLngPoint?,
+    onDismiss: () -> Unit,
+    onSavePin: (Double, Double) -> Unit,
+    onClearPin: () -> Unit
+) {
+    var latInput by remember(favorite.id, favorite.entranceLat) {
+        mutableStateOf(
+            favorite.entranceLat?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+        )
+    }
+    var lonInput by remember(favorite.id, favorite.entranceLon) {
+        mutableStateOf(
+            favorite.entranceLon?.let { String.format(Locale.US, "%.6f", it) }.orEmpty()
+        )
+    }
+
+    val parsedLat = latInput.trim().toDoubleOrNull()
+    val parsedLon = lonInput.trim().toDoubleOrNull()
+    val isValid = FavoriteDestinationsStore.isValidEntrancePin(parsedLat, parsedLon)
+    val hasAnyInput = latInput.isNotBlank() || lonInput.isNotBlank()
+    val isLatError = latInput.isNotBlank() && (parsedLat == null || !parsedLat.isFinite() || parsedLat !in -90.0..90.0)
+    val isLonError = lonInput.isNotBlank() && (parsedLon == null || !parsedLon.isFinite() || parsedLon !in -180.0..180.0)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Entrance Pin • ${favorite.label}",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (favorite.hasEntrancePin) {
+                    EntrancePinActiveBadge(
+                        modifier = Modifier.testTag("entrance_pin_dialog_active_badge")
+                    )
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Route directly to exact driveway or garage entrance coordinates while keeping \"${favorite.label}\" as the display name.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        pinHereCoordinates?.let { pt ->
+                            latInput = String.format(Locale.US, "%.6f", pt.lat)
+                            lonInput = String.format(Locale.US, "%.6f", pt.lng)
+                        }
+                    },
+                    enabled = pinHereCoordinates != null,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("entrance_pin_here_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MyLocation,
+                        contentDescription = null,
+                        tint = if (pinHereCoordinates != null) ElectricCyan else TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (pinHereCoordinates != null) {
+                            "Pin Here (${String.format(Locale.US, "%.5f, %.5f", pinHereCoordinates.lat, pinHereCoordinates.lng)})"
+                        } else {
+                            "Pin Here (Waiting for GPS fix)"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedTextField(
+                    value = latInput,
+                    onValueChange = { latInput = it },
+                    label = { Text("Latitude (-90 to 90)") },
+                    placeholder = { Text("e.g. 37.334606") },
+                    singleLine = true,
+                    isError = isLatError,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("entrance_pin_lat_input")
+                )
+
+                OutlinedTextField(
+                    value = lonInput,
+                    onValueChange = { lonInput = it },
+                    label = { Text("Longitude (-180 to 180)") },
+                    placeholder = { Text("e.g. -122.009102") },
+                    singleLine = true,
+                    isError = isLonError,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("entrance_pin_lon_input")
+                )
+
+                if (hasAnyInput && !isValid) {
+                    Text(
+                        text = "Enter valid coordinates: Latitude -90..90, Longitude -180..180.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LaserCrimson,
+                        modifier = Modifier.testTag("entrance_pin_validation_error")
+                    )
+                }
+
+                if (favorite.hasEntrancePin) {
+                    TextButton(
+                        onClick = onClearPin,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("entrance_pin_clear_button")
+                    ) {
+                        Text(
+                            text = "Clear Pin (Revert to Address)",
+                            color = RadarAmber
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (parsedLat != null && parsedLon != null && isValid) {
+                        onSavePin(parsedLat, parsedLon)
+                    }
+                },
+                enabled = isValid,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("entrance_pin_save_button")
+            ) {
+                Text("Save Pin")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

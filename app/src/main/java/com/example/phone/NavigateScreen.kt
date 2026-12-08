@@ -47,8 +47,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.state.FavoriteDestination
 import com.example.state.FavoriteSlotType
 import com.example.state.MapStyleMode
+import com.example.state.RadarAppState
 import com.example.ui.theme.RadarTheme
 
 /**
@@ -86,6 +88,8 @@ fun NavigateScreen(
     val filteredSabreAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
     val rawSabreAlerts by viewModel.rawSabreAlerts.collectAsStateWithLifecycle()
     val isSimulationLoopActive by viewModel.isSimulationLoopActive.collectAsStateWithLifecycle()
+    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val mapSabreAlerts = remember(filteredSabreAlerts, rawSabreAlerts) {
         if (filteredSabreAlerts.isNotEmpty()) filteredSabreAlerts else rawSabreAlerts
     }
@@ -93,6 +97,9 @@ fun NavigateScreen(
     var showSearchSheet by remember { mutableStateOf(false) }
     var assignCandidate by remember { mutableStateOf<FavoriteCandidate?>(null) }
     var assignInitialSlot by remember { mutableStateOf(FavoriteSlotType.HOME) }
+    var editingPinFavorite by remember { mutableStateOf<FavoriteDestination?>(null) }
+    var pendingPinFavoriteAfterPassengerConfirm by remember { mutableStateOf<FavoriteDestination?>(null) }
+    var showPassengerConfirmForPin by remember { mutableStateOf(false) }
 
     val useDarkMap = when (settings.mapStyleMode) {
         MapStyleMode.DARK -> true
@@ -254,6 +261,16 @@ fun NavigateScreen(
                                 onRequestAssignSlot = { slot ->
                                     assignInitialSlot = slot
                                     assignCandidate = FavoriteCandidate.FromCurrentGps
+                                },
+                                onEditEntrancePin = { fav ->
+                                    val isMovingAboveLockSpeed =
+                                        currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
+                                    if (isMovingAboveLockSpeed && !passengerOverrideConfirmed) {
+                                        pendingPinFavoriteAfterPassengerConfirm = fav
+                                        showPassengerConfirmForPin = true
+                                    } else {
+                                        editingPinFavorite = fav
+                                    }
                                 }
                             )
                         }
@@ -310,6 +327,40 @@ fun NavigateScreen(
                         viewModel.saveCurrentLocationAsFavorite(slot, label)
                 }
                 assignCandidate = null
+            }
+        )
+    }
+
+    // 5) Passenger safeguard before editing Entrance Pin while moving > 5 mph
+    if (showPassengerConfirmForPin) {
+        GaragePassengerConfirmDialog(
+            onConfirmPassenger = {
+                viewModel.confirmPassengerOverride()
+                showPassengerConfirmForPin = false
+                editingPinFavorite = pendingPinFavoriteAfterPassengerConfirm
+                pendingPinFavoriteAfterPassengerConfirm = null
+            },
+            onDismiss = {
+                showPassengerConfirmForPin = false
+                pendingPinFavoriteAfterPassengerConfirm = null
+            }
+        )
+    }
+
+    // 6) Favorite Entrance Pin coordinate override editor
+    editingPinFavorite?.let { selectedFav ->
+        val latestFav = favorites.firstOrNull { it.id == selectedFav.id } ?: selectedFav
+        EntrancePinEditorDialog(
+            favorite = latestFav,
+            pinHereCoordinates = viewModel.resolvePinHereCoordinates(),
+            onDismiss = { editingPinFavorite = null },
+            onSavePin = { lat, lon ->
+                viewModel.updateFavoriteEntrancePin(latestFav.id, lat, lon)
+                editingPinFavorite = null
+            },
+            onClearPin = {
+                viewModel.updateFavoriteEntrancePin(latestFav.id, null, null)
+                editingPinFavorite = null
             }
         )
     }

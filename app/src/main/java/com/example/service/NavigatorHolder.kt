@@ -455,8 +455,35 @@ object NavigatorHolder {
         return null
     }
 
+    /**
+     * If [destination] matches a saved Favorite with an active Entrance Pin (`entranceLat != null &&
+     * entranceLon != null`), routes TomTom directly to `(entranceLat, entranceLon)` without
+     * re-geocoding the street address string while keeping the Favorite's clean display name.
+     */
+    internal fun resolveDestinationWithFavoriteEntrancePin(
+        destination: RouteDestination,
+        favorites: List<com.example.state.FavoriteDestination> = RadarAppState.favoriteDestinations.value
+    ): RouteDestination {
+        val matched = favorites.firstOrNull { fav ->
+            fav.hasEntrancePin && (
+                (fav.destination.placeId.isNotBlank() && fav.destination.placeId == destination.placeId) ||
+                    (fav.destination.name.equals(destination.name, ignoreCase = true) &&
+                        abs(fav.destination.lat - destination.lat) < 0.0005 &&
+                        abs(fav.destination.lng - destination.lng) < 0.0005)
+                )
+        } ?: return destination
+        val pinLat = matched.entranceLat ?: return destination
+        val pinLon = matched.entranceLon ?: return destination
+        if (abs(destination.lat - pinLat) < 1e-6 && abs(destination.lng - pinLon) < 1e-6) {
+            return destination
+        }
+        return destination.copy(lat = pinLat, lng = pinLon)
+    }
+
     fun startRoute(destination: RouteDestination, autoSimulate: Boolean = false) {
         if (isSimulationActive()) return
+        val effectiveDestination = resolveDestinationWithFavoriteEntrancePin(destination)
+        val usedEntrancePinOverride = effectiveDestination !== destination
         routeFetchJob?.cancel()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
@@ -485,10 +512,10 @@ object NavigatorHolder {
         }
 
         val initialOrigin = resolvedOriginInfo?.point
-            ?: LatLngPoint(destination.lat - 0.04, destination.lng - 0.04)
+            ?: LatLngPoint(effectiveDestination.lat - 0.04, effectiveDestination.lng - 0.04)
         val sanitizedHeading = if (usedFallbackOrigin) null else resolveSanitizedVehicleHeadingDeg(liveLoc)
 
-        val directPreview = buildDirectCorridorPreview(initialOrigin, destination)
+        val directPreview = buildDirectCorridorPreview(initialOrigin, effectiveDestination)
         applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
 
         if (!MapsConfig.hasConfiguredTomTomKey()) {
@@ -497,15 +524,21 @@ object NavigatorHolder {
             return
         }
 
-        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "TomTom routing to ${destination.name}...")
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "TomTom routing to ${effectiveDestination.name}...")
+        if (usedEntrancePinOverride) {
+            RadarAppState.appendLog(
+                "NAV",
+                "Favorite Entrance Pin active for ${effectiveDestination.name} — routing directly to (${String.format(java.util.Locale.US, "%.5f, %.5f", effectiveDestination.lat, effectiveDestination.lng)})"
+            )
+        }
         if (usedFallbackOrigin) {
             val detail = resolvedOriginInfo?.fallbackReason ?: "temporary origin"
             RadarAppState.appendLog(
                 "NAV",
-                "Dead-zone origin fallback ($detail) — dispatching TomTom route immediately & armed first-fix refresh -> ${destination.name}"
+                "Dead-zone origin fallback ($detail) — dispatching TomTom route immediately & armed first-fix refresh -> ${effectiveDestination.name}"
             )
         } else {
-            RadarAppState.appendLog("NAV", "Computing fastest TomTom Traffic route -> ${destination.name}")
+            RadarAppState.appendLog("NAV", "Computing fastest TomTom Traffic route -> ${effectiveDestination.name}")
         }
 
         isRecalculatingRoute = true
@@ -524,13 +557,13 @@ object NavigatorHolder {
                 }
                 val outcome = TomTomRoutingClient.fetchRoutesSuspend(
                     origin = resolvedOrigin,
-                    destination = destination,
+                    destination = effectiveDestination,
                     vehicleHeadingDeg = sanitizedHeading,
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
                 )
                 if (routeRequestSeq.get() != requestToken ||
-                    RadarAppState.activeDestination.value?.placeId != destination.placeId
+                    RadarAppState.activeDestination.value?.placeId != effectiveDestination.placeId
                 ) {
                     return@launch
                 }
@@ -547,7 +580,7 @@ object NavigatorHolder {
                     }
                     RadarAppState.updateNavSdkStatus(
                         NavSdkStatus.NAVIGATING,
-                        "Guiding to ${destination.name}$trafficSuffix$altSuffix"
+                        "Guiding to ${effectiveDestination.name}$trafficSuffix$altSuffix"
                     )
                     if (autoSimulate) {
                         enableAutoDriveSimulation()
@@ -560,12 +593,12 @@ object NavigatorHolder {
                         "TomTom offline — retrying on next fix"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
-                    RadarAppState.appendLog("NAV", "$statusMsg -> ${destination.name}", isWarning = true)
+                    RadarAppState.appendLog("NAV", "$statusMsg -> ${effectiveDestination.name}", isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
                     isRecalculatingRoute = false
-                    clearRecalculatingUiFlags(destination.placeId)
+                    clearRecalculatingUiFlags(effectiveDestination.placeId)
                 }
             }
         }

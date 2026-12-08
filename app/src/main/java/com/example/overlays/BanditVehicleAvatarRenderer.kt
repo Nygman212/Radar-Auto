@@ -31,6 +31,7 @@ data class BanditAvatarRenderState(
         const val FLASH_PHASE_OFF: Int = 0
         const val FLASH_PHASE_LEFT: Int = 1
         const val FLASH_PHASE_RIGHT: Int = 2
+        const val PREVIEW_FLASH_HALF_CYCLE_MS: Long = 200L
 
         /**
          * Returns true when live ambient weather from [com.example.service.AmbientWeatherRepository]
@@ -64,13 +65,22 @@ data class BanditAvatarRenderState(
             weather: AmbientWeatherSnapshot?,
             hasLiveBogeyOrPoliceAlert: Boolean,
             rawPhaseTick: Int = 0,
-            alertFlashesAllowed: Boolean = true
+            alertFlashesAllowed: Boolean = true,
+            tTopsOpenOverride: Boolean? = null,
+            ignoreCarAvatarToggle: Boolean = false,
+            forceAlertFlashesAllowed: Boolean = false
         ): BanditAvatarRenderState {
-            if (!banditModeEnabled || !banditCarAvatarEnabled) {
+            if (!banditModeEnabled || (!banditCarAvatarEnabled && !ignoreCarAvatarToggle)) {
                 return INACTIVE
             }
-            val tTopsOpen = isBanditTTopWeatherFavorable(weather)
-            val flashPhase = if (banditAlertFlashesEnabled && alertFlashesAllowed && hasLiveBogeyOrPoliceAlert) {
+            val tTopsOpen = tTopsOpenOverride ?: isBanditTTopWeatherFavorable(weather)
+            val effectiveAlertFlashesAllowed = alertFlashesAllowed || forceAlertFlashesAllowed
+            val effectiveAlertFlashesEnabled = banditAlertFlashesEnabled || forceAlertFlashesAllowed
+            val flashPhase = if (
+                effectiveAlertFlashesEnabled &&
+                effectiveAlertFlashesAllowed &&
+                hasLiveBogeyOrPoliceAlert
+            ) {
                 val normalizedTick = ((rawPhaseTick % MysteryAnimationFrame.PHASE_STEP_COUNT) +
                     MysteryAnimationFrame.PHASE_STEP_COUNT) % MysteryAnimationFrame.PHASE_STEP_COUNT
                 if (normalizedTick % 2 == 0) FLASH_PHASE_LEFT else FLASH_PHASE_RIGHT
@@ -308,12 +318,16 @@ internal object BanditVehicleAvatarRenderer {
         size: Int,
         headlightsOn: Boolean,
         banditState: BanditAvatarRenderState,
-        isDeadReckoning: Boolean
+        isDeadReckoning: Boolean,
+        tTopsOpenOverride: Boolean? = null,
+        alertFlashPhaseOverride: Int? = null
     ) = synchronized(renderLock) {
         ensureShadersForSize(size, w, h, cx)
 
-        val leftStrobeOn = banditState.alertFlashPhase == BanditAvatarRenderState.FLASH_PHASE_LEFT
-        val rightStrobeOn = banditState.alertFlashPhase == BanditAvatarRenderState.FLASH_PHASE_RIGHT
+        val effectiveFlashPhase = alertFlashPhaseOverride ?: banditState.alertFlashPhase
+        val effectiveTTopsOpen = tTopsOpenOverride ?: banditState.tTopsOpen
+        val leftStrobeOn = effectiveFlashPhase == BanditAvatarRenderState.FLASH_PHASE_LEFT
+        val rightStrobeOn = effectiveFlashPhase == BanditAvatarRenderState.FLASH_PHASE_RIGHT
 
         // 1. Forward headlight projection beams (Night mode warm/white cones + alternating bogey high-beam strobes)
         if (headlightsOn || leftStrobeOn || rightStrobeOn) {
@@ -361,14 +375,14 @@ internal object BanditVehicleAvatarRenderer {
         // 7. Spread-winged gold/amber rising phoenix hood graphic + center black raised shaker hood scoop
         drawRisingPhoenixAndShakerHood(canvas, w, h, cx, size)
 
-        // 8. Front windshield, T-Top roof bay (Open > 56°F & dry vs. Closed smoked glass) & center T-bar spine
+        // 8. Front windshield, T-Top roof bay (Open > 56°F & dry = Open, or preview override vs. Closed smoked glass) & center T-bar spine
         drawCabinTTopsAndGlass(
             canvas = canvas,
             w = w,
             h = h,
             cx = cx,
             size = size,
-            tTopsOpen = banditState.tTopsOpen
+            tTopsOpen = effectiveTTopsOpen
         )
 
         // 9. Rear fastback decklid, gold-trimmed ducktail spoiler & crisp red taillight bar

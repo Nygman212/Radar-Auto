@@ -44,6 +44,16 @@ class FavoriteDestinationsStore(private val context: Context) {
             )
         }
 
+        fun isValidEntrancePin(lat: Double?, lon: Double?): Boolean {
+            return lat != null &&
+                lon != null &&
+                lat.isFinite() &&
+                lon.isFinite() &&
+                lat in -90.0..90.0 &&
+                lon in -180.0..180.0 &&
+                (lat != 0.0 || lon != 0.0)
+        }
+
         fun serialize(list: List<FavoriteDestination>): String {
             val arr = JSONArray()
             sortFavorites(list).forEach { fav ->
@@ -58,6 +68,10 @@ class FavoriteDestinationsStore(private val context: Context) {
                         put("address", fav.destination.address)
                         put("lat", fav.destination.lat)
                         put("lng", fav.destination.lng)
+                        if (fav.hasEntrancePin) {
+                            put("entranceLat", fav.entranceLat)
+                            put("entranceLon", fav.entranceLon)
+                        }
                     }
                 )
             }
@@ -90,6 +104,17 @@ class FavoriteDestinationsStore(private val context: Context) {
                                 FavoriteSlotType.CUSTOM -> UUID.randomUUID().toString()
                             }
                         }
+                        val rawEntranceLat = if (obj.has("entranceLat") && !obj.isNull("entranceLat")) {
+                            obj.optDouble("entranceLat", Double.NaN)
+                        } else {
+                            null
+                        }
+                        val rawEntranceLon = if (obj.has("entranceLon") && !obj.isNull("entranceLon")) {
+                            obj.optDouble("entranceLon", Double.NaN)
+                        } else {
+                            null
+                        }
+                        val validPin = isValidEntrancePin(rawEntranceLat, rawEntranceLon)
                         add(
                             FavoriteDestination(
                                 id = id,
@@ -102,7 +127,9 @@ class FavoriteDestinationsStore(private val context: Context) {
                                     lat = obj.optDouble("lat", 0.0),
                                     lng = obj.optDouble("lng", 0.0)
                                 ),
-                                updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
+                                updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
+                                entranceLat = if (validPin) rawEntranceLat else null,
+                                entranceLon = if (validPin) rawEntranceLon else null
                             )
                         )
                     }
@@ -121,7 +148,9 @@ class FavoriteDestinationsStore(private val context: Context) {
         slotType: FavoriteSlotType,
         label: String,
         destination: RouteDestination,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        entranceLat: Double? = null,
+        entranceLon: Double? = null
     ): List<FavoriteDestination> {
         var result: List<FavoriteDestination> = emptyList()
         context.favoriteDestinationsDataStore.edit { prefs ->
@@ -131,6 +160,7 @@ class FavoriteDestinationsStore(private val context: Context) {
                 FavoriteSlotType.WORK -> label.trim().ifBlank { "Work" }
                 FavoriteSlotType.CUSTOM -> label.trim().ifBlank { destination.name }
             }
+            val validPin = isValidEntrancePin(entranceLat, entranceLon)
             val entry = FavoriteDestination(
                 id = when (slotType) {
                     FavoriteSlotType.HOME -> HOME_ID
@@ -140,7 +170,9 @@ class FavoriteDestinationsStore(private val context: Context) {
                 slotType = slotType,
                 label = resolvedLabel,
                 destination = destination,
-                updatedAtMs = nowMs
+                updatedAtMs = nowMs,
+                entranceLat = if (validPin) entranceLat else null,
+                entranceLon = if (validPin) entranceLon else null
             )
 
             val filtered = when (slotType) {
@@ -165,6 +197,38 @@ class FavoriteDestinationsStore(private val context: Context) {
                 listOf(entry) + pinned + customs
             }
             result = sortFavorites(combined)
+            prefs[Keys.FAVORITES_JSON] = serialize(result)
+            RadarAppState.updateFavoriteDestinations(result)
+        }
+        return result
+    }
+
+    /**
+     * Updates or clears (`entranceLat = null`, `entranceLon = null`) the Entrance Pin coordinate
+     * override for the saved Favorite identified by [id] without modifying its street address.
+     */
+    suspend fun updateEntrancePin(
+        id: String,
+        entranceLat: Double?,
+        entranceLon: Double?,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<FavoriteDestination> {
+        var result: List<FavoriteDestination> = emptyList()
+        val validPin = isValidEntrancePin(entranceLat, entranceLon)
+        context.favoriteDestinationsDataStore.edit { prefs ->
+            val current = deserialize(prefs[Keys.FAVORITES_JSON])
+            val updated = current.map { fav ->
+                if (fav.id == id) {
+                    fav.copy(
+                        updatedAtMs = nowMs,
+                        entranceLat = if (validPin) entranceLat else null,
+                        entranceLon = if (validPin) entranceLon else null
+                    )
+                } else {
+                    fav
+                }
+            }
+            result = sortFavorites(updated)
             prefs[Keys.FAVORITES_JSON] = serialize(result)
             RadarAppState.updateFavoriteDestinations(result)
         }

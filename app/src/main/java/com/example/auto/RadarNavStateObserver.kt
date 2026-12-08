@@ -60,10 +60,12 @@ internal class RadarNavStateObserver(
         ) {
             return@OnCarDataAvailableListener
         }
-        val rawMps = speed.rawSpeedMetersPerSecond.value?.toDouble()
-            ?: speed.displaySpeedMetersPerSecond.value?.toDouble()
-        if (rawMps != null && rawMps.isFinite() && rawMps >= 0.0) {
-            RadarAppState.updateCarHardwareSpeedMps(rawMps)
+        // Prefer head-unit displaySpeedMetersPerSecond (matches cluster/dash readout), falling back to rawSpeedMetersPerSecond.
+        val vehicleSpeedMps = speed.displaySpeedMetersPerSecond.value?.toDouble()
+            ?: speed.rawSpeedMetersPerSecond.value?.toDouble()
+        if (vehicleSpeedMps != null && vehicleSpeedMps.isFinite() && vehicleSpeedMps >= 0.0) {
+            val nowMs = System.currentTimeMillis()
+            RadarAppState.updateCarHardwareSpeedMps(vehicleSpeedMps, updatedAtMs = nowMs)
             if (RadarAppState.playCompliantAaLayoutEnabled.value) {
                 screen.hudBinder.syncAutoTelemetrySlotLayout()
                 screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
@@ -858,15 +860,16 @@ internal class RadarNavStateObserver(
 
     internal fun registerCarHardwareSpeedListener() {
         if (carSpeedListenerRegistered) return
-        runCatching {
+        try {
             val hardwareManager = screen.carContext.getCarService(CarHardwareManager::class.java)
             val mainExecutor = ContextCompat.getMainExecutor(screen.carContext)
             hardwareManager.carInfo.addSpeedListener(
                 mainExecutor,
                 carHardwareSpeedListener
             )
+            carSpeedListenerRegistered = true
             if (screen.carContext.carAppApiLevel >= 3) {
-                runCatching {
+                try {
                     hardwareManager.carInfo.fetchModel(mainExecutor) { model ->
                         val make = model.manufacturer.value
                         val modelName = model.name.value
@@ -877,18 +880,45 @@ internal class RadarNavStateObserver(
                             year = year
                         )
                     }
+                } catch (e: SecurityException) {
+                    RadarAppState.appendLog("AUTO-SPEED", "Car model info unavailable (permission): ${e.message}")
+                } catch (e: IllegalStateException) {
+                    RadarAppState.appendLog("AUTO-SPEED", "Car model info unavailable (state): ${e.message}")
+                } catch (e: UnsupportedOperationException) {
+                    RadarAppState.appendLog("AUTO-SPEED", "Car model info unsupported on head unit")
+                } catch (_: Throwable) {
+                    // Best-effort vehicle model lookup only
                 }
             }
-            carSpeedListenerRegistered = true
+        } catch (e: SecurityException) {
+            carSpeedListenerRegistered = false
+            RadarAppState.appendLog("AUTO-SPEED", "CAR_SPEED denied by head unit; wheel-speed fallback disabled")
+        } catch (e: IllegalStateException) {
+            carSpeedListenerRegistered = false
+            RadarAppState.appendLog("AUTO-SPEED", "CarHardwareManager unavailable in current state: ${e.message}")
+        } catch (e: UnsupportedOperationException) {
+            carSpeedListenerRegistered = false
+            RadarAppState.appendLog("AUTO-SPEED", "CarHardware speed telemetry unsupported on head unit")
+        } catch (t: Throwable) {
+            carSpeedListenerRegistered = false
+            RadarAppState.appendLog("AUTO-SPEED", "CarHardware speed listener skipped: ${t.javaClass.simpleName}")
         }
     }
 
     internal fun unregisterCarHardwareSpeedListener() {
         if (!carSpeedListenerRegistered) return
         carSpeedListenerRegistered = false
-        runCatching {
+        try {
             val hardwareManager = screen.carContext.getCarService(CarHardwareManager::class.java)
             hardwareManager.carInfo.removeSpeedListener(carHardwareSpeedListener)
+        } catch (_: SecurityException) {
+            // Defensive no-op on tear-down
+        } catch (_: IllegalStateException) {
+            // Defensive no-op when CarContext is already destroyed
+        } catch (_: UnsupportedOperationException) {
+            // Defensive no-op on unsupported head units
+        } catch (_: Throwable) {
+            // Defensive no-op
         }
         RadarAppState.updateCarHardwareSpeedMps(null)
         RadarAppState.updateCarHardwareModelInfo(make = null, model = null, year = null)

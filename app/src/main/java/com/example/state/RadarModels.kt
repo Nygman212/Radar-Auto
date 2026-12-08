@@ -151,8 +151,34 @@ data class FavoriteDestination(
     val slotType: FavoriteSlotType,
     val label: String,
     val destination: RouteDestination,
-    val updatedAtMs: Long = System.currentTimeMillis()
-)
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val entranceLat: Double? = null,
+    val entranceLon: Double? = null
+) {
+    val hasEntrancePin: Boolean
+        get() = entranceLat != null &&
+            entranceLon != null &&
+            entranceLat.isFinite() &&
+            entranceLon.isFinite() &&
+            entranceLat in -90.0..90.0 &&
+            entranceLon in -180.0..180.0 &&
+            (entranceLat != 0.0 || entranceLon != 0.0)
+
+    /**
+     * Returns the effective [RouteDestination] for TomTom routing: routes directly to
+     * `(entranceLat, entranceLon)` when an Entrance Pin is set while preserving the clean
+     * Favorite display name.
+     */
+    fun toRoutingDestination(): RouteDestination {
+        val pinLat = entranceLat
+        val pinLon = entranceLon
+        return if (hasEntrancePin && pinLat != null && pinLon != null) {
+            destination.copy(lat = pinLat, lng = pinLon)
+        } else {
+            destination
+        }
+    }
+}
 
 enum class PoiCategory(
     val label: String,
@@ -2353,9 +2379,18 @@ data class PerformanceSummaryState(
     }
 }
 
+data class CarHardwareSpeedSample(
+    val speedMps: Double,
+    val updatedAtMs: Long = System.currentTimeMillis()
+) {
+    val speedMph: Double get() = speedMps * 2.23693629
+    val speedKmh: Double get() = speedMps * 3.6
+}
+
 enum class TelemetrySpeedSource(val label: String, val shortBadge: String) {
     UNIDEN_R8("Uniden R8 Primary", "R8"),
     TOMTOM_GPS("TomTom / GPS Fallback", "GPS"),
+    CAR_HARDWARE("Android Auto Wheel Speed", "CAR"),
     NONE("No Source", "--")
 }
 
@@ -2370,7 +2405,9 @@ data class SpeedSourceSnapshot(
     val speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
     val r8SpeedMph: Double? = null,
     val r8SpeedLimitMph: Int? = null,
-    val r8UpdatedAtMs: Long = 0L
+    val r8UpdatedAtMs: Long = 0L,
+    val carHardwareSpeedMph: Double? = null,
+    val carHardwareUpdatedAtMs: Long = 0L
 ) {
     fun formatSourceCaption(): String {
         return when (speedSource) {
@@ -2382,6 +2419,11 @@ data class SpeedSourceSnapshot(
                 SpeedLimitSource.UNIDEN_R8 -> "Source: GPS + R8"
                 SpeedLimitSource.TOMTOM -> "Source: GPS + TomTom"
                 SpeedLimitSource.NONE -> "Source: GPS"
+            }
+            TelemetrySpeedSource.CAR_HARDWARE -> when (speedLimitSource) {
+                SpeedLimitSource.UNIDEN_R8 -> "Source: Car Sensors + R8"
+                SpeedLimitSource.TOMTOM -> "Source: Car Sensors + TomTom"
+                SpeedLimitSource.NONE -> "Source: Car Sensors"
             }
             TelemetrySpeedSource.NONE -> when (speedLimitSource) {
                 SpeedLimitSource.UNIDEN_R8 -> "Source: Uniden R8"

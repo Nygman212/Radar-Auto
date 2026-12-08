@@ -160,7 +160,14 @@ internal class NavigationSearchDelegate(
 
     fun selectFavoriteDestination(favorite: FavoriteDestination) {
         if (RadarAppState.isSimulationLoopActive.value) return
-        sendDestinationToNavService(favorite.destination)
+        val effectiveDest = favorite.toRoutingDestination()
+        if (favorite.hasEntrancePin) {
+            RadarAppState.appendLog(
+                "FAVORITES",
+                "Routing ${favorite.label} via Entrance Pin (${String.format(java.util.Locale.US, "%.5f, %.5f", effectiveDest.lat, effectiveDest.lng)})"
+            )
+        }
+        sendDestinationToNavService(effectiveDest)
     }
 
     fun saveFavoriteDestination(
@@ -238,6 +245,52 @@ internal class NavigationSearchDelegate(
         )
         saveFavoriteDestination(slotType = slotType, label = label, destination = dest)
         return true
+    }
+
+    fun updateFavoriteEntrancePin(
+        id: String,
+        entranceLat: Double?,
+        entranceLon: Double?
+    ) {
+        scope.launch {
+            val updated = favoriteDestinationsStore.updateEntrancePin(
+                id = id,
+                entranceLat = entranceLat,
+                entranceLon = entranceLon
+            )
+            val target = updated.firstOrNull { it.id == id }
+            if (target != null) {
+                if (target.hasEntrancePin) {
+                    RadarAppState.appendLog(
+                        "FAVORITES",
+                        "Set Entrance Pin for ${target.label}: ${String.format(java.util.Locale.US, "%.5f, %.5f", target.entranceLat, target.entranceLon)}"
+                    )
+                } else {
+                    RadarAppState.appendLog("FAVORITES", "Cleared Entrance Pin for ${target.label}")
+                }
+            }
+            refreshFavoriteEtas(force = true)
+        }
+    }
+
+    fun resolvePinHereCoordinates(): LatLngPoint? {
+        val live = RadarAppState.currentLocation.value
+        if (live != null &&
+            live.latitude.isFinite() &&
+            live.longitude.isFinite() &&
+            live.latitude in -90.0..90.0 &&
+            live.longitude in -180.0..180.0 &&
+            (live.latitude != 0.0 || live.longitude != 0.0)
+        ) {
+            return LatLngPoint(live.latitude, live.longitude)
+        }
+        val settings = RadarAppState.settings.value
+        val persistedLat = settings.lastValidGpsLat
+        val persistedLng = settings.lastValidGpsLng
+        if (FavoriteDestinationsStore.isValidEntrancePin(persistedLat, persistedLng)) {
+            return LatLngPoint(persistedLat!!, persistedLng!!)
+        }
+        return null
     }
 
     fun removeFavoriteDestination(id: String) {

@@ -1627,6 +1627,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         navSearchDelegate.savePredictionAsFavorite(item, slotType, customLabel)
     fun saveCurrentLocationAsFavorite(slotType: FavoriteSlotType, customLabel: String = ""): Boolean =
         navSearchDelegate.saveCurrentLocationAsFavorite(slotType, customLabel)
+    fun updateFavoriteEntrancePin(id: String, entranceLat: Double?, entranceLon: Double?) =
+        navSearchDelegate.updateFavoriteEntrancePin(id, entranceLat, entranceLon)
+    fun resolvePinHereCoordinates(): com.example.state.LatLngPoint? =
+        navSearchDelegate.resolvePinHereCoordinates()
     fun removeFavoriteDestination(id: String) = navSearchDelegate.removeFavoriteDestination(id)
     fun stopNavigation() {
         if (RadarAppState.isSimulationLoopActive.value) return

@@ -667,12 +667,35 @@ class RadarForegroundService : Service() {
             }
         }
         serviceScope.launch {
-            RadarAppState.carHardwareSpeedMps.collect { speedMps ->
+            RadarAppState.carHardwareSpeedSample.collect { sample ->
                 if (isSimulationIsolationActive()) return@collect
-                if (speedMps != null && speedMps.isFinite() && speedMps >= 0.0) {
+                if (sample == null) {
+                    speedSourceArbitrator.clearCarHardwareSpeed()
+                    return@collect
+                }
+                val speedMps = sample.speedMps
+                if (speedMps.isFinite() && speedMps >= 0.0) {
+                    val sampleTs = sample.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
                     val nowMs = System.currentTimeMillis()
-                    deadReckoningEngine.onCarHardwareSpeed(speedMps, nowMs)
-                    val hwSpeedMph = speedMps * 2.23693629
+                    deadReckoningEngine.onCarHardwareSpeed(speedMps, sampleTs)
+                    speedSourceArbitrator.onCarHardwareSpeedMps(speedMps, sampleTs)
+                    val currentLoc = RadarAppState.currentLocation.value
+                    val currentAccuracy = currentLoc?.takeIf { it.hasAccuracy() }?.accuracy
+                    val isGpsLost = RadarAppState.gpsLossMuteState.value.isGpsLost
+                    val r8ConnectedNow = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+                    val resolved = speedSourceArbitrator.resolve(
+                        r8Connected = r8ConnectedNow,
+                        nowMs = nowMs,
+                        supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps,
+                        gpsAccuracyMeters = currentAccuracy,
+                        isGpsLost = isGpsLost
+                    )
+                    RadarAppState.updateResolvedSpeedAndLimit(
+                        speedMph = resolved.speedMph,
+                        speedLimitMph = resolved.speedLimitMph,
+                        snapshot = resolved.snapshot
+                    )
+                    val hwSpeedMph = sample.speedMph
                     if (hwSpeedMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
                         locationController.wakeFromExternalSpeed(
                             speedMph = hwSpeedMph,
@@ -1149,17 +1172,31 @@ class RadarForegroundService : Service() {
         val drState = deadReckoningEngine.onLiveGnssFix(enrichedLocation, nowMs)
         RadarAppState.updateDeadReckoningState(drState)
         if (isDegradedFix) {
-            // Even while holding marker steady during a > 35m fix, allow external speed signals
-            // (car hardware or R8 GPS >= 2.0 mph) to wake GPS polling out of 4s stationary cadence.
+            // Even while holding marker steady during a > 35m fix, keep HUD speed live from
+            // CarHardware wheel speed (or R8 GPS) and allow external speed signals >= 2.0 mph
+            // to wake GPS polling out of 4s stationary cadence.
+            val accuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else null
+            val isGpsLostNow = RadarAppState.gpsLossMuteState.value.isGpsLost
+            speedSourceArbitrator.onGpsCondition(
+                accuracyMeters = accuracyMeters,
+                isGpsLost = isGpsLostNow
+            )
             val carHwMph = RadarAppState.carHardwareSpeedMps.value
                 ?.takeIf { it.isFinite() && it >= 0.0 }
-                ?.times(2.23693629)
+                ?.times(SpeedSourceArbitrator.MPS_TO_MPH)
                 ?: 0.0
             val r8ConnectedNow = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
             val arbitratedNow = speedSourceArbitrator.resolve(
                 r8Connected = r8ConnectedNow,
                 nowMs = nowMs,
-                supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
+                supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps,
+                gpsAccuracyMeters = accuracyMeters,
+                isGpsLost = isGpsLostNow
+            )
+            RadarAppState.updateResolvedSpeedAndLimit(
+                speedMph = arbitratedNow.speedMph,
+                speedLimitMph = arbitratedNow.speedLimitMph,
+                snapshot = arbitratedNow.snapshot
             )
             val externalWakeMph = maxOf(carHwMph, arbitratedNow.speedMph)
             if (externalWakeMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
@@ -1219,20 +1256,28 @@ class RadarForegroundService : Service() {
         RadarAppState.enforceMuteExpirations(nowMs)
         val settings = RadarAppState.settings.value
         val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-        val gpsSpeedMph = if (enrichedLocation.hasSpeed()) {
-            enrichedLocation.speed * 2.23693629
+        val fixAccuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else null
+        val isGpsLostNow = RadarAppState.gpsLossMuteState.value.isGpsLost
+        if (enrichedLocation.hasSpeed()) {
+            speedSourceArbitrator.onGpsSpeed(
+                speedMph = enrichedLocation.speed * SpeedSourceArbitrator.MPS_TO_MPH,
+                nowMs = nowMs,
+                accuracyMeters = fixAccuracyMeters,
+                isGpsLost = isGpsLostNow
+            )
         } else {
-            RadarAppState.carHardwareSpeedMps.value
-                ?.takeIf { it.isFinite() && it >= 0.0 }
-                ?.times(2.23693629)
-                ?: RadarAppState.currentSpeedMph.value
+            speedSourceArbitrator.onGpsCondition(
+                accuracyMeters = fixAccuracyMeters,
+                isGpsLost = isGpsLostNow
+            )
         }
-        speedSourceArbitrator.onGpsSpeed(gpsSpeedMph)
         val supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
         val resolvedSpeedTelemetry = speedSourceArbitrator.resolve(
             r8Connected = r8Connected,
             nowMs = nowMs,
-            supportsDetectorGps = supportsDetectorGps
+            supportsDetectorGps = supportsDetectorGps,
+            gpsAccuracyMeters = fixAccuracyMeters,
+            isGpsLost = isGpsLostNow
         )
         RadarAppState.updateResolvedSpeedAndLimit(
             speedMph = resolvedSpeedTelemetry.speedMph,
