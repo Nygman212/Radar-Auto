@@ -545,4 +545,8 @@
     <string name="diagnostics_bandit_preview_state_ttops_open">T-Tops Off</string>
     <string name="diagnostics_bandit_preview_state_ttops_closed">T-Tops On</string>
     <string name="diagnostics_bandit_preview_state_flash">Flash 2.5 Hz</string>
+    <string name="x_band_threshold_title">X-Band Alert Threshold</string>
+    <string name="x_band_threshold_readout_range">Alert ≥ %1$d/8 bars (Mutes 1–%2$d)</string>
+    <string name="x_band_threshold_readout_single">Alert ≥ %1$d/8 bars (Mutes 1)</string>
+    <string name="x_band_threshold_caption">Suppresses weak X-band alerts, audio, session counts, and GPX logs below this bar level. Never affects Ka, Laser, or MRCD.</string>
 </resources>

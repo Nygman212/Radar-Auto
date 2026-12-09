@@ -359,10 +359,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
 
         laneGuidanceStripView = LaneGuidanceStripView(context).apply {
             visibility = View.GONE
+            setPadding(0, dp(2.5f), 0, 0)
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(26f)
+                dp(28f)
             ).apply {
+                topMargin = dp(2.5f)
                 bottomMargin = dp(4f)
             }
         }
@@ -540,6 +542,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
+            setPadding(dp(7f), dp(2f), dp(7f), dp(2f))
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -784,7 +787,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             basePreview
         }
-        val normalizedCurrentRoad = AddressDisplayFormatter.normalizeTriStateRoadName(
+        val normalizedCurrentRoad = AddressDisplayFormatter.stripHouseNumber(
             navState.currentRoad.ifBlank {
                 fallbackCurrentRoadName?.takeIf { it.isNotBlank() }
                     ?: activeStepPreview.roadName.ifBlank { activeStepPreview.instruction }
@@ -817,8 +820,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     ) {
         setFreeDriveLayoutVisible(true)
 
-        val normalizedStreet = deduplicateRoadDisplay(streetName)
-            .ifBlank { "Free Drive" }
+        val normalizedStreet = deduplicateRoadDisplay(
+            AddressDisplayFormatter.stripHouseNumber(streetName)
+        ).ifBlank { "Free Drive" }
         if (freeDriveStreetView.text != normalizedStreet) {
             freeDriveStreetView.text = normalizedStreet
         }
@@ -991,7 +995,9 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             if (etaDividerView.visibility != View.GONE) etaDividerView.visibility = View.GONE
         }
 
-        val normalizedCurrentRoad = deduplicateRoadDisplay(currentRoadName)
+        val normalizedCurrentRoad = deduplicateRoadDisplay(
+            AddressDisplayFormatter.stripHouseNumber(currentRoadName)
+        )
         val roadForNowTraveling = normalizedCurrentRoad.takeIf { it.isNotBlank() }
             ?: nextRoad.takeIf { it.isNotBlank() }
         val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(
@@ -1131,7 +1137,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             val laneSlotW = ((if (count >= 4) 15.5f else 18f) * density).roundToInt()
             val padH = ((if (count >= 4) 4f else 6f) * density).roundToInt()
             val desiredW = count * laneSlotW + padH * 2
-            val desiredH = (26f * density).roundToInt()
+            val desiredH = (28f * density).roundToInt()
             setMeasuredDimension(
                 resolveSize(desiredW, widthMeasureSpec),
                 resolveSize(desiredH, heightMeasureSpec)

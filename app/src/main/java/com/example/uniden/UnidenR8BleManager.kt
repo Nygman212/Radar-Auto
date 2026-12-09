@@ -20,6 +20,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.state.DetectorSessionMode
@@ -107,6 +108,10 @@ class UnidenR8BleManager(
         private const val RECONNECT_MAX_DELAY_MS = 30_000L
         private const val TX_SAFETY_TIMEOUT_MS = 220L
         private const val CCCD_SAFETY_TIMEOUT_MS = 1_500L
+        private const val RSSI_POLL_INTERVAL_MS = 20_000L
+        private const val RSSI_LOG_INTERVAL_MS = 30_000L
+        private const val RSSI_DROP_LOG_DELTA_DBM = 8
+        private const val RSSI_WEAK_THRESHOLD_DBM = -85
         internal const val MAX_COLD_START_DISCOVERY_RETRIES = 3
         private val COLD_START_RETRY_DELAYS_MS = longArrayOf(8_000L, 12_000L, 15_000L)
 
@@ -240,6 +245,26 @@ class UnidenR8BleManager(
             RadarAppState.updatePairedDevices(mapped)
             return mapped
         }
+
+        internal fun describeGattStatus(status: Int): String = when (status) {
+            BluetoothGatt.GATT_SUCCESS -> "GATT_SUCCESS"
+            8 -> "GATT_CONN_TIMEOUT"
+            19 -> "GATT_CONN_TERMINATE_PEER_USER"
+            22 -> "GATT_CONN_TERMINATE_LOCAL_HOST"
+            34 -> "GATT_CONN_LMP_TIMEOUT"
+            62 -> "GATT_CONN_FAIL_ESTABLISH"
+            133 -> "GATT_ERROR_133"
+            257 -> "GATT_FAILURE"
+            else -> "GATT_STATUS_$status"
+        }
+
+        internal fun describeProfileState(newState: Int): String = when (newState) {
+            BluetoothProfile.STATE_DISCONNECTED -> "DISCONNECTED"
+            BluetoothProfile.STATE_CONNECTING -> "CONNECTING"
+            BluetoothProfile.STATE_CONNECTED -> "CONNECTED"
+            BluetoothProfile.STATE_DISCONNECTING -> "DISCONNECTING"
+            else -> "STATE_$newState"
+        }
     }
 
     private data class PendingTxCommand(
@@ -272,6 +297,24 @@ class UnidenR8BleManager(
     @Volatile
     private var wasDetectorConnectedThisSession = false
     private var packetCounter = 0L
+    @Volatile
+    private var lastRssiDbm: Int? = null
+    @Volatile
+    private var lastRssiPollAtMs: Long = 0L
+    @Volatile
+    private var lastRssiLoggedAtMs: Long = 0L
+    @Volatile
+    private var lastDisconnectReason: String = "none"
+
+    init {
+        BlePacketLogger.init(context)
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        return runCatching {
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+        }.getOrDefault(true)
+    }
 
     private val discoveredDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val scannedEntries = ConcurrentHashMap<String, ScannedBleDevice>()
@@ -311,6 +354,13 @@ class UnidenR8BleManager(
         },
         onConnectRequested = {
             val preferred = RadarAppState.settings.value.preferredR8Address
+            val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "RECONNECT_ATTEMPT",
+                detail = "source=watchdog_adapter, attempt=$reconnectAttempt, backoffDelayMs=0, isInteractive=${isScreenInteractive()}, rssi=$rssiStr, target=${preferred.ifBlank { targetDevice?.address ?: "scan" }}",
+                characteristicLabel = "RECON",
+                flushImmediately = true
+            )
             autoConnectPreferredOrR8(preferred, scanIfUnpaired = true)
         },
         onDisconnectRequested = {
@@ -327,6 +377,19 @@ class UnidenR8BleManager(
         },
         onR8AltitudeTelemetry = { altMeters ->
             onR8AltitudeTelemetry(altMeters)
+        },
+        onWatchdogStale = { msSinceRaw, msSinceParsed ->
+            val parsedLabel = if (msSinceParsed >= 0L) "${msSinceParsed}ms" else "never"
+            val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
+            lastDisconnectReason = "watchdog_stale"
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "WATCHDOG_STALE_TRIGGERED",
+                detail = "sinceLastRawNotify=${msSinceRaw}ms, sinceLastParsedFrame=$parsedLabel, rssi=$rssiStr, isInteractive=${isScreenInteractive()}, packetCounter=$packetCounter",
+                characteristicLabel = "WDOG",
+                flushImmediately = true
+            )
+            runCatching { gatt?.readRemoteRssi() }
+            BlePacketLogger.flushToDiskNow()
         }
     ).also { adapter ->
         adapter.onBogeyFrame(bogeyFrameListener)
@@ -914,6 +977,17 @@ class UnidenR8BleManager(
 
     @SuppressLint("MissingPermission")
     fun disconnect(clearAdapterListenersOnTeardown: Boolean = false) {
+        val reason = if (clearAdapterListenersOnTeardown) "service_teardown" else "manual_disconnect"
+        lastDisconnectReason = reason
+        val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
+        if (gatt != null || wasDetectorConnectedThisSession) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "BLE_DISCONNECT",
+                detail = "reason=$reason, wasConnected=$wasDetectorConnectedThisSession, rssi=$rssiStr, isInteractive=${isScreenInteractive()}, target=${targetDevice?.address ?: "--"}",
+                characteristicLabel = "DISC",
+                flushImmediately = true
+            )
+        }
         manualDisconnect = true
         isPassiveSessionDiscovery = false
         sessionDiscoveryDeadlineJob?.cancel()
@@ -937,6 +1011,7 @@ class UnidenR8BleManager(
         RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
         RadarAppState.appendLog("R8 BLE", "Disconnected from radar detector")
+        BlePacketLogger.flushToDiskNow()
     }
 
     @SuppressLint("MissingPermission")
@@ -1253,11 +1328,25 @@ class UnidenR8BleManager(
             return
         }
         val delayMs = computeReconnectDelayMs(reconnectAttempt)
+        val attemptNumber = reconnectAttempt + 1
         reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(4)
+        val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
+        BlePacketLogger.logDiagnosticEvent(
+            eventType = "RECONNECT_SCHEDULED",
+            detail = "attempt=$attemptNumber, backoffDelayMs=$delayMs, isInteractive=${isScreenInteractive()}, rssi=$rssiStr, target=${device.address}",
+            characteristicLabel = "RECON",
+            flushImmediately = true
+        )
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(delayMs)
             if (!manualDisconnect && wasDetectorConnectedThisSession && bluetoothAdapter?.isEnabled == true) {
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "RECONNECT_ATTEMPT",
+                    detail = "attempt=$attemptNumber, backoffDelayMs=$delayMs, isInteractive=${isScreenInteractive()}, target=${device.address}",
+                    characteristicLabel = "RECON",
+                    flushImmediately = true
+                )
                 connectDeviceInternal(device, resetBackoff = false)
             }
         }
@@ -1291,12 +1380,31 @@ class UnidenR8BleManager(
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             val name = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Radar Detector"
+            val address = g.device?.address ?: "--"
+            val statusName = describeGattStatus(status)
+            val stateName = describeProfileState(newState)
+            val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
+            val interactive = isScreenInteractive()
+            val disconnectReason = when {
+                newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS -> "connected"
+                manualDisconnect -> "manual_disconnect"
+                status == 8 -> "link_supervision_timeout"
+                status == 19 -> "remote_peer_terminated"
+                status == 22 -> "local_host_terminated"
+                status == 133 -> "android_gatt_error_133"
+                lastDisconnectReason == "watchdog_stale" -> "watchdog_stale"
+                !wasDetectorConnectedThisSession -> "connect_attempt_failed"
+                else -> "unexpected_gatt_drop"
+            }
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "GATT_CONN_STATE",
+                detail = "onConnectionStateChange(status=$status[$statusName], newState=$newState[$stateName]) device=$name($address), reason=$disconnectReason, rssi=$rssiStr, isInteractive=$interactive, manual=$manualDisconnect, wasConnected=$wasDetectorConnectedThisSession",
+                characteristicLabel = if (newState == BluetoothProfile.STATE_CONNECTED) "CONN" else "DISC",
+                flushImmediately = newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS
+            )
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 reconnectAttempt = 0
-                BlePacketLogger.logEvent(
-                    summary = "GATT connected to $name — discovering services",
-                    characteristicLabel = "CONN"
-                )
+                lastDisconnectReason = "none"
                 RadarAppState.appendLog("R8 BLE", "GATT connected to $name, discovering services")
                 runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                 g.discoverServices()
@@ -1321,11 +1429,8 @@ class UnidenR8BleManager(
                     unexpected = wasDetectorConnectedThisSession && !manualDisconnect
                 )
                 onAlertReceived(null)
-                BlePacketLogger.logEvent(
-                    summary = "GATT disconnected (status=$status, manual=$manualDisconnect, wasConnected=$wasDetectorConnectedThisSession)",
-                    characteristicLabel = "DISC"
-                )
                 handleUnexpectedDisconnectPolicy(status)
+                BlePacketLogger.flushToDiskNow()
             }
         }
 
@@ -1567,7 +1672,29 @@ class UnidenR8BleManager(
 
         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                val nowMs = System.currentTimeMillis()
+                val prevRssi = lastRssiDbm
+                lastRssiDbm = rssi
+                lastRssiPollAtMs = nowMs
                 RadarAppState.updateTelemetryRssi(rssi)
+                val suddenDrop = prevRssi != null && (prevRssi - rssi) >= RSSI_DROP_LOG_DELTA_DBM
+                val weakSignal = rssi <= RSSI_WEAK_THRESHOLD_DBM && (nowMs - lastRssiLoggedAtMs) >= 5_000L
+                val periodicDue = lastRssiLoggedAtMs == 0L || (nowMs - lastRssiLoggedAtMs) >= RSSI_LOG_INTERVAL_MS
+                if (suddenDrop || weakSignal || periodicDue) {
+                    lastRssiLoggedAtMs = nowMs
+                    val prevLabel = prevRssi?.let { "${it}dBm" } ?: "N/A"
+                    val tag = when {
+                        suddenDrop -> "drop"
+                        weakSignal -> "weak"
+                        else -> "periodic"
+                    }
+                    BlePacketLogger.logDiagnosticEvent(
+                        eventType = "RSSI_SNAPSHOT",
+                        detail = "rssi=${rssi}dBm, prev=$prevLabel, kind=$tag, isInteractive=${isScreenInteractive()}",
+                        characteristicLabel = "RSSI",
+                        flushImmediately = suddenDrop || weakSignal
+                    )
+                }
             }
         }
 
@@ -1611,6 +1738,18 @@ class UnidenR8BleManager(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray
     ) {
+        // Watchdog False-Drop Guard: reset the 5-second stale-packet watchdog on ANY valid
+        // non-empty incoming GATT notification (including POI/status, secondary 24B/79B keepalives,
+        // and unmapped vendor characteristics) before any filtering or early returns.
+        if (value.isNotEmpty()) {
+            unidenAdapter.onRawGattNotificationReceived()
+        }
+        val nowMs = System.currentTimeMillis()
+        if (g != null && (nowMs - lastRssiPollAtMs) >= RSSI_POLL_INTERVAL_MS) {
+            lastRssiPollAtMs = nowMs
+            runCatching { g.readRemoteRssi() }
+        }
+
         // Companion R8w POI / status notification (15005991) — track cleanly and extract R8 speed/limit telemetry
         if (UnidenPacketParser.isR8wPoiStatusCharacteristic(characteristic.uuid)) {
             packetCounter++

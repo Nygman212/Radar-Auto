@@ -283,7 +283,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         canvas.drawRoundRect(boxRect, corner, corner, borderPaint)
 
         val cx = left + width / 2f
-        labelPaint.color = Color.rgb(71, 85, 105)
+        labelPaint.color = Color.rgb(15, 23, 42)
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = "SPEED",
@@ -297,7 +297,7 @@ class HudSpeedRadarGaugeView @JvmOverloads constructor(
         monoBoldPaint.textSize = numericTextSizePx
         canvas.drawText(speedStr, cx, top + height * 0.67f, monoBoldPaint)
 
-        labelPaint.color = Color.rgb(100, 116, 139)
+        labelPaint.color = Color.rgb(15, 23, 42)
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = labelPaint,
             text = unitStr,

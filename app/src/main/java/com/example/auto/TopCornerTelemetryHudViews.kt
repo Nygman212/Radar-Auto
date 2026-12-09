@@ -553,9 +553,9 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
         contentDescription = String.format(Locale.US, "Traffic %s %s delay", level.label, formatted)
 
         val accentColor = when (level) {
-            NyTrafficDelayLevel.GREEN -> if (isNight) Color.rgb(34, 197, 94) else Color.rgb(21, 128, 61)
-            NyTrafficDelayLevel.YELLOW -> if (isNight) Color.rgb(250, 204, 21) else Color.rgb(180, 83, 9)
-            NyTrafficDelayLevel.RED -> if (isNight) Color.rgb(248, 113, 113) else Color.rgb(185, 28, 28)
+            NyTrafficDelayLevel.GREEN -> if (isNight) Color.rgb(110, 231, 183) else Color.rgb(6, 95, 70)
+            NyTrafficDelayLevel.YELLOW -> if (isNight) Color.rgb(253, 224, 71) else Color.rgb(146, 64, 14)
+            NyTrafficDelayLevel.RED -> if (isNight) Color.rgb(252, 165, 165) else Color.rgb(153, 27, 27)
         }
         val strokeColor = when (level) {
             NyTrafficDelayLevel.GREEN -> Color.rgb(34, 197, 94)

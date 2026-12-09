@@ -129,11 +129,47 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                     "MUTED · LOW SPD"
                 norm.contains("<=") ||
                     norm.contains("LIMIT") ||
+                    norm.contains("LIM") ||
                     norm.contains("MARGIN") ->
-                    "MUTED · <= LIMIT"
+                    "MUTED · <= LIM"
                 primaryStatus == BogeyTelemetryStatus.LOCKED_OUT ->
                     "MUTED · LOCKOUT"
                 else -> "MUTED"
+            }
+        }
+
+        /**
+         * Formats the primary header band + frequency title, omitting the trailing `" GHz"` unit
+         * when a mute pill or status chip shares the top row so full frequency digits (`MRCD 24.119`)
+         * never ellipsize.
+         */
+        fun formatPrimaryHeaderTitle(
+            band: RadarBand,
+            frequencyGhz: Double?,
+            omitGhzUnit: Boolean
+        ): String {
+            if (!omitGhzUnit) {
+                return RadarBandMeterRenderer.formatBogeyBandAndFrequency(
+                    band = band,
+                    frequencyGhz = frequencyGhz,
+                    isPrimaryHeader = true
+                )
+            }
+            return when {
+                band == RadarBand.LASER -> "LASER"
+                frequencyGhz != null && frequencyGhz > 0.0 -> {
+                    val prefix = when (band) {
+                        RadarBand.KA -> "Ka"
+                        RadarBand.K -> "K"
+                        RadarBand.X -> "X"
+                        RadarBand.MRCD -> "MRCD"
+                        RadarBand.GATSO -> "GATSO"
+                        RadarBand.POP -> "POP"
+                        else -> RadarBandMeterRenderer.bandBadgeLabel(band)
+                    }
+                    "$prefix ${String.format(Locale.US, "%.3f", frequencyGhz)}"
+                }
+                else -> "${RadarBandMeterRenderer.bandBadgeLabel(band)} BAND"
             }
         }
 
@@ -346,7 +382,16 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        primaryHeaderRow = LinearLayout(context).apply {
+        primaryHeaderRow = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val availW = MeasureSpec.getSize(widthMeasureSpec)
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0) {
+                    fitPrimaryHeaderRowToWidth(availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(
@@ -362,8 +407,15 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             fontFeatureSettings = "tnum"
             includeFontPadding = false
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isSingleLine = true
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val headerSpacerView = View(context).apply {
+            layoutParams = LayoutParams(0, 1, 1f)
         }
 
         ioHitBadgeView = TextView(context).apply {
@@ -372,7 +424,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             includeFontPadding = false
             setTextColor(Color.rgb(254, 243, 199))
-            setPadding(dp(5f), dp(1.5f), dp(5f), dp(1.5f))
+            setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
             background = ioHitBadgeDrawable
             maxLines = 1
             visibility = View.GONE
@@ -380,7 +432,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4f)
+                marginStart = dp(3f)
             }
         }
 
@@ -390,7 +442,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             includeFontPadding = false
             setTextColor(Color.WHITE)
-            setPadding(dp(5f), dp(1.5f), dp(5f), dp(1.5f))
+            setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
             background = confirmedThreatDrawable
             maxLines = 1
             visibility = View.GONE
@@ -398,17 +450,17 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4f)
+                marginStart = dp(3f)
             }
         }
 
         muteHintView = TextView(context).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             includeFontPadding = false
             setTextColor(Color.WHITE)
-            setPadding(dp(5f), dp(1.5f), dp(5f), dp(1.5f))
+            setPadding(dp(4f), dp(1.5f), dp(4f), dp(1.5f))
             background = muteHintDrawable
             maxLines = 1
             isSingleLine = true
@@ -418,7 +470,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4f)
+                marginStart = dp(3f)
             }
         }
 
@@ -427,7 +479,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             includeFontPadding = false
-            setPadding(dp(5f), dp(1.5f), dp(5f), dp(1.5f))
+            setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
             background = moreBadgeDrawable
             maxLines = 1
             visibility = View.GONE
@@ -435,11 +487,12 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4f)
+                marginStart = dp(3f)
             }
         }
 
         primaryHeaderRow.addView(primaryTitleView)
+        primaryHeaderRow.addView(headerSpacerView)
         primaryHeaderRow.addView(ioHitBadgeView)
         primaryHeaderRow.addView(confirmedThreatBadgeView)
         primaryHeaderRow.addView(muteHintView)
@@ -527,11 +580,47 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(ioHitBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(confirmedThreatBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
-        AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(moreBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(bogeyCountBadgeView, 11.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         secondaryBogeyRowViews.forEach { it.applyTypography(enabled, fontScale) }
         requestLayout()
+    }
+
+    /**
+     * Ensures the primary band + frequency numerals (`primaryTitleView`) and any active mute/status
+     * chips fit within [availWidthPx] without ever truncating frequency digits (`MRCD 24.119`).
+     */
+    private fun fitPrimaryHeaderRowToWidth(availWidthPx: Int) {
+        val enabled = compactLowDpiEnabled
+        val fontScale = topHudFontScaleValue
+        AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+
+        val badges = listOf(ioHitBadgeView, confirmedThreatBadgeView, muteHintView, moreBadgeView)
+            .filter { it.visibility == View.VISIBLE && it.text.isNotEmpty() }
+        if (badges.isEmpty()) return
+
+        fun measureRowNeededPx(): Float {
+            val titleW = primaryTitleView.paint.measureText(primaryTitleView.text.toString()) +
+                primaryTitleView.paddingLeft + primaryTitleView.paddingRight
+            var badgesW = 0f
+            for (b in badges) {
+                val lp = b.layoutParams as? LayoutParams
+                val margins = (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
+                badgesW += b.paint.measureText(b.text.toString()) + b.paddingLeft + b.paddingRight + margins
+            }
+            return titleW + badgesW + dp(2f)
+        }
+
+        val needed = measureRowNeededPx()
+        if (needed <= availWidthPx) return
+
+        val ratio = (availWidthPx.toFloat() / needed).coerceIn(0.72f, 0.98f)
+        primaryTitleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, primaryTitleView.textSize * ratio)
+        if (muteHintView.visibility == View.VISIBLE) {
+            muteHintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, muteHintView.textSize * ratio.coerceAtLeast(0.82f))
+        }
     }
 
     /**
@@ -734,18 +823,22 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         // 2. Right Top: Primary Threat Band + Exact GHz + Status Chips + Full-Width Segmented Meter
-        val primaryLabel = RadarBandMeterRenderer.formatBogeyBandAndFrequency(
-            band = primary.band,
-            frequencyGhz = primary.frequencyGhz,
-            isPrimaryHeader = true
-        )
-        if (primaryTitleView.text != primaryLabel) primaryTitleView.text = primaryLabel
-
         val ioLabel = when {
             isGhostTail -> "IO ${lastGhostRemainingSec.coerceIn(1, 6)}s"
             primary.isInstantOn -> "IO HIT"
             else -> ""
         }
+        val hasCompanionHeaderChip = lastIsSilent ||
+            ioLabel.isNotEmpty() ||
+            primary.isCorrelatedThreat ||
+            overflowCount > 0
+        val primaryLabel = formatPrimaryHeaderTitle(
+            band = primary.band,
+            frequencyGhz = primary.frequencyGhz,
+            omitGhzUnit = hasCompanionHeaderChip
+        )
+        if (primaryTitleView.text != primaryLabel) primaryTitleView.text = primaryLabel
+
         if (ioLabel.isNotEmpty()) {
             if (ioHitBadgeView.text != ioLabel) ioHitBadgeView.text = ioLabel
             ioHitBadgeView.visibility = View.VISIBLE

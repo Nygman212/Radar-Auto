@@ -100,6 +100,94 @@ enum class ActiveThreatSource(
     HEATMAP(footerTag = "HEATMAP", attributionLabel = "Recorded Hotspot")
 }
 
+/**
+ * Explicit mute reason classification for active radar alerts.
+ * Guarantees every muted radar alert carries a specific reason (never bare `"MUTED"`),
+ * with `LOCKOUT` strictly taking precedence over `UNDER_SPEED_LIMIT` (`<= LIMIT`).
+ */
+enum class RadarMuteReason(
+    val shortTag: String,
+    val badgeLabel: String
+) {
+    LOCKOUT(shortTag = "LOCKOUT", badgeLabel = "MUTED · LOCKOUT"),
+    GPS_LOSS(shortTag = "GPS LOSS", badgeLabel = "MUTED · GPS LOSS"),
+    UNDER_SPEED_LIMIT(shortTag = "<= LIMIT", badgeLabel = "MUTED · <= LIMIT"),
+    LOW_SPEED(shortTag = "LOW SPEED", badgeLabel = "MUTED · LOW SPEED"),
+    BSM(shortTag = "BSM", badgeLabel = "MUTED · BSM"),
+    MANUAL(shortTag = "MANUAL", badgeLabel = "MUTED · MANUAL"),
+    AUTO_MUTE(shortTag = "AUTO-MUTE", badgeLabel = "MUTED · AUTO-MUTE"),
+    LOW_BAR(shortTag = "LOW BAR", badgeLabel = "MUTED · LOW BAR"),
+    REAR_FILTER(shortTag = "REAR", badgeLabel = "MUTED · REAR"),
+    BAND_SILENT(shortTag = "SILENT BAND", badgeLabel = "MUTED · SILENT BAND"),
+    DETECTOR_MUTED(shortTag = "DETECTOR", badgeLabel = "MUTED · DETECTOR");
+
+    companion object {
+        /**
+         * Resolves an explicit [RadarMuteReason] from suppression metadata, giving `LOCKOUT`
+         * strict display precedence over `<= LIMIT` and ensuring muted alerts never fall back
+         * to bare `"MUTED"`.
+         */
+        fun resolve(
+            rawReason: String? = null,
+            isLockedOut: Boolean = false,
+            isGpsLossMuted: Boolean = false,
+            isUnderSpeedLimit: Boolean = false,
+            isLowSpeedMuted: Boolean = false,
+            isBsmMuted: Boolean = false,
+            isManualMuted: Boolean = false,
+            isTimedAutoMuted: Boolean = false,
+            isRearFiltered: Boolean = false,
+            lowLevelSilentReason: String? = null,
+            isDetectorHardwareMuted: Boolean = false
+        ): RadarMuteReason? {
+            val norm = rawReason?.trim()?.uppercase(Locale.US).orEmpty()
+            return when {
+                isLockedOut ||
+                    norm.contains("LOCKOUT") ||
+                    norm.contains("LOCKED OUT") ||
+                    norm.contains("AUTO-MUTE ZONE") ||
+                    norm.contains("AUTO MUTE ZONE") -> LOCKOUT
+                isGpsLossMuted ||
+                    norm.contains("GPS LOSS") ||
+                    norm.contains("GPS DEAD") ||
+                    norm.contains("DEAD ZONE") -> GPS_LOSS
+                isBsmMuted || norm.contains("BSM") -> BSM
+                isManualMuted ||
+                    norm.contains("MANUAL") ||
+                    norm.contains("INSTANT MUTE") ||
+                    norm.contains("TAP MUTE") -> MANUAL
+                isUnderSpeedLimit ||
+                    norm.contains("<=") ||
+                    norm.contains("LIMIT") ||
+                    norm.contains("MARGIN") -> UNDER_SPEED_LIMIT
+                isLowSpeedMuted ||
+                    norm.contains("LOW-SPEED") ||
+                    norm.contains("LOW SPEED") ||
+                    norm.contains("LOW SPD") ||
+                    (norm.contains("QUIET") && norm.contains("<") && !norm.contains("<=")) -> LOW_SPEED
+                isRearFiltered || norm.contains("REAR") -> REAR_FILTER
+                !lowLevelSilentReason.isNullOrBlank() ||
+                    norm.contains("LOW-LEVEL") ||
+                    norm.contains("LOW LEVEL") ||
+                    norm.contains("LOW BAR") ||
+                    norm.contains("LOW SIGNAL") -> {
+                    val lowNorm = (lowLevelSilentReason ?: rawReason).orEmpty().uppercase(Locale.US)
+                    if (lowNorm.contains("X-BAND") || lowNorm.contains("K-BAND") || lowNorm.contains("SILENT BAND")) {
+                        BAND_SILENT
+                    } else {
+                        LOW_BAR
+                    }
+                }
+                norm.contains("SILENT X") || norm.contains("SILENT K") || norm.contains("SILENT BAND") -> BAND_SILENT
+                isTimedAutoMuted || norm.contains("AUTO-MUTE") || norm.contains("AUTO MUTE") -> AUTO_MUTE
+                isDetectorHardwareMuted || norm.contains("DETECTOR") -> DETECTOR_MUTED
+                norm.isNotEmpty() -> MANUAL
+                else -> null
+            }
+        }
+    }
+}
+
 data class ActiveThreatItem(
     val id: String,
     val category: ActiveThreatCategory,
@@ -117,6 +205,9 @@ data class ActiveThreatItem(
     val isHotspot: Boolean = false,
     val isTrafficJam: Boolean = false,
     val isSilent: Boolean = false,
+    val isMuted: Boolean = false,
+    val muteReason: RadarMuteReason? = null,
+    val muteReasonLabel: String? = null,
     val isCritical: Boolean = false,
     val isCorrelatedThreat: Boolean = false,
     val sabreAlertType: SabreAlertType? = null,
@@ -143,6 +234,9 @@ data class ActiveThreatUiState(
     val rankedThreats: List<ActiveThreatItem> = emptyList(),
     val additionalThreatsCount: Int = 0,
     val hasActiveRadarLock: Boolean = false,
+    val isPrimaryRadarMuted: Boolean = false,
+    val primaryRadarMuteReason: RadarMuteReason? = null,
+    val primaryRadarMuteLabel: String? = null,
     val enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
     val updatedAtMs: Long = 0L
 )
@@ -205,7 +299,10 @@ object ActiveThreatResolver {
         alertThresholdMiles: Double,
         settings: RadarHudSettings,
         mutedRemainingProvider: (id: String, isRadar: Boolean) -> Int = { _, _ -> 0 },
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        rfSuppressionReason: String? = RadarAppState.activeAlertSuppressionReason.value,
+        isGpsLossMuted: Boolean = RadarAppState.isGpsLossRadarMuteActive(),
+        isDetectorMutedFlag: Boolean = RadarAppState.r8Muted.value
     ): ActiveThreatUiState {
         val candidates = mutableListOf<ActiveThreatItem>()
 
@@ -263,12 +360,54 @@ object ActiveThreatResolver {
                 RadarDirection.UNKNOWN -> null
             }
             val mutedSec = mutedRemainingProvider(cleanActiveRadar.id, true)
-            val isRadarSilent = cleanActiveRadar.isGhostTail || cleanActiveRadar.isMuted || mutedSec > 0 ||
-                LowLevelAlertPolicy.isSilentRadarAlert(
-                    alert = cleanActiveRadar,
+            val lowLevelSilentReason = LowLevelAlertPolicy.silentReasonForRadar(
+                alert = cleanActiveRadar,
+                settings = settings,
+                isInstantOn = cleanActiveRadar.isInstantOnHit
+            )
+            val overSpeedLimitNow = VoiceAlertPolicy.isOverSpeedLimitThreshold(
+                currentSpeedMph = speedMph,
+                speedLimitMph = speedLimitMph,
+                settings = settings
+            )
+            val dynamicUnderSpeedLimit = !overSpeedLimitNow && (
+                AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
                     settings = settings,
-                    isInstantOn = cleanActiveRadar.isInstantOnHit
+                    currentSpeedMph = speedMph,
+                    speedLimitMph = speedLimitMph
+                ) || (
+                    settings.quietBelowSpeedLimit &&
+                        (cleanActiveRadar.band == RadarBand.K || cleanActiveRadar.band == RadarBand.X) &&
+                        speedLimitMph != null &&
+                        speedLimitMph > 0 &&
+                        !SpeedLimitEvaluator.isOverPostedLimit(speedMph, speedLimitMph)
+                    )
                 )
+            val dynamicLowSpeed = !overSpeedLimitNow &&
+                (cleanActiveRadar.band == RadarBand.K || cleanActiveRadar.band == RadarBand.X) &&
+                settings.lowSpeedQuietMph > 0 &&
+                speedMph < settings.lowSpeedQuietMph
+            // Drop any stale <= LIMIT suppression string once vehicle exceeds the posted limit
+            val sanitizedRfReason = rfSuppressionReason?.takeIf { raw ->
+                val norm = raw.uppercase(Locale.US)
+                val isStaleSpeedLimitReason = overSpeedLimitNow &&
+                    (norm.contains("<=") || norm.contains("LIMIT") || norm.contains("MARGIN")) &&
+                    !norm.contains("LOCKOUT")
+                !isStaleSpeedLimitReason
+            }
+            val resolvedMuteReason = RadarMuteReason.resolve(
+                rawReason = sanitizedRfReason,
+                isLockedOut = false,
+                isGpsLossMuted = isGpsLossMuted,
+                isUnderSpeedLimit = dynamicUnderSpeedLimit,
+                isLowSpeedMuted = dynamicLowSpeed,
+                isManualMuted = mutedSec > 0,
+                isRearFiltered = !overSpeedLimitNow && VoiceAlertPolicy.shouldSuppressRearRadarVoice(cleanActiveRadar),
+                lowLevelSilentReason = if (overSpeedLimitNow) null else lowLevelSilentReason,
+                isDetectorHardwareMuted = cleanActiveRadar.isMuted || isDetectorMutedFlag
+            )
+            val isRadarMuted = resolvedMuteReason != null
+            val isRadarSilent = cleanActiveRadar.isGhostTail || isRadarMuted
             val maxBars = cleanActiveRadar.maxBars.coerceAtLeast(1)
             val contextSubtitle = buildList {
                 if (cleanActiveRadar.isGhostTail) add("IO Hold")
@@ -303,12 +442,17 @@ object ActiveThreatResolver {
                     formattedDistance = null,
                     isRadar = true,
                     isSilent = isRadarSilent,
-                    isCritical = cleanActiveRadar.isGhostTail ||
-                        cleanActiveRadar.isInstantOnHit ||
-                        cleanActiveRadar.isCorrelatedThreat ||
-                        cleanActiveRadar.band == RadarBand.LASER ||
-                        cleanActiveRadar.band == RadarBand.KA ||
-                        cleanActiveRadar.signalBars >= 5,
+                    isMuted = isRadarMuted,
+                    muteReason = resolvedMuteReason,
+                    muteReasonLabel = resolvedMuteReason?.badgeLabel,
+                    isCritical = !isRadarMuted && (
+                        cleanActiveRadar.isGhostTail ||
+                            cleanActiveRadar.isInstantOnHit ||
+                            cleanActiveRadar.isCorrelatedThreat ||
+                            cleanActiveRadar.band == RadarBand.LASER ||
+                            cleanActiveRadar.band == RadarBand.KA ||
+                            cleanActiveRadar.signalBars >= 5
+                        ),
                     isCorrelatedThreat = cleanActiveRadar.isCorrelatedThreat,
                     radarBand = cleanActiveRadar.band,
                     radarFrequencyGhz = validRadarFreqGhz,
@@ -522,11 +666,16 @@ object ActiveThreatResolver {
             EnforcementRiskState(updatedAtMs = nowMs)
         }
 
+        val primaryThreat = ranked.firstOrNull()
+        val primaryRadar = primaryThreat?.takeIf { it.isRadar }
         return ActiveThreatUiState(
-            primaryThreat = ranked.firstOrNull(),
+            primaryThreat = primaryThreat,
             rankedThreats = ranked,
             additionalThreatsCount = (ranked.size - 1).coerceAtLeast(0),
             hasActiveRadarLock = hasActiveRadarLock,
+            isPrimaryRadarMuted = primaryRadar?.isMuted == true,
+            primaryRadarMuteReason = primaryRadar?.muteReason,
+            primaryRadarMuteLabel = primaryRadar?.muteReasonLabel,
             enforcementRisk = riskState,
             updatedAtMs = nowMs
         )

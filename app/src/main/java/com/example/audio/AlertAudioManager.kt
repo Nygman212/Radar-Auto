@@ -374,11 +374,14 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             speedLimitMph: Int?
         ): Boolean {
             if (!settings.muteAllAlertsUnderSpeedLimit) return false
-            if (VoiceAlertPolicy.isOverSpeedLimitThreshold(currentSpeedMph, speedLimitMph, settings)) {
-                return false
-            }
             val limit = speedLimitMph ?: return false
             if (limit <= 0) return false
+            if (com.example.state.SpeedLimitEvaluator.isOverPostedLimit(currentSpeedMph, limit)) {
+                return false
+            }
+            if (VoiceAlertPolicy.isOverSpeedLimitThreshold(currentSpeedMph, limit, settings)) {
+                return false
+            }
             return currentSpeedMph <= limit.toDouble()
         }
 

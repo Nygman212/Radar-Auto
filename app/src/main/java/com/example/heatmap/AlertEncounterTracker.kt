@@ -42,7 +42,7 @@ class AlertEncounterTracker(
         var endLng: Double,
         var travelDistanceMeters: Double,
         var bearingDeg: Double?,
-        val roadName: String,
+        var roadName: String,
         val initialBars: Int,
         var minBars: Int,
         var peakBars: Int,
@@ -251,6 +251,7 @@ class AlertEncounterTracker(
                 validLocation = validLocation,
                 speedMph = speedMph,
                 speedLimitMph = speedLimitMph,
+                roadName = roadName,
                 corroborated = corroborated,
                 nowMs = nowMs
             )
@@ -287,6 +288,7 @@ class AlertEncounterTracker(
                 validLocation = validLocation,
                 speedMph = speedMph,
                 speedLimitMph = speedLimitMph,
+                roadName = roadName,
                 corroborated = corroborated,
                 nowMs = nowMs
             )
@@ -298,6 +300,7 @@ class AlertEncounterTracker(
         val completed = current?.let { finalizeAndRememberStationary(it, nowMs, weakSignalThresholdTen) }
         val lat = validLocation?.latitude ?: return completed
         val lng = validLocation.longitude
+        val sanitizedRoad = com.example.service.AddressDisplayFormatter.stripHouseNumber(roadName)
         active = PendingEncounter(
             id = UUID.randomUUID().toString(),
             tripSessionId = currentTripSessionId,
@@ -312,7 +315,7 @@ class AlertEncounterTracker(
             endLng = lng,
             travelDistanceMeters = 0.0,
             bearingDeg = validLocation.takeIf { it.hasBearing() }?.bearing?.toDouble(),
-            roadName = roadName,
+            roadName = sanitizedRoad,
             initialBars = alert.signalBars,
             minBars = alert.signalBars,
             peakBars = alert.signalBars,
@@ -339,6 +342,7 @@ class AlertEncounterTracker(
         validLocation: Location?,
         speedMph: Double,
         speedLimitMph: Int?,
+        roadName: String,
         corroborated: Boolean,
         nowMs: Long
     ) {
@@ -352,6 +356,10 @@ class AlertEncounterTracker(
         current.maxBars = maxOf(current.maxBars, alert.maxBars.coerceAtLeast(1))
         if (alert.signalBars < current.minBars) {
             current.minBars = alert.signalBars
+        }
+        val cleanRoad = com.example.service.AddressDisplayFormatter.stripHouseNumber(roadName)
+        if (cleanRoad.isNotEmpty() && (current.roadName.isBlank() || alert.signalBars >= current.peakBars)) {
+            current.roadName = cleanRoad
         }
         if (alert.signalBars >= current.peakBars) {
             current.peakBars = alert.signalBars

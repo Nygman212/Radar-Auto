@@ -241,7 +241,8 @@ object SessionGeospatialExporter {
                 enc.bearingDeg?.let { append("Heading=${String.format(Locale.US, "%.1f", it)}deg; ") }
                 append("Speed=${String.format(Locale.US, "%.1f", enc.speedMph)}mph; ")
                 if (enc.sabreCorroborated) append("WzSabreCorroborated=true; ")
-                if (enc.roadName.isNotBlank()) append("Road=${enc.roadName}")
+                val cleanRoad = AddressDisplayFormatter.stripHouseNumber(enc.roadName)
+                if (cleanRoad.isNotBlank()) append("Road=$cleanRoad")
             }.trimEnd(';', ' ')
 
             sb.append(
@@ -292,35 +293,49 @@ object SessionGeospatialExporter {
                 sb.append("    <trkseg>\n")
                 var lastLat: Double? = null
                 var lastLng: Double? = null
+                var lastEmittedTsMs = Long.MIN_VALUE
                 sessionCrumbs.forEach { seg ->
-                    val tsIso = formatIsoUtc(seg.recordedAtMs)
-                    if (lastLat == null || lastLng == null ||
+                    val segTsMs = seg.recordedAtMs
+                    val needStartVertex = lastLat == null || lastLng == null ||
                         !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.startLat, seg.startLng)
-                    ) {
-                        sb.append(
-                            String.format(
-                                Locale.US,
-                                "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
-                                seg.startLat,
-                                seg.startLng,
-                                tsIso
+                    if (needStartVertex) {
+                        val willAlsoEmitEnd = !sameFormattedGpxVertex(seg.startLat, seg.startLng, seg.endLat, seg.endLng)
+                        val startTsMs = if (willAlsoEmitEnd && segTsMs > lastEmittedTsMs + 1L) {
+                            segTsMs - 1L
+                        } else {
+                            segTsMs
+                        }
+                        if (startTsMs > lastEmittedTsMs) {
+                            sb.append(
+                                String.format(
+                                    Locale.US,
+                                    "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
+                                    seg.startLat,
+                                    seg.startLng,
+                                    formatIsoUtc(startTsMs)
+                                )
                             )
-                        )
-                        lastLat = seg.startLat
-                        lastLng = seg.startLng
+                            lastLat = seg.startLat
+                            lastLng = seg.startLng
+                            lastEmittedTsMs = startTsMs
+                        }
                     }
-                    if (!sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.endLat, seg.endLng)) {
+                    if ((lastLat == null || lastLng == null ||
+                            !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.endLat, seg.endLng)) &&
+                        segTsMs > lastEmittedTsMs
+                    ) {
                         sb.append(
                             String.format(
                                 Locale.US,
                                 "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
                                 seg.endLat,
                                 seg.endLng,
-                                tsIso
+                                formatIsoUtc(segTsMs)
                             )
                         )
                         lastLat = seg.endLat
                         lastLng = seg.endLng
+                        lastEmittedTsMs = segTsMs
                     }
                 }
                 sb.append("    </trkseg>\n")

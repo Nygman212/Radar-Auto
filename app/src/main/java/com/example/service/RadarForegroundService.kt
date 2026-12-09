@@ -318,6 +318,7 @@ class RadarForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.uniden.BlePacketLogger.init(applicationContext)
         notificationHelper = ServiceNotificationHelper(this)
         notificationHelper.createNotificationChannel()
         settingsStore = SettingsStore(this)
@@ -1285,6 +1286,13 @@ class RadarForegroundService : Service() {
             snapshot = resolvedSpeedTelemetry.snapshot
         )
         val speedMph = resolvedSpeedTelemetry.speedMph
+        unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+            speedMph = speedMph,
+            speedLimitMph = resolvedSpeedTelemetry.speedLimitMph,
+            cachedAutoMuteZones = cachedAutoMuteZones,
+            cachedLockoutRules = cachedLockoutRules,
+            nowMs = nowMs
+        )
 
         // Update altitude & Free-Drive location info (suppress cold-start negative geoid spikes
         // until horizontal accuracy settles strictly below 15m, showing "ALT --" until locked)
@@ -1335,10 +1343,11 @@ class RadarForegroundService : Service() {
             nowMs = nowMs
         )
 
-        // Location-based Highway vs City mode classification
+        // Location-based Highway vs City mode classification (use current road only, never next turn street)
         val prevEnvMode = currentDrivingProfile.mode
         val roadNameForMode = RadarAppState.currentRoadName.value
-            ?: RadarAppState.navStepPreview.value?.roadName
+            ?: RadarAppState.activeNavigationState.value.currentRoad.takeIf { it.isNotBlank() }
+            ?: lastKnownStreet.takeIf { it.isNotBlank() }
         val envProfile = locationDrivingModeClassifier.evaluate(
             roadName = roadNameForMode,
             roadUseTags = RadarAppState.currentRoadUseTags.value,
@@ -1603,6 +1612,13 @@ class RadarForegroundService : Service() {
             speedLimitMph = resolved.speedLimitMph,
             snapshot = resolved.snapshot
         )
+        unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+            speedMph = resolved.speedMph,
+            speedLimitMph = resolved.speedLimitMph,
+            cachedAutoMuteZones = cachedAutoMuteZones,
+            cachedLockoutRules = cachedLockoutRules,
+            nowMs = nowMs
+        )
         if (r8SpeedMph != null) {
             val externalWakeMph = maxOf(resolved.speedMph, r8SpeedMph)
             if (externalWakeMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
@@ -1615,7 +1631,8 @@ class RadarForegroundService : Service() {
             feedPerformanceSample(speedMph = resolved.speedMph, nowMs = nowMs)
             val prevEnvMode = currentDrivingProfile.mode
             val roadNameForMode = RadarAppState.currentRoadName.value
-                ?: RadarAppState.navStepPreview.value?.roadName
+                ?: RadarAppState.activeNavigationState.value.currentRoad.takeIf { it.isNotBlank() }
+                ?: lastKnownStreet.takeIf { it.isNotBlank() }
             val envProfile = locationDrivingModeClassifier.evaluate(
                 roadName = roadNameForMode,
                 roadUseTags = RadarAppState.currentRoadUseTags.value,
@@ -1654,6 +1671,13 @@ class RadarForegroundService : Service() {
             speedMph = arbitrated.speedMph,
             speedLimitMph = arbitrated.speedLimitMph,
             snapshot = arbitrated.snapshot
+        )
+        unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+            speedMph = arbitrated.speedMph,
+            speedLimitMph = arbitrated.speedLimitMph,
+            cachedAutoMuteZones = cachedAutoMuteZones,
+            cachedLockoutRules = cachedLockoutRules,
+            nowMs = nowMs
         )
         val preferredStreet = resolved.formattedAddress?.takeIf { it.isNotBlank() }
             ?: resolved.roadName?.takeIf { it.isNotBlank() }
@@ -2541,6 +2565,7 @@ class RadarForegroundService : Service() {
         commandCollectorJob = null
         voiceCoordinator.destroy()
         adapterCoordinator.teardown()
+        com.example.uniden.BlePacketLogger.flushToDiskNow()
         audioManager.shutdown()
         NavigatorHolder.cleanup()
         serviceScope.cancel()

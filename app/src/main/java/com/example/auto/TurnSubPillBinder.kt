@@ -339,7 +339,9 @@ object CascadingTurnPreviewEvaluator {
         maneuverDirection: ManeuverDirection
     ): String {
         val cleanExit = exitNumber?.trim()?.takeIf { it.isNotBlank() }
-        val rawRoad = roadName.trim().ifBlank { instruction.trim() }
+        val cleanRoadCandidate = AddressDisplayFormatter.stripTrailingDestinationClause(roadName.trim())
+        val cleanInstructionCandidate = AddressDisplayFormatter.stripTrailingDestinationClause(instruction.trim())
+        val rawRoad = cleanRoadCandidate.ifBlank { cleanInstructionCandidate }
         val normalizedRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
         val cleanRoad = TurnManeuverHudView.deduplicateRoadDisplay(normalizedRoad)
         return when {

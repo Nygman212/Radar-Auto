@@ -318,15 +318,25 @@ class BsmFilterAndModeController {
     fun evaluateLocationAwareModeSwitch(
         environmentMode: DrivingEnvironmentMode,
         settings: RadarHudSettings,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        speedMph: Double? = null,
+        driverMode: DriverMode = RadarAppState.driverMode.value
     ): UnidenSensitivityMode? {
         if (!settings.autoR8ModeEnabled) return null
         if (lastModeSwitchMs > 0L && (nowMs - lastModeSwitchMs) < MODE_SWITCH_COOLDOWN_MS) {
             return null
         }
-        val target = when (environmentMode) {
-            DrivingEnvironmentMode.HIGHWAY -> UnidenSensitivityMode.HIGHWAY
-            DrivingEnvironmentMode.CITY -> UnidenSensitivityMode.CITY
+        val cityMax = DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
+        val highwayMin = DriverModeSilo.effectiveHighwayMinMph(driverMode, settings).toDouble()
+        val target = when {
+            speedMph != null && speedMph.isFinite() && speedMph <= cityMax ->
+                UnidenSensitivityMode.CITY
+            speedMph != null && speedMph.isFinite() && speedMph >= highwayMin ->
+                UnidenSensitivityMode.HIGHWAY
+            environmentMode == DrivingEnvironmentMode.HIGHWAY ->
+                UnidenSensitivityMode.HIGHWAY
+            else ->
+                UnidenSensitivityMode.CITY
         }
         if (target != currentMode) {
             currentMode = target

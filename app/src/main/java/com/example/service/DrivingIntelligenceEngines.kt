@@ -441,6 +441,13 @@ class LocationDrivingModeClassifier(
         const val HIGHWAY_TO_CITY_DWELL_MS: Long = 10_000L
         const val CITY_TO_HIGHWAY_DWELL_MS: Long = 3_000L
 
+        private val STRICT_HIGHWAY_ROAD_USE_TAGS = setOf(
+            "limitedaccess",
+            "motorway",
+            "freeway",
+            "expressway"
+        )
+
         private val HIGHWAY_ROAD_USE_TAGS = setOf(
             "limitedaccess",
             "motorway",
@@ -458,6 +465,16 @@ class LocationDrivingModeClassifier(
             "terminal"
         )
 
+        private val STRICT_FREEWAY_NAME_REGEX = Regex(
+            pattern = """(^|\b)(I-\d+|INTERSTATE|FREEWAY|FWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|PARKWA|THRUWAY|MOTORWAY|TOLLWAY)(\b|$)""",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        private val NUMBERED_SURFACE_ROUTE_REGEX = Regex(
+            pattern = """(^|\b)(US-\d+|SR-\d+|NY-\d+[A-Z]?|NJ-\d+|CT-\d+|RT\s*\d+|ROUTE\s+\d+|HIGHWAY|HWY)(\b|$)""",
+            option = RegexOption.IGNORE_CASE
+        )
+
         private val HIGHWAY_NAME_REGEX = Regex(
             pattern = """(^|\b)(I-\d+|US-\d+|SR-\d+|NY-\d+[A-Z]?|NJ-\d+|CT-\d+|RT\s*\d+|ROUTE\s+\d+|INTERSTATE|FREEWAY|FWY|HIGHWAY|HWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|PARKWA|THRUWAY|MOTORWAY|TOLLWAY)(\b|$)""",
             option = RegexOption.IGNORE_CASE
@@ -468,11 +485,11 @@ class LocationDrivingModeClassifier(
             roadUseTags: List<String>
         ): Boolean {
             val normalizedTags = roadUseTags.map { it.trim().lowercase() }
-            if (normalizedTags.any { tag -> HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+            if (normalizedTags.any { tag -> STRICT_HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
                 return true
             }
             val cleanedName = roadName?.trim().orEmpty()
-            return cleanedName.isNotEmpty() && HIGHWAY_NAME_REGEX.containsMatchIn(cleanedName)
+            return cleanedName.isNotEmpty() && STRICT_FREEWAY_NAME_REGEX.containsMatchIn(cleanedName)
         }
 
         fun isExplicitCityMetadata(
@@ -504,51 +521,74 @@ class LocationDrivingModeClassifier(
             }
 
             val normalizedTags = roadUseTags.map { it.trim().lowercase() }
-            if (normalizedTags.any { tag -> HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
-                return DrivingEnvironmentMode.HIGHWAY to "Limited-access road"
-            }
-
             val cleanedName = roadName?.trim().orEmpty()
-            if (cleanedName.isNotEmpty() && HIGHWAY_NAME_REGEX.containsMatchIn(cleanedName)) {
-                return DrivingEnvironmentMode.HIGHWAY to "Highway route ($cleanedName)"
+            val hasStrictHighwayTag = normalizedTags.any { tag ->
+                STRICT_HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) }
+            }
+            val hasAnyHighwayTag = normalizedTags.any { tag ->
+                HIGHWAY_ROAD_USE_TAGS.any { tag.contains(it) }
+            }
+            val hasStrictFreewayName = cleanedName.isNotEmpty() &&
+                STRICT_FREEWAY_NAME_REGEX.containsMatchIn(cleanedName)
+            val hasNumberedSurfaceRouteName = cleanedName.isNotEmpty() &&
+                !hasStrictFreewayName &&
+                NUMBERED_SURFACE_ROUTE_REGEX.containsMatchIn(cleanedName)
+
+            val isLowPostedSurfaceZone = speedLimitMph != null && speedLimitMph in 1..40
+            val isAtOrBelowCityMax = speedMph.isFinite() && speedMph >= 0.0 && speedMph <= cityMax
+
+            // Surface-street downshift guard: if the vehicle is at or below cityMax (e.g. <= 40 mph)
+            // in a posted <= 40 mph zone, do NOT let stale ramp/highway tags or numbered surface routes
+            // (e.g. NY-100 / Route 9 / US-1) trap the vehicle in HIGHWAY mode.
+            if (isLowPostedSurfaceZone && isAtOrBelowCityMax) {
+                return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road (${speedMph.roundToInt()} mph)"
             }
 
             // Speed-adaptive highway gate priority: sustained high speed (>= 55 mph in STANDARD mode
-            // or >= enthusiastProfile highway threshold in ENTHUSIAST mode) must always trigger
-            // HIGHWAY evaluation even if reverse geocoding momentarily snapped to a parallel city street.
+            // or >= enthusiastProfile highway threshold in ENTHUSIAST mode) triggers HIGHWAY evaluation.
             if (speedMph.isFinite() && speedMph >= hwyMin) {
                 return DrivingEnvironmentMode.HIGHWAY to "Highway speed (${speedMph.roundToInt()} mph)"
+            }
+
+            // Explicit controlled-access highway metadata (limitedaccess/motorway/freeway/Interstate/Parkway)
+            // holds HIGHWAY while moving above cityMax or when posted limit is highway-grade (> 40 mph / unknown).
+            if (hasStrictHighwayTag && (!isAtOrBelowCityMax || (speedLimitMph != null && speedLimitMph >= 50))) {
+                return DrivingEnvironmentMode.HIGHWAY to "Limited-access road"
+            }
+
+            if (hasStrictFreewayName && (!isAtOrBelowCityMax || (speedLimitMph != null && speedLimitMph >= 50))) {
+                return DrivingEnvironmentMode.HIGHWAY to "Highway route ($cleanedName)"
+            }
+
+            // Generic highway/ramp tags or numbered surface routes (e.g., NY-100, US-1, Route 9) only
+            // classify as HIGHWAY when moving above cityMax AND not in a <= 45 mph zone.
+            if ((hasAnyHighwayTag || hasNumberedSurfaceRouteName) &&
+                speedMph.isFinite() &&
+                speedMph > cityMax &&
+                (speedLimitMph == null || speedLimitMph >= 50)
+            ) {
+                val label = if (cleanedName.isNotEmpty()) "Highway route ($cleanedName)" else "Highway road"
+                return DrivingEnvironmentMode.HIGHWAY to label
             }
 
             if (speedLimitMph != null && speedLimitMph >= 55 && speedMph > cityMax) {
                 return DrivingEnvironmentMode.HIGHWAY to "Posted $speedLimitMph mph highway"
             }
 
-            // Speed-adaptive city gate when vehicle speed is at or below the city threshold (<= 38 mph in STANDARD)
-            if (driverMode == DriverMode.STANDARD) {
-                if (speedMph.isFinite() && speedMph >= 0.0 && speedMph <= cityMax) {
-                    if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
-                        return DrivingEnvironmentMode.CITY to "Local city street"
-                    }
-                    if (speedLimitMph != null && speedLimitMph in 1..45) {
-                        return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
-                    }
-                    return DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+            // Speed-adaptive city gate when vehicle speed is at or below the city threshold
+            // (<= 38 mph in STANDARD, <= cityMaxMph default 40 mph in ENTHUSIAST, including 0 mph stops).
+            if (isAtOrBelowCityMax) {
+                if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
+                    return DrivingEnvironmentMode.CITY to "Local city street"
                 }
-            } else {
-                if (speedMph.isFinite() && speedMph in 1.0..cityMax) {
-                    if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
-                        return DrivingEnvironmentMode.CITY to "Local city street"
-                    }
-                    if (speedLimitMph != null && speedLimitMph in 1..45) {
-                        return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
-                    }
-                    return DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
+                if (speedLimitMph != null && speedLimitMph in 1..45) {
+                    return DrivingEnvironmentMode.CITY to "Posted $speedLimitMph mph city road"
                 }
+                return DrivingEnvironmentMode.CITY to "City speed (${speedMph.roundToInt()} mph)"
             }
 
             // Below 45 mph (not cruising at highway speed), allow explicit local-street tags or <= 45 mph posted limits
-            // to indicate City mode. Above 45 mph (inside the 39–54 mph hysteresis deadband), preserve current mode.
+            // to indicate City mode. Above 45 mph (inside the 41–54 mph hysteresis deadband), preserve current mode.
             if (speedMph <= 45.0) {
                 if (normalizedTags.any { tag -> CITY_ROAD_USE_TAGS.any { tag.contains(it) } }) {
                     return DrivingEnvironmentMode.CITY to "Local city street"
@@ -709,17 +749,24 @@ object VoiceAlertPolicy {
         settings: RadarHudSettings
     ): Boolean {
         if (!settings.speedThresholdSuppressionEnabled) return false
+        if ((settings.quietBelowSpeedLimit || settings.muteAllAlertsUnderSpeedLimit) &&
+            com.example.state.SpeedLimitEvaluator.isOverPostedLimit(currentSpeedMph, speedLimitMph)
+        ) {
+            return false
+        }
         val threshold = effectiveVoiceThresholdMph(speedLimitMph, settings.speedThresholdMarginPercent)
         return currentSpeedMph <= threshold
     }
 
     /**
      * Strict Speed-Limit Override: returns true whenever speed-limit Quiet Ride awareness is
-     * enabled (Voice Speed Threshold or Quiet Below Speed Limit) and current vehicle speed
-     * strictly exceeds `(postedSpeedLimit + speedLimitMargin)`.
+     * enabled (`Quiet <= Speed Limit`, `Mute All Under Limit`, or `Voice Speed Threshold`) and
+     * current vehicle speed exceeds the active limit threshold.
      *
-     * When true, Low-Speed Quiet Ride and speed-based alert suppression MUST be overridden
-     * so active radar/laser alerts are never silenced while speeding (e.g., 38 mph in a 25 mph zone).
+     * When `quietBelowSpeedLimit` or `muteAllAlertsUnderSpeedLimit` is enabled, aligns directly
+     * with [com.example.state.SpeedLimitEvaluator.isOverPostedLimit] (matching the speedometer's
+     * over-limit threshold, e.g., 31/32 mph in a 30 mph zone) so `MUTED · <= LIMIT` never stays
+     * latched once the vehicle exceeds the posted limit.
      */
     fun isOverSpeedLimitThreshold(
         currentSpeedMph: Double,
@@ -731,11 +778,10 @@ object VoiceAlertPolicy {
             settings.muteAllAlertsUnderSpeedLimit
         if (!speedLimitQuietEnabled) return false
         val limit = speedLimitMph?.takeIf { it > 0 } ?: return false
-        val threshold = if (settings.speedThresholdSuppressionEnabled) {
-            effectiveVoiceThresholdMph(limit, settings.speedThresholdMarginPercent)
-        } else {
-            limit.toDouble()
+        if (settings.quietBelowSpeedLimit || settings.muteAllAlertsUnderSpeedLimit) {
+            return com.example.state.SpeedLimitEvaluator.isOverPostedLimit(currentSpeedMph, limit)
         }
+        val threshold = effectiveVoiceThresholdMph(limit, settings.speedThresholdMarginPercent)
         return currentSpeedMph > threshold
     }
 

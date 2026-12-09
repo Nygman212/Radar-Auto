@@ -299,7 +299,11 @@ object LockoutEngine {
             )
         }
 
-        if (settings.quietBelowSpeedLimit && speedLimitMph != null && speedLimitMph > 0 && speedMph <= speedLimitMph) {
+        if (settings.quietBelowSpeedLimit &&
+            speedLimitMph != null &&
+            speedLimitMph > 0 &&
+            !com.example.state.SpeedLimitEvaluator.isOverPostedLimit(speedMph, speedLimitMph)
+        ) {
             return AudioSuppressionDecision(
                 shouldMuteAudio = true,
                 reason = "Quiet <= Speed Limit ($speedLimitMph mph)"

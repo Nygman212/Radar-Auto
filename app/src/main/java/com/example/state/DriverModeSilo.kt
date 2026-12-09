@@ -685,6 +685,7 @@ object DriverModeSilo {
         json.put("showDrivingSessionPanel", settings.showDrivingSessionPanel)
         json.put("silentLowLevelAlerts", settings.silentLowLevelAlerts)
         json.put("silentXBandAlerts", settings.silentXBandAlerts)
+        json.put("xBandMinAlertBars", settings.clampedXBandMinAlertBars)
         json.put("silentKBandAlerts", settings.silentKBandAlerts)
         json.put(
             "enabledPoiCategories",
@@ -825,6 +826,13 @@ object DriverModeSilo {
                 showDrivingSessionPanel = json.optBoolean("showDrivingSessionPanel", fallback.showDrivingSessionPanel),
                 silentLowLevelAlerts = json.optBoolean("silentLowLevelAlerts", fallback.silentLowLevelAlerts),
                 silentXBandAlerts = json.optBoolean("silentXBandAlerts", fallback.silentXBandAlerts),
+                xBandMinAlertBars = json.optInt(
+                    "xBandMinAlertBars",
+                    fallback.clampedXBandMinAlertBars
+                ).coerceIn(
+                    RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS,
+                    RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS
+                ),
                 silentKBandAlerts = json.optBoolean("silentKBandAlerts", fallback.silentKBandAlerts),
                 enabledPoiCategories = poiSet,
                 avoidTolls = json.optBoolean("avoidTolls", fallback.avoidTolls),

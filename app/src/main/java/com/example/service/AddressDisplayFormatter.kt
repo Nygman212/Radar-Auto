@@ -196,11 +196,20 @@ object AddressDisplayFormatter {
         """\b((?:NY|NJ|CT|I|US)-\d{1,3}[A-Za-z]?)\s+(North|South|East|West)\b""",
         RegexOption.IGNORE_CASE
     )
+    private val COUNTY_HIGHWAY_REGEX = Regex("""\bCounty\s+Highway\b""", RegexOption.IGNORE_CASE)
     private val PARKWAY_REGEX = Regex("""\bParkway\b""", RegexOption.IGNORE_CASE)
     private val EXPRESSWAY_REGEX = Regex("""\bExpressway\b""", RegexOption.IGNORE_CASE)
     private val TRANSVERSE_REGEX = Regex("""\bTransverse\b""", RegexOption.IGNORE_CASE)
     private val BOULEVARD_REGEX = Regex("""\bBoulevard\b""", RegexOption.IGNORE_CASE)
     private val AVENUE_REGEX = Regex("""\bAvenue\b""", RegexOption.IGNORE_CASE)
+    private val TRAILING_DESTINATION_CLAUSE_REGEX = Regex(
+        """(?:\s*[.;,•|]+\s*|\s+)Your\s+destination\b.*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val STANDALONE_DESTINATION_CLAUSE_REGEX = Regex(
+        """^\s*Your\s+destination\b.*$""",
+        RegexOption.IGNORE_CASE
+    )
     private val TRAILING_CARDINAL_REGEX = Regex(
         """(?<=[\w\d)])\s+(North|South|East|West)$""",
         RegexOption.IGNORE_CASE
@@ -274,6 +283,8 @@ object AddressDisplayFormatter {
             "${m.groupValues[1]} ${abbreviateCardinal(m.groupValues[2])}"
         }
 
+        result = TRAILING_DESTINATION_CLAUSE_REGEX.replace(result, "").trim()
+        result = COUNTY_HIGHWAY_REGEX.replace(result, "County Hwy")
         result = PARKWAY_REGEX.replace(result, "Pkwy")
         result = EXPRESSWAY_REGEX.replace(result, "Expy")
         result = TRANSVERSE_REGEX.replace(result, "Transv")
@@ -291,10 +302,46 @@ object AddressDisplayFormatter {
     }
 
     /**
+     * Strips redundant trailing `. Your destination...` arrival clauses from step instructions
+     * or `THEN` / final-arrival pill labels (since the destination pin icon already communicates arrival).
+     */
+    fun stripTrailingDestinationClause(raw: String?): String {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty()) return ""
+        val withoutTrailing = TRAILING_DESTINATION_CLAUSE_REGEX.replace(cleaned, "").trim()
+        return normalizeWhitespace(STANDALONE_DESTINATION_CLAUSE_REGEX.replace(withoutTrailing, ""))
+    }
+
+    /**
      * Normalizes turn-by-turn maneuver instructions and exit/shield labels using Tri-State rules.
      */
     fun normalizeNavigationInstruction(raw: String?): String =
         normalizeTriStateRoadName(raw)
+
+    /**
+     * Strips individual street/house numbers (e.g., `"18 Bryant Ave"` -> `"Bryant Ave"`,
+     * `"245-A Bryant Avenue, White Plains"` -> `"Bryant Ave"`) while preserving highway and
+     * numbered route designations (e.g., `"I-95"`, `"NY-100"`, `"US-1"`, `"Route 18"`).
+     */
+    fun stripHouseNumber(raw: String?): String {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty()) return ""
+        val streetSegment = cleaned.substringBefore(",").trim()
+        if (streetSegment.isEmpty()) return ""
+        val withoutLeading = LEADING_HOUSE_NUMBER_REGEX.matchEntire(streetSegment)?.let { m ->
+            val rest = m.groupValues[2].trim()
+            if (rest.isNotEmpty()) rest else streetSegment
+        } ?: streetSegment
+        val withoutTrailing = TRAILING_HOUSE_NUMBER_REGEX.matchEntire(withoutLeading)?.let { m ->
+            val prefix = m.groupValues[1].trim()
+            if (prefix.isNotEmpty() && !isHighwayOrRoutePrefix(prefix)) {
+                prefix
+            } else {
+                withoutLeading
+            }
+        } ?: withoutLeading
+        return normalizeTriStateRoadName(withoutTrailing)
+    }
 
     private fun buildLocalityTail(addr: JSONObject): String {
         val city = normalizeWhitespace(

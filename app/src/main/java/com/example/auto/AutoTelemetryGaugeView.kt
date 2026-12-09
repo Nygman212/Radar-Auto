@@ -503,9 +503,9 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         }
         val primaryTextColor = if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42)
         val secondaryTextColor = when {
-            isBandit -> Color.rgb(229, 216, 176)
-            isNightTheme -> Color.rgb(148, 163, 184)
-            else -> Color.rgb(71, 85, 105)
+            isBandit -> Color.rgb(245, 226, 168)
+            isNightTheme -> Color.rgb(226, 232, 240)
+            else -> Color.rgb(15, 23, 42)
         }
 
         fillPaint.color = bgColor
@@ -532,7 +532,7 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
             text = altHeader,
             desiredSizePx = 9.8f * density * scale,
             minSizePx = 7.5f * density,
-            maxWidthPx = (w * 0.62f - innerPad).coerceAtLeast(24f * density)
+            maxWidthPx = (w * 0.60f - innerPad).coerceAtLeast(24f * density)
         )
         canvas.drawText(altHeader, innerPad, headerBaseline, labelPaint)
 
@@ -540,9 +540,9 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         AutoHudTextFit.fitSingleLinePaintTextSize(
             paint = rightLabelPaint,
             text = cachedSecondaryText,
-            desiredSizePx = 8f * density * scale,
-            minSizePx = 6.5f * density,
-            maxWidthPx = (w * 0.36f - innerPad).coerceAtLeast(18f * density)
+            desiredSizePx = 8.6f * density * scale,
+            minSizePx = 6.8f * density,
+            maxWidthPx = (w * 0.38f - innerPad).coerceAtLeast(18f * density)
         )
         canvas.drawText(cachedSecondaryText, w - innerPad, headerBaseline, rightLabelPaint)
 
@@ -610,9 +610,9 @@ class AutoTelemetryGaugeView @JvmOverloads constructor(
         }
         val primaryTextColor = if (effectiveNight) Color.WHITE else Color.rgb(15, 23, 42)
         val secondaryTextColor = when {
-            isBandit -> Color.rgb(229, 216, 176)
-            isNightTheme -> Color.rgb(148, 163, 184)
-            else -> Color.rgb(71, 85, 105)
+            isBandit -> Color.rgb(245, 226, 168)
+            isNightTheme -> Color.rgb(226, 232, 240)
+            else -> Color.rgb(15, 23, 42)
         }
 
         fillPaint.color = bgColor

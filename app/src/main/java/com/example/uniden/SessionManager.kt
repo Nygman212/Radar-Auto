@@ -220,6 +220,22 @@ class SessionManager {
                 LatLngPoint(latB, lngB)
             ) < STATIONARY_RELOCK_MAX_DISPLACEMENT_METERS
         }
+
+        /**
+         * Returns true ONLY for X-band signals strictly below [minAlertBars] (clamped to `2..8`).
+         * Never applies to Ka-band, Laser, MRCD, K-band, POP, or Gatso.
+         */
+        fun isXBandBelowThreshold(
+            alert: UnidenAlert?,
+            minAlertBars: Int
+        ): Boolean {
+            if (alert == null || alert.band != RadarBand.X) return false
+            val clampedMin = minAlertBars.coerceIn(
+                com.example.state.RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS,
+                com.example.state.RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS
+            )
+            return alert.signalBars < clampedMin
+        }
     }
 
     private data class DebounceCandidate(
@@ -286,6 +302,7 @@ class SessionManager {
     private var activeSession: ActiveSession? = null
     private var ghostSession: GhostTailSession? = null
     private var lastClosedSession: ClosedSessionMemory? = null
+    private var lastSuppressedXBandAtMs: Long = 0L
 
     val isGhostTailActive: Boolean
         get() = currentState == RadarSessionState.GHOST_TAIL && ghostSession != null
@@ -302,6 +319,7 @@ class SessionManager {
         activeSession = null
         ghostSession = null
         lastClosedSession = null
+        lastSuppressedXBandAtMs = 0L
     }
 
     /**
@@ -388,12 +406,26 @@ class SessionManager {
         nowMs: Long = System.currentTimeMillis(),
         speedMph: Double? = null,
         lat: Double? = null,
-        lng: Double? = null
+        lng: Double? = null,
+        xBandMinAlertBars: Int = 1
     ): SessionUpdate {
         val isStationary = speedMph != null && speedMph.isFinite() && speedMph < STATIONARY_SPEED_THRESHOLD_MPH
         if (alert == null || alert.isJunked) {
             return handleSignalLoss(nowMs, isStationary = isStationary, lat = lat, lng = lng)
         }
+        val xThresholdActive = alert.band == RadarBand.X &&
+            xBandMinAlertBars >= com.example.state.RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS
+        if (xThresholdActive && isXBandBelowThreshold(alert, xBandMinAlertBars)) {
+            lastSuppressedXBandAtMs = nowMs
+            // Suppress X-band below threshold without creating/keeping an active X-band session
+            if (activeSession?.band == RadarBand.X || debounceCandidate?.band == RadarBand.X) {
+                return handleSignalLoss(nowMs, isStationary = isStationary, lat = lat, lng = lng)
+            }
+            return tick(nowMs)
+        }
+        val xCrossedThresholdImmediately = xThresholdActive &&
+            lastSuppressedXBandAtMs > 0L &&
+            (nowMs - lastSuppressedXBandAtMs) in 0L..5_000L
 
         val incomingFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
 
@@ -598,8 +630,9 @@ class SessionManager {
             }
         }
 
-        // 4. IDLE or DEBOUNCING -> fast-path or 1,500 ms persistence debounce
-        if (shouldBypassDebounce(alert)) {
+        // 4. IDLE or DEBOUNCING -> fast-path, immediate X-band threshold crossing, or 1,500 ms persistence debounce
+        if (shouldBypassDebounce(alert) || xCrossedThresholdImmediately) {
+            lastSuppressedXBandAtMs = 0L
             return promoteImmediatelyToActive(
                 alert = alert,
                 nowMs = nowMs,

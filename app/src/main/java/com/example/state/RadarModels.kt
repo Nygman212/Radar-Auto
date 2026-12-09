@@ -640,6 +640,7 @@ data class RadarHudSettings(
     val showDrivingSessionPanel: Boolean = true,
     val silentLowLevelAlerts: Boolean = false,
     val silentXBandAlerts: Boolean = false,
+    val xBandMinAlertBars: Int = DEFAULT_X_BAND_MIN_ALERT_BARS,
     val silentKBandAlerts: Boolean = false,
     val enabledPoiCategories: Set<PoiCategory> = emptySet(),
     val avoidTolls: Boolean = false,
@@ -728,6 +729,12 @@ data class RadarHudSettings(
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
+
+    val clampedXBandMinAlertBars: Int
+        get() = xBandMinAlertBars.coerceIn(
+            MIN_X_BAND_MIN_ALERT_BARS,
+            MAX_X_BAND_MIN_ALERT_BARS
+        )
 
     val clampedCockpitUpcomingStepsCount: Int
         get() = cockpitUpcomingStepsCount.coerceIn(
@@ -840,6 +847,10 @@ data class RadarHudSettings(
         const val DEFAULT_COCKPIT_UPCOMING_STEPS_COUNT: Int = 3
         const val MIN_COCKPIT_UPCOMING_STEPS_COUNT: Int = 3
         const val MAX_COCKPIT_UPCOMING_STEPS_COUNT: Int = 4
+
+        const val MIN_X_BAND_MIN_ALERT_BARS: Int = 2
+        const val MAX_X_BAND_MIN_ALERT_BARS: Int = 8
+        const val DEFAULT_X_BAND_MIN_ALERT_BARS: Int = 4
 
         const val DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 3.0f
         const val MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 1.5f

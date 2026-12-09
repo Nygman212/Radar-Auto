@@ -554,7 +554,7 @@ internal class RadarNavHudBinder(
             updateRisk(
                 score = screen.enforcementRisk.score,
                 isNight = initialIsDark,
-                isMuted = RadarAppState.isUnifiedHudMuted()
+                isMuted = resolveRiskBadgeMutedState()
             )
             visibility = View.VISIBLE
         }
@@ -1558,7 +1558,7 @@ internal class RadarNavHudBinder(
                 runCatching { RadarForegroundService.start(screen.carContext.applicationContext) }
             }
             val fb = RadarAppState.toggleUnifiedHudMute()
-            val isNowMuted = RadarAppState.isUnifiedHudMuted()
+            val isNowMuted = resolveRiskBadgeMutedState()
             screen.riskCircleBadgeView?.updateRisk(
                 score = if (RadarAppState.settings.value.riskScoreEnabled) {
                     screen.activeThreatUiState.enforcementRisk.score
@@ -2020,6 +2020,42 @@ internal class RadarNavHudBinder(
         ).isDark
     }
 
+    internal fun resolveRiskBadgeMutedState(): Boolean {
+        if (RadarAppState.isUnifiedHudMuted()) return true
+        val threatUi = screen.activeThreatUiState
+        if (threatUi.isPrimaryRadarMuted || threatUi.primaryRadarMuteReason != null) {
+            return true
+        }
+        val primaryRadarThreat = threatUi.primaryThreat?.takeIf { it.isRadar }
+            ?: threatUi.rankedThreats.firstOrNull { it.isRadar }
+        if (primaryRadarThreat != null &&
+            (primaryRadarThreat.isMuted ||
+                primaryRadarThreat.muteReason != null ||
+                !primaryRadarThreat.muteReasonLabel.isNullOrBlank())
+        ) {
+            return true
+        }
+        val isDetectorConnected = screen.unidenState is UnidenConnectionState.Connected
+        if (!isDetectorConnected) return false
+        val cleanActiveRadar = screen.activeRadar?.takeIf { !it.isJunked }
+        val cleanTrackedBogeys = screen.activeTrackedBogeys.filterNot { it.isJunked }
+        if (cleanActiveRadar == null && cleanTrackedBogeys.isEmpty() && !threatUi.hasActiveRadarLock) {
+            return false
+        }
+        val primaryBogey = cleanTrackedBogeys.firstOrNull { it.isPriority } ?: cleanTrackedBogeys.firstOrNull()
+        val isGpsLossMuteActive = screen.gpsLossMuteState.isMutedForGpsLoss ||
+            RadarAppState.isGpsLossRadarMuteActive()
+        val activeSuppressionReason = RadarAppState.activeAlertSuppressionReason.value?.takeIf { it.isNotBlank() }
+        val primaryDetailMuteReason = primaryBogey?.detailLabel?.takeIf {
+            TopRightAlertHudView.hasExplicitMuteReasonKeyword(it)
+        }
+        return cleanActiveRadar?.isMuted == true ||
+            primaryBogey?.status == BogeyTelemetryStatus.LOCKED_OUT ||
+            isGpsLossMuteActive ||
+            !activeSuppressionReason.isNullOrBlank() ||
+            !primaryDetailMuteReason.isNullOrBlank()
+    }
+
     internal fun updateTopCornerBadges() {
         val riskBadge = screen.riskCircleBadgeView
         val trafficBox = screen.trafficStatusBoxView
@@ -2035,7 +2071,7 @@ internal class RadarNavHudBinder(
             riskBadge.updateRisk(
                 score = if (showRisk) syncedRiskScore else 0,
                 isNight = isNight,
-                isMuted = RadarAppState.isUnifiedHudMuted()
+                isMuted = resolveRiskBadgeMutedState()
             )
             if (riskBadge.visibility != View.VISIBLE) riskBadge.visibility = View.VISIBLE
             riskBadge.invalidate()
@@ -2513,12 +2549,20 @@ internal class RadarNavHudBinder(
         )
         val isGpsLossMuteActive = screen.gpsLossMuteState.isMutedForGpsLoss ||
             RadarAppState.isGpsLossRadarMuteActive()
+        val threatUi = screen.activeThreatUiState
+        val primaryRadarThreat = threatUi.primaryThreat?.takeIf { it.isRadar }
+            ?: threatUi.rankedThreats.firstOrNull { it.isRadar }
+        val structuredMuteReason = threatUi.primaryRadarMuteReason ?: primaryRadarThreat?.muteReason
+        val structuredMuteLabel = threatUi.primaryRadarMuteLabel?.takeIf { it.isNotBlank() }
+            ?: primaryRadarThreat?.muteReasonLabel?.takeIf { it.isNotBlank() }
+            ?: structuredMuteReason?.shortTag
         val activeSuppressionReason = RadarAppState.activeAlertSuppressionReason.value?.takeIf { it.isNotBlank() }
         val primaryDetailMuteReason = primaryBogey?.detailLabel?.takeIf {
             TopRightAlertHudView.hasExplicitMuteReasonKeyword(it)
         }
         val resolvedMuteReason: String? = when {
             isGpsLossMuteActive -> "GPS LOSS"
+            !structuredMuteLabel.isNullOrBlank() -> structuredMuteLabel
             !activeSuppressionReason.isNullOrBlank() -> activeSuppressionReason
             !primaryDetailMuteReason.isNullOrBlank() -> primaryDetailMuteReason
             primaryBogey?.status == BogeyTelemetryStatus.LOCKED_OUT -> "LOCKOUT"
@@ -2526,10 +2570,14 @@ internal class RadarNavHudBinder(
         }
         val effectiveIsMuted = RadarAppState.r8Muted.value ||
             radarMutedSec > 0 ||
+            threatUi.isPrimaryRadarMuted ||
+            structuredMuteReason != null ||
+            primaryRadarThreat?.isMuted == true ||
             cleanActiveRadar?.isMuted == true ||
             primaryBogey?.status == BogeyTelemetryStatus.LOCKED_OUT ||
             isGpsLossMuteActive ||
             !resolvedMuteReason.isNullOrBlank()
+        screen.riskCircleBadgeView?.updateMuted(isMuted = resolveRiskBadgeMutedState())
         val density = screen.viewportMetrics.surfaceDensity.coerceAtLeast(1f)
         val radarStackTop = (screen.rightAlertStackContainer?.layoutParams as? FrameLayout.LayoutParams)?.topMargin
             ?: screen.viewportMetrics.rightRailTopOffsetPx
@@ -3493,7 +3541,8 @@ internal class RadarNavHudBinder(
             updateFasterRoutePromptOverlay()
         }
         val unifiedMuted = RadarAppState.isUnifiedHudMuted()
-        screen.riskCircleBadgeView?.updateMuted(isMuted = unifiedMuted)
+        val riskBadgeMuted = resolveRiskBadgeMutedState()
+        screen.riskCircleBadgeView?.updateMuted(isMuted = riskBadgeMuted)
 
         val effectiveSpeedLimitMph = screen.stateObserver.resolveActiveSegmentLockedSpeedLimit(screen.speedLimitMph)
         gaugeView.updateTelemetry(

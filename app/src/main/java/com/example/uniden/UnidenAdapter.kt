@@ -48,6 +48,7 @@ class UnidenAdapter(
     private val onMuteStateUpdated: (Boolean) -> Unit = {},
     private val onR8SpeedTelemetry: (Double?, Int?) -> Unit = { _, _ -> },
     private val onR8AltitudeTelemetry: (Double) -> Unit = {},
+    private val onWatchdogStale: ((msSinceLastRawNotify: Long, msSinceLastParsedFrame: Long) -> Unit)? = null,
     watchdogTimeoutMs: Long = HEARTBEAT_WATCHDOG_TIMEOUT_MS,
     reconnectBackoffMs: Long = RECONNECT_BACKOFF_DELAY_MS
 ) : RadarDetectorAdapter(
@@ -206,7 +207,34 @@ class UnidenAdapter(
         }
     }
 
+    fun onRawGattNotificationReceived(nowMs: Long = currentClockMs()) {
+        recordRawGattActivity(nowMs)
+    }
+
+    override fun onWatchdogStaleTriggered(
+        msSinceLastRawNotify: Long,
+        msSinceLastParsedFrame: Long
+    ) {
+        if (onWatchdogStale != null) {
+            onWatchdogStale.invoke(msSinceLastRawNotify, msSinceLastParsedFrame)
+        } else {
+            val parsedLabel = if (msSinceLastParsedFrame >= 0L) "${msSinceLastParsedFrame}ms" else "never"
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "WATCHDOG_STALE_TRIGGERED",
+                detail = "sinceLastRawNotify=${msSinceLastRawNotify}ms, sinceLastParsedFrame=$parsedLabel, timeout=${watchdogTimeoutMs}ms",
+                characteristicLabel = "WDOG",
+                flushImmediately = true
+            )
+        }
+    }
+
     override fun onWatchdogReconnectTriggered() {
+        BlePacketLogger.logDiagnosticEvent(
+            eventType = "WATCHDOG_RECONNECT_TRIGGERED",
+            detail = "Stale watchdog backoff (${reconnectBackoffMs}ms) elapsed — triggering reconnect",
+            characteristicLabel = "WDOG",
+            flushImmediately = true
+        )
         onLegacyAlertReceived(null)
         onConnectRequested?.invoke()
     }
@@ -282,6 +310,9 @@ class UnidenAdapter(
         bytes: ByteArray,
         nowMs: Long = currentClockMs()
     ): Boolean {
+        if (bytes.isNotEmpty()) {
+            recordRawGattActivity(nowMs)
+        }
         if (UnidenPacketParser.isKnownR8wSecondaryNonAlertFrame(characteristicUuid, bytes.size)) {
             if (BlePacketLogger.isVerboseRawBleDebugEnabled()) {
                 val summary = if (UnidenPacketParser.isR8wRawStatusDumpCharacteristic(characteristicUuid)) {

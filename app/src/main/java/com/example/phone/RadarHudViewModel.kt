@@ -2256,13 +2256,15 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
                 runCatching {
                     val appCtx = getApplication<Application>()
-                    val frameCount = BlePacketLogger.entries.value.size
+                    BlePacketLogger.init(appCtx)
+                    BlePacketLogger.flushToDiskNow()
+                    val frameCount = BlePacketLogger.getExportableEntryCount(appCtx)
                     val file = BlePacketLogger.writeExportLogFile(context = appCtx)
                     val shareIntent = BlePacketLogger.buildShareLogIntent(context = appCtx, file = file)
                     kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
                         activityContext.startActivity(shareIntent)
                     }
-                    val summary = "Exported BLE Hex Log: $frameCount frame(s) (${file.name})"
+                    val summary = "Exported BLE Hex Log: $frameCount line(s) (${file.name})"
                     RadarAppState.appendLog("EXPORT", summary)
                     summary
                 }
@@ -2286,6 +2288,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
      * One-shot refresh for DiagnosticsScreen entry or manual refresh tap (zero background polling).
      */
     fun refreshDiagnosticsSnapshot() {
+        BlePacketLogger.init(getApplication<Application>())
         refreshPermissions()
         refreshTelemetryLogStorageStats()
         refreshSessionExportStorageStats()

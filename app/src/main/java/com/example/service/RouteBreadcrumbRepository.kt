@@ -328,7 +328,8 @@ class RouteBreadcrumbRepository(
             return@withContext false
         }
 
-        val elapsedMs = (nowMs - prevTs).coerceAtLeast(0L)
+        if (nowMs <= prevTs) return@withContext false
+        val elapsedMs = nowMs - prevTs
         val distMeters = AheadFilter.haversineMeters(prev, current)
 
         // Start a fresh polyline anchor across separate trips or gaps >= 30s / >= 150m / accuracy > 35m
@@ -398,13 +399,16 @@ class RouteBreadcrumbRepository(
 
         if (snappedPath != null && snappedPath.size >= 2) {
             val continuousPath = stitchPathFromAnchor(prev, snappedPath)
-            insertPolylineSegments(continuousPath, nowMs, tripSessionId)
+            insertPolylineSegments(continuousPath, prevTs, nowMs, tripSessionId)
             lastAnchor = continuousPath.last()
         } else {
-            // Subdivide larger bridged gaps into connected subsegments with shared endpoints so
-            // corridor aggregation and polyline chaining preserve a seamless continuous trail.
-            val hops = kotlin.math.ceil(distMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
+            // Subdivide larger bridged gaps into connected subsegments with shared endpoints and
+            // strictly monotonically increasing millisecond timestamps (never repeating identical ms).
+            val rawHops = kotlin.math.ceil(distMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
+            val spanMs = (nowMs - prevTs).coerceAtLeast(1L)
+            val hops = minOf(rawHops.toLong(), spanMs).toInt().coerceAtLeast(1)
             var segStart: LatLngPoint = prev
+            var lastSegTs: Long = prevTs
             for (i in 1..hops) {
                 val fraction = i.toDouble() / hops.toDouble()
                 val segEnd = if (i == hops) {
@@ -415,6 +419,13 @@ class RouteBreadcrumbRepository(
                         lng = prev.lng + (current.lng - prev.lng) * fraction
                     )
                 }
+                val segTs = if (i == hops) {
+                    nowMs
+                } else {
+                    val interpolated = prevTs + ((i.toLong() * spanMs) / hops.toLong())
+                    interpolated.coerceIn(lastSegTs + 1L, (nowMs - (hops - i).toLong()).coerceAtLeast(lastSegTs + 1L))
+                }
+                lastSegTs = segTs
                 val key = buildCorridorKey(segStart.lat, segStart.lng, segEnd.lat, segEnd.lng)
                 dao.insertSegment(
                     RouteBreadcrumbEntity(
@@ -423,7 +434,7 @@ class RouteBreadcrumbRepository(
                         endLat = segEnd.lat,
                         endLng = segEnd.lng,
                         corridorKey = key,
-                        recordedAtMs = nowMs,
+                        recordedAtMs = segTs,
                         tripSessionId = tripSessionId
                     )
                 )
@@ -445,6 +456,7 @@ class RouteBreadcrumbRepository(
 
     private suspend fun insertPolylineSegments(
         path: List<LatLngPoint>,
+        prevTs: Long,
         nowMs: Long,
         tripSessionId: String
     ) {
@@ -459,10 +471,20 @@ class RouteBreadcrumbRepository(
             }
             deduped.add(pt)
         }
+        val validPairs = ArrayList<Pair<LatLngPoint, LatLngPoint>>(deduped.size)
         for (i in 0 until deduped.lastIndex) {
             val a = deduped[i]
             val b = deduped[i + 1]
             if (AheadFilter.haversineMeters(a, b) < 1.5) continue
+            validPairs.add(a to b)
+        }
+        if (validPairs.isEmpty()) return
+
+        val spanMs = (nowMs - prevTs).coerceAtLeast(1L)
+        if (validPairs.size.toLong() > spanMs) {
+            // Collapse into a single segment at nowMs when millisecond span cannot fit every sub-vertex uniquely
+            val a = validPairs.first().first
+            val b = validPairs.last().second
             val key = buildCorridorKey(a.lat, a.lng, b.lat, b.lng)
             dao.insertSegment(
                 RouteBreadcrumbEntity(
@@ -472,6 +494,34 @@ class RouteBreadcrumbRepository(
                     endLng = b.lng,
                     corridorKey = key,
                     recordedAtMs = nowMs,
+                    tripSessionId = tripSessionId
+                )
+            )
+            return
+        }
+
+        var lastSegTs = prevTs
+        val total = validPairs.size
+        for (idx in validPairs.indices) {
+            val (a, b) = validPairs[idx]
+            val stepNum = idx + 1
+            val segTs = if (idx == validPairs.lastIndex) {
+                nowMs
+            } else {
+                val interpolated = prevTs + ((stepNum.toLong() * spanMs) / total.toLong())
+                val maxAllowed = (nowMs - (total - stepNum).toLong()).coerceAtLeast(lastSegTs + 1L)
+                interpolated.coerceIn(lastSegTs + 1L, maxAllowed)
+            }
+            lastSegTs = segTs
+            val key = buildCorridorKey(a.lat, a.lng, b.lat, b.lng)
+            dao.insertSegment(
+                RouteBreadcrumbEntity(
+                    startLat = a.lat,
+                    startLng = a.lng,
+                    endLat = b.lat,
+                    endLng = b.lng,
+                    corridorKey = key,
+                    recordedAtMs = segTs,
                     tripSessionId = tripSessionId
                 )
             )

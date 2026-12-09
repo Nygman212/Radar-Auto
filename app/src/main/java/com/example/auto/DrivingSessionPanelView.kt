@@ -450,7 +450,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
             }
         }
 
-        // ── 4. Radar Band Frequency + Waze Counter Row: Ka, K, LSR, X, MRCD, W ──
+        // ── 4. Radar Band Frequency + Waze Counter Row: Ka, K, L, X, M, W ──
         bandsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -462,9 +462,9 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
 
         kaBadgeView = createBandBadge(context, "Ka 0", endMarginDp = 3f)
         kBadgeView = createBandBadge(context, "K 0", endMarginDp = 3f)
-        laserBadgeView = createBandBadge(context, "LSR 0", endMarginDp = 3f)
+        laserBadgeView = createBandBadge(context, "L 0", endMarginDp = 3f)
         xBadgeView = createBandBadge(context, "X 0", endMarginDp = 3f)
-        mrcdBadgeView = createBandBadge(context, "MRCD 0", endMarginDp = 3f)
+        mrcdBadgeView = createBandBadge(context, "M 0", endMarginDp = 3f)
         wazeBadgeView = createBandBadge(context, "W 0", endMarginDp = 0f)
 
         bandsRow.addView(kaBadgeView)
@@ -1221,7 +1221,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = laserBadgeView,
             drawable = laserBadgeDrawable,
-            text = "LSR $laser",
+            text = "L $laser",
             active = laser > 0 || laserLive,
             activeBgColor = activeRedBg,
             activeBorderColor = activeRedBorder,
@@ -1243,7 +1243,7 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         styleBandBadge(
             view = mrcdBadgeView,
             drawable = mrcdBadgeDrawable,
-            text = "MRCD $mrcd",
+            text = "M $mrcd",
             active = mrcd > 0 || mrcdLive,
             activeBgColor = activeAmberBg,
             activeBorderColor = activeAmberBorder,

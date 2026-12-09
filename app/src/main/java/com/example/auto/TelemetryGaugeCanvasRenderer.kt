@@ -764,7 +764,7 @@ class TelemetryGaugeCanvasRenderer(
 
         // Cold-start gate: hold off plotting until horizontal GPS accuracy settles < 15m
         if (!state.isAltitudeLocked || state.currentAltitudeMeters == null) {
-            elevEmptyLabelPaint.color = if (isNight) Color.rgb(148, 163, 184) else Color.rgb(100, 116, 139)
+            elevEmptyLabelPaint.color = if (isNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85)
             elevEmptyLabelPaint.textSize = (if (height < 26f * density) 7f else 8.2f) * density
             canvas.drawText(
                 "GPS <15m",

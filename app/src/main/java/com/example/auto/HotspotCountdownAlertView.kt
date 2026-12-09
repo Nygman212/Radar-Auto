@@ -304,7 +304,10 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         val c = alert.cluster
         val validFreqGhz = sanitizeFrequencyGhzForBand(c.dominantBand, c.dominantFrequencyGhz)
         val freqPart = validFreqGhz?.let { String.format(Locale.US, " %.1f GHz", it) }.orEmpty()
-        val roadPart = c.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+        val roadPart = c.roadName.trim()
+            .takeIf { it.isNotBlank() && !it.equals("Nearby Corridor", ignoreCase = true) }
+            ?.let { " • $it" }
+            .orEmpty()
         val subtitle = "${c.dominantBand.displayName}$freqPart (${c.encounterCount} prior)$roadPart"
         val feetText = formatFeetCountdown(alert.distanceFeet)
 

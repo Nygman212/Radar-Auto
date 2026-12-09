@@ -387,7 +387,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "LSR ${trip.laserBandCount}",
+            label = "L ${trip.laserBandCount}",
             isActive = trip.laserBandCount > 0,
             activeFillColor = Color(0xFF9333EA),
             activeStrokeColor = Color(0xFFD8B4FE),
@@ -403,7 +403,7 @@ internal fun SessionBandCounterPillsRow(
             modifier = Modifier.weight(1f)
         )
         SessionBandCounterPill(
-            label = "MRCD ${trip.mrcdPopCount}",
+            label = "M ${trip.mrcdPopCount}",
             isActive = trip.mrcdPopCount > 0,
             activeFillColor = Color(0xFFB45309),
             activeStrokeColor = Color(0xFFFDE68A),

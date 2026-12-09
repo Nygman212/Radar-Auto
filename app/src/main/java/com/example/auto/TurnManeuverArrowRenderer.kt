@@ -193,7 +193,8 @@ internal object TurnManeuverArrowRenderer {
                 height = host.dp(scaledArrowDp)
             }
             (host.laneGuidanceStripView.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                height = host.dp(19f)
+                height = host.dp(21.5f)
+                topMargin = host.dp(2.5f)
                 bottomMargin = host.dp(2f)
             }
             AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 17.5f, lowDpi, topHudFontScale = fontScale)
@@ -235,6 +236,7 @@ internal object TurnManeuverArrowRenderer {
             (host.footerLeftColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
                 host.dp(if (lowDpi) 5f else 7f)
             (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(2f)
+            host.currentRoadNameView.setPadding(host.dp(7f), host.dp(2f), host.dp(7f), host.dp(2f))
             AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 15.5f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 11.5f, lowDpi, topHudFontScale = fontScale)
             host.endTripButtonView.minHeight = host.dp(48f)
@@ -273,7 +275,8 @@ internal object TurnManeuverArrowRenderer {
                 height = host.dp(50f)
             }
             (host.laneGuidanceStripView.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                height = host.dp(26f)
+                height = host.dp(28.5f)
+                topMargin = host.dp(2.5f)
                 bottomMargin = host.dp(4f)
             }
             AutoHudTextFit.applyScaledSingleLineText(host.distanceView, 22f, lowDpi, topHudFontScale = fontScale)
@@ -327,6 +330,7 @@ internal object TurnManeuverArrowRenderer {
                 host.dp(if (lowDpi) 6f else 10f)
             (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin =
                 host.dp(if (lowDpi) 3f else 5f)
+            host.currentRoadNameView.setPadding(host.dp(7f), host.dp(2f), host.dp(7f), host.dp(2f))
             AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 18.5f, lowDpi, topHudFontScale = fontScale)
             AutoHudTextFit.applyScaledSingleLineText(host.endTripButtonView, 13f, lowDpi, topHudFontScale = fontScale)
             host.endTripButtonView.minHeight = host.dp(48f)
@@ -588,18 +592,18 @@ internal object TurnManeuverArrowRenderer {
             isNight -> TurnManeuverHudView.NORMAL_TURN_CYAN_ARGB
             else -> Color.rgb(3, 105, 161)
         }
-        val dimColor = if (isNight) Color.argb(95, 148, 163, 184) else Color.argb(115, 100, 116, 139)
+        val dimColor = if (isNight) Color.argb(185, 186, 200, 220) else Color.argb(180, 71, 85, 105)
 
         for (idx in 0 until lanes.size) {
             val lane = lanes[idx]
             val left = padH + idx * slotW
             if (idx > 0) {
-                canvas.drawLine(left, h * 0.22f, left, h * 0.78f, dividerPaint)
+                canvas.drawLine(left, h * 0.24f, left, h * 0.80f, dividerPaint)
             }
             val cx = left + slotW * 0.5f
             val recommended = lane.isRecommended
             val chosenColor = if (recommended) activeColor else dimColor
-            arrowPaint.strokeWidth = (if (recommended) 2.2f else 1.5f) * density
+            arrowPaint.strokeWidth = (if (recommended) 2.2f else 1.75f) * density
 
             val dirsToDraw = if (lane.directions.isEmpty()) DEFAULT_STRAIGHT_DIRECTIONS else lane.directions
             for (dirIdx in 0 until dirsToDraw.size) {
@@ -623,9 +627,11 @@ internal object TurnManeuverArrowRenderer {
         path: Path,
         headPath: Path
     ) {
-        val baseY = h * 0.80f
-        val midY = h * 0.48f
-        val topY = h * 0.24f
+        val topPadPx = (2.5f * density).coerceAtMost(h * 0.16f)
+        val usableH = (h - topPadPx).coerceAtLeast(1f)
+        val baseY = topPadPx + usableH * 0.81f
+        val midY = topPadPx + usableH * 0.49f
+        val topY = topPadPx + usableH * 0.24f
         val dx = (slotW * 0.30f).coerceAtLeast(3.5f * density)
         val headSize = 3.8f * density
 

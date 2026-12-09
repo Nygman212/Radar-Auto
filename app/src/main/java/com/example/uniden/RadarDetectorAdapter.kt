@@ -155,6 +155,14 @@ abstract class RadarDetectorAdapter(
     val lastValidPacketTimestampMs: Long get() = lastValidPacketAtMs
 
     @Volatile
+    private var lastRawGattNotificationAtMs: Long = 0L
+    val lastRawGattNotificationTimestampMs: Long get() = lastRawGattNotificationAtMs
+
+    @Volatile
+    private var lastParsedFrameAtMs: Long = 0L
+    val lastParsedFrameTimestampMs: Long get() = lastParsedFrameAtMs
+
+    @Volatile
     private var staleEnteredAtMs: Long = 0L
 
     @Volatile
@@ -254,10 +262,35 @@ abstract class RadarDetectorAdapter(
     ): List<Bogey>?
 
     /**
+     * Optional hook invoked when the `5,000ms` heartbeat watchdog transitions from
+     * [DetectorAdapterState.CONNECTED] to [DetectorAdapterState.STALE], providing exact
+     * elapsed times since the last raw GATT notification vs. last parsed protocol frame.
+     */
+    protected open fun onWatchdogStaleTriggered(
+        msSinceLastRawNotify: Long,
+        msSinceLastParsedFrame: Long
+    ) {}
+
+    /**
      * Optional hook invoked when the watchdog transitions from [DetectorAdapterState.STALE]
      * to [DetectorAdapterState.RECONNECTING] after the `3,000ms` backoff.
      */
     protected open fun onWatchdogReconnectTriggered() {}
+
+    /**
+     * Records live GATT link activity from ANY valid incoming BLE notification/heartbeat
+     * (including unmapped or secondary status frames) so bursts of auxiliary frames never
+     * starve the 5-second stale-packet watchdog into false reconnects.
+     */
+    protected fun recordRawGattActivity(nowMs: Long = currentClockMs()) {
+        if (nowMs > lastRawGattNotificationAtMs) {
+            lastRawGattNotificationAtMs = nowMs
+        }
+        val activeState = _state
+        if (activeState == DetectorAdapterState.CONNECTED || activeState == DetectorAdapterState.STALE) {
+            recordValidHeartbeat(nowMs)
+        }
+    }
 
     protected fun ingestRawPacket(
         bytes: ByteArray,
@@ -271,6 +304,10 @@ abstract class RadarDetectorAdapter(
         }
 
         _validPacketCount.incrementAndGet()
+        if (nowMs > lastRawGattNotificationAtMs) {
+            lastRawGattNotificationAtMs = nowMs
+        }
+        lastParsedFrameAtMs = nowMs
         recordValidHeartbeat(nowMs)
         val parsedBogeys = parseValidatedPacket(bytes, characteristicUuid)
         if (parsedBogeys != null) {
@@ -404,9 +441,23 @@ abstract class RadarDetectorAdapter(
         when (_state) {
             DetectorAdapterState.CONNECTED -> {
                 if (lastValidPacketAtMs > 0L && (nowMs - lastValidPacketAtMs) >= watchdogTimeoutMs) {
+                    val msSinceRaw = if (lastRawGattNotificationAtMs > 0L) {
+                        (nowMs - lastRawGattNotificationAtMs).coerceAtLeast(0L)
+                    } else {
+                        (nowMs - lastValidPacketAtMs).coerceAtLeast(0L)
+                    }
+                    val msSinceParsed = if (lastParsedFrameAtMs > 0L) {
+                        (nowMs - lastParsedFrameAtMs).coerceAtLeast(0L)
+                    } else {
+                        -1L
+                    }
                     staleEnteredAtMs = lastValidPacketAtMs + watchdogTimeoutMs
                     publishBogeyFrame(emptyList())
                     transitionToState(DetectorAdapterState.STALE)
+                    onWatchdogStaleTriggered(
+                        msSinceLastRawNotify = msSinceRaw,
+                        msSinceLastParsedFrame = msSinceParsed
+                    )
                     // If nowMs already exceeds both watchdogTimeoutMs AND reconnectBackoffMs, stay
                     // at STALE first unless evaluateWatchdogAt is called again or explicitly advanced,
                     // OR schedule the backoff coroutine.

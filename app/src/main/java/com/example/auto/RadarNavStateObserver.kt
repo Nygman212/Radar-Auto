@@ -552,7 +552,7 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateTopCornerBadges()
         }
         RadarAppState.r8MutedLiveData.observe(screen) {
-            screen.riskCircleBadgeView?.updateMuted(isMuted = RadarAppState.isUnifiedHudMuted())
+            screen.riskCircleBadgeView?.updateMuted(isMuted = screen.hudBinder.resolveRiskBadgeMutedState())
             screen.riskCircleBadgeView?.invalidate()
             screen.hudBinder.updateTopCornerBadges()
             screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
@@ -560,7 +560,7 @@ internal class RadarNavStateObserver(
             screen.invalidateTemplateIfChanged()
         }
         RadarAppState.instantMuteUntilMsLiveData.observe(screen) {
-            screen.riskCircleBadgeView?.updateMuted(isMuted = RadarAppState.isUnifiedHudMuted())
+            screen.riskCircleBadgeView?.updateMuted(isMuted = screen.hudBinder.resolveRiskBadgeMutedState())
             screen.riskCircleBadgeView?.invalidate()
             screen.hudBinder.updateTopCornerBadges()
             screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)

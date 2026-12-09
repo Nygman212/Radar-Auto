@@ -211,6 +211,52 @@ internal fun SettingsAutoLockoutsSection(
             onCheckedChange = { viewModel.saveSettings(settings.copy(quietBelowSpeedLimit = it)) },
             testTag = "toggle_quiet_below_speed_limit"
         )
+        if (!settings.silentXBandAlerts) {
+            val xThresholdReadoutRange = stringResource(
+                R.string.x_band_threshold_readout_range,
+                settings.clampedXBandMinAlertBars,
+                (settings.clampedXBandMinAlertBars - 1).coerceAtLeast(1)
+            )
+            val xThresholdReadoutSingle = stringResource(
+                R.string.x_band_threshold_readout_single,
+                settings.clampedXBandMinAlertBars
+            )
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SliderSettingRow(
+                title = stringResource(R.string.x_band_threshold_title),
+                value = settings.clampedXBandMinAlertBars.toFloat(),
+                valueRange = RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS.toFloat()..RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS.toFloat(),
+                steps = RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS - RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS - 1,
+                valueFormatter = { v ->
+                    val bars = v.roundToInt().coerceIn(
+                        RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS,
+                        RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS
+                    )
+                    if (bars <= 2) {
+                        "Alert ≥ $bars/8 bars (Mutes 1)"
+                    } else {
+                        "Alert ≥ $bars/8 bars (Mutes 1–${bars - 1})"
+                    }
+                },
+                onValueCommitted = { v ->
+                    val clamped = v.roundToInt().coerceIn(
+                        RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS,
+                        RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS
+                    )
+                    viewModel.saveSettings(settings.copy(xBandMinAlertBars = clamped))
+                },
+                testTag = "slider_x_band_min_alert_bars"
+            )
+            Text(
+                text = if (settings.clampedXBandMinAlertBars <= 2) {
+                    "$xThresholdReadoutSingle • ${stringResource(R.string.x_band_threshold_caption)}"
+                } else {
+                    "$xThresholdReadoutRange • ${stringResource(R.string.x_band_threshold_caption)}"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         if (uiPolicy.showFullBsmManufacturerDrawerAndLockoutSliders) {
             SettingsBsmFilterDrawer(

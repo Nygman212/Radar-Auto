@@ -60,6 +60,15 @@ object SpeedLimitEvaluator {
         }
     }
 
+    /**
+     * Returns true when [speedMph] meets or exceeds the speedometer's over-limit threshold
+     * (`speedLimitMph + 1`, matching [SpeedZone.WARNING_ORANGE] / [SpeedZone.DANGER_RED]).
+     */
+    fun isOverPostedLimit(speedMph: Double, speedLimitMph: Int?): Boolean {
+        if (!speedMph.isFinite()) return false
+        return evaluateSpeedZone(speedMph = speedMph, speedLimitMph = speedLimitMph) != SpeedZone.NORMAL
+    }
+
     fun computeGaugeSnapshot(
         speedMph: Double,
         speedLimitMph: Int?,

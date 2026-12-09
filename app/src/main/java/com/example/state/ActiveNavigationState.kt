@@ -93,7 +93,7 @@ data class ActiveNavigationState(
             val prev = if (stepIndex > 0) steps.getOrNull(stepIndex - 1) else null
             val offsetDelta = if (
                 prev != null &&
-                prev.routeOffsetMeters > 0 &&
+                prev.routeOffsetMeters >= 0 &&
                 step.routeOffsetMeters > prev.routeOffsetMeters
             ) {
                 step.routeOffsetMeters - prev.routeOffsetMeters

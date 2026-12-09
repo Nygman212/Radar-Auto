@@ -46,6 +46,7 @@ class SettingsStore(private val context: Context) {
         val SHOW_DRIVING_SESSION_PANEL = booleanPreferencesKey("show_driving_session_panel")
         val SILENT_LOW_LEVEL_ALERTS = booleanPreferencesKey("silent_low_level_alerts")
         val SILENT_X_BAND_ALERTS = booleanPreferencesKey("silent_x_band_alerts")
+        val X_BAND_MIN_ALERT_BARS = intPreferencesKey("x_band_min_alert_bars")
         val SILENT_K_BAND_ALERTS = booleanPreferencesKey("silent_k_band_alerts")
         val ENABLED_POI_CATEGORIES = stringPreferencesKey("enabled_poi_categories")
         val AVOID_TOLLS = booleanPreferencesKey("avoid_tolls")
@@ -242,6 +243,12 @@ class SettingsStore(private val context: Context) {
             showDrivingSessionPanel = prefs[Keys.SHOW_DRIVING_SESSION_PANEL] ?: true,
             silentLowLevelAlerts = prefs[Keys.SILENT_LOW_LEVEL_ALERTS] ?: false,
             silentXBandAlerts = prefs[Keys.SILENT_X_BAND_ALERTS] ?: false,
+            xBandMinAlertBars = (prefs[Keys.X_BAND_MIN_ALERT_BARS]
+                ?: RadarHudSettings.DEFAULT_X_BAND_MIN_ALERT_BARS)
+                .coerceIn(
+                    RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS,
+                    RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS
+                ),
             silentKBandAlerts = prefs[Keys.SILENT_K_BAND_ALERTS] ?: false,
             enabledPoiCategories = enabledPois,
             avoidTolls = prefs[Keys.AVOID_TOLLS] ?: false,
@@ -672,6 +679,7 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.SHOW_DRIVING_SESSION_PANEL] = settings.showDrivingSessionPanel
         prefs[Keys.SILENT_LOW_LEVEL_ALERTS] = settings.silentLowLevelAlerts
         prefs[Keys.SILENT_X_BAND_ALERTS] = settings.silentXBandAlerts
+        prefs[Keys.X_BAND_MIN_ALERT_BARS] = settings.clampedXBandMinAlertBars
         prefs[Keys.SILENT_K_BAND_ALERTS] = settings.silentKBandAlerts
         prefs[Keys.ENABLED_POI_CATEGORIES] = settings.enabledPoiCategories.joinToString(",") { it.name }
         prefs[Keys.AVOID_TOLLS] = settings.avoidTolls
@@ -817,7 +825,8 @@ class SettingsStore(private val context: Context) {
             highwayPreGateLookaheadMiles = settings.clampedHighwayPreGateLookaheadMiles,
             cityPreGateLookaheadMiles = settings.clampedCityPreGateLookaheadMiles,
             highwayCompoundTurnGapMiles = settings.clampedHighwayCompoundTurnGapMiles,
-            cityCompoundTurnGapMiles = settings.clampedCityCompoundTurnGapMiles
+            cityCompoundTurnGapMiles = settings.clampedCityCompoundTurnGapMiles,
+            xBandMinAlertBars = settings.clampedXBandMinAlertBars
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->

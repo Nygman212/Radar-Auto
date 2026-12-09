@@ -122,6 +122,9 @@ object NavigatorHolder {
     @Volatile
     private var currentStepInitialDistanceMeters: Int = 0
 
+    @Volatile
+    private var lastMonotonicRemainingMeters: Int? = null
+
     private val etaStabilizer = EtaStabilizer()
     private val stepWatchdog = TbtStepWatchdog()
 
@@ -1001,6 +1004,7 @@ object NavigatorHolder {
         }
         activeStepIndex = initialIdx
         trackedStepIndex = initialIdx
+        lastMonotonicRemainingMeters = null
         stepWatchdog.resetStepProgress(initialIdx)
         etaStabilizer.reset()
         RadarAppState.updateRoutePoints(cleanedPlan.points)
@@ -1009,13 +1013,25 @@ object NavigatorHolder {
         RadarAppState.updateActiveRouteStepState(cleanedPlan, initialIdx)
 
         val upcoming = cleanedPlan.steps.getOrNull(initialIdx) ?: cleanedPlan.steps.firstOrNull()
-        val initialStepDistance = if (initialIdx == 1) {
-            cleanedPlan.steps.firstOrNull()?.legDistanceMeters
+        val initialStepDistance = when {
+            upcoming != null && upcoming.routeOffsetMeters > 0 -> upcoming.legDistanceMeters
+            initialIdx == 1 -> cleanedPlan.steps.firstOrNull()?.legDistanceMeters
                 ?: upcoming?.legDistanceMeters
                 ?: plan.totalDistanceMeters
-        } else {
-            upcoming?.legDistanceMeters ?: plan.totalDistanceMeters
+            else -> upcoming?.legDistanceMeters ?: plan.totalDistanceMeters
         }
+        val initialTailMeters = if (cleanedPlan.steps.isNotEmpty()) {
+            cleanedPlan.steps.drop(initialIdx + 1).sumOf { it.legDistanceMeters }
+        } else {
+            0
+        }
+        val initialRemainingMeters = if (cleanedPlan.steps.isNotEmpty()) {
+            val stepSum = (initialStepDistance + initialTailMeters).coerceAtLeast(0)
+            if (stepSum > 0) stepSum else plan.totalDistanceMeters
+        } else {
+            plan.totalDistanceMeters
+        }
+        lastMonotonicRemainingMeters = initialRemainingMeters
         currentStepInitialDistanceMeters = initialStepDistance.coerceAtLeast(150)
         val clampedDurationSec = clampDisplayedRemainingSeconds(
             remainingSeconds = plan.totalDurationSeconds,
@@ -1057,7 +1073,7 @@ object NavigatorHolder {
             instruction = upcoming?.instruction ?: "Proceed toward ${plan.destination.name}",
             roadName = upcoming?.roadName.orEmpty(),
             distanceMeters = initialStepDistance,
-            remainingMeters = plan.totalDistanceMeters,
+            remainingMeters = initialRemainingMeters,
             remainingSeconds = clampedDurationSec,
             maneuverDirection = upcoming?.maneuverDirection ?: ManeuverDirection.STRAIGHT,
             isRecalculating = false,
@@ -1079,7 +1095,7 @@ object NavigatorHolder {
                 requestedStepIndex = if (cleanedPlan.steps.isEmpty()) -1 else initialIdx,
                 remainingManeuverDistanceMeters = initialStepDistance,
                 laneGuidance = initialLanes,
-                destinationRemainingMeters = plan.totalDistanceMeters,
+                destinationRemainingMeters = initialRemainingMeters,
                 destinationRemainingSeconds = clampedDurationSec,
                 trafficDelaySeconds = separatedDelaySec,
                 historicDurationSeconds = plan.historicDurationSeconds,
@@ -1862,25 +1878,52 @@ object NavigatorHolder {
             }
 
             val currentStep = steps.getOrNull(idx) ?: return
-            val rawStepDist = if (clearedPassedFinalStep) {
-                distToDestMeters.roundToInt()
-            } else {
-                AheadFilter.haversineMeters(
-                    carPt,
-                    LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
-                ).roundToInt()
+            val onRoutePolyline = guardedProjection != null &&
+                guardedProjection.lateralMeters <= OFF_ROUTE_THRESHOLD_METERS
+            val currentStepOffsetMeters: Double? = currentStep.routeOffsetMeters
+                .takeIf { it > 0 }
+                ?.toDouble()
+                ?: AheadFilter.projectOntoRoute(
+                    LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng),
+                    plan.points
+                )?.first
+            val haversineStepDist = AheadFilter.haversineMeters(
+                carPt,
+                LatLngPoint(currentStep.maneuverLat, currentStep.maneuverLng)
+            ).roundToInt().coerceAtLeast(0)
+            val rawStepDist = when {
+                clearedPassedFinalStep -> distToDestMeters.roundToInt()
+                onRoutePolyline && projectedProgressMeters != null && currentStepOffsetMeters != null ->
+                    (currentStepOffsetMeters - projectedProgressMeters).roundToInt().coerceAtLeast(0)
+                else -> haversineStepDist
             }
             val stepDist = rawStepDist.coerceAtLeast(0)
-            if (idx != trackedStepIndex || currentStepInitialDistanceMeters < stepDist) {
+            val stepAdvanced = idx != trackedStepIndex
+            if (stepAdvanced || currentStepInitialDistanceMeters < stepDist) {
                 trackedStepIndex = idx
-                currentStepInitialDistanceMeters = maxOf(stepDist, currentStep.distanceMeters, 150)
+                currentStepInitialDistanceMeters = maxOf(stepDist, currentStep.legDistanceMeters, 150)
             }
+            // Exclude currentStep (idx) because stepDist already represents remaining distance to maneuver idx;
+            // subsequent steps hold exact leg distances from step k-1 to step k.
             val remainingTailMeters = if (clearedPassedFinalStep) {
                 0
             } else {
-                steps.drop(idx).sumOf { it.distanceMeters }
+                steps.drop(idx + 1).sumOf { it.legDistanceMeters }
             }
-            val totalRemainingMeters = (stepDist + remainingTailMeters).coerceAtLeast(distToDestMeters.roundToInt())
+            val rawTotalRemainingMeters = if (clearedPassedFinalStep) {
+                distToDestMeters.roundToInt().coerceAtLeast(0)
+            } else {
+                (stepDist + remainingTailMeters).coerceAtLeast(0)
+            }
+            val totalRemainingMeters = if (onRoutePolyline) {
+                val monotonic = lastMonotonicRemainingMeters?.let { prev ->
+                    minOf(prev, rawTotalRemainingMeters)
+                } ?: rawTotalRemainingMeters
+                lastMonotonicRemainingMeters = monotonic
+                monotonic
+            } else {
+                rawTotalRemainingMeters
+            }
             val remainingRatio = if (plan.totalDistanceMeters > 0) {
                 (totalRemainingMeters.toDouble() / plan.totalDistanceMeters.toDouble()).coerceIn(0.0, 1.0)
             } else {
@@ -2090,6 +2133,7 @@ object NavigatorHolder {
         isTrafficReevaluating = false
         pendingFirstFixReroute = false
         pendingTimeoutRetryReroute = false
+        lastMonotonicRemainingMeters = null
         lastValidRoadSnappedPoint = null
         lastObservedLateralMeters = null
         lastMultipathJumpAtMs = 0L
@@ -2109,6 +2153,7 @@ object NavigatorHolder {
         activeStepIndex = 0
         trackedStepIndex = -1
         currentStepInitialDistanceMeters = 0
+        lastMonotonicRemainingMeters = null
         lastMatchedRoutePointIndex = 0
         etaStabilizer.reset()
         stepWatchdog.reset()
@@ -2190,7 +2235,11 @@ object NavigatorHolder {
             val prevStep = plan.steps.getOrNull(currentStepIndex - 1)
             val prevCumSec = prevStep?.cumulativeTravelTimeSeconds ?: 0
             val approachTotalSec = (stepCumSec - prevCumSec).coerceAtLeast(0)
-            val approachTotalMeters = (prevStep?.distanceMeters ?: currentStep.distanceMeters).coerceAtLeast(1)
+            val approachTotalMeters = (if (currentStep.routeOffsetMeters > 0) {
+                currentStep.legDistanceMeters
+            } else {
+                prevStep?.legDistanceMeters ?: currentStep.legDistanceMeters
+            }).coerceAtLeast(1)
             val approachFrac = (distanceToCurrentStepMeters.toDouble() / approachTotalMeters.toDouble()).coerceIn(0.0, 1.0)
             val remainingAfterStepSec = (plan.totalDurationSeconds - stepCumSec).coerceAtLeast(0)
             return (approachTotalSec * approachFrac + remainingAfterStepSec).roundToInt().coerceAtLeast(0)

@@ -3,26 +3,36 @@ package com.example.uniden
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
-import java.text.SimpleDateFormat
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 enum class BlePacketDirection(val badge: String) {
     RX_NOTIFY("RX"),
     RX_READ("READ"),
     TX_WRITE("TX"),
-    GATT_EVENT("EVT")
+    GATT_EVENT("EVT");
+
+    companion object {
+        fun fromBadge(badge: String): BlePacketDirection {
+            return entries.firstOrNull { it.badge.equals(badge.trim(), ignoreCase = true) }
+                ?: GATT_EVENT
+        }
+    }
 }
 
 data class BleHexPacketEntry(
@@ -38,24 +48,51 @@ data class BleHexPacketEntry(
 )
 
 /**
- * Thread-safe diagnostic logger capturing raw Uniden R8 BLE GATT hexadecimal packets
- * (incoming notifications, reads, outgoing commands, and GATT discovery/status events)
- * for real-time inspection in the Devices and Diagnostics UIs.
+ * Thread-safe, disk-backed diagnostic logger capturing raw Uniden BLE GATT hexadecimal packets
+ * (incoming notifications, reads, outgoing commands, and GATT connection/drop/watchdog events)
+ * for real-time inspection and post-drive export in the Devices and Diagnostics UIs.
  *
- * Enforces a strict FIFO (oldest-first) buffer cap of [MAX_BUFFER_BYTES] (5 MB) or
- * [MAX_ENTRIES] (3,000 latest frames), whichever is reached first.
+ * Enforces a strict FIFO (oldest-first) buffer cap of [MAX_BUFFER_BYTES] (5 MB) both in memory
+ * and in the rolling log file stored under `filesDir/ble_logs/radarhud_ble_rolling.log`, so
+ * post-drive exports survive disconnects, service teardown, and app restarts.
  */
 object BlePacketLogger {
 
+    private const val TAG = "BlePacketLogger"
     const val MAX_ENTRIES: Int = 3_000
     const val MAX_BUFFER_BYTES: Long = 5L * 1_048_576L // 5 MB FIFO cap
+    private const val ROLLING_TRIM_TARGET_BYTES: Long = (MAX_BUFFER_BYTES * 4L) / 5L // Keep newest 4 MB on trim
+    private const val ROLLING_DIR_NAME = "ble_logs"
+    private const val ROLLING_FILE_NAME = "radarhud_ble_rolling.log"
     private const val EXPORTS_SUBDIR = "exports"
     private const val LOG_MIME_TYPE = "text/plain"
+    private const val PERIODIC_FLUSH_LINE_THRESHOLD = 32
+    private const val PERIODIC_FLUSH_INTERVAL_MS = 10_000L
 
     private val FILE_TS_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.US).withZone(ZoneOffset.UTC)
 
+    private val LINE_TS_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).withZone(ZoneId.systemDefault())
+
     private val idGenerator = AtomicLong(0L)
+    private val diskLock = Any()
+    private val pendingDiskLines = ArrayDeque<String>()
+    private val diskExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "RadarHudBleLogDisk").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var rollingLogFile: File? = null
+
+    @Volatile
+    private var lastDiskFlushAtMs: Long = 0L
+
+    @Volatile
+    private var flushScheduled: Boolean = false
 
     private val _entries = MutableStateFlow<List<BleHexPacketEntry>>(emptyList())
     val entries: StateFlow<List<BleHexPacketEntry>> = _entries.asStateFlow()
@@ -71,6 +108,43 @@ object BlePacketLogger {
 
     private val _verboseRawBleDebugLogging = MutableStateFlow(false)
     val verboseRawBleDebugLogging: StateFlow<Boolean> = _verboseRawBleDebugLogging.asStateFlow()
+
+    /**
+     * Binds the rolling disk log file in `filesDir/ble_logs/` and reloads any persisted
+     * post-drive entries into memory when the in-memory ring buffer is empty.
+     */
+    fun init(context: Context) {
+        val ctx = context.applicationContext ?: context
+        appContext = ctx
+        val file = ensureRollingFileLocked(ctx)
+        if (_entries.value.isEmpty() && file != null && file.exists() && file.length() > 0L) {
+            reloadMemoryFromRollingFile(file)
+        }
+    }
+
+    private fun ensureRollingFileLocked(context: Context? = appContext): File? {
+        rollingLogFile?.let { existing ->
+            existing.parentFile?.let { parent ->
+                if (!parent.exists()) parent.mkdirs()
+            }
+            return existing
+        }
+        val ctx = context ?: return null
+        val dir = File(ctx.filesDir, ROLLING_DIR_NAME)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val file = File(dir, ROLLING_FILE_NAME)
+        rollingLogFile = file
+        return file
+    }
+
+    fun getRollingLogFile(context: Context? = null): File? {
+        if (context != null) {
+            init(context)
+        }
+        return synchronized(diskLock) { ensureRollingFileLocked(context ?: appContext) }
+    }
 
     fun isVerboseRawBleDebugEnabled(): Boolean = _verboseRawBleDebugLogging.value
 
@@ -108,7 +182,9 @@ object BlePacketLogger {
         entryCount: Int = _entries.value.size,
         usedBytes: Long = _bufferUsedBytes.value
     ): String {
-        return "${formatUsedSpace(usedBytes)} / ${formatMaxSpace()} FIFO • $entryCount/$MAX_ENTRIES frames"
+        val diskBytes = rollingLogFile?.takeIf { it.exists() }?.length() ?: 0L
+        val effectiveBytes = maxOf(usedBytes, diskBytes).coerceAtMost(MAX_BUFFER_BYTES)
+        return "${formatUsedSpace(effectiveBytes)} / ${formatMaxSpace()} FIFO • $entryCount/$MAX_ENTRIES frames"
     }
 
     private fun prependAndEnforceFifoCap(
@@ -165,6 +241,184 @@ object BlePacketLogger {
         }
     }
 
+    private fun formatEntryLine(entry: BleHexPacketEntry): String {
+        val ts = LINE_TS_FORMATTER.format(Instant.ofEpochMilli(entry.timestampMs))
+        val cleanSummary = entry.parseSummary.replace('\n', ' ').replace('\r', ' ')
+        val cleanHex = entry.hexBytes.replace('\n', ' ').replace('\r', ' ')
+        val cleanAscii = entry.asciiPreview.replace('\n', ' ').replace('\r', ' ')
+        return "[$ts] ${entry.direction.badge} ${entry.characteristicUuid} (${entry.byteCount}B) | $cleanHex | $cleanAscii | $cleanSummary"
+    }
+
+    private fun enqueueLineForDisk(entry: BleHexPacketEntry, flushImmediately: Boolean = false) {
+        val line = formatEntryLine(entry)
+        val shouldScheduleFlush: Boolean
+        synchronized(diskLock) {
+            pendingDiskLines.addLast(line)
+            val nowMs = System.currentTimeMillis()
+            val overdue = (nowMs - lastDiskFlushAtMs) >= PERIODIC_FLUSH_INTERVAL_MS
+            val batchReady = pendingDiskLines.size >= PERIODIC_FLUSH_LINE_THRESHOLD
+            shouldScheduleFlush = (flushImmediately || batchReady || overdue) && !flushScheduled
+            if (shouldScheduleFlush) {
+                flushScheduled = true
+            }
+        }
+        if (shouldScheduleFlush && rollingLogFile != null) {
+            runCatching {
+                diskExecutor.execute {
+                    flushPendingLinesToDiskInternal()
+                }
+            }.onFailure {
+                synchronized(diskLock) { flushScheduled = false }
+            }
+        }
+    }
+
+    /**
+     * Synchronously flushes all buffered BLE packets and diagnostic lines to the rolling disk log
+     * and enforces the 5 MB FIFO cap. Safe to call on BLE disconnect, service teardown, or export.
+     */
+    fun flushToDiskNow() {
+        flushPendingLinesToDiskInternal()
+    }
+
+    private fun flushPendingLinesToDiskInternal() {
+        val linesToWrite: List<String>
+        val targetFile: File?
+        synchronized(diskLock) {
+            flushScheduled = false
+            targetFile = ensureRollingFileLocked()
+            if (targetFile == null) {
+                // Keep a bounded pending backlog until init(context) binds filesDir
+                while (pendingDiskLines.size > MAX_ENTRIES) {
+                    pendingDiskLines.removeFirstOrNull()
+                }
+                return
+            }
+            if (pendingDiskLines.isEmpty()) {
+                lastDiskFlushAtMs = System.currentTimeMillis()
+                return
+            }
+            linesToWrite = ArrayList(pendingDiskLines)
+            pendingDiskLines.clear()
+            lastDiskFlushAtMs = System.currentTimeMillis()
+        }
+
+        val file = targetFile ?: return
+        synchronized(diskLock) {
+            runCatching {
+                file.parentFile?.let { parent ->
+                    if (!parent.exists()) parent.mkdirs()
+                }
+                FileOutputStream(file, true).bufferedWriter(Charsets.UTF_8).use { writer ->
+                    for (line in linesToWrite) {
+                        writer.write(line)
+                        writer.newLine()
+                    }
+                    writer.flush()
+                }
+                enforceRollingFileFifoCapLocked(file)
+            }.onFailure { err ->
+                Log.w(TAG, "Failed flushing BLE log to disk: ${err.message}")
+            }
+        }
+    }
+
+    private fun enforceRollingFileFifoCapLocked(file: File) {
+        val len = file.length()
+        if (len <= MAX_BUFFER_BYTES) return
+        runCatching {
+            val bytesToKeep = ROLLING_TRIM_TARGET_BYTES.coerceAtMost(MAX_BUFFER_BYTES).toInt()
+            val startOffset = (len - bytesToKeep).coerceAtLeast(0L)
+            val tailBytes = ByteArray((len - startOffset).toInt())
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(startOffset)
+                raf.readFully(tailBytes)
+            }
+            // Advance past the first partial line so the rolling file always starts on a clean line
+            var cleanStart = 0
+            if (startOffset > 0L) {
+                val nlIdx = tailBytes.indexOf('\n'.code.toByte())
+                if (nlIdx in 0 until (tailBytes.size - 1)) {
+                    cleanStart = nlIdx + 1
+                }
+            }
+            val tmp = File(file.parentFile, "$ROLLING_FILE_NAME.tmp")
+            FileOutputStream(tmp, false).use { out ->
+                out.write(tailBytes, cleanStart, tailBytes.size - cleanStart)
+                out.flush()
+            }
+            if (!tmp.renameTo(file)) {
+                FileOutputStream(file, false).use { out ->
+                    out.write(tailBytes, cleanStart, tailBytes.size - cleanStart)
+                    out.flush()
+                }
+                tmp.delete()
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed trimming rolling BLE log: ${err.message}")
+        }
+    }
+
+    private fun reloadMemoryFromRollingFile(file: File) {
+        val rawLines = synchronized(diskLock) {
+            runCatching {
+                if (!file.exists() || file.length() == 0L) emptyList()
+                else file.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+            }.getOrElse { emptyList() }
+        }
+        if (rawLines.isEmpty()) return
+
+        val tailLines = if (rawLines.size > MAX_ENTRIES) {
+            rawLines.subList(rawLines.size - MAX_ENTRIES, rawLines.size)
+        } else {
+            rawLines
+        }
+        val parsedNewestFirst = ArrayList<BleHexPacketEntry>(tailLines.size)
+        var usedBytes = 0L
+        val nowMs = System.currentTimeMillis()
+        for (i in tailLines.lastIndex downTo 0) {
+            val entry = parsePersistedLine(tailLines[i], fallbackTsMs = nowMs) ?: continue
+            val entryBytes = estimateEntryBytes(entry)
+            if (usedBytes + entryBytes > MAX_BUFFER_BYTES) break
+            parsedNewestFirst.add(entry)
+            usedBytes += entryBytes
+        }
+        if (parsedNewestFirst.isNotEmpty() && _entries.value.isEmpty()) {
+            _entries.value = parsedNewestFirst
+            _bufferUsedBytes.value = usedBytes
+            _totalPacketsCaptured.update { maxOf(it, rawLines.size.toLong()) }
+        }
+    }
+
+    private fun parsePersistedLine(line: String, fallbackTsMs: Long): BleHexPacketEntry? {
+        if (!line.startsWith("[")) return null
+        val closeBracket = line.indexOf(']')
+        if (closeBracket <= 1 || closeBracket + 2 >= line.length) return null
+        val rest = line.substring(closeBracket + 2)
+        val parts = rest.split(" | ")
+        val header = parts.getOrNull(0)?.trim().orEmpty()
+        val headerTokens = header.split(' ').filter { it.isNotBlank() }
+        val direction = BlePacketDirection.fromBadge(headerTokens.getOrNull(0).orEmpty())
+        val charUuid = headerTokens.getOrNull(1) ?: "----"
+        val byteToken = headerTokens.getOrNull(2).orEmpty()
+        val byteCount = byteToken.removePrefix("(").removeSuffix("B)").toIntOrNull() ?: 0
+        val hexBytes = parts.getOrNull(1) ?: ""
+        val asciiPreview = parts.getOrNull(2) ?: ""
+        val summary = if (parts.size > 3) parts.drop(3).joinToString(" | ") else ""
+        return BleHexPacketEntry(
+            id = idGenerator.incrementAndGet(),
+            timestampMs = fallbackTsMs,
+            direction = direction,
+            characteristicUuid = charUuid,
+            byteCount = byteCount,
+            hexBytes = hexBytes,
+            asciiPreview = asciiPreview,
+            parseSummary = summary,
+            isParserMatch = !summary.contains("Unmapped", ignoreCase = true) &&
+                !summary.contains("Dropped malformed", ignoreCase = true)
+        )
+    }
+
     fun logPacket(
         direction: BlePacketDirection,
         characteristicUuid: UUID?,
@@ -208,6 +462,7 @@ object BlePacketLogger {
         _entries.update { current ->
             prependAndEnforceFifoCap(current, entry)
         }
+        enqueueLineForDisk(entry, flushImmediately = false)
     }
 
     fun logEvent(summary: String, detailHex: String = "--", characteristicLabel: String = "GATT") {
@@ -227,6 +482,39 @@ object BlePacketLogger {
         _entries.update { current ->
             prependAndEnforceFifoCap(current, entry)
         }
+        enqueueLineForDisk(entry, flushImmediately = false)
+    }
+
+    /**
+     * Appends a concise timestamped BLE lifecycle / drop diagnostic line into both the live
+     * ring buffer and the disk-backed rolling BLE log (bypassing hex-console pause so GATT drop
+     * codes, watchdog triggers, reconnect attempts, and RSSI snapshots are never lost).
+     */
+    fun logDiagnosticEvent(
+        eventType: String,
+        detail: String,
+        characteristicLabel: String = "DIAG",
+        flushImmediately: Boolean = false,
+        timestampMs: Long = System.currentTimeMillis()
+    ) {
+        _totalPacketsCaptured.update { it + 1L }
+        val entry = BleHexPacketEntry(
+            id = idGenerator.incrementAndGet(),
+            timestampMs = timestampMs,
+            direction = BlePacketDirection.GATT_EVENT,
+            characteristicUuid = characteristicLabel,
+            byteCount = 0,
+            hexBytes = eventType,
+            asciiPreview = "",
+            parseSummary = detail,
+            isParserMatch = true
+        )
+        if (!_isPaused.value) {
+            _entries.update { current ->
+                prependAndEnforceFifoCap(current, entry)
+            }
+        }
+        enqueueLineForDisk(entry, flushImmediately = flushImmediately)
     }
 
     fun setPaused(paused: Boolean) {
@@ -241,36 +529,89 @@ object BlePacketLogger {
         _entries.value = emptyList()
         _bufferUsedBytes.value = 0L
         _totalPacketsCaptured.value = 0L
+        synchronized(diskLock) {
+            pendingDiskLines.clear()
+            rollingLogFile?.let { file ->
+                runCatching {
+                    if (file.exists()) file.delete()
+                }
+            }
+        }
     }
 
-    fun exportTextReport(): String {
-        val formatter = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    fun getExportableEntryCount(context: Context? = null): Int {
+        if (context != null) {
+            init(context)
+        }
+        flushToDiskNow()
+        val diskLineCount = synchronized(diskLock) {
+            val file = ensureRollingFileLocked(context ?: appContext)
+            if (file != null && file.exists() && file.length() > 0L) {
+                runCatching {
+                    file.useLines(Charsets.UTF_8) { seq -> seq.count { it.isNotBlank() } }
+                }.getOrDefault(0)
+            } else {
+                0
+            }
+        }
+        return if (diskLineCount > 0) diskLineCount else _entries.value.size
+    }
+
+    fun exportTextReport(context: Context? = null): String {
+        if (context != null) {
+            init(context)
+        }
+        flushToDiskNow()
+
+        val diskLines: List<String>
+        val diskBytes: Long
+        synchronized(diskLock) {
+            val file = ensureRollingFileLocked(context ?: appContext)
+            if (file != null && file.exists() && file.length() > 0L) {
+                diskLines = runCatching {
+                    file.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+                }.getOrElse { emptyList() }
+                diskBytes = file.length()
+            } else {
+                diskLines = emptyList()
+                diskBytes = 0L
+            }
+        }
+
+        if (diskLines.isNotEmpty()) {
+            val header = buildString {
+                append("# RadarHUD Raw BLE Hex & Diagnostics Log (Disk-Backed Rolling FIFO)\n")
+                append("# Persisted Lines: ${diskLines.size} (Rolling Disk: ${formatUsedSpace(diskBytes)} / ${formatMaxSpace()} FIFO Cap)\n")
+                append("# Live Memory Buffer: ${_entries.value.size} / $MAX_ENTRIES • Total Session Packets: ${maxOf(_totalPacketsCaptured.value, diskLines.size.toLong())} • Verbose Raw: ${if (_verboseRawBleDebugLogging.value) "ON" else "OFF"}\n")
+            }
+            return header + diskLines.joinToString("\n")
+        }
+
         val snapshot = _entries.value
         if (snapshot.isEmpty()) return "No BLE packets captured."
         val header = buildString {
-            append("# RadarHUD Raw BLE Hex Log\n")
+            append("# RadarHUD Raw BLE Hex & Diagnostics Log\n")
             append("# Buffered Frames: ${snapshot.size} / $MAX_ENTRIES (FIFO Cap: ${formatUsedSpace(computeTotalBytes(snapshot))} / ${formatMaxSpace()})\n")
             append("# Total Packets Captured: ${_totalPacketsCaptured.value} • Verbose Raw: ${if (_verboseRawBleDebugLogging.value) "ON" else "OFF"}\n")
         }
-        val body = snapshot.asReversed().joinToString("\n") { e ->
-            val ts = formatter.format(Date(e.timestampMs))
-            "[$ts] ${e.direction.badge} ${e.characteristicUuid} (${e.byteCount}B) | ${e.hexBytes} | ${e.asciiPreview} | ${e.parseSummary}"
-        }
+        val body = snapshot.asReversed().joinToString("\n") { e -> formatEntryLine(e) }
         return "$header$body"
     }
 
     fun writeExportLogFile(
         context: Context,
-        content: String = exportTextReport(),
+        content: String? = null,
         nowMs: Long = System.currentTimeMillis()
     ): File {
+        init(context)
+        val report = content ?: exportTextReport(context)
         val dir = File(context.cacheDir, EXPORTS_SUBDIR)
         if (!dir.exists()) {
             dir.mkdirs()
         }
         val stamp = FILE_TS_FORMATTER.format(Instant.ofEpochMilli(nowMs))
         val file = File(dir, "radarhud_ble_hex_${stamp}.txt")
-        file.writeText(content, Charsets.UTF_8)
+        file.writeText(report, Charsets.UTF_8)
         return file
     }
 
