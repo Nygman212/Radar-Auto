@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,6 +46,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -112,6 +114,29 @@ fun SettingsScreen(
     val isDriverModeMotionLocked = isMovingAboveLockSpeed && !passengerOverrideConfirmed
     var pendingDriverModeTarget by rememberSaveable { mutableStateOf<DriverMode?>(null) }
     var showPassengerConfirmDialog by rememberSaveable { mutableStateOf(false) }
+
+    val pendingExpandApiKeys by viewModel.pendingExpandApiKeysSection.collectAsStateWithLifecycle()
+    var apiKeysExpanded by rememberSaveable { mutableStateOf(false) }
+    val compactListState = rememberLazyListState()
+    val expandedRightListState = rememberLazyListState()
+
+    LaunchedEffect(pendingExpandApiKeys, isExpandedWidth) {
+        if (pendingExpandApiKeys) {
+            apiKeysExpanded = true
+            viewModel.consumeExpandApiKeysSection()
+            val targetListState = if (isExpandedWidth) expandedRightListState else compactListState
+            val apiKeysItemIndex = targetListState.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.key == "section_api_keys" }?.index
+            if (apiKeysItemIndex == null) {
+                val fallbackIndex = if (isExpandedWidth) {
+                    if (uiPolicy.showCorridorFiltersCard) 4 else 3
+                } else {
+                    if (uiPolicy.showCorridorFiltersCard) 10 else 9
+                }
+                runCatching { targetListState.animateScrollToItem(fallbackIndex) }
+            }
+        }
+    }
 
     val handleRequestDriverModeChange: (DriverMode) -> Unit = { targetMode ->
         if (targetMode != driverMode) {
@@ -236,6 +261,20 @@ fun SettingsScreen(
             )
         }
 
+        // 5c. API Keys & Integrations (Collapsible; accessible in both STANDARD and ENTHUSIAST modes)
+        item(key = "section_api_keys", contentType = "collapsible_api_keys") {
+            SettingsApiKeysSection(
+                viewModel = viewModel,
+                expanded = apiKeysExpanded,
+                onToggleExpanded = { apiKeysExpanded = !apiKeysExpanded },
+                isMotionLocked = isDriverModeMotionLocked,
+                onRequirePassengerConfirm = {
+                    pendingDriverModeTarget = null
+                    showPassengerConfirmDialog = true
+                }
+            )
+        }
+
         // 6. Compact System & API Health Status Row (taps through to Diagnostics only when unlocked)
         item(key = "section_system_api_health", contentType = "system_health") {
             SettingsSystemApiHealthRow(
@@ -304,6 +343,7 @@ fun SettingsScreen(
                 content = primaryAppearanceAndMapItems
             )
             LazyColumn(
+                state = expandedRightListState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
@@ -315,6 +355,7 @@ fun SettingsScreen(
         }
     } else {
         LazyColumn(
+            state = compactListState,
             modifier = modifier
                 .fillMaxSize()
                 .testTag("settings_screen_list"),

@@ -158,7 +158,7 @@ class CarMapThemeScreen(carContext: CarContext) : Screen(carContext) {
             val trafficSubtitle = if (tomTomConfigured) {
                 "TomTom Orbis live flow, incidents & ETA delays"
             } else {
-                "Add TOMTOM_API_KEY in Secrets to enable Orbis traffic"
+                "Add a TomTom key in Settings → API Keys & Integrations to enable Orbis traffic"
             }
             val overlayListBuilder = ItemList.Builder()
                 .addItem(

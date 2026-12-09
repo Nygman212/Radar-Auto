@@ -20,9 +20,8 @@ class RadarHudApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.service.ApiKeyVault.init(this)
         com.example.service.CrashRingBuffer.install(this)
-        com.example.ai.registerFirebaseAppContext(this)
-        com.example.ai.ensureFirebaseInitialized(this)
         com.example.service.SelfModeDriveReplayEngine.resetOnProcessStart()
 
         // Load osmdroid config FIRST, then enforce unique User-Agent, durable noBackupFilesDir,

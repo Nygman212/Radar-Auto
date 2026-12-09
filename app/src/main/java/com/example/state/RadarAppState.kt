@@ -296,6 +296,9 @@ object RadarAppState {
     private val _tomTomApiHealth = MutableStateFlow(TomTomApiHealthState())
     val tomTomApiHealth: StateFlow<TomTomApiHealthState> = _tomTomApiHealth.asStateFlow()
 
+    private val _tomTomKeyRevision = MutableStateFlow(0L)
+    val tomTomKeyRevision: StateFlow<Long> = _tomTomKeyRevision.asStateFlow()
+
     private val _aiTriageHealth = MutableStateFlow(AiTriageHealthState())
     val aiTriageHealth: StateFlow<AiTriageHealthState> = _aiTriageHealth.asStateFlow()
 
@@ -1854,6 +1857,23 @@ object RadarAppState {
         )
     }
 
+    /**
+     * Emits a lightweight revision increment whenever the TomTom API key is saved, updated, or
+     * cleared so active Phone and Android Auto map surfaces refresh live without clearing any
+     * cached tiles or requiring an app restart.
+     */
+    fun bumpTomTomKeyRevision(): Long {
+        val next = _tomTomKeyRevision.value + 1L
+        _tomTomKeyRevision.value = next
+        if (_tomTomApiHealth.value.status == TomTomHealthStatus.KEY_ERROR) {
+            _tomTomApiHealth.value = TomTomApiHealthState(
+                status = TomTomHealthStatus.UNCHECKED,
+                lastUpdatedAtMs = System.currentTimeMillis()
+            )
+        }
+        return next
+    }
+
     fun recordAiTriageAnalyzing(analyzing: Boolean) {
         _aiTriageHealth.update { current ->
             current.copy(isAnalyzing = analyzing)
@@ -1865,8 +1885,9 @@ object RadarAppState {
         errorMessage: String? = null,
         nowMs: Long = System.currentTimeMillis()
     ) {
+        val sanitizedError = errorMessage?.let { com.example.service.ApiKeyVault.redactSecrets(it) }
         _aiTriageHealth.update { current ->
-            if (errorMessage == null) {
+            if (sanitizedError == null) {
                 current.copy(
                     isAnalyzing = false,
                     lastLatencyMs = latencyMs.coerceAtLeast(0L),
@@ -1877,7 +1898,7 @@ object RadarAppState {
                 current.copy(
                     isAnalyzing = false,
                     lastLatencyMs = latencyMs.coerceAtLeast(0L),
-                    lastError = errorMessage
+                    lastError = sanitizedError
                 )
             }
         }
@@ -2902,8 +2923,9 @@ object RadarAppState {
     }
 
     fun appendLog(tag: String, message: String, isWarning: Boolean = false) {
+        val safeMessage = com.example.service.ApiKeyVault.redactSecrets(message)
         _activityLog.update { current ->
-            (listOf(ActivityLogEntry(tag = tag, message = message, isWarning = isWarning)) + current)
+            (listOf(ActivityLogEntry(tag = tag, message = safeMessage, isWarning = isWarning)) + current)
                 .take(40)
         }
     }

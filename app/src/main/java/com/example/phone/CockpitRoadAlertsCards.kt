@@ -463,12 +463,15 @@ internal fun AiIntelligenceHubCard(
     briefState: AiBriefUiState,
     onSummarizeR8: () -> Unit,
     onGenerateBrief: () -> Unit,
-    onSpeak: (String) -> Unit
+    onSpeak: (String) -> Unit,
+    onOpenApiKeysSettings: () -> Unit = {}
 ) {
     val tc = RadarTheme.colors
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val activeCapabilities by RadarAppState.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val unidenState by RadarAppState.unidenConnectionState.collectAsStateWithLifecycle()
+    val apiKeyVaultState by com.example.service.ApiKeyVault.state.collectAsStateWithLifecycle()
+    val hasGeminiKey = apiKeyVaultState.hasEffectiveGeminiKey
     val isDetectorConnected = unidenState is UnidenConnectionState.Connected
     val detectorShortLabel = if (isDetectorConnected) {
         activeCapabilities.shortName.ifBlank { "DET" }
@@ -559,15 +562,19 @@ internal fun AiIntelligenceHubCard(
                     status = threatStatus,
                     detectorShortLabel = detectorTelemetryShort,
                     detectorFullLabel = detectorFullLabel,
+                    hasGeminiKey = hasGeminiKey,
                     onSummarizeAndSpeak = onSummarizeR8,
-                    onSpeakAgain = onSpeak
+                    onSpeakAgain = onSpeak,
+                    onOpenApiKeysSettings = onOpenApiKeysSettings
                 )
             } else {
                 DriveBriefSection(
                     state = briefState,
                     detectorFullLabel = detectorFullLabel,
+                    hasGeminiKey = hasGeminiKey,
                     onGenerateBrief = onGenerateBrief,
-                    onSpeakBrief = onSpeak
+                    onSpeakBrief = onSpeak,
+                    onOpenApiKeysSettings = onOpenApiKeysSettings
                 )
             }
         }
@@ -607,12 +614,22 @@ private fun R8ThreatSection(
     status: ThreatSummaryStatus,
     detectorShortLabel: String,
     detectorFullLabel: String,
+    hasGeminiKey: Boolean = true,
     onSummarizeAndSpeak: () -> Unit,
-    onSpeakAgain: (String) -> Unit
+    onSpeakAgain: (String) -> Unit,
+    onOpenApiKeysSettings: () -> Unit = {}
 ) {
     val tc = RadarTheme.colors
     val isAnalyzing = status is ThreatSummaryStatus.Analyzing
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (!hasGeminiKey) {
+            GeminiKeyNeededInlineCta(
+                description = "Add a Google Gemini API key in Settings → API Keys & Integrations to generate AI Threat Briefs.",
+                testTagPrefix = "threat_brief_missing_key",
+                onOpenApiKeysSettings = onOpenApiKeysSettings
+            )
+            return
+        }
         Text(
             text = if (recentAlertsCount == 0) "No recent $detectorShortLabel hits buffered"
             else "$recentAlertsCount recent $detectorShortLabel telemetry event(s)",
@@ -737,12 +754,22 @@ private fun R8ThreatSection(
 private fun DriveBriefSection(
     state: AiBriefUiState,
     detectorFullLabel: String,
+    hasGeminiKey: Boolean = true,
     onGenerateBrief: () -> Unit,
-    onSpeakBrief: (String) -> Unit
+    onSpeakBrief: (String) -> Unit,
+    onOpenApiKeysSettings: () -> Unit = {}
 ) {
     val tc = RadarTheme.colors
     val isLoading = state is AiBriefUiState.Loading
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (!hasGeminiKey) {
+            GeminiKeyNeededInlineCta(
+                description = "Add a Google Gemini API key in Settings → API Keys & Integrations to generate live Drive Briefs.",
+                testTagPrefix = "drive_brief_missing_key",
+                onOpenApiKeysSettings = onOpenApiKeysSettings
+            )
+            return
+        }
         Text(
             text = "Live corridor & detector synthesis",
             style = MaterialTheme.typography.labelSmall,
@@ -870,6 +897,63 @@ private fun DriveBriefSection(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun GeminiKeyNeededInlineCta(
+    description: String,
+    testTagPrefix: String,
+    onOpenApiKeysSettings: () -> Unit
+) {
+    val tc = RadarTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(tc.cardElevated)
+            .border(1.dp, tc.accent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .padding(14.dp)
+            .testTag("${testTagPrefix}_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = tc.accent,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "Gemini API Key Required",
+                style = MaterialTheme.typography.titleSmall,
+                color = tc.textPrimary
+            )
+        }
+        Text(
+            text = description,
+            style = MaterialTheme.typography.bodySmall,
+            color = tc.textSecondary
+        )
+        FilledTonalButton(
+            onClick = onOpenApiKeysSettings,
+            colors = settingsThemePrimaryButtonColors(),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("${testTagPrefix}_button")
+        ) {
+            Text(
+                text = "Configure in Settings → API Keys",
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

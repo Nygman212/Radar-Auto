@@ -205,7 +205,11 @@ internal class RadarNavSurfaceController(
                 viewTheme = initialSettings.mapViewTheme,
                 appThemeMode = initialSettings.appThemeMode
             ).isDark
-            val initialStack = MapThemeResolver.resolveTileStack(initialIsDark, initialSettings.mapViewTheme)
+            val initialStack = MapThemeResolver.resolveTileStack(
+                isDark = initialIsDark,
+                viewTheme = initialSettings.mapViewTheme,
+                preferCachedTilesWhenKeyMissing = true
+            )
             val cachedProvider = com.example.service.MapTileCacheManager.createTileProvider(
                 carContext,
                 initialStack.baseTileSource
@@ -1400,7 +1404,7 @@ internal class RadarNavSurfaceController(
         map.invalidate()
     }
 
-    internal fun applyAutomaticMapStyle() {
+    internal fun applyAutomaticMapStyle(forceKeyRefresh: Boolean = false) {
         val map = screen.osmMapView ?: return
         val carContext = screen.carContext
         val currentSettings = RadarAppState.settings.value
@@ -1411,19 +1415,24 @@ internal class RadarNavSurfaceController(
             viewTheme = viewTheme,
             appThemeMode = currentSettings.appThemeMode
         )
-        if (screen.lastAppliedDarkTheme == decision.isDark &&
+        if (!forceKeyRefresh &&
+            screen.lastAppliedDarkTheme == decision.isDark &&
             screen.lastAppliedViewTheme == viewTheme
         ) return
         screen.lastAppliedDarkTheme = decision.isDark
         screen.lastAppliedViewTheme = viewTheme
 
         runCatching {
-            val stack = MapThemeResolver.resolveTileStack(decision.isDark, viewTheme)
+            val stack = MapThemeResolver.resolveTileStack(
+                isDark = decision.isDark,
+                viewTheme = viewTheme,
+                preferCachedTilesWhenKeyMissing = true
+            )
             val bgColor = MapThemeResolver.loadingBackgroundArgb(decision.isDark)
             val gridColor = MapThemeResolver.loadingGridLineArgb(decision.isDark)
             val baseSourceName = stack.baseTileSource.name()
             val baseSourceChanged = screen.lastAppliedBaseTileSourceName != baseSourceName
-            if (screen.lastAppliedBaseTileSourceName != null && baseSourceChanged) {
+            if (!forceKeyRefresh && screen.lastAppliedBaseTileSourceName != null && baseSourceChanged) {
                 runCatching { map.tileProvider.clearTileCache() }
             }
             screen.lastAppliedBaseTileSourceName = baseSourceName
@@ -1433,7 +1442,7 @@ internal class RadarNavSurfaceController(
                 loadingLineColor = gridColor
                 setColorFilter(MapThemeResolver.colorFilterForTileStack(stack, decision.isDark))
             }
-            if (baseSourceChanged) {
+            if (baseSourceChanged || forceKeyRefresh) {
                 map.setTileSource(stack.baseTileSource)
             }
             screen.labelTileOverlay?.let { existing ->
@@ -1939,14 +1948,14 @@ internal class RadarNavSurfaceController(
                 screen.lastTrafficOverlayIsDark = isDark
             }
             val traffic = screen.trafficTileOverlay ?: MapOverlaysRepository
-                .createTomTomTrafficOsmdroidOverlay(screen.carContext, tomTomKey, isDark = isDark)
+                .createTomTomTrafficOsmdroidOverlay(screen.carContext, apiKey = null, isDark = isDark)
                 .also { screen.trafficTileOverlay = it }
             if (!map.overlays.contains(traffic)) {
                 map.overlays.add(0, traffic)
             }
             if (!headingUpActive) {
                 val incidentsLayer = screen.incidentsTileOverlay ?: MapOverlaysRepository
-                    .createTomTomIncidentsOsmdroidOverlay(screen.carContext, tomTomKey, isDark = isDark)
+                    .createTomTomIncidentsOsmdroidOverlay(screen.carContext, apiKey = null, isDark = isDark)
                     .also { screen.incidentsTileOverlay = it }
                 if (!map.overlays.contains(incidentsLayer)) {
                     map.overlays.add(1.coerceAtMost(map.overlays.size), incidentsLayer)

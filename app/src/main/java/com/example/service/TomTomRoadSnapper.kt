@@ -441,21 +441,28 @@ object TomTomRoadSnapper {
      */
     fun snapFreeDriveBatch(
         fixes: List<RawGpsFix>,
-        apiKeyOverride: String? = MapsConfig.tomTomApiKey()
+        apiKeyOverride: String? = null
     ): List<LatLngPoint>? {
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKeyOverride) ?: return null
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) return null
+        val cleanKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return null
         if (fixes.size < 2) return null
 
         val url = buildSnapToRoadsUrl(cleanKey)
         val body = buildSnapToRoadsRequestBody(fixes).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
+            .header("User-Agent", MapsConfig.USER_AGENT)
             .post(body)
             .build()
 
         return runCatching {
             httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
+                if (!response.isSuccessful) {
+                    if (apiKeyOverride == null && (response.code == 401 || response.code == 403)) {
+                        MapsConfig.recordUnauthorizedResponse()
+                    }
+                    return null
+                }
                 val raw = response.body?.string().orEmpty()
                 val parsed = parseSnapToRoadsResponse(raw)
                 parsed.takeIf { it.size >= 2 }

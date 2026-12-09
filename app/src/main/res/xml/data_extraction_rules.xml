@@ -2,16 +2,22 @@
 <!--
    Privacy-first Data Extraction Rules (Android 12 / API 31+).
    - Cloud backup: includes user preferences & favorites (DataStore),
-     explicitly excludes GPS encounter history databases and osmdroid caches.
+     explicitly excludes the Keystore-encrypted API Key Vault, GPS encounter
+     history databases, and osmdroid caches.
    - Device-to-device transfer: allows encrypted transfer of preferences and
-     alert history databases while excluding transient osmdroid preferences/caches.
+     alert history databases while explicitly excluding the device-bound
+     Keystore-encrypted API Key Vault and transient osmdroid caches.
 -->
 <data-extraction-rules>
     <cloud-backup disableIfNoEncryptionCapabilities="true">
         <include domain="file" path="datastore/" />
+        <exclude domain="file" path="vault/" />
+        <exclude domain="file" path="vault/api_keys.enc" />
     </cloud-backup>
     <device-transfer>
         <include domain="file" path="datastore/" />
         <include domain="database" path="radarhud_alerts_v1.db" />
+        <exclude domain="file" path="vault/" />
+        <exclude domain="file" path="vault/api_keys.enc" />
     </device-transfer>
 </data-extraction-rules>

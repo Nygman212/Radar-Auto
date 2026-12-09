@@ -74,8 +74,13 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
 
         val tomTomKey = MapsConfig.tomTomApiKey()
             ?: return@withContext Result.failure(
-                IllegalStateException("Add TOMTOM_API_KEY in Secrets to enable destination search.")
+                IllegalStateException("Add a TomTom API key in Settings → API Keys & Integrations to enable destination search.")
             )
+        if (MapsConfig.isInUnauthorizedCooldown()) {
+            return@withContext Result.failure(
+                IllegalStateException("TomTom API key was rejected (HTTP 401/403). Verify your key in Settings → API Keys & Integrations.")
+            )
+        }
 
         val originPt = originLocation?.let { LatLngPoint(it.latitude, it.longitude) }
         val tomTomResult = queryTomTomSearch(trimmed, originPt, tomTomKey)
@@ -110,7 +115,7 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
             .filter { it.isNotBlank() }
             .joinToString(", ")
         val tomTomKey = MapsConfig.tomTomApiKey()
-        if (lookupQuery.isNotBlank() && tomTomKey != null) {
+        if (lookupQuery.isNotBlank() && tomTomKey != null && !MapsConfig.isInUnauthorizedCooldown()) {
             val resolved = queryTomTomSearch(lookupQuery, originPoint = null, apiKey = tomTomKey)
                 .getOrNull()
                 ?.firstOrNull()
@@ -169,6 +174,9 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
 
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
+                if (resp.code == 401 || resp.code == 403) {
+                    MapsConfig.recordUnauthorizedResponse()
+                }
                 throw IllegalStateException("TomTom Search HTTP ${resp.code}")
             }
             parseTomTomSearchResponse(resp.body?.string().orEmpty(), originPoint)

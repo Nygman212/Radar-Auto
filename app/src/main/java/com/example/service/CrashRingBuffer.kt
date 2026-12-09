@@ -147,7 +147,7 @@ object CrashRingBuffer {
                 appendLine("Stack Trace:")
                 appendLine(entry.stackTrace)
             }
-        }.trimEnd()
+        }.trimEnd().let { ApiKeyVault.redactSecrets(it) }
     }
 
     private fun recordInternal(
@@ -164,9 +164,11 @@ object CrashRingBuffer {
         } else {
             0
         }
-        val hudState = buildHudStateSummary(extraContext)
-        val summary = "${throwable::class.java.simpleName}: ${throwable.message.orEmpty().ifBlank { "no message" }}"
-        val stackText = formatStackTrace(throwable)
+        val hudState = ApiKeyVault.redactSecrets(buildHudStateSummary(extraContext))
+        val summary = ApiKeyVault.redactSecrets(
+            "${throwable::class.java.simpleName}: ${throwable.message.orEmpty().ifBlank { "no message" }}"
+        )
+        val stackText = ApiKeyVault.redactSecrets(formatStackTrace(throwable))
 
         val entry = CrashRingEntry(
             timestampMs = nowMs,

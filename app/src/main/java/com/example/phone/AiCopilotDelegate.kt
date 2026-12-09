@@ -2,8 +2,8 @@ package com.example.phone
 
 import android.app.Application
 import android.util.Log
+import com.example.ai.MissingGeminiApiKeyException
 import com.example.ai.RadarAiRepository
-import com.example.ai.ensureAppCheckInitialized
 import com.example.ai.formatAiErrorMessage
 import com.example.db.AlertDatabaseRepository
 import com.example.service.UnidenThreatSummaryService
@@ -21,7 +21,7 @@ import kotlinx.coroutines.withTimeout
 private const val AI_DELEGATE_TAG = "RadarHudAiVM"
 
 /**
- * Cohesive delegate owning Firebase AI Logic drive briefs, streaming Co-Pilot chat,
+ * Cohesive delegate owning direct Gemini REST drive briefs, Co-Pilot chat,
  * R8 threat summaries, and AI encounter classification for [RadarHudViewModel].
  */
 internal class AiCopilotDelegate(
@@ -43,7 +43,6 @@ internal class AiCopilotDelegate(
         scope.launch {
             _aiBriefState.value = AiBriefUiState.Loading
             try {
-                ensureAppCheckInitialized(application)
                 val brief = withTimeout(60_000L) {
                     RadarAiRepository.generateDriveBrief(
                         speedMph = RadarAppState.currentSpeedMph.value,
@@ -51,10 +50,18 @@ internal class AiCopilotDelegate(
                         filterMode = RadarAppState.filterMode.value,
                         unidenState = RadarAppState.unidenConnectionState.value,
                         activeRadar = RadarAppState.activeRadarAlert.value,
-                        alertsAhead = RadarAppState.filteredSabreAlerts.value
+                        alertsAhead = RadarAppState.filteredSabreAlerts.value,
+                        context = application,
+                        activeBogeys = RadarAppState.activeTrackedBogeys.value,
+                        activeThreatUiState = RadarAppState.activeThreatUiState.value,
+                        rfSuppressionReason = RadarAppState.activeAlertSuppressionReason.value
                     )
                 }
                 _aiBriefState.value = AiBriefUiState.Success(brief)
+            } catch (e: MissingGeminiApiKeyException) {
+                _aiBriefState.value = AiBriefUiState.Error(
+                    formatAiErrorMessage(e, MissingGeminiApiKeyException.DEFAULT_MESSAGE)
+                )
             } catch (e: TimeoutCancellationException) {
                 Log.e(AI_DELEGATE_TAG, "AI drive brief timed out", e)
                 _aiBriefState.value = AiBriefUiState.Error(
@@ -63,7 +70,7 @@ internal class AiCopilotDelegate(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(AI_DELEGATE_TAG, "Firebase AI drive brief failed", e)
+                Log.e(AI_DELEGATE_TAG, "Gemini drive brief failed", e)
                 _aiBriefState.value = AiBriefUiState.Error(
                     formatAiErrorMessage(e, "Unable to generate drive briefing.")
                 )
@@ -87,7 +94,6 @@ internal class AiCopilotDelegate(
             _copilotState.value = CopilotUiState.Loading
             val accumulated = StringBuilder()
             try {
-                ensureAppCheckInitialized(application)
                 withTimeout(60_000L) {
                     RadarAiRepository.streamCopilotAnswer(
                         userQuestion = trimmed,
@@ -96,7 +102,11 @@ internal class AiCopilotDelegate(
                         filterMode = RadarAppState.filterMode.value,
                         unidenState = RadarAppState.unidenConnectionState.value,
                         activeRadar = RadarAppState.activeRadarAlert.value,
-                        alertsAhead = RadarAppState.filteredSabreAlerts.value
+                        alertsAhead = RadarAppState.filteredSabreAlerts.value,
+                        context = application,
+                        activeBogeys = RadarAppState.activeTrackedBogeys.value,
+                        activeThreatUiState = RadarAppState.activeThreatUiState.value,
+                        rfSuppressionReason = RadarAppState.activeAlertSuppressionReason.value
                     ).collect { chunk ->
                         accumulated.append(chunk)
                         _copilotState.value = CopilotUiState.Streaming(accumulated.toString())
@@ -111,15 +121,19 @@ internal class AiCopilotDelegate(
                 } else {
                     _copilotState.value = CopilotUiState.Error("Gemini returned an empty response.")
                 }
+            } catch (e: MissingGeminiApiKeyException) {
+                _copilotState.value = CopilotUiState.Error(
+                    formatAiErrorMessage(e, MissingGeminiApiKeyException.DEFAULT_MESSAGE)
+                )
             } catch (e: TimeoutCancellationException) {
-                Log.e(AI_DELEGATE_TAG, "Co-Pilot streaming timed out", e)
+                Log.e(AI_DELEGATE_TAG, "Co-Pilot request timed out", e)
                 _copilotState.value = CopilotUiState.Error(
                     "Co-Pilot timed out after 60 seconds. Please try again."
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(AI_DELEGATE_TAG, "Co-Pilot streaming failed", e)
+                Log.e(AI_DELEGATE_TAG, "Co-Pilot request failed", e)
                 _copilotState.value = CopilotUiState.Error(
                     formatAiErrorMessage(e, "Co-Pilot request failed.")
                 )
@@ -138,9 +152,12 @@ internal class AiCopilotDelegate(
         scope.launch {
             RadarAppState.setTaggingEncounters(true)
             try {
-                ensureAppCheckInitialized(application)
                 val results = withTimeout(45_000L) {
-                    RadarAiRepository.classifyAlertEncounters(targets, all)
+                    RadarAiRepository.classifyAlertEncounters(
+                        encounters = targets,
+                        allHistoricalEncounters = all,
+                        context = application
+                    )
                 }
                 val map = results.associateBy { it.encounterId }
                 val updated = targets.mapNotNull { enc ->

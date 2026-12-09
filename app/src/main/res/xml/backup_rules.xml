@@ -2,9 +2,12 @@
 <!--
    Privacy-first Auto Backup rules (Android 11 / API 30 and below).
    Backs up user preferences (DataStore settings, favorites, lockouts),
-   while explicitly excluding raw GPS radar encounter history databases,
-   cached osmdroid map tiles, and diagnostic caches.
+   while explicitly excluding the Keystore-encrypted API Key Vault,
+   raw GPS radar encounter history databases, cached osmdroid map tiles,
+   and diagnostic caches.
 -->
 <full-backup-content>
     <include domain="file" path="datastore/" />
+    <exclude domain="file" path="vault/" />
+    <exclude domain="file" path="vault/api_keys.enc" />
 </full-backup-content>

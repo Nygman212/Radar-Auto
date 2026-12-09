@@ -69,9 +69,11 @@ object MapOverlaysRepository {
 
     /**
      * TomTom Orbis Traffic Flow Extended Tiles (API v2) matched to active Day/Night style.
+     * Resolves the runtime TomTom key dynamically on each tile request unless an explicit test key
+     * override is supplied, and returns an empty URL during 401/403 cooldown.
      */
-    fun createTomTomTrafficTileSource(apiKey: String, isDark: Boolean = true): OnlineTileSourceBase {
-        val cleanKey = apiKey.trim()
+    fun createTomTomTrafficTileSource(apiKey: String? = null, isDark: Boolean = true): OnlineTileSourceBase {
+        val pinnedKey = MapsConfig.sanitizeApiKey(apiKey)?.takeIf { it != MapsConfig.tomTomApiKey() }
         val style = if (isDark) "dark" else "light"
         return object : OnlineTileSourceBase(
             if (isDark) "TomTomOrbisTrafficFlowDark" else "TomTomOrbisTrafficFlowLight",
@@ -82,17 +84,23 @@ object MapOverlaysRepository {
             arrayOf(MapsConfig.TOMTOM_ORBIS_TRAFFIC_FLOW_TILE_BASE_URL)
         ) {
             override fun getTileURLString(pMapTileIndex: Long): String {
+                val activeKey = if (pinnedKey != null) {
+                    pinnedKey
+                } else {
+                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    MapsConfig.tomTomApiKey() ?: return ""
+                }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)
                 val x = MapTileIndex.getX(pMapTileIndex)
                 val y = MapTileIndex.getY(pMapTileIndex)
-                return "$baseUrl/$zoom/$x/$y?apiVersion=2&key=$cleanKey&style=$style"
+                return "$baseUrl/$zoom/$x/$y?apiVersion=2&key=$activeKey&style=$style"
             }
         }
     }
 
     fun createTomTomTrafficOsmdroidOverlay(
         context: Context,
-        apiKey: String,
+        apiKey: String? = null,
         isDark: Boolean = true
     ): TilesOverlay {
         val provider = MapTileCacheManager.createTileProvider(
@@ -109,8 +117,8 @@ object MapOverlaysRepository {
      * TomTom Orbis Traffic Incidents Extended Tiles (API v1) rendering live crashes, closures,
      * roadworks, and congestion icons matched to active Day/Night style.
      */
-    fun createTomTomIncidentsTileSource(apiKey: String, isDark: Boolean = true): OnlineTileSourceBase {
-        val cleanKey = apiKey.trim()
+    fun createTomTomIncidentsTileSource(apiKey: String? = null, isDark: Boolean = true): OnlineTileSourceBase {
+        val pinnedKey = MapsConfig.sanitizeApiKey(apiKey)?.takeIf { it != MapsConfig.tomTomApiKey() }
         val style = if (isDark) "dark" else "light"
         return object : OnlineTileSourceBase(
             if (isDark) "TomTomOrbisIncidentsDark" else "TomTomOrbisIncidentsLight",
@@ -121,17 +129,23 @@ object MapOverlaysRepository {
             arrayOf(MapsConfig.TOMTOM_ORBIS_TRAFFIC_INCIDENTS_TILE_BASE_URL)
         ) {
             override fun getTileURLString(pMapTileIndex: Long): String {
+                val activeKey = if (pinnedKey != null) {
+                    pinnedKey
+                } else {
+                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    MapsConfig.tomTomApiKey() ?: return ""
+                }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)
                 val x = MapTileIndex.getX(pMapTileIndex)
                 val y = MapTileIndex.getY(pMapTileIndex)
-                return "$baseUrl/$zoom/$x/$y.png?apiVersion=1&key=$cleanKey&style=$style"
+                return "$baseUrl/$zoom/$x/$y.png?apiVersion=1&key=$activeKey&style=$style"
             }
         }
     }
 
     fun createTomTomIncidentsOsmdroidOverlay(
         context: Context,
-        apiKey: String,
+        apiKey: String? = null,
         isDark: Boolean = true
     ): TilesOverlay {
         val provider = MapTileCacheManager.createTileProvider(

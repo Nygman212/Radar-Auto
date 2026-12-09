@@ -109,7 +109,6 @@ import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import com.google.firebase.FirebaseApp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -236,7 +235,7 @@ data class DiagnosticsSystemSnapshot(
                 appendLine("- ${item.label}: ${item.badgeText} ${item.value}")
             }
             appendLine("AI Models: Co-Pilot=$aiCopilotModelId | Tagging=$aiTaggingModelId")
-        }.trimEnd()
+        }.trimEnd().let { com.example.service.ApiKeyVault.redactSecrets(it) }
     }
 }
 
@@ -570,18 +569,27 @@ fun buildDiagnosticsSystemSnapshot(
     )
 
     // 4. API & 21-Day Tile Cache Health
+    val vaultState = com.example.service.ApiKeyVault.state.value
     val tomTomKeyPresent = com.example.service.MapsConfig.hasConfiguredTomTomKey()
     val tomTomOk = tomTomKeyPresent &&
         tomTomApiHealth.status != TomTomHealthStatus.KEY_ERROR &&
         tomTomApiHealth.status != TomTomHealthStatus.RATE_LIMIT &&
-        tomTomApiHealth.status != TomTomHealthStatus.NETWORK_ERROR
+        tomTomApiHealth.status != TomTomHealthStatus.NETWORK_ERROR &&
+        vaultState.tomTomVerification.state != com.example.service.ApiKeyVerificationState.INVALID
     val tomTomHttpPart = tomTomApiHealth.lastHttpCode?.let { " • HTTP $it" } ?: ""
     val tomTomLatPart = tomTomApiHealth.lastLatencyMs?.let { " • ${it}ms" } ?: ""
+    val tomTomKeyStateLabel = when {
+        vaultState.tomTomVerification.state == com.example.service.ApiKeyVerificationState.INVALID -> "Invalid Key"
+        vaultState.tomTomVerification.state == com.example.service.ApiKeyVerificationState.VALID && tomTomKeyPresent -> "Verified"
+        vaultState.tomTomSource == com.example.service.ApiKeySource.IN_APP_VAULT -> "Saved"
+        vaultState.tomTomSource == com.example.service.ApiKeySource.BUILD_CONFIG -> "Using Build Key"
+        else -> "Not Configured"
+    }
     val tomTomStatusLabel = when {
-        !tomTomKeyPresent -> "TOMTOM_API_KEY Missing in Secrets"
-        tomTomApiHealth.status == TomTomHealthStatus.OK -> "OK$tomTomHttpPart$tomTomLatPart"
-        tomTomApiHealth.status == TomTomHealthStatus.UNCHECKED -> "Key Configured • Ready$tomTomHttpPart"
-        else -> "${tomTomApiHealth.status.name}$tomTomHttpPart$tomTomLatPart"
+        !tomTomKeyPresent -> "Not Configured (Settings → API Keys & Integrations)"
+        tomTomApiHealth.status == TomTomHealthStatus.OK -> "$tomTomKeyStateLabel • OK$tomTomHttpPart$tomTomLatPart"
+        tomTomApiHealth.status == TomTomHealthStatus.UNCHECKED -> "$tomTomKeyStateLabel • Ready$tomTomHttpPart"
+        else -> "$tomTomKeyStateLabel • ${tomTomApiHealth.status.name}$tomTomHttpPart$tomTomLatPart"
     }
     val tomTomApiItem = DiagnosticsHealthItem(
         label = "TomTom Routing & Traffic",
@@ -589,46 +597,30 @@ fun buildDiagnosticsSystemSnapshot(
         isOk = tomTomOk
     )
 
-    val firebaseReady = runCatching {
-        if (context == null) {
-            true
-        } else {
-            if (FirebaseApp.getApps(context).isEmpty()) {
-                com.example.ai.ensureFirebaseInitialized(context)
-            }
-            val hasApp = FirebaseApp.getApps(context).isNotEmpty()
-            if (hasApp && !com.example.ai.isAppCheckProviderInstalled()) {
-                com.example.ai.ensureAppCheckInitialized(context)
-            }
-            hasApp
-        }
-    }.getOrDefault(false)
-    val appCheckInstalled = firebaseReady && (
-        context == null || com.example.ai.isAppCheckProviderInstalled()
-    )
-    val appCheckProviderLabel = when {
-        !firebaseReady || !appCheckInstalled -> "App Check Inactive"
-        BuildConfig.DEBUG -> "Debug Provider"
-        else -> "reCAPTCHA Provider"
+    val geminiReady = vaultState.hasEffectiveGeminiKey
+    val geminiKeyStateLabel = when {
+        vaultState.geminiVerification.state == com.example.service.ApiKeyVerificationState.INVALID -> "Invalid Key"
+        vaultState.geminiVerification.state == com.example.service.ApiKeyVerificationState.VALID && geminiReady -> "Verified"
+        vaultState.geminiSource == com.example.service.ApiKeySource.IN_APP_VAULT -> "Saved"
+        vaultState.geminiSource == com.example.service.ApiKeySource.BUILD_CONFIG -> "Using Build Key"
+        else -> "Not Configured"
     }
     val aiStatusPart = when {
-        !firebaseReady -> {
-            if (!aiTriageHealth.lastError.isNullOrBlank()) {
-                "AI Warn: ${aiTriageHealth.lastError}"
-            } else {
-                "AI Co-Pilot Unavailable (BYOK)"
-            }
-        }
-        !aiTriageHealth.lastError.isNullOrBlank() -> "AI Warn: ${aiTriageHealth.lastError}"
-        aiTriageHealth.isAnalyzing -> "AI Analyzing…"
-        aiTriageHealth.lastLatencyMs != null -> "AI OK (${aiTriageHealth.lastLatencyMs}ms)"
-        else -> "AI Co-Pilot Ready"
+        !geminiReady -> null
+        !aiTriageHealth.lastError.isNullOrBlank() ->
+            "Warn: ${com.example.service.ApiKeyVault.redactSecrets(aiTriageHealth.lastError)}"
+        aiTriageHealth.isAnalyzing -> "Analyzing…"
+        aiTriageHealth.lastLatencyMs != null -> "OK (${aiTriageHealth.lastLatencyMs}ms)"
+        else -> null
     }
-    val firebaseOk = firebaseReady && aiTriageHealth.lastError.isNullOrBlank()
+    val geminiModelSummary = "Co-Pilot: $aiCopilotModelId • Tag: $aiTaggingModelId"
+    val geminiOk = geminiReady &&
+        vaultState.geminiVerification.state != com.example.service.ApiKeyVerificationState.INVALID &&
+        aiTriageHealth.lastError.isNullOrBlank()
     val firebaseAppCheckItem = DiagnosticsHealthItem(
-        label = "Firebase & App Check",
-        value = "${if (firebaseReady) "Initialized" else "Not Initialized"} • $appCheckProviderLabel • $aiStatusPart",
-        isOk = firebaseOk
+        label = "Gemini API (Direct REST)",
+        value = listOfNotNull(geminiKeyStateLabel, geminiModelSummary, aiStatusPart).joinToString(" • "),
+        isOk = geminiOk
     )
 
     val tileCacheSummaryItem = DiagnosticsHealthItem(

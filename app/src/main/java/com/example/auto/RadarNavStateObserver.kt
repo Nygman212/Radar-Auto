@@ -157,6 +157,16 @@ internal class RadarNavStateObserver(
             }
         }
         screen.screenScope.launch {
+            var lastSeenRevision = RadarAppState.tomTomKeyRevision.value
+            RadarAppState.tomTomKeyRevision.collect { rev ->
+                if (rev != lastSeenRevision) {
+                    lastSeenRevision = rev
+                    screen.surfaceController.applyAutomaticMapStyle(forceKeyRefresh = true)
+                    screen.surfaceController.renderMapOverlays()
+                }
+            }
+        }
+        screen.screenScope.launch {
             RadarAppState.routePoints.collect { points ->
                 if (points.isEmpty()) {
                     screen.lastLiveTrailAnchorPoint = null

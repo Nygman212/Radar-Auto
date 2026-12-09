@@ -138,7 +138,8 @@ internal class DualTtlTileCacheWriter(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val onCacheHit: (String?) -> Unit = {},
     private val onNetworkSave: (String?, Long) -> Unit = { _, _ -> },
-    private val allowDetachDelegate: Boolean = false
+    private val allowDetachDelegate: Boolean = false,
+    private val allowStaleStaticFallback: Boolean = false
 ) : IFilesystemCache {
 
     override fun saveFile(
@@ -149,14 +150,60 @@ internal class DualTtlTileCacheWriter(
     ): Boolean {
         if (pTileSourceInfo == null || pStream == null) return false
         val sourceName = pTileSourceInfo.name()
+        val payload = runCatching { pStream.readBytes() }.getOrNull() ?: return false
+        // Never overwrite or poison cached tiles with empty or HTTP error (HTML/JSON/XML) bodies
+        if (payload.isEmpty() || looksLikeHttpErrorPayload(payload)) {
+            return false
+        }
         // Explicitly override any short HTTP Cache-Control / max-age / no-cache expiration time
         val enforcedExpiry = MapTileCachePolicy.computeExpirationMs(sourceName, clockMs())
-        val countingStream = CountingInputStream(pStream)
-        val saved = delegate.saveFile(pTileSourceInfo, pMapTileIndex, countingStream, enforcedExpiry)
+        val saved = delegate.saveFile(
+            pTileSourceInfo,
+            pMapTileIndex,
+            java.io.ByteArrayInputStream(payload),
+            enforcedExpiry
+        )
         if (saved) {
-            onNetworkSave(sourceName, countingStream.bytesRead)
+            onNetworkSave(sourceName, payload.size.toLong())
         }
         return saved
+    }
+
+    private fun looksLikeHttpErrorPayload(bytes: ByteArray): Boolean {
+        if (bytes.size > 8_192) return false
+        // PNG / JPEG / WebP / GIF magic headers are always valid image payloads
+        if (bytes.size >= 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return false // PNG
+            if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return false // JPEG
+            if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) return false // RIFF/WebP
+            if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return false // GIF
+        }
+        var firstNonWs = -1
+        for (i in bytes.indices) {
+            val c = bytes[i].toInt() and 0xFF
+            if (c != 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) {
+                firstNonWs = c
+                break
+            }
+        }
+        if (firstNonWs == '{'.code || firstNonWs == '<'.code) {
+            val preview = String(bytes, 0, minOf(bytes.size, 512), Charsets.UTF_8).lowercase(Locale.US)
+            if (preview.contains("error") ||
+                preview.contains("unauthorized") ||
+                preview.contains("forbidden") ||
+                preview.contains("developer inactive") ||
+                preview.contains("<html") ||
+                preview.contains("<!doctype") ||
+                preview.contains("faultstring")
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     override fun exists(pTileSource: ITileSource?, pMapTileIndex: Long): Boolean {
@@ -196,36 +243,24 @@ internal class DualTtlTileCacheWriter(
         }
 
         // Static base/satellite/label tiles past their 21-day TTL refresh cleanly from network
-        if (!MapTileCachePolicy.isLiveOverlaySource(sourceName) && exp != null && !isFresh) {
-            return null
+        // when TomTom network access is available; if no key is configured (or in 401/403 cooldown),
+        // continue serving existing cached tiles read-only so offline / zero-key maps stay usable.
+        val isStaticSource = !MapTileCachePolicy.isLiveOverlaySource(sourceName)
+        if (isStaticSource && exp != null && !isFresh) {
+            if (!allowStaleStaticFallback || MapsConfig.canAttemptTomTomNetwork(now)) {
+                return null
+            }
         }
 
         val drawable = delegate.loadTile(pTileSource, pMapTileIndex)
-        if (drawable != null && isFresh) {
-            // Ensure osmdroid never treats a fresh 21-day static tile as EXPIRED and re-fetches it
+        if (drawable != null && (isFresh || (isStaticSource && allowStaleStaticFallback && !MapsConfig.canAttemptTomTomNetwork(now)))) {
+            // Ensure osmdroid never treats a fresh 21-day static tile (or offline cached tile) as EXPIRED and re-fetches it
             if (drawable is ExpirableBitmapDrawable) {
                 ExpirableBitmapDrawable.setState(drawable, ExpirableBitmapDrawable.UP_TO_DATE)
             }
             onCacheHit(sourceName)
         }
         return drawable
-    }
-
-    private class CountingInputStream(source: InputStream) : FilterInputStream(source) {
-        var bytesRead: Long = 0L
-            private set
-
-        override fun read(): Int {
-            val value = super.read()
-            if (value != -1) bytesRead += 1L
-            return value
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            val count = super.read(b, off, len)
-            if (count > 0) bytesRead += count.toLong()
-            return count
-        }
     }
 }
 
@@ -448,6 +483,21 @@ object MapTileCacheManager {
         }.getOrNull()
     }
 
+    /**
+     * Returns `true` if cached TomTom static map tiles already exist in the local SQLite tile
+     * cache so unconfigured/zero-key sessions can continue reading cached tiles without network
+     * requests or overwriting existing cache files.
+     */
+    fun hasCachedStaticTiles(): Boolean {
+        if (_stats.value.cachedTileCount > 0L) return true
+        val writer = sharedSqlWriter ?: return false
+        return runCatching {
+            writer.getRowCount("TomTomBasicNight") > 0L ||
+                writer.getRowCount("TomTomBasicMain") > 0L ||
+                writer.getRowCount("TomTomSatelliteMain") > 0L
+        }.getOrDefault(false)
+    }
+
     fun refreshStatsAsync(context: Context) {
         val appContext = context.applicationContext
         if (settingsStore == null) init(appContext)
@@ -541,7 +591,8 @@ object MapTileCacheManager {
                 delegate = getOrCreateSqlWriter(),
                 onCacheHit = { recordCacheHit() },
                 onNetworkSave = { _, bytes -> recordNetworkFetch(bytes) },
-                allowDetachDelegate = false
+                allowDetachDelegate = false,
+                allowStaleStaticFallback = true
             ).also { sharedDualWriter = it }
         }
     }

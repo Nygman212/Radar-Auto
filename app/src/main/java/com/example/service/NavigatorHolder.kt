@@ -215,7 +215,7 @@ object NavigatorHolder {
         val statusLabel = if (hasKey) {
             "TomTom Navigation Ready"
         } else {
-            "Add TOMTOM_API_KEY in Secrets"
+            "Add TomTom key in Settings → API Keys & Integrations"
         }
         val hasActiveDestination = RadarAppState.activeDestination.value != null
         if (!initialized) {
@@ -523,7 +523,7 @@ object NavigatorHolder {
 
         if (!MapsConfig.hasConfiguredTomTomKey()) {
             RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "TomTom key required for road routing")
-            RadarAppState.appendLog("NAV", "Direct heading preview active (add TOMTOM_API_KEY for traffic routing)", isWarning = true)
+            RadarAppState.appendLog("NAV", "Direct heading preview active (add a TomTom key in Settings → API Keys & Integrations for traffic routing)", isWarning = true)
             return
         }
 

@@ -110,7 +110,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.ai.configureAppCheck
 import com.example.phone.AboutScreen
 import com.example.phone.CockpitScreen
 import com.example.phone.CopilotScreen
@@ -210,7 +209,6 @@ class MainActivity : ComponentActivity() {
             RadarAppState.acknowledgeExitHandled()
             pendingQuickActionIntent = intent
         }
-        configureAppCheck(this, intent)
         enableEdgeToEdge()
 
         // Initialize TomTom Maps, Traffic & Extended Routing engine immediately
@@ -281,7 +279,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        configureAppCheck(this, intent)
         val vm = activeViewModel
         if (vm != null) {
             vm.handleQuickActionIntent(intent)
@@ -744,6 +741,10 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                                 if (!navController.popBackStack()) {
                                     navigateToTab(navController, HudTab.COCKPIT.route)
                                 }
+                            },
+                            onOpenApiKeysSettings = {
+                                viewModel.requestExpandApiKeysSection()
+                                navigateToTab(navController, HudTab.SETTINGS.route)
                             }
                         )
                     }

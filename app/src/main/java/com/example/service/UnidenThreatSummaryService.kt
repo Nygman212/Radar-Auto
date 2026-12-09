@@ -6,9 +6,8 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import com.example.ai.MissingGeminiApiKeyException
 import com.example.ai.RadarAiRepository
-import com.example.ai.ensureAppCheckInitialized
-import com.example.ai.ensureFirebaseInitialized
 import com.example.ai.formatAiErrorMessage
 import com.example.audio.AlertAudioManager
 import com.example.state.RadarAppState
@@ -32,8 +31,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 /**
- * Android Service that collects recent Uniden R8 alert telemetry, sends it to Gemini
- * via Firebase AI Logic to generate a natural-language threat-level summary, updates
+ * Android Service that collects active multi-bogey + recent Uniden radar telemetry, sends it
+ * directly to the Gemini REST API to generate a natural-language threat-level summary, updates
  * shared cockpit/Auto state, and reads the assessment aloud via Text-to-Speech.
  */
 class UnidenThreatSummaryService : Service() {
@@ -107,13 +106,18 @@ class UnidenThreatSummaryService : Service() {
 
     private suspend fun executeThreatSummary(speakResult: Boolean, autoTriggered: Boolean) {
         val records = snapshotTelemetryRecords()
-        RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Analyzing(records.size))
+        val activeRadar = RadarAppState.activeRadarAlert.value
+        val activeBogeys = RadarAppState.activeTrackedBogeys.value
+        val primaryMuteReason = RadarAppState.activeThreatUiState.value.primaryRadarMuteReason
+        val rfSuppressionReason = RadarAppState.activeAlertSuppressionReason.value
+
+        RadarAppState.updateR8ThreatSummary(
+            ThreatSummaryStatus.Analyzing(maxOf(records.size, activeBogeys.count { !it.isJunked }))
+        )
         RadarAppState.recordAiTriageAnalyzing(true)
         val startedMs = SystemClock.elapsedRealtime()
 
         try {
-            ensureFirebaseInitialized(applicationContext)
-            ensureAppCheckInitialized(applicationContext)
             val activeCopilotModelId = runCatching {
                 SettingsStore(applicationContext).getAiCopilotModelId()
             }.getOrElse {
@@ -125,7 +129,11 @@ class UnidenThreatSummaryService : Service() {
                     r8State = RadarAppState.unidenConnectionState.value,
                     currentSpeedMph = RadarAppState.currentSpeedMph.value,
                     modelId = activeCopilotModelId,
-                    context = applicationContext
+                    context = applicationContext,
+                    activeRadar = activeRadar,
+                    activeBogeys = activeBogeys,
+                    primaryMuteReason = primaryMuteReason,
+                    rfSuppressionReason = rfSuppressionReason
                 )
             }
             val elapsedMs = SystemClock.elapsedRealtime() - startedMs
@@ -141,6 +149,14 @@ class UnidenThreatSummaryService : Service() {
             if (speakResult && summary.spokenSummary.isNotBlank()) {
                 speakSummaryText(summary.spokenSummary, queueFlush = !autoTriggered)
             }
+        } catch (e: MissingGeminiApiKeyException) {
+            val msg = formatAiErrorMessage(e, MissingGeminiApiKeyException.DEFAULT_MESSAGE)
+            RadarAppState.recordAiTriageResult(
+                latencyMs = SystemClock.elapsedRealtime() - startedMs,
+                errorMessage = msg
+            )
+            RadarAppState.updateR8ThreatSummary(ThreatSummaryStatus.Error(msg))
+            RadarAppState.appendLog("R8 AI", msg, isWarning = true)
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Gemini R8 threat summary timed out", e)
             val msg = "Threat summary timed out after 45 seconds."

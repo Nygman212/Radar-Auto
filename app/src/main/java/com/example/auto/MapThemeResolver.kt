@@ -2,23 +2,33 @@ package com.example.auto
 
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import com.example.service.MapTileCacheManager
 import com.example.service.MapsConfig
 import com.example.state.AppThemeMode
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
-import org.osmdroid.tileprovider.tilesource.XYTileSource
+import org.osmdroid.util.MapTileIndex
 import java.time.LocalTime
 
 /**
- * Pure TomTom Map Display tile resolver powering all four driving map styles:
+ * Dynamic TomTom Map Display tile resolver powering all four driving map styles:
  * - Auto (TomTom Day / Night via vehicle headlights & local time)
  * - TomTom Night (`basic/night`)
  * - TomTom Day (`basic/main`)
- * - Satellite Hybrid (TomTom `sat/main` imagery + TomTom `hybrid/main|night` road & label overlay)
+ * - Satellite Hybrid (TomTom `sat/main` imagery + upright vector road & shield labels)
  *
- * When `TOMTOM_API_KEY` is unconfigured, returns a zero-network obsidian cockpit canvas tile source
- * so the live GPS arrow, radar telemetry, and setup prompt remain responsive without any OpenMaps calls.
+ * Tile source names (`TomTomBasicNight`, `TomTomBasicMain`, `TomTomSatelliteMain`,
+ * `TomTomHybridNight`, `TomTomHybridMain`) are strictly preserved across key changes so all
+ * already-cached tiles on disk remain intact and immediately readable.
+ *
+ * When no TomTom API key is configured at startup:
+ * - Runtime map surfaces keep existing cached TomTom tiles readable in zero-network mode if cached
+ *   tiles exist, or fall back cleanly to OpenStreetMap standard tiles without HTTP 401/403 loops.
+ * - Callers using the default `preferCachedTilesWhenKeyMissing = false` receive the zero-network
+ *   `TomTomKeyRequiredGrid` canvas.
  */
 object MapThemeResolver {
 
@@ -83,53 +93,97 @@ object MapThemeResolver {
     fun resolveTileStack(
         isDark: Boolean,
         viewTheme: MapViewTheme = MapViewTheme.AUTO_ADAPTIVE,
-        tomTomApiKeyOverride: String? = MapsConfig.tomTomApiKey()
+        tomTomApiKeyOverride: String? = MapsConfig.tomTomApiKey(),
+        preferCachedTilesWhenKeyMissing: Boolean = false
     ): TileStackSpec {
         val tomTomKey = MapsConfig.sanitizeApiKey(tomTomApiKeyOverride)
-            ?: return TileStackSpec(
+        if (tomTomKey == null) {
+            if (preferCachedTilesWhenKeyMissing) {
+                if (MapTileCacheManager.hasCachedStaticTiles()) {
+                    // Keep exact TomTom tile source name in read-only cache mode (URL returns "")
+                    // so all previously cached TomTom tiles remain readable without 401/403 traffic.
+                    val readOnlySource = when (viewTheme) {
+                        MapViewTheme.AUTO_ADAPTIVE -> tomTomBasicTileSource(isDark = isDark, apiKey = null, readOnlyCacheOnly = true)
+                        MapViewTheme.STEALTH_DARK -> tomTomBasicTileSource(isDark = true, apiKey = null, readOnlyCacheOnly = true)
+                        MapViewTheme.DAYLIGHT_CRISP -> tomTomBasicTileSource(isDark = false, apiKey = null, readOnlyCacheOnly = true)
+                        MapViewTheme.SATELLITE -> tomTomSatelliteTileSource(apiKey = null, readOnlyCacheOnly = true)
+                    }
+                    return TileStackSpec(
+                        baseTileSource = readOnlySource,
+                        overlayTileSource = null,
+                        invertBaseColors = false,
+                        requiresTomTomKey = true
+                    )
+                }
+                return TileStackSpec(
+                    baseTileSource = osmFallbackTileSource(),
+                    overlayTileSource = null,
+                    invertBaseColors = isDark,
+                    requiresTomTomKey = true
+                )
+            }
+            return TileStackSpec(
                 baseTileSource = darkCockpitGridTileSource(),
                 overlayTileSource = null,
                 invertBaseColors = false,
                 requiresTomTomKey = true
             )
+        }
+
+        // Only pin an explicit test override when it differs from the live runtime key;
+        // normal runtime tile sources resolve MapsConfig.tomTomApiKey() dynamically on each request.
+        val pinnedOverride = tomTomKey.takeIf { it != MapsConfig.tomTomApiKey() }
 
         return when (viewTheme) {
             MapViewTheme.AUTO_ADAPTIVE -> TileStackSpec(
-                baseTileSource = tomTomBasicTileSource(isDark = isDark, apiKey = tomTomKey),
+                baseTileSource = tomTomBasicTileSource(isDark = isDark, apiKey = pinnedOverride),
                 overlayTileSource = null,
                 invertBaseColors = false,
                 requiresTomTomKey = false
             )
             MapViewTheme.STEALTH_DARK -> TileStackSpec(
-                baseTileSource = tomTomBasicTileSource(isDark = true, apiKey = tomTomKey),
+                baseTileSource = tomTomBasicTileSource(isDark = true, apiKey = pinnedOverride),
                 overlayTileSource = null,
                 invertBaseColors = false,
                 requiresTomTomKey = false
             )
             MapViewTheme.DAYLIGHT_CRISP -> TileStackSpec(
-                baseTileSource = tomTomBasicTileSource(isDark = false, apiKey = tomTomKey),
+                baseTileSource = tomTomBasicTileSource(isDark = false, apiKey = pinnedOverride),
                 overlayTileSource = null,
                 invertBaseColors = false,
                 requiresTomTomKey = false
             )
             MapViewTheme.SATELLITE -> TileStackSpec(
-                baseTileSource = tomTomSatelliteTileSource(apiKey = tomTomKey),
+                baseTileSource = tomTomSatelliteTileSource(apiKey = pinnedOverride),
                 overlayTileSource = null,
                 invertBaseColors = false,
                 requiresTomTomKey = false,
                 useUprightVectorLabels = true,
-                vectorLabelApiKey = tomTomKey
+                vectorLabelApiKey = pinnedOverride ?: tomTomKey
             )
         }
     }
 
     /**
-     * TomTom tiles natively render Day, Night, and Satellite styles with zero color-matrix hacks.
+     * Native TomTom tiles render Day, Night, and Satellite styles with zero color-matrix hacks.
+     * When running in zero-key OpenStreetMap dark fallback mode (`invertBaseColors = true`),
+     * applies a clean dark cockpit inversion filter.
      */
     fun colorFilterForTileStack(
-        @Suppress("UNUSED_PARAMETER") stack: TileStackSpec,
-        @Suppress("UNUSED_PARAMETER") isDark: Boolean
-    ): ColorFilter? = null
+        stack: TileStackSpec,
+        isDark: Boolean
+    ): ColorFilter? {
+        if (!stack.invertBaseColors || !isDark) return null
+        val matrix = ColorMatrix(
+            floatArrayOf(
+                -0.88f, 0f, 0f, 0f, 232f,
+                0f, -0.88f, 0f, 0f, 236f,
+                0f, 0f, -0.82f, 0f, 242f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        return ColorMatrixColorFilter(matrix)
+    }
 
     fun loadingBackgroundArgb(isDark: Boolean): Int {
         return if (isDark) Color.rgb(8, 12, 20) else Color.rgb(226, 232, 240)
@@ -139,42 +193,127 @@ object MapThemeResolver {
         return if (isDark) Color.rgb(20, 32, 52) else Color.rgb(203, 213, 225)
     }
 
-    fun tomTomBasicTileSource(isDark: Boolean, apiKey: String): OnlineTileSourceBase {
+    fun tomTomBasicTileSource(
+        isDark: Boolean,
+        apiKey: String? = null,
+        readOnlyCacheOnly: Boolean = false
+    ): OnlineTileSourceBase {
         val style = if (isDark) "night" else "main"
-        return XYTileSource(
-            if (isDark) "TomTomBasicNight" else "TomTomBasicMain",
+        val sourceName = if (isDark) "TomTomBasicNight" else "TomTomBasicMain"
+        val pinnedKey = apiKey?.takeIf { it.isNotBlank() && it != "local_cache_lookup" }
+        val localLookupOnly = readOnlyCacheOnly || apiKey == "local_cache_lookup"
+        return object : OnlineTileSourceBase(
+            sourceName,
             1,
             20,
             256,
-            ".png?key=$apiKey",
+            ".png",
             arrayOf("${MapsConfig.TOMTOM_MAP_TILE_BASE_URL}/basic/$style/"),
             "© TomTom"
-        )
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                if (localLookupOnly) return ""
+                val activeKey = if (pinnedKey != null) {
+                    pinnedKey
+                } else {
+                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    MapsConfig.tomTomApiKey() ?: return ""
+                }
+                val zoom = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "${baseUrl}$zoom/$x/$y.png?key=$activeKey"
+            }
+        }
     }
 
-    fun tomTomSatelliteTileSource(apiKey: String): OnlineTileSourceBase {
-        return XYTileSource(
+    fun tomTomSatelliteTileSource(
+        apiKey: String? = null,
+        readOnlyCacheOnly: Boolean = false
+    ): OnlineTileSourceBase {
+        val pinnedKey = apiKey?.takeIf { it.isNotBlank() && it != "local_cache_lookup" }
+        val localLookupOnly = readOnlyCacheOnly || apiKey == "local_cache_lookup"
+        return object : OnlineTileSourceBase(
             "TomTomSatelliteMain",
             1,
             19,
             256,
-            ".jpg?key=$apiKey",
+            ".jpg",
             arrayOf("${MapsConfig.TOMTOM_MAP_TILE_BASE_URL}/sat/main/"),
             "© TomTom"
-        )
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                if (localLookupOnly) return ""
+                val activeKey = if (pinnedKey != null) {
+                    pinnedKey
+                } else {
+                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    MapsConfig.tomTomApiKey() ?: return ""
+                }
+                val zoom = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "${baseUrl}$zoom/$x/$y.jpg?key=$activeKey"
+            }
+        }
     }
 
-    fun tomTomHybridOverlayTileSource(isDark: Boolean, apiKey: String): OnlineTileSourceBase {
+    fun tomTomHybridOverlayTileSource(
+        isDark: Boolean,
+        apiKey: String? = null,
+        readOnlyCacheOnly: Boolean = false
+    ): OnlineTileSourceBase {
         val style = if (isDark) "night" else "main"
-        return XYTileSource(
-            if (isDark) "TomTomHybridNight" else "TomTomHybridMain",
+        val sourceName = if (isDark) "TomTomHybridNight" else "TomTomHybridMain"
+        val pinnedKey = apiKey?.takeIf { it.isNotBlank() && it != "local_cache_lookup" }
+        val localLookupOnly = readOnlyCacheOnly || apiKey == "local_cache_lookup"
+        return object : OnlineTileSourceBase(
+            sourceName,
             1,
             20,
             256,
-            ".png?key=$apiKey",
+            ".png",
             arrayOf("${MapsConfig.TOMTOM_MAP_TILE_BASE_URL}/hybrid/$style/"),
             "© TomTom"
-        )
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                if (localLookupOnly) return ""
+                val activeKey = if (pinnedKey != null) {
+                    pinnedKey
+                } else {
+                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    MapsConfig.tomTomApiKey() ?: return ""
+                }
+                val zoom = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "${baseUrl}$zoom/$x/$y.png?key=$activeKey"
+            }
+        }
+    }
+
+    /**
+     * Clean OpenStreetMap standard raster fallback used on zero-key builds when no cached TomTom
+     * tiles are present on disk yet. Uses its own distinct source name so TomTom cache entries are
+     * never touched or overwritten.
+     */
+    fun osmFallbackTileSource(): OnlineTileSourceBase {
+        return object : OnlineTileSourceBase(
+            "OsmStandardFallback",
+            1,
+            19,
+            256,
+            ".png",
+            arrayOf(MapsConfig.OSM_FALLBACK_TILE_BASE_URL),
+            "© OpenStreetMap contributors"
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val zoom = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "${baseUrl}$zoom/$x/$y.png"
+            }
+        }
     }
 
     /**

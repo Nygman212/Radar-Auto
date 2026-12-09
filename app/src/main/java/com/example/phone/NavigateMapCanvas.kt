@@ -146,7 +146,8 @@ internal fun RouteOverviewMapCanvas(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val hasTomTomKey = MapsConfig.hasConfiguredTomTomKey()
+    val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
+    val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
     val latestOnSelectAlternative by rememberUpdatedState(onSelectAlternativeRoute)
 
     var isLifecycleResumed by remember(lifecycleOwner) {
@@ -157,7 +158,11 @@ internal fun RouteOverviewMapCanvas(
     val latestIsMapPaused by rememberUpdatedState(isMapPaused)
 
     val mapView = remember {
-        val initialStack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+        val initialStack = MapThemeResolver.resolveTileStack(
+            isDark = useDarkMap,
+            viewTheme = viewTheme,
+            preferCachedTilesWhenKeyMissing = true
+        )
         val cachedProvider = com.example.service.MapTileCacheManager.createTileProvider(
             context,
             initialStack.baseTileSource
@@ -202,6 +207,7 @@ internal fun RouteOverviewMapCanvas(
     var recenterTrigger by remember { mutableIntStateOf(0) }
     val isProgrammaticCameraMove = remember { AtomicBoolean(false) }
     var lastAppliedTileTheme by remember { mutableStateOf<Pair<Boolean, MapViewTheme>?>(null) }
+    var lastAppliedKeyRevision by remember { mutableStateOf(tomTomKeyRevision) }
 
     val hasActiveRoute = routeAlternatives.isNotEmpty() || routePoints.size >= 2 || activeDestination != null
 
@@ -283,21 +289,25 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    // Apply dark/light base tile stack (skipped while paused)
-    LaunchedEffect(mapView, useDarkMap, viewTheme, isMapPaused) {
+    // Apply dark/light base tile stack and refresh live on TomTom key updates (never clearing disk cache)
+    LaunchedEffect(mapView, useDarkMap, viewTheme, isMapPaused, tomTomKeyRevision) {
         if (isMapPaused) return@LaunchedEffect
         val nextTheme = useDarkMap to viewTheme
-        if (lastAppliedTileTheme != nextTheme) {
+        val themeChanged = lastAppliedTileTheme != nextTheme
+        val keyChanged = lastAppliedKeyRevision != tomTomKeyRevision
+        if (themeChanged || keyChanged) {
             applyTileStackToMapView(
                 mapView = mapView,
                 context = context,
                 useDarkMap = useDarkMap,
                 viewTheme = viewTheme,
                 existingLabelsOverlay = labelsTileOverlay,
-                clearCache = lastAppliedTileTheme != null,
+                clearCache = themeChanged && lastAppliedTileTheme != null,
+                forceTileSourceRefresh = keyChanged,
                 onLabelsOverlayUpdated = { labelsTileOverlay = it }
             )
             lastAppliedTileTheme = nextTheme
+            lastAppliedKeyRevision = tomTomKeyRevision
         }
     }
 
@@ -1152,12 +1162,17 @@ internal fun applyTileStackToMapView(
     existingLabelsOverlay: Overlay?,
     clearCache: Boolean,
     onLabelsOverlayUpdated: (Overlay?) -> Unit,
-    tomTomApiKeyOverride: String? = null
+    tomTomApiKeyOverride: String? = null,
+    forceTileSourceRefresh: Boolean = false
 ) {
     val stack = if (tomTomApiKeyOverride != null) {
         MapThemeResolver.resolveTileStack(useDarkMap, viewTheme, tomTomApiKeyOverride)
     } else {
-        MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+        MapThemeResolver.resolveTileStack(
+            isDark = useDarkMap,
+            viewTheme = viewTheme,
+            preferCachedTilesWhenKeyMissing = true
+        )
     }
     val bgColor = MapThemeResolver.loadingBackgroundArgb(useDarkMap)
     val gridColor = MapThemeResolver.loadingGridLineArgb(useDarkMap)
@@ -1171,7 +1186,7 @@ internal fun applyTileStackToMapView(
         loadingLineColor = gridColor
         setColorFilter(MapThemeResolver.colorFilterForTileStack(stack, useDarkMap))
     }
-    if (sourceChanged) {
+    if (sourceChanged || forceTileSourceRefresh) {
         mapView.setTileSource(stack.baseTileSource)
     }
     syncLabelTileOverlay(

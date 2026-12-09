@@ -109,6 +109,20 @@ class SpeedLimitProvider(
             RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "SpeedLimit")
             return@withContext Result.success(ResolvedRoadLimit(null, null, "NO_TOMTOM_KEY"))
         }
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(nowMs)) {
+            return@withContext Result.success(
+                ResolvedRoadLimit(
+                    limitMph = lastResolvedLimitMph,
+                    roadName = lastResolvedRoadName,
+                    source = "AUTH_COOLDOWN",
+                    roadUseTags = lastResolvedRoadUseTags,
+                    city = lastResolvedCity,
+                    state = lastResolvedState,
+                    streetNumber = lastResolvedStreetNumber,
+                    formattedAddress = lastResolvedFormattedAddress
+                )
+            )
+        }
 
         val effectiveSpeedMph = currentSpeedMphOverride ?: run {
             val locMph = if (location.hasSpeed()) location.speed * 2.23693629 else 0.0
@@ -131,6 +145,9 @@ class SpeedLimitProvider(
             client.newCall(request).execute().use { response ->
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 recordedHttpStatus = true
+                if (apiKeyOverride == null && (response.code == 401 || response.code == 403)) {
+                    MapsConfig.recordUnauthorizedResponse(nowMs)
+                }
                 RadarAppState.recordTomTomApiResult(
                     httpCode = response.code,
                     latencyMs = elapsedMs,

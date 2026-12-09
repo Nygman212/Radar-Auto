@@ -2272,12 +2272,20 @@ class RadarForegroundService : Service() {
                 alertDbRepository.updateRadarEncounters(updated)
                 RadarAppState.appendLog("AI TAG", "Tagged ${updated.size} radar encounter(s) on heat map")
             }
-        } catch (err: Exception) {
+        } catch (err: com.example.ai.MissingGeminiApiKeyException) {
+            val safeMsg = err.message ?: "Gemini API key not configured"
             RadarAppState.recordAiTriageResult(
                 latencyMs = SystemClock.elapsedRealtime() - startedMs,
-                errorMessage = err.localizedMessage ?: "offline"
+                errorMessage = safeMsg
             )
-            RadarAppState.appendLog("AI TAG", "AI class tagging skipped: ${err.localizedMessage ?: "offline"}")
+            RadarAppState.appendLog("AI TAG", "AI class tagging skipped: $safeMsg")
+        } catch (err: Exception) {
+            val safeMsg = com.example.service.ApiKeyVault.redactSecrets(err.localizedMessage ?: "offline")
+            RadarAppState.recordAiTriageResult(
+                latencyMs = SystemClock.elapsedRealtime() - startedMs,
+                errorMessage = safeMsg
+            )
+            RadarAppState.appendLog("AI TAG", "AI class tagging skipped: $safeMsg")
         } finally {
             RadarAppState.setTaggingEncounters(false)
         }

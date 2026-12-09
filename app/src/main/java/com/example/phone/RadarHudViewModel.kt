@@ -283,6 +283,45 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
     val bleVerboseRawDebug = BlePacketLogger.verboseRawBleDebugLogging
+    val apiKeyVaultState: StateFlow<com.example.service.ApiKeyVaultState> = com.example.service.ApiKeyVault.state
+
+    private val _pendingExpandApiKeysSection = MutableStateFlow(false)
+    val pendingExpandApiKeysSection: StateFlow<Boolean> = _pendingExpandApiKeysSection.asStateFlow()
+
+    fun requestExpandApiKeysSection() {
+        _pendingExpandApiKeysSection.value = true
+    }
+
+    fun consumeExpandApiKeysSection() {
+        _pendingExpandApiKeysSection.value = false
+    }
+
+    suspend fun validateAndSaveGeminiApiKey(rawKey: String): com.example.service.ApiKeyVerificationStatus =
+        com.example.service.ApiKeyVault.validateAndSaveGeminiApiKey(rawKey)
+
+    suspend fun validateActiveGeminiApiKey(): com.example.service.ApiKeyVerificationStatus =
+        com.example.service.ApiKeyVault.validateGeminiKey()
+
+    fun clearGeminiApiKey(): Boolean =
+        com.example.service.ApiKeyVault.clearGeminiApiKey()
+
+    suspend fun validateAndSaveTomTomApiKey(rawKey: String): com.example.service.ApiKeyVerificationStatus =
+        com.example.service.ApiKeyVault.validateAndSaveTomTomApiKey(rawKey)
+
+    suspend fun validateActiveTomTomApiKey(): com.example.service.ApiKeyVerificationStatus =
+        com.example.service.ApiKeyVault.validateTomTomKey()
+
+    fun clearTomTomApiKey(): Boolean =
+        com.example.service.ApiKeyVault.clearTomTomApiKey()
+
+    fun addCustomApiKey(name: String, key: String): Result<com.example.service.CustomApiKeyEntry> =
+        com.example.service.ApiKeyVault.addCustomKey(name, key)
+
+    fun updateCustomApiKey(id: String, name: String, key: String): Result<com.example.service.CustomApiKeyEntry> =
+        com.example.service.ApiKeyVault.updateCustomKey(id, name, key)
+
+    fun removeCustomApiKey(id: String): Boolean =
+        com.example.service.ApiKeyVault.removeCustomKey(id)
 
     private val _sessionExportStorageStats = MutableStateFlow(
         com.example.service.SessionGeospatialExporter.SessionExportStorageStats()
@@ -682,7 +721,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun toggleBleHexPause() = BlePacketLogger.togglePaused()
     fun toggleBleVerboseRawDebug() = BlePacketLogger.toggleVerboseRawBleDebugLogging()
     fun clearBleHexPackets() = BlePacketLogger.clear()
-    fun exportBleHexReport(): String = BlePacketLogger.exportTextReport()
+    fun exportBleHexReport(): String =
+        com.example.service.ApiKeyVault.redactSecrets(BlePacketLogger.exportTextReport())
 
     fun startBleScan() {
         val snap = readPermissionsSnapshot()
@@ -917,7 +957,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun clearSabreIpcLog() = RadarAppState.clearSabreIpcTrace()
 
     fun formatSabreDiagnosticsReport(): String =
-        sabreIpcDiagnostics.value.formatDiagnosticsReport(getApplication<Application>().packageName)
+        com.example.service.ApiKeyVault.redactSecrets(
+            sabreIpcDiagnostics.value.formatDiagnosticsReport(getApplication<Application>().packageName)
+        )
 
     fun launchSabrePlugin(activityContext: android.content.Context) {
         ensureServiceStartedIfPermitted()

@@ -286,7 +286,7 @@ fun MapLayersControlCard(
                 val enabledCount = settings.enabledPoiCategories.size
                 val poiHeader = when {
                     enabledCount > 0 && routePoisCount > 0 -> "Route POIs ($routePoisCount along route • tap map pin to add stop)"
-                    enabledCount > 0 && !MapsConfig.hasConfiguredTomTomKey() -> "Route POIs ($enabledCount active • add TOMTOM_API_KEY in Secrets)"
+                    enabledCount > 0 && !MapsConfig.hasConfiguredTomTomKey() -> "Route POIs ($enabledCount active • add TomTom key in Settings → API Keys & Integrations)"
                     enabledCount > 0 -> "Route POIs ($enabledCount categories active)"
                     else -> "Route POIs (select stops to highlight while driving)"
                 }

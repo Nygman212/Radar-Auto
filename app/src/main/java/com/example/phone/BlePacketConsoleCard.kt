@@ -192,7 +192,9 @@ fun BleRawPacketConsoleCard(
                     IconButton(
                         onClick = {
                             exportStatusNotice = null
-                            clipboard.setText(AnnotatedString(onExportText()))
+                            clipboard.setText(
+                                AnnotatedString(com.example.service.ApiKeyVault.redactSecrets(onExportText()))
+                            )
                             copiedNotice = true
                         },
                         modifier = Modifier

@@ -60,6 +60,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.MapThemeResolver
 import com.example.db.AutoMuteZoneEntity
@@ -76,6 +77,7 @@ import com.example.service.MapsConfig
 import com.example.state.AlertEncounter
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
+import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.SabreHistoricalAlert
 import com.example.ui.theme.ElectricCyan
@@ -127,12 +129,17 @@ internal fun GroupedAlertHeatmapCard(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val colors = RadarTheme.colors
-    val hasTomTomKey = MapsConfig.hasConfiguredTomTomKey()
+    val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
+    val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
     val density = context.resources.displayMetrics.density
     var mapViewportPx by remember { mutableStateOf(IntSize.Zero) }
 
     val mapView = remember {
-        val initialStack = MapThemeResolver.resolveTileStack(useDarkMap, viewTheme)
+        val initialStack = MapThemeResolver.resolveTileStack(
+            isDark = useDarkMap,
+            viewTheme = viewTheme,
+            preferCachedTilesWhenKeyMissing = true
+        )
         val cachedProvider = com.example.service.MapTileCacheManager.createTileProvider(
             context,
             initialStack.baseTileSource
@@ -180,6 +187,7 @@ internal fun GroupedAlertHeatmapCard(
         object {
             var useDarkMap: Boolean? = null
             var viewTheme: MapViewTheme? = null
+            var tomTomKeyRevision: Long? = null
             var radarList: List<AlertEncounter>? = null
             var sabreList: List<SabreHistoricalAlert>? = null
             var spatialClusters: List<HeatmapSpatialCluster>? = null
@@ -276,20 +284,25 @@ internal fun GroupedAlertHeatmapCard(
                         )
                         cache.useDarkMap = useDarkMap
                         cache.viewTheme = viewTheme
+                        cache.tomTomKeyRevision = tomTomKeyRevision
                     }
                 },
                 update = { view ->
                     var dirty = false
-                    if (cache.useDarkMap != useDarkMap || cache.viewTheme != viewTheme) {
+                    val themeChanged = cache.useDarkMap != useDarkMap || cache.viewTheme != viewTheme
+                    val keyChanged = cache.tomTomKeyRevision != tomTomKeyRevision
+                    if (themeChanged || keyChanged) {
                         cache.useDarkMap = useDarkMap
                         cache.viewTheme = viewTheme
+                        cache.tomTomKeyRevision = tomTomKeyRevision
                         applyTileStackToMapView(
                             mapView = view,
                             context = context,
                             useDarkMap = useDarkMap,
                             viewTheme = viewTheme,
                             existingLabelsOverlay = labelsTileOverlay,
-                            clearCache = true,
+                            clearCache = themeChanged,
+                            forceTileSourceRefresh = keyChanged,
                             onLabelsOverlayUpdated = { updated -> labelsTileOverlay = updated }
                         )
                         dirty = true
@@ -543,7 +556,7 @@ internal fun GroupedAlertHeatmapCard(
                     )
                     Text(
                         text = when {
-                            !hasTomTomKey -> "Add TOMTOM_API_KEY in Secrets for map tiles"
+                            !hasTomTomKey -> "Add TomTom key in Settings → API Keys & Integrations"
                             !showCountCircles -> "Shading only • Count circles hidden"
                             else -> "$totalClusterCount cluster(s) • Tap circle for signatures"
                         },

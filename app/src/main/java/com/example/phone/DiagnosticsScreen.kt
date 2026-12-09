@@ -175,6 +175,7 @@ fun DiagnosticsScreen(
     val bleVerboseRawDebug by viewModel.bleVerboseRawDebug.collectAsStateWithLifecycle()
     val bleBufferUsedBytes by viewModel.bleBufferUsedBytes.collectAsStateWithLifecycle()
     val sessionExportStorageStats by viewModel.sessionExportStorageStats.collectAsStateWithLifecycle()
+    val apiKeyVaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -213,7 +214,8 @@ fun DiagnosticsScreen(
         pollingMode,
         sabreIpc,
         aiCopilotModelId,
-        aiTaggingModelId
+        aiTaggingModelId,
+        apiKeyVaultState
     ) {
         buildDiagnosticsSystemSnapshot(
             context = context,
@@ -358,7 +360,11 @@ fun DiagnosticsScreen(
         onToggleOpenHeadunitLoop = { SelfModeDriveReplayEngine.toggleOpenHeadunitLoop() },
         onSelectLoopDetectorProfile = { profile -> SelfModeDriveReplayEngine.setLoopDetectorProfile(profile) },
         supportsUserMark = detectorCapabilities.supportsUserMark,
-        onExportCrashLogText = { CrashRingBuffer.formatCrashLogReport(crashRingEntries) },
+        onExportCrashLogText = {
+            com.example.service.ApiKeyVault.redactSecrets(
+                CrashRingBuffer.formatCrashLogReport(crashRingEntries)
+            )
+        },
         onClearCrashLog = { CrashRingBuffer.clear() },
         aiCopilotModelId = aiCopilotModelId,
         aiTaggingModelId = aiTaggingModelId,
@@ -596,7 +602,9 @@ fun DiagnosticsContent(
                     }
                     IconButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(onExportText()))
+                            clipboard.setText(
+                                AnnotatedString(com.example.service.ApiKeyVault.redactSecrets(onExportText()))
+                            )
                             copiedNotice = true
                         },
                         modifier = Modifier
@@ -747,7 +755,13 @@ fun DiagnosticsContent(
             DiagnosticsSnapshotActionRow(
                 snapshotCopiedNotice = fullSnapshotCopiedNotice,
                 onCopyFullSnapshot = {
-                    clipboard.setText(AnnotatedString(effectiveSnapshot.formatFullSystemSnapshotReport()))
+                    clipboard.setText(
+                        AnnotatedString(
+                            com.example.service.ApiKeyVault.redactSecrets(
+                                effectiveSnapshot.formatFullSystemSnapshotReport()
+                            )
+                        )
+                    )
                     fullSnapshotCopiedNotice = true
                 },
                 onRefreshSnapshot = {
@@ -785,7 +799,9 @@ fun DiagnosticsContent(
                 entries = crashRingEntries,
                 copiedNotice = crashLogCopiedNotice,
                 onCopyCrashLog = {
-                    clipboard.setText(AnnotatedString(onExportCrashLogText()))
+                    clipboard.setText(
+                        AnnotatedString(com.example.service.ApiKeyVault.redactSecrets(onExportCrashLogText()))
+                    )
                     crashLogCopiedNotice = true
                 },
                 onClearCrashLog = {
@@ -1420,7 +1436,11 @@ fun DiagnosticsContent(
                         }
                         OutlinedButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(onExportSabreIpcText()))
+                                clipboard.setText(
+                                    AnnotatedString(
+                                        com.example.service.ApiKeyVault.redactSecrets(onExportSabreIpcText())
+                                    )
+                                )
                                 sabreCopiedNotice = true
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),

@@ -184,7 +184,7 @@ class CarPoiScreen(carContext: CarContext) : Screen(carContext) {
             if (displayedPois.isEmpty() && stop == null) {
                 val emptyText = when {
                     !MapsConfig.hasConfiguredTomTomKey() ->
-                        "Add TOMTOM_API_KEY in Secrets to highlight along-route POIs"
+                        "Add a TomTom key in Settings → API Keys & Integrations to highlight along-route POIs"
                     enabledCategories.isEmpty() ->
                         "Switch to Categories and toggle EV, Gas, Food, or Banks ON"
                     else ->
@@ -222,7 +222,7 @@ class CarPoiScreen(carContext: CarContext) : Screen(carContext) {
                     isEnabled && countForCategory > 0 && category == PoiCategory.EV_CHARGING ->
                         "$countForCategory charger(s) • Live stall availability"
                     isEnabled && countForCategory > 0 -> "$countForCategory stop(s) highlighted on map"
-                    isEnabled && !MapsConfig.hasConfiguredTomTomKey() -> "Enabled • Add TOMTOM_API_KEY for live POIs"
+                    isEnabled && !MapsConfig.hasConfiguredTomTomKey() -> "Enabled • Add TomTom key in Settings → API Keys & Integrations"
                     isEnabled -> "Highlighted along route"
                     category == PoiCategory.EV_CHARGING -> "Off • Live open stalls & kW along route"
                     else -> "Off • Toggle to show on map"

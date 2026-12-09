@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,11 +28,13 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +62,7 @@ import kotlin.math.roundToInt
 fun CopilotScreen(
     viewModel: RadarHudViewModel,
     onNavigateBack: () -> Unit = {},
+    onOpenApiKeysSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -67,6 +72,8 @@ fun CopilotScreen(
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val filteredAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
+    val apiKeyVaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
+    val hasGeminiKey = apiKeyVaultState.hasEffectiveGeminiKey
     var promptText by remember { mutableStateOf("") }
 
     val isDetectorConnected = unidenState is UnidenConnectionState.Connected
@@ -104,7 +111,7 @@ fun CopilotScreen(
 
     val submitPrompt = {
         val q = promptText.trim()
-        if (q.isNotBlank() && copilotState !is CopilotUiState.Loading) {
+        if (hasGeminiKey && q.isNotBlank() && copilotState !is CopilotUiState.Loading) {
             promptText = ""
             viewModel.askCopilot(q)
         }
@@ -186,7 +193,69 @@ fun CopilotScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (history.isEmpty() && copilotState is CopilotUiState.Idle) {
+            if (!hasGeminiKey) {
+                item(key = "copilot_missing_key_setup") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.card),
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("copilot_missing_key_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = colors.accentContainer,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Key,
+                                        contentDescription = null,
+                                        tint = colors.onAccentContainer
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Gemini API Key Needed",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "Add your Google Gemini API key to enable live AI Co-Pilot Q&A and Threat Briefs. Free-tier keys are available at aistudio.google.com.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                            FilledTonalButton(
+                                onClick = onOpenApiKeysSettings,
+                                colors = settingsThemePrimaryButtonColors(),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("copilot_configure_api_key_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Configure in Settings → API Keys")
+                            }
+                        }
+                    }
+                }
+            } else if (history.isEmpty() && copilotState is CopilotUiState.Idle) {
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = colors.card),
@@ -287,13 +356,15 @@ fun CopilotScreen(
                     }
                 }
                 is CopilotUiState.Error -> {
-                    item {
-                        HighContrastWarningBanner(
-                            title = "Co-Pilot Error",
-                            message = state.message,
-                            isDanger = true,
-                            icon = Icons.Default.ErrorOutline
-                        )
+                    if (hasGeminiKey) {
+                        item {
+                            HighContrastWarningBanner(
+                                title = "Co-Pilot Error",
+                                message = state.message,
+                                isDanger = true,
+                                icon = Icons.Default.ErrorOutline
+                            )
+                        }
                     }
                 }
                 CopilotUiState.Idle, is CopilotUiState.Success -> Unit
@@ -377,10 +448,19 @@ fun CopilotScreen(
                 OutlinedTextField(
                     value = promptText,
                     onValueChange = { promptText = it },
+                    enabled = hasGeminiKey,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("copilot_prompt_input"),
-                    placeholder = { Text("Ask about radar bands, hazards, or route setup...") },
+                    placeholder = {
+                        Text(
+                            if (hasGeminiKey) {
+                                "Ask about radar bands, hazards, or route setup..."
+                            } else {
+                                "Configure a Gemini API key in Settings to start..."
+                            }
+                        )
+                    },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { submitPrompt() }),
                     singleLine = true,
@@ -388,7 +468,7 @@ fun CopilotScreen(
                 )
                 Button(
                     onClick = { submitPrompt() },
-                    enabled = promptText.isNotBlank() && copilotState !is CopilotUiState.Loading,
+                    enabled = hasGeminiKey && promptText.isNotBlank() && copilotState !is CopilotUiState.Loading,
                     modifier = Modifier
                         .size(52.dp)
                         .testTag("copilot_send_button"),

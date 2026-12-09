@@ -35,6 +35,7 @@ object TomTomRoutingClient {
 
     private const val TAG = "TomTomRoutingClient"
     const val PROVIDER_LABEL = "TomTom Traffic"
+    const val OSRM_FALLBACK_PROVIDER_LABEL = "OSRM Fallback"
     const val ROUTE_REQUEST_TIMEOUT_MS: Long = 12_000L
     const val DEFAULT_MAX_ALTERNATIVES: Int = 2
     const val ANTI_DETOUR_MIN_DISTANCE_RATIO: Double = 1.25
@@ -69,9 +70,19 @@ object TomTomRoutingClient {
         timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
     ): RouteFetchOutcome {
         val apiKey = MapsConfig.tomTomApiKey()
-        if (apiKey == null) {
-            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Routing")
-            return RouteFetchOutcome(emptyList(), timedOut = false, networkError = true)
+        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown()) {
+            RadarAppState.recordTomTomApiResult(
+                missingKey = apiKey == null,
+                httpCode = if (apiKey != null) 401 else null,
+                endpoint = "Routing"
+            )
+            return fetchOsrmFallbackRoutesSuspend(
+                origin = origin,
+                destination = destination,
+                waypoint = waypoint,
+                maxAlternatives = maxAlternatives,
+                timeoutMs = timeoutMs
+            )
         }
         val url = buildRoutingUrl(
             origin = origin,
@@ -91,6 +102,7 @@ object TomTomRoutingClient {
 
         val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1_000L)
         val startMs = SystemClock.elapsedRealtime()
+        var hitUnauthorized = false
         val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
             suspendCancellableCoroutine<RouteFetchOutcome> { cont ->
                 val call = httpClient.newCall(req)
@@ -108,7 +120,7 @@ object TomTomRoutingClient {
                             networkError = true,
                             endpoint = "Routing"
                         )
-                        Log.w(TAG, "TomTom routing request failed (timeout=$isCallTimeout)", e)
+                        Log.w(TAG, "TomTom routing request failed (timeout=$isCallTimeout)")
                         cont.resume(
                             RouteFetchOutcome(
                                 routes = emptyList(),
@@ -123,6 +135,10 @@ object TomTomRoutingClient {
                         val result = runCatching {
                             response.use { resp ->
                                 if (!resp.isSuccessful) {
+                                    if (resp.code == 401 || resp.code == 403) {
+                                        MapsConfig.recordUnauthorizedResponse()
+                                        hitUnauthorized = true
+                                    }
                                     RadarAppState.recordTomTomApiResult(
                                         httpCode = resp.code,
                                         latencyMs = elapsedMs,
@@ -149,7 +165,7 @@ object TomTomRoutingClient {
                                 networkError = true,
                                 endpoint = "Routing"
                             )
-                            Log.w(TAG, "TomTom routing response read failed", err)
+                            Log.w(TAG, "TomTom routing response read failed")
                             RouteFetchOutcome(emptyList(), timedOut = isCallTimeout, networkError = true)
                         }
                         if (cont.isActive) {
@@ -158,6 +174,15 @@ object TomTomRoutingClient {
                     }
                 })
             }
+        }
+        if (hitUnauthorized) {
+            return fetchOsrmFallbackRoutesSuspend(
+                origin = origin,
+                destination = destination,
+                waypoint = waypoint,
+                maxAlternatives = maxAlternatives,
+                timeoutMs = effectiveTimeoutMs
+            )
         }
         if (outcome != null) return outcome
 
@@ -181,9 +206,18 @@ object TomTomRoutingClient {
         maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
     ): List<OpenRoutePlan> {
         val apiKey = MapsConfig.tomTomApiKey()
-        if (apiKey == null) {
-            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Routing")
-            return emptyList()
+        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown()) {
+            RadarAppState.recordTomTomApiResult(
+                missingKey = apiKey == null,
+                httpCode = if (apiKey != null) 401 else null,
+                endpoint = "Routing"
+            )
+            return fetchOsrmFallbackRoutes(
+                origin = origin,
+                destination = destination,
+                waypoint = waypoint,
+                maxAlternatives = maxAlternatives
+            )
         }
         val url = buildRoutingUrl(
             origin = origin,
@@ -203,17 +237,22 @@ object TomTomRoutingClient {
             .build()
 
         val startMs = SystemClock.elapsedRealtime()
-        return runCatching {
+        var hitUnauthorized = false
+        val routes = runCatching {
             httpClient.newCall(req).execute().use { resp ->
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) {
+                        MapsConfig.recordUnauthorizedResponse()
+                        hitUnauthorized = true
+                    }
                     RadarAppState.recordTomTomApiResult(
                         httpCode = resp.code,
                         latencyMs = elapsedMs,
                         endpoint = "Routing"
                     )
                     Log.w(TAG, "TomTom routing HTTP ${resp.code}")
-                    return emptyList()
+                    return@runCatching emptyList()
                 }
                 RadarAppState.recordTomTomApiResult(
                     httpCode = resp.code,
@@ -223,14 +262,237 @@ object TomTomRoutingClient {
                 val body = resp.body?.string().orEmpty()
                 parseTomTomRoutesJson(body, destination, origin)
             }
-        }.onFailure { err ->
+        }.onFailure {
             RadarAppState.recordTomTomApiResult(
                 latencyMs = SystemClock.elapsedRealtime() - startMs,
                 networkError = true,
                 endpoint = "Routing"
             )
-            Log.w(TAG, "TomTom routing request failed", err)
+            Log.w(TAG, "TomTom routing request failed")
         }.getOrDefault(emptyList())
+
+        if (hitUnauthorized) {
+            return fetchOsrmFallbackRoutes(
+                origin = origin,
+                destination = destination,
+                waypoint = waypoint,
+                maxAlternatives = maxAlternatives
+            )
+        }
+        return routes
+    }
+
+    internal fun buildOsrmFallbackUrl(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint? = null,
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
+    ): String {
+        val coords = if (waypoint != null) {
+            String.format(
+                Locale.US,
+                "%.6f,%.6f;%.6f,%.6f;%.6f,%.6f",
+                origin.lng,
+                origin.lat,
+                waypoint.lng,
+                waypoint.lat,
+                destination.lng,
+                destination.lat
+            )
+        } else {
+            String.format(
+                Locale.US,
+                "%.6f,%.6f;%.6f,%.6f",
+                origin.lng,
+                origin.lat,
+                destination.lng,
+                destination.lat
+            )
+        }
+        val alternatives = if (waypoint == null && maxAlternatives > 0) "true" else "false"
+        return "${MapsConfig.OSRM_ROUTING_BASE_URL}/$coords?overview=full&geometries=geojson&steps=true&alternatives=$alternatives"
+    }
+
+    private suspend fun fetchOsrmFallbackRoutesSuspend(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint?,
+        maxAlternatives: Int,
+        timeoutMs: Long
+    ): RouteFetchOutcome {
+        val url = buildOsrmFallbackUrl(origin, destination, waypoint, maxAlternatives)
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1_000L)
+        val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
+            suspendCancellableCoroutine<RouteFetchOutcome> { cont ->
+                val call = httpClient.newCall(req)
+                cont.invokeOnCancellation { runCatching { call.cancel() } }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!cont.isActive) return
+                        val isCallTimeout = e is java.io.InterruptedIOException ||
+                            e.message?.contains("timeout", ignoreCase = true) == true
+                        cont.resume(RouteFetchOutcome(emptyList(), timedOut = isCallTimeout, networkError = true))
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val result = runCatching {
+                            response.use { resp ->
+                                if (!resp.isSuccessful) {
+                                    RouteFetchOutcome(emptyList(), timedOut = false, networkError = true)
+                                } else {
+                                    val body = resp.body?.string().orEmpty()
+                                    val parsed = parseOsrmRoutesJson(body, destination, origin)
+                                    RouteFetchOutcome(routes = parsed, timedOut = false, networkError = false)
+                                }
+                            }
+                        }.getOrElse {
+                            RouteFetchOutcome(emptyList(), timedOut = false, networkError = true)
+                        }
+                        if (cont.isActive) cont.resume(result)
+                    }
+                })
+            }
+        }
+        return outcome ?: RouteFetchOutcome(emptyList(), timedOut = true, networkError = true)
+    }
+
+    private fun fetchOsrmFallbackRoutes(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint?,
+        maxAlternatives: Int
+    ): List<OpenRoutePlan> {
+        val url = buildOsrmFallbackUrl(origin, destination, waypoint, maxAlternatives)
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", MapsConfig.USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                parseOsrmRoutesJson(resp.body?.string().orEmpty(), destination, origin)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun parseOsrmRoutesJson(
+        rawJson: String,
+        destination: RouteDestination,
+        origin: LatLngPoint
+    ): List<OpenRoutePlan> {
+        if (rawJson.isBlank()) return emptyList()
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val routes = root.optJSONArray("routes") ?: return emptyList()
+            val parsedList = buildList {
+                for (i in 0 until routes.length()) {
+                    val routeObj = routes.optJSONObject(i) ?: continue
+                    val distMeters = routeObj.optDouble("distance", 0.0).roundToInt().coerceAtLeast(0)
+                    val durationSec = routeObj.optDouble("duration", 1.0).roundToInt().coerceAtLeast(1)
+                    val coords = routeObj.optJSONObject("geometry")?.optJSONArray("coordinates")
+                    val points = buildList {
+                        if (coords != null) {
+                            for (c in 0 until coords.length()) {
+                                val pair = coords.optJSONArray(c) ?: continue
+                                if (pair.length() < 2) continue
+                                val lng = pair.optDouble(0, Double.NaN)
+                                val lat = pair.optDouble(1, Double.NaN)
+                                if (lat.isFinite() && lng.isFinite()) add(LatLngPoint(lat, lng))
+                            }
+                        }
+                    }.ifEmpty { listOf(origin, LatLngPoint(destination.lat, destination.lng)) }
+
+                    val steps = mutableListOf<OpenRouteStep>()
+                    var primaryRoad = ""
+                    var offsetMeters = 0
+                    var cumulativeSec = 0
+                    val legs = routeObj.optJSONArray("legs")
+                    if (legs != null) {
+                        for (l in 0 until legs.length()) {
+                            val leg = legs.optJSONObject(l) ?: continue
+                            val legSteps = leg.optJSONArray("steps") ?: continue
+                            for (s in 0 until legSteps.length()) {
+                                val stepObj = legSteps.optJSONObject(s) ?: continue
+                                val maneuver = stepObj.optJSONObject("maneuver")
+                                val type = maneuver?.optString("type", "").orEmpty()
+                                val modifier = maneuver?.optString("modifier", "").orEmpty()
+                                val direction = mapOsrmManeuver(type, modifier)
+                                val roadName = stepObj.optString("name", "").trim()
+                                    .ifBlank { stepObj.optString("ref", "").trim() }
+                                if (primaryRoad.isBlank() && roadName.isNotBlank() && direction != ManeuverDirection.DEPART) {
+                                    primaryRoad = roadName
+                                }
+                                val locArr = maneuver?.optJSONArray("location")
+                                val mLng = locArr?.optDouble(0, destination.lng) ?: destination.lng
+                                val mLat = locArr?.optDouble(1, destination.lat) ?: destination.lat
+                                val segDist = stepObj.optDouble("distance", 0.0).roundToInt().coerceAtLeast(0)
+                                val segDur = stepObj.optDouble("duration", 0.0).roundToInt().coerceAtLeast(0)
+                                val instruction = when (direction) {
+                                    ManeuverDirection.ARRIVE -> "Arrive at ${destination.name}"
+                                    ManeuverDirection.DEPART -> if (roadName.isNotBlank()) "Head on $roadName" else "Depart"
+                                    else -> if (roadName.isNotBlank()) "${direction.shortLabel} onto $roadName" else direction.shortLabel
+                                }
+                                steps.add(
+                                    OpenRouteStep(
+                                        instruction = instruction,
+                                        roadName = roadName,
+                                        maneuverLat = mLat,
+                                        maneuverLng = mLng,
+                                        distanceMeters = segDist,
+                                        durationSeconds = segDur,
+                                        maneuverDirection = direction,
+                                        routeOffsetMeters = offsetMeters,
+                                        cumulativeTravelTimeSeconds = cumulativeSec
+                                    )
+                                )
+                                offsetMeters += segDist
+                                cumulativeSec += segDur
+                            }
+                        }
+                    }
+
+                    add(
+                        OpenRoutePlan(
+                            destination = destination,
+                            points = points,
+                            steps = steps,
+                            totalDistanceMeters = distMeters,
+                            totalDurationSeconds = durationSec,
+                            routeSummary = primaryRoad.ifBlank { "OSRM route" },
+                            routingProvider = OSRM_FALLBACK_PROVIDER_LABEL
+                        )
+                    )
+                }
+            }
+            rankRoutesAntiDetour(parsedList)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun mapOsrmManeuver(type: String, modifier: String): ManeuverDirection {
+        val t = type.trim().lowercase(Locale.US)
+        val m = modifier.trim().lowercase(Locale.US)
+        return when {
+            t == "arrive" -> ManeuverDirection.ARRIVE
+            t == "depart" -> ManeuverDirection.DEPART
+            t.contains("roundabout") || t == "rotary" -> ManeuverDirection.ROUNDABOUT
+            t == "merge" -> ManeuverDirection.MERGE
+            t == "off ramp" -> if (m.contains("left")) ManeuverDirection.RAMP_LEFT else ManeuverDirection.RAMP_RIGHT
+            t == "fork" -> if (m.contains("left")) ManeuverDirection.FORK_LEFT else ManeuverDirection.FORK_RIGHT
+            m == "uturn" -> ManeuverDirection.U_TURN
+            m == "sharp left" -> ManeuverDirection.SHARP_LEFT
+            m == "sharp right" -> ManeuverDirection.SHARP_RIGHT
+            m == "slight left" -> ManeuverDirection.SLIGHT_LEFT
+            m == "slight right" -> ManeuverDirection.SLIGHT_RIGHT
+            m == "left" -> ManeuverDirection.LEFT
+            m == "right" -> ManeuverDirection.RIGHT
+            else -> ManeuverDirection.STRAIGHT
+        }
     }
 
     internal fun buildRoutingUrl(

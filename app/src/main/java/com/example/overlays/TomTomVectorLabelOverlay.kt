@@ -50,10 +50,13 @@ import kotlin.math.tan
  *    beneath the active cyan route polyline, breadcrumbs, heatmaps, and geofence rings.
  */
 class TomTomVectorLabelOverlay(
-    private val apiKey: String?,
+    private val apiKey: String? = null,
     private val density: Float = 1.5f,
     private val httpClient: OkHttpClient = defaultHttpClient
 ) : Overlay() {
+
+    private val pinnedKeyOverride: String? =
+        MapsConfig.sanitizeApiKey(apiKey)?.takeIf { it != MapsConfig.tomTomApiKey() }
 
     enum class ShieldKind {
         INTERSTATE,
@@ -230,8 +233,14 @@ class TomTomVectorLabelOverlay(
 
         candidatesScratch.clear()
         val tileSpan = (maxTx - minTx + 1) * (maxTy - minTy + 1)
-        val cleanKey = MapsConfig.sanitizeApiKey(apiKey)
         val nowMs = System.currentTimeMillis()
+        val cleanKey = if (pinnedKeyOverride != null) {
+            pinnedKeyOverride
+        } else if (MapsConfig.isInUnauthorizedCooldown(nowMs)) {
+            null
+        } else {
+            MapsConfig.tomTomApiKey()
+        }
 
         if (cleanKey != null && tileSpan <= MAX_VIEWPORT_TILES) {
             for (ty in minTy..maxTy) {
@@ -484,6 +493,12 @@ class TomTomVectorLabelOverlay(
             .build()
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    if (pinnedKeyOverride == null) {
+                        MapsConfig.recordUnauthorizedResponse()
+                    }
+                    return null
+                }
                 if (resp.code == 204 || resp.code == 404) return emptyList()
                 if (!resp.isSuccessful) return null
                 val raw = resp.body?.bytes() ?: return emptyList()

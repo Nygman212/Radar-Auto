@@ -33,7 +33,7 @@
     <string name="save_as_favorite">Save as Favorite</string>
     <string name="live_traffic_label">Orbis Live Traffic</string>
     <string name="tomtom_key_setup_title">TomTom API Key Required</string>
-    <string name="tomtom_key_setup_body">Add TOMTOM_API_KEY in Secrets to enable TomTom maps, Orbis traffic, speed limits, and POIs.</string>
+    <string name="tomtom_key_setup_body">Add your TomTom API key in Settings → API Keys &amp; Integrations to enable TomTom maps, Orbis traffic, speed limits, and POIs.</string>
     <string name="avoid_tolls_label">Avoid Tolls</string>
     <string name="avoid_highways_label">Avoid Highways</string>
     <string name="sabre_ipc_log_title">Live IPC Log</string>

@@ -53,12 +53,13 @@ object TomTomPoiRepository {
         apiKeyOverride: String? = null
     ): List<RoutePoi> {
         if (categories.isEmpty()) return emptyList()
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) return emptyList()
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyList()
         val origin = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) } ?: routePoints.firstOrNull()
         val sampled = subsampleUpcomingRoute(routePoints, origin, maxSamples = MAX_ROUTE_SAMPLES)
         if (sampled.size < 2) {
             return if (currentLocation != null) {
-                fetchNearbyPois(currentLocation, categories, apiKey)
+                fetchNearbyPois(currentLocation, categories, apiKeyOverride)
             } else {
                 emptyList()
             }
@@ -82,14 +83,17 @@ object TomTomPoiRepository {
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
+                        MapsConfig.recordUnauthorizedResponse()
+                    }
                     Log.w(TAG, "TomTom searchAlongRoute HTTP ${resp.code}")
                     return emptyList()
                 }
                 val parsed = parseTomTomPoiSearchJson(resp.body?.string().orEmpty(), origin, categories)
-                enrichTopEvChargers(parsed, apiKey)
+                enrichTopEvChargers(parsed, apiKeyOverride)
             }
-        }.onFailure { err ->
-            Log.w(TAG, "TomTom searchAlongRoute failed", err)
+        }.onFailure {
+            Log.w(TAG, "TomTom searchAlongRoute failed")
         }.getOrDefault(emptyList())
     }
 
@@ -99,6 +103,7 @@ object TomTomPoiRepository {
         apiKeyOverride: String? = null
     ): List<RoutePoi> {
         if (categories.isEmpty()) return emptyList()
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) return emptyList()
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyList()
         val categorySet = categories.joinToString(",") { it.tomTomCategorySet }
         val url = String.format(
@@ -124,14 +129,17 @@ object TomTomPoiRepository {
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
+                        MapsConfig.recordUnauthorizedResponse()
+                    }
                     Log.w(TAG, "TomTom nearbySearch HTTP ${resp.code}")
                     return emptyList()
                 }
                 val parsed = parseTomTomPoiSearchJson(resp.body?.string().orEmpty(), origin, categories)
-                enrichTopEvChargers(parsed, apiKey)
+                enrichTopEvChargers(parsed, apiKeyOverride)
             }
-        }.onFailure { err ->
-            Log.w(TAG, "TomTom nearbySearch failed", err)
+        }.onFailure {
+            Log.w(TAG, "TomTom nearbySearch failed")
         }.getOrDefault(emptyList())
     }
 
@@ -153,6 +161,7 @@ object TomTomPoiRepository {
             }
         }
 
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(nowMs)) return null
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return null
         val url = "${MapsConfig.TOMTOM_SEARCH_BASE_URL}/chargingAvailability.json" +
             "?chargingAvailability=${Uri.encode(cleanId)}&key=$apiKey"
@@ -166,6 +175,9 @@ object TomTomPoiRepository {
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
+                        MapsConfig.recordUnauthorizedResponse()
+                    }
                     Log.w(TAG, "TomTom chargingAvailability HTTP ${resp.code}")
                     return null
                 }
@@ -175,18 +187,18 @@ object TomTomPoiRepository {
                 }
                 parsed
             }
-        }.onFailure { err ->
-            Log.w(TAG, "TomTom chargingAvailability failed", err)
+        }.onFailure {
+            Log.w(TAG, "TomTom chargingAvailability failed")
         }.getOrNull()
     }
 
-    private fun enrichTopEvChargers(pois: List<RoutePoi>, apiKey: String): List<RoutePoi> {
+    private fun enrichTopEvChargers(pois: List<RoutePoi>, apiKeyOverride: String?): List<RoutePoi> {
         var enrichedCount = 0
         return pois.map { poi ->
             val availId = poi.chargingAvailabilityId
             if (poi.category == PoiCategory.EV_CHARGING && !availId.isNullOrBlank() && enrichedCount < 4) {
                 enrichedCount++
-                val avail = fetchEvChargingAvailability(availId, apiKeyOverride = apiKey)
+                val avail = fetchEvChargingAvailability(availId, apiKeyOverride = apiKeyOverride)
                 if (avail != null) poi.copy(evAvailability = avail) else poi
             } else {
                 poi

@@ -1,11 +1,16 @@
 package com.example.service
 
 import com.example.BuildConfig
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Pure TomTom API configuration integrating `BuildConfig.TOMTOM_API_KEY` (from AI Studio Secrets)
+ * Runtime TomTom API configuration resolving keys dynamically through [ApiKeyVault]
+ * (in-app encrypted vault first, then sanitized `BuildConfig.TOMTOM_API_KEY` fallback)
  * across TomTom Map Display, Orbis Traffic Flow & Incidents, Extended Routing, Matrix Routing v2,
  * Search v2, EV Charging Availability, Traffic Incident Details v5, and Reverse Geocoding.
+ *
+ * Includes a lightweight HTTP 401/403 anti-spin cooldown so missing or invalid keys never trigger
+ * tight retry loops and fall back cleanly to cached TomTom tiles / OSRM routing / OSM tiles.
  */
 object MapsConfig {
 
@@ -17,24 +22,44 @@ object MapsConfig {
     const val TOMTOM_TRAFFIC_INCIDENTS_V5_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
     const val TOMTOM_SEARCH_BASE_URL = "https://api.tomtom.com/search/2"
     const val NEXRAD_TILE_BASE_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/"
+    const val OSRM_ROUTING_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
+    const val OSM_FALLBACK_TILE_BASE_URL = "https://tile.openstreetmap.org/"
+
+    const val UNAUTHORIZED_COOLDOWN_MS: Long = 5L * 60L * 1000L
+
+    private val unauthorizedCooldownUntilMs = AtomicLong(0L)
 
     val USER_AGENT: String = "RadarHUD/${BuildConfig.VERSION_NAME} (${BuildConfig.APPLICATION_ID})"
 
-    fun tomTomApiKey(): String? = sanitizeApiKey(runCatching { BuildConfig.TOMTOM_API_KEY }.getOrNull())
+    /**
+     * Dynamically resolves the active TomTom API key at call time:
+     * 1) In-app encrypted [ApiKeyVault] override
+     * 2) Sanitized `BuildConfig.TOMTOM_API_KEY` fallback
+     * 3) `null` when unconfigured
+     */
+    fun tomTomApiKey(): String? = ApiKeyVault.effectiveTomTomApiKey()
+
+    fun tomTomKeySource(): ApiKeySource = ApiKeyVault.tomTomKeySource()
 
     fun hasConfiguredTomTomKey(): Boolean = tomTomApiKey() != null
 
-    internal fun sanitizeApiKey(rawKey: String?): String? {
-        val trimmed = rawKey?.trim()?.trim('"', '\'').orEmpty()
-        if (trimmed.isBlank()) return null
-        if (trimmed.startsWith("YOUR_") ||
-            trimmed.equals("null", ignoreCase = true) ||
-            trimmed.contains("DEFAULT_VALUE", ignoreCase = true)
-        ) {
-            return null
-        }
-        return trimmed
+    fun recordUnauthorizedResponse(nowMs: Long = System.currentTimeMillis()) {
+        unauthorizedCooldownUntilMs.set(nowMs + UNAUTHORIZED_COOLDOWN_MS)
     }
+
+    fun isInUnauthorizedCooldown(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return nowMs < unauthorizedCooldownUntilMs.get()
+    }
+
+    fun canAttemptTomTomNetwork(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return hasConfiguredTomTomKey() && !isInUnauthorizedCooldown(nowMs)
+    }
+
+    fun resetUnauthorizedCooldown() {
+        unauthorizedCooldownUntilMs.set(0L)
+    }
+
+    internal fun sanitizeApiKey(rawKey: String?): String? = ApiKeyVault.sanitizeApiKey(rawKey)
 
     fun hasValidEndpointUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
