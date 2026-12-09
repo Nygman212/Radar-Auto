@@ -211,6 +211,10 @@ class UnidenAdapter(
         recordRawGattActivity(nowMs)
     }
 
+    fun onExternalValidHeartbeat(nowMs: Long = currentClockMs()) {
+        recordValidHeartbeat(nowMs)
+    }
+
     override fun onWatchdogStaleTriggered(
         msSinceLastRawNotify: Long,
         msSinceLastParsedFrame: Long
@@ -447,6 +451,13 @@ class UnidenAdapter(
                     direction = normalizedDirection
                 )
 
+                val freqText = normalizedBogey.formattedFrequency()
+                val bandFreqText = if (freqText.equals(rawAlert.band.displayName, ignoreCase = true)) {
+                    rawAlert.band.displayName
+                } else {
+                    "${rawAlert.band.displayName} $freqText"
+                }
+
                 BlePacketLogger.logPacket(
                     direction = BlePacketDirection.RX_NOTIFY,
                     characteristicUuid = characteristicUuid,
@@ -454,7 +465,7 @@ class UnidenAdapter(
                     parseSummary = if (unknownBand) {
                         "Unknown band byte | S${rawAlert.signalBars} (${bytes.size}B)"
                     } else {
-                        "$protoTag Alert: ${rawAlert.band.displayName} ${normalizedBogey.formattedFrequency()} • ${normalizedDirection.displayName} • S$normalizedStrength/8$rawTag"
+                        "$protoTag Alert: $bandFreqText • ${normalizedDirection.displayName} • S$normalizedStrength/8$rawTag"
                     },
                     isParserMatch = !unknownBand
                 )
@@ -473,14 +484,16 @@ class UnidenAdapter(
                 val hasAa55 = bytes.size >= 2 &&
                     bytes[0] == 0xAA.toByte() &&
                     bytes[1] == 0x55.toByte()
-                val recognized = bytes.isNotEmpty() && (hasAa55 || isAsciiCsv || bytes.size <= 5)
+                val recognized = bytes.isNotEmpty() && (parsed.isAlertClear || hasAa55 || isAsciiCsv || bytes.size <= 5)
                 BlePacketLogger.logPacket(
                     direction = BlePacketDirection.RX_NOTIFY,
                     characteristicUuid = characteristicUuid,
                     bytes = bytes,
                     parseSummary = when {
                         bytes.isEmpty() -> "Empty frame (0B)"
-                        isAsciiCsv -> "${caps.shortName} CSV Idle/Clear (muted=${parsed.isMuted})"
+                        parsed.isAlertClear -> "${caps.shortName} Alert Clear (0&0&0&0)"
+                        isAsciiCsv -> parsed.rawSummary?.takeIf { it.startsWith("Truncated") || it.startsWith("Invalid") }
+                            ?: "${caps.shortName} CSV Idle/Clear (muted=${parsed.isMuted})"
                         hasAa55 -> "Heartbeat 0xAA55 (muted=${parsed.isMuted})"
                         recognized -> "Status Heartbeat (muted=${parsed.isMuted})"
                         else -> "Unrecognized frame format (${bytes.size}B — missed by active parser)"
@@ -488,8 +501,10 @@ class UnidenAdapter(
                     isParserMatch = recognized
                 )
                 RadarAppState.recordTelemetryPacket(isAlert = false)
-                isMuted = parsed.isMuted
-                onMuteStateUpdated(parsed.isMuted)
+                if (!parsed.isAlertClear) {
+                    isMuted = parsed.isMuted
+                    onMuteStateUpdated(parsed.isMuted)
+                }
                 onLegacyAlertReceived(null)
                 emptyList()
             }

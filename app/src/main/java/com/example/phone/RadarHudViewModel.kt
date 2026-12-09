@@ -1062,6 +1062,15 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { settingsStore.saveSettings(updated) }
     }
 
+    fun updateWazeAlertFilters(
+        transform: (com.example.state.WazeAlertFilterConfig) -> com.example.state.WazeAlertFilterConfig
+    ) {
+        val current = settings.value
+        val nextFilters = transform(current.wazeAlertFilters)
+        if (nextFilters == current.wazeAlertFilters) return
+        saveSettings(current.copy(wazeAlertFilters = nextFilters))
+    }
+
     /**
      * Switches between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD] without wiping
      * the outgoing profile snapshot, restoring the incoming mode's stored settings immediately.
@@ -1898,8 +1907,12 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun clearSabreHistory() = heatmapDelegate.clearSabreHistory()
 
     fun toggleInstantMute60s() {
-        if (RadarAppState.isInstantMuteActive()) {
-            RadarAppState.cancelInstantMute()
+        val nowMs = System.currentTimeMillis()
+        val anyMuteActive = RadarAppState.isInstantMuteActive(nowMs) ||
+            RadarAppState.r8Muted.value ||
+            RadarAppState.isUnifiedHudMuted(nowMs)
+        if (anyMuteActive) {
+            RadarAppState.unmuteAllAndSyncHardware(nowMs)
         } else {
             if (!serviceRunning.value && _permissions.value.canStartForegroundService) {
                 startHudService()

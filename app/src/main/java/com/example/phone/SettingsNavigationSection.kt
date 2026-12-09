@@ -18,14 +18,20 @@ import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Route
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -58,6 +64,7 @@ import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.TelemetrySlotMode
+import com.example.state.WazeAlertFilterConfig
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
 import kotlin.math.abs
@@ -1196,3 +1203,136 @@ internal fun SettingsCorridorFiltersSection(
         }
     }
 }
+
+/**
+ * Collapsible Waze Alert Filters card available in BOTH Standard and Enthusiast driver modes,
+ * gated behind the `> 5 mph` passenger check, themed with active `RadarTheme.colors.accent`,
+ * and using `CollapsibleSectionCard`'s 2-column wrapping rules.
+ */
+@Composable
+internal fun SettingsWazeAlertFiltersSection(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val filters = settings.wazeAlertFilters
+    val enabledCount = filters.enabledCategoryCount
+    val badgeText = "$enabledCount/${WazeAlertFilterConfig.TOTAL_CATEGORY_COUNT} Active"
+
+    fun applyFilterEdit(transform: (WazeAlertFilterConfig) -> WazeAlertFilterConfig) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            viewModel.updateWazeAlertFilters(transform)
+        }
+    }
+
+    CollapsibleSectionCard(
+        title = "Waze Alert Filters",
+        subtitle = "Filter WzSabre map pins, HUD banners, voice cues & Risk Score by category",
+        icon = Icons.Default.FilterList,
+        badgeText = badgeText,
+        badgeColor = colors.accentContainer,
+        badgeContentColor = colors.onAccentContainer,
+        initiallyExpanded = false,
+        testTag = "section_waze_alert_filters"
+    ) {
+        if (isMotionLocked) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("waze_alert_filters_motion_lock_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Motion locked",
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Locked above 5 mph — tap any toggle to confirm passenger access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        ToggleSettingRow(
+            icon = Icons.Default.Shield,
+            title = "Police & Speed Traps",
+            subtitle = "Police reports, hidden officers, speed traps, and mobile cameras",
+            checked = filters.policeEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(policeEnabled = checked) } },
+            testTag = "waze_filter_toggle_police"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.ReportProblem,
+            title = "Accidents & Crashes",
+            subtitle = "Minor and major collisions along your corridor",
+            checked = filters.accidentsEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(accidentsEnabled = checked) } },
+            testTag = "waze_filter_toggle_accidents"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.WarningAmber,
+            title = "Road Closures",
+            subtitle = "Closed roads and blocked lanes reported by Waze",
+            checked = filters.roadClosuresEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(roadClosuresEnabled = checked) } },
+            testTag = "waze_filter_toggle_road_closures"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Warning,
+            title = "Road Hazards",
+            subtitle = "Objects on road, construction, potholes, animals, and emergency vehicles",
+            checked = filters.roadHazardsEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(roadHazardsEnabled = checked) } },
+            testTag = "waze_filter_toggle_road_hazards"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.DirectionsCar,
+            title = "Stopped Car on Shoulder",
+            subtitle = "Vehicles stopped on the shoulder (default OFF to reduce highway chatter)",
+            checked = filters.shoulderCarEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(shoulderCarEnabled = checked) } },
+            testTag = "waze_filter_toggle_shoulder_car"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Landscape,
+            title = "Weather Hazards",
+            subtitle = "Fog, hail, flooding, ice, and severe weather advisories",
+            checked = filters.weatherHazardsEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(weatherHazardsEnabled = checked) } },
+            testTag = "waze_filter_toggle_weather_hazards"
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        ToggleSettingRow(
+            icon = Icons.Default.Traffic,
+            title = "Traffic Jams",
+            subtitle = "Heavy or standstill traffic alerts (remains silent visual-only)",
+            checked = filters.trafficJamsEnabled,
+            onCheckedChange = { checked -> applyFilterEdit { it.copy(trafficJamsEnabled = checked) } },
+            testTag = "waze_filter_toggle_traffic_jams"
+        )
+    }
+}
+

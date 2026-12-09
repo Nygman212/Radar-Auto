@@ -116,8 +116,17 @@ object BlePacketLogger {
     fun init(context: Context) {
         val ctx = context.applicationContext ?: context
         appContext = ctx
-        val file = ensureRollingFileLocked(ctx)
-        if (_entries.value.isEmpty() && file != null && file.exists() && file.length() > 0L) {
+        val expectedFile = File(File(ctx.filesDir, ROLLING_DIR_NAME), ROLLING_FILE_NAME)
+        val file = synchronized(diskLock) {
+            if (rollingLogFile?.absolutePath != expectedFile.absolutePath) {
+                rollingLogFile = expectedFile
+            }
+            expectedFile.parentFile?.let { parent ->
+                if (!parent.exists()) parent.mkdirs()
+            }
+            expectedFile
+        }
+        if (_entries.value.isEmpty() && file.exists() && file.length() > 0L) {
             reloadMemoryFromRollingFile(file)
         }
     }

@@ -164,6 +164,13 @@ class SettingsStore(private val context: Context) {
         val PIT_WALL_CAR_NUMBER = stringPreferencesKey("pit_wall_car_number")
         val TOP_HUD_FONT_SCALE = floatPreferencesKey("top_hud_font_scale")
         val PLAY_COMPLIANT_AA_LAYOUT_ENABLED = booleanPreferencesKey("play_compliant_aa_layout_enabled")
+        val WAZE_FILTER_POLICE = booleanPreferencesKey("waze_filter_police")
+        val WAZE_FILTER_ACCIDENTS = booleanPreferencesKey("waze_filter_accidents")
+        val WAZE_FILTER_ROAD_CLOSURES = booleanPreferencesKey("waze_filter_road_closures")
+        val WAZE_FILTER_ROAD_HAZARDS = booleanPreferencesKey("waze_filter_road_hazards")
+        val WAZE_FILTER_SHOULDER_CAR = booleanPreferencesKey("waze_filter_shoulder_car")
+        val WAZE_FILTER_WEATHER_HAZARDS = booleanPreferencesKey("waze_filter_weather_hazards")
+        val WAZE_FILTER_TRAFFIC_JAMS = booleanPreferencesKey("waze_filter_traffic_jams")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -406,7 +413,16 @@ class SettingsStore(private val context: Context) {
             topHudFontScale = TopHudFontScale.snap(
                 prefs[Keys.TOP_HUD_FONT_SCALE] ?: TopHudFontScale.DEFAULT_SCALE
             ),
-            playCompliantAaLayoutEnabled = prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false
+            playCompliantAaLayoutEnabled = prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false,
+            wazeAlertFilters = WazeAlertFilterConfig(
+                policeEnabled = prefs[Keys.WAZE_FILTER_POLICE] ?: true,
+                accidentsEnabled = prefs[Keys.WAZE_FILTER_ACCIDENTS] ?: true,
+                roadClosuresEnabled = prefs[Keys.WAZE_FILTER_ROAD_CLOSURES] ?: true,
+                roadHazardsEnabled = prefs[Keys.WAZE_FILTER_ROAD_HAZARDS] ?: true,
+                shoulderCarEnabled = prefs[Keys.WAZE_FILTER_SHOULDER_CAR] ?: false,
+                weatherHazardsEnabled = prefs[Keys.WAZE_FILTER_WEATHER_HAZARDS] ?: true,
+                trafficJamsEnabled = prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] ?: true
+            )
         )
     }
 
@@ -803,6 +819,13 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] = settings.volumeKeyQuickMuteEnabled
         prefs[Keys.TOP_HUD_FONT_SCALE] = TopHudFontScale.snap(settings.topHudFontScale)
         prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = settings.playCompliantAaLayoutEnabled
+        prefs[Keys.WAZE_FILTER_POLICE] = settings.wazeAlertFilters.policeEnabled
+        prefs[Keys.WAZE_FILTER_ACCIDENTS] = settings.wazeAlertFilters.accidentsEnabled
+        prefs[Keys.WAZE_FILTER_ROAD_CLOSURES] = settings.wazeAlertFilters.roadClosuresEnabled
+        prefs[Keys.WAZE_FILTER_ROAD_HAZARDS] = settings.wazeAlertFilters.roadHazardsEnabled
+        prefs[Keys.WAZE_FILTER_SHOULDER_CAR] = settings.wazeAlertFilters.shoulderCarEnabled
+        prefs[Keys.WAZE_FILTER_WEATHER_HAZARDS] = settings.wazeAlertFilters.weatherHazardsEnabled
+        prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] = settings.wazeAlertFilters.trafficJamsEnabled
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(

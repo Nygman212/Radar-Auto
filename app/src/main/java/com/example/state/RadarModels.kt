@@ -91,8 +91,218 @@ data class RoadAlert(
     val lateralMeters: Double = 0.0,
     val roadName: String = "",
     val source: String = "SABRE",
-    val bearingDeg: Double? = null
+    val bearingDeg: Double? = null,
+    val rawSubtype: String = ""
 )
+
+/**
+ * Granular per-category Waze / WzSabre alert ingestion filter persisted per driver profile.
+ * Applied upstream before Android Auto map markers, top-left Hazard banners, Phone HUD
+ * "Ahead on My Road", SESSION W counter increments, TTS/audio cues, and Risk Score calculations.
+ */
+data class WazeAlertFilterConfig(
+    val policeEnabled: Boolean = true,
+    val accidentsEnabled: Boolean = true,
+    val roadClosuresEnabled: Boolean = true,
+    val roadHazardsEnabled: Boolean = true,
+    val shoulderCarEnabled: Boolean = false,
+    val weatherHazardsEnabled: Boolean = true,
+    val trafficJamsEnabled: Boolean = true
+) {
+    val enabledCategoryCount: Int
+        get() = listOf(
+            policeEnabled,
+            accidentsEnabled,
+            roadClosuresEnabled,
+            roadHazardsEnabled,
+            shoulderCarEnabled,
+            weatherHazardsEnabled,
+            trafficJamsEnabled
+        ).count { it }
+
+    fun matches(alert: RoadAlert): Boolean = when (classifyCategory(alert)) {
+        WazeAlertFilterCategory.POLICE -> policeEnabled
+        WazeAlertFilterCategory.ACCIDENT -> accidentsEnabled
+        WazeAlertFilterCategory.ROAD_CLOSURE -> roadClosuresEnabled
+        WazeAlertFilterCategory.SHOULDER_CAR -> shoulderCarEnabled
+        WazeAlertFilterCategory.WEATHER -> weatherHazardsEnabled
+        WazeAlertFilterCategory.TRAFFIC_JAM -> trafficJamsEnabled
+        WazeAlertFilterCategory.ROAD_HAZARD -> roadHazardsEnabled
+    }
+
+    companion object {
+        const val TOTAL_CATEGORY_COUNT: Int = 7
+
+        enum class WazeAlertFilterCategory {
+            POLICE,
+            ACCIDENT,
+            ROAD_CLOSURE,
+            ROAD_HAZARD,
+            SHOULDER_CAR,
+            WEATHER,
+            TRAFFIC_JAM
+        }
+
+        fun classifyCategory(alert: RoadAlert): WazeAlertFilterCategory {
+            val rawSub = alert.rawSubtype.uppercase(java.util.Locale.US)
+            val combined = "${alert.rawSubtype} ${alert.label} ${alert.description}".uppercase(java.util.Locale.US)
+
+            if (rawSub.contains("SHOULDER") ||
+                combined.contains("HAZARD_ON_SHOULDER") ||
+                combined.contains("ON SHOULDER") ||
+                combined.contains("CAR STOPPED") ||
+                combined.contains("STOPPED CAR") ||
+                combined.contains("STOPPED VEHICLE") ||
+                combined.contains("VEHICLE STOPPED")
+            ) {
+                return WazeAlertFilterCategory.SHOULDER_CAR
+            }
+
+            if (rawSub.contains("ROAD_CLOSED") ||
+                rawSub.contains("CLOSURE") ||
+                combined.contains("ROAD_CLOSED") ||
+                combined.contains("ROAD CLOSED") ||
+                combined.contains("ROAD CLOSURE") ||
+                combined.contains("LANE CLOSED")
+            ) {
+                return WazeAlertFilterCategory.ROAD_CLOSURE
+            }
+
+            if (rawSub.contains("JAM") ||
+                combined.contains("JAM_") ||
+                combined.contains("HEAVY TRAFFIC") ||
+                combined.contains("TRAFFIC JAM") ||
+                combined.contains("STANDSTILL") ||
+                combined.contains("MODERATE TRAFFIC")
+            ) {
+                return WazeAlertFilterCategory.TRAFFIC_JAM
+            }
+
+            if (alert.type == SabreAlertType.WEATHER ||
+                rawSub.contains("WEATHER") ||
+                rawSub.contains("FOG") ||
+                rawSub.contains("HAIL") ||
+                rawSub.contains("FLOOD") ||
+                rawSub.contains("ICE") ||
+                rawSub.contains("SNOW") ||
+                combined.contains("HAZARD_WEATHER") ||
+                combined.contains("FOG AHEAD") ||
+                combined.contains("FLOODING") ||
+                combined.contains("ICE ON ROAD")
+            ) {
+                return WazeAlertFilterCategory.WEATHER
+            }
+
+            if (alert.type == SabreAlertType.POLICE ||
+                alert.type == SabreAlertType.SPEED_TRAP ||
+                alert.type == SabreAlertType.CAMERA ||
+                rawSub.contains("POLICE") ||
+                rawSub.contains("SPEED_TRAP") ||
+                rawSub.contains("CAMERA")
+            ) {
+                return WazeAlertFilterCategory.POLICE
+            }
+
+            if (alert.type == SabreAlertType.ACCIDENT ||
+                rawSub.contains("ACCIDENT") ||
+                rawSub.contains("CRASH")
+            ) {
+                return WazeAlertFilterCategory.ACCIDENT
+            }
+
+            return WazeAlertFilterCategory.ROAD_HAZARD
+        }
+
+        /**
+         * Normalizes raw Waze subtype strings for clean driver display
+         * (e.g., `"Hazard on shoulder car stopped"` -> `"Car Stopped on Shoulder"`,
+         * `"Hazard on road object"` -> `"Object on Road"`).
+         */
+        fun normalizeWazeSubtypeDisplay(rawSubtypeOrText: String): String {
+            val cleaned = rawSubtypeOrText.trim()
+            if (cleaned.isEmpty()) return ""
+            val key = cleaned.uppercase(java.util.Locale.US)
+                .replace(Regex("[\\s\\-]+"), "_")
+                .replace(Regex("_+"), "_")
+                .trim('_')
+            return when {
+                key == "HAZARD_ON_SHOULDER_CAR_STOPPED" || key.contains("SHOULDER_CAR_STOPPED") ->
+                    "Car Stopped on Shoulder"
+                key == "HAZARD_ON_SHOULDER_ANIMALS" || key.contains("SHOULDER_ANIMAL") ->
+                    "Animal on Shoulder"
+                key == "HAZARD_ON_SHOULDER_MISSING_SIGN" ->
+                    "Missing Sign"
+                key == "HAZARD_ON_SHOULDER" ->
+                    "Hazard on Shoulder"
+                key == "HAZARD_ON_ROAD_OBJECT" || key.contains("ROAD_OBJECT") ->
+                    "Object on Road"
+                key == "HAZARD_ON_ROAD_POT_HOLE" || key.contains("POT_HOLE") || key.contains("POTHOLE") ->
+                    "Pothole on Road"
+                key == "HAZARD_ON_ROAD_CONSTRUCTION" || key.contains("ROAD_CONSTRUCTION") ->
+                    "Construction"
+                key == "HAZARD_ON_ROAD_ROAD_KILL" || key.contains("ROAD_KILL") || key.contains("ROADKILL") ->
+                    "Animal on Road"
+                key == "HAZARD_ON_ROAD_CAR_STOPPED" ->
+                    "Stopped Car on Road"
+                key == "HAZARD_ON_ROAD_TRAFFIC_LIGHT_FAULT" ->
+                    "Broken Traffic Light"
+                key == "HAZARD_ON_ROAD_EMERGENCY_VEHICLE" || key.contains("EMERGENCY_VEHICLE") ->
+                    "Emergency Vehicle"
+                key == "HAZARD_ON_ROAD_ICE" ->
+                    "Ice on Road"
+                key == "HAZARD_ON_ROAD_LANE_CLOSED" ->
+                    "Lane Closed"
+                key == "HAZARD_ON_ROAD_OIL" ->
+                    "Oil on Road"
+                key == "HAZARD_ON_ROAD" ->
+                    "Road Hazard"
+                key == "HAZARD_WEATHER_FOG" ->
+                    "Fog Ahead"
+                key == "HAZARD_WEATHER_HAIL" ->
+                    "Hail"
+                key == "HAZARD_WEATHER_HEAVY_RAIN" ->
+                    "Heavy Rain"
+                key == "HAZARD_WEATHER_HEAVY_SNOW" ->
+                    "Heavy Snow"
+                key == "HAZARD_WEATHER_FLOOD" ->
+                    "Flooding"
+                key == "HAZARD_WEATHER_MONSOON" ->
+                    "Severe Storm"
+                key == "HAZARD_WEATHER_TORNADO" ->
+                    "Tornado Warning"
+                key == "HAZARD_WEATHER_HEAT_WAVE" ->
+                    "Heat Advisory"
+                key == "HAZARD_WEATHER_HURRICANE" ->
+                    "Hurricane Warning"
+                key == "HAZARD_WEATHER_FREEZING_RAIN" ->
+                    "Freezing Rain"
+                key == "HAZARD_WEATHER" ->
+                    "Weather Hazard"
+                key.startsWith("ROAD_CLOSED") ->
+                    "Road Closed"
+                key == "POLICE_HIDING" ->
+                    "Police (Hidden)"
+                key == "POLICE_VISIBLE" ->
+                    "Police"
+                key == "POLICE_WITH_MOBILE_CAMERA" ->
+                    "Mobile Speed Camera"
+                key == "ACCIDENT_MAJOR" ->
+                    "Major Crash"
+                key == "ACCIDENT_MINOR" ->
+                    "Minor Crash"
+                key == "JAM_STAND_STILL_TRAFFIC" ->
+                    "Standstill Traffic"
+                key == "JAM_HEAVY_TRAFFIC" ->
+                    "Heavy Traffic"
+                key == "JAM_MODERATE_TRAFFIC" ->
+                    "Moderate Traffic"
+                key == "JAM_LIGHT_TRAFFIC" ->
+                    "Light Traffic"
+                else -> cleaned
+            }
+        }
+    }
+}
 
 data class ThreatBanner(
     val id: String,
@@ -725,7 +935,8 @@ data class RadarHudSettings(
     val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8,
     val volumeKeyQuickMuteEnabled: Boolean = false,
     val topHudFontScale: Float = TopHudFontScale.DEFAULT_SCALE,
-    val playCompliantAaLayoutEnabled: Boolean = false
+    val playCompliantAaLayoutEnabled: Boolean = false,
+    val wazeAlertFilters: WazeAlertFilterConfig = WazeAlertFilterConfig()
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)

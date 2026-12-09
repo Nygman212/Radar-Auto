@@ -312,11 +312,34 @@ object AddressDisplayFormatter {
         return normalizeWhitespace(STANDALONE_DESTINATION_CLAUSE_REGEX.replace(withoutTrailing, ""))
     }
 
+    private val DANGLING_MANEUVER_PREPOSITION_REGEX = Regex(
+        """^((?:keep|continue|go|proceed|head|stay|turn|bear|merge|take|exit|follow|drive|enter|make|slight|sharp)\b.*?)\s+(?:on|onto|toward|towards|to|into|via|at|for)[.,:;•\-]*$""",
+        RegexOption.IGNORE_CASE
+    )
+
     /**
-     * Normalizes turn-by-turn maneuver instructions and exit/shield labels using Tri-State rules.
+     * Strips dangling trailing prepositions from maneuver instructions when no road name follows
+     * (e.g., `"Keep straight on"` -> `"Keep straight"`, `"Continue on"` -> `"Continue"`,
+     * `"Turn left onto"` -> `"Turn left"`).
+     */
+    fun stripDanglingManeuverPreposition(raw: String?): String {
+        var current = normalizeWhitespace(raw).trimEnd('.', ',', ';', ':')
+        if (current.isEmpty()) return ""
+        repeat(2) {
+            val match = DANGLING_MANEUVER_PREPOSITION_REGEX.matchEntire(current) ?: return current
+            val stripped = match.groupValues[1].trim().trimEnd('.', ',', ';', ':')
+            if (stripped.isEmpty() || stripped.equals(current, ignoreCase = true)) return current
+            current = stripped
+        }
+        return current
+    }
+
+    /**
+     * Normalizes turn-by-turn maneuver instructions and exit/shield labels using Tri-State rules
+     * and removes dangling trailing prepositions when a maneuver lacks a road name.
      */
     fun normalizeNavigationInstruction(raw: String?): String =
-        normalizeTriStateRoadName(raw)
+        stripDanglingManeuverPreposition(normalizeTriStateRoadName(raw))
 
     /**
      * Strips individual street/house numbers (e.g., `"18 Bryant Ave"` -> `"Bryant Ave"`,

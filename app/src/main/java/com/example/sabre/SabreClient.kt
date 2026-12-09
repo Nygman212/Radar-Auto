@@ -1201,7 +1201,7 @@ class SabreClient(private val context: Context) {
                 val street = attr.optFirstCleanString("street", "roadName", "road_name", "road", "highway", "address")
                     .ifEmpty { item.optFirstCleanString("street", "roadName", "road_name", "road", "highway", "address") }
 
-                val desc = attr.optFirstCleanString(
+                val rawDesc = attr.optFirstCleanString(
                     "reportDescription",
                     "report_description",
                     "description",
@@ -1219,6 +1219,19 @@ class SabreClient(private val context: Context) {
                     } else {
                         alertType.label
                     }
+                }
+                val rawSubtypeToken = subType.ifEmpty { rawType }
+                val normalizedSubtypeLabel = com.example.state.WazeAlertFilterConfig
+                    .normalizeWazeSubtypeDisplay(rawSubtypeToken)
+                val desc = com.example.state.WazeAlertFilterConfig
+                    .normalizeWazeSubtypeDisplay(rawDesc)
+                    .ifBlank { normalizedSubtypeLabel.ifBlank { alertType.label } }
+                val cleanLabel = when {
+                    alertType == SabreAlertType.HAZARD &&
+                        normalizedSubtypeLabel.isNotBlank() &&
+                        !normalizedSubtypeLabel.equals(rawSubtypeToken, ignoreCase = true) ->
+                        normalizedSubtypeLabel
+                    else -> alertType.label
                 }
 
                 val thumbs = (
@@ -1281,7 +1294,7 @@ class SabreClient(private val context: Context) {
                     RoadAlert(
                         id = id,
                         type = alertType,
-                        label = alertType.label,
+                        label = cleanLabel,
                         description = desc,
                         lat = lat,
                         lng = lng,
@@ -1289,7 +1302,8 @@ class SabreClient(private val context: Context) {
                         confidenceThumbs = thumbs,
                         roadName = street,
                         source = source,
-                        bearingDeg = normalizedBearing
+                        bearingDeg = normalizedBearing,
+                        rawSubtype = rawSubtypeToken
                     )
                 )
             }

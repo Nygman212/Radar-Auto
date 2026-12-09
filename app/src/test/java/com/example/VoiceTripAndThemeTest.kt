@@ -184,7 +184,7 @@ class VoiceTripAndThemeTest {
 
         // ~445 meters north per step (~0.004 deg lat) every 20 seconds -> ~49.7 mph
         var t = startMs
-        for (i in 0..4) {
+        for (i in 0..9) {
             val loc = Location("gps").apply {
                 latitude = 30.2672 + (i * 0.004)
                 longitude = -97.7431
@@ -205,7 +205,7 @@ class VoiceTripAndThemeTest {
         tracker.onSabreAlert("sabre-1", startMs + 30_000L)
         tracker.onSabreAlert("sabre-2", startMs + 35_000L)
 
-        val summary = tracker.finishSession(nowMs = startMs + 80_000L)
+        val summary = tracker.finishSession(nowMs = startMs + 180_000L)
         assertNotNull(summary)
         summary!!
         assertEquals("Austin Downtown", summary.destinationName)

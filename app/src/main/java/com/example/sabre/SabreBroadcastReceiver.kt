@@ -438,10 +438,11 @@ class SabreBroadcastReceiver : BroadcastReceiver() {
             val appContext = context.applicationContext
             val repo = AlertDatabaseRepository.getInstance(appContext)
             val activeZones = activeZonesOverrideForTest ?: repo.cachedAutoMuteZones
+            val categoryFilteredAlerts = alerts.filter { settings.wazeAlertFilters.matches(it) }
             val visibleAlerts = if (settings.autoLockoutsEnabled && activeZones.isNotEmpty()) {
-                AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(alerts, activeZones)
+                AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(categoryFilteredAlerts, activeZones)
             } else {
-                alerts
+                categoryFilteredAlerts
             }
 
             RadarAppState.updateSabreStatus(SabreStatus.PLUGIN_ACTIVE, verifiedSource)

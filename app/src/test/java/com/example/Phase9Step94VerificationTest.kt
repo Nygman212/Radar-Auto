@@ -512,9 +512,9 @@ class Phase9Step94VerificationTest {
 
     @Test
     fun step93b_aiModelsGlobalPersistenceDiagnosticsPresetsAndV56ReleaseBump() {
-        // Release metadata & v61.9.9.4 invariants
-        assertEquals(62, BuildConfig.VERSION_CODE)
-        assertEquals("61.9.9.4", BuildConfig.VERSION_NAME)
+        // Release metadata & v63.9.9.5 invariants
+        assertEquals(63, BuildConfig.VERSION_CODE)
+        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
 
         // Default AI model overrides
@@ -556,11 +556,10 @@ class Phase9Step94VerificationTest {
         val report = snapshot.formatFullSystemSnapshotReport()
         assertTrue(report.endsWith("AI Models: Co-Pilot=gemini-4-hydrogen | Tagging=gemini-4-argon"))
 
-        val firebaseHealthItem = snapshot.apiAndTileCacheItems.first { it.label == "Firebase & App Check" }
-        if (firebaseHealthItem.value.contains("Not Initialized")) {
-            assertTrue(firebaseHealthItem.value.contains("App Check Inactive"))
-            assertTrue(firebaseHealthItem.value.contains("AI Co-Pilot Unavailable (BYOK)"))
-            assertFalse(firebaseHealthItem.value.contains("AI Co-Pilot Ready"))
+        val geminiHealthItem = snapshot.apiAndTileCacheItems.first { it.label == "Gemini API (Direct REST)" }
+        if (!com.example.service.ApiKeyVault.hasEffectiveGeminiKey()) {
+            assertFalse(geminiHealthItem.isOk)
+            assertTrue(geminiHealthItem.value.contains("Not Configured"))
         }
     }
 }

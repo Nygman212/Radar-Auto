@@ -232,6 +232,19 @@ fun SettingsScreen(
             )
         }
 
+        // 3b. Granular Waze Alert Category Filters (Collapsible; visible in BOTH Standard and Enthusiast modes)
+        item(key = "section_waze_alert_filters", contentType = "collapsible_waze_filters") {
+            SettingsWazeAlertFiltersSection(
+                viewModel = viewModel,
+                settings = settings,
+                isMotionLocked = isDriverModeMotionLocked,
+                onRequirePassengerConfirm = {
+                    pendingDriverModeTarget = null
+                    showPassengerConfirmDialog = true
+                }
+            )
+        }
+
         // 4. Driving & Corridor Filters (Collapsible; visible in ENTHUSIAST mode only)
         if (uiPolicy.showCorridorFiltersCard) {
             item(key = "section_corridor_filters", contentType = "collapsible") {

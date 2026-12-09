@@ -1,7 +1,12 @@
 package com.example
 
 import android.app.Application
+import android.bluetooth.BluetoothGattCharacteristic
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.location.Location
 import android.location.LocationManager
@@ -22,58 +27,113 @@ import androidx.compose.ui.unit.width
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
+import com.example.ai.GeminiApiResult
+import com.example.ai.RadarAiRepository
+import com.example.audio.AlertAudioManager
+import com.example.audio.AlertAudioManager.Companion.TtsSpeechChunk
 import com.example.auto.AutoHudTextFit
 import com.example.auto.AutoViewportMetrics
 import com.example.auto.ClusterNavigationController
+import com.example.auto.DrivingSessionPanelView
+import com.example.auto.RadarBandMeterRenderer
+import com.example.auto.TopRightAlertHudView
+import com.example.db.AlertSource
+import com.example.db.AutoMuteOrigin
+import com.example.db.AutoMuteZoneEntity
 import com.example.db.RouteBreadcrumbEntity
+import com.example.lockout.LockoutEngine
 import com.example.overlays.BanditAvatarRenderState
 import com.example.overlays.PitWallVehicleAvatarRenderer
 import com.example.phone.GarageCockpitThemeSection
 import com.example.phone.RadarHudViewModel
 import com.example.phone.buildDiagnosticsSystemSnapshot
+import com.example.service.AddressDisplayFormatter
+import com.example.service.ApiKeySource
+import com.example.service.ApiKeyVault
 import com.example.service.NavigatorHolder
+import com.example.service.RadarForegroundService
 import com.example.service.SessionGeospatialExporter
 import com.example.service.SpeedSourceArbitrator
 import com.example.service.TomTomRoutingClient
+import com.example.state.ActiveNavigationState
+import com.example.state.ActiveThreatResolver
+import com.example.state.ActiveThreatUiState
+import com.example.state.AlertEncounter
 import com.example.state.AmbientWeatherSnapshot
+import com.example.state.BogeyTelemetryStatus
 import com.example.state.DeadReckoningState
+import com.example.state.DetectorSessionMode
 import com.example.state.DriverMode
 import com.example.state.DriverModeProfilesState
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteSlotType
+import com.example.state.FilterMode
 import com.example.state.GpsLossMuteState
 import com.example.state.LatLngPoint
 import com.example.state.ManeuverDirection
+import com.example.state.ModelPaintCatalog
 import com.example.state.MysteryAnimationFrame
 import com.example.state.MysteryVehicleVariant
 import com.example.state.NavStepPreview
 import com.example.state.NextNavStepPreview
 import com.example.state.OpenRoutePlan
+import com.example.state.OpenRouteStep
+import com.example.state.PairedBtDevice
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RadarDirection
+import com.example.state.RadarHudSettings
+import com.example.state.RadarMuteReason
 import com.example.state.ReactiveAlertHaloMode
+import com.example.state.RoadAlert
 import com.example.state.RouteDestination
+import com.example.state.SabreAlertType
 import com.example.state.SettingsStore
 import com.example.state.TelemetrySpeedSource
+import com.example.state.TrackedBogey
+import com.example.state.TripSummary
+import com.example.state.UnidenAlert
+import com.example.state.UnidenConnectionState
+import com.example.state.UnidenSensitivityMode
 import com.example.state.VehicleAvatarAppearance
 import com.example.state.VehicleAvatarModel
+import com.example.state.WazeAlertFilterConfig
 import com.example.theme.CockpitThemeRepository
 import com.example.theme.CockpitThemeSpec
 import com.example.theme.CockpitThemeState
 import com.example.theme.RuntimeThemeResolver
+import com.example.theme.ThemeAssetNormalizer
+import com.example.theme.ThemeAudioSpec
 import com.example.theme.ThemeImportResult
 import com.example.theme.ThemePackImporter
+import com.example.theme.ThemeTtsTemplates
 import com.example.theme.ThemeUiSpec
 import com.example.theme.ThemeVehicleLayers
 import com.example.theme.ThemeVehicleSpec
 import com.example.theme.ThemeVehicleOverlayCompositor
+import com.example.trip.TripSessionTracker
+import com.example.trip.TripSummaryStore
 import com.example.ui.theme.RadarHudTheme
+import com.example.uniden.BlePacketDirection
+import com.example.uniden.BlePacketLogger
+import com.example.uniden.DetectorAdapterState
 import com.example.uniden.RadarSignalIntelligence
+import com.example.uniden.SessionManager
+import com.example.uniden.UnidenAdapter
+import com.example.uniden.UnidenPacketParser
+import com.example.uniden.UnidenPacketParser.ParsedR8Packet
+import com.example.uniden.UnidenR8BleManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -83,6 +143,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -238,25 +300,53 @@ class Phase9Step99VerificationTest {
         val ordered = SessionGeospatialExporter.orderBreadcrumbsForward(crumbs)
         assertEquals(listOf(1L, 2L), ordered.map { it.id })
 
-        val gpx = SessionGeospatialExporter.buildGpx11Xml(
+        val gpxEqualTs = SessionGeospatialExporter.buildGpx11Xml(
             breadcrumbs = crumbs,
             encounters = emptyList(),
             sabreAlerts = emptyList(),
             generatedAtMs = equalTs
         )
-        val trkpts = Regex("""<trkpt lat="([^"]+)" lon="([^"]+)"""")
-            .findAll(gpx)
+        val trkptsEqualTs = Regex("""<trkpt lat="([^"]+)" lon="([^"]+)"""")
+            .findAll(gpxEqualTs)
             .map { match -> match.groupValues[1] to match.groupValues[2] }
             .toList()
+        val timesEqualTs = Regex("""<trkpt [^>]+><time>([^<]+)</time></trkpt>""")
+            .findAll(gpxEqualTs)
+            .map { it.groupValues[1] }
+            .toList()
 
-        // Segment 1 end (41.001000) == Segment 2 start (41.001000) -> deduplicated into 3 vertices in forward order
+        // 9.9.5a GPX equal-ms deduplication guarantees strictly monotonic timestamps (no duplicate <time> values)
+        assertEquals(timesEqualTs.distinct(), timesEqualTs)
+        assertEquals(
+            listOf(
+                "41.000000" to "-73.800000",
+                "41.001000" to "-73.800000"
+            ),
+            trkptsEqualTs
+        )
+
+        // With strictly increasing timestamps, shared junction (41.001000) deduplicates into exact 3 vertices
+        val monotonicCrumbs = listOf(
+            crumbs[1].copy(recordedAtMs = equalTs),
+            crumbs[0].copy(recordedAtMs = equalTs + 1_000L)
+        )
+        val gpxMonotonic = SessionGeospatialExporter.buildGpx11Xml(
+            breadcrumbs = monotonicCrumbs,
+            encounters = emptyList(),
+            sabreAlerts = emptyList(),
+            generatedAtMs = equalTs + 1_000L
+        )
+        val trkptsMonotonic = Regex("""<trkpt lat="([^"]+)" lon="([^"]+)"""")
+            .findAll(gpxMonotonic)
+            .map { match -> match.groupValues[1] to match.groupValues[2] }
+            .toList()
         assertEquals(
             listOf(
                 "41.000000" to "-73.800000",
                 "41.001000" to "-73.800000",
                 "41.002000" to "-73.800000"
             ),
-            trkpts
+            trkptsMonotonic
         )
     }
 
@@ -608,20 +698,20 @@ class Phase9Step99VerificationTest {
     }
 
     // -------------------------------------------------------------------------
-    // 11. Build 62 Release Stamp & Immutable Identity Checks
+    // 11. Build 63 Release Stamp & Immutable Identity Checks
     // -------------------------------------------------------------------------
 
     @Test
-    fun `11 build 62 release stamp and application identity are intact`() {
+    fun `11 build 63 release stamp and application identity are intact`() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(62, BuildConfig.VERSION_CODE)
-        assertEquals("61.9.9.4", BuildConfig.VERSION_NAME)
+        assertEquals(63, BuildConfig.VERSION_CODE)
+        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
 
         val snapshot = buildDiagnosticsSystemSnapshot(appContext).formatFullSystemSnapshotReport()
-        assertTrue(snapshot.contains("Build / Version: v61.9.9.4 (Build 62)"))
+        assertTrue(snapshot.contains("Build / Version: v63.9.9.5 (Build 63)"))
         assertTrue(snapshot.contains("Package: com.aistudio.radarhud.v8k2m"))
         assertEquals(
-            "v61.9.9.4 (Build 62)",
+            "v63.9.9.5 (Build 63)",
             appContext.getString(R.string.about_version_format, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
         )
     }
@@ -893,5 +983,790 @@ class Phase9Step99VerificationTest {
             zos.closeEntry()
         }
         return baos.toByteArray()
+    }
+
+    private fun encodeSolidRectPngBytes(
+        canvasSize: Int,
+        rectLeft: Int,
+        rectTop: Int,
+        rectRight: Int,
+        rectBottom: Int,
+        colorArgb: Int
+    ): ByteArray {
+        val bmp = Bitmap.createBitmap(canvasSize, canvasSize, Bitmap.Config.ARGB_8888)
+        bmp.setHasAlpha(true)
+        bmp.eraseColor(Color.TRANSPARENT)
+        for (y in rectTop until rectBottom) {
+            for (x in rectLeft until rectRight) {
+                bmp.setPixel(x, y, colorArgb)
+            }
+        }
+        val baos = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+        bmp.recycle()
+        return baos.toByteArray()
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Remaining Distance Monotonic Calculation & DEPART Leg Offset Fix
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `14 remaining trip distance DEPART offset fix avoids double counting`() {
+        val rawSteps = listOf(
+            OpenRouteStep(
+                instruction = "Depart on Main St",
+                roadName = "Main St",
+                maneuverLat = 40.7500,
+                maneuverLng = -73.9800,
+                distanceMeters = 500,
+                durationSeconds = 40,
+                maneuverDirection = ManeuverDirection.STRAIGHT,
+                routeOffsetMeters = 0
+            ),
+            OpenRouteStep(
+                instruction = "Turn right onto Broadway",
+                roadName = "Broadway",
+                maneuverLat = 40.7545,
+                maneuverLng = -73.9800,
+                distanceMeters = 1_200,
+                durationSeconds = 90,
+                maneuverDirection = ManeuverDirection.RIGHT,
+                routeOffsetMeters = 500
+            ),
+            OpenRouteStep(
+                instruction = "Arrive at destination",
+                roadName = "Broadway",
+                maneuverLat = 40.7650,
+                maneuverLng = -73.9800,
+                distanceMeters = 1_200,
+                durationSeconds = 80,
+                maneuverDirection = ManeuverDirection.ARRIVE,
+                routeOffsetMeters = 1_700
+            )
+        )
+
+        // Step 0 has routeOffsetMeters == 0 so resolveFixedLegDistanceMeters must keep its 500m leg
+        assertEquals(500, ActiveNavigationState.resolveFixedLegDistanceMeters(rawSteps, 0))
+        // Step 1 uses offset delta (500 - 0 = 500) rather than overcounting upcoming leg 1200
+        assertEquals(500, ActiveNavigationState.resolveFixedLegDistanceMeters(rawSteps, 1))
+        // Step 2 uses offset delta (1700 - 500 = 1200)
+        assertEquals(1_200, ActiveNavigationState.resolveFixedLegDistanceMeters(rawSteps, 2))
+
+        val normalized = ActiveNavigationState.normalizeStepLegDistances(rawSteps)
+        // DEPART step starts on step index 1 (upcoming maneuver at routeOffsetMeters = 500) -> never double counts 500m leg
+        val remainingFromIdx1 = (500 - 100) + normalized.drop(2).sumOf { it.distanceMeters }
+        val remainingFromIdx2 = (1_700 - 510) + normalized.drop(3).sumOf { it.distanceMeters }
+        assertEquals(1_600, remainingFromIdx1)
+        assertEquals(1_190, remainingFromIdx2)
+        assertTrue(
+            "Remaining trip distance must advance monotonically downward on step transition ($remainingFromIdx1 -> $remainingFromIdx2)",
+            remainingFromIdx2 <= remainingFromIdx1
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. Per-Profile X-Band Alert Threshold Gating (2..8, Default 4)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `15 xBandMinAlertBars gates X-band 2-to-8 default 4 without suppressing Ka Laser MRCD`() {
+        assertEquals(4, RadarHudSettings.DEFAULT_X_BAND_MIN_ALERT_BARS)
+        assertEquals(2, RadarHudSettings.MIN_X_BAND_MIN_ALERT_BARS)
+        assertEquals(8, RadarHudSettings.MAX_X_BAND_MIN_ALERT_BARS)
+
+        val x3 = UnidenAlert("x3", RadarBand.X, 10.525, signalBars = 3, maxBars = 8, direction = RadarDirection.FRONT, isMuted = false)
+        val x4 = x3.copy(id = "x4", signalBars = 4)
+        val x1 = x3.copy(id = "x1", signalBars = 1)
+        val ka1 = x3.copy(id = "ka1", band = RadarBand.KA, frequencyGhz = 34.700, signalBars = 1)
+        val laser1 = x3.copy(id = "lsr1", band = RadarBand.LASER, frequencyGhz = null, signalBars = 1)
+        val mrcd1 = x3.copy(id = "mrcd1", band = RadarBand.MRCD, frequencyGhz = 24.100, signalBars = 1)
+
+        assertTrue(SessionManager.isXBandBelowThreshold(x3, minAlertBars = 4))
+        assertFalse(SessionManager.isXBandBelowThreshold(x4, minAlertBars = 4))
+        // Clamping: 0 -> min 2, 10 -> max 8
+        assertTrue(SessionManager.isXBandBelowThreshold(x1, minAlertBars = 0))
+        assertFalse(SessionManager.isXBandBelowThreshold(x3, minAlertBars = 0))
+        // Non-X bands never suppressed even when threshold == 8 and bars == 1
+        assertFalse(SessionManager.isXBandBelowThreshold(ka1, minAlertBars = 8))
+        assertFalse(SessionManager.isXBandBelowThreshold(laser1, minAlertBars = 8))
+        assertFalse(SessionManager.isXBandBelowThreshold(mrcd1, minAlertBars = 8))
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Dynamic Quiet <= Limit Re-Evaluation & LOCKOUT Strict Precedence
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `16 dynamic quiet limit reevaluation LOCKOUT precedence and explicit mute reasons`() {
+        val kAlert = UnidenAlert(
+            id = "k_24150",
+            band = RadarBand.K,
+            frequencyGhz = 24.150,
+            signalBars = 5,
+            maxBars = 8,
+            direction = RadarDirection.FRONT,
+            isMuted = false
+        )
+        val quietSettings = RadarHudSettings(
+            quietBelowSpeedLimit = true,
+            lowSpeedQuietMph = 0,
+            silentLowLevelAlerts = false
+        )
+
+        val underLimitState = ActiveThreatResolver.resolve(
+            carPoint = LatLngPoint(40.75, -73.98),
+            carHeadingDeg = 0.0,
+            activeRadar = kAlert,
+            aheadAlerts = emptyList(),
+            dismissedAlertIds = emptySet(),
+            dismissedHotspotIds = emptySet(),
+            trafficIncidents = emptyList(),
+            upcomingHotspot = null,
+            clusters = emptyList(),
+            recentR8Telemetry = emptyList(),
+            aircraftTargets = emptyList(),
+            routePoints = emptyList(),
+            speedMph = 50.0,
+            speedLimitMph = 55,
+            alertThresholdMiles = 2.0,
+            settings = quietSettings,
+            rfSuppressionReason = "Quiet <= Limit (55 mph)"
+        )
+        val underPrimary = underLimitState.primaryThreat!!
+        assertTrue(underPrimary.isMuted)
+        assertEquals(RadarMuteReason.UNDER_SPEED_LIMIT, underPrimary.muteReason)
+        assertEquals("MUTED · <= LIMIT", underPrimary.muteReasonLabel)
+
+        // Crossing above limit drops stale <= LIMIT suppression cleanly
+        val overLimitState = ActiveThreatResolver.resolve(
+            carPoint = LatLngPoint(40.75, -73.98),
+            carHeadingDeg = 0.0,
+            activeRadar = kAlert,
+            aheadAlerts = emptyList(),
+            dismissedAlertIds = emptySet(),
+            dismissedHotspotIds = emptySet(),
+            trafficIncidents = emptyList(),
+            upcomingHotspot = null,
+            clusters = emptyList(),
+            recentR8Telemetry = emptyList(),
+            aircraftTargets = emptyList(),
+            routePoints = emptyList(),
+            speedMph = 62.0,
+            speedLimitMph = 55,
+            alertThresholdMiles = 2.0,
+            settings = quietSettings,
+            rfSuppressionReason = "Quiet <= Limit (55 mph)"
+        )
+        val overPrimary = overLimitState.primaryThreat!!
+        assertFalse(overPrimary.isMuted)
+        assertNull(overPrimary.muteReason)
+
+        // LOCKOUT strictly takes precedence over <= LIMIT
+        val lockoutReason = RadarMuteReason.resolve(
+            rawReason = "GPS Lockout zone | <= LIMIT (55 mph)",
+            isLockedOut = true,
+            isUnderSpeedLimit = true
+        )
+        assertEquals(RadarMuteReason.LOCKOUT, lockoutReason)
+        assertEquals("MUTED · LOCKOUT", lockoutReason?.badgeLabel)
+
+        // Hardware detector mute with no secondary reason resolves explicitly to DETECTOR_MUTED ("MUTED · DETECTOR"), never bare "MUTED"
+        val hardwareMutedState = ActiveThreatResolver.resolve(
+            carPoint = LatLngPoint(40.75, -73.98),
+            carHeadingDeg = 0.0,
+            activeRadar = kAlert.copy(isMuted = true),
+            aheadAlerts = emptyList(),
+            dismissedAlertIds = emptySet(),
+            dismissedHotspotIds = emptySet(),
+            trafficIncidents = emptyList(),
+            upcomingHotspot = null,
+            clusters = emptyList(),
+            recentR8Telemetry = emptyList(),
+            aircraftTargets = emptyList(),
+            routePoints = emptyList(),
+            speedMph = 65.0,
+            speedLimitMph = 55,
+            alertThresholdMiles = 2.0,
+            settings = quietSettings
+        )
+        assertEquals(RadarMuteReason.DETECTOR_MUTED, hardwareMutedState.primaryRadarMuteReason)
+        assertEquals("MUTED · DETECTOR", hardwareMutedState.primaryThreat?.muteReasonLabel)
+        assertEquals(
+            RadarMuteReason.DETECTOR_MUTED,
+            RadarMuteReason.resolve(rawReason = null, isDetectorHardwareMuted = true)
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. GPX Encounter Road Attribution + Disk-Backed BlePacketLogger + Watchdog
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `17 gpx encounter Road attribution disk BlePacketLogger and raw-notify watchdog reset`() {
+        val ts = 1_750_000_500_000L
+        val enc = AlertEncounter(
+            id = "enc_road_1",
+            lat = 41.0312,
+            lng = -73.7629,
+            bearingDeg = 90.0,
+            roadName = "18 Bryant Avenue, White Plains",
+            band = RadarBand.KA,
+            frequencyGhz = 34.700,
+            initialBars = 3,
+            peakBars = 6,
+            direction = RadarDirection.FRONT,
+            endDirection = RadarDirection.FRONT,
+            durationMs = 4_200L,
+            speedMph = 44.0,
+            startedAtMs = ts,
+            endedAtMs = ts + 4_200L
+        )
+        val gpx = SessionGeospatialExporter.buildGpx11Xml(
+            breadcrumbs = emptyList(),
+            encounters = listOf(enc),
+            sabreAlerts = emptyList(),
+            generatedAtMs = ts + 5_000L
+        )
+        assertTrue(
+            "GPX encounter must carry stripped Road= attribute",
+            gpx.contains("Road=Bryant Ave")
+        )
+
+        // Disk-backed BlePacketLogger persists rolling log in filesDir/ble_logs/radarhud_ble_rolling.log
+        BlePacketLogger.setPaused(false)
+        BlePacketLogger.clear()
+        val rollingFile = File(appContext.filesDir, "ble_logs/radarhud_ble_rolling.log")
+        rollingFile.delete()
+        try {
+            BlePacketLogger.init(appContext)
+            BlePacketLogger.logPacket(
+                direction = BlePacketDirection.RX_NOTIFY,
+                characteristicUuid = UnidenPacketParser.R8W_ALERTS_CHAR_UUID,
+                bytes = "1,00,KA,4,70,34.7000,".toByteArray(Charsets.US_ASCII),
+                parseSummary = "Ka 34.700 GHz",
+                isParserMatch = true
+            )
+            BlePacketLogger.flushToDiskNow()
+            assertTrue("Rolling BLE log file must exist on disk after flush", rollingFile.exists())
+            val diskContent = rollingFile.readText()
+            assertTrue("Rolling BLE log must contain Ka 34.700 GHz entry", diskContent.contains("Ka 34.700 GHz"))
+        } finally {
+            BlePacketLogger.clear()
+            rollingFile.delete()
+        }
+
+        // Raw GATT notification resets the 5,000 ms watchdog before falling stale
+        val adapter = UnidenAdapter(context = appContext)
+        adapter.onExternalValidHeartbeat(nowMs = 10_000L)
+        assertEquals(DetectorAdapterState.CONNECTED, adapter.state)
+        assertEquals(DetectorAdapterState.CONNECTED, adapter.evaluateWatchdogAt(13_500L))
+        adapter.onRawGattNotificationReceived(nowMs = 13_500L)
+        // +6,000 ms after original heartbeat, but only +2,500 ms after raw GATT notification -> still CONNECTED
+        assertEquals(DetectorAdapterState.CONNECTED, adapter.evaluateWatchdogAt(16_000L))
+        // Past 5,000 ms after raw GATT notification -> STALE
+        assertEquals(DetectorAdapterState.STALE, adapter.evaluateWatchdogAt(19_000L))
+    }
+
+    // -------------------------------------------------------------------------
+    // 18. Compact SESSION Labels + Phonetic "K A" Spacing + Theme Audio Routing
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `18 compact session badges phonetic K A spacing and active theme audio routing`() {
+        val sessionPanel = DrivingSessionPanelView(appContext)
+        assertEquals("Ka 0", sessionPanel.kaBadgeText)
+        assertEquals("K 0", sessionPanel.kBadgeText)
+        assertEquals("L 0", sessionPanel.laserBadgeText)
+        assertEquals("X 0", sessionPanel.xBadgeText)
+        assertEquals("M 0", sessionPanel.mrcdBadgeText)
+        assertEquals("W 0", sessionPanel.wazeBadgeText)
+
+        assertEquals("K A band ahead", AlertAudioManager.normalizeKaPhoneticSpacing("Ka band ahead"))
+        val chunks = AlertAudioManager.buildSpeechChunksForKaPronunciation("Ka band ahead")
+        assertTrue(chunks.any { it is TtsSpeechChunk.Pause && it.durationMs == 120L })
+
+        val audioManager = AlertAudioManager(appContext)
+        try {
+            val prevThemeState = RadarAppState.cockpitThemeState.value
+            val prevDriverMode = RadarAppState.driverMode.value
+            try {
+                val customTheme = CockpitThemeSpec(
+                    id = "driver.custom_audio_test",
+                    name = "Custom Audio",
+                    isBuiltIn = false,
+                    audio = ThemeAudioSpec(
+                        ttsTemplates = ThemeTtsTemplates(
+                            radarFront = "Radio check: {band} target {frequency}",
+                            useSystemVoice = true
+                        )
+                    )
+                )
+                val themeState = CockpitThemeState(
+                    activeThemeId = customTheme.id,
+                    customThemes = listOf(customTheme),
+                    themeVoicePromptsEnabled = true
+                )
+                RadarAppState.updateCockpitThemeState(themeState)
+                RadarAppState.updateDriverModeState(DriverModeProfilesState(activeMode = DriverMode.STANDARD))
+                val resolved = RuntimeThemeResolver.resolve(
+                    driverMode = DriverMode.STANDARD,
+                    banditModeEnabled = false,
+                    themeState = themeState
+                )
+                val spoken = audioManager.formatPreviewBandSpeech(
+                    band = RadarBand.KA,
+                    isInstantOn = false,
+                    channel19VoiceActive = false,
+                    runtimeTheme = resolved
+                )
+                assertTrue("Themed Ka preview must route through active theme template with phonetic K A: $spoken", spoken.contains("Radio check: K A target 34.7"))
+            } finally {
+                RadarAppState.updateCockpitThemeState(prevThemeState)
+                RadarAppState.updateDriverModeState(DriverModeProfilesState(activeMode = prevDriverMode))
+            }
+        } finally {
+            audioManager.shutdown()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 19. Saved Trips 30-FIFO + 5-Pin Cap + Auto-Save Distance/Time/Speed Filter
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `19 saved trips 30 FIFO cap 5 pin limit clear protection and 0_30mi 3min 3mph filter`() = runBlocking {
+        assertEquals(30, TripSummaryStore.MAX_SAVED_TRIPS)
+        assertEquals(5, TripSummaryStore.MAX_PINNED_TRIPS)
+        assertEquals(0.30f, RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES, 0.0001f)
+        assertEquals(3, RadarHudSettings.DEFAULT_MIN_TRIP_DURATION_MINUTES)
+        assertEquals(3.0, RadarHudSettings.MIN_TRIP_AVERAGE_SPEED_MPH, 0.0001)
+
+        val store = TripSummaryStore(appContext)
+        // Clear any leftover trips first (including unpinning if needed)
+        val initial = store.tripHistoryFlow.first()
+        initial.forEach { store.deleteTrip(it.id) }
+
+        try {
+            val baseTime = 1_750_000_000_000L
+            // 35 trips: 5 old pinned trips + 30 unpinned trips (newest unpinned should push out oldest unpinned, never pinned)
+            val seeded = (0 until 35).map { idx ->
+                TripSummary(
+                    id = "trip_$idx",
+                    startedAtMs = baseTime + idx * 10_000L,
+                    endedAtMs = baseTime + idx * 10_000L + 5_000L,
+                    distanceMiles = 2.0 + idx,
+                    averageSpeedMph = 30.0,
+                    maxSpeedMph = 45.0,
+                    radarAlertsCount = 0,
+                    hazardAlertsCount = 0,
+                    isPinned = idx < 5
+                )
+            }
+            val retained = TripSummaryStore.enforceFifoAndSort(seeded)
+            assertEquals(30, retained.size)
+            assertEquals(5, retained.count { it.isPinned })
+            assertTrue((0 until 5).all { idNum -> retained.any { it.id == "trip_$idNum" } })
+            // Oldest unpinned trips (trip_5..trip_9) are evicted first
+            assertFalse(retained.any { it.id == "trip_5" })
+            assertTrue(retained.any { it.id == "trip_34" })
+
+            // Save 6 trips to DataStore, pin 5, 6th pin must be blocked cleanly
+            (0 until 6).forEach { idx ->
+                store.saveTrip(
+                    TripSummary(
+                        id = "pin_test_$idx",
+                        startedAtMs = baseTime + idx * 1_000L,
+                        endedAtMs = baseTime + idx * 1_000L + 500L,
+                        distanceMiles = 1.5,
+                        averageSpeedMph = 25.0,
+                        maxSpeedMph = 40.0,
+                        radarAlertsCount = 0,
+                        hazardAlertsCount = 0
+                    )
+                )
+            }
+            (0 until 5).forEach { idx ->
+                assertTrue(store.toggleTripPinned("pin_test_$idx").getOrNull() == true)
+            }
+            val sixthPin = store.toggleTripPinned("pin_test_5")
+            assertTrue(sixthPin.isFailure)
+            assertEquals(TripSummaryStore.MAX_PINNED_REACHED_MESSAGE, sixthPin.exceptionOrNull()?.message)
+
+            // Clear unpinned history must keep the 5 pinned trips
+            store.clearHistory()
+            val afterClear = store.tripHistoryFlow.first()
+            assertEquals(5, afterClear.size)
+            assertTrue(afterClear.all { it.isPinned })
+
+            // TripSessionTracker rejects <= 0.30 mi, < 3 min, or < 3 mph
+            val trackerShortDist = TripSessionTracker()
+            trackerShortDist.startSession(nowMs = 0L)
+            trackerShortDist.onLocationSample(Location(LocationManager.GPS_PROVIDER).apply {
+                latitude = 40.7500; longitude = -73.9800; accuracy = 5f; speed = 15f
+            }, nowMs = 0L)
+            trackerShortDist.onLocationSample(Location(LocationManager.GPS_PROVIDER).apply {
+                // ~0.15 mi east
+                latitude = 40.7500; longitude = -73.9772; accuracy = 5f; speed = 15f
+            }, nowMs = 200_000L)
+            assertNull(trackerShortDist.finishSession(nowMs = 200_000L))
+        } finally {
+            store.tripHistoryFlow.first().forEach { store.deleteTrip(it.id) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. Shared-Bounds Zip Layer Alignment & Model-Aware Paint Catalog
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `20 shared bounds theme normalization keeps stripes aligned and ModelPaintCatalog localizes generic paints`() {
+        val baseBytes = encodeSolidRectPngBytes(200, 20, 20, 180, 180, Color.BLUE)
+        val stripeBytes = encodeSolidRectPngBytes(200, 80, 30, 120, 170, Color.WHITE)
+        val sharedBounds = ThemeAssetNormalizer.computeAlignedLayerBounds(
+            layerBytesByPath = mapOf("base.png" to baseBytes, "stripes.png" to stripeBytes),
+            basePath = "base.png"
+        )!!
+        assertEquals(Rect(20, 20, 180, 180), sharedBounds.contentBounds)
+
+        val tempDir = File(appContext.cacheDir, "norm_align_test").apply { mkdirs() }
+        try {
+            val outBase = File(tempDir, "base_norm.png")
+            val outStripe = File(tempDir, "stripes_norm.png")
+            val resBase = ThemeAssetNormalizer.normalizePngTo256(baseBytes, "base.png", outBase, sharedBounds)
+            val resStripe = ThemeAssetNormalizer.normalizePngTo256(stripeBytes, "stripes.png", outStripe, sharedBounds)
+            assertEquals(resBase.contentBounds, resStripe.contentBounds)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // Generic models use non-Ford paint names; Ford/BMW E93/Lucid Air preserve dedicated palettes
+        val genericNames = ModelPaintCatalog.swatchesFor(VehicleAvatarModel.GENERIC_SEDAN).map { it.displayName }
+        assertTrue(genericNames.contains("Glacier White"))
+        assertFalse(genericNames.contains("Oxford White"))
+        assertFalse(genericNames.contains("Vapor Blue"))
+
+        val mustangNames = ModelPaintCatalog.swatchesFor(VehicleAvatarModel.MUSTANG).map { it.displayName }
+        assertTrue(mustangNames.contains("Oxford White"))
+        assertTrue(mustangNames.contains("Grabber Blue"))
+
+        val bmwNames = ModelPaintCatalog.swatchesFor(VehicleAvatarModel.BMW_E93).map { it.displayName }
+        assertTrue(bmwNames.contains("Alpine White"))
+
+        val lucidSwatches = ModelPaintCatalog.swatchesFor(VehicleAvatarModel.LUCID_AIR)
+        assertEquals(8, lucidSwatches.size)
+        assertTrue(lucidSwatches.any { it.displayName == "Stellar White" })
+    }
+
+    // -------------------------------------------------------------------------
+    // 21. ApiKeyVault + Direct Gemini REST Prompt Context & Missing-Key Handling
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `21 apiKeyVault masking 3-key cap dual precedence redaction and Gemini prompt context`() = runBlocking {
+        ApiKeyVault.resetForTesting()
+        try {
+            ApiKeyVault.init(appContext)
+            assertEquals("Not configured", ApiKeyVault.maskApiKey(""))
+            assertEquals("••••••••••••", ApiKeyVault.maskApiKey("123456"))
+            assertEquals("••••••••••••abcdef", ApiKeyVault.maskApiKey("AIzaTestPrefix_abcdef"))
+            assertNull(ApiKeyVault.sanitizeApiKey("YOUR_GEMINI_API_KEY"))
+            assertNull(ApiKeyVault.sanitizeApiKey("YOUR_TOMTOM_API_KEY"))
+
+            // Dual-source precedence IN_APP_VAULT > BUILD_CONFIG > NONE for both Gemini and TomTom
+            ApiKeyVault.setBuildConfigKeysForTesting(geminiKey = "AIzaBuildGemini123456", tomTomKey = "ttBuildKey123456")
+            assertEquals(ApiKeySource.BUILD_CONFIG, ApiKeyVault.geminiKeySource())
+            assertEquals(ApiKeySource.BUILD_CONFIG, ApiKeyVault.tomTomKeySource())
+            assertEquals("AIzaBuildGemini123456", ApiKeyVault.effectiveGeminiApiKey())
+            assertEquals("ttBuildKey123456", ApiKeyVault.effectiveTomTomApiKey())
+
+            assertTrue(ApiKeyVault.setGeminiApiKey("AIzaVaultGemini999999"))
+            assertTrue(ApiKeyVault.setTomTomApiKey("ttVaultKey888888"))
+            assertEquals(ApiKeySource.IN_APP_VAULT, ApiKeyVault.geminiKeySource())
+            assertEquals(ApiKeySource.IN_APP_VAULT, ApiKeyVault.tomTomKeySource())
+            assertEquals("AIzaVaultGemini999999", ApiKeyVault.effectiveGeminiApiKey())
+            assertEquals("ttVaultKey888888", ApiKeyVault.effectiveTomTomApiKey())
+
+            // Custom keys cap at 3
+            val k1 = ApiKeyVault.addCustomKey("K1", "custom_secret_111111").getOrThrow()
+            ApiKeyVault.addCustomKey("K2", "custom_secret_222222").getOrThrow()
+            ApiKeyVault.addCustomKey("K3", "custom_secret_333333").getOrThrow()
+            assertTrue(ApiKeyVault.addCustomKey("K4", "custom_secret_444444").isFailure)
+            assertTrue(ApiKeyVault.removeCustomKey(k1.id))
+            assertEquals(2, ApiKeyVault.customKeys().size)
+
+            // RedactSecrets scrubs vault keys, custom keys, query keys, and header keys
+            val dirty = "x-goog-api-key: AIzaVaultGemini999999 &key=ttVaultKey888888 custom=custom_secret_222222"
+            val clean = ApiKeyVault.redactSecrets(dirty)
+            assertFalse(clean.contains("AIzaVaultGemini999999"))
+            assertFalse(clean.contains("ttVaultKey888888"))
+            assertFalse(clean.contains("custom_secret_222222"))
+
+            // Clearing both sources returns MissingKey cleanly without crashing
+            ApiKeyVault.clearGeminiApiKey()
+            ApiKeyVault.setBuildConfigKeysForTesting(geminiKey = null, tomTomKey = null)
+            assertEquals(ApiKeySource.NONE, ApiKeyVault.geminiKeySource())
+            val missingResult = RadarAiRepository.generateDriveBriefResult(
+                speedMph = 55.0,
+                destination = null,
+                filterMode = FilterMode.CRUISE_CONE,
+                unidenState = UnidenConnectionState.Disconnected,
+                activeRadar = null,
+                alertsAhead = emptyList(),
+                context = appContext
+            )
+            assertTrue(missingResult is GeminiApiResult.MissingKey)
+
+            // Multi-bogey + isCorrelatedThreat + RadarMuteReason context serialization
+            val bogeyPrimary = TrackedBogey(
+                key = "p1",
+                alertId = "a_ka",
+                band = RadarBand.KA,
+                frequencyGhz = 34.700,
+                direction = RadarDirection.FRONT,
+                signalBars = 6,
+                maxBars = 8,
+                isCorrelatedThreat = true,
+                isPriority = true
+            )
+            val bogeySecondary = TrackedBogey(
+                key = "s1",
+                alertId = "a_k",
+                band = RadarBand.K,
+                frequencyGhz = 24.150,
+                direction = RadarDirection.REAR,
+                signalBars = 2,
+                maxBars = 8,
+                status = BogeyTelemetryStatus.LOCKED_OUT,
+                detailLabel = "MUTED · LOCKOUT"
+            )
+            val promptCtx = RadarAiRepository.formatActiveBogeyLines(
+                activeRadar = UnidenAlert("a_ka", RadarBand.KA, 34.700, 6, 8, RadarDirection.FRONT, isMuted = false, isCorrelatedThreat = true),
+                activeBogeys = listOf(bogeyPrimary, bogeySecondary),
+                primaryMuteReason = null,
+                rfSuppressionReason = null,
+                isDetectorMuted = false
+            )
+            assertTrue(promptCtx.contains("[PRIMARY]"))
+            assertTrue(promptCtx.contains("[SECONDARY]"))
+            assertTrue(promptCtx.contains("isCorrelatedThreat=true"))
+            assertTrue(promptCtx.contains("muteReason=LOCKOUT"))
+        } finally {
+            ApiKeyVault.resetForTesting()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. Live-GPS Reroute Origin, Stationary Reroute Lockout & Preposition Cleanup
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `22 live gps reroute origin stationary lockout heading guard and dangling preposition cleanup`() {
+        assertEquals(3.0, NavigatorHolder.STATIONARY_REROUTE_MIN_SPEED_MPH, 0.0001)
+        assertEquals("Keep straight", AddressDisplayFormatter.stripDanglingManeuverPreposition("Keep straight on"))
+        assertEquals("Turn left", AddressDisplayFormatter.normalizeNavigationInstruction("Turn left onto."))
+
+        val prevLoc = RadarAppState.currentLocation.value
+        val prevDr = RadarAppState.deadReckoningState.value
+        val prevGpsLoss = RadarAppState.gpsLossMuteState.value
+        try {
+            val nowMs = 9_000_000L
+            RadarAppState.updateDeadReckoningState(DeadReckoningState(isActive = false))
+            RadarAppState.updateGpsLossMuteState(GpsLossMuteState(isGpsLost = false))
+            val liveFix = Location(LocationManager.GPS_PROVIDER).apply {
+                latitude = 40.8123
+                longitude = -73.9456
+                accuracy = 6f
+                speed = 5.5f // ~12.3 mph (< 18 mph guard)
+                bearing = 95f
+                time = nowMs
+            }
+            RadarAppState.updateLocation(liveFix)
+
+            // Under 18 mph -> heading omitted to prevent stationary arrow spin
+            assertNull(
+                NavigatorHolder.resolveSanitizedVehicleHeadingDeg(
+                    location = liveFix,
+                    speedMph = 12.3,
+                    recentMultipathJump = false,
+                    nowMs = nowMs
+                )
+            )
+
+            val rerouteOrigin = NavigatorHolder.resolveLiveOriginForOffRouteRecalculation(
+                preferredOrigin = LatLngPoint(40.7000, -74.0000),
+                nowMs = nowMs
+            )
+            assertNotNull(rerouteOrigin)
+            assertEquals(40.8123, rerouteOrigin!!.lat, 1e-4)
+
+            // During GPS loss -> must return null instead of cached Home/trip origin
+            RadarAppState.updateGpsLossMuteState(GpsLossMuteState(isGpsLost = true))
+            assertNull(
+                NavigatorHolder.resolveLiveOriginForOffRouteRecalculation(
+                    preferredOrigin = LatLngPoint(40.7000, -74.0000),
+                    nowMs = nowMs
+                )
+            )
+        } finally {
+            prevLoc?.let { RadarAppState.updateLocation(it) }
+            RadarAppState.updateDeadReckoningState(prevDr)
+            RadarAppState.updateGpsLossMuteState(prevGpsLoss)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 23. WazeAlertFilterConfig Default & Subtype Normalization
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `23 wazeAlertFilterConfig defaults stopped shoulder car OFF and normalizes subtype labels`() {
+        val defaultCfg = WazeAlertFilterConfig()
+        assertFalse(defaultCfg.shoulderCarEnabled)
+        assertEquals(7, WazeAlertFilterConfig.TOTAL_CATEGORY_COUNT)
+        assertEquals(6, defaultCfg.enabledCategoryCount)
+
+        val shoulderAlert = RoadAlert(
+            id = "waze_shoulder_1",
+            type = SabreAlertType.HAZARD,
+            label = "Hazard",
+            description = "HAZARD_ON_SHOULDER_CAR_STOPPED",
+            lat = 40.75,
+            lng = -73.98,
+            timestampSec = 1_750_000_000L,
+            rawSubtype = "HAZARD_ON_SHOULDER_CAR_STOPPED"
+        )
+        assertFalse(defaultCfg.matches(shoulderAlert))
+        assertTrue(defaultCfg.copy(shoulderCarEnabled = true).matches(shoulderAlert))
+        assertEquals(
+            "Car Stopped on Shoulder",
+            WazeAlertFilterConfig.normalizeWazeSubtypeDisplay("HAZARD_ON_SHOULDER_CAR_STOPPED")
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 24. Uniden R8w BLE Protocol Hardening (2C86686A, Heartbeat, Clear, 20B, Sub-24 GHz)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `24 r8w GATT pairing tx queue heartbeat clear 20B bar safety and sub-24 GHz formatting`() {
+        val r8wAlerts = UnidenPacketParser.GattCharacteristicDescriptor(
+            serviceUuid = UnidenPacketParser.R8W_SERVICE_UUID,
+            characteristicUuid = UnidenPacketParser.R8W_ALERTS_CHAR_UUID,
+            properties = BluetoothGattCharacteristic.PROPERTY_NOTIFY
+        )
+        val cmdSvcUuid = UUID.fromString("1842467c-7cbc-11e9-8f9e-2a86e4085a59")
+        val cmd2c86 = UnidenPacketParser.GattCharacteristicDescriptor(
+            serviceUuid = cmdSvcUuid,
+            characteristicUuid = UUID.fromString("2c86686a-7cbc-11e9-8f9e-2a86e4085a59"),
+            properties = BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+        )
+        val legacy2d86 = UnidenPacketParser.GattCharacteristicDescriptor(
+            serviceUuid = UnidenPacketParser.R8W_SERVICE_UUID,
+            characteristicUuid = UUID.fromString("2d86686a-7cbc-11e9-8f9e-2a86e4085a59"),
+            properties = BluetoothGattCharacteristic.PROPERTY_WRITE
+        )
+        val gattPair = UnidenPacketParser.selectGattPair(listOf(r8wAlerts, legacy2d86, cmd2c86))
+        assertEquals(cmd2c86.characteristicUuid, gattPair.command?.characteristicUuid)
+
+        // Generation-tokened in-flight TX gate
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val bleManager = UnidenR8BleManager(appContext, scope, onAlertReceived = {}, onMuteStateUpdated = {})
+            val seq = bleManager.simulateStartInFlightTxForTest()
+            assertTrue(bleManager.isTxWriteInFlightForTest())
+            assertFalse(bleManager.completeInFlightTxIfMatching(seq + 1))
+            bleManager.completeInFlightTxIfMatching(seq)
+            assertFalse(bleManager.isTxWriteInFlightForTest())
+        } finally {
+            scope.cancel()
+        }
+
+        // 5987B4EF command ACK/NAK response
+        assertTrue(UnidenPacketParser.parseCommandResponse("RDrespACK".toByteArray(Charsets.US_ASCII)).isAck)
+        assertTrue(UnidenPacketParser.parseCommandResponse("RDrespNAK".toByteArray(Charsets.US_ASCII)).isNak)
+
+        // 6C290D2E telemetry heartbeat
+        val hb = UnidenPacketParser.parseR8wTelemetryHeartbeat("12.7&1&SE,67,124,C&0&4&N&D".toByteArray(Charsets.US_ASCII))
+        assertNotNull(hb)
+        assertEquals(12.7, hb!!.batteryVolts!!, 0.01)
+        assertTrue(hb.isMuted)
+        assertEquals(67.0, hb.speedMph!!, 0.1)
+        assertEquals(124.0, hb.altitudeFeet!!, 0.1)
+        assertEquals(UnidenSensitivityMode.CITY, hb.sensitivityMode)
+
+        // 0&0&0&0 alert clear frame
+        val clearRaw = "0&0&0&0".toByteArray(Charsets.US_ASCII)
+        assertTrue(UnidenPacketParser.isR8wAlertClearFrame(clearRaw))
+        val clearParsed = UnidenPacketParser.parseAlertPacket(clearRaw)
+        assertTrue(clearParsed is ParsedR8Packet.Heartbeat && clearParsed.isAlertClear)
+
+        // 20B pre-MTU fragment must NOT read raw signal 90 as 8 bars
+        val truncated20B = UnidenPacketParser.parseAlertPacket("1,00,K,,90,24.1500,".toByteArray(Charsets.US_ASCII))
+        assertTrue("Missing/truncated bar count must not treat raw signal 90 as 8 bars", truncated20B is ParsedR8Packet.Heartbeat)
+
+        // Full CSV with bars=1, raw=90, sub-24 GHz K=23.936 GHz parses cleanly and formats "K 23.936 GHz"
+        val sub24Frame = UnidenPacketParser.parseAlertPacket("1,00,K,1,90,23.9360,".toByteArray(Charsets.US_ASCII))
+        assertTrue(sub24Frame is ParsedR8Packet.Alert)
+        val alert = (sub24Frame as ParsedR8Packet.Alert).alert
+        assertEquals(1, alert.signalBars)
+        assertEquals(23.936, alert.frequencyGhz!!, 0.001)
+        assertEquals("K 23.936 GHz", RadarBandMeterRenderer.formatBogeyBandAndFrequency(alert.band, alert.frequencyGhz))
+    }
+
+    // -------------------------------------------------------------------------
+    // 25. Standalone Lockout Banner Suppression When BLE Detector Paired / Reconnecting
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `25 standalone lockout cue is suppressed for paired BLE detectors including reconnects`() {
+        val zone = AutoMuteZoneEntity(
+            id = "lock_k_1",
+            source = AlertSource.RADAR.name,
+            lat = 40.7500,
+            lng = -73.9800,
+            radiusMeters = 180.0,
+            radarBand = RadarBand.K.name,
+            frequencyGhz = 24.150,
+            origin = AutoMuteOrigin.LIVE_LOCKOUT.name
+        )
+        val carLoc = Location(LocationManager.GPS_PROVIDER).apply {
+            latitude = 40.7500
+            longitude = -73.9800
+            accuracy = 5f
+        }
+        val baseSettings = RadarHudSettings(autoLockoutsEnabled = true)
+
+        // Pure standalone GPS (no paired/active BLE detector) -> shows cue
+        assertNotNull(
+            LockoutEngine.evaluateStandaloneGpsLockoutCue(
+                location = carLoc,
+                settings = baseSettings,
+                isBleDetectorConnected = false,
+                autoMuteZones = listOf(zone),
+                lockoutRules = emptyList()
+            )
+        )
+
+        // Paired BLE detector suppresses standalone cue whether Connected, Scanning, Reconnecting, Error, or saved address
+        val reconnectingSuppressed = RadarForegroundService.isStandaloneLockoutSuppressedByBleState(
+            connState = UnidenConnectionState.Error("Reconnecting"),
+            sessionMode = DetectorSessionMode.STANDALONE_GPS,
+            wasDetectorConnectedThisSession = true,
+            adapterState = DetectorAdapterState.RECONNECTING,
+            preferredR8Address = "AA:BB:CC:DD:EE:FF",
+            lastPairedBleUuid = "",
+            pairedDevices = listOf(PairedBtDevice("Uniden R8w", "AA:BB:CC:DD:EE:FF", likelyUnidenR8 = true))
+        )
+        assertTrue(reconnectingSuppressed)
+        assertNull(
+            LockoutEngine.evaluateStandaloneGpsLockoutCue(
+                location = carLoc,
+                settings = baseSettings,
+                isBleDetectorConnected = reconnectingSuppressed,
+                autoMuteZones = listOf(zone),
+                lockoutRules = emptyList()
+            )
+        )
     }
 }

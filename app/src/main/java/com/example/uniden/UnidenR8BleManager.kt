@@ -108,6 +108,8 @@ class UnidenR8BleManager(
         private const val RECONNECT_MAX_DELAY_MS = 30_000L
         private const val TX_SAFETY_TIMEOUT_MS = 220L
         private const val CCCD_SAFETY_TIMEOUT_MS = 1_500L
+        private const val MTU_SAFETY_TIMEOUT_MS = 1_500L
+        private const val MAX_PENDING_TX_COMMANDS = 16
         private const val RSSI_POLL_INTERVAL_MS = 20_000L
         private const val RSSI_LOG_INTERVAL_MS = 30_000L
         private const val RSSI_DROP_LOG_DELTA_DBM = 8
@@ -268,7 +270,7 @@ class UnidenR8BleManager(
     }
 
     private data class PendingTxCommand(
-        val characteristic: BluetoothGattCharacteristic,
+        val characteristic: BluetoothGattCharacteristic?,
         val frame: ByteArray,
         val label: String
     )
@@ -283,6 +285,7 @@ class UnidenR8BleManager(
     private var scanTimeoutJob: Job? = null
     private var txTimeoutJob: Job? = null
     private var cccdTimeoutJob: Job? = null
+    private var mtuTimeoutJob: Job? = null
     private var reconnectAttempt: Int = 0
     private var manualDisconnect = false
     private var isScanning = false
@@ -325,6 +328,12 @@ class UnidenR8BleManager(
     private var txWriteInFlight = false
     private var txSequenceId: Long = 0L
     private var mtuRequested = false
+    @Volatile
+    private var cccdCompleted = false
+    @Volatile
+    private var mtuCompleted = false
+    @Volatile
+    private var isGattReady = false
 
     private val bluetoothManager: BluetoothManager?
         get() = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -411,7 +420,9 @@ class UnidenR8BleManager(
 
     fun refreshPairedDevices(): List<PairedBtDevice> = refreshPairedDevices(context)
 
-    fun isCommandChannelReady(): Boolean = gatt != null && commandCharacteristic != null
+    fun isCommandChannelReady(): Boolean = gatt != null && commandCharacteristic != null && isGattReady
+
+    fun isGattHandshakeReady(): Boolean = isGattReady
 
     fun wasDetectorConnectedThisSession(): Boolean = wasDetectorConnectedThisSession
 
@@ -1067,7 +1078,7 @@ class UnidenR8BleManager(
             listOfNotNull(commandCharacteristic)
         }
         val primaryChar = targets.firstOrNull()
-        if (primaryChar == null) {
+        if (primaryChar == null && isGattReady) {
             RadarAppState.appendLog(
                 "R8 CMD",
                 "$label failed: writable GATT command characteristic missing ($activeProfileLabel)",
@@ -1080,17 +1091,31 @@ class UnidenR8BleManager(
             val tag = if (frames.size > 1) "$label#${idx + 1}" else label
             PendingTxCommand(primaryChar, frame, tag)
         }
-        synchronized(pendingTxQueue) {
-            queued.forEach { pendingTxQueue.addLast(it) }
-            if (txWriteInFlight) {
-                return true
+        val readyToSendNow = synchronized(pendingTxQueue) {
+            queued.forEach { cmd ->
+                while (pendingTxQueue.size >= MAX_PENDING_TX_COMMANDS) {
+                    pendingTxQueue.removeFirstOrNull()
+                }
+                pendingTxQueue.addLast(cmd)
             }
+            isGattReady && !txWriteInFlight
+        }
+        if (!isGattReady) {
+            RadarAppState.appendLog(
+                "R8 CMD",
+                "Queued $label (${queued.size} frame(s)) until GATT CCCD + MTU handshake completes"
+            )
+            return true
+        }
+        if (!readyToSendNow) {
+            return true
         }
         return drainNextTxCommand(currentGatt)
     }
 
     @SuppressLint("MissingPermission")
     private fun drainNextTxCommand(currentGatt: BluetoothGatt): Boolean {
+        if (!isGattReady) return false
         val (next, mySeq) = synchronized(pendingTxQueue) {
             if (txWriteInFlight) return true
             val item = pendingTxQueue.removeFirstOrNull() ?: return false
@@ -1098,7 +1123,22 @@ class UnidenR8BleManager(
             txSequenceId++
             item to txSequenceId
         }
-        val sent = writeSingleCommand(currentGatt, next.characteristic, next.frame, next.label)
+        val targetChar = next.characteristic ?: commandCharacteristic
+        if (targetChar == null) {
+            val hasMore = synchronized(pendingTxQueue) {
+                if (txSequenceId == mySeq) {
+                    txWriteInFlight = false
+                }
+                pendingTxQueue.isNotEmpty()
+            }
+            RadarAppState.appendLog(
+                "R8 CMD",
+                "${next.label} dropped: writable GATT command characteristic missing ($activeProfileLabel)",
+                isWarning = true
+            )
+            return if (hasMore) drainNextTxCommand(currentGatt) else false
+        }
+        val sent = writeSingleCommand(currentGatt, targetChar, next.frame, next.label)
         if (!sent) {
             val hasMore = synchronized(pendingTxQueue) {
                 if (txSequenceId == mySeq) {
@@ -1150,7 +1190,7 @@ class UnidenR8BleManager(
         frame: ByteArray,
         label: String
     ): Boolean {
-        val primaryWriteType = UnidenPacketParser.preferredWriteType(ch.properties)
+        val primaryWriteType = UnidenPacketParser.preferredWriteType(ch.properties, ch.uuid)
         val sent = performCharacteristicWrite(currentGatt, ch, frame, primaryWriteType)
         if (sent) {
             RadarAppState.appendLog(
@@ -1175,18 +1215,20 @@ class UnidenR8BleManager(
             return true
         }
 
-        // Try any alternate writable vendor characteristic on the same peripheral
-        val altChar = allWritableVendorCharacteristics.firstOrNull { it.uuid != ch.uuid }
-        if (altChar != null) {
-            val altType = UnidenPacketParser.preferredWriteType(altChar.properties)
-            val altOk = performCharacteristicWrite(currentGatt, altChar, frame, altType)
-            if (altOk) {
-                commandCharacteristic = altChar
-                RadarAppState.appendLog(
-                    "R8 CMD",
-                    "Sent $label on alternate handle ${BlePacketLogger.shortUuid(altChar.uuid)}"
-                )
-                return true
+        // Only try alternate writable characteristics when NOT bound to the dedicated R8w 2C86686A command channel
+        if (!UnidenPacketParser.isR8wCommandWriteCharacteristic(ch.uuid)) {
+            val altChar = allWritableVendorCharacteristics.firstOrNull { it.uuid != ch.uuid }
+            if (altChar != null) {
+                val altType = UnidenPacketParser.preferredWriteType(altChar.properties, altChar.uuid)
+                val altOk = performCharacteristicWrite(currentGatt, altChar, frame, altType)
+                if (altOk) {
+                    commandCharacteristic = altChar
+                    RadarAppState.appendLog(
+                        "R8 CMD",
+                        "Sent $label on alternate handle ${BlePacketLogger.shortUuid(altChar.uuid)}"
+                    )
+                    return true
+                }
             }
         }
 
@@ -1240,6 +1282,8 @@ class UnidenR8BleManager(
         txTimeoutJob = null
         cccdTimeoutJob?.cancel()
         cccdTimeoutJob = null
+        mtuTimeoutJob?.cancel()
+        mtuTimeoutJob = null
         synchronized(pendingCccdQueue) {
             pendingCccdQueue.clear()
             descriptorWriteInFlight = false
@@ -1251,6 +1295,9 @@ class UnidenR8BleManager(
             txSequenceId++
         }
         mtuRequested = false
+        cccdCompleted = false
+        mtuCompleted = false
+        isGattReady = false
         runCatching {
             gatt?.disconnect()
             gatt?.close()
@@ -1409,6 +1456,12 @@ class UnidenR8BleManager(
                 runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                txTimeoutJob?.cancel()
+                txTimeoutJob = null
+                cccdTimeoutJob?.cancel()
+                cccdTimeoutJob = null
+                mtuTimeoutJob?.cancel()
+                mtuTimeoutJob = null
                 synchronized(pendingCccdQueue) {
                     pendingCccdQueue.clear()
                     descriptorWriteInFlight = false
@@ -1418,6 +1471,9 @@ class UnidenR8BleManager(
                     txWriteInFlight = false
                 }
                 mtuRequested = false
+                cccdCompleted = false
+                mtuCompleted = false
+                isGattReady = false
                 if (gatt === g) {
                     gatt = null
                 }
@@ -1452,6 +1508,10 @@ class UnidenR8BleManager(
                 return
             }
 
+            cccdCompleted = false
+            mtuCompleted = false
+            isGattReady = false
+
             val descriptors = g.services.flatMap { service ->
                 service.characteristics.map { ch ->
                     UnidenPacketParser.GattCharacteristicDescriptor(
@@ -1466,13 +1526,17 @@ class UnidenR8BleManager(
             val charLookup = g.services.flatMap { it.characteristics }.associateBy { it.uuid }
             val foundCmd = resolved.command?.characteristicUuid?.let { charLookup[it] }
             val foundNotify = resolved.notify?.characteristicUuid?.let { charLookup[it] }
-            val otherWritable = g.services
-                .filterNot { UnidenPacketParser.isStandardSystemService(it.uuid) }
-                .flatMap { it.characteristics }
-                .filter { ch ->
-                    ch.uuid != foundCmd?.uuid &&
-                        UnidenPacketParser.isWritableProperty(ch.properties)
-                }
+            val otherWritable = if (foundCmd != null && UnidenPacketParser.isR8wCommandWriteCharacteristic(foundCmd.uuid)) {
+                emptyList()
+            } else {
+                g.services
+                    .filterNot { UnidenPacketParser.isStandardSystemService(it.uuid) }
+                    .flatMap { it.characteristics }
+                    .filter { ch ->
+                        ch.uuid != foundCmd?.uuid &&
+                            UnidenPacketParser.isWritableProperty(ch.properties)
+                    }
+            }
 
             commandCharacteristic = foundCmd
             allWritableVendorCharacteristics = buildList {
@@ -1529,9 +1593,9 @@ class UnidenR8BleManager(
             }
             if (toSubscribe.isNotEmpty()) {
                 enqueueCccdSubscriptions(g, toSubscribe)
-            } else if (!mtuRequested) {
-                mtuRequested = true
-                runCatching { g.requestMtu(247) }
+            } else {
+                cccdCompleted = true
+                requestMtuWithSafetyFallback(g)
             }
 
             if (foundCmd == null) {
@@ -1699,6 +1763,8 @@ class UnidenR8BleManager(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            mtuTimeoutJob?.cancel()
+            mtuTimeoutJob = null
             val ok = status == BluetoothGatt.GATT_SUCCESS
             BlePacketLogger.logEvent(
                 summary = if (ok) "ATT MTU negotiated: $mtu bytes" else "ATT MTU request status=$status (mtu=$mtu)",
@@ -1709,6 +1775,8 @@ class UnidenR8BleManager(
                 if (ok) "BLE ATT MTU set to $mtu bytes" else "BLE ATT MTU fallback ($mtu bytes, status=$status)",
                 isWarning = !ok
             )
+            mtuCompleted = true
+            maybeMarkGattReady(g)
         }
 
         override fun onCharacteristicChanged(
@@ -1748,6 +1816,63 @@ class UnidenR8BleManager(
         if (g != null && (nowMs - lastRssiPollAtMs) >= RSSI_POLL_INTERVAL_MS) {
             lastRssiPollAtMs = nowMs
             runCatching { g.readRemoteRssi() }
+        }
+
+        // 1. R8w Command Response notify channel (5987B4EF): RDrespACK / RDrespNAK -> structured CMD_RESP
+        if (UnidenPacketParser.isR8wCommandRespCharacteristic(characteristic.uuid)) {
+            val resp = UnidenPacketParser.parseCommandResponse(value)
+            BlePacketLogger.logPacket(
+                direction = BlePacketDirection.RX_NOTIFY,
+                characteristicUuid = characteristic.uuid,
+                bytes = value,
+                parseSummary = "CMD_RESP [${resp.statusLabel}]: ${resp.rawText}",
+                isParserMatch = true
+            )
+            RadarAppState.appendLog(
+                "R8 CMD_RESP",
+                "${resp.rawText} (${resp.statusLabel})",
+                isWarning = resp.isNak
+            )
+            return
+        }
+
+        // 2. R8w ASCII Telemetry Heartbeat channel (6C290D2E): battery, mute, compass, speed, altitude, mode
+        if (UnidenPacketParser.isR8wTelemetryCharacteristic(characteristic.uuid)) {
+            packetCounter++
+            unidenAdapter.onExternalValidHeartbeat(nowMs)
+            val telem = UnidenPacketParser.parseR8wTelemetryHeartbeat(value)
+            if (telem != null) {
+                onMuteStateUpdated(telem.isMuted)
+                if (telem.speedMph != null) {
+                    onR8SpeedTelemetry(telem.speedMph, null)
+                }
+                if (telem.altitudeMeters != null) {
+                    onR8AltitudeTelemetry(telem.altitudeMeters)
+                }
+                val reportedMode = telem.sensitivityMode
+                if (reportedMode != null && RadarAppState.unidenAutomation.value.activeMode != reportedMode) {
+                    RadarAppState.updateUnidenAutomation(
+                        RadarAppState.unidenAutomation.value.copy(activeMode = reportedMode)
+                    )
+                }
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.RX_NOTIFY,
+                    characteristicUuid = characteristic.uuid,
+                    bytes = value,
+                    parseSummary = "R8w Telemetry: ${telem.summary}",
+                    isParserMatch = true
+                )
+            } else {
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.RX_NOTIFY,
+                    characteristicUuid = characteristic.uuid,
+                    bytes = value,
+                    parseSummary = "R8w Telemetry (${value.size}B)",
+                    isParserMatch = true
+                )
+            }
+            RadarAppState.recordTelemetryPacket(isAlert = false)
+            return
         }
 
         // Companion R8w POI / status notification (15005991) — track cleanly and extract R8 speed/limit telemetry
@@ -1804,10 +1929,11 @@ class UnidenR8BleManager(
             value[0] == 0xAA.toByte() &&
             value[1] == 0x55.toByte()
         val isAsciiCsv = !isKnownSecondaryChar && UnidenPacketParser.looksLikeAsciiCsvFrame(value)
+        val isAlertClear = !isKnownSecondaryChar && UnidenPacketParser.isR8wAlertClearFrame(value)
 
         // Log EVERY incoming notification packet BEFORE filtering so unmapped UUIDs or unparsed
         // byte frames are immediately visible in the raw Hex diagnostic view.
-        if (!matchesActive && !matchesKnown && !hasUnidenFrameHeader && !isAsciiCsv) {
+        if (!matchesActive && !matchesKnown && !hasUnidenFrameHeader && !isAsciiCsv && !isAlertClear) {
             if (!isKnownSecondaryChar || BlePacketLogger.isVerboseRawBleDebugEnabled()) {
                 BlePacketLogger.logPacket(
                     direction = BlePacketDirection.RX_NOTIFY,
@@ -1819,10 +1945,11 @@ class UnidenR8BleManager(
             }
             return
         }
-        if (!matchesActive && !isKnownSecondaryChar && (matchesKnown || hasUnidenFrameHeader || isAsciiCsv)) {
+        if (!matchesActive && !isKnownSecondaryChar && (matchesKnown || hasUnidenFrameHeader || isAsciiCsv || isAlertClear)) {
             notifyCharacteristic = characteristic
             val reason = when {
                 UnidenPacketParser.isR8wAlertsCharacteristic(characteristic.uuid) -> "R8w 6EB675AB"
+                isAlertClear -> "R8w Alert Clear"
                 isAsciiCsv -> "ASCII CSV frame"
                 else -> "0xAA55 frame"
             }
@@ -1840,6 +1967,45 @@ class UnidenR8BleManager(
         // Delegate frame checksum validation, model capability normalization (R4/R8/R9),
         // detector internal GPS speed/altitude extraction, raw hex logging, and bogey emission to UnidenAdapter.
         unidenAdapter.onBleNotification(characteristic.uuid, value)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestMtuWithSafetyFallback(g: BluetoothGatt) {
+        if (mtuRequested) {
+            maybeMarkGattReady(g)
+            return
+        }
+        mtuRequested = true
+        val requested = runCatching { g.requestMtu(247) }.getOrDefault(false)
+        if (!requested) {
+            mtuCompleted = true
+            maybeMarkGattReady(g)
+            return
+        }
+        mtuTimeoutJob?.cancel()
+        mtuTimeoutJob = scope.launch {
+            delay(MTU_SAFETY_TIMEOUT_MS)
+            if (gatt === g && !mtuCompleted) {
+                mtuCompleted = true
+                RadarAppState.appendLog("R8 BLE", "ATT MTU callback timed out — marking GATT ready")
+                maybeMarkGattReady(g)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun maybeMarkGattReady(g: BluetoothGatt) {
+        if (gatt !== g) return
+        if (!cccdCompleted || !mtuCompleted || isGattReady) return
+        isGattReady = true
+        val pendingCount = synchronized(pendingTxQueue) { pendingTxQueue.size }
+        RadarAppState.appendLog(
+            "R8 BLE",
+            "GATT handshake ready (CCCD + MTU complete; flushing $pendingCount queued TX)"
+        )
+        if (pendingCount > 0) {
+            drainNextTxCommand(g)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1874,10 +2040,8 @@ class UnidenR8BleManager(
                 }
             }
             if (queueDrained || next == null) {
-                if (!mtuRequested) {
-                    mtuRequested = true
-                    runCatching { g.requestMtu(247) }
-                }
+                cccdCompleted = true
+                requestMtuWithSafetyFallback(g)
                 return
             }
             val initiated = enableNotify(g, next)

@@ -206,6 +206,27 @@ class RadarForegroundService : Service() {
             }
             return sig
         }
+
+        internal fun isStandaloneLockoutSuppressedByBleState(
+            connState: UnidenConnectionState,
+            sessionMode: com.example.state.DetectorSessionMode,
+            wasDetectorConnectedThisSession: Boolean,
+            adapterState: com.example.uniden.DetectorAdapterState,
+            preferredR8Address: String,
+            lastPairedBleUuid: String,
+            pairedDevices: List<com.example.state.PairedBtDevice>
+        ): Boolean {
+            return connState is UnidenConnectionState.Connected ||
+                connState is UnidenConnectionState.Connecting ||
+                connState is UnidenConnectionState.Scanning ||
+                connState is UnidenConnectionState.Error ||
+                sessionMode != com.example.state.DetectorSessionMode.STANDALONE_GPS ||
+                wasDetectorConnectedThisSession ||
+                adapterState != com.example.uniden.DetectorAdapterState.DISCONNECTED ||
+                preferredR8Address.isNotBlank() ||
+                lastPairedBleUuid.isNotBlank() ||
+                pairedDevices.any { it.likelyUnidenR8 }
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -272,6 +293,7 @@ class RadarForegroundService : Service() {
     @Volatile private var cachedClusters: List<HeatMapCluster> = emptyList()
     @Volatile private var cachedGpsLossZones: List<GpsLossZone> = emptyList()
     @Volatile private var cachedTrafficCameras: List<TrafficCamera> = emptyList()
+    @Volatile private var lastUnfilteredSabreAlerts: List<RoadAlert> = emptyList()
     private var currentTripSessionId: String = UUID.randomUUID().toString()
     private var lastHotspotAnnouncedId: String? = null
     private var lastHotspotAnnouncedAtMs: Long = 0L
@@ -598,8 +620,31 @@ class RadarForegroundService : Service() {
                     lastPersistedGpsLng = settings.lastValidGpsLng
                 }
                 pollingCoordinator.onSettingsChanged(settings.enabledPoiCategories)
-                if (settings.autoLockoutsEnabled != prev.autoLockoutsEnabled) {
+                if (settings.autoLockoutsEnabled != prev.autoLockoutsEnabled ||
+                    settings.preferredR8Address != prev.preferredR8Address ||
+                    settings.lastPairedBleUuid != prev.lastPairedBleUuid
+                ) {
                     evaluateAndPublishStandaloneLockoutCue()
+                }
+                if (settings.wazeAlertFilters != prev.wazeAlertFilters) {
+                    val loc = RadarAppState.currentLocation.value
+                    if (loc != null) {
+                        applyAheadFilterAndCheckAlerts(loc, lastUnfilteredSabreAlerts)
+                    } else {
+                        val filteredRaw = RadarAppState.rawSabreAlerts.value.filter {
+                            settings.wazeAlertFilters.matches(it)
+                        }
+                        val filteredAhead = RadarAppState.filteredSabreAlerts.value.filter {
+                            settings.wazeAlertFilters.matches(it)
+                        }
+                        RadarAppState.updateSabreAlerts(
+                            raw = filteredRaw,
+                            filtered = filteredAhead,
+                            mode = RadarAppState.filterMode.value
+                        )
+                    }
+                    refreshEnforcementRiskState()
+                    refreshThreatSegmentsIfNeeded()
                 }
                 if (settings.riskScoreEnabled != prev.riskScoreEnabled) {
                     refreshEnforcementRiskState()
@@ -1896,8 +1941,10 @@ class RadarForegroundService : Service() {
             forcePluginProbe = forcePluginRefresh
         )
         RadarAppState.updateSabreStatus(status, sabreClient.detectInstalledPlugin())
+        lastUnfilteredSabreAlerts = rawAlerts
+        val categoryFilteredAlerts = rawAlerts.filter { settings.wazeAlertFilters.matches(it) }
         val directionallyFilteredAlerts = AheadFilter.filterAlertsByDirection(
-            alerts = rawAlerts,
+            alerts = categoryFilteredAlerts,
             routePoints = RadarAppState.routePoints.value,
             vehicleBearingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null
         )
@@ -1971,8 +2018,9 @@ class RadarForegroundService : Service() {
             modeCorridor.alertThresholdMiles
         }
 
+        val categoryEnabledAlerts = rawAlerts.filter { settings.wazeAlertFilters.matches(it) }
         val activeRawAlerts = AheadFilter.filterAlertsByDirection(
-            alerts = AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(rawAlerts, cachedAutoMuteZones),
+            alerts = AutoMuteIntelligenceEngine.filterUnmutedSabreAlerts(categoryEnabledAlerts, cachedAutoMuteZones),
             routePoints = routePts,
             vehicleBearingDeg = bearingDeg
         )
@@ -2357,13 +2405,27 @@ class RadarForegroundService : Service() {
     private fun evaluateAndPublishStandaloneLockoutCue(
         location: Location? = RadarAppState.currentLocation.value
     ) {
-        val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected &&
-            RadarAppState.detectorAdapterState.value != com.example.uniden.DetectorAdapterState.DISCONNECTED
+        val connState = RadarAppState.unidenConnectionState.value
+        val sessionMode = RadarAppState.detectorSessionMode.value
+        val settings = RadarAppState.settings.value
+        // Suppress standalone lockout footer banner completely whenever a BLE detector is paired
+        // or active (including transient BLE reconnects / scanning / error grace windows). Show ONLY
+        // during true STANDALONE_GPS sessions with no paired BLE detector.
+        val hasPairedOrActiveBleDetector = isStandaloneLockoutSuppressedByBleState(
+            connState = connState,
+            sessionMode = sessionMode,
+            wasDetectorConnectedThisSession = RadarAppState.wasDetectorConnectedThisSession.value,
+            adapterState = RadarAppState.detectorAdapterState.value,
+            preferredR8Address = settings.preferredR8Address,
+            lastPairedBleUuid = settings.lastPairedBleUuid,
+            pairedDevices = RadarAppState.pairedDevices.value
+        )
+
         val cue = LockoutEngine.evaluateStandaloneGpsLockoutCue(
             location = location,
             vehicleHeadingDeg = location?.takeIf { it.hasBearing() }?.bearing?.toDouble(),
-            settings = RadarAppState.settings.value,
-            isBleDetectorConnected = r8Connected,
+            settings = settings,
+            isBleDetectorConnected = hasPairedOrActiveBleDetector,
             autoMuteZones = cachedAutoMuteZones,
             lockoutRules = cachedLockoutRules
         )

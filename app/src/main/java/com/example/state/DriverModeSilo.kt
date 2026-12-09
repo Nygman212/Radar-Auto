@@ -738,6 +738,13 @@ object DriverModeSilo {
         json.put("cityPreGateLookaheadMiles", settings.clampedCityPreGateLookaheadMiles.toDouble())
         json.put("highwayCompoundTurnGapMiles", settings.clampedHighwayCompoundTurnGapMiles.toDouble())
         json.put("cityCompoundTurnGapMiles", settings.clampedCityCompoundTurnGapMiles.toDouble())
+        json.put("wazeFilterPolice", settings.wazeAlertFilters.policeEnabled)
+        json.put("wazeFilterAccidents", settings.wazeAlertFilters.accidentsEnabled)
+        json.put("wazeFilterRoadClosures", settings.wazeAlertFilters.roadClosuresEnabled)
+        json.put("wazeFilterRoadHazards", settings.wazeAlertFilters.roadHazardsEnabled)
+        json.put("wazeFilterShoulderCar", settings.wazeAlertFilters.shoulderCarEnabled)
+        json.put("wazeFilterWeatherHazards", settings.wazeAlertFilters.weatherHazardsEnabled)
+        json.put("wazeFilterTrafficJams", settings.wazeAlertFilters.trafficJamsEnabled)
         return json.toString()
     }
 
@@ -936,6 +943,15 @@ object DriverModeSilo {
                         "cityCompoundTurnGapMiles",
                         fallback.clampedCityCompoundTurnGapMiles.toDouble()
                     ).toFloat()
+                ),
+                wazeAlertFilters = WazeAlertFilterConfig(
+                    policeEnabled = json.optBoolean("wazeFilterPolice", fallback.wazeAlertFilters.policeEnabled),
+                    accidentsEnabled = json.optBoolean("wazeFilterAccidents", fallback.wazeAlertFilters.accidentsEnabled),
+                    roadClosuresEnabled = json.optBoolean("wazeFilterRoadClosures", fallback.wazeAlertFilters.roadClosuresEnabled),
+                    roadHazardsEnabled = json.optBoolean("wazeFilterRoadHazards", fallback.wazeAlertFilters.roadHazardsEnabled),
+                    shoulderCarEnabled = json.optBoolean("wazeFilterShoulderCar", fallback.wazeAlertFilters.shoulderCarEnabled),
+                    weatherHazardsEnabled = json.optBoolean("wazeFilterWeatherHazards", fallback.wazeAlertFilters.weatherHazardsEnabled),
+                    trafficJamsEnabled = json.optBoolean("wazeFilterTrafficJams", fallback.wazeAlertFilters.trafficJamsEnabled)
                 )
             )
         } catch (_: Exception) {

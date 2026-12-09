@@ -340,9 +340,13 @@ object CascadingTurnPreviewEvaluator {
     ): String {
         val cleanExit = exitNumber?.trim()?.takeIf { it.isNotBlank() }
         val cleanRoadCandidate = AddressDisplayFormatter.stripTrailingDestinationClause(roadName.trim())
-        val cleanInstructionCandidate = AddressDisplayFormatter.stripTrailingDestinationClause(instruction.trim())
+        val cleanInstructionCandidate = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            AddressDisplayFormatter.stripTrailingDestinationClause(instruction.trim())
+        )
         val rawRoad = cleanRoadCandidate.ifBlank { cleanInstructionCandidate }
-        val normalizedRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
+        val normalizedRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            AddressDisplayFormatter.normalizeTriStateRoadName(rawRoad)
+        )
         val cleanRoad = TurnManeuverHudView.deduplicateRoadDisplay(normalizedRoad)
         return when {
             cleanRoad.isNotBlank() -> cleanRoad
@@ -957,7 +961,9 @@ class SecondaryTurnPreviewHudView(context: Context) : LinearLayout(context) {
             }
         }
 
-        val normalizedRoadOrExit = AddressDisplayFormatter.normalizeTriStateRoadName(state.roadOrExitText)
+        val normalizedRoadOrExit = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+            AddressDisplayFormatter.normalizeTriStateRoadName(state.roadOrExitText)
+        ).ifBlank { AddressDisplayFormatter.stripDanglingManeuverPreposition(state.roadOrExitText) }
             .ifBlank { state.roadOrExitText }
         if (roadView.text != normalizedRoadOrExit) {
             roadView.text = normalizedRoadOrExit

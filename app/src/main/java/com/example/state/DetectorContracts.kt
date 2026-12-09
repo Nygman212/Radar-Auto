@@ -6,7 +6,7 @@ import kotlin.math.roundToInt
 
 const val X_BAND_MIN_MHZ: Int = 10_450
 const val X_BAND_MAX_MHZ: Int = 10_600
-const val K_BAND_MIN_MHZ: Int = 23_950
+const val K_BAND_MIN_MHZ: Int = 23_800
 const val K_BAND_MAX_MHZ: Int = 24_350
 const val KA_BAND_MIN_MHZ: Int = 33_350
 const val KA_BAND_MAX_MHZ: Int = 36_100
@@ -15,7 +15,7 @@ const val KA_BAND_MAX_MHZ: Int = 36_100
  * Validates whether an integer RF frequency in MHz falls inside the real police radar window
  * for [band]:
  * - X: 10,450..10,600 MHz
- * - K / MRCD / Gatso: 23,950..24,350 MHz
+ * - K / MRCD / Gatso: 23,800..24,350 MHz (supports valid sub-24 GHz K-band such as 23.936 GHz)
  * - Ka: 33,350..36,100 MHz
  * - POP: K or Ka police radar windows
  * - Laser / UNKNOWN: no valid numeric RF frequency

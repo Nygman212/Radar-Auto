@@ -142,10 +142,10 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         badgeText = "Setup",
         testTag = "about_help_card_setup",
         bullets = listOf(
-            "API Keys (.env / BYOK)" to "Configure TOMTOM_API_KEY in .env (or AI Studio Secrets) for TomTom maps, live Orbis traffic, speed limits, and POIs, and place your google-services.json in app/ for Firebase/Gemini AI threat summaries.",
+            "In-App API Keys (Settings)" to "Open the collapsible Settings → API Keys & Integrations card on any zero-key build to add and verify your own Google Gemini and TomTom keys (plus up to 3 custom keys), encrypted via Android Keystore and masked to the last 6 characters.",
+            "Optional .env Source Keys" to "For self-compiled source builds, set TOMTOM_API_KEY and GEMINI_API_KEY in .env for maps, live Orbis traffic, routing, speed limits, and direct Gemini REST Co-Pilot briefings; any key saved in Settings takes precedence.",
             "Required Permissions" to "Grant Fine Location, Bluetooth Scan/Connect, Notification, and Microphone permissions so foreground telemetry, detector auto-reconnect, and hands-free voice commands work reliably.",
-            "Unrestricted Battery" to "Set Android Settings > Apps > Battery to Unrestricted for RadarHUD and WzSabre to prevent background sleep during long drives.",
-            "Optional WzSabre Companion" to "Install WzSabre (app.sabre.wzsabre) to stream ahead-on-my-road police, speed trap, camera, and road hazard alerts over local broadcast IPC with automatic corridor dismissal."
+            "Unrestricted Battery & Optional WzSabre" to "Set Android Settings > Apps > Battery to Unrestricted for RadarHUD and optional WzSabre (app.sabre.wzsabre) for reliable corridor alerts and background IPC."
         )
     ),
     HelpGuideTopic(
@@ -156,10 +156,10 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         badgeText = "Driving",
         testTag = "about_help_card_cockpit",
         bullets = listOf(
-            "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies, and SESSION counters (Ka/K/LSR/X/MRCD/W). Tap the Enforcement Risk circle for quick 2-way mute/unmute, or watch explicit MUTED radar badges.",
-            "Android Auto NEXT/THEN & Map Controls" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, tap empty map space on Android Auto to wake hidden action controls, and rely on in-garage CarHardware wheel-speed fallback when GPS drops.",
-            "Startup Chips & Entrance Pins" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, and customize Favorite Entrance Pins via Pin Here or manual Lat/Lon coordinates for exact garage or highway ramp arrivals.",
-            "Route Comparison & Saved Trips" to "Search destinations on the Map tab, compare traffic delay pills, push guidance to Android Auto, and export completed Cockpit Saved Trips to CSV or JSON."
+            "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), and compact SESSION badges (Ka, K, L, X, M, W). Tap the Enforcement Risk circle for 2-way mute/unmute, or watch explicit MUTED status badges.",
+            "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, live-GPS off-route recalculation with stationary (< 3 mph) reroute lockouts, and CarHardware wheel-speed fallback when GPS drops.",
+            "Startup Chips & Entrance Pins" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, and customize Favorite Entrance Pins via Pin Here or manual Lat/Lon coordinates for exact garage or ramp arrivals.",
+            "Saved Trips & History Filter" to "Cockpit Saved Trips retain a 30-trip FIFO history with up to 5 pinned trips protected from eviction and Clear All, auto-saving qualifying drives (> 0.30 mi, >= 3 min, >= 3 mph) for CSV/JSON export."
         )
     ),
     HelpGuideTopic(
@@ -171,9 +171,9 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_garage",
         bullets = listOf(
             "Garage vs. Guest Profiles" to "Permanent Garage profiles stay pinned in custom order, while unrecognized rentals appear in Guest and auto-prune after 45 days without connection. Back up or restore all profiles via SAF JSON export/import.",
-            "Pinned Preview & Collapsible Editor" to "Customize 10 vehicle bodies with a pinned live car preview and multi-open editor sections (Color & Finish, Stripes, Vehicle Model, Roof/Trim, Reactive Effects, Map Scale & Storage). Setting Alert Perimeter Halo to Off suppresses alert flashes across all themes.",
-            "Custom .zip Themes & Pit Wall" to "Import shareable .zip Custom Theme Packs in both Standard and Enthusiast modes with live preview chips and independent Theme Car Avatar, Audio Cues, and Voice Prompts toggles—or switch to the Enthusiast-only Pit Wall motorsport suite.",
-            "BLE Detectors & Full-Trip Cluster" to "Pair Uniden R4/R4w, R8/R8w, or R9/R9w detectors in Devices, inspect or export/clear the 5 MB BLE hex console (.txt), check WzSabre status, and project Continuous 1 Hz Full-Trip guidance to your instrument cluster."
+            "Pinned Preview & Standardized Editor" to "Customize 10 vehicle bodies using the standardized editor order: Vehicle Model, Color & Finish (clean model-specific paint names across factory and generic models), Stripes (including Motorcycle), Roof/Trim & Cabin, Reactive Effects, and Map Scale & Storage.",
+            "Custom .zip Themes & Pit Wall Preview" to "Import shareable .zip Custom Theme Packs in both Standard and Enthusiast modes, or switch to the Enthusiast Pit Wall suite with 3 ephemeral preview chips (Daytime DRL / Night Headlights, Preview Wet Track, Test Alert Flash) that reset on exit.",
+            "BLE Detectors & Full-Trip Cluster" to "Pair Uniden R4/R4w, R8/R8w, or R9/R9w detectors in Devices, inspect or export/clear the 5 MB disk-backed BLE hex log (.txt), check WzSabre status, and project 1 Hz Full-Trip guidance to your instrument cluster."
         )
     ),
     HelpGuideTopic(
@@ -211,10 +211,10 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         badgeText = "AI",
         testTag = "about_help_card_copilot",
         bullets = listOf(
-            "Live Drive Threat Briefs" to "Generate concise situational summaries combining active radar hits, upcoming road alerts, enforcement risk, and route traffic.",
-            "Interactive Radar & Band Q&A" to "Ask natural-language questions about Ka 34.7/35.5 GHz, MRCD, K-band false filtering, corridor sizing, or detector behavior.",
+            "Live Drive Threat Briefs" to "Generate concise situational summaries combining active radar hits, active mute context, upcoming road alerts, enforcement risk, and route traffic via the direct Gemini REST API.",
+            "Interactive Radar & Band Q&A" to "Ask natural-language questions about Ka 34.7/35.5 GHz, MRCD, K-band false filtering, corridor sizing, or detector behavior using your key from Settings or .env.",
             "Automated Encounter Tagging" to "Classify recent radar encounters into likely enforcement vs. stationary false patterns to keep your history organized.",
-            "Hands-Free Voice Briefings" to "Trigger spoken threat summaries or Co-Pilot answers with audio ducking so your eyes stay on the road."
+            "Hands-Free Voice Briefings" to "Trigger spoken threat summaries or Co-Pilot answers with audio ducking and themed voice cues so your eyes stay on the road."
         )
     ),
     HelpGuideTopic(
@@ -226,9 +226,9 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_settings",
         bullets = listOf(
             "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
+            "X-Band Threshold & Waze Alert Filters" to "Tune the per-profile X-Band Alert Threshold slider (2–8 bars, default 4; never affects Ka, Laser, or MRCD) and customize Waze Alert Filters across 7 categories in both Standard and Enthusiast modes (Stopped Car on Shoulder defaults to OFF).",
             "HUD Scaling & BSM / Speed Margins" to "Adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), manufacturer-aware K-band BSM suppression (24.125/24.150 GHz police safeguards), X/K and Ka auto-mute delays, and speed-limit voice margins.",
-            "Solar + Rain Headlights & Auto-Zoom" to "Use System/Day/Night themes, solar sunrise/sunset plus rain-activated avatar headlights, speed-based map auto-zoom, and 7-day Satellite-cased breadcrumbs (20 MB FIFO cap with on-demand clear).",
-            "21-Day Tile Cache, Mute Zones & Safety" to "Monitor API/data savings in the 21-day TomTom tile cache, export 24h GPX 1.1 / GeoJSON trips, manage GPS-loss mute zones, and confirm >5 mph passenger mode before editing setup in motion."
+            "Solar + Rain Headlights, Cache & Exports" to "Use System/Day/Night themes, solar/rain avatar headlights, 7-day breadcrumbs (20 MB FIFO), 21-day TomTom tile caching, 24h GPX 1.1 / GeoJSON exports with current-road attribution, and >5 mph passenger confirmation locks."
         )
     )
 )

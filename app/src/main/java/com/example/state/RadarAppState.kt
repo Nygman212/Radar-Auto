@@ -538,6 +538,9 @@ object RadarAppState {
     private val _deadReckoningState = MutableStateFlow(DeadReckoningState())
     val deadReckoningState: StateFlow<DeadReckoningState> = _deadReckoningState.asStateFlow()
 
+    private val _passedPolylineIndex = MutableStateFlow(0)
+    val passedPolylineIndex: StateFlow<Int> = _passedPolylineIndex.asStateFlow()
+
     private val _deadReckoningPreviewPath = MutableStateFlow<List<LatLngPoint>>(emptyList())
     val deadReckoningPreviewPath: StateFlow<List<LatLngPoint>> = _deadReckoningPreviewPath.asStateFlow()
 
@@ -1470,29 +1473,20 @@ object RadarAppState {
     }
 
     /**
+     * Atomically clears ALL internal mute flags (`isInstantMuteActive`, `manualMute`,
+     * `autoMuteHold`, per-alert tap mutes, manual suppression reason, `r8Muted`,
+     * `unifiedHudMuted`) and dispatches BLE [DetectorCommand.Unmute] with a hardware
+     * telemetry unmute grace window.
+     */
+    fun unmuteAllAndSyncHardware(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback =
+        RadarAdapterCoordinator.unmuteAllAndSyncHardware(nowMs)
+
+    /**
      * Immediately clears active timed instant mute, manual mute latch, per-alert mute windows,
      * and dispatches BLE [DetectorCommand.Unmute] if a remote-mute capable detector is muted.
      */
     fun unmuteFromQuickHook(nowMs: Long = System.currentTimeMillis()) {
-        val hadInstant = _instantMuteUntilMs.getAndUpdate { null } != null
-        if (hadInstant) {
-            _instantMuteUntilMsLiveData.setOrPost(null)
-        }
-        _manualMuteUntilMs.value = null
-        RadarAdapterCoordinator.clearManualMuteLatch()
-        if (_mutedAlertDeadlines.value.isNotEmpty()) {
-            _mutedAlertDeadlines.value = emptyMap()
-        }
-        val connState = _unidenConnectionState.value
-        val caps = _activeDetectorCapabilities.value
-        val wasMuted = _r8Muted.value || (connState is UnidenConnectionState.Connected && connState.isMuted)
-        if (wasMuted) {
-            updateR8MutedValue(false)
-            syncConnectedMuteFlag(false)
-            if (connState is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
-                dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
-            }
-        }
+        RadarAdapterCoordinator.unmuteAllAndSyncHardware(nowMs)
         appendLog("MUTE", "Alerts unmuted via hands-free hook")
     }
 
@@ -2298,6 +2292,11 @@ object RadarAppState {
 
     fun updateRoutePoints(points: List<LatLngPoint>) {
         _routePoints.value = points
+        _passedPolylineIndex.value = 0
+    }
+
+    fun updatePassedPolylineIndex(index: Int) {
+        _passedPolylineIndex.value = index.coerceAtLeast(0)
     }
 
     fun updateRouteAlternatives(alternatives: List<OpenRoutePlan>, selectedIndex: Int) {

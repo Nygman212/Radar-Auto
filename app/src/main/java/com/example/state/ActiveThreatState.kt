@@ -719,6 +719,7 @@ object ActiveThreatResolver {
                     s = s.removeSuffix(")").trim()
                 }
                 s = s.replace(Regex("\\s{2,}"), " ").trim(' ', '•', '|', '-', '–', '—', ':', ',', ';')
+                s = WazeAlertFilterConfig.normalizeWazeSubtypeDisplay(s)
                 val lower = s.lowercase(Locale.US)
                 when {
                     s.isEmpty() -> null
@@ -748,11 +749,19 @@ object ActiveThreatResolver {
             SabreAlertType.CAMERA -> "Traffic Camera"
             SabreAlertType.ACCIDENT -> "Crash"
             SabreAlertType.CONSTRUCTION -> "Construction"
-            SabreAlertType.WEATHER -> "Weather Hazard"
+            SabreAlertType.WEATHER -> {
+                val normalized = WazeAlertFilterConfig.normalizeWazeSubtypeDisplay(
+                    alert.rawSubtype.ifBlank { alert.description }
+                )
+                normalized.takeIf { it.isNotBlank() && !it.equals(alert.rawSubtype, ignoreCase = true) }
+                    ?: "Weather Hazard"
+            }
             SabreAlertType.HAZARD -> {
+                val normalizedSub = WazeAlertFilterConfig.normalizeWazeSubtypeDisplay(alert.rawSubtype)
                 val cleanDesc = sanitizeWazeAlertDescriptorSubtitle(alert.description)
                 val cleanLabel = sanitizeWazeAlertDescriptorSubtitle(alert.label)
                 when {
+                    normalizedSub.isNotBlank() && !normalizedSub.equals(alert.rawSubtype, ignoreCase = true) -> normalizedSub
                     cleanLabel.isNotBlank() && !cleanLabel.equals("Alert", ignoreCase = true) -> cleanLabel
                     cleanDesc.isNotBlank() -> cleanDesc
                     else -> "Road Hazard"

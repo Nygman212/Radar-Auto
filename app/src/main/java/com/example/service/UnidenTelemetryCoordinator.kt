@@ -188,6 +188,15 @@ class UnidenTelemetryCoordinator(
         return ""
     }
 
+    private fun formatBandAndFrequency(alert: UnidenAlert): String {
+        val freq = alert.formattedFrequency().trim()
+        return if (freq.isEmpty() || freq.equals(alert.band.displayName, ignoreCase = true)) {
+            alert.band.displayName
+        } else {
+            "${alert.band.displayName} $freq"
+        }
+    }
+
     fun handleAlert(
         alert: UnidenAlert?,
         cachedAutoMuteZones: List<AutoMuteZoneEntity>,
@@ -685,7 +694,7 @@ class UnidenTelemetryCoordinator(
         }
 
         val radarLoc = RadarAppState.currentLocation.value
-        val radarPinLabel = "${promotedAlert.band.displayName} ${promotedAlert.formattedFrequency()}".trim()
+        val radarPinLabel = formatBandAndFrequency(promotedAlert)
         if (suppression.matchedLockout == null) {
             RadarAppState.updateActiveTrip(
                 tripTracker.onRadarAlert(
@@ -708,7 +717,7 @@ class UnidenTelemetryCoordinator(
         } else {
             ""
         }
-        val title = "${promotedAlert.band.displayName} ${promotedAlert.formattedFrequency()}".trim() + dirSegment
+        val title = formatBandAndFrequency(promotedAlert) + dirSegment
         val subtitle = buildString {
             append("Signal $barsText")
             if (gunHint != null) append(" • $gunHint")
@@ -1046,7 +1055,7 @@ class UnidenTelemetryCoordinator(
         )
 
         val barsText = "${ghostAlert.signalBars}/${ghostAlert.maxBars}"
-        val title = "${ghostAlert.band.displayName} ${ghostAlert.formattedFrequency()} • ${ghostAlert.direction.displayName}"
+        val title = "${formatBandAndFrequency(ghostAlert)} • ${ghostAlert.direction.displayName}"
         val subtitle = buildString {
             append("IO Hold • Peak $barsText")
             if (gunHint != null) append(" • $gunHint")

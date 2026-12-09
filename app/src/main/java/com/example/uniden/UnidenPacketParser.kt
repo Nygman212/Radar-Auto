@@ -27,11 +27,18 @@ object UnidenPacketParser {
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     // Native Uniden R8w / R4w BLE GATT UUIDs (DA14531 / R8wLink profile)
+    // Service 18424398: settings / telemetry / alerts (2D86686A, 5A87B4EF, 15005991, 6EB675AB, 6C290D2E)
+    // Service 1842467C: command channel (2C86686A write-without-response 0x04, 5987B4EF notify 0x12)
     val R8W_SERVICE_UUID: UUID = UUID.fromString("18424398-7cbc-11e9-8f9e-2a86e4085a59")
     val R8W_ALERTS_CHAR_UUID: UUID = UUID.fromString("6eb675ab-8bd1-1b9a-7444-621e52ec6823")
     val R8W_POI_STATUS_CHAR_UUID: UUID = UUID.fromString("15005991-b131-3396-014c-664c9867b917")
     const val R8W_ALERTS_SHORT_UUID: String = "6eb675ab"
     const val R8W_POI_STATUS_SHORT_UUID: String = "15005991"
+    const val R8W_CMD_SERVICE_SHORT_UUID: String = "1842467c"
+    const val R8W_CMD_WRITE_SHORT_UUID: String = "2c86686a"
+    const val R8W_CMD_RESP_SHORT_UUID: String = "5987b4ef"
+    const val R8W_TELEMETRY_SHORT_UUID: String = "6c290d2e"
+    const val R8W_LEGACY_WRITE_SHORT_UUID: String = "2d86686a"
     const val R8W_SECONDARY_NON_ALERT_SHORT_UUID: String = "4d3f832c"
     const val R8W_RAW_STATUS_DUMP_SHORT_UUID: String = "c05217f8"
     const val R8W_SECONDARY_NON_ALERT_FRAME_BYTES: Int = 24
@@ -94,6 +101,31 @@ object UnidenPacketParser {
         return uuid == R8W_POI_STATUS_CHAR_UUID || matchesShortUuid(uuid, R8W_POI_STATUS_SHORT_UUID)
     }
 
+    fun isR8wCommandService(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_CMD_SERVICE_SHORT_UUID)
+    }
+
+    fun isR8wCommandWriteCharacteristic(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_CMD_WRITE_SHORT_UUID)
+    }
+
+    fun isR8wCommandRespCharacteristic(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_CMD_RESP_SHORT_UUID)
+    }
+
+    fun isR8wTelemetryCharacteristic(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_TELEMETRY_SHORT_UUID)
+    }
+
+    fun isR8wLegacyWriteCharacteristic(uuid: UUID?): Boolean {
+        if (uuid == null) return false
+        return matchesShortUuid(uuid, R8W_LEGACY_WRITE_SHORT_UUID)
+    }
+
     fun isR8wSecondaryNonAlertCharacteristic(uuid: UUID?): Boolean {
         if (uuid == null) return false
         return matchesShortUuid(uuid, R8W_SECONDARY_NON_ALERT_SHORT_UUID)
@@ -116,6 +148,7 @@ object UnidenPacketParser {
 
     fun isKnownUnidenServiceUuid(uuid: UUID): Boolean {
         return uuid == R8W_SERVICE_UUID ||
+            isR8wCommandService(uuid) ||
             uuid == R8W_ALERTS_CHAR_UUID ||
             uuid == R8W_POI_STATUS_CHAR_UUID ||
             uuid == UNIDEN_SERVICE_UUID ||
@@ -140,9 +173,12 @@ object UnidenPacketParser {
             )) != 0
     }
 
-    fun preferredWriteType(properties: Int): Int {
+    fun preferredWriteType(properties: Int, characteristicUuid: UUID? = null): Int {
         val supportsDefault = (properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
         val supportsNoResponse = (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        if (isR8wCommandWriteCharacteristic(characteristicUuid) && supportsNoResponse) {
+            return BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
         return when {
             supportsDefault -> BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             supportsNoResponse -> BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
@@ -152,7 +188,8 @@ object UnidenPacketParser {
 
     /**
      * Resolves command (write) and telemetry (notify) characteristics in strict priority order:
-     * 1) Native Uniden R8w (`6EB675AB` alerts / `15005991` POI)
+     * 1) Native Uniden R8w (`2C86686A` in command service `1842467C` for outbound commands, falling
+     *    back to `2D86686A` / `18424398` only when `1842467C` is absent; `6EB675AB` for alerts)
      * 2) Uniden B611 / B612
      * 3) Nordic UART 6E400002 (RX Write) / 6E400003 (TX Notify)
      * 4) Transparent UART / vendor custom service writable + notifiable characteristics
@@ -160,14 +197,38 @@ object UnidenPacketParser {
     fun selectGattPair(descriptors: List<GattCharacteristicDescriptor>): ResolvedGattPair {
         val r8wAlerts = descriptors.firstOrNull { isR8wAlertsCharacteristic(it.characteristicUuid) }
         if (r8wAlerts != null) {
-            val r8wCmd = descriptors.firstOrNull { d ->
-                d.serviceUuid == r8wAlerts.serviceUuid &&
-                    d.characteristicUuid != r8wAlerts.characteristicUuid &&
-                    !isR8wPoiStatusCharacteristic(d.characteristicUuid) &&
+            val r8wCmd2c86InCmdSvc = descriptors.firstOrNull { d ->
+                isR8wCommandService(d.serviceUuid) &&
+                    isR8wCommandWriteCharacteristic(d.characteristicUuid) &&
                     isWritableProperty(d.properties)
-            } ?: r8wAlerts.takeIf { isWritableProperty(it.properties) }
-                ?: descriptors.firstOrNull { d ->
-                    d.serviceUuid == r8wAlerts.serviceUuid && isWritableProperty(d.properties)
+            }
+            val r8wCmd2c86AnySvc = descriptors.firstOrNull { d ->
+                isR8wCommandWriteCharacteristic(d.characteristicUuid) &&
+                    isWritableProperty(d.properties)
+            }
+            val r8wCmdSvcAnyWritable = descriptors.firstOrNull { d ->
+                isR8wCommandService(d.serviceUuid) &&
+                    isWritableProperty(d.properties)
+            }
+            val hasCommandService = descriptors.any { isR8wCommandService(it.serviceUuid) }
+            val r8wCmd = r8wCmd2c86InCmdSvc
+                ?: r8wCmd2c86AnySvc
+                ?: r8wCmdSvcAnyWritable
+                ?: if (!hasCommandService) {
+                    descriptors.firstOrNull { d ->
+                        isR8wLegacyWriteCharacteristic(d.characteristicUuid) &&
+                            isWritableProperty(d.properties)
+                    } ?: descriptors.firstOrNull { d ->
+                        d.serviceUuid == r8wAlerts.serviceUuid &&
+                            d.characteristicUuid != r8wAlerts.characteristicUuid &&
+                            !isR8wPoiStatusCharacteristic(d.characteristicUuid) &&
+                            isWritableProperty(d.properties)
+                    } ?: r8wAlerts.takeIf { isWritableProperty(it.properties) }
+                        ?: descriptors.firstOrNull { d ->
+                            d.serviceUuid == r8wAlerts.serviceUuid && isWritableProperty(d.properties)
+                        }
+                } else {
+                    null
                 }
             return ResolvedGattPair(
                 command = r8wCmd,
@@ -442,9 +503,18 @@ object UnidenPacketParser {
             if (expectedCs != xorCs && expectedCs != sumCs) return false
         }
 
+        if (isR8wAlertClearFrame(raw)) {
+            return true
+        }
+
         if (looksLikeAsciiCsvFrame(raw)) {
             val cleanText = if (starIdx > 0) text.substring(0, starIdx) else text
-            val tokens = cleanText.split(',').map { it.trim() }
+            val primarySlot = if (cleanText.contains('&')) {
+                cleanText.split('&').map { it.trim() }.firstOrNull { it.isNotEmpty() && it != "0" } ?: cleanText
+            } else {
+                cleanText
+            }
+            val tokens = primarySlot.split(',').map { it.trim() }
             if (tokens.size < 3) return false
             val firstInt = tokens.firstOrNull()?.toIntOrNull()
             val hasKnownPrefix = tokens.firstOrNull()?.uppercase(Locale.US) in setOf("GPS", "STS", "STATUS", "POI", "SPD")
@@ -453,6 +523,22 @@ object UnidenPacketParser {
         }
 
         return parseSpeedAndLimitTelemetry(raw) != null
+    }
+
+    /**
+     * Recognizes the Uniden R8w `6EB675AB` Alert Clear payload (`0&0&0&0`, 7 bytes representing
+     * four empty bogey slots) so active radar banners clear cleanly without malformed-frame drops.
+     */
+    fun isR8wAlertClearFrame(raw: ByteArray): Boolean {
+        if (raw.size < 3) return false
+        val text = String(raw, StandardCharsets.US_ASCII)
+            .replace("\u0000", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+        if (text.isEmpty() || !text.contains('&')) return false
+        val slots = text.split('&').map { it.trim() }
+        return slots.size >= 2 && slots.all { it == "0" }
     }
 
     /**
@@ -478,11 +564,23 @@ object UnidenPacketParser {
     /**
      * Parses a BLE notification packet from the Uniden R8/R8w.
      * Supports:
+     * - Native Uniden R8w Alert Clear (`0&0&0&0`)
      * - Native Uniden R8w ASCII CSV frames (`1,00,KA,1,28,34.725,...`)
      * - Legacy binary framed packets (`0xAA 0x55 ...`) and compact 6+ byte payloads
      */
     fun parseAlertPacket(raw: ByteArray): ParsedR8Packet {
         if (raw.isEmpty()) return ParsedR8Packet.Heartbeat(isMuted = false)
+
+        if (isR8wAlertClearFrame(raw)) {
+            val text = String(raw, StandardCharsets.US_ASCII)
+                .replace("\u0000", "")
+                .trim()
+            return ParsedR8Packet.Heartbeat(
+                isMuted = false,
+                rawSummary = "Alert Clear ($text)",
+                isAlertClear = true
+            )
+        }
 
         if (looksLikeAsciiCsvFrame(raw)) {
             return parseAsciiCsvAlertPacket(raw)
@@ -552,7 +650,9 @@ object UnidenPacketParser {
     /**
      * Parses Uniden R8w / R4w ASCII CSV alert frames observed on characteristic `6EB675AB`:
      * Example live frames:
-     * - `1,00,KA,1,28,34.725,...` (active=1, mute/flags=00, band=KA, dir/arrow=1, strength=28, freq=34.725...)
+     * - `1,00,K,1,90,24.1840,...` (field 1=active, field 2=flags/mute, field 3=band,
+     *   field 4=bar count 1..8, field 5=raw signal strength, field 6=freq GHz, field 7=direction/extra)
+     * - `0&0&0&0` (four empty bogey slots -> Alert Clear)
      * - `0,00,00,0,00,...` (idle / clear heartbeat)
      */
     internal fun parseAsciiCsvAlertPacket(raw: ByteArray): ParsedR8Packet {
@@ -560,7 +660,22 @@ object UnidenPacketParser {
             .replace("\u0000", "")
             .trim()
         val starIdx = rawText.lastIndexOf('*')
-        val text = if (starIdx > 0) rawText.substring(0, starIdx).trim() else rawText
+        val unstarred = if (starIdx > 0) rawText.substring(0, starIdx).trim() else rawText
+        val text = if (unstarred.contains('&')) {
+            val slots = unstarred.split('&').map { it.trim() }
+            if (slots.all { it == "0" || it.isEmpty() }) {
+                return ParsedR8Packet.Heartbeat(
+                    isMuted = false,
+                    rawSummary = "Alert Clear ($unstarred)",
+                    isAlertClear = true
+                )
+            }
+            slots.firstOrNull { it.contains(',') && !it.startsWith("0,") }
+                ?: slots.firstOrNull { it.contains(',') }
+                ?: unstarred
+        } else {
+            unstarred
+        }
         val tokens = text.split(',').map { it.trim() }
         if (tokens.size < 3) {
             return ParsedR8Packet.Heartbeat(isMuted = false, rawSummary = text)
@@ -586,7 +701,23 @@ object UnidenPacketParser {
             return ParsedR8Packet.Heartbeat(isMuted = hasMuteFlag, rawSummary = text)
         }
 
-        // Scan tokens after band for frequency, explicit direction letter, and signal strength
+        val nonEmptyTokenCount = tokens.count { it.isNotEmpty() }
+        val isStandardR8wLayout = bandIdx == 2 && (activeToken == 1)
+        val minRequiredNonEmpty = when {
+            !isStandardR8wLayout -> 3
+            parsedBand == RadarBand.LASER -> 4
+            else -> 6
+        }
+        if (nonEmptyTokenCount < minRequiredNonEmpty) {
+            // Reject truncated pre-MTU fragments that lack complete band/bar/frequency fields
+            // so field 5 (raw strength like 90) can never be misread as S8/8.
+            return ParsedR8Packet.Heartbeat(
+                isMuted = hasMuteFlag,
+                rawSummary = "Truncated R8w CSV (${raw.size}B): $text"
+            )
+        }
+
+        // Scan tokens after band for frequency and explicit direction letter
         var freqGhz: Double? = null
         var freqTokenIdx = -1
         if (parsedBand != RadarBand.UNKNOWN && parsedBand != RadarBand.LASER) {
@@ -612,42 +743,66 @@ object UnidenPacketParser {
             }
         }
 
-        // Collect remaining numeric tokens after bandIdx (excluding frequency & explicit direction)
-        val numericAfterBand = mutableListOf<Pair<Int, Int>>()
-        for (i in (bandIdx + 1) until tokens.size) {
-            if (i == freqTokenIdx || i == dirTokenIdx) continue
-            val n = tokens[i].toIntOrNull() ?: continue
-            numericAfterBand.add(i to n)
-        }
-
         var rawStrength: Int? = null
-        if (direction == null && numericAfterBand.size >= 2) {
-            val firstVal = numericAfterBand[0].second
-            val secondVal = numericAfterBand[1].second
-            // Standard R8w CSV layout: <band>,<dirCode:0..3>,<strength:0..100> (e.g., KA,1,28)
-            if (firstVal in 0..3) {
-                direction = when (firstVal) {
-                    1 -> RadarDirection.FRONT
-                    2 -> RadarDirection.SIDE
-                    3 -> RadarDirection.REAR
-                    else -> RadarDirection.FRONT
-                }
-                rawStrength = secondVal
-            } else {
-                rawStrength = firstVal
-                direction = when (secondVal) {
+        val bars: Int
+        if (isStandardR8wLayout) {
+            // Strict R8w 6EB675AB CSV layout:
+            // Field 1 [0]: active (1)
+            // Field 2 [1]: flags/mute (00)
+            // Field 3 [2]: band (K / KA / X / LA)
+            // Field 4 [3]: bar count (1..8) — NEVER read Field 5 (raw signal strength e.g. 90) as bars!
+            // Field 5 [4]: raw signal strength / quality (diagnostic only)
+            // Field 6 [5]: frequency GHz (e.g. 24.1840 or 23.9360)
+            // Field 7 [6]: optional arrow/direction (may be empty on 20B pre-MTU frames)
+            val field4Bars = tokens.getOrNull(3)?.toIntOrNull()
+            if (parsedBand != RadarBand.LASER && (field4Bars == null || field4Bars !in 1..8)) {
+                return ParsedR8Packet.Heartbeat(
+                    isMuted = hasMuteFlag,
+                    rawSummary = "Invalid/truncated bar field ($text)"
+                )
+            }
+            bars = if (parsedBand == RadarBand.LASER) 8 else field4Bars!!.coerceIn(1, 8)
+            rawStrength = tokens.getOrNull(4)?.toIntOrNull()
+            if (direction == null) {
+                val trailingDirCode = tokens.getOrNull(6)?.toIntOrNull()
+                direction = when (trailingDirCode) {
                     1 -> RadarDirection.FRONT
                     2 -> RadarDirection.SIDE
                     3 -> RadarDirection.REAR
                     else -> RadarDirection.FRONT
                 }
             }
-        } else if (numericAfterBand.isNotEmpty()) {
-            rawStrength = numericAfterBand.first().second
+        } else {
+            // Non-standard / legacy CSV layout fallback
+            val numericAfterBand = mutableListOf<Pair<Int, Int>>()
+            for (i in (bandIdx + 1) until tokens.size) {
+                if (i == freqTokenIdx || i == dirTokenIdx) continue
+                val n = tokens[i].toIntOrNull() ?: continue
+                numericAfterBand.add(i to n)
+            }
+            if (direction == null && numericAfterBand.size >= 2) {
+                val firstVal = numericAfterBand[0].second
+                val secondVal = numericAfterBand[1].second
+                if (firstVal in 1..8) {
+                    rawStrength = secondVal
+                    bars = if (parsedBand == RadarBand.LASER) 8 else firstVal.coerceIn(1, 8)
+                } else {
+                    rawStrength = firstVal
+                    direction = when (secondVal) {
+                        1 -> RadarDirection.FRONT
+                        2 -> RadarDirection.SIDE
+                        3 -> RadarDirection.REAR
+                        else -> RadarDirection.FRONT
+                    }
+                    bars = normalizeR8wSignalBars(rawStrength, parsedBand)
+                }
+            } else {
+                rawStrength = numericAfterBand.firstOrNull()?.second
+                bars = normalizeR8wSignalBars(rawStrength, parsedBand)
+            }
         }
 
         val resolvedDirection = direction ?: RadarDirection.FRONT
-        val bars = normalizeR8wSignalBars(rawStrength, parsedBand)
         val freqMhz = sanitizeFrequencyMhzForBand(parsedBand, Bogey.normalizeGhzToMhz(freqGhz))
         val validFreqGhz = freqMhz?.let { it / 1_000.0 }
 
@@ -786,8 +941,162 @@ object UnidenPacketParser {
 
         data class Heartbeat(
             val isMuted: Boolean,
-            val rawSummary: String? = null
+            val rawSummary: String? = null,
+            val isAlertClear: Boolean = false
         ) : ParsedR8Packet
+    }
+
+    /**
+     * Structured command response decoded from R8w notify characteristic `5987B4EF`
+     * (e.g., `RDrespACK` / `RDrespNAK`).
+     */
+    data class R8wCommandResponse(
+        val rawText: String,
+        val isAck: Boolean,
+        val isNak: Boolean,
+        val statusLabel: String
+    )
+
+    fun parseCommandResponse(raw: ByteArray): R8wCommandResponse {
+        val cleaned = String(raw, StandardCharsets.US_ASCII)
+            .replace("\u0000", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+        val upper = cleaned.uppercase(Locale.US)
+        val isNak = upper.contains("NAK") || upper.contains("ERR")
+        val isAck = !isNak && (upper.contains("ACK") || upper == "OK")
+        val statusLabel = when {
+            isAck -> "ACK"
+            isNak -> "NAK"
+            cleaned.isNotEmpty() -> cleaned
+            else -> "EMPTY"
+        }
+        return R8wCommandResponse(
+            rawText = cleaned.ifBlank { BlePacketLogger.formatHex(raw) },
+            isAck = isAck,
+            isNak = isNak,
+            statusLabel = statusLabel
+        )
+    }
+
+    /**
+     * Defensive telemetry heartbeat decoded from R8w characteristic `6C290D2E`
+     * (e.g., `12.7&0&SE,67,124,C&0&4&N&D` or `12.7&0&0,0,0,D&0&1&N&D`).
+     */
+    data class R8wTelemetryHeartbeat(
+        val batteryVolts: Double? = null,
+        val isMuted: Boolean = false,
+        val compass: String? = null,
+        val speedMph: Double? = null,
+        val altitudeFeet: Double? = null,
+        val altitudeMeters: Double? = null,
+        val modeCode: String? = null,
+        val modeLabel: String? = null,
+        val sensitivityMode: UnidenSensitivityMode? = null,
+        val rawText: String = ""
+    ) {
+        val summary: String
+            get() = buildList {
+                batteryVolts?.let { add(String.format(Locale.US, "%.1fV", it)) }
+                if (isMuted) add("MUTED")
+                compass?.let { add(it) }
+                speedMph?.let { add("${it.toInt()}mph") }
+                altitudeFeet?.let { add("${it.toInt()}ft") }
+                modeLabel?.let { add(it) }
+            }.joinToString(" • ").ifBlank { rawText.ifBlank { "Heartbeat" } }
+    }
+
+    /**
+     * Defensively parses R8w `6C290D2E` `&`-delimited ASCII telemetry heartbeats without crashing
+     * on variable field lengths.
+     */
+    fun parseR8wTelemetryHeartbeat(raw: ByteArray): R8wTelemetryHeartbeat? {
+        if (raw.isEmpty()) return null
+        val text = String(raw, StandardCharsets.US_ASCII)
+            .replace("\u0000", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+        if (text.isEmpty() || !text.contains('&')) return null
+        val parts = text.split('&').map { it.trim() }
+        if (parts.size < 2) return null
+
+        val batteryVolts = parts.getOrNull(0)?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 4.0..24.0 }
+        val muteRaw = parts.getOrNull(1)?.uppercase(Locale.US).orEmpty()
+        val isMuted = muteRaw == "1" || muteRaw == "M" || muteRaw == "MUTE" || muteRaw == "TRUE"
+
+        var compass: String? = null
+        var speedMph: Double? = null
+        var altitudeFeet: Double? = null
+        var altitudeMeters: Double? = null
+        var modeCode: String? = null
+        var modeLabel: String? = null
+        var sensitivityMode: UnidenSensitivityMode? = null
+
+        val navBlock = parts.getOrNull(2).orEmpty()
+        if (navBlock.isNotEmpty()) {
+            val sub = navBlock.split(',').map { it.trim() }
+            val rawCompass = sub.getOrNull(0)?.uppercase(Locale.US).orEmpty()
+            if (rawCompass in setOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")) {
+                compass = rawCompass
+            }
+            val rawSpeed = sub.getOrNull(1)?.toDoubleOrNull()
+            if (rawSpeed != null && rawSpeed.isFinite() && rawSpeed in 0.0..240.0) {
+                if (compass != null || rawSpeed > 0.0) {
+                    speedMph = rawSpeed
+                }
+            }
+            val rawAlt = sub.getOrNull(2)?.toDoubleOrNull()
+            if (rawAlt != null && rawAlt.isFinite() && rawAlt in -1_500.0..30_000.0) {
+                if (compass != null || rawAlt != 0.0) {
+                    altitudeFeet = rawAlt
+                    altitudeMeters = rawAlt * FEET_TO_METERS
+                }
+            }
+            val rawMode = sub.getOrNull(3)?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            if (rawMode != null) {
+                modeCode = rawMode
+                when (rawMode) {
+                    "C" -> {
+                        modeLabel = "City"
+                        sensitivityMode = UnidenSensitivityMode.CITY
+                    }
+                    "H" -> {
+                        modeLabel = "Highway"
+                        sensitivityMode = UnidenSensitivityMode.HIGHWAY
+                    }
+                    "A" -> {
+                        modeLabel = "Auto"
+                        sensitivityMode = UnidenSensitivityMode.AUTO
+                    }
+                    "D" -> {
+                        modeLabel = "Dark/Standby"
+                        sensitivityMode = null
+                    }
+                    else -> {
+                        modeLabel = rawMode
+                        sensitivityMode = null
+                    }
+                }
+            }
+        }
+
+        if (batteryVolts == null && compass == null && speedMph == null && modeCode == null && parts.size < 3) {
+            return null
+        }
+        return R8wTelemetryHeartbeat(
+            batteryVolts = batteryVolts,
+            isMuted = isMuted,
+            compass = compass,
+            speedMph = speedMph,
+            altitudeFeet = altitudeFeet,
+            altitudeMeters = altitudeMeters,
+            modeCode = modeCode,
+            modeLabel = modeLabel,
+            sensitivityMode = sensitivityMode,
+            rawText = text
+        )
     }
 
     /**

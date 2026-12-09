@@ -485,7 +485,7 @@ class Phase6IntegratedVerificationTest {
         // Verify TomTom key detection matches MapsConfig (placeholder YOUR_TOMTOM_API_KEY is NOT treated as OK)
         if (!MapsConfig.hasConfiguredTomTomKey()) {
             assertFalse(snapshot.tomTomApiItem.isOk)
-            assertTrue(snapshot.tomTomApiItem.value.contains("Missing", ignoreCase = true))
+            assertTrue(snapshot.tomTomApiItem.value.contains("Not Configured", ignoreCase = true))
         }
 
         lateinit var clipboardManager: ClipboardManager
@@ -602,8 +602,8 @@ class Phase6IntegratedVerificationTest {
 
         // Check package identity & version bump in BuildConfig
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(62, BuildConfig.VERSION_CODE)
-        assertEquals("61.9.9.4", BuildConfig.VERSION_NAME)
+        assertEquals(63, BuildConfig.VERSION_CODE)
+        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
         val pkgInfo = appContext.packageManager.getPackageInfo(appContext.packageName, PackageManager.GET_META_DATA)
         assertNotNull(pkgInfo)
     }

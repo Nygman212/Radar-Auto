@@ -264,9 +264,9 @@ class PostPhase5HotfixVerificationTest {
 
     @Test
     fun step4_microTripThresholds_and_savedTripsFormattingAndExport() {
-        // 1. Default micro-trip thresholds: 0.25 mi and 3 minutes
+        // 1. Default micro-trip thresholds: 0.30 mi and 3 minutes
         assertEquals(
-            0.25f,
+            0.30f,
             RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES,
             0.001f
         )
@@ -275,20 +275,20 @@ class PostPhase5HotfixVerificationTest {
             RadarHudSettings.DEFAULT_MIN_TRIP_DURATION_MINUTES
         )
         val defaultSettings = RadarHudSettings()
-        assertEquals(0.25f, defaultSettings.minTripDistanceMiles, 0.001f)
+        assertEquals(0.30f, defaultSettings.minTripDistanceMiles, 0.001f)
         assertEquals(3, defaultSettings.minTripDurationMinutes)
 
         // 2. Verify TripSessionTracker discards micro-trips below distance OR duration threshold
         val tracker = TripSessionTracker()
         tracker.startSession(nowMs = 1_000L, destination = "Short Errand")
         val discardedMicroTrip = tracker.finishSession(
-            nowMs = 61_000L, // 1 min (< 3 min), 0 mi (< 0.25 mi)
+            nowMs = 61_000L, // 1 min (< 3 min), 0 mi (< 0.30 mi)
             forceSave = false,
-            minDistanceMiles = 0.25,
+            minDistanceMiles = 0.30,
             minDurationMinutes = 3
         )
         assertNull(
-            "Micro-trip below 0.25 mi or 3 min must be discarded on auto-save",
+            "Micro-trip below 0.30 mi or 3 min must be discarded on auto-save",
             discardedMicroTrip
         )
 

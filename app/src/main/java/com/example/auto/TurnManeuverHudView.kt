@@ -937,7 +937,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             nextDistance = formatCountdownDistance(step.distanceMeters, useMetricUnits)
             nextAction = normalizeConciseActionLabel(conciseActionBadgeLabel(step.maneuverDirection))
-            nextRoad = deduplicateRoadDisplay(step.roadName.ifBlank { step.instruction })
+            val primaryText = step.roadName.ifBlank {
+                AddressDisplayFormatter.stripDanglingManeuverPreposition(step.instruction)
+            }
+            nextRoad = AddressDisplayFormatter.stripDanglingManeuverPreposition(
+                deduplicateRoadDisplay(primaryText)
+            )
         }
         if (distanceView.text != nextDistance) distanceView.text = nextDistance
         if (actionView.text != nextAction) actionView.text = nextAction
