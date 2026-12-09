@@ -280,7 +280,8 @@ internal class RadarNavHudBinder(
             surfaceHeight: Int,
             stableAreaBottom: Int,
             visibleAreaBottom: Int,
-            density: Float
+            density: Float,
+            playCompliantModeEnabled: Boolean = false
         ): Int {
             val stableInset = if (surfaceHeight > 0 && stableAreaBottom in 1 until surfaceHeight) {
                 surfaceHeight - stableAreaBottom
@@ -292,7 +293,15 @@ internal class RadarNavHudBinder(
             } else {
                 0
             }
-            val systemBottomInset = maxOf(stableInset, visibleInset)
+            val systemBottomInset = if (playCompliantModeEnabled) {
+                // Step 9.9.5b-2: In Play-Compliant mode, visibleArea.bottom / stableArea.bottom includes
+                // the bottom-left native Travel Estimate card (68dp), which is cleared per-corner on
+                // bottomLeftContainer. The bottom-right corner only clears a full-width system bar (<= 32dp).
+                val maxSystemBarPx = kotlin.math.round(32f * density).toInt()
+                if (visibleInset in 1..maxSystemBarPx) visibleInset else 0
+            } else {
+                maxOf(stableInset, visibleInset)
+            }
             val floatMarginPx = kotlin.math.round(RadarNavScreen.BOTTOM_FLOAT_MARGIN_DP * density).toInt()
             return systemBottomInset + floatMarginPx
         }
@@ -336,6 +345,8 @@ internal class RadarNavHudBinder(
                 screen.surfaceController.frameArrivalFullRouteCamera(animate = false)
             }
         }
+
+    private var podBottomRowView: LinearLayout? = null
 
     internal val hudSafeZoneLayoutListener =
         View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -816,8 +827,14 @@ internal class RadarNavHudBinder(
 
     internal fun refreshAllOverlayBounds() {
         recomputeViewportMetrics()
-        applyCompactLowDpiToHudViews()
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val isActiveNavigation = RadarAppState.activeDestination.value != null
         screen.bottomHudBarRow?.layoutParams = buildBottomHudBarLayoutParams()
+        syncPlayCompliantBottomLeftClearance(
+            playCompliantModeEnabled = playCompliant,
+            isActiveNavigation = isActiveNavigation
+        )
+        applyCompactLowDpiToHudViews()
         screen.bottomHudBarRow?.requestLayout()
         screen.topRightContainer?.let { topStack ->
             val oldLeftMargin = (topStack.layoutParams as? FrameLayout.LayoutParams)?.leftMargin
@@ -923,6 +940,7 @@ internal class RadarNavHudBinder(
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
         val pod = screen.hudContainer
         val bottomRow = screen.bottomHudBarRow
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         if (pod != null && bottomRow != null && bottomRow.bottom > 0 && pod.height > 0) {
             val rowTop = if (bottomRow.top > 0) {
                 bottomRow.top
@@ -931,7 +949,8 @@ internal class RadarNavHudBinder(
                     surfaceHeight = metrics.surfaceHeightPx,
                     stableAreaBottom = metrics.stableRect.bottom,
                     visibleAreaBottom = metrics.visibleRect.bottom,
-                    density = density
+                    density = density,
+                    playCompliantModeEnabled = playCompliant
                 )
                 metrics.surfaceHeightPx - bottomMarginPx - bottomRow.height
             } else {
@@ -956,7 +975,8 @@ internal class RadarNavHudBinder(
             surfaceHeight = metrics.surfaceHeightPx,
             stableAreaBottom = metrics.stableRect.bottom,
             visibleAreaBottom = metrics.visibleRect.bottom,
-            density = density
+            density = density,
+            playCompliantModeEnabled = playCompliant
         )
         val podHeightPx = when {
             pod != null && pod.height > 0 -> pod.height
@@ -1116,14 +1136,27 @@ internal class RadarNavHudBinder(
                 tapToSwapEnabled = false
             )
             bottomAltView?.visibility = View.GONE
+            syncPodBottomRowAlignment(hasBottomAltimeterBar = false)
             return
         }
-        val density = screen.viewportMetrics.surfaceDensity.coerceAtLeast(1f)
-        val availableRowW = screen.bottomHudBarRow?.width?.takeIf { it > 0 }
-            ?: screen.viewportMetrics.visibleRect.width().takeIf { it > 0 }
+        val metrics = screen.viewportMetrics
+        val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val reclaimedRowSpanW = if (metrics.surfaceWidthPx > 0) {
+            (metrics.surfaceWidthPx - metrics.bottomLeftMarginPx - metrics.bottomRightMarginPx).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val availableRowW = reclaimedRowSpanW.takeIf { it > 0 }
+            ?: screen.bottomHudBarRow?.width?.takeIf { it > 0 }
+            ?: metrics.visibleRect.width().takeIf { it > 0 }
             ?: screen.surfaceWidth
-        val availableVisibleH = screen.viewportMetrics.visibleRect.height().takeIf { it > 0 }
-            ?: screen.surfaceHeight
+        val availableVisibleH = if (playCompliant && metrics.surfaceHeightPx > 0) {
+            (metrics.surfaceHeightPx - metrics.topContainerTopMarginPx - metrics.bottomSafeMarginPx)
+                .coerceAtLeast(metrics.visibleRect.height())
+        } else {
+            metrics.visibleRect.height().takeIf { it > 0 } ?: screen.surfaceHeight
+        }
         val bottomLeftW = screen.bottomLeftContainer?.let { if (it.width > 0) it.width else it.measuredWidth }
             ?.takeIf { it > 0 }
             ?: (176f * density).roundToInt()
@@ -1131,24 +1164,18 @@ internal class RadarNavHudBinder(
             ?.takeIf { it > 0 }
             ?: ((HudSpeedRadarGaugeView.STANDARD_TILE_WIDTH_DP * 2f + HudSpeedRadarGaugeView.STANDARD_TILE_GAP_DP) * density).roundToInt()
         val currentSettings = RadarAppState.settings.value
-        val playCompliantMovingHide = RadarAppState.playCompliantAaLayoutEnabled.value &&
-            !screen.viewportMetrics.isStationarySpeedMph(
-                screen.surfaceController.resolveLiveVehicleSpeedMph(RadarAppState.currentLocation.value)
-            )
-        val tier = if (playCompliantMovingHide) {
-            AutoTelemetryPodTier.TIER_3_HIDDEN
-        } else {
-            AutoTelemetrySlotLayoutPolicy.resolvePodTier(
-                slotMode = currentSettings.telemetrySlotMode,
-                showOnAndroidAuto = currentSettings.showTelemetryGaugeOnAuto,
-                isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi,
-                availableBottomRowWidthPx = availableRowW,
-                bottomLeftWidthPx = bottomLeftW,
-                speedLimitWidthPx = speedLimitW,
-                availableVisibleHeightPx = availableVisibleH,
-                density = density
-            )
-        }
+        // Step 9.9.5b-2: Use the reclaimed horizontal width in both custom and Play-Compliant modes
+        // to restore the G-Force and Altimeter gauges whenever the 3-tier layout policy fits them.
+        val tier = AutoTelemetrySlotLayoutPolicy.resolvePodTier(
+            slotMode = currentSettings.telemetrySlotMode,
+            showOnAndroidAuto = currentSettings.showTelemetryGaugeOnAuto,
+            isCompactLowDpi = metrics.isCompactLowDpi,
+            availableBottomRowWidthPx = availableRowW,
+            bottomLeftWidthPx = bottomLeftW,
+            speedLimitWidthPx = speedLimitW,
+            availableVisibleHeightPx = availableVisibleH,
+            density = density
+        )
         screen.currentTelemetryPodTier = tier
         when (tier) {
             AutoTelemetryPodTier.TIER_1_DUAL -> {
@@ -1169,7 +1196,7 @@ internal class RadarNavHudBinder(
                 bottomAltView?.visibility = View.VISIBLE
             }
             AutoTelemetryPodTier.TIER_2_SINGLE_SWAP -> {
-                topGaugeView.setCompactScaledMode(screen.viewportMetrics.isCompactLowDpi)
+                topGaugeView.setCompactScaledMode(metrics.isCompactLowDpi)
                 topGaugeView.configureDisplayRole(
                     mode = AutoTelemetryGaugeRenderMode.COMPACT_TILE,
                     forcedGaugeFace = null,
@@ -1185,7 +1212,7 @@ internal class RadarNavHudBinder(
                 bottomAltView?.visibility = View.GONE
             }
             AutoTelemetryPodTier.TIER_2_SINGLE_FIXED_G_FORCE -> {
-                topGaugeView.setCompactScaledMode(screen.viewportMetrics.isCompactLowDpi)
+                topGaugeView.setCompactScaledMode(metrics.isCompactLowDpi)
                 topGaugeView.configureDisplayRole(
                     mode = AutoTelemetryGaugeRenderMode.TIER1_CIRCULAR_G_FORCE,
                     forcedGaugeFace = ActiveTelemetryGauge.G_FORCE,
@@ -1203,7 +1230,7 @@ internal class RadarNavHudBinder(
                 )
                 topGaugeView.visibility = View.GONE
 
-                bottomAltView?.setCompactScaledMode(screen.viewportMetrics.isCompactLowDpi)
+                bottomAltView?.setCompactScaledMode(metrics.isCompactLowDpi)
                 bottomAltView?.configureDisplayRole(
                     mode = AutoTelemetryGaugeRenderMode.TIER1_WIDE_ALTIMETER_BAR,
                     forcedGaugeFace = ActiveTelemetryGauge.ALTIMETER,
@@ -1226,6 +1253,29 @@ internal class RadarNavHudBinder(
                 )
                 bottomAltView?.visibility = View.GONE
             }
+        }
+        syncPodBottomRowAlignment(hasBottomAltimeterBar = bottomAltView?.visibility == View.VISIBLE)
+    }
+
+    private fun syncPodBottomRowAlignment(hasBottomAltimeterBar: Boolean) {
+        val bottomRow = podBottomRowView ?: return
+        val pill = screen.detectorStatusPillView
+        val desiredRowGravity = if (hasBottomAltimeterBar) {
+            Gravity.CENTER_VERTICAL or Gravity.END
+        } else {
+            // Collapse Row 2 cleanly so the R8 badge sits centered with no blank void under SPEED
+            Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
+        }
+        bottomRow.gravity = desiredRowGravity
+        val pillLp = pill?.layoutParams as? LinearLayout.LayoutParams
+        val desiredPillGravity = if (hasBottomAltimeterBar) {
+            Gravity.CENTER_VERTICAL or Gravity.END
+        } else {
+            Gravity.CENTER
+        }
+        if (pillLp != null && pillLp.gravity != desiredPillGravity) {
+            pillLp.gravity = desiredPillGravity
+            pill.layoutParams = pillLp
         }
     }
 
@@ -1397,8 +1447,8 @@ internal class RadarNavHudBinder(
             var accX = 0f
             var accY = 0f
             while (cur != null) {
-                accX += cur.left - cur.scrollX
-                accY += cur.top - cur.scrollY
+                accX += cur.left - cur.scrollX + cur.translationX
+                accY += cur.top - cur.scrollY + cur.translationY
                 cur = cur.parent as? View
             }
             left = accX
@@ -1783,11 +1833,13 @@ internal class RadarNavHudBinder(
     internal fun buildBottomHudBarLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val bottomMarginPx = computeBottomSafeMarginPx(
             surfaceHeight = metrics.surfaceHeightPx,
             stableAreaBottom = metrics.stableRect.bottom,
             visibleAreaBottom = metrics.visibleRect.bottom,
-            density = density
+            density = density,
+            playCompliantModeEnabled = playCompliant
         )
         return FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2122,15 +2174,25 @@ internal class RadarNavHudBinder(
             } else {
                 0
             }
+            val rowBottomMarginPx = computeBottomSafeMarginPx(
+                surfaceHeight = metrics.surfaceHeightPx,
+                stableAreaBottom = metrics.stableRect.bottom,
+                visibleAreaBottom = metrics.visibleRect.bottom,
+                density = density,
+                playCompliantModeEnabled = true
+            )
             val nativeEtaCardHeightPx = (TrafficStatusBoxView.PLAY_COMPLIANT_NATIVE_ETA_CLEARANCE_DP * density).roundToInt()
-            val gapPx = (8f * density).roundToInt()
-            if (visibleBottomInset >= stableBottomInset + (48f * density).roundToInt()) {
-                // visibleArea.bottom already clears the native TravelEstimate card; row margin already includes >= 8.dp float
-                0
+            val reportedInset = maxOf(stableBottomInset, visibleBottomInset)
+            val maxReasonableEtaHeightPx = (116f * density).roundToInt()
+            val nativeEtaTopFromBottomPx = if (reportedInset in nativeEtaCardHeightPx..maxReasonableEtaHeightPx) {
+                reportedInset
             } else {
-                // Stack REPORT / RISK strictly above the native bottom-left TravelEstimate card with >= 8.dp gap
-                nativeEtaCardHeightPx + gapPx
+                nativeEtaCardHeightPx
             }
+            // Step 9.9.5b-2: Stack REPORT + RISK directly above Android Auto's native bottom-left
+            // Travel Estimate card with an 11dp (10–12dp) vertical gap and zero double-offset.
+            val gapPx = (AutoViewportMetrics.PLAY_COMPLIANT_TRAVEL_ESTIMATE_GAP_DP * density).roundToInt()
+            (nativeEtaTopFromBottomPx + gapPx - rowBottomMarginPx).coerceAtLeast(0)
         } else {
             0
         }
@@ -3341,7 +3403,7 @@ internal class RadarNavHudBinder(
 
         val podBottomRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3365,10 +3427,11 @@ internal class RadarNavHudBinder(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                    gravity = Gravity.CENTER
                 }
             )
         }
+        podBottomRowView = podBottomRow
 
         val sabreView = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -3719,6 +3782,7 @@ internal class RadarNavHudBinder(
         screen.autoTelemetryGaugeView = null
         screen.autoAltimeterGaugeView = null
         screen.detectorStatusPillView = null
+        podBottomRowView = null
         screen.currentTelemetryPodTier = AutoTelemetryPodTier.TIER_3_HIDDEN
         screen.hudSabreText = null
         screen.hudVoiceText = null

@@ -220,12 +220,14 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             surfaceHeight: Int,
             stableAreaBottom: Int,
             visibleAreaBottom: Int,
-            density: Float
+            density: Float,
+            playCompliantModeEnabled: Boolean = false
         ): Int = RadarNavHudBinder.computeBottomSafeMarginPx(
             surfaceHeight = surfaceHeight,
             stableAreaBottom = stableAreaBottom,
             visibleAreaBottom = visibleAreaBottom,
-            density = density
+            density = density,
+            playCompliantModeEnabled = playCompliantModeEnabled
         )
 
         internal fun computeHudExclusionRects(

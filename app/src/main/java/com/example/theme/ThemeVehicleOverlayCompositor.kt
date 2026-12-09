@@ -44,6 +44,7 @@ object ThemeVehicleOverlayCompositor {
     private val cacheLock = Any()
 
     private val rawLayerCache = object : LruCache<String, Bitmap>(RAW_CACHE_MAX_ENTRIES) {}
+    private val layerOpaqueBoundsCache = object : LruCache<String, Rect>(RAW_CACHE_MAX_ENTRIES) {}
     private val compositeCache = object : LruCache<String, Bitmap>(COMPOSITE_CACHE_MAX_ENTRIES) {}
 
     fun evictTheme(themeId: String) {
@@ -53,6 +54,9 @@ object ThemeVehicleOverlayCompositor {
             rawLayerCache.snapshot().keys
                 .filter { it.startsWith(prefix) }
                 .forEach { rawLayerCache.remove(it) }
+            layerOpaqueBoundsCache.snapshot().keys
+                .filter { it.startsWith(prefix) }
+                .forEach { layerOpaqueBoundsCache.remove(it) }
             compositeCache.snapshot().keys
                 .filter { it.startsWith(prefix) }
                 .forEach { compositeCache.remove(it) }
@@ -62,6 +66,7 @@ object ThemeVehicleOverlayCompositor {
     fun clearCache() {
         synchronized(cacheLock) {
             rawLayerCache.evictAll()
+            layerOpaqueBoundsCache.evictAll()
             compositeCache.evictAll()
         }
     }
@@ -157,6 +162,14 @@ object ThemeVehicleOverlayCompositor {
         }
 
         val baseBitmap = loadLayerBitmap(appContext, spec.id, baseAsset) ?: return null
+        val canonicalBaseAsset = spec.vehicle.layers.base
+            ?: spec.vehicle.colorSwatches.firstNotNullOfOrNull { it.asset }
+            ?: baseAsset
+        val canonicalBaseBitmap = if (canonicalBaseAsset == baseAsset) {
+            baseBitmap
+        } else {
+            loadLayerBitmap(appContext, spec.id, canonicalBaseAsset) ?: baseBitmap
+        }
         val roofAsset = if (openRoof) {
             spec.vehicle.layers.roofDown ?: spec.vehicle.layers.sunroofOpen
         } else {
@@ -188,7 +201,10 @@ object ThemeVehicleOverlayCompositor {
 
         // 2. Base artwork (or per-swatch PNG).
         // Locked Artwork Rule: when colorSwatches is empty, draw layers.base untouched.
-        // When a swatch specifies its own asset PNG, draw that PNG untouched.
+        // When a swatch specifies its own asset PNG, draw that PNG aligned to the canonical
+        // base car-body bounding box so every swatch renders at the exact same physical size
+        // and stays pixel-locked with layers.stripes / roofDown / alertFlash (including on
+        // already-imported packs whose secondary swatch PNGs were normalized before pack-wide bounds).
         // Only when a swatch omits `asset` do we tint layers.base with the swatch hex.
         val swatch = runtimeTheme.activeSwatch
         if (swatch != null && swatch.asset == null) {
@@ -198,10 +214,19 @@ object ThemeVehicleOverlayCompositor {
             drawPaint.colorFilter = null
         }
         if (baseBitmap.isRecycled) return null
+        val (baseSrcRect, baseDestRect) = resolveAlignedSwatchTransform(
+            themeId = spec.id,
+            baseAsset = baseAsset,
+            baseBitmap = baseBitmap,
+            canonicalBaseAsset = canonicalBaseAsset,
+            canonicalBaseBitmap = canonicalBaseBitmap,
+            targetPx = targetPx,
+            fullDestRect = destRect
+        )
         canvas.drawBitmap(
             baseBitmap,
-            Rect(0, 0, baseBitmap.width, baseBitmap.height),
-            destRect,
+            baseSrcRect,
+            baseDestRect,
             drawPaint
         )
         drawPaint.colorFilter = null
@@ -271,6 +296,61 @@ object ThemeVehicleOverlayCompositor {
             rawLayerCache.put(cacheKey, decoded)
         }
         return decoded
+    }
+
+    /**
+     * Ensures secondary color-swatch PNGs (e.g., `car_white.png`, `car_blue.png`) map to the exact
+     * same car-body bounding rectangle as `layers.base` (`car_red.png`) inside the composited
+     * canvas. On newly imported packs (normalized with pack-wide `sharedLayerBounds`) this is an
+     * identity transform; on already-imported packs where secondary swatch PNGs were normalized
+     * without the `alertFlash` halo margin, this eliminates per-swatch size jumps and keeps
+     * `layers.stripes` pixel-locked to the hood.
+     */
+    private fun resolveAlignedSwatchTransform(
+        themeId: String,
+        baseAsset: String,
+        baseBitmap: Bitmap,
+        canonicalBaseAsset: String,
+        canonicalBaseBitmap: Bitmap,
+        targetPx: Int,
+        fullDestRect: RectF
+    ): Pair<Rect, RectF> {
+        val fullSrcRect = Rect(0, 0, baseBitmap.width, baseBitmap.height)
+        if (baseAsset == canonicalBaseAsset || canonicalBaseBitmap.isRecycled) {
+            return fullSrcRect to fullDestRect
+        }
+        val canonicalBounds = loadOpaqueBounds(themeId, canonicalBaseAsset, canonicalBaseBitmap)
+            ?: return fullSrcRect to fullDestRect
+        val swatchBounds = loadOpaqueBounds(themeId, baseAsset, baseBitmap)
+            ?: return fullSrcRect to fullDestRect
+        if (canonicalBounds == swatchBounds) {
+            return fullSrcRect to fullDestRect
+        }
+        val scaleX = targetPx.toFloat() / canonicalBaseBitmap.width.coerceAtLeast(1).toFloat()
+        val scaleY = targetPx.toFloat() / canonicalBaseBitmap.height.coerceAtLeast(1).toFloat()
+        val alignedDest = RectF(
+            canonicalBounds.left * scaleX,
+            canonicalBounds.top * scaleY,
+            canonicalBounds.right * scaleX,
+            canonicalBounds.bottom * scaleY
+        )
+        return swatchBounds to alignedDest
+    }
+
+    private fun loadOpaqueBounds(
+        themeId: String,
+        relativePath: String,
+        bitmap: Bitmap
+    ): Rect? {
+        if (bitmap.isRecycled) return null
+        val cacheKey = "$themeId|$relativePath"
+        val cached = synchronized(cacheLock) { layerOpaqueBoundsCache.get(cacheKey) }
+        if (cached != null) return cached
+        val computed = ThemeAssetNormalizer.findOpaqueBounds(bitmap) ?: return null
+        synchronized(cacheLock) {
+            layerOpaqueBoundsCache.put(cacheKey, computed)
+        }
+        return computed
     }
 
     private fun resolveAssetFile(

@@ -766,10 +766,18 @@ class CarMapOverlayRenderer {
     fun renderRouteCorridor(
         map: MapView,
         routePoints: List<LatLngPoint>,
-        threatSegments: List<ThreatRouteSegment>
+        threatSegments: List<ThreatRouteSegment>,
+        carPoint: LatLngPoint? = null,
+        carHeadingDeg: Double? = null
     ): Boolean {
         val activeRouteColorArgb = resolveActiveRouteColorArgb()
-        val nextSig = computeRouteSignature(routePoints, threatSegments, activeRouteColorArgb)
+        val nextSig = computeRouteSignature(
+            routePoints = routePoints,
+            threatSegments = threatSegments,
+            activeRouteColorArgb = activeRouteColorArgb,
+            carPoint = carPoint,
+            carHeadingDeg = carHeadingDeg
+        )
         if (lastRouteSig == nextSig) return false
         lastRouteSig = nextSig
 
@@ -780,17 +788,54 @@ class CarMapOverlayRenderer {
             routePolylines.clear()
         }
 
+        val cleanedRoutePts = if (routePoints.size >= 2) {
+            TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
+        } else {
+            emptyList()
+        }
+        val splitRoute = if (cleanedRoutePts.size >= 2 && carPoint != null) {
+            splitRouteAtVehicleProgress(
+                routePoints = cleanedRoutePts,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg
+            )
+        } else {
+            null
+        }
+
         if (threatSegments.isNotEmpty()) {
-            // Draw crisp dark outer casing (#0F172A) first so the route polyline stands out cleanly
-            // over cyan/magenta radar heatmap blobs, dashed geofence rings, and bright satellite tiles.
-            val fullCasingPts = if (routePoints.size >= 2) {
-                TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
-            } else {
-                emptyList()
+            val passedPts = splitRoute?.passedPoints.orEmpty()
+            val forwardPts = splitRoute?.forwardPoints ?: cleanedRoutePts
+
+            // 1. Render passed (already-driven) route behind the vehicle in low-alpha muted slate
+            // so cloverleafs and complex interchanges clearly de-emphasize driven loops.
+            if (passedPts.size >= 2) {
+                val passedGeo = toGeoPointsList(passedPts)
+                val passedCasing = Polyline(map).apply {
+                    setPoints(passedGeo)
+                    outlinePaint.color = PASSED_ROUTE_CASING_COLOR_ARGB
+                    outlinePaint.strokeWidth = PASSED_ROUTE_CASING_WIDTH_PX
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                val passedInner = Polyline(map).apply {
+                    setPoints(passedGeo)
+                    outlinePaint.color = PASSED_ROUTE_INNER_COLOR_ARGB
+                    outlinePaint.strokeWidth = PASSED_ROUTE_INNER_WIDTH_PX
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                routePolylines.add(passedCasing)
+                routePolylines.add(passedInner)
+                map.overlays.add(passedCasing)
+                map.overlays.add(passedInner)
             }
-            if (fullCasingPts.size >= 2) {
+
+            // 2. Draw crisp dark outer casing (#0F172A) for the forward route path first so the forward
+            // corridor stands out cleanly over cyan/magenta radar heatmap blobs and satellite tiles.
+            if (forwardPts.size >= 2) {
                 val casingPoly = Polyline(map).apply {
-                    setPoints(toGeoPointsList(fullCasingPts))
+                    setPoints(toGeoPointsList(forwardPts))
                     outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
                     outlinePaint.strokeWidth = ACTIVE_ROUTE_CASING_WIDTH_PX
                     outlinePaint.strokeCap = Paint.Cap.ROUND
@@ -799,12 +844,25 @@ class CarMapOverlayRenderer {
                 routePolylines.add(casingPoly)
                 map.overlays.add(casingPoly)
             }
+
+            val forwardAnchor = splitRoute?.splitPoint
             for (sIdx in 0 until threatSegments.size) {
                 val seg = threatSegments[sIdx]
-                val snappedSegPts = TomTomRoadSnapper.cleanPlannedRouteGeometry(seg.points)
-                if (snappedSegPts.size >= 2) {
-                    val segGeoPoints = toGeoPointsList(snappedSegPts)
-                    if (fullCasingPts.size < 2) {
+                val rawSegPts = TomTomRoadSnapper.cleanPlannedRouteGeometry(seg.points)
+                val forwardSegPts = if (splitRoute != null && forwardAnchor != null && cleanedRoutePts.size >= 2) {
+                    trimThreatSegmentToForwardRoute(
+                        segmentPoints = rawSegPts,
+                        fullRoutePoints = cleanedRoutePts,
+                        passedSegmentIndex = splitRoute.segmentIndex,
+                        passedSegmentT = splitRoute.segmentFraction,
+                        splitPoint = forwardAnchor
+                    )
+                } else {
+                    rawSegPts
+                }
+                if (forwardSegPts.size >= 2) {
+                    val segGeoPoints = toGeoPointsList(forwardSegPts)
+                    if (forwardPts.size < 2) {
                         val segCasing = Polyline(map).apply {
                             setPoints(segGeoPoints)
                             outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
@@ -827,27 +885,53 @@ class CarMapOverlayRenderer {
                     map.overlays.add(poly)
                 }
             }
-        } else if (routePoints.size >= 2) {
-            val snappedRoutePts = TomTomRoadSnapper.cleanPlannedRouteGeometry(routePoints)
-            val geoPoints = toGeoPointsList(snappedRoutePts)
-            val casingPoly = Polyline(map).apply {
-                setPoints(geoPoints)
-                outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
-                outlinePaint.strokeWidth = ACTIVE_ROUTE_CASING_WIDTH_PX
-                outlinePaint.strokeCap = Paint.Cap.ROUND
-                outlinePaint.strokeJoin = Paint.Join.ROUND
+        } else if (cleanedRoutePts.size >= 2) {
+            val passedPts = splitRoute?.passedPoints.orEmpty()
+            val forwardPts = splitRoute?.forwardPoints ?: cleanedRoutePts
+
+            if (passedPts.size >= 2) {
+                val passedGeo = toGeoPointsList(passedPts)
+                val passedCasing = Polyline(map).apply {
+                    setPoints(passedGeo)
+                    outlinePaint.color = PASSED_ROUTE_CASING_COLOR_ARGB
+                    outlinePaint.strokeWidth = PASSED_ROUTE_CASING_WIDTH_PX
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                val passedInner = Polyline(map).apply {
+                    setPoints(passedGeo)
+                    outlinePaint.color = PASSED_ROUTE_INNER_COLOR_ARGB
+                    outlinePaint.strokeWidth = PASSED_ROUTE_INNER_WIDTH_PX
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                routePolylines.add(passedCasing)
+                routePolylines.add(passedInner)
+                map.overlays.add(passedCasing)
+                map.overlays.add(passedInner)
             }
-            val innerPoly = Polyline(map).apply {
-                setPoints(geoPoints)
-                outlinePaint.color = activeRouteColorArgb
-                outlinePaint.strokeWidth = ACTIVE_ROUTE_INNER_WIDTH_PX
-                outlinePaint.strokeCap = Paint.Cap.ROUND
-                outlinePaint.strokeJoin = Paint.Join.ROUND
+
+            if (forwardPts.size >= 2) {
+                val geoPoints = toGeoPointsList(forwardPts)
+                val casingPoly = Polyline(map).apply {
+                    setPoints(geoPoints)
+                    outlinePaint.color = ACTIVE_ROUTE_CASING_COLOR_ARGB
+                    outlinePaint.strokeWidth = ACTIVE_ROUTE_CASING_WIDTH_PX
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                val innerPoly = Polyline(map).apply {
+                    setPoints(geoPoints)
+                    outlinePaint.color = activeRouteColorArgb
+                    outlinePaint.strokeWidth = ACTIVE_ROUTE_INNER_WIDTH_PX
+                    outlinePaint.strokeCap = Paint.Cap.ROUND
+                    outlinePaint.strokeJoin = Paint.Join.ROUND
+                }
+                routePolylines.add(casingPoly)
+                routePolylines.add(innerPoly)
+                map.overlays.add(casingPoly)
+                map.overlays.add(innerPoly)
             }
-            routePolylines.add(casingPoly)
-            routePolylines.add(innerPoly)
-            map.overlays.add(casingPoly)
-            map.overlays.add(innerPoly)
         }
         return true
     }
@@ -1168,6 +1252,168 @@ class CarMapOverlayRenderer {
         val ACTIVE_ROUTE_PRIMARY_CYAN_ARGB: Int = Color.argb(255, 0, 229, 255)
         const val ACTIVE_ROUTE_CASING_WIDTH_PX: Float = 15.5f
         const val ACTIVE_ROUTE_INNER_WIDTH_PX: Float = 11f
+
+        /** Low-alpha muted slate casing & fill for the already-driven portion of the active route behind the vehicle. */
+        val PASSED_ROUTE_CASING_COLOR_ARGB: Int = Color.argb(108, 15, 23, 42)
+        val PASSED_ROUTE_INNER_COLOR_ARGB: Int = Color.argb(112, 100, 116, 139)
+        const val PASSED_ROUTE_CASING_WIDTH_PX: Float = 12.5f
+        const val PASSED_ROUTE_INNER_WIDTH_PX: Float = 8.5f
+        private const val ROUTE_SNAP_MAX_OFF_TRACK_METERS: Double = 140.0
+
+        data class RouteProgressSplit(
+            val passedPoints: List<LatLngPoint>,
+            val forwardPoints: List<LatLngPoint>,
+            val splitPoint: LatLngPoint,
+            val segmentIndex: Int,
+            val segmentFraction: Double
+        )
+
+        /**
+         * Splits [routePoints] at the vehicle's live projection ([carPoint], weighted by [carHeadingDeg]
+         * so cloverleafs and overpasses snap to the active leg rather than an intersecting ramp).
+         * Returns null when the vehicle is > 140 m off-route or at the very start of the route.
+         */
+        fun splitRouteAtVehicleProgress(
+            routePoints: List<LatLngPoint>,
+            carPoint: LatLngPoint,
+            carHeadingDeg: Double? = null
+        ): RouteProgressSplit? {
+            if (routePoints.size < 2 || !carPoint.lat.isFinite() || !carPoint.lng.isFinite()) return null
+            val validHeading = carHeadingDeg?.takeIf { it.isFinite() }
+            val cosLat = cos(Math.toRadians(carPoint.lat)).coerceAtLeast(0.1)
+            val mPerDegLat = 111_132.0
+            val mPerDegLng = 111_320.0 * cosLat
+
+            var bestSegIdx = -1
+            var bestT = 0.0
+            var bestScoreMeters = Double.MAX_VALUE
+            var bestPhysicalDistMeters = Double.MAX_VALUE
+            var bestProjLat = routePoints[0].lat
+            var bestProjLng = routePoints[0].lng
+
+            for (i in 0 until routePoints.size - 1) {
+                val a = routePoints[i]
+                val b = routePoints[i + 1]
+                val ax = (a.lng - carPoint.lng) * mPerDegLng
+                val ay = (a.lat - carPoint.lat) * mPerDegLat
+                val bx = (b.lng - carPoint.lng) * mPerDegLng
+                val by = (b.lat - carPoint.lat) * mPerDegLat
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                val t = if (lenSq <= 1e-6) {
+                    0.0
+                } else {
+                    ((-ax * dx - ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                }
+                val px = ax + dx * t
+                val py = ay + dy * t
+                val distMeters = sqrt(px * px + py * py)
+                val headingPenaltyMeters = if (validHeading != null && lenSq > 1.0) {
+                    val segBearing = bearingDegrees(a.lat, a.lng, b.lat, b.lng)
+                    val delta = kotlin.math.abs(shortestHeadingDeltaDeg(validHeading.toFloat(), segBearing.toFloat()))
+                    when {
+                        delta > 110f -> 95.0
+                        delta > 70f -> 42.0
+                        else -> delta * 0.22
+                    }
+                } else {
+                    0.0
+                }
+                val score = distMeters + headingPenaltyMeters
+                if (score < bestScoreMeters) {
+                    bestScoreMeters = score
+                    bestPhysicalDistMeters = distMeters
+                    bestSegIdx = i
+                    bestT = t
+                    bestProjLat = a.lat + (b.lat - a.lat) * t
+                    bestProjLng = a.lng + (b.lng - a.lng) * t
+                }
+            }
+
+            if (bestSegIdx < 0 || bestPhysicalDistMeters > ROUTE_SNAP_MAX_OFF_TRACK_METERS) {
+                return null
+            }
+            if (bestSegIdx == 0 && bestT <= 0.02) {
+                return null
+            }
+
+            val splitPt = LatLngPoint(bestProjLat, bestProjLng)
+            val passed = ArrayList<LatLngPoint>(bestSegIdx + 2)
+            for (i in 0..bestSegIdx) {
+                passed.add(routePoints[i])
+            }
+            val lastPassed = passed.last()
+            if (haversineMeters(lastPassed.lat, lastPassed.lng, splitPt.lat, splitPt.lng) > 1.5) {
+                passed.add(splitPt)
+            }
+
+            val forward = ArrayList<LatLngPoint>((routePoints.size - bestSegIdx) + 1)
+            forward.add(splitPt)
+            for (i in (bestSegIdx + 1) until routePoints.size) {
+                val nextPt = routePoints[i]
+                val prevPt = forward.last()
+                if (haversineMeters(prevPt.lat, prevPt.lng, nextPt.lat, nextPt.lng) > 1.0 || i == routePoints.lastIndex) {
+                    forward.add(nextPt)
+                }
+            }
+
+            return RouteProgressSplit(
+                passedPoints = passed,
+                forwardPoints = forward,
+                splitPoint = splitPt,
+                segmentIndex = bestSegIdx,
+                segmentFraction = bestT
+            )
+        }
+
+        private fun trimThreatSegmentToForwardRoute(
+            segmentPoints: List<LatLngPoint>,
+            fullRoutePoints: List<LatLngPoint>,
+            passedSegmentIndex: Int,
+            passedSegmentT: Double,
+            splitPoint: LatLngPoint
+        ): List<LatLngPoint> {
+            if (segmentPoints.size < 2 || fullRoutePoints.size < 2) return segmentPoints
+            val passedProgress = passedSegmentIndex.toDouble() + passedSegmentT
+            var firstForwardIdx = -1
+            for (i in 0 until segmentPoints.size) {
+                val pt = segmentPoints[i]
+                val progress = estimateRouteVertexProgress(pt, fullRoutePoints)
+                if (progress >= passedProgress - 0.02) {
+                    firstForwardIdx = i
+                    break
+                }
+            }
+            if (firstForwardIdx < 0) return emptyList()
+            if (firstForwardIdx == 0) return segmentPoints
+            val out = ArrayList<LatLngPoint>((segmentPoints.size - firstForwardIdx) + 1)
+            out.add(splitPoint)
+            for (i in firstForwardIdx until segmentPoints.size) {
+                val pt = segmentPoints[i]
+                if (haversineMeters(out.last().lat, out.last().lng, pt.lat, pt.lng) > 1.0 || i == segmentPoints.lastIndex) {
+                    out.add(pt)
+                }
+            }
+            return out
+        }
+
+        private fun estimateRouteVertexProgress(
+            point: LatLngPoint,
+            routePoints: List<LatLngPoint>
+        ): Double {
+            var bestIdx = 0
+            var bestDist = Double.MAX_VALUE
+            for (i in 0 until routePoints.size) {
+                val r = routePoints[i]
+                val d = haversineMeters(point.lat, point.lng, r.lat, r.lng)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestIdx = i
+                }
+            }
+            return bestIdx.toDouble()
+        }
 
         /**
          * Non-primary side-street traffic de-emphasis parameters:
@@ -1921,7 +2167,9 @@ class CarMapOverlayRenderer {
         fun computeRouteSignature(
             routePoints: List<LatLngPoint>,
             threatSegments: List<ThreatRouteSegment>,
-            activeRouteColorArgb: Int = ACTIVE_ROUTE_PRIMARY_CYAN_ARGB
+            activeRouteColorArgb: Int = ACTIVE_ROUTE_PRIMARY_CYAN_ARGB,
+            carPoint: LatLngPoint? = null,
+            carHeadingDeg: Double? = null
         ): Int {
             var hash = routePoints.size
             hash = 31 * hash + activeRouteColorArgb
@@ -1932,6 +2180,14 @@ class CarMapOverlayRenderer {
                 hash = 31 * hash + (first.lng * 10000).toInt()
                 hash = 31 * hash + (last.lat * 10000).toInt()
                 hash = 31 * hash + (last.lng * 10000).toInt()
+            }
+            if (carPoint != null && routePoints.size >= 2) {
+                // ~5.5m quantization bucket so passed-route dimming updates smoothly as the vehicle advances
+                hash = 31 * hash + (carPoint.lat * 20000.0).roundToInt()
+                hash = 31 * hash + (carPoint.lng * 20000.0).roundToInt()
+                if (carHeadingDeg != null && carHeadingDeg.isFinite()) {
+                    hash = 31 * hash + (carHeadingDeg / 15.0).roundToInt()
+                }
             }
             hash = 31 * hash + threatSegments.size
             for (i in 0 until threatSegments.size) {
@@ -2096,8 +2352,8 @@ class CarMapOverlayRenderer {
                 ordered.addAll(tier5GeofenceRings)
                 ordered.addAll(tier6TrafficPolylines)
                 ordered.addAll(tier7ActiveRoutes)
-                ordered.addAll(tier8MarkersAndHazards)
                 ordered.addAll(tier9ZoneBadges)
+                ordered.addAll(tier8MarkersAndHazards)
                 ordered.addAll(tier10Vehicle)
                 ordered.addAll(tier11RoutePills)
 

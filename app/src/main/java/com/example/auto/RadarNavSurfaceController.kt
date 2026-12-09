@@ -957,19 +957,15 @@ internal class RadarNavSurfaceController(
             location = locPt,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
-        screen.vectorLabelOverlay?.updateFallbackRouteLabels(
-            currentRoadName = RadarAppState.currentRoadName.value?.let {
-                AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it }
-            },
-            anchorPoint = locPt,
-            headingDeg = activeHeadingDeg
-        )
         screen.zoneBadgeOverlay.updateVehicleContext(
             location = locPt,
             headingDeg = activeHeadingDeg,
             routePoints = screen.routePoints,
             avatarExclusionRadiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
+        if (screen.routePoints.size >= 2 && !screen.isRouteOverviewMode && screen.completedTripSummary == null) {
+            renderRouteCorridor()
+        }
         renderSabreMarkers(forceRefresh = true)
         renderIncidentMarkers(forceRefresh = true)
         renderTrafficCameras()
@@ -1456,12 +1452,12 @@ internal class RadarNavSurfaceController(
                     apiKey = stack.vectorLabelApiKey,
                     density = density
                 ).apply {
-                    val loc = RadarAppState.currentLocation.value
-                    updateFallbackRouteLabels(
-                        currentRoadName = RadarAppState.currentRoadName.value?.let {
-                            AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it }
-                        },
-                        anchorPoint = loc?.let { LatLngPoint(it.latitude, it.longitude) }
+                    val loc = screen.interpolatedAvatarPoint ?: RadarAppState.currentLocation.value?.let {
+                        LatLngPoint(it.latitude, it.longitude)
+                    }
+                    updateVehicleAvatarExclusion(
+                        location = loc,
+                        radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
                     )
                 }
                 screen.vectorLabelOverlay = vOverlay
@@ -1685,7 +1681,19 @@ internal class RadarNavSurfaceController(
             return
         }
         clearRouteOverviewMapOverlays()
-        if (screen.overlayRenderer.renderRouteCorridor(map, screen.routePoints, screen.threatRouteSegments)) {
+        val carLoc = RadarAppState.currentLocation.value
+        val carPt = screen.interpolatedAvatarPoint
+            ?: carLoc?.let { LatLngPoint(it.latitude, it.longitude) }
+        val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
+            ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        if (screen.overlayRenderer.renderRouteCorridor(
+                map = map,
+                routePoints = screen.routePoints,
+                threatSegments = screen.threatRouteSegments,
+                carPoint = carPt,
+                carHeadingDeg = carHeadingDeg
+            )
+        ) {
             screen.bringVehicleToFront(map)
             map.invalidate()
         }

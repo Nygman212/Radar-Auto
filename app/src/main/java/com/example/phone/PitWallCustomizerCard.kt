@@ -27,9 +27,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SportsMotorsports
+import androidx.compose.material.icons.filled.WaterDrop
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,11 +47,15 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -567,6 +577,7 @@ internal fun PitWallCustomizerCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PitWallLiveMiniPreview(
     preferences: PitWallPreferences,
@@ -581,26 +592,66 @@ private fun PitWallLiveMiniPreview(
     val previewSizePx = remember(density) {
         with(density) { 88.dp.toPx().roundToInt().coerceIn(72, 320) }
     }
+
+    // Ephemeral preview-only states: reset cleanly when leaving Garage or switching away from Pit Wall,
+    // and never mutate persisted preferences.
+    var previewHeadlightsOn by remember { mutableStateOf(false) }
+    var previewWetTrackActive by remember { mutableStateOf(false) }
+    var previewAlertFlashActive by remember { mutableStateOf(false) }
+    var previewNowMs by remember { mutableLongStateOf(0L) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            previewHeadlightsOn = false
+            previewWetTrackActive = false
+            previewAlertFlashActive = false
+        }
+    }
+
+    val effectiveWetTrack = isWetTrack || previewWetTrackActive
+    val tickerIntervalMs = PitWallVehicleAvatarRenderer.previewRainLightTickerIntervalMs(
+        isWetTrackOrPreviewWet = effectiveWetTrack,
+        previewAlertFlashActive = previewAlertFlashActive
+    )
+
+    LaunchedEffect(tickerIntervalMs) {
+        if (tickerIntervalMs == null) {
+            previewNowMs = 0L
+            return@LaunchedEffect
+        }
+        previewNowMs = System.currentTimeMillis()
+        while (true) {
+            delay(tickerIntervalMs)
+            previewNowMs = System.currentTimeMillis()
+        }
+    }
+
     val previewRawBitmap = remember(
         preferences.pitWallRaceClass,
         preferences.clampedLiveryIndex,
         preferences.effectiveCarNumber,
         headlightTemp,
-        isWetTrack,
+        previewHeadlightsOn,
+        effectiveWetTrack,
+        previewAlertFlashActive,
+        previewNowMs,
         previewSizePx
     ) {
         PitWallVehicleAvatarRenderer.createWithPixelSize(
             resources = context.resources,
             pixelSize = previewSizePx,
             preferences = preferences,
-            headlightsOn = true,
+            headlightsOn = previewHeadlightsOn,
             headlightTemp = headlightTemp,
-            isWetTrack = isWetTrack,
-            hasActiveBogeyOrGhostTail = false,
-            alertFlashesAllowed = false,
+            isWetTrack = effectiveWetTrack,
+            hasActiveBogeyOrGhostTail = previewAlertFlashActive,
+            // Force alertFlashesAllowed = true strictly when Test Alert Flash is active so the
+            // ~4.0 Hz strobe can be inspected even when the active Garage car's Alert Perimeter Halo is Off.
+            alertFlashesAllowed = previewAlertFlashActive,
             isBraking = false,
             compactDpiMode = false,
-            normalizePadding = false
+            normalizePadding = false,
+            nowMs = previewNowMs
         ).bitmap
     }
     val previewBitmap = remember(previewRawBitmap) {
@@ -735,19 +786,148 @@ private fun PitWallLiveMiniPreview(
                     ) {
                         LiveryTriColorBar(livery = activeLivery)
                         Text(
-                            text = if (isWetTrack) {
-                                "FIA Rain Light: 1.5 Hz Wet Pulse"
-                            } else {
-                                "FIA Rain Light: 4.0 Hz Bogey Strobe"
+                            text = when {
+                                previewAlertFlashActive ->
+                                    "FIA Rain Light: 4.0 Hz Bogey Strobe"
+                                effectiveWetTrack ->
+                                    "FIA Rain Light: 1.5 Hz Wet Pulse"
+                                previewHeadlightsOn ->
+                                    "Night Beams ON • FIA Rain Light"
+                                else ->
+                                    "Daytime DRL • FIA Rain Light"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = MonoFontFamily,
                             color = Color(0xFF94A3B8),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("pit_wall_preview_state_caption")
                         )
                     }
                 }
+            }
+
+            // Ephemeral Preview-Only Chips Row (Daytime DRL / Night Headlights, Preview Wet Track, Test Alert Flash)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PitWallAsphaltDark.copy(alpha = 0.92f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("pit_wall_preview_chips_row")
+            ) {
+                FilterChip(
+                    selected = previewHeadlightsOn,
+                    onClick = { previewHeadlightsOn = !previewHeadlightsOn },
+                    label = {
+                        Text(
+                            text = if (previewHeadlightsOn) "Night Headlights" else "Daytime DRL",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (previewHeadlightsOn) {
+                                Icons.Default.NightlightRound
+                            } else {
+                                Icons.Default.LightMode
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Color(0xFF1E293B),
+                        labelColor = Color(0xFFE2E8F0),
+                        iconColor = Color(0xFFFBBF24),
+                        selectedContainerColor = Color(0xFF1E3A5F),
+                        selectedLabelColor = Color(0xFFE0F2FE),
+                        selectedLeadingIconColor = Color(0xFF38BDF8)
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = previewHeadlightsOn,
+                        borderColor = Color(0xFF475569),
+                        selectedBorderColor = Color(0xFF38BDF8)
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pit_wall_preview_headlights_chip")
+                )
+
+                FilterChip(
+                    selected = previewWetTrackActive,
+                    onClick = { previewWetTrackActive = !previewWetTrackActive },
+                    label = {
+                        Text(
+                            text = "Preview Wet Track",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.WaterDrop,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Color(0xFF1E293B),
+                        labelColor = Color(0xFFE2E8F0),
+                        iconColor = Color(0xFF38BDF8),
+                        selectedContainerColor = Color(0xFF1E3A5F),
+                        selectedLabelColor = Color(0xFFE0F2FE),
+                        selectedLeadingIconColor = Color(0xFF7DD3FC)
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = previewWetTrackActive,
+                        borderColor = Color(0xFF475569),
+                        selectedBorderColor = Color(0xFF38BDF8)
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pit_wall_preview_wet_track_chip")
+                )
+
+                FilterChip(
+                    selected = previewAlertFlashActive,
+                    onClick = { previewAlertFlashActive = !previewAlertFlashActive },
+                    label = {
+                        Text(
+                            text = "Test Alert Flash",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.FlashOn,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Color(0xFF1E293B),
+                        labelColor = Color(0xFFE2E8F0),
+                        iconColor = PitWallRacingRed,
+                        selectedContainerColor = PitWallRacingRed.copy(alpha = 0.24f),
+                        selectedLabelColor = Color.White,
+                        selectedLeadingIconColor = PitWallRacingRed
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = previewAlertFlashActive,
+                        borderColor = Color(0xFF475569),
+                        selectedBorderColor = PitWallRacingRed
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pit_wall_preview_alert_flash_chip")
+                )
             }
 
             if (!avatarEnabled) {

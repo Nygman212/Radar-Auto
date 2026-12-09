@@ -55,6 +55,13 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
         private val KA_TOKEN_REGEX = Regex("""\bK[\s\-]?A\b""", RegexOption.IGNORE_CASE)
 
+        /**
+         * Normalizes any standalone "Ka", "KA", or "K-A" token to explicit phonetic "K A" spacing
+         * so Android TTS never runs "Ka" and "band" together as "k-aband".
+         */
+        fun normalizeKaPhoneticSpacing(raw: String): String =
+            raw.replace(KA_TOKEN_REGEX, "K A")
+
         sealed interface TtsSpeechChunk {
             data class Speak(val text: String) : TtsSpeechChunk
             data class Pause(val durationMs: Long) : TtsSpeechChunk
@@ -109,10 +116,11 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         /**
          * Splits any outgoing speech string containing "Ka", "KA", "K-A", or "K A" so that
          * Android TTS speaks "K", inserts an explicit 120 ms silence break via playSilentUtterance,
-         * and then speaks "A", preventing voices from pronouncing "KA" as "car".
+         * and then speaks "A", preventing voices from pronouncing "KA" as "car" or running "Ka"
+         * into "k-aband".
          */
         fun buildSpeechChunksForKaPronunciation(message: String): List<TtsSpeechChunk> {
-            val trimmed = message.trim()
+            val trimmed = normalizeKaPhoneticSpacing(message).trim()
             if (trimmed.isEmpty()) return emptyList()
             val matches = KA_TOKEN_REGEX.findAll(trimmed).toList()
             if (matches.isEmpty()) return listOf(TtsSpeechChunk.Speak(trimmed))
@@ -149,13 +157,16 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             frequency: String = ""
         ): String? {
             val raw = template?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            return raw
-                .replace("{band}", band, ignoreCase = true)
-                .replace("{direction}", direction, ignoreCase = true)
-                .replace("{distance}", distance, ignoreCase = true)
-                .replace("{road}", road, ignoreCase = true)
-                .replace("{callsign}", callsign, ignoreCase = true)
-                .replace("{frequency}", frequency, ignoreCase = true)
+            val cleanBand = normalizeKaPhoneticSpacing(band)
+            return normalizeKaPhoneticSpacing(
+                raw
+                    .replace("{band}", cleanBand, ignoreCase = true)
+                    .replace("{direction}", direction, ignoreCase = true)
+                    .replace("{distance}", distance, ignoreCase = true)
+                    .replace("{road}", road, ignoreCase = true)
+                    .replace("{callsign}", callsign, ignoreCase = true)
+                    .replace("{frequency}", frequency, ignoreCase = true)
+            )
                 .replace(Regex("\\s+"), " ")
                 .trim()
                 .takeIf { it.isNotEmpty() }
@@ -776,6 +787,98 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         )
     }
 
+    /**
+     * Resolves the spoken preview phrase for the four Settings preview buttons
+     * (`Test Ka`, `Test Laser`, `Test I/O`, `Test K`) through the active theme audio resolver
+     * (`CockpitThemeState.effectiveActiveThemeFor(driverMode)`):
+     * - When a theme (Pit Wall or an imported `.zip` pack) is active and `Theme Voice Prompts` is ON:
+     *   - `Test Ka` -> `radar_front` with `KA` ("K A")
+     *   - `Test K` -> `radar_front` with `K`
+     *   - `Test Laser` -> `laser`
+     *   - `Test I/O` -> `instant_on_ka`
+     * - When `Theme Voice Prompts` is OFF (or Default theme is active): speaks standard RadarHUD preview phrase
+     *   with explicit `"K A"` phonetic spacing (`"K A band ahead."`, `"Laser alert, ahead."`,
+     *   `"Instant on, K A band ahead."`, `"K band ahead."`).
+     */
+    fun formatPreviewBandSpeech(
+        band: RadarBand,
+        isInstantOn: Boolean = false,
+        channel19VoiceActive: Boolean = isChannel19VoiceActive(),
+        runtimeTheme: ResolvedRuntimeTheme = RuntimeThemeResolver.current()
+    ): String {
+        val sampleAlert = UnidenAlert(
+            id = "preview_${band.name}",
+            band = band,
+            frequencyGhz = when (band) {
+                RadarBand.KA -> 34.7
+                RadarBand.K -> 24.15
+                RadarBand.X -> 10.52
+                else -> null
+            },
+            signalBars = if (isInstantOn) 7 else 5,
+            direction = RadarDirection.FRONT,
+            isMuted = false
+        )
+        if (channel19VoiceActive) {
+            return formatChannel19RadarSpeech(
+                alert = sampleAlert,
+                isInstantOn = isInstantOn,
+                isCorrelatedThreat = false
+            )
+        }
+        val activeSpec = if (!runtimeTheme.isBanditOverride) {
+            RadarAppState.cockpitThemeState.value.effectiveActiveThemeFor(RadarAppState.driverMode.value)
+        } else {
+            runtimeTheme.spec
+        }
+        val isNonDefaultActive = !runtimeTheme.isBanditOverride &&
+            activeSpec.id != com.example.theme.CockpitThemeSpec.DEFAULT_THEME_ID
+        val freqPart = sampleAlert.frequencyGhz?.takeIf { it > 0.0 }?.let {
+            String.format(Locale.US, "%.1f", it)
+        }.orEmpty()
+
+        if (isNonDefaultActive && runtimeTheme.themeVoicePromptsEnabled) {
+            val templates = activeSpec.audio.ttsTemplates
+            val rawTemplate = when {
+                isInstantOn || band == RadarBand.POP -> templates.instantOnKa ?: templates.radarFront
+                band == RadarBand.LASER -> templates.laser
+                else -> templates.radarFront ?: templates.radarOmni
+            }
+            val bandToken = when (band) {
+                RadarBand.KA -> "K A"
+                RadarBand.K -> "K"
+                RadarBand.X -> "X"
+                RadarBand.LASER -> "Laser"
+                RadarBand.MRCD -> "M R C D"
+                RadarBand.GATSO -> "Gatso"
+                RadarBand.POP -> "K A"
+                RadarBand.UNKNOWN -> "Radar"
+            }
+            val themed = renderThemeTemplate(
+                template = rawTemplate,
+                band = bandToken,
+                direction = "ahead",
+                frequency = freqPart
+            )
+            if (themed != null) return themed
+        }
+
+        return when {
+            isInstantOn -> "Instant on, K A band ahead."
+            band == RadarBand.KA -> "K A band ahead."
+            band == RadarBand.LASER -> "Laser alert, ahead."
+            band == RadarBand.K -> "K band ahead."
+            band == RadarBand.X -> "X band ahead."
+            else -> formatRadarSpeech(
+                alert = sampleAlert,
+                concise = false,
+                isInstantOn = isInstantOn,
+                channel19VoiceActive = false,
+                runtimeTheme = ResolvedRuntimeTheme.DEFAULT
+            )
+        }
+    }
+
     fun previewBandTone(band: RadarBand, isInstantOn: Boolean = false) {
         val sampleAlert = UnidenAlert(
             id = "preview_${band.name}",
@@ -787,7 +890,7 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 else -> null
             },
             signalBars = if (isInstantOn) 7 else 5,
-            direction = com.example.state.RadarDirection.FRONT,
+            direction = RadarDirection.FRONT,
             isMuted = false
         )
         val settings = RadarAppState.settings.value
@@ -803,24 +906,31 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 return@playPatternAsync
             }
             val latestSettings = RadarAppState.settings.value
-            if (latestSettings.ttsEnabled) {
+            val runtimeTheme = RuntimeThemeResolver.current()
+            val activeSpec = RadarAppState.cockpitThemeState.value.effectiveActiveThemeFor(
+                RadarAppState.driverMode.value
+            )
+            val isNonDefaultTheme = !runtimeTheme.isBanditOverride &&
+                activeSpec.id != com.example.theme.CockpitThemeSpec.DEFAULT_THEME_ID
+            val hasThemeCues = isNonDefaultTheme && runtimeTheme.themeAudioCuesEnabled && (
+                activeSpec.audio.preCueFile != null ||
+                    (activeSpec.audio.preCuePreset != ThemeAudioCuePreset.NONE &&
+                        activeSpec.audio.preCuePreset.supportsPreCue) ||
+                    activeSpec.audio.postCueFile != null ||
+                    activeSpec.audio.postCuePreset != ThemeAudioCuePreset.NONE
+                )
+            if (latestSettings.ttsEnabled || hasThemeCues) {
                 val channel19Active = isChannel19VoiceActive()
-                val label = if (channel19Active) {
-                    formatRadarSpeech(
-                        alert = sampleAlert,
-                        concise = true,
-                        isInstantOn = isInstantOn,
-                        channel19VoiceActive = true
-                    )
-                } else if (isInstantOn) {
-                    "Instant on, ${formatRadarSpeech(sampleAlert, concise = true, channel19VoiceActive = false)}"
-                } else {
-                    formatRadarSpeech(sampleAlert, concise = true, channel19VoiceActive = false)
-                }
+                val label = formatPreviewBandSpeech(
+                    band = band,
+                    isInstantOn = isInstantOn,
+                    channel19VoiceActive = channel19Active,
+                    runtimeTheme = runtimeTheme
+                )
                 speak(
                     message = label,
                     queueFlush = true,
-                    isAlertSpeech = false,
+                    isAlertSpeech = true,
                     bypassMute = true,
                     allowDucking = true,
                     isChannel19Prompt = channel19Active
@@ -1170,7 +1280,19 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             return
         }
         val settings = RadarAppState.settings.value
-        if (!settings.ttsEnabled) {
+        val runtimeTheme = RuntimeThemeResolver.current()
+        val hasActiveThemeCues = isAlertSpeech &&
+            !isChannel19Prompt &&
+            !runtimeTheme.isBanditOverride &&
+            runtimeTheme.isCustomOrNonDefaultActive &&
+            runtimeTheme.themeAudioCuesEnabled && (
+                runtimeTheme.spec.audio.preCueFile != null ||
+                    (runtimeTheme.spec.audio.preCuePreset != ThemeAudioCuePreset.NONE &&
+                        runtimeTheme.spec.audio.preCuePreset.supportsPreCue) ||
+                    runtimeTheme.spec.audio.postCueFile != null ||
+                    runtimeTheme.spec.audio.postCuePreset != ThemeAudioCuePreset.NONE
+                )
+        if (!settings.ttsEnabled && !hasActiveThemeCues) {
             onComplete?.invoke()
             maybeAbandonFocusIfIdle()
             return
@@ -1224,7 +1346,6 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
 
         // Ephemeral Universal Theme Engine pre-cue / post-cue & use_system_voice handling
         // (strictly beneath Bandit Mode precedence and strictly gated by mute/lockout/suppression checks above)
-        val runtimeTheme = RuntimeThemeResolver.current()
         if (isAlertSpeech && !isChannel19Prompt && !runtimeTheme.isBanditOverride && runtimeTheme.isCustomOrNonDefaultActive) {
             val audioSpec = runtimeTheme.spec.audio
             val cuesEnabled = runtimeTheme.themeAudioCuesEnabled
@@ -1236,11 +1357,13 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
                 audioSpec.postCueFile != null ||
                     audioSpec.postCuePreset != ThemeAudioCuePreset.NONE
                 )
-            val useSystemVoice = if (runtimeTheme.themeVoicePromptsEnabled) {
-                audioSpec.ttsTemplates.useSystemVoice
-            } else {
-                true
-            }
+            val useSystemVoice = settings.ttsEnabled && (
+                if (runtimeTheme.themeVoicePromptsEnabled) {
+                    audioSpec.ttsTemplates.useSystemVoice
+                } else {
+                    true
+                }
+                )
 
             val postCueCompletion: (() -> Unit)? = if (hasPostCue) {
                 {

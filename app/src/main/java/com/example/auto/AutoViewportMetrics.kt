@@ -305,6 +305,10 @@ data class AutoViewportMetrics(
         private const val ACTION_STRIP_CLEARANCE_DP = 68f
         const val PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP: Float = 76f
         const val PLAY_COMPLIANT_TRAVEL_ESTIMATE_HEIGHT_DP: Float = 68f
+        const val PLAY_COMPLIANT_TRAVEL_ESTIMATE_GAP_DP: Float = 11f
+        const val PLAY_COMPLIANT_FLUSH_RIGHT_MARGIN_DP: Float = 14f
+        const val PLAY_COMPLIANT_VISIBLE_RAIL_THRESHOLD_DP: Float = 16f
+        const val PLAY_COMPLIANT_VISIBLE_RAIL_GAP_DP: Float = 10f
         private const val ULTRAWIDE_TOP_BAR_MAX_DP = 760f
         private const val THREAT_BANNER_MAX_DP = 224f
         private const val THREAT_BANNER_MIN_DP = 188f
@@ -437,11 +441,16 @@ data class AutoViewportMetrics(
             // Strictly anchor both TopLeftCascadingTurnStackView and DrivingSessionPanelView (SESSION)
             // flush to the true top safe inset (topInset + 8.dp) with zero duplicate vertical padding
             // from NavigationTemplate's top-left ActionStrip header reservation (~35-40dp).
-            // In Play-Compliant AA Layout mode, clear the native 4-button top-right ActionStrip using
-            // max(visibleArea.top, stableArea.top + 76.dp) + 8.dp (which equals visibleArea.top + 8.dp
-            // whenever visibleArea.top already accounts for the ActionStrip).
+            // Step 9.9.5b-2: In Play-Compliant AA Layout mode, anchor top-right SESSION using ONLY
+            // top-right ActionStrip clearance (never dragged down by the tall top-left native Turn Card's
+            // stableArea.top), while preserving the 68dp right-edge clearance.
             val trueTopSafeInset = if (playCompliantModeEnabled) {
-                maxOf(visTopInset, stableTopInset + dp(PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP))
+                val topRightSystemBarInset = if (visTopInset <= dp(PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP)) {
+                    visTopInset
+                } else {
+                    0
+                }
+                topRightSystemBarInset + dp(PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP)
             } else {
                 when {
                     hasExplicitStableArea -> minOf(visTopInset, stableTopInset)
@@ -450,7 +459,7 @@ data class AutoViewportMetrics(
                 }
             }
             val topContainerTopMargin = trueTopSafeInset + bezelPad
-            // Anchor top row container >= 8.dp inside the right safe edge (visibleArea.right - 8dp in Play-Compliant mode)
+            // Anchor top row container >= 8.dp inside the right safe edge
             val topContainerRightMargin = (if (playCompliantModeEnabled) visRightInset else safeRightInset) + bezelPad
             val topContainerWidth = (safeW - topContainerLeftMargin - topContainerRightMargin)
                 .coerceAtLeast(dp(220f))
@@ -499,10 +508,10 @@ data class AutoViewportMetrics(
             val transientBannerTopMarginPx = rawRightRailTopOffsetPx
 
             // Right-side column (SESSION + Multi-Bogey Radar + Hotspot alert): aligned clear of
-            // AutoRightActionRailView (`right <= actionRail.left - 8.dp`) in custom mode, or flush
-            // with SESSION at `visibleArea.right - 8dp` in Play-Compliant mode (where AutoRightActionRailView is hidden).
+            // AutoRightActionRailView (`right <= actionRail.left - 8.dp`) in custom mode, and preserving
+            // the 68dp right-edge ActionStrip clearance in Play-Compliant mode.
             val rightAlertRightMarginPx = if (playCompliantModeEnabled) {
-                topContainerRightMargin
+                maxOf(topContainerRightMargin, actionStripClearance)
             } else {
                 rightRailRightMarginPx + dp(RIGHT_RAIL_WIDTH_DP + RIGHT_ALERT_RAIL_GAP_DP)
             }
@@ -548,12 +557,24 @@ data class AutoViewportMetrics(
             ).coerceAtLeast(minOf(usableAlertWidth, topRightSessionMaxW))
 
             val cornerSidePadDp = if (isCompactLowDpi) 10f else PORTRAIT_CORNER_SAFE_INSET_DP
-            val bottomLeftMargin = safeLeftInset + dp(if (isCompactLowDpi) 16f else 22f)
+            // Step 9.9.5b-2 Per-Corner Dynamic Native AA Alignment:
+            // - Bottom-Left REPORT + RISK cluster sits flush along the left edge (12dp) directly above
+            //   the native bottom-left Travel Estimate card, eliminating the stableArea.left double-offset
+            //   that pushed it inboard into the center route corridor.
+            // - Bottom-Right SPEED / LIMIT / R8 pod reacts dynamically to onVisibleAreaChanged (visRightInset):
+            //   sliding flush to the right edge (14dp margin, within 12–16dp) whenever the native +/- rail
+            //   auto-hides, and shifting inboard only while the native +/- rail is tapped/visible.
+            val bottomLeftMargin = if (playCompliantModeEnabled) {
+                dp(LEFT_SAFE_MARGIN_DP)
+            } else {
+                safeLeftInset + dp(if (isCompactLowDpi) 16f else 22f)
+            }
             val bottomRightMargin = if (playCompliantModeEnabled) {
-                maxOf(
-                    maxOf(safeRightInset, visRightInset) + bezelPad,
-                    actionStripClearance
-                )
+                if (visRightInset > dp(PLAY_COMPLIANT_VISIBLE_RAIL_THRESHOLD_DP)) {
+                    visRightInset + dp(PLAY_COMPLIANT_VISIBLE_RAIL_GAP_DP)
+                } else {
+                    maxOf(visRightInset + bezelPad, dp(PLAY_COMPLIANT_FLUSH_RIGHT_MARGIN_DP))
+                }
             } else {
                 maxOf(dp(if (isCompactLowDpi) 16f else 18f), safeRightInset + dp(cornerSidePadDp))
             }

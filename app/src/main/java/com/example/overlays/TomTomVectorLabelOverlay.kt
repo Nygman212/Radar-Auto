@@ -167,37 +167,16 @@ class TomTomVectorLabelOverlay(
     }
 
     /**
-     * Optional fallback labels from the active TomTom route / current road name so major corridor
-     * labels appear immediately while vector tiles stream or when offline. Offsets the fallback
-     * anchor forward along [headingDeg] when available so it never collides with the 36dp vehicle
-     * avatar exclusion zone.
+     * Step 9.9.5b-2: Suppresses the custom floating current-street-name pill ahead of the vehicle
+     * avatar (which clipped over the route line and duplicated the Turn Card's current street bar),
+     * while preserving [updateVehicleAvatarExclusion] (36dp exclusion zone around the vehicle avatar).
      */
     fun updateFallbackRouteLabels(
         currentRoadName: String?,
         anchorPoint: LatLngPoint?,
         headingDeg: Double? = null
     ) {
-        val cleaned = currentRoadName?.trim().orEmpty()
-        if (cleaned.isBlank() || anchorPoint == null) {
-            fallbackRouteLabels = emptyList()
-            return
-        }
-        val placedAnchor = if (headingDeg != null && headingDeg.isFinite()) {
-            offsetPointAlongBearing(anchorPoint, headingDeg, FALLBACK_AHEAD_OFFSET_METERS)
-        } else {
-            anchorPoint
-        }
-        val shield = classifyHighwayRef(cleaned)
-        fallbackRouteLabels = listOf(
-            VectorRoadLabel(
-                lat = placedAnchor.lat,
-                lng = placedAnchor.lng,
-                text = shield?.first ?: truncateStreetLabelAtWordBoundary(cleaned, MAX_STREET_LABEL_CHARS),
-                kind = shield?.second ?: ShieldKind.STREET_NAME,
-                roadClassRank = if (shield != null) 0 else 2,
-                dedupeKey = "route_${cleaned.lowercase(Locale.US)}"
-            )
-        )
+        fallbackRouteLabels = emptyList()
     }
 
     /**

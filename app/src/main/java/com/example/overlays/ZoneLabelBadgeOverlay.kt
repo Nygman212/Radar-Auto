@@ -78,7 +78,8 @@ class ZoneLabelBadgeOverlay(
         val label: String,
         val style: BadgeStyle,
         val priority: Int = 0,
-        val autoDismissWhenPassed: Boolean = false
+        val autoDismissWhenPassed: Boolean = false,
+        val isHistoricalCluster: Boolean = true
     )
 
     @Volatile
@@ -344,16 +345,26 @@ class ZoneLabelBadgeOverlay(
 
             scratchDrawRect.set(-halfW, -halfH, halfW, halfH)
             val cornerRadius = halfH
+            if (badge.isHistoricalCluster) {
+                bgPaint.color = HISTORICAL_PILL_BG_ARGB
+                borderPaint.strokeWidth = 1.05f * density
+                borderPaint.color = muteHistoricalColor(badge.style.strokeArgb, alpha = HISTORICAL_BORDER_ALPHA, blendToSlate = 0.38f)
+                dotPaint.color = muteHistoricalColor(badge.style.dotArgb, alpha = HISTORICAL_DOT_ALPHA, blendToSlate = 0.32f)
+                textPaint.color = muteHistoricalColor(badge.style.textArgb, alpha = HISTORICAL_TEXT_ALPHA, blendToSlate = 0.28f)
+            } else {
+                bgPaint.color = LIVE_LOCKOUT_PILL_BG_ARGB
+                borderPaint.strokeWidth = 1.35f * density
+                borderPaint.color = badge.style.strokeArgb
+                dotPaint.color = badge.style.dotArgb
+                textPaint.color = badge.style.textArgb
+            }
             canvas.drawRoundRect(scratchDrawRect, cornerRadius, cornerRadius, bgPaint)
-
-            borderPaint.color = badge.style.strokeArgb
             canvas.drawRoundRect(scratchDrawRect, cornerRadius, cornerRadius, borderPaint)
 
-            dotPaint.color = badge.style.dotArgb
+            val dotRadiusDraw = if (badge.isHistoricalCluster) dotRadius * 0.88f else dotRadius
             val dotCx = -halfW + padH + dotRadius
-            canvas.drawCircle(dotCx, 0f, dotRadius, dotPaint)
+            canvas.drawCircle(dotCx, 0f, dotRadiusDraw, dotPaint)
 
-            textPaint.color = badge.style.textArgb
             textPaint.getFontMetrics(scratchFontMetrics)
             val baselineY = -(scratchFontMetrics.ascent + scratchFontMetrics.descent) * 0.5f
             val textX = dotCx + dotRadius + dotGap
@@ -385,6 +396,25 @@ class ZoneLabelBadgeOverlay(
         const val ICON_ROTATION_ALIGNMENT: String = ProximityRingStyle.ICON_ROTATION_ALIGNMENT
         const val ICON_ROTATE_DEG: Float = ProximityRingStyle.ICON_ROTATE_DEG
         private const val MAX_ONSCREEN_BADGES = 36
+
+        /** Step 9.9.5b-2: Dimmer/muted history pill styling so historical heatmap clusters never look like live cruisers when W 0. */
+        val HISTORICAL_PILL_BG_ARGB: Int = Color.argb(168, 15, 23, 42)
+        val LIVE_LOCKOUT_PILL_BG_ARGB: Int = Color.argb(232, 10, 16, 28)
+        const val HISTORICAL_BORDER_ALPHA: Int = 142
+        const val HISTORICAL_DOT_ALPHA: Int = 156
+        const val HISTORICAL_TEXT_ALPHA: Int = 194
+
+        fun muteHistoricalColor(
+            baseArgb: Int,
+            alpha: Int,
+            blendToSlate: Float = 0.32f
+        ): Int {
+            val t = blendToSlate.coerceIn(0f, 1f)
+            val r = (Color.red(baseArgb) * (1f - t) + 148f * t).toInt().coerceIn(0, 255)
+            val g = (Color.green(baseArgb) * (1f - t) + 163f * t).toInt().coerceIn(0, 255)
+            val b = (Color.blue(baseArgb) * (1f - t) + 184f * t).toInt().coerceIn(0, 255)
+            return Color.argb(alpha.coerceIn(0, 255), r, g, b)
+        }
 
         /**
          * Formats a concise pill label for an RF radar heatmap cluster (e.g., `Ka 34.7`, `K`, `MRCD`, `LASER`).
@@ -516,7 +546,8 @@ class ZoneLabelBadgeOverlay(
                 lng = zone.lng,
                 label = formatLockoutZoneBadge(zone),
                 style = BadgeStyle.GEOFENCE_LOCKOUT,
-                priority = 70
+                priority = 70,
+                isHistoricalCluster = false
             )
         }
     }

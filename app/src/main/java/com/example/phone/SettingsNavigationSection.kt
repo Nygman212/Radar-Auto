@@ -710,6 +710,7 @@ internal fun SettingsMapStyleSection(
                     selected = normalizedMapTheme == theme,
                     onClick = { viewModel.saveSettings(settings.copy(mapViewTheme = theme)) },
                     label = { Text(theme.shortLabel) },
+                    colors = settingsThemeFilterChipColors(),
                     modifier = Modifier.testTag("settings_map_view_chip_${theme.name.lowercase()}")
                 )
             }
@@ -745,6 +746,7 @@ internal fun SettingsMapStyleSection(
                         )
                     },
                     label = { Text(mode.label) },
+                    colors = settingsThemeFilterChipColors(),
                     modifier = Modifier.testTag("map_style_chip_${mode.name.lowercase()}")
                 )
             }
@@ -792,6 +794,7 @@ internal fun SettingsMapStyleSection(
                     selected = settings.machEHeadlightMode == mode,
                     onClick = { viewModel.saveSettings(settings.copy(machEHeadlightMode = mode)) },
                     label = { Text(mode.label) },
+                    colors = settingsThemeFilterChipColors(),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("mache_headlight_mode_${mode.name.lowercase()}")
@@ -955,6 +958,7 @@ internal fun SettingsCorridorFiltersSection(
                     )
                 },
                 label = { Text("Highway (6 mi)") },
+                colors = settingsThemeFilterChipColors(),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("corridor_preset_highway")
@@ -971,6 +975,7 @@ internal fun SettingsCorridorFiltersSection(
                     )
                 },
                 label = { Text("City (2.5 mi)") },
+                colors = settingsThemeFilterChipColors(),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("corridor_preset_city")

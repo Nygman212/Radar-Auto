@@ -27,11 +27,31 @@ class TripSummaryStore(private val context: Context) {
     }
 
     companion object {
-        private const val MAX_STORED_TRIPS = 25
+        const val MAX_SAVED_TRIPS = 30
+        const val MAX_PINNED_TRIPS = 5
+        private const val MAX_STORED_TRIPS = MAX_SAVED_TRIPS
+        const val MAX_PINNED_REACHED_MESSAGE = "Max 5 pinned trips reached — unpin one first"
+
+        /**
+         * Sorts trips with pinned trips first (newest-first by `endedAtMs`), followed by unpinned
+         * trips (newest-first by `endedAtMs`), and enforces [MAX_SAVED_TRIPS] by evicting the
+         * oldest unpinned trips first (FIFO) while never auto-evicting pinned trips.
+         */
+        internal fun enforceFifoAndSort(trips: List<TripSummary>): List<TripSummary> {
+            val distinct = trips.distinctBy { it.id }
+            val pinned = distinct
+                .filter { it.isPinned }
+                .sortedWith(compareByDescending<TripSummary> { it.endedAtMs }.thenByDescending { it.startedAtMs })
+            val unpinned = distinct
+                .filterNot { it.isPinned }
+                .sortedWith(compareByDescending<TripSummary> { it.endedAtMs }.thenByDescending { it.startedAtMs })
+            val remainingUnpinnedCapacity = (MAX_SAVED_TRIPS - pinned.size).coerceAtLeast(0)
+            return pinned + unpinned.take(remainingUnpinnedCapacity)
+        }
 
         internal fun serializeTrips(trips: List<TripSummary>): String {
             val array = JSONArray()
-            trips.take(MAX_STORED_TRIPS).forEach { trip ->
+            enforceFifoAndSort(trips).forEach { trip ->
                 val obj = JSONObject().apply {
                     put("id", trip.id)
                     put("startedAtMs", trip.startedAtMs)
@@ -42,6 +62,7 @@ class TripSummaryStore(private val context: Context) {
                     put("radarAlertsCount", trip.radarAlertsCount)
                     put("hazardAlertsCount", trip.hazardAlertsCount)
                     put("speedTrapsCount", trip.speedTrapsCount)
+                    put("isPinned", trip.isPinned)
                     if (!trip.destinationName.isNullOrBlank()) {
                         put("destinationName", trip.destinationName)
                     }
@@ -78,7 +99,7 @@ class TripSummaryStore(private val context: Context) {
             if (rawJson.isNullOrBlank()) return emptyList()
             return runCatching {
                 val array = JSONArray(rawJson)
-                buildList {
+                val parsed = buildList {
                     for (i in 0 until array.length()) {
                         val obj = array.optJSONObject(i) ?: continue
                         val id = obj.optString("id", "").ifBlank { continue }
@@ -114,11 +135,13 @@ class TripSummaryStore(private val context: Context) {
                                 peakAccelG = obj.optNullableDouble("peakAccelG"),
                                 peakBrakeG = obj.optNullableDouble("peakBrakeG"),
                                 elevationGainMeters = obj.optNullableDouble("elevationGainMeters"),
-                                elevationLossMeters = obj.optNullableDouble("elevationLossMeters")
+                                elevationLossMeters = obj.optNullableDouble("elevationLossMeters"),
+                                isPinned = obj.optBoolean("isPinned", false)
                             )
                         )
                     }
                 }
+                enforceFifoAndSort(parsed)
             }.getOrDefault(emptyList())
         }
 
@@ -141,10 +164,39 @@ class TripSummaryStore(private val context: Context) {
         }
         context.tripHistoryDataStore.edit { prefs ->
             val current = deserializeTrips(prefs[Keys.TRIP_HISTORY_JSON])
-            val updated = (listOf(summary) + current.filterNot { it.id == summary.id })
-                .take(MAX_STORED_TRIPS)
+            val existingPinned = current.firstOrNull { it.id == summary.id }?.isPinned ?: summary.isPinned
+            val merged = summary.copy(isPinned = existingPinned)
+            val updated = enforceFifoAndSort(listOf(merged) + current.filterNot { it.id == summary.id })
             prefs[Keys.TRIP_HISTORY_JSON] = serializeTrips(updated)
         }
+    }
+
+    /**
+     * Toggles the pinned state of [tripId].
+     * Enforces [MAX_PINNED_TRIPS] (5): if attempting to pin a 6th trip while 5 are already pinned,
+     * returns `Result.failure(IllegalStateException(MAX_PINNED_REACHED_MESSAGE))`.
+     */
+    suspend fun toggleTripPinned(tripId: String): Result<Boolean> {
+        if (tripId.isBlank()) return Result.failure(IllegalArgumentException("Invalid trip ID"))
+        var result: Result<Boolean> = Result.failure(IllegalArgumentException("Trip not found"))
+        context.tripHistoryDataStore.edit { prefs ->
+            val current = deserializeTrips(prefs[Keys.TRIP_HISTORY_JSON])
+            val target = current.firstOrNull { it.id == tripId } ?: return@edit
+            val nextPinned = !target.isPinned
+            val currentPinnedCount = current.count { it.isPinned }
+            if (nextPinned && currentPinnedCount >= MAX_PINNED_TRIPS) {
+                result = Result.failure(IllegalStateException(MAX_PINNED_REACHED_MESSAGE))
+                return@edit
+            }
+            val updated = enforceFifoAndSort(
+                current.map { trip ->
+                    if (trip.id == tripId) trip.copy(isPinned = nextPinned) else trip
+                }
+            )
+            prefs[Keys.TRIP_HISTORY_JSON] = serializeTrips(updated)
+            result = Result.success(nextPinned)
+        }
+        return result
     }
 
     suspend fun deleteTrip(tripId: String) {
@@ -160,9 +212,18 @@ class TripSummaryStore(private val context: Context) {
         }
     }
 
+    /**
+     * Clears unpinned trips only, preserving any pinned trips.
+     */
     suspend fun clearHistory() {
         context.tripHistoryDataStore.edit { prefs ->
-            prefs.remove(Keys.TRIP_HISTORY_JSON)
+            val current = deserializeTrips(prefs[Keys.TRIP_HISTORY_JSON])
+            val pinnedOnly = current.filter { it.isPinned }
+            if (pinnedOnly.isEmpty()) {
+                prefs.remove(Keys.TRIP_HISTORY_JSON)
+            } else {
+                prefs[Keys.TRIP_HISTORY_JSON] = serializeTrips(pinnedOnly)
+            }
         }
     }
 }

@@ -495,7 +495,12 @@ internal fun buildVehicleAvatarPreviewSubtitle(
                 GenericRoofStyle.GLOSS_BLACK -> " • Gloss Black Roof"
                 else -> ""
             }
-            "$paintWithFinishLabel • ${appearance.pickupCabStyle.shortLabel} • ${appearance.pickupBedLength.shortLabel}$roofSuffix • $bedMode"
+            val stripeSuffix = if (effectiveStripe != VehicleStripeStyle.NONE) {
+                " • ${appearance.resolvedStripeDisplayName}"
+            } else {
+                ""
+            }
+            "$paintWithFinishLabel • ${appearance.pickupCabStyle.shortLabel} • ${appearance.pickupBedLength.shortLabel}$roofSuffix • $bedMode$stripeSuffix"
         }
         VehicleAvatarModel.MOTORCYCLE -> {
             val stripePart = if (effectiveStripe != VehicleStripeStyle.NONE) {
@@ -1780,9 +1785,18 @@ internal fun VehicleAvatarModelControls(
     previewOpenRoof: Boolean = false,
     onTogglePreviewOpenRoof: ((Boolean) -> Unit)? = null,
     testReactiveEffectsActive: Boolean = false,
-    onToggleTestReactiveEffects: ((Boolean) -> Unit)? = null
+    onToggleTestReactiveEffects: ((Boolean) -> Unit)? = null,
+    includeBodyVariantControls: Boolean = true
 ) {
     val model = appearance.model
+
+    if (includeBodyVariantControls) {
+        VehicleModelBodyVariantSectionContent(
+            appearance = appearance,
+            onUpdateAppearance = onUpdateAppearance,
+            includeMustangSoftTopSelectorInline = false
+        )
+    }
 
     AnimatedVisibility(visible = model != VehicleAvatarModel.MYSTERY) {
         VehiclePaintFinishSelector(
@@ -1791,26 +1805,20 @@ internal fun VehicleAvatarModelControls(
         )
     }
 
-    VehicleModelBodyVariantSectionContent(
-        appearance = appearance,
-        onUpdateAppearance = onUpdateAppearance,
-        includeMustangSoftTopSelectorInline = true
-    )
-
-    VehicleRoofTrimCabinSectionContent(
-        appearance = appearance,
-        onUpdateAppearance = onUpdateAppearance,
-        previewOpenRoof = previewOpenRoof,
-        onTogglePreviewOpenRoof = onTogglePreviewOpenRoof,
-        includeMustangSoftTopSelector = false
-    )
-
     AnimatedVisibility(visible = model.supportsStripes) {
         VehicleStripesSectionContent(
             appearance = appearance,
             onUpdateAppearance = onUpdateAppearance
         )
     }
+
+    VehicleRoofTrimCabinSectionContent(
+        appearance = appearance,
+        onUpdateAppearance = onUpdateAppearance,
+        previewOpenRoof = previewOpenRoof,
+        onTogglePreviewOpenRoof = onTogglePreviewOpenRoof,
+        includeMustangSoftTopSelector = true
+    )
 
     VehicleHeadlightBeamTempSectionContent(
         appearance = appearance,

@@ -345,6 +345,41 @@ fun SettingsScreen(
     }
 }
 
+internal fun contrastSafeOnAccent(accent: Color): Color {
+    val lum = 0.2126f * accent.red + 0.7152f * accent.green + 0.0722f * accent.blue
+    return if (lum > 0.45f) Color(0xFF0A0E14) else Color.White
+}
+
+@Composable
+internal fun settingsThemePrimaryButtonColors() = ButtonDefaults.filledTonalButtonColors(
+    containerColor = RadarTheme.colors.accent,
+    contentColor = contrastSafeOnAccent(RadarTheme.colors.accent),
+    disabledContainerColor = RadarTheme.colors.cardElevated,
+    disabledContentColor = RadarTheme.colors.textMuted
+)
+
+@Composable
+internal fun settingsThemeFilterChipColors() = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+    containerColor = RadarTheme.colors.cardElevated,
+    labelColor = RadarTheme.colors.textPrimary,
+    iconColor = RadarTheme.colors.textSecondary,
+    selectedContainerColor = RadarTheme.colors.accent,
+    selectedLabelColor = contrastSafeOnAccent(RadarTheme.colors.accent),
+    selectedLeadingIconColor = contrastSafeOnAccent(RadarTheme.colors.accent),
+    selectedTrailingIconColor = contrastSafeOnAccent(RadarTheme.colors.accent),
+    disabledContainerColor = RadarTheme.colors.card,
+    disabledLabelColor = RadarTheme.colors.textMuted
+)
+
+@Composable
+internal fun settingsThemeSliderColors() = androidx.compose.material3.SliderDefaults.colors(
+    thumbColor = RadarTheme.colors.accent,
+    activeTrackColor = RadarTheme.colors.accent,
+    inactiveTrackColor = RadarTheme.colors.outline,
+    activeTickColor = contrastSafeOnAccent(RadarTheme.colors.accent).copy(alpha = 0.7f),
+    inactiveTickColor = RadarTheme.colors.textMuted.copy(alpha = 0.6f)
+)
+
 @Composable
 internal fun SliderSettingRow(
     title: String,
@@ -367,8 +402,8 @@ internal fun SliderSettingRow(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
                 color = colors.textPrimary,
-                maxLines = 1,
-                softWrap = false,
+                maxLines = 2,
+                softWrap = true,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .weight(1f)
@@ -393,6 +428,7 @@ internal fun SliderSettingRow(
             onValueChangeFinished = { onValueCommitted(localValue) },
             valueRange = valueRange,
             steps = steps,
+            colors = settingsThemeSliderColors(),
             modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier
         )
     }

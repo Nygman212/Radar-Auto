@@ -217,15 +217,19 @@ object ThemePackImporter {
             stagingDir.mkdirs()
             val canonicalStagingPrefix = stagingDir.canonicalPath + File.separator
 
-            // Compute shared alignment crop box across vehicle.layers.* so overlays stay pixel-aligned
-            val layerPaths = parsedSpec.vehicle.layers.allReferencedAssets()
-            val layerBytesMap = buildMap<String, ByteArray> {
-                layerPaths.forEach { path -> entries[path]?.let { put(path, it) } }
+            // Compute a shared pack-wide alignment crop box across vehicle.layers.* AND all
+            // colorSwatches[*].asset PNGs so every swatch and overlay layer (stripes, roofDown,
+            // sunroofOpen, alertFlash) shares the exact same canvas transform inside 256×256.
+            val allPackImagePaths = parsedSpec.vehicle.allReferencedImageAssets()
+            val packBytesMap = buildMap<String, ByteArray> {
+                allPackImagePaths.forEach { path -> entries[path]?.let { put(path, it) } }
             }
+            val canonicalBasePath = parsedSpec.vehicle.layers.base
+                ?: parsedSpec.vehicle.colorSwatches.firstNotNullOfOrNull { it.asset }
             val sharedLayerBounds = try {
                 ThemeAssetNormalizer.computeAlignedLayerBounds(
-                    layerBytesByPath = layerBytesMap,
-                    basePath = parsedSpec.vehicle.layers.base
+                    layerBytesByPath = packBytesMap,
+                    basePath = canonicalBasePath
                 )
             } catch (e: Throwable) {
                 return ThemeImportResult.Failure(
@@ -234,7 +238,7 @@ object ThemePackImporter {
             }
 
             // Normalize every referenced vehicle layer PNG AND every per-swatch PNG to centered 256×256
-            val layerPathSet = layerPaths.toSet()
+            // using the shared pack-wide bounding box so swatches never vary in scale or drift from stripes.
             for (imagePath in vehicleImagePaths) {
                 val destFile = File(stagingDir, imagePath)
                 if (!destFile.canonicalPath.startsWith(canonicalStagingPrefix)) {
@@ -242,13 +246,12 @@ object ThemePackImporter {
                 }
                 val bytes = entries[imagePath]
                     ?: return ThemeImportResult.Failure("Missing vehicle image '$imagePath'.")
-                val alignmentBounds = if (imagePath in layerPathSet) sharedLayerBounds else null
                 try {
                     ThemeAssetNormalizer.normalizePngTo256(
                         bytes = bytes,
                         assetLabel = imagePath,
                         destinationFile = destFile,
-                        sharedAlignmentBounds = alignmentBounds
+                        sharedAlignmentBounds = sharedLayerBounds
                     )
                 } catch (e: Throwable) {
                     return ThemeImportResult.Failure(

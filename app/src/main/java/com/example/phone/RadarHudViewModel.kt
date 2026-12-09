@@ -1787,6 +1787,19 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleTripPinned(tripId: String, onResult: (Result<Boolean>) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = tripSummaryStore.toggleTripPinned(tripId)
+            result.onSuccess { isPinned ->
+                RadarAppState.appendLog(
+                    "TRIP",
+                    if (isPinned) "Pinned saved trip ($tripId)" else "Unpinned saved trip ($tripId)"
+                )
+            }
+            onResult(result)
+        }
+    }
+
     fun clearTripHistory() {
         viewModelScope.launch { tripSummaryStore.clearHistory() }
     }

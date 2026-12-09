@@ -345,9 +345,12 @@ class SettingsStore(private val context: Context) {
                 ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0,
             gForceCalibrationLongOffset = prefs[Keys.G_FORCE_CAL_LONG_OFFSET]
                 ?.takeIf { it.isFinite() }?.coerceIn(-1.5, 1.5) ?: 0.0,
-            minTripDistanceMiles = (prefs[Keys.MIN_TRIP_DISTANCE_MILES]
-                ?: RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES)
-                .coerceIn(
+            minTripDistanceMiles = (
+                kotlin.math.round(
+                    (prefs[Keys.MIN_TRIP_DISTANCE_MILES]
+                        ?: RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES) * 20f
+                ) / 20f
+                ).coerceIn(
                     RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
                     RadarHudSettings.MAX_TRIP_DISTANCE_MILES
                 ),

@@ -267,11 +267,21 @@ internal fun SettingsBsmFilterDrawer(
 
                         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-                        Text(
-                            text = stringResource(R.string.bsm_manufacturers_header),
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.accent
-                        )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Manufacturer K-Band Windows",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accent
+                            )
+                            Text(
+                                text = "(24.050–24.250 GHz)",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                        }
 
                         // Quick profile chips (Top 5 Noisy / All 10 / None)
                         FlowWrapRow(
@@ -284,6 +294,7 @@ internal fun SettingsBsmFilterDrawer(
                                     onSaveSettings(settings.copy(enabledBsmManufacturers = BsmManufacturer.DEFAULT_ENABLED))
                                 },
                                 label = { Text("Top 5 Noisy") },
+                                colors = settingsThemeFilterChipColors(),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("bsm_preset_top5")
@@ -294,6 +305,7 @@ internal fun SettingsBsmFilterDrawer(
                                     onSaveSettings(settings.copy(enabledBsmManufacturers = BsmManufacturer.entries.toSet()))
                                 },
                                 label = { Text("All 10") },
+                                colors = settingsThemeFilterChipColors(),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("bsm_preset_all")
@@ -304,6 +316,7 @@ internal fun SettingsBsmFilterDrawer(
                                     onSaveSettings(settings.copy(enabledBsmManufacturers = emptySet()))
                                 },
                                 label = { Text("None") },
+                                colors = settingsThemeFilterChipColors(),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("bsm_preset_none")

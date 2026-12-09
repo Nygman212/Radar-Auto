@@ -32,8 +32,11 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,6 +68,7 @@ import com.example.R
 import com.example.service.TelemetryExportFormat
 import com.example.service.TelemetryLogExporter
 import com.example.state.TripSummary
+import com.example.trip.TripSummaryStore
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import java.text.SimpleDateFormat
@@ -99,10 +103,11 @@ private data class PendingTripExport(
 
 /**
  * Collapsible Saved Trips section mounted on the Cockpit tab (collapsed by default).
- * Lists all stored trips (up to 25) with collision-free headers, vehicle & duration metadata,
- * tap-to-expand inline details (alert breakdown, start/end timestamps, Phase 5 G-force peak &
- * elevation gain/loss), single-trip delete, and Play-compliant CSV/JSON export via FileProvider
- * Share Sheet or Storage Access Framework (`ACTION_CREATE_DOCUMENT`).
+ * Lists all stored trips (up to 30 FIFO, with up to 5 pinned trips protected from auto-eviction)
+ * with collision-free headers, vehicle & duration metadata, tap-to-expand inline details
+ * (alert breakdown, start/end timestamps, Phase 5 G-force peak & elevation gain/loss),
+ * theme-skinned Pin / Star toggle, single-trip delete, and Play-compliant CSV/JSON export
+ * via FileProvider Share Sheet or Storage Access Framework (`ACTION_CREATE_DOCUMENT`).
  */
 @Composable
 internal fun CockpitSavedTripsSection(
@@ -112,7 +117,13 @@ internal fun CockpitSavedTripsSection(
 ) {
     val colors = RadarTheme.colors
     val context = LocalContext.current
-    val trips by viewModel.tripHistory.collectAsStateWithLifecycle()
+    val rawTrips by viewModel.tripHistory.collectAsStateWithLifecycle()
+    val trips = remember(rawTrips) {
+        val (pinned, unpinned) = rawTrips.partition { it.isPinned }
+        pinned.sortedByDescending { it.endedAtMs } + unpinned.sortedByDescending { it.endedAtMs }
+    }
+    val pinnedCount = remember(trips) { trips.count { it.isPinned } }
+    val unpinnedCount = trips.size - pinnedCount
 
     var expandedTripId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmDeleteTrip by remember { mutableStateOf<TripSummary?>(null) }
@@ -154,15 +165,22 @@ internal fun CockpitSavedTripsSection(
     val subtitle = if (trips.isEmpty()) {
         "No trips recorded yet"
     } else {
-        val latest = trips.first()
-        "${trips.size} saved • Latest: ${latest.displayVehicleName} (${latest.formatDurationCompact()})"
+        val latest = trips.maxByOrNull { it.endedAtMs } ?: trips.first()
+        val pinnedSuffix = if (pinnedCount > 0) " • Pinned $pinnedCount/${TripSummaryStore.MAX_PINNED_TRIPS}" else ""
+        "${trips.size} saved$pinnedSuffix • Latest: ${latest.displayVehicleName} (${latest.formatDurationCompact()})"
+    }
+
+    val badgeText = if (pinnedCount > 0) {
+        "${trips.size} • Pinned $pinnedCount/${TripSummaryStore.MAX_PINNED_TRIPS}"
+    } else {
+        "${trips.size}"
     }
 
     CollapsibleSectionCard(
         title = stringResource(R.string.cockpit_saved_trips_title),
         subtitle = subtitle,
         icon = Icons.Default.History,
-        badgeText = "${trips.size}",
+        badgeText = badgeText,
         badgeColor = if (trips.isNotEmpty()) colors.accentContainer else colors.cardElevated,
         badgeContentColor = if (trips.isNotEmpty()) colors.onAccentContainer else colors.textSecondary,
         initiallyExpanded = false,
@@ -182,25 +200,61 @@ internal fun CockpitSavedTripsSection(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "${trips.size} saved ${if (trips.size == 1) "trip" else "trips"} • Tap a card for details",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(end = 8.dp)
-                )
+                        .padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${trips.size}/${TripSummaryStore.MAX_SAVED_TRIPS} saved • Tap a card for details",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (pinnedCount > 0) {
+                        Surface(
+                            color = colors.accentContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                            modifier = Modifier.testTag("cockpit_saved_trips_pinned_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PushPin,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Pinned $pinnedCount/${TripSummaryStore.MAX_PINNED_TRIPS}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = MonoFontFamily,
+                                    color = colors.onAccentContainer,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
                 TextButton(
                     onClick = { confirmClearAll = true },
+                    enabled = unpinnedCount > 0,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("cockpit_saved_trips_clear_all_button")
                 ) {
                     Text(
                         text = stringResource(R.string.cockpit_saved_trips_clear_all),
-                        color = colors.dangerAccent,
+                        color = if (unpinnedCount > 0) colors.dangerAccent else colors.textSecondary.copy(alpha = 0.5f),
                         maxLines = 1,
                         softWrap = false
                     )
@@ -229,6 +283,24 @@ internal fun CockpitSavedTripsSection(
                         endDateText = detailDateFmt.format(Date(trip.endedAtMs)),
                         onToggleExpand = {
                             expandedTripId = if (isExpanded) null else trip.id
+                        },
+                        onTogglePin = {
+                            viewModel.toggleTripPinned(trip.id) { result ->
+                                result.fold(
+                                    onSuccess = { nowPinned ->
+                                        isErrorStatus = false
+                                        statusMessage = if (nowPinned) {
+                                            "Trip pinned (${pinnedCount + 1}/${TripSummaryStore.MAX_PINNED_TRIPS})"
+                                        } else {
+                                            "Trip unpinned"
+                                        }
+                                    },
+                                    onFailure = { err ->
+                                        isErrorStatus = true
+                                        statusMessage = err.message ?: TripSummaryStore.MAX_PINNED_REACHED_MESSAGE
+                                    }
+                                )
+                            }
                         },
                         onRequestExport = { format ->
                             exportChoiceDialog = PendingTripExport(trip = trip, format = format)
@@ -366,13 +438,18 @@ internal fun CockpitSavedTripsSection(
         )
     }
 
-    // Clear all trips confirmation dialog
+    // Clear unpinned trips confirmation dialog (pinned trips are preserved)
     if (confirmClearAll) {
+        val confirmBody = if (pinnedCount > 0) {
+            "Clear $unpinnedCount unpinned saved ${if (unpinnedCount == 1) "trip" else "trips"}? Your $pinnedCount pinned ${if (pinnedCount == 1) "trip" else "trips"} will be preserved."
+        } else {
+            stringResource(R.string.cockpit_saved_trips_clear_confirm_body, trips.size)
+        }
         AlertDialog(
             onDismissRequest = { confirmClearAll = false },
             title = { Text(stringResource(R.string.cockpit_saved_trips_clear_confirm_title)) },
             text = {
-                Text(stringResource(R.string.cockpit_saved_trips_clear_confirm_body, trips.size))
+                Text(confirmBody)
             },
             confirmButton = {
                 Button(
@@ -413,6 +490,7 @@ private fun SavedTripExpandableCard(
     startDateText: String,
     endDateText: String,
     onToggleExpand: () -> Unit,
+    onTogglePin: () -> Unit,
     onRequestExport: (TelemetryExportFormat) -> Unit,
     onRequestDelete: () -> Unit
 ) {
@@ -439,7 +517,11 @@ private fun SavedTripExpandableCard(
         color = colors.cardElevated,
         border = BorderStroke(
             width = 1.dp,
-            color = if (isExpanded) colors.accent.copy(alpha = 0.65f) else colors.outline.copy(alpha = 0.7f)
+            color = when {
+                isExpanded -> colors.accent.copy(alpha = 0.65f)
+                trip.isPinned -> colors.accent.copy(alpha = 0.55f)
+                else -> colors.outline.copy(alpha = 0.7f)
+            }
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -455,11 +537,22 @@ private fun SavedTripExpandableCard(
                     .padding(horizontal = 12.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Row 1: Title + guaranteed horizontal spacing + timestamp + expand chevron
+                // Row 1: Subtle pin icon (if pinned) + Title + guaranteed horizontal spacing + timestamp + expand chevron
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (trip.isPinned) {
+                        Icon(
+                            imageVector = Icons.Default.PushPin,
+                            contentDescription = "Pinned trip",
+                            tint = colors.accent,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .testTag("saved_trip_pinned_icon_${trip.id}")
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
                     Text(
                         text = tripTitle,
                         style = MaterialTheme.typography.titleSmall,
@@ -718,14 +811,48 @@ private fun SavedTripExpandableCard(
                         }
                     }
 
-                    // Single-trip action row: Export CSV, Export JSON, Delete
+                    // Single-trip action row: Pin/Unpin, Export CSV, Export JSON, Delete
+                    val onAccentColor = contrastSafeOnAccent(colors.accent)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
+                            onClick = onTogglePin,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (trip.isPinned) colors.accent else colors.cardElevated,
+                                contentColor = if (trip.isPinned) onAccentColor else colors.textPrimary
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (trip.isPinned) colors.accent else colors.accent.copy(alpha = 0.7f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("saved_trip_pin_${trip.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (trip.isPinned) Icons.Default.Star else Icons.Default.StarBorder,
+                                contentDescription = if (trip.isPinned) "Unpin trip" else "Pin trip",
+                                tint = if (trip.isPinned) onAccentColor else colors.accent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (trip.isPinned) "Pinned" else "Pin",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (trip.isPinned) onAccentColor else colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        OutlinedButton(
                             onClick = { onRequestExport(TelemetryExportFormat.CSV) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.7f)),
                             modifier = Modifier
@@ -751,7 +878,7 @@ private fun SavedTripExpandableCard(
 
                         OutlinedButton(
                             onClick = { onRequestExport(TelemetryExportFormat.JSON) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.7f)),
                             modifier = Modifier
@@ -777,7 +904,7 @@ private fun SavedTripExpandableCard(
 
                         OutlinedButton(
                             onClick = onRequestDelete,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.75f)),
                             modifier = Modifier

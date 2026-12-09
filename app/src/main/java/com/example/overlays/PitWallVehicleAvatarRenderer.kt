@@ -247,6 +247,20 @@ object PitWallVehicleAvatarRenderer {
     }
 
     /**
+     * Returns the frame ticker interval in milliseconds for the ephemeral Pit Wall customizer
+     * mini-preview when either `Test Alert Flash` (~4.0 Hz strobe) or `Preview Wet Track` /
+     * live wet track (~1.5 Hz pulse) is active, or `null` when static.
+     */
+    fun previewRainLightTickerIntervalMs(
+        isWetTrackOrPreviewWet: Boolean,
+        previewAlertFlashActive: Boolean
+    ): Long? = when {
+        previewAlertFlashActive -> BOGEY_STROBE_TICK_INTERVAL_MS
+        isWetTrackOrPreviewWet -> WET_PULSE_TICK_INTERVAL_MS
+        else -> null
+    }
+
+    /**
      * Resolves the weather- and bogey-reactive FIA rear rain light state:
      * - Active radar bogey or `GHOST_TAIL` hold (when [alertFlashesAllowed] is true) ->
      *   rapid high-visibility red strobe (`~4.0 Hz`).

@@ -444,9 +444,39 @@ object ModelPaintCatalog {
         )
     )
 
-    fun swatchesFor(model: VehicleAvatarModel): List<ModelPaintSwatch> = when (model) {
-        VehicleAvatarModel.LUCID_AIR -> lucidAirSwatches
-        VehicleAvatarModel.BMW_E93 -> bmwE93Swatches
+    /**
+     * Generic / Custom Archetypes: 10 clean, non-branded generic paint names mapped from the
+     * exact same underlying [VehiclePaintColor] storage keys and hex/ARGB values.
+     */
+    private val genericArchetypeSwatches: List<ModelPaintSwatch> = VehiclePaintColor.factoryEntries.map { paint ->
+        val genericLabel = when (paint) {
+            VehiclePaintColor.OXFORD_WHITE -> "Glacier White"
+            VehiclePaintColor.ICONIC_SILVER -> "Silver Metallic"
+            VehiclePaintColor.CARBONIZED_GRAY -> "Charcoal Gray"
+            VehiclePaintColor.SHADOW_BLACK -> "Jet Black"
+            VehiclePaintColor.RAPID_RED -> "Crimson Red"
+            VehiclePaintColor.VELOCITY_BLUE -> "Royal Blue"
+            VehiclePaintColor.GRABBER_BLUE -> "Cobalt Blue"
+            VehiclePaintColor.GRABBER_YELLOW -> "Sunburst Yellow"
+            VehiclePaintColor.CYBER_ORANGE -> "Tangerine Orange"
+            VehiclePaintColor.ERUPTION_GREEN -> "Racing Green"
+            VehiclePaintColor.CUSTOM -> paint.displayName
+        }
+        ModelPaintSwatch(
+            paintColor = paint,
+            displayName = genericLabel,
+            baseArgb = paint.baseArgb,
+            highlightArgb = paint.highlightArgb,
+            midtoneArgb = paint.midtoneArgb,
+            shadowArgb = paint.shadowArgb,
+            isLightPaint = paint.isLightPaint
+        )
+    }
+
+    fun swatchesFor(model: VehicleAvatarModel): List<ModelPaintSwatch> = when {
+        model == VehicleAvatarModel.LUCID_AIR -> lucidAirSwatches
+        model == VehicleAvatarModel.BMW_E93 -> bmwE93Swatches
+        model.isGenericArchetype -> genericArchetypeSwatches
         else -> standardSwatches
     }
 

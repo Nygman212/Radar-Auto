@@ -659,7 +659,7 @@ internal fun VehicleAvatarGalleryCard(
                 }
             }
 
-            // 1. 2-Tab Model Picker ("Custom Bodies" / "Featured Models" + "?" Mystery slot)
+            // 1. 2-Tab Model Picker ("Custom Bodies" / "Featured Models" + "?" Mystery slot) + Body Sub-Controls
             VehicleModelTwoTabPicker(
                 selectedModel = selectedModel,
                 onSelectModel = { model ->
@@ -683,7 +683,13 @@ internal fun VehicleAvatarGalleryCard(
                 tabTagPrefix = "avatar_model_tab"
             )
 
-            // 2. Model-Filtered Factory Paint Swatches + "+ Custom" HSV Wheel / Hex Picker (Hidden for Mystery ? slot)
+            VehicleModelBodyVariantSectionContent(
+                appearance = appearance,
+                onUpdateAppearance = saveAppearanceMutation,
+                includeMustangSoftTopSelectorInline = false
+            )
+
+            // 2. Exterior Paint Color & Finish (Swatches + "+ Custom" HSV Wheel / Hex Picker; hidden for Mystery ? slot)
             AnimatedVisibility(visible = selectedModel != VehicleAvatarModel.MYSTERY) {
                 BodyPaintPaletteSection(
                     appearance = appearance,
@@ -695,15 +701,15 @@ internal fun VehicleAvatarGalleryCard(
                 )
             }
 
-            // 3. Model-Specific Controls (Mustang Body/Soft-Top, BMW E93 Hardtop, Shared Convertible
-            //    Interior & Weather Automation, Lucid Roof/Arch, Flex Roof/Rails, Clipped Stripes, Reactive Effects)
+            // 2b–4. Paint Finish, Racing Stripes, and Remaining Vehicle Options (Roof/Trim/Cabin, Headlight Beam, Reactive Effects)
             VehicleAvatarModelControls(
                 appearance = appearance,
                 onUpdateAppearance = saveAppearanceMutation,
                 previewOpenRoof = previewOpenRoof,
                 onTogglePreviewOpenRoof = { previewOpenRoof = it },
                 testReactiveEffectsActive = testReactiveEffectsActive,
-                onToggleTestReactiveEffects = { testReactiveEffectsActive = it }
+                onToggleTestReactiveEffects = { testReactiveEffectsActive = it },
+                includeBodyVariantControls = false
             )
         }
     }

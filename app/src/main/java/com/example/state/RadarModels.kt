@@ -838,12 +838,13 @@ data class RadarHudSettings(
     }
 
     companion object {
-        const val DEFAULT_MIN_TRIP_DISTANCE_MILES: Float = 0.25f
+        const val DEFAULT_MIN_TRIP_DISTANCE_MILES: Float = 0.30f
         const val MIN_TRIP_DISTANCE_MILES: Float = 0.05f
         const val MAX_TRIP_DISTANCE_MILES: Float = 2.00f
         const val DEFAULT_MIN_TRIP_DURATION_MINUTES: Int = 3
         const val MIN_TRIP_DURATION_MINUTES: Int = 0
         const val MAX_TRIP_DURATION_MINUTES: Int = 15
+        const val MIN_TRIP_AVERAGE_SPEED_MPH: Double = 3.0
         const val DEFAULT_COCKPIT_UPCOMING_STEPS_COUNT: Int = 3
         const val MIN_COCKPIT_UPCOMING_STEPS_COUNT: Int = 3
         const val MAX_COCKPIT_UPCOMING_STEPS_COUNT: Int = 4
@@ -974,7 +975,7 @@ enum class VehicleAvatarModel(
     CONVERTIBLE("Convertible / Roadster", "Convertible / Roadster", supportsStripes = true, isGenericArchetype = true),
     CROSSOVER_CUV("Crossover / EV Fastback", "Crossover / EV Fastback", supportsStripes = false, isGenericArchetype = true),
     SUV_4X4("SUV / 4x4", "SUV / 4x4", supportsStripes = false, isGenericArchetype = true),
-    PICKUP_TRUCK("Pickup Truck", "Pickup Truck", supportsStripes = false, isGenericArchetype = true),
+    PICKUP_TRUCK("Pickup Truck", "Pickup Truck", supportsStripes = true, isGenericArchetype = true),
     MOTORCYCLE("Motorcycle", "Motorcycle", supportsStripes = true, isGenericArchetype = true),
 
     // Mystery (?) 5-Pack Slot
@@ -1514,7 +1515,8 @@ data class TripSummary(
     val peakAccelG: Double? = null,
     val peakBrakeG: Double? = null,
     val elevationGainMeters: Double? = null,
-    val elevationLossMeters: Double? = null
+    val elevationLossMeters: Double? = null,
+    val isPinned: Boolean = false
 ) {
     val totalAlerts: Int get() = radarAlertsCount + hazardAlertsCount
     val alertedSpeedTrapsEncountered: Int get() = speedTrapsCount + radarAlertsCount

@@ -411,19 +411,15 @@ class TripSessionTracker {
 
         val durationMs = (nowMs - startedAtMs).coerceAtLeast(0L)
         if (!forceSave) {
-            if (minDistanceMiles != null || minDurationMinutes != null) {
-                val requiredDistance = (minDistanceMiles ?: com.example.state.RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES.toDouble())
-                    .coerceAtLeast(0.0)
-                val requiredDurationMs = (minDurationMinutes ?: com.example.state.RadarHudSettings.DEFAULT_MIN_TRIP_DURATION_MINUTES)
-                    .coerceAtLeast(0) * 60_000L
-                if (snap.distanceMiles < requiredDistance || durationMs < requiredDurationMs) {
-                    return null
-                }
-            } else {
-                val hasMeaningfulData = snap.distanceMiles >= 0.02 || snap.totalAlerts > 0 || durationMs >= 10_000L
-                if (!hasMeaningfulData) {
-                    return null
-                }
+            val requiredDistance = (minDistanceMiles ?: com.example.state.RadarHudSettings.DEFAULT_MIN_TRIP_DISTANCE_MILES.toDouble())
+                .coerceAtLeast(0.0)
+            val requiredDurationMs = (minDurationMinutes ?: com.example.state.RadarHudSettings.DEFAULT_MIN_TRIP_DURATION_MINUTES)
+                .coerceAtLeast(0) * 60_000L
+            if (snap.distanceMiles <= requiredDistance ||
+                durationMs < requiredDurationMs ||
+                snap.averageSpeedMph < com.example.state.RadarHudSettings.MIN_TRIP_AVERAGE_SPEED_MPH
+            ) {
+                return null
             }
         }
 

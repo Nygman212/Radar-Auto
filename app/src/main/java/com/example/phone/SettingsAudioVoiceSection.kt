@@ -149,6 +149,7 @@ internal fun SettingsAudioVoiceSection(
                     viewModel.saveSettings(settings.copy(silentXBandAlerts = !settings.silentXBandAlerts))
                 },
                 label = { Text("Mute X-Band") },
+                colors = settingsThemeFilterChipColors(),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("chip_silent_x_band")
@@ -159,6 +160,7 @@ internal fun SettingsAudioVoiceSection(
                     viewModel.saveSettings(settings.copy(silentKBandAlerts = !settings.silentKBandAlerts))
                 },
                 label = { Text("Mute K-Band") },
+                colors = settingsThemeFilterChipColors(),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("chip_silent_k_band")
@@ -294,24 +296,28 @@ internal fun SettingsAudioVoiceSection(
             ) {
                 FilledTonalButton(
                     onClick = { viewModel.previewBandTone(RadarBand.KA) },
+                    colors = settingsThemePrimaryButtonColors(),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("preview_tone_ka")
                 ) { Text("Test Ka") }
                 FilledTonalButton(
                     onClick = { viewModel.previewBandTone(RadarBand.LASER) },
+                    colors = settingsThemePrimaryButtonColors(),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("preview_tone_laser")
                 ) { Text("Test Laser") }
                 FilledTonalButton(
                     onClick = { viewModel.previewBandTone(RadarBand.KA, isInstantOn = true) },
+                    colors = settingsThemePrimaryButtonColors(),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("preview_tone_io")
                 ) { Text("Test I/O") }
                 FilledTonalButton(
                     onClick = { viewModel.previewBandTone(RadarBand.K) },
+                    colors = settingsThemePrimaryButtonColors(),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("preview_tone_k")
@@ -321,6 +327,7 @@ internal fun SettingsAudioVoiceSection(
         Spacer(modifier = Modifier.height(4.dp))
         FilledTonalButton(
             onClick = { viewModel.testAudioDucking() },
+            colors = settingsThemePrimaryButtonColors(),
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)

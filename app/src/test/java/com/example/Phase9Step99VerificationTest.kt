@@ -593,10 +593,16 @@ class Phase9Step99VerificationTest {
             "Play-Compliant AA topContainerTopMarginPx (${playMetrics.topContainerTopMarginPx}px) must clear top ActionStrip ($expectedTopStripClearance px)",
             playMetrics.topContainerTopMarginPx >= expectedTopStripClearance
         )
-        val expectedBottomStripClearance = (68f * playMetrics.surfaceDensity).toInt()
+        val expectedTopRightActionStripClearance = (68f * playMetrics.surfaceDensity).toInt()
         assertTrue(
-            "Play-Compliant AA bottomRightMarginPx (${playMetrics.bottomRightMarginPx}px) must clear ActionStrip ($expectedBottomStripClearance px)",
-            playMetrics.bottomRightMarginPx >= expectedBottomStripClearance
+            "Play-Compliant AA rightAlertRightMarginPx (${playMetrics.rightAlertRightMarginPx}px) must preserve 68dp ActionStrip clearance ($expectedTopRightActionStripClearance px)",
+            playMetrics.rightAlertRightMarginPx >= expectedTopRightActionStripClearance
+        )
+        val expectedFlushRightMargin = (AutoViewportMetrics.PLAY_COMPLIANT_FLUSH_RIGHT_MARGIN_DP * playMetrics.surfaceDensity).toInt()
+        assertEquals(
+            "Play-Compliant AA bottomRightMarginPx must sit flush at 14dp when native +/- rail auto-hides",
+            expectedFlushRightMargin,
+            playMetrics.bottomRightMarginPx
         )
         assertEquals(1.0f, playMetrics.topHudFontScale, 0.001f)
     }

@@ -521,8 +521,7 @@ internal fun SettingsSmartProtectionSection(
 ) {
     val colors = RadarTheme.colors
     val pollingMode by viewModel.pollingModeState.collectAsStateWithLifecycle()
-    val avgZone by viewModel.averageSpeedZone.collectAsStateWithLifecycle()
-    val minDistMiles = settings.minTripDistanceMiles.coerceIn(
+    val minDistMiles = ((settings.minTripDistanceMiles * 20f).roundToInt() / 20f).coerceIn(
         RadarHudSettings.MIN_TRIP_DISTANCE_MILES,
         RadarHudSettings.MAX_TRIP_DISTANCE_MILES
     )
@@ -530,6 +529,13 @@ internal fun SettingsSmartProtectionSection(
         RadarHudSettings.MIN_TRIP_DURATION_MINUTES,
         RadarHudSettings.MAX_TRIP_DURATION_MINUTES
     )
+    val distanceThresholdText = if (settings.useMetricUnits) {
+        String.format(Locale.US, "<= %.2f km", minDistMiles * 1.609344)
+    } else {
+        String.format(Locale.US, "<= %.2f mi", minDistMiles)
+    }
+    val durationThresholdText = if (minDurMinutes <= 0) "0 min" else "< $minDurMinutes min"
+    val speedThresholdText = if (settings.useMetricUnits) "< 4.8 km/h" else "< 3 mph"
 
     CollapsibleSectionCard(
         title = "Smart Protection & Power",
@@ -573,9 +579,10 @@ internal fun SettingsSmartProtectionSection(
                 modifier = Modifier.testTag("settings_micro_trip_header")
             )
             Text(
-                text = stringResource(R.string.settings_micro_trip_caption),
+                text = "Auto-saved trips $distanceThresholdText, $durationThresholdText, or $speedThresholdText avg speed are skipped. Manual Save & Reset always saves.",
                 style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("settings_micro_trip_caption")
             )
             SliderSettingRow(
                 title = stringResource(R.string.settings_min_trip_distance_title),
@@ -617,24 +624,6 @@ internal fun SettingsSmartProtectionSection(
                 },
                 testTag = "slider_min_trip_duration"
             )
-
-            Spacer(modifier = Modifier.height(4.dp))
-            FilledTonalButton(
-                onClick = { viewModel.toggleAverageSpeedZoneSimulator() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("simulate_avg_speed_zone_button")
-            ) {
-                Icon(Icons.Default.Speed, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    stringResource(
-                        if (avgZone.active && avgZone.isSimulated) R.string.stop_avg_speed_zone_sim
-                        else R.string.simulate_avg_speed_zone
-                    )
-                )
-            }
         }
     }
 }

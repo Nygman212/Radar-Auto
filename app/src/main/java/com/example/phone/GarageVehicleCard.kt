@@ -691,51 +691,7 @@ internal fun GarageVehicleExpandedEditor(
     val formattedHazardScale = VehicleProfile.formatHazardIconScale(hazardSliderPosition)
 
     val renderCollapsibleSections: @Composable () -> Unit = {
-        // 1. Color & Finish (Expanded by default; hidden for Mystery '?')
-        AnimatedVisibility(visible = selectedModel != VehicleAvatarModel.MYSTERY) {
-            GarageCollapsibleEditorSection(
-                title = "Color & Finish",
-                summary = "${resolvedSwatch.displayName} • ${appearance.paintFinish.displayName}",
-                expanded = EDITOR_SECTION_COLOR_FINISH in expandedSections,
-                onToggleExpanded = { toggleSection(EDITOR_SECTION_COLOR_FINISH) },
-                sectionTestTag = "garage_section_color_finish_${profile.id}",
-                headerTestTag = "garage_section_color_finish_header_${profile.id}",
-                summaryTestTag = "garage_section_color_finish_summary_${profile.id}",
-                bodyTestTag = "garage_section_color_finish_body_${profile.id}"
-            ) {
-                VehiclePaintFinishSelector(
-                    appearance = appearance,
-                    onUpdateAppearance = saveAppearanceMutation
-                )
-                BodyPaintPaletteSection(
-                    appearance = appearance,
-                    onUpdateAppearance = saveAppearanceMutation,
-                    swatchTagPrefix = "garage_color_${profile.id}",
-                    sectionTitle = stringResource(R.string.vehicle_avatar_paint_label)
-                )
-            }
-        }
-
-        // 2. Stripes (Collapsed by default; hidden on models without stripes)
-        AnimatedVisibility(visible = selectedModel.supportsStripes) {
-            GarageCollapsibleEditorSection(
-                title = "Stripes",
-                summary = appearance.resolvedStripeDisplayName,
-                expanded = EDITOR_SECTION_STRIPES in expandedSections,
-                onToggleExpanded = { toggleSection(EDITOR_SECTION_STRIPES) },
-                sectionTestTag = "garage_section_stripes_${profile.id}",
-                headerTestTag = "garage_section_stripes_header_${profile.id}",
-                summaryTestTag = "garage_section_stripes_summary_${profile.id}",
-                bodyTestTag = "garage_section_stripes_body_${profile.id}"
-            ) {
-                VehicleStripesSectionContent(
-                    appearance = appearance,
-                    onUpdateAppearance = saveAppearanceMutation
-                )
-            }
-        }
-
-        // 3. Vehicle Model (Collapsed by default)
+        // 1. Car Model / Body Selector (Custom Bodies / Featured Models / ? + model body sub-controls)
         val modelSectionSummary = when {
             selectedModel == VehicleAvatarModel.MYSTERY ->
                 "Mystery • ${appearance.mysteryVehicleVariant.shortLabel}"
@@ -783,6 +739,50 @@ internal fun GarageVehicleExpandedEditor(
                 onUpdateAppearance = saveAppearanceMutation,
                 includeMustangSoftTopSelectorInline = false
             )
+        }
+
+        // 2. Exterior Paint Color & Finish (Expanded by default; hidden for Mystery '?')
+        AnimatedVisibility(visible = selectedModel != VehicleAvatarModel.MYSTERY) {
+            GarageCollapsibleEditorSection(
+                title = "Color & Finish",
+                summary = "${resolvedSwatch.displayName} • ${appearance.paintFinish.displayName}",
+                expanded = EDITOR_SECTION_COLOR_FINISH in expandedSections,
+                onToggleExpanded = { toggleSection(EDITOR_SECTION_COLOR_FINISH) },
+                sectionTestTag = "garage_section_color_finish_${profile.id}",
+                headerTestTag = "garage_section_color_finish_header_${profile.id}",
+                summaryTestTag = "garage_section_color_finish_summary_${profile.id}",
+                bodyTestTag = "garage_section_color_finish_body_${profile.id}"
+            ) {
+                BodyPaintPaletteSection(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation,
+                    swatchTagPrefix = "garage_color_${profile.id}",
+                    sectionTitle = stringResource(R.string.vehicle_avatar_paint_label)
+                )
+                VehiclePaintFinishSelector(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation
+                )
+            }
+        }
+
+        // 3. Racing Stripes (Rendered immediately below Paint Color & Finish when active model supports stripes)
+        AnimatedVisibility(visible = selectedModel.supportsStripes) {
+            GarageCollapsibleEditorSection(
+                title = "Stripes",
+                summary = appearance.resolvedStripeDisplayName,
+                expanded = EDITOR_SECTION_STRIPES in expandedSections,
+                onToggleExpanded = { toggleSection(EDITOR_SECTION_STRIPES) },
+                sectionTestTag = "garage_section_stripes_${profile.id}",
+                headerTestTag = "garage_section_stripes_header_${profile.id}",
+                summaryTestTag = "garage_section_stripes_summary_${profile.id}",
+                bodyTestTag = "garage_section_stripes_body_${profile.id}"
+            ) {
+                VehicleStripesSectionContent(
+                    appearance = appearance,
+                    onUpdateAppearance = saveAppearanceMutation
+                )
+            }
         }
 
         // 4. Roof, Trim & Cabin (Collapsed by default; shown only when applicable)

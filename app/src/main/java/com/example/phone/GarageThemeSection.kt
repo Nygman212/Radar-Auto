@@ -1000,8 +1000,9 @@ private fun CustomThemeLiveMiniPreviewCard(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                     Text(
@@ -1013,9 +1014,11 @@ private fun CustomThemeLiveMiniPreviewCard(
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFE2E8F0),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("custom_theme_preview_swatch_subtitle")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_theme_preview_swatch_subtitle")
                     )
                     Text(
                         text = buildString {
@@ -1031,9 +1034,11 @@ private fun CustomThemeLiveMiniPreviewCard(
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = MonoFontFamily,
                         color = Color(0xFF94A3B8),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("custom_theme_preview_state_caption")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_theme_preview_state_caption")
                     )
                 }
             }

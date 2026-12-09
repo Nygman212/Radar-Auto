@@ -216,7 +216,7 @@ object ThemeAssetNormalizer {
             ?: throw IllegalArgumentException("Asset '$assetLabel' failed PNG decoding.")
     }
 
-    private fun findOpaqueBounds(bitmap: Bitmap): Rect? {
+    internal fun findOpaqueBounds(bitmap: Bitmap): Rect? {
         val width = bitmap.width
         val height = bitmap.height
         val row = IntArray(width)

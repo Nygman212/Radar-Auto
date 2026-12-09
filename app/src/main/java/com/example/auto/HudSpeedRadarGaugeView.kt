@@ -518,13 +518,13 @@ class DetectorStatusPillView @JvmOverloads constructor(
      */
     fun hitTest(screenX: Float, screenY: Float): Boolean {
         if (visibility != VISIBLE || width <= 0 || height <= 0) return false
-        var absLeft = left
-        var absTop = top
+        var absLeft = left.toFloat()
+        var absTop = top.toFloat()
         var p = parent
         while (p is View) {
             if (p.visibility != VISIBLE) return false
-            absLeft += p.left - p.scrollX
-            absTop += p.top - p.scrollY
+            absLeft += p.left - p.scrollX + p.translationX
+            absTop += p.top - p.scrollY + p.translationY
             p = p.parent
         }
         val pad = 8f * density
