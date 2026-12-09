@@ -4,9 +4,10 @@ Sample `.zip` theme packs for testing custom theme import, A-Z sorting, the 10-s
 
 ## Sample Packs
 
-| Archive | Theme `id` | Visual & Swatch Behavior | Route & Headlights | Audio (`preCue` -> `postCue`) |
+| Archive | Theme `id` / Version | Visual & Swatch Behavior | Route & Headlights | Audio (`preCue` -> `postCue`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `q-branch-64.zip` | `radarhud.q_branch_64` (`v1.0.1` test) | 4 per-swatch PNGs (`Silver Birch`, `British Racing Green`, `Tuxedo Black`, `Midnight Navy`) + RHD left-side roof seam + 3.0 Hz alert flash | `ice_white` / `warm_halogen` | `telemetry_double_beep` -> `uk_two_tone` (`radar_omni` uses system voice) |
+| `QBranch66.zip` | `radarhud.q_branch_64` (`v1.0`) | 4 per-swatch PNGs (`Silver Birch`, `British Racing Green`, `Tuxedo Black`, `Midnight Navy`) + left-hand drive ejector roof panel + 3.0 Hz alert flash | `ice_white` / `warm_halogen` | `telemetry_double_beep` -> `uk_two_tone` (`radar_omni` uses system voice) |
+| `QBranch66v2.zip` | `radarhud.q_branch_64` (`v1.0.1`) | 4 per-swatch PNGs (`Silver Birch`, `British Racing Green`, `Tuxedo Black`, `Midnight Navy`) + fixed right-hand drive ejector roof panel (shows roof shift on `v1.0` -> `v1.0.1` overwrite) + 3.0 Hz alert flash | `ice_white` / `warm_halogen` | `telemetry_double_beep` -> `uk_two_tone` (`radar_omni` uses system voice) |
 | `sea-spy-77.zip` | `radarhud.sea_spy_77` | Locked artwork (`colorSwatches: []`), stripes, 2.0 Hz sonar-teal alert flash | `neon_mint` / `french_yellow` | `sonar_ping` -> `euro_hilo` |
 | `starship-66.zip` | `radarhud.starship_66` | Locked artwork (`colorSwatches: []`), stripes, 2.5 Hz red-alert flash | `electric_cyan` / `warm_halogen` | `sonar_ping` -> `retro_chime` |
 | `galaxy-bridge-87.zip` | `radarhud.galaxy_bridge_87` | Locked artwork (`colorSwatches: []`), stripes, 3.0 Hz shield flash | `electric_violet` / `cool_led` | `telemetry_double_beep` -> `laser_zap` |
@@ -20,6 +21,6 @@ Sample `.zip` theme packs for testing custom theme import, A-Z sorting, the 10-s
 
 ## Quick Test Notes
 
-- **1.0 to 1.0.1 In-Place Override:** Import `q-branch-64.zip` (`1.0.1`) over an existing `radarhud.q_branch_64` (`1.0.0`) pack to confirm it updates in place without consuming an extra custom slot[span_7](start_span)[span_7](end_span)[span_8](start_span)[span_8](end_span).
-- **A-Z Sort & Cap:** Built-in themes stay pinned at the top, custom packs sort A-Z by display name, and new IDs cap at `10/10` slots.
+- **1.0 to 1.0.1 Overwrite Test:** Import `QBranch66.zip` (`v1.0`, left-hand drive ejector) first, then import `QBranch66v2.zip` (`v1.0.1`, right-hand drive ejector) over it to verify in-place `id` replacement and confirm the roof seam shifts cleanly without taking a second slot[span_1](start_span)[span_1](end_span).
+- **A-Z Sort & Cap:** Built-in themes stay pinned at the top, custom packs sort A-Z by display name, and new IDs cap at `10/10` slots[span_2](start_span)[span_2](end_span).
 - **Full Schema Details:** See `THEME_SPEC.md` in the repository root.
