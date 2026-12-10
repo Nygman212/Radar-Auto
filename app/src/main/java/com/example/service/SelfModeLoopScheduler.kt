@@ -14,18 +14,31 @@ import com.example.state.LatLngPoint
 import com.example.state.NavSdkStatus
 import com.example.state.NavStepPreview
 import com.example.state.RadarAppState
+import com.example.state.RadarBand
+import com.example.state.RadarDirection
 import com.example.state.TelemetryRenderDataHub
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.UnidenConnectionState
 import com.example.state.UnidenDetectorModel
 import com.example.uniden.UnidenAdapter
 import com.example.uniden.UnidenPacketParser
+import com.example.uniden.V1EspPacketCodec
+import com.example.uniden.V1Gen2Adapter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+internal data class LoopBogeyFrameSpec(
+    val band: RadarBand,
+    val frequencyMhz: Int,
+    val signalBars: Int,
+    val direction: RadarDirection,
+    val isPriority: Boolean = false,
+    val isJunked: Boolean = false
+)
 
 /**
  * Handles Segment 1–3 loop transition scheduling, arrival hold/timeout gating,
@@ -37,6 +50,9 @@ internal object SelfModeLoopScheduler {
     @Volatile
     private var ephemeralAdapterInitialized: Boolean = false
 
+    @Volatile
+    private var ephemeralV1AdapterInitialized: Boolean = false
+
     private val ephemeralLoopAdapter: UnidenAdapter by lazy {
         ephemeralAdapterInitialized = true
         UnidenAdapter(
@@ -47,10 +63,29 @@ internal object SelfModeLoopScheduler {
         )
     }
 
+    private val ephemeralV1LoopAdapter: V1Gen2Adapter by lazy {
+        ephemeralV1AdapterInitialized = true
+        V1Gen2Adapter(
+            context = null,
+            scope = null,
+            onMuteStateUpdated = { muted ->
+                RadarAppState.setR8Muted(muted)
+            },
+            onAnalyzerModeUpdated = { mode ->
+                RadarAppState.updateV1AnalyzerMode(mode)
+            }
+        )
+    }
+
     fun resetEphemeralLoopAdapter() {
-        if (!ephemeralAdapterInitialized) return
-        ephemeralLoopAdapter.disconnect()
-        ephemeralLoopAdapter.clearListeners()
+        if (ephemeralAdapterInitialized) {
+            ephemeralLoopAdapter.disconnect()
+            ephemeralLoopAdapter.clearListeners()
+        }
+        if (ephemeralV1AdapterInitialized) {
+            ephemeralV1LoopAdapter.disconnect()
+            ephemeralV1LoopAdapter.clearListeners()
+        }
     }
 
     fun setLoopDetectorProfile(profile: LoopDetectorProfile) {
@@ -72,11 +107,33 @@ internal object SelfModeLoopScheduler {
             RadarAppState.updateActiveDetectorCapabilities(DetectorCapabilities.GENERIC_DETECTOR)
             return
         }
-        val model = profile.unidenModel ?: UnidenDetectorModel.R8
         val isMutedNow = RadarAppState.isInstantMuteActive(nowMs) ||
             RadarAppState.isManualMuteActive(nowMs) ||
             RadarAppState.r8Muted.value
         RadarAppState.setWasDetectorConnectedThisSession(true)
+
+        if (profile == LoopDetectorProfile.V1_GEN2) {
+            if (ephemeralAdapterInitialized) {
+                ephemeralLoopAdapter.disconnect()
+                ephemeralLoopAdapter.clearListeners()
+            }
+            RadarAppState.updateUnidenConnectionState(
+                UnidenConnectionState.Connected(
+                    deviceName = profile.deviceName ?: "Valentine One V1 Gen2 (Loop)",
+                    deviceAddress = "00:V1:ES:P2:79:4C",
+                    isMuted = isMutedNow
+                )
+            )
+            RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+            RadarAppState.updateActiveDetectorCapabilities(DetectorCapabilities.VALENTINE_V1_GEN2)
+            return
+        }
+
+        if (ephemeralV1AdapterInitialized) {
+            ephemeralV1LoopAdapter.disconnect()
+            ephemeralV1LoopAdapter.clearListeners()
+        }
+        val model = profile.unidenModel ?: UnidenDetectorModel.R8
         RadarAppState.updateUnidenConnectionState(
             UnidenConnectionState.Connected(
                 deviceName = profile.deviceName ?: "Uniden ${model.capabilities.shortName} (Loop)",
@@ -89,6 +146,69 @@ internal object SelfModeLoopScheduler {
         RadarAppState.updateActiveDetectorCapabilities(model.capabilities)
     }
 
+    internal fun feedEphemeralV1EspPayload(rawEspBytes: ByteArray): List<Bogey> {
+        ephemeralV1LoopAdapter.feedRawPacketForTest(rawEspBytes)
+        return ephemeralV1LoopAdapter.activeBogeys
+    }
+
+    internal fun clearEphemeralV1LoopTableIfActive() {
+        if (!ephemeralV1AdapterInitialized) return
+        val clearPayload = V1EspPacketCodec.concatFrames(
+            V1EspPacketCodec.encodeInfDisplayData(
+                isMuted = RadarAppState.r8Muted.value,
+                analyzerMode = RadarAppState.v1AnalyzerMode.value,
+                isLaserActive = false,
+                signalStrengthBarMask = 0x00
+            ),
+            V1EspPacketCodec.encodeEmptyAlertTable()
+        )
+        ephemeralV1LoopAdapter.feedRawPacketForTest(clearPayload)
+    }
+
+    private fun barsToV1RawStrength(signalBars: Int): Int {
+        if (signalBars <= 0) return 0
+        return (((signalBars.coerceIn(1, 8) - 1) * 254 + 6) / 7 + 1).coerceIn(1, 255)
+    }
+
+    internal fun feedEphemeralLoopMultiBogeyFrames(
+        profile: LoopDetectorProfile,
+        bogeys: List<LoopBogeyFrameSpec>,
+        isMuted: Boolean
+    ): List<Bogey> {
+        if (profile != LoopDetectorProfile.V1_GEN2) return emptyList()
+        if (bogeys.isEmpty()) {
+            clearEphemeralV1LoopTableIfActive()
+            return emptyList()
+        }
+        val count = bogeys.size.coerceAtMost(15)
+        val hasLaser = bogeys.any { it.band == RadarBand.LASER }
+        val laserDir = bogeys.firstOrNull { it.band == RadarBand.LASER }?.direction ?: RadarDirection.UNKNOWN
+        val frames = ArrayList<ByteArray>(count + 1)
+        frames += V1EspPacketCodec.encodeInfDisplayData(
+            isMuted = isMuted,
+            analyzerMode = RadarAppState.v1AnalyzerMode.value,
+            isLaserActive = hasLaser,
+            laserDirection = laserDir,
+            signalStrengthBarMask = 0x7F
+        )
+        bogeys.take(count).forEachIndexed { idx, spec ->
+            val raw = barsToV1RawStrength(spec.signalBars)
+            val isRear = spec.direction == RadarDirection.REAR
+            frames += V1EspPacketCodec.encodeInfAlertData(
+                index = idx + 1,
+                count = count,
+                band = spec.band,
+                frequencyMhz = spec.frequencyMhz,
+                frontRawStrength = if (isRear) 0 else raw,
+                rearRawStrength = if (isRear) raw else 0,
+                direction = spec.direction,
+                isPriority = spec.isPriority,
+                isJunked = spec.isJunked
+            )
+        }
+        return feedEphemeralV1EspPayload(V1EspPacketCodec.concatFrames(*frames.toTypedArray()))
+    }
+
     internal fun feedEphemeralLoopAlertFrame(
         profile: LoopDetectorProfile,
         bandByte: Int,
@@ -97,6 +217,35 @@ internal object SelfModeLoopScheduler {
         isMuted: Boolean,
         frequencyMhz: Int
     ): List<Bogey> {
+        if (profile == LoopDetectorProfile.V1_GEN2) {
+            val band = when (bandByte) {
+                0x01 -> RadarBand.X
+                0x02 -> RadarBand.K
+                0x03 -> RadarBand.KA
+                0x04 -> RadarBand.LASER
+                else -> RadarBand.KA
+            }
+            val direction = when (directionByte) {
+                0x01 -> RadarDirection.FRONT
+                0x02 -> RadarDirection.SIDE
+                0x04 -> RadarDirection.REAR
+                else -> RadarDirection.FRONT
+            }
+            return feedEphemeralLoopMultiBogeyFrames(
+                profile = profile,
+                bogeys = listOf(
+                    LoopBogeyFrameSpec(
+                        band = band,
+                        frequencyMhz = frequencyMhz,
+                        signalBars = signalBars,
+                        direction = direction,
+                        isPriority = true,
+                        isJunked = false
+                    )
+                ),
+                isMuted = isMuted
+            )
+        }
         val model = profile.unidenModel ?: return emptyList()
         if (ephemeralLoopAdapter.detectedModel != model) {
             ephemeralLoopAdapter.setUserSelectedModel(model)

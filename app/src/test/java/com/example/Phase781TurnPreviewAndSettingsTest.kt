@@ -427,24 +427,24 @@ class Phase781TurnPreviewAndSettingsTest {
     @Test
     fun item4_versionBump53_aboutAndSnapshotAndContinuousClusterProjectionIntact() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(63, BuildConfig.VERSION_CODE)
-        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
+        assertEquals(64, BuildConfig.VERSION_CODE)
+        assertEquals("64.10.3", BuildConfig.VERSION_NAME)
 
-        // Verify AboutScreen renders v63.9.9.5 (Build 63) dynamically
+        // Verify AboutScreen renders v64.10.3 (Build 64) dynamically
         composeRule.setContent {
             RadarHudTheme(appThemeMode = AppThemeMode.NIGHT) {
                 AboutScreen(isExpandedWidth = false)
             }
         }
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("v63.9.9.5 (Build 63)", substring = true).fetchSemanticsNodes().let {
-            assertTrue("AboutScreen must display v63.9.9.5 (Build 63)", it.isNotEmpty())
+        composeRule.onAllNodesWithText("v64.10.3 (Build 64)", substring = true).fetchSemanticsNodes().let {
+            assertTrue("AboutScreen must display v64.10.3 (Build 64)", it.isNotEmpty())
         }
 
-        // Verify "Copy Full System Snapshot" report renders v63.9.9.5 (Build 63) dynamically
+        // Verify "Copy Full System Snapshot" report renders v64.10.3 (Build 64) dynamically
         val snapshot = buildDiagnosticsSystemSnapshot(context = appContext)
         val report = snapshot.formatFullSystemSnapshotReport()
-        assertTrue("Full System Snapshot must display v63.9.9.5 (Build 63)", report.contains("v63.9.9.5 (Build 63)"))
+        assertTrue("Full System Snapshot must display v64.10.3 (Build 64)", report.contains("v64.10.3 (Build 64)"))
 
         // Verify 68dp ActionStrip clearance
         assertEquals(136, RadarNavScreen.computeTopHudActionStripClearancePx(density = 2.0f))

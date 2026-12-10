@@ -83,6 +83,7 @@ import com.example.state.RadarAppState
 import com.example.state.SabreStatus
 import com.example.state.UnidenConnectionState
 import com.example.state.UnidenDetectorModel
+import com.example.state.V1AnalyzerModeOption
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 
@@ -100,6 +101,9 @@ fun DevicesScreen(
     val scannedBleDevices by viewModel.scannedBleDevices.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val v1AnalyzerMode by viewModel.v1AnalyzerMode.collectAsStateWithLifecycle()
+    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
     val sabrePluginPkg by viewModel.sabrePluginPackage.collectAsStateWithLifecycle()
     val sabreDiagnostic by viewModel.sabreDiagnostic.collectAsStateWithLifecycle()
@@ -107,6 +111,7 @@ fun DevicesScreen(
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val diagnosticsUnlocked = settings.diagnosticsUnlocked
+    val isMotionLocked = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH && !passengerOverrideConfirmed
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
 
@@ -289,8 +294,11 @@ fun DevicesScreen(
             item(key = "r8_scanner_card", contentType = "scanner") {
                 val isConnected = unidenState is UnidenConnectionState.Connected
                 val activeModelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
-                val activeShortName = detectorCapabilities.shortName.ifBlank { "DET" }
-                val isAutoDetect = settings.adapterType == AdapterType.AUTO
+                val activeShortName = if (detectorCapabilities.adapterType == AdapterType.V1_GEN2) {
+                    "V1 Gen2"
+                } else {
+                    detectorCapabilities.shortName.ifBlank { "DET" }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
                     border = BorderStroke(
@@ -366,18 +374,20 @@ fun DevicesScreen(
                             }
                         }
 
-                        // Uniden Model Selector (Auto-Detect, Uniden R4 / R4w, Uniden R8 / R8w, Uniden R9 / R9w)
+                        // Hardware Family Selector (Auto-Detect, Uniden, V1 Gen2) + R4/R8/R9 sub-row + V1 Analyzer Mode
                         UnidenModelSelectorSection(
                             isConnected = isConnected,
-                            isAutoDetect = isAutoDetect,
+                            selectedAdapterType = settings.adapterType,
                             selectedModel = settings.unidenDetectorModel,
                             activeCapabilities = detectorCapabilities,
-                            onSelectAutoDetect = {
-                                viewModel.selectUnidenDetectorModel(model = null, autoDetect = true)
-                            },
+                            v1AnalyzerMode = v1AnalyzerMode,
+                            isMotionLocked = isMotionLocked,
+                            onConfirmPassenger = { viewModel.confirmPassengerOverride() },
+                            onSelectAdapterType = { viewModel.selectAdapterType(it) },
                             onSelectModel = { model ->
                                 viewModel.selectUnidenDetectorModel(model = model, autoDetect = false)
-                            }
+                            },
+                            onSelectV1AnalyzerMode = { viewModel.setV1AnalyzerMode(it) }
                         )
 
                         R8TelemetryStatsTextSlot(
@@ -579,10 +589,16 @@ fun DevicesScreen(
                                                     modifier = Modifier.weight(1f, fill = false)
                                                 )
                                                 if (selectedDevice?.likelyUnidenR8 == true) {
-                                                    val detectedBadge = UnidenDetectorModel.detectFromAdvertisedName(
-                                                        selectedDevice.name,
-                                                        settings.unidenDetectorModel
-                                                    ).shortCode
+                                                    val isV1Badge = selectedDevice.name.contains("V1", ignoreCase = true) ||
+                                                        selectedDevice.name.contains("Valentine", ignoreCase = true)
+                                                    val detectedBadge = if (isV1Badge) {
+                                                        "V1 Gen2"
+                                                    } else {
+                                                        UnidenDetectorModel.detectFromAdvertisedName(
+                                                            selectedDevice.name,
+                                                            settings.unidenDetectorModel
+                                                        ).shortCode
+                                                    }
                                                     Surface(
                                                         shape = RoundedCornerShape(6.dp),
                                                         color = colors.accentContainer
@@ -682,10 +698,16 @@ fun DevicesScreen(
                                                             modifier = Modifier.weight(1f, fill = false)
                                                         )
                                                         if (device.likelyUnidenR8) {
-                                                            val detectedBadge = UnidenDetectorModel.detectFromAdvertisedName(
-                                                                device.name,
-                                                                settings.unidenDetectorModel
-                                                            ).shortCode
+                                                            val isV1Badge = device.name.contains("V1", ignoreCase = true) ||
+                                                                device.name.contains("Valentine", ignoreCase = true)
+                                                            val detectedBadge = if (isV1Badge) {
+                                                                "V1 Gen2"
+                                                            } else {
+                                                                UnidenDetectorModel.detectFromAdvertisedName(
+                                                                    device.name,
+                                                                    settings.unidenDetectorModel
+                                                                ).shortCode
+                                                            }
                                                             Surface(
                                                                 shape = RoundedCornerShape(5.dp),
                                                                 color = colors.accentContainer
@@ -1327,16 +1349,21 @@ private fun RssiBarsIndicator(rssiDbm: Int) {
 @Composable
 private fun UnidenModelSelectorSection(
     isConnected: Boolean,
-    isAutoDetect: Boolean,
+    selectedAdapterType: AdapterType,
     selectedModel: UnidenDetectorModel,
     activeCapabilities: com.example.state.DetectorCapabilities,
-    onSelectAutoDetect: () -> Unit,
-    onSelectModel: (UnidenDetectorModel) -> Unit
+    v1AnalyzerMode: V1AnalyzerModeOption,
+    isMotionLocked: Boolean,
+    onConfirmPassenger: () -> Unit,
+    onSelectAdapterType: (AdapterType) -> Unit,
+    onSelectModel: (UnidenDetectorModel) -> Unit,
+    onSelectV1AnalyzerMode: (V1AnalyzerModeOption) -> Unit
 ) {
     val colors = RadarTheme.colors
     val profileDisplayName = when {
         isConnected -> activeCapabilities.modelName.ifBlank { "Radar" }
-        isAutoDetect -> "Auto-Detect"
+        selectedAdapterType == AdapterType.AUTO -> "Auto-Detect"
+        selectedAdapterType == AdapterType.V1_GEN2 -> "Valentine One V1 Gen2"
         else -> selectedModel.displayName
     }
     val capabilityCaption = buildString {
@@ -1390,43 +1417,143 @@ private fun UnidenModelSelectorSection(
                 )
             }
 
+            if (isMotionLocked) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .clickable(onClick = onConfirmPassenger)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("devices_hardware_passenger_unlock_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Locked > 5 mph",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.warningAccent
+                    )
+                    Text(
+                        text = stringResource(R.string.garage_passenger_confirm_button),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.accent
+                    )
+                }
+            }
+
+            // Top row: 3 family pills (Auto-Detect, Uniden, V1 Gen2)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 UnidenModelOptionChip(
                     label = "Auto-Detect",
-                    selected = isAutoDetect,
-                    onClick = onSelectAutoDetect,
+                    selected = selectedAdapterType == AdapterType.AUTO,
+                    onClick = {
+                        if (isMotionLocked) onConfirmPassenger() else onSelectAdapterType(AdapterType.AUTO)
+                    },
                     testTag = "uniden_model_chip_auto",
                     modifier = Modifier.weight(1f)
                 )
                 UnidenModelOptionChip(
-                    label = "Uniden R4 / R4w",
-                    selected = !isAutoDetect && selectedModel == UnidenDetectorModel.R4,
-                    onClick = { onSelectModel(UnidenDetectorModel.R4) },
-                    testTag = "uniden_model_chip_r4",
+                    label = "Uniden",
+                    selected = selectedAdapterType == AdapterType.UNIDEN,
+                    onClick = {
+                        if (isMotionLocked) onConfirmPassenger() else onSelectAdapterType(AdapterType.UNIDEN)
+                    },
+                    testTag = "hardware_family_chip_uniden",
+                    modifier = Modifier.weight(1f)
+                )
+                UnidenModelOptionChip(
+                    label = "V1 Gen2",
+                    selected = selectedAdapterType == AdapterType.V1_GEN2,
+                    onClick = {
+                        if (isMotionLocked) onConfirmPassenger() else onSelectAdapterType(AdapterType.V1_GEN2)
+                    },
+                    testTag = "hardware_family_chip_v1_gen2",
                     modifier = Modifier.weight(1f)
                 )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                UnidenModelOptionChip(
-                    label = "Uniden R8 / R8w",
-                    selected = !isAutoDetect && selectedModel == UnidenDetectorModel.R8,
-                    onClick = { onSelectModel(UnidenDetectorModel.R8) },
-                    testTag = "uniden_model_chip_r8",
-                    modifier = Modifier.weight(1f)
-                )
-                UnidenModelOptionChip(
-                    label = "Uniden R9 / R9w",
-                    selected = !isAutoDetect && selectedModel == UnidenDetectorModel.R9,
-                    onClick = { onSelectModel(UnidenDetectorModel.R9) },
-                    testTag = "uniden_model_chip_r9",
-                    modifier = Modifier.weight(1f)
-                )
+
+            // Conditional R4 / R8 / R9 sub-row shown underneath only when Uniden is selected
+            if (selectedAdapterType == AdapterType.UNIDEN) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("devices_uniden_model_sub_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    UnidenModelOptionChip(
+                        label = "R4",
+                        selected = selectedModel == UnidenDetectorModel.R4,
+                        onClick = {
+                            if (isMotionLocked) onConfirmPassenger() else onSelectModel(UnidenDetectorModel.R4)
+                        },
+                        testTag = "uniden_model_chip_r4",
+                        modifier = Modifier.weight(1f)
+                    )
+                    UnidenModelOptionChip(
+                        label = "R8",
+                        selected = selectedModel == UnidenDetectorModel.R8,
+                        onClick = {
+                            if (isMotionLocked) onConfirmPassenger() else onSelectModel(UnidenDetectorModel.R8)
+                        },
+                        testTag = "uniden_model_chip_r8",
+                        modifier = Modifier.weight(1f)
+                    )
+                    UnidenModelOptionChip(
+                        label = "R9",
+                        selected = selectedModel == UnidenDetectorModel.R9,
+                        onClick = {
+                            if (isMotionLocked) onConfirmPassenger() else onSelectModel(UnidenDetectorModel.R9)
+                        },
+                        testTag = "uniden_model_chip_r9",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            // Compact V1 Analyzer Mode selector shown strictly when active capabilities belong to V1
+            if (activeCapabilities.adapterType == AdapterType.V1_GEN2) {
+                HorizontalDivider(color = colors.divider.copy(alpha = 0.6f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "V1 Analyzer Mode",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = v1AnalyzerMode.label,
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("devices_v1_analyzer_mode_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    V1AnalyzerModeOption.entries.forEach { mode ->
+                        UnidenModelOptionChip(
+                            label = mode.label,
+                            selected = v1AnalyzerMode == mode,
+                            onClick = {
+                                if (isMotionLocked) onConfirmPassenger() else onSelectV1AnalyzerMode(mode)
+                            },
+                            testTag = "devices_v1_mode_chip_${mode.name.lowercase()}",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
         }
     }

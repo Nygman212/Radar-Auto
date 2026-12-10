@@ -554,7 +554,7 @@ internal fun resolveSettingsVehicleContext(
     val liveDetector = (unidenConnectionState as? UnidenConnectionState.Connected)
         ?.deviceName
         ?.trim()
-        ?.ifEmpty { "Uniden R8" }
+        ?.ifEmpty { RadarAppState.activeDetectorCapabilities.value.modelName.ifBlank { "Radar Detector" } }
     val recordedDetector = resolvedProfile?.lastDetectorUsed?.trim()?.takeIf { it.isNotEmpty() }
     val detectorLabel = liveDetector ?: recordedDetector
     val isDetectorLive = liveDetector != null

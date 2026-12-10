@@ -632,14 +632,14 @@ class Phase85HeadlessVerificationTest {
     fun task2e_versionBump55AndDiagnosticsSystemSnapshotVerification() {
         val baseContext = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(63, BuildConfig.VERSION_CODE)
-        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
+        assertEquals(64, BuildConfig.VERSION_CODE)
+        assertEquals("64.10.3", BuildConfig.VERSION_NAME)
 
         val snapshotReport = com.example.phone.buildDiagnosticsSystemSnapshot(context = baseContext)
             .formatFullSystemSnapshotReport()
         assertTrue(
-            "Diagnostics Full System Snapshot must report v63.9.9.5 (Build 63)",
-            snapshotReport.contains("v63.9.9.5 (Build 63)")
+            "Diagnostics Full System Snapshot must report v64.10.3 (Build 64)",
+            snapshotReport.contains("v64.10.3 (Build 64)")
         )
     }
 }

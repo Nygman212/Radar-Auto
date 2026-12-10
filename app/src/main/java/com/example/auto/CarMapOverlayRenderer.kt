@@ -84,14 +84,24 @@ class CarMapOverlayRenderer {
     private val liveTailHistoryLngs = DoubleArray(MAX_LIVE_TAIL_VERTICES)
     private val liveTailHistoryHeadings = FloatArray(MAX_LIVE_TAIL_VERTICES) { Float.NaN }
     private var liveTailHistoryCount: Int = 0
-    private val liveTailGeoPool = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES + 2).apply {
-        repeat(MAX_LIVE_TAIL_VERTICES + 2) { add(GeoPoint(0.0, 0.0)) }
+    private val liveTailRawLatsScratch = DoubleArray(MAX_LIVE_TAIL_VERTICES + 2)
+    private val liveTailRawLngsScratch = DoubleArray(MAX_LIVE_TAIL_VERTICES + 2)
+    private val liveTailGeoPool = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES * 4 + 8).apply {
+        repeat(MAX_LIVE_TAIL_VERTICES * 4 + 8) { add(GeoPoint(0.0, 0.0)) }
     }
-    private val liveTailPointsScratch = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES + 2)
+    private val liveTailPointsScratch = ArrayList<GeoPoint>(MAX_LIVE_TAIL_VERTICES * 4 + 8)
     private var lastLiveTailHash: Int = Int.MIN_VALUE
     private var lastLiveTailTier: Int = -1
     private var lastLiveTailDensity: Float = Float.NaN
     private var lastLiveTailSatellite: Boolean = false
+
+    // Pre-allocated zero-allocation Chaikin corner-cutting scratch buffers (used strictly at render time)
+    private val chaikinSrcLatsScratch = DoubleArray(MAX_CHAIKIN_SCRATCH_VERTICES)
+    private val chaikinSrcLngsScratch = DoubleArray(MAX_CHAIKIN_SCRATCH_VERTICES)
+    private val chaikinPass1LatsScratch = DoubleArray(MAX_CHAIKIN_SCRATCH_VERTICES)
+    private val chaikinPass1LngsScratch = DoubleArray(MAX_CHAIKIN_SCRATCH_VERTICES)
+    private val chaikinPass2LatsScratch = DoubleArray(MAX_CHAIKIN_SCRATCH_VERTICES)
+    private val chaikinPass2LngsScratch = DoubleArray(MAX_CHAIKIN_SCRATCH_VERTICES)
 
     // Resolved live-tail scratch outputs (avoids Pair/LatLngPoint/LiveBreadcrumbTail heap churn)
     private var scratchLiveTailAnchorLat: Double = 0.0
@@ -168,6 +178,26 @@ class CarMapOverlayRenderer {
             Float.NaN
         }
         val prevHeading = liveTailHistoryHeadings[lastIdx]
+        val stepBearing = if (movedMeters >= 1.5) {
+            bearingDegrees(prevLat, prevLng, lat, lng).toFloat()
+        } else {
+            Float.NaN
+        }
+        // Anti-crisscross guard: if the vehicle suddenly reverses or jumps across opposing lanes
+        // (> 45° heading delta across a >= 12m gap, or > 90° reversal), reset the live tail buffer
+        // so the live tail never draws a diagonal spiderweb across opposing lanes.
+        val headingDiscontinuity = (!prevHeading.isNaN() && !effectiveHeading.isNaN() &&
+            ((movedMeters >= 12.0 && kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, effectiveHeading)) > CHAIN_MAX_HEADING_DELTA_DEG) ||
+                kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, effectiveHeading)) > 110f)) ||
+            (!prevHeading.isNaN() && !stepBearing.isNaN() && movedMeters >= 8.0 &&
+                kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, stepBearing)) > CHAIN_MAX_HEADING_DELTA_DEG)
+        if (headingDiscontinuity) {
+            liveTailHistoryLats[0] = lat
+            liveTailHistoryLngs[0] = lng
+            liveTailHistoryHeadings[0] = effectiveHeading
+            liveTailHistoryCount = 1
+            return
+        }
         if (prevHeading.isNaN() && !effectiveHeading.isNaN() && movedMeters >= LIVE_TAIL_TURN_MIN_DIST_METERS) {
             liveTailHistoryHeadings[lastIdx] = effectiveHeading
         }
@@ -193,6 +223,47 @@ class CarMapOverlayRenderer {
     fun clearLiveTailHistory() {
         liveTailHistoryCount = 0
         lastLiveTailHash = Int.MIN_VALUE
+    }
+
+    /**
+     * Zero-allocation Chaikin corner-cutting into pre-allocated instance scratch arrays
+     * ([chaikinPass1LatsScratch]/[chaikinPass1LngsScratch] and [chaikinPass2LatsScratch]/[chaikinPass2LngsScratch]).
+     * Leaves the smoothed vertices in [chaikinPass2LatsScratch]/[chaikinPass2LngsScratch] and returns
+     * the final vertex count.
+     */
+    internal fun smoothVerticesChaikinToScratch(
+        rawLats: DoubleArray,
+        rawLngs: DoubleArray,
+        rawCount: Int,
+        passes: Int = CHAIKIN_SMOOTHING_PASSES
+    ): Int {
+        val clampedCount = rawCount.coerceIn(0, MAX_CHAIKIN_SCRATCH_VERTICES)
+        if (clampedCount < 3 || passes <= 0) {
+            if (clampedCount > 0) {
+                System.arraycopy(rawLats, 0, chaikinPass2LatsScratch, 0, clampedCount)
+                System.arraycopy(rawLngs, 0, chaikinPass2LngsScratch, 0, clampedCount)
+            }
+            return clampedCount
+        }
+        val pass1Count = runChaikinPassInto(
+            inLats = rawLats,
+            inLngs = rawLngs,
+            inCount = clampedCount,
+            outLats = chaikinPass1LatsScratch,
+            outLngs = chaikinPass1LngsScratch
+        )
+        if (passes == 1 || pass1Count < 3) {
+            System.arraycopy(chaikinPass1LatsScratch, 0, chaikinPass2LatsScratch, 0, pass1Count)
+            System.arraycopy(chaikinPass1LngsScratch, 0, chaikinPass2LngsScratch, 0, pass1Count)
+            return pass1Count
+        }
+        return runChaikinPassInto(
+            inLats = chaikinPass1LatsScratch,
+            inLngs = chaikinPass1LngsScratch,
+            inCount = pass1Count,
+            outLats = chaikinPass2LatsScratch,
+            outLngs = chaikinPass2LngsScratch
+        )
     }
 
     private fun acquireDeadReckoningDashEffect(density: Float): DashPathEffect {
@@ -269,10 +340,22 @@ class CarMapOverlayRenderer {
             val chainGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
             for (cIdx in 0 until chains.size) {
                 val chain = chains[cIdx]
-                val geoPoints = ArrayList<GeoPoint>(chain.points.size)
-                for (pIdx in 0 until chain.points.size) {
-                    val pt = chain.points[pIdx]
-                    geoPoints.add(GeoPoint(pt.lat, pt.lng))
+                val rawPts = chain.points
+                val rawCount = rawPts.size.coerceAtMost(MAX_CHAIKIN_SCRATCH_VERTICES)
+                for (pIdx in 0 until rawCount) {
+                    val pt = rawPts[pIdx]
+                    chaikinSrcLatsScratch[pIdx] = pt.lat
+                    chaikinSrcLngsScratch[pIdx] = pt.lng
+                }
+                val smoothedCount = smoothVerticesChaikinToScratch(
+                    rawLats = chaikinSrcLatsScratch,
+                    rawLngs = chaikinSrcLngsScratch,
+                    rawCount = rawCount,
+                    passes = CHAIKIN_SMOOTHING_PASSES
+                )
+                val geoPoints = ArrayList<GeoPoint>(smoothedCount)
+                for (pIdx in 0 until smoothedCount) {
+                    geoPoints.add(GeoPoint(chaikinPass2LatsScratch[pIdx], chaikinPass2LngsScratch[pIdx]))
                 }
                 chainGeoLists.add(geoPoints)
             }
@@ -530,20 +613,20 @@ class CarMapOverlayRenderer {
         avatarLng: Double
     ): Int {
         liveTailPointsScratch.clear()
-        var poolIdx = 0
+        var rawCount = 0
 
-        fun emitVertex(lat: Double, lng: Double) {
-            if (poolIdx >= liveTailGeoPool.size) {
-                liveTailGeoPool.add(GeoPoint(lat, lng))
+        fun appendRawVertex(lat: Double, lng: Double) {
+            if (rawCount < liveTailRawLatsScratch.size) {
+                liveTailRawLatsScratch[rawCount] = lat
+                liveTailRawLngsScratch[rawCount] = lng
+                rawCount++
             }
-            val geo = liveTailGeoPool[poolIdx++]
-            geo.setCoords(lat, lng)
-            liveTailPointsScratch.add(geo)
         }
 
-        emitVertex(anchorLat, anchorLng)
+        appendRawVertex(anchorLat, anchorLng)
         var lastEmittedLat = anchorLat
         var lastEmittedLng = anchorLng
+        var prevBearingDeg = Float.NaN
 
         val maxIntermediate = MAX_LIVE_TAIL_VERTICES - 2
         val startIdx = (liveTailHistoryCount - maxIntermediate).coerceAtLeast(0)
@@ -558,14 +641,43 @@ class CarMapOverlayRenderer {
             if (!distToAvatar.isFinite() || distToAvatar < 1.5 || distToAvatar > CHAIN_CONNECT_MAX_METERS) {
                 continue
             }
-            emitVertex(vLat, vLng)
+            val legBearing = bearingDegrees(lastEmittedLat, lastEmittedLng, vLat, vLng).toFloat()
+            if (!prevBearingDeg.isNaN() &&
+                kotlin.math.abs(shortestHeadingDeltaDeg(prevBearingDeg, legBearing)) > CHAIN_MAX_HEADING_DELTA_DEG
+            ) {
+                continue
+            }
+            appendRawVertex(vLat, vLng)
+            prevBearingDeg = legBearing
             lastEmittedLat = vLat
             lastEmittedLng = vLng
         }
 
         val finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
-        if (finalGap.isFinite() && finalGap >= 0.5) {
-            emitVertex(avatarLat, avatarLng)
+        if (finalGap.isFinite() && finalGap in 0.5..CHAIN_CONNECT_MAX_METERS) {
+            val finalBearing = bearingDegrees(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng).toFloat()
+            if (prevBearingDeg.isNaN() ||
+                finalGap <= CHAIN_SNAP_DEDUPE_METERS ||
+                kotlin.math.abs(shortestHeadingDeltaDeg(prevBearingDeg, finalBearing)) <= CHAIN_MAX_HEADING_DELTA_DEG
+            ) {
+                appendRawVertex(avatarLat, avatarLng)
+            }
+        }
+        if (rawCount < 2) return 0
+
+        val smoothedCount = smoothVerticesChaikinToScratch(
+            rawLats = liveTailRawLatsScratch,
+            rawLngs = liveTailRawLngsScratch,
+            rawCount = rawCount,
+            passes = CHAIKIN_SMOOTHING_PASSES
+        )
+        for (i in 0 until smoothedCount) {
+            if (i >= liveTailGeoPool.size) {
+                liveTailGeoPool.add(GeoPoint(chaikinPass2LatsScratch[i], chaikinPass2LngsScratch[i]))
+            }
+            val geo = liveTailGeoPool[i]
+            geo.setCoords(chaikinPass2LatsScratch[i], chaikinPass2LngsScratch[i])
+            liveTailPointsScratch.add(geo)
         }
         return liveTailPointsScratch.size
     }
@@ -592,6 +704,17 @@ class CarMapOverlayRenderer {
 
         val avatarLat = liveAvatarPoint.lat
         val avatarLng = liveAvatarPoint.lng
+        val currentTravelHeadingDeg = if (liveTailHistoryCount > 0) {
+            liveTailHistoryHeadings[liveTailHistoryCount - 1]
+        } else {
+            Float.NaN
+        }
+        var newestSegmentAtMs = Long.MIN_VALUE
+        for (i in 0 until segments.size) {
+            val ts = segments[i].lastRecordedAtMs
+            if (ts > newestSegmentAtMs) newestSegmentAtMs = ts
+        }
+
         var foundBestAnchor = false
         var bestAnchorLat = 0.0
         var bestAnchorLng = 0.0
@@ -604,21 +727,43 @@ class CarMapOverlayRenderer {
             if (hasActiveRoute && isSegmentMaskedByActiveRoute(seg, activeRoutePoints, corridorMask, ACTIVE_ROUTE_BREADCRUMB_MASK_METERS)) {
                 continue
             }
-            val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
-            val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
-            val candLat: Double
-            val candLng: Double
-            val candDist: Double
-            if (dStart <= dEnd) {
-                candLat = seg.startLat
-                candLng = seg.startLng
-                candDist = dStart
-            } else {
-                candLat = seg.endLat
-                candLng = seg.endLng
-                candDist = dEnd
+            if (newestSegmentAtMs > 0L && seg.lastRecordedAtMs > 0L &&
+                newestSegmentAtMs - seg.lastRecordedAtMs > CHAIN_MAX_TIME_GAP_MS
+            ) {
+                continue
             }
+            val segLenMeters = haversineMeters(seg.startLat, seg.startLng, seg.endLat, seg.endLng)
+            val segBearingDeg = if (segLenMeters >= 0.5) {
+                bearingDegrees(seg.startLat, seg.startLng, seg.endLat, seg.endLng).toFloat()
+            } else {
+                Float.NaN
+            }
+            if (!currentTravelHeadingDeg.isNaN() && !segBearingDeg.isNaN()) {
+                val headingDelta = kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, currentTravelHeadingDeg))
+                if (headingDelta > CHAIN_MAX_HEADING_DELTA_DEG) continue
+            }
+
+            // Connect from the segment's forward exit endpoint (seg.end) so the live tail never
+            // snaps backward to an opposing lane's entry point.
+            val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
+            val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
+            val useEnd = dEnd <= CHAIN_CONNECT_MAX_METERS && (dEnd <= dStart + 6.0 || !segBearingDeg.isNaN())
+            val candLat = if (useEnd) seg.endLat else seg.startLat
+            val candLng = if (useEnd) seg.endLng else seg.startLng
+            val candDist = if (useEnd) dEnd else dStart
             if (candDist > CHAIN_CONNECT_MAX_METERS) continue
+
+            if (candDist > CHAIN_SNAP_DEDUPE_METERS && !segBearingDeg.isNaN()) {
+                val bridgeBearingDeg = bearingDegrees(candLat, candLng, avatarLat, avatarLng).toFloat()
+                if (kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, bridgeBearingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG) {
+                    continue
+                }
+                if (!currentTravelHeadingDeg.isNaN() &&
+                    kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearingDeg, currentTravelHeadingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG
+                ) {
+                    continue
+                }
+            }
 
             val isClearlyCloser = candDist + 8.0 < bestDistMeters
             val isSimilarDistanceAndNewer = kotlin.math.abs(candDist - bestDistMeters) <= 8.0 &&
@@ -649,11 +794,24 @@ class CarMapOverlayRenderer {
             }
             val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
             if (sessionDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
-                scratchLiveTailAnchorLat = sessionAnchorPoint.lat
-                scratchLiveTailAnchorLng = sessionAnchorPoint.lng
-                scratchLiveTailTier = 1
-                scratchLiveTailAnchorFromSegment = false
-                return true
+                val sessionBridgeValid = if (!currentTravelHeadingDeg.isNaN() && sessionDist > CHAIN_SNAP_DEDUPE_METERS) {
+                    val bridgeBearing = bearingDegrees(
+                        sessionAnchorPoint.lat,
+                        sessionAnchorPoint.lng,
+                        avatarLat,
+                        avatarLng
+                    ).toFloat()
+                    kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearing, currentTravelHeadingDeg)) <= CHAIN_MAX_HEADING_DELTA_DEG
+                } else {
+                    true
+                }
+                if (sessionBridgeValid) {
+                    scratchLiveTailAnchorLat = sessionAnchorPoint.lat
+                    scratchLiveTailAnchorLng = sessionAnchorPoint.lng
+                    scratchLiveTailTier = 1
+                    scratchLiveTailAnchorFromSegment = false
+                    return true
+                }
             }
         }
 
@@ -1225,15 +1383,107 @@ class CarMapOverlayRenderer {
         const val ACTIVE_ROUTE_BREADCRUMB_MASK_METERS: Double =
             RouteBreadcrumbRepository.ACTIVE_ROUTE_MASK_RADIUS_METERS // 20.0 m
         private const val ROUTE_MASK_CELL_DEG = 0.00018 // ~20m quantization cell
-        const val CHAIN_CONNECT_MAX_METERS: Double = 150.0
+        const val CHAIN_CONNECT_MAX_METERS: Double = 40.0
         private const val CHAIN_SNAP_DEDUPE_METERS: Double = 3.0
-        private const val CHAIN_GRID_CELL_DEG = 0.00145 // ~160m latitude bucket for <=150m bridging
+        private const val CHAIN_GRID_CELL_DEG = 0.00045 // ~50m latitude bucket for <=40m bridging
+        const val CHAIN_MAX_HEADING_DELTA_DEG: Float = 45.0f
+        const val CHAIN_MAX_TIME_GAP_MS: Long = 30_000L
+
+        const val MAX_CHAIKIN_SCRATCH_VERTICES: Int = 2048
+        const val CHAIKIN_SMOOTHING_PASSES: Int = 2
 
         const val MAX_LIVE_TAIL_VERTICES: Int = 32
         const val LIVE_TAIL_MIN_STEP_METERS: Double = 10.0
         const val LIVE_TAIL_TURN_MIN_DIST_METERS: Double = 4.0
         const val LIVE_TAIL_TURN_HEADING_DELTA_DEG: Float = 15.0f
         private const val LIVE_TAIL_TRIM_SNAP_METERS: Double = 30.0
+
+        /**
+         * Canonical vehicle avatar target canvas pixel size shared across Android Auto and Phone Map,
+         * applying [mapIconScale] (`1.0x`–`2.5x`) exactly once to the standard Garage vehicle avatar
+         * base dp footprint.
+         */
+        fun resolveVehicleAvatarTargetSizePx(
+            baseSizeDp: Float,
+            density: Float,
+            mapIconScale: Float,
+            minDp: Float = 28f,
+            maxDp: Float = 180f
+        ): Int = com.example.theme.ThemeVehicleOverlayCompositor.resolveNormalizedAvatarTargetSizePx(
+            baseSizeDp = baseSizeDp,
+            density = density,
+            mapIconScale = mapIconScale,
+            minDp = minDp,
+            maxDp = maxDp
+        )
+
+        /**
+         * Executes one zero-allocation pass of Chaikin corner-cutting (`0.75/0.25` & `0.25/0.75`)
+         * from [inLats]/[inLngs] (`0 until inCount`) into [outLats]/[outLngs] while pinning the
+         * first and last endpoints and preserving separation on segments longer than [CHAIN_CONNECT_MAX_METERS].
+         */
+        internal fun runChaikinPassInto(
+            inLats: DoubleArray,
+            inLngs: DoubleArray,
+            inCount: Int,
+            outLats: DoubleArray,
+            outLngs: DoubleArray
+        ): Int {
+            val maxOut = minOf(outLats.size, outLngs.size)
+            if (inCount <= 0 || maxOut <= 0) return 0
+            if (inCount < 3 || maxOut < 4) {
+                val copyCount = minOf(inCount, maxOut)
+                System.arraycopy(inLats, 0, outLats, 0, copyCount)
+                System.arraycopy(inLngs, 0, outLngs, 0, copyCount)
+                return copyCount
+            }
+            var writeIdx = 0
+            outLats[writeIdx] = inLats[0]
+            outLngs[writeIdx] = inLngs[0]
+            writeIdx++
+
+            for (i in 0 until inCount - 1) {
+                val p0Lat = inLats[i]
+                val p0Lng = inLngs[i]
+                val p1Lat = inLats[i + 1]
+                val p1Lng = inLngs[i + 1]
+                val segDist = haversineMeters(p0Lat, p0Lng, p1Lat, p1Lng)
+                if (!segDist.isFinite() || segDist < 1.5 || segDist > CHAIN_CONNECT_MAX_METERS) {
+                    if (i < inCount - 2 && writeIdx < maxOut - 1) {
+                        outLats[writeIdx] = p1Lat
+                        outLngs[writeIdx] = p1Lng
+                        writeIdx++
+                    }
+                    continue
+                }
+                if (writeIdx + 2 >= maxOut) break
+                val qLat = 0.75 * p0Lat + 0.25 * p1Lat
+                val qLng = 0.75 * p0Lng + 0.25 * p1Lng
+                val rLat = 0.25 * p0Lat + 0.75 * p1Lat
+                val rLng = 0.25 * p0Lng + 0.75 * p1Lng
+                if (i > 0) {
+                    outLats[writeIdx] = qLat
+                    outLngs[writeIdx] = qLng
+                    writeIdx++
+                }
+                if (i < inCount - 2) {
+                    outLats[writeIdx] = rLat
+                    outLngs[writeIdx] = rLng
+                    writeIdx++
+                }
+            }
+
+            if (writeIdx < maxOut) {
+                outLats[writeIdx] = inLats[inCount - 1]
+                outLngs[writeIdx] = inLngs[inCount - 1]
+                writeIdx++
+            } else {
+                outLats[maxOut - 1] = inLats[inCount - 1]
+                outLngs[maxOut - 1] = inLngs[inCount - 1]
+                writeIdx = maxOut
+            }
+            return writeIdx
+        }
 
         /** Dark outer contrast casing behind 7-day breadcrumbs: subtle on standard tiles, crisp on Satellite/Hybrid. */
         val BREADCRUMB_STANDARD_CASING_COLOR_ARGB: Int = Color.argb(115, 15, 23, 42)   // #0F172A @ ~45%
@@ -1763,15 +2013,60 @@ class CarMapOverlayRenderer {
 
         private data class RawTierChain(
             val points: ArrayDeque<LatLngPoint>,
+            var headRecordedAtMs: Long,
+            var tailRecordedAtMs: Long,
             var newestRecordedAtMs: Long
         )
+
+        private fun isHeadingAndBridgeCompatible(
+            fromHeadingDeg: Float,
+            toHeadingDeg: Float,
+            fromPoint: LatLngPoint,
+            toPoint: LatLngPoint,
+            gapMeters: Double
+        ): Boolean {
+            if (!fromHeadingDeg.isNaN() && !toHeadingDeg.isNaN()) {
+                val headingDelta = kotlin.math.abs(shortestHeadingDeltaDeg(fromHeadingDeg, toHeadingDeg))
+                if (headingDelta > CHAIN_MAX_HEADING_DELTA_DEG) return false
+            }
+            if (gapMeters > CHAIN_SNAP_DEDUPE_METERS) {
+                val bridgeBearingDeg = bearingDegrees(
+                    fromPoint.lat,
+                    fromPoint.lng,
+                    toPoint.lat,
+                    toPoint.lng
+                ).toFloat()
+                if (!fromHeadingDeg.isNaN() &&
+                    kotlin.math.abs(shortestHeadingDeltaDeg(fromHeadingDeg, bridgeBearingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG
+                ) {
+                    return false
+                }
+                if (!toHeadingDeg.isNaN() &&
+                    kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearingDeg, toHeadingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        private fun isTimeGapCompatibleForBridge(
+            firstRecordedAtMs: Long,
+            secondRecordedAtMs: Long,
+            gapMeters: Double
+        ): Boolean {
+            if (gapMeters <= CHAIN_SNAP_DEDUPE_METERS) return true
+            if (firstRecordedAtMs <= 0L || secondRecordedAtMs <= 0L) return true
+            return kotlin.math.abs(secondRecordedAtMs - firstRecordedAtMs) <= CHAIN_MAX_TIME_GAP_MS
+        }
 
         /**
          * Groups breadcrumb segments by visual tier (`1x`, `2x`, `3x`, `4x+`) and chains contiguous
          * or jitter-separated endpoints (bridging sample/road-snap gaps up to [CHAIN_CONNECT_MAX_METERS]
-         * = 150 m) into continuous multi-point polylines. Applies Douglas-Peucker polyline
-         * simplification to archived breadcrumb segments older than the active driving session
-         * ([activeSessionCutoffMs]) so a full 7-day history renders smoothly at 60 fps on SYNC 4A.
+         * = 40 m when heading delta `<= 45°` and trip/time gap `<= 30s`) into continuous multi-point
+         * polylines. Never bridges across opposing lanes (`> 45°`), different trips, or `> 40 m` gaps.
+         * Applies Douglas-Peucker polyline simplification to archived breadcrumb segments older than
+         * the active driving session ([activeSessionCutoffMs]).
          */
         fun batchSegmentsIntoChains(
             segments: List<RenderedBreadcrumbSegment>,
@@ -1786,45 +2081,112 @@ class CarMapOverlayRenderer {
                 val tierSegs = byTier[tier] ?: continue
                 val n = tierSegs.size
                 val used = BooleanArray(n)
-                val cellToIndices = HashMap<Long, MutableList<Int>>(n * 2)
+                val segBearings = FloatArray(n) { idx ->
+                    val s = tierSegs[idx]
+                    val span = haversineMeters(s.startLat, s.startLng, s.endLat, s.endLng)
+                    if (span >= 0.5) {
+                        bearingDegrees(s.startLat, s.startLng, s.endLat, s.endLng).toFloat()
+                    } else {
+                        Float.NaN
+                    }
+                }
+                val startCellToIndices = HashMap<Long, MutableList<Int>>(n * 2)
+                val endCellToIndices = HashMap<Long, MutableList<Int>>(n * 2)
 
-                fun indexEndpoint(lat: Double, lng: Double, segIdx: Int) {
+                fun indexEndpoint(
+                    map: HashMap<Long, MutableList<Int>>,
+                    lat: Double,
+                    lng: Double,
+                    segIdx: Int
+                ) {
                     val latCell = kotlin.math.floor(lat / CHAIN_GRID_CELL_DEG).toLong()
                     val lngCell = kotlin.math.floor(lng / CHAIN_GRID_CELL_DEG).toLong()
                     val key = packGridCell(latCell, lngCell)
-                    cellToIndices.getOrPut(key) { mutableListOf() }.add(segIdx)
+                    map.getOrPut(key) { mutableListOf() }.add(segIdx)
                 }
 
                 for (i in 0 until n) {
                     val s = tierSegs[i]
-                    indexEndpoint(s.startLat, s.startLng, i)
-                    indexEndpoint(s.endLat, s.endLng, i)
+                    indexEndpoint(startCellToIndices, s.startLat, s.startLng, i)
+                    indexEndpoint(endCellToIndices, s.endLat, s.endLng, i)
                 }
 
-                fun findConnectingSegment(anchor: LatLngPoint): ChainSegmentMatch? {
-                    val baseLat = kotlin.math.floor(anchor.lat / CHAIN_GRID_CELL_DEG).toLong()
-                    val baseLng = kotlin.math.floor(anchor.lng / CHAIN_GRID_CELL_DEG).toLong()
+                fun findForwardConnectingSegment(
+                    tailAnchor: LatLngPoint,
+                    tailHeadingDeg: Float,
+                    tailRecordedAtMs: Long
+                ): ChainSegmentMatch? {
+                    val baseLat = kotlin.math.floor(tailAnchor.lat / CHAIN_GRID_CELL_DEG).toLong()
+                    val baseLng = kotlin.math.floor(tailAnchor.lng / CHAIN_GRID_CELL_DEG).toLong()
                     var bestMatch: ChainSegmentMatch? = null
                     var bestDistMeters = CHAIN_CONNECT_MAX_METERS
 
                     for (dLat in -1L..1L) {
                         for (dLng in -2L..2L) {
-                            val candidates = cellToIndices[packGridCell(baseLat + dLat, baseLng + dLng)] ?: continue
+                            val candidates = startCellToIndices[packGridCell(baseLat + dLat, baseLng + dLng)] ?: continue
                             for (idx in candidates) {
                                 if (used[idx]) continue
                                 val cand = tierSegs[idx]
                                 val candStart = LatLngPoint(cand.startLat, cand.startLng)
                                 val candEnd = LatLngPoint(cand.endLat, cand.endLng)
-                                val startDist = AheadFilter.haversineMeters(anchor, candStart)
-                                if (startDist <= bestDistMeters) {
-                                    bestDistMeters = startDist
-                                    bestMatch = ChainSegmentMatch(idx, candStart, candEnd, startDist)
+                                val startDist = AheadFilter.haversineMeters(tailAnchor, candStart)
+                                if (startDist > bestDistMeters) continue
+                                if (!isTimeGapCompatibleForBridge(tailRecordedAtMs, cand.lastRecordedAtMs, startDist)) {
+                                    continue
                                 }
-                                val endDist = AheadFilter.haversineMeters(anchor, candEnd)
-                                if (endDist <= bestDistMeters) {
-                                    bestDistMeters = endDist
-                                    bestMatch = ChainSegmentMatch(idx, candEnd, candStart, endDist)
+                                if (!isHeadingAndBridgeCompatible(
+                                        fromHeadingDeg = tailHeadingDeg,
+                                        toHeadingDeg = segBearings[idx],
+                                        fromPoint = tailAnchor,
+                                        toPoint = candStart,
+                                        gapMeters = startDist
+                                    )
+                                ) {
+                                    continue
                                 }
+                                bestDistMeters = startDist
+                                bestMatch = ChainSegmentMatch(idx, candStart, candEnd, startDist)
+                            }
+                        }
+                    }
+                    return bestMatch
+                }
+
+                fun findBackwardConnectingSegment(
+                    headAnchor: LatLngPoint,
+                    headHeadingDeg: Float,
+                    headRecordedAtMs: Long
+                ): ChainSegmentMatch? {
+                    val baseLat = kotlin.math.floor(headAnchor.lat / CHAIN_GRID_CELL_DEG).toLong()
+                    val baseLng = kotlin.math.floor(headAnchor.lng / CHAIN_GRID_CELL_DEG).toLong()
+                    var bestMatch: ChainSegmentMatch? = null
+                    var bestDistMeters = CHAIN_CONNECT_MAX_METERS
+
+                    for (dLat in -1L..1L) {
+                        for (dLng in -2L..2L) {
+                            val candidates = endCellToIndices[packGridCell(baseLat + dLat, baseLng + dLng)] ?: continue
+                            for (idx in candidates) {
+                                if (used[idx]) continue
+                                val cand = tierSegs[idx]
+                                val candStart = LatLngPoint(cand.startLat, cand.startLng)
+                                val candEnd = LatLngPoint(cand.endLat, cand.endLng)
+                                val endDist = AheadFilter.haversineMeters(candEnd, headAnchor)
+                                if (endDist > bestDistMeters) continue
+                                if (!isTimeGapCompatibleForBridge(cand.lastRecordedAtMs, headRecordedAtMs, endDist)) {
+                                    continue
+                                }
+                                if (!isHeadingAndBridgeCompatible(
+                                        fromHeadingDeg = segBearings[idx],
+                                        toHeadingDeg = headHeadingDeg,
+                                        fromPoint = candEnd,
+                                        toPoint = headAnchor,
+                                        gapMeters = endDist
+                                    )
+                                ) {
+                                    continue
+                                }
+                                bestDistMeters = endDist
+                                bestMatch = ChainSegmentMatch(idx, candEnd, candStart, endDist)
                             }
                         }
                     }
@@ -1839,86 +2201,143 @@ class CarMapOverlayRenderer {
                     val chain = ArrayDeque<LatLngPoint>()
                     chain.addLast(LatLngPoint(seed.startLat, seed.startLng))
                     chain.addLast(LatLngPoint(seed.endLat, seed.endLng))
+                    var headAtMs = seed.lastRecordedAtMs
+                    var tailAtMs = seed.lastRecordedAtMs
                     var newestAtMs = seed.lastRecordedAtMs
+                    var headHeadingDeg = segBearings[i]
+                    var tailHeadingDeg = segBearings[i]
 
-                    // Extend forward from tail (bridging minor GPS jitter & gaps <= 150 m)
+                    // Extend forward from tail (bridging same-trip gaps <= 40 m with heading delta <= 45°)
                     while (true) {
-                        val match = findConnectingSegment(chain.last()) ?: break
+                        val match = findForwardConnectingSegment(
+                            tailAnchor = chain.last(),
+                            tailHeadingDeg = tailHeadingDeg,
+                            tailRecordedAtMs = tailAtMs
+                        ) ?: break
                         used[match.segIndex] = true
                         val matchedSeg = tierSegs[match.segIndex]
+                        tailAtMs = matchedSeg.lastRecordedAtMs
                         if (matchedSeg.lastRecordedAtMs > newestAtMs) {
                             newestAtMs = matchedSeg.lastRecordedAtMs
+                        }
+                        if (!segBearings[match.segIndex].isNaN()) {
+                            tailHeadingDeg = segBearings[match.segIndex]
                         }
                         if (match.gapMeters > CHAIN_SNAP_DEDUPE_METERS) {
                             chain.addLast(match.nearPoint)
                         }
                         chain.addLast(match.farPoint)
                     }
-                    // Extend backward from head
+                    // Extend backward from head (bridging same-trip gaps <= 40 m with heading delta <= 45°)
                     while (true) {
-                        val match = findConnectingSegment(chain.first()) ?: break
+                        val match = findBackwardConnectingSegment(
+                            headAnchor = chain.first(),
+                            headHeadingDeg = headHeadingDeg,
+                            headRecordedAtMs = headAtMs
+                        ) ?: break
                         used[match.segIndex] = true
                         val matchedSeg = tierSegs[match.segIndex]
+                        headAtMs = matchedSeg.lastRecordedAtMs
                         if (matchedSeg.lastRecordedAtMs > newestAtMs) {
                             newestAtMs = matchedSeg.lastRecordedAtMs
+                        }
+                        if (!segBearings[match.segIndex].isNaN()) {
+                            headHeadingDeg = segBearings[match.segIndex]
                         }
                         if (match.gapMeters > CHAIN_SNAP_DEDUPE_METERS) {
                             chain.addFirst(match.nearPoint)
                         }
                         chain.addFirst(match.farPoint)
                     }
-                    tierChains.add(RawTierChain(points = chain, newestRecordedAtMs = newestAtMs))
+                    tierChains.add(
+                        RawTierChain(
+                            points = chain,
+                            headRecordedAtMs = headAtMs,
+                            tailRecordedAtMs = tailAtMs,
+                            newestRecordedAtMs = newestAtMs
+                        )
+                    )
                 }
                 mutableChainsByTier[tier] = tierChains
             }
 
-            // Seam-stitch open chain endpoints across adjacent repeat-pass tiers when separated by
-            // 3–150 m so tier transitions never show a visual gap while higher tiers stay on top.
+            // Seam-stitch open chain endpoints across adjacent repeat-pass tiers ONLY when separated
+            // by 3–40 m AND travelling in the same direction (<= 45° heading delta) so tier transitions
+            // never bridge across opposing lanes.
+            data class DirectedEndpoint(val point: LatLngPoint, val headingDeg: Float)
             for (lowerTier in 1..3) {
                 val lowerChains = mutableChainsByTier[lowerTier] ?: continue
-                val higherEndpoints = mutableListOf<LatLngPoint>()
+                val higherHeadEndpoints = mutableListOf<DirectedEndpoint>()
+                val higherTailEndpoints = mutableListOf<DirectedEndpoint>()
                 for (higherTier in (lowerTier + 1)..4) {
                     mutableChainsByTier[higherTier]?.forEach { higherChain ->
-                        if (higherChain.points.size >= 2) {
-                            higherEndpoints.add(higherChain.points.first())
-                            higherEndpoints.add(higherChain.points.last())
+                        val pts = higherChain.points
+                        if (pts.size >= 2) {
+                            val first = pts.first()
+                            val second = pts.elementAt(1)
+                            val preLast = pts.elementAt(pts.size - 2)
+                            val last = pts.last()
+                            val headBearing = bearingDegrees(first.lat, first.lng, second.lat, second.lng).toFloat()
+                            val tailBearing = bearingDegrees(preLast.lat, preLast.lng, last.lat, last.lng).toFloat()
+                            higherHeadEndpoints.add(DirectedEndpoint(first, headBearing))
+                            higherTailEndpoints.add(DirectedEndpoint(last, tailBearing))
                         }
                     }
                 }
-                if (higherEndpoints.isEmpty()) continue
+                if (higherHeadEndpoints.isEmpty() && higherTailEndpoints.isEmpty()) continue
                 lowerChains.forEach { rawChain ->
                     val chain = rawChain.points
                     if (chain.size < 2) return@forEach
                     val head = chain.first()
+                    val second = chain.elementAt(1)
+                    val headBearing = bearingDegrees(head.lat, head.lng, second.lat, second.lng).toFloat()
                     var bestHeadBridge: LatLngPoint? = null
                     var bestHeadDist = CHAIN_CONNECT_MAX_METERS
-                    for (ep in higherEndpoints) {
-                        val d = AheadFilter.haversineMeters(head, ep)
+                    for (ep in higherTailEndpoints) {
+                        val d = AheadFilter.haversineMeters(ep.point, head)
                         if (d <= CHAIN_SNAP_DEDUPE_METERS) {
                             bestHeadBridge = null
                             break
                         }
-                        if (d <= bestHeadDist) {
+                        if (d <= bestHeadDist &&
+                            isHeadingAndBridgeCompatible(
+                                fromHeadingDeg = ep.headingDeg,
+                                toHeadingDeg = headBearing,
+                                fromPoint = ep.point,
+                                toPoint = head,
+                                gapMeters = d
+                            )
+                        ) {
                             bestHeadDist = d
-                            bestHeadBridge = ep
+                            bestHeadBridge = ep.point
                         }
                     }
                     if (bestHeadBridge != null) {
                         chain.addFirst(bestHeadBridge)
                     }
 
+                    val preLast = chain.elementAt(chain.size - 2)
                     val tail = chain.last()
+                    val tailBearing = bearingDegrees(preLast.lat, preLast.lng, tail.lat, tail.lng).toFloat()
                     var bestTailBridge: LatLngPoint? = null
                     var bestTailDist = CHAIN_CONNECT_MAX_METERS
-                    for (ep in higherEndpoints) {
-                        val d = AheadFilter.haversineMeters(tail, ep)
+                    for (ep in higherHeadEndpoints) {
+                        val d = AheadFilter.haversineMeters(tail, ep.point)
                         if (d <= CHAIN_SNAP_DEDUPE_METERS) {
                             bestTailBridge = null
                             break
                         }
-                        if (d <= bestTailDist) {
+                        if (d <= bestTailDist &&
+                            isHeadingAndBridgeCompatible(
+                                fromHeadingDeg = tailBearing,
+                                toHeadingDeg = ep.headingDeg,
+                                fromPoint = tail,
+                                toPoint = ep.point,
+                                gapMeters = d
+                            )
+                        ) {
                             bestTailDist = d
-                            bestTailBridge = ep
+                            bestTailBridge = ep.point
                         }
                     }
                     if (bestTailBridge != null) {
@@ -1949,15 +2368,16 @@ class CarMapOverlayRenderer {
 
         /**
          * Computes the live leading-edge breadcrumb segment connecting the nearest recent visible
-         * breadcrumb endpoint (or active-session anchor within [CHAIN_CONNECT_MAX_METERS] = 150 m)
-         * directly to [liveAvatarPoint]. Returns null when masked by an active navigation corridor
-         * (within 20m) or when no anchor lies within 150 m.
+         * breadcrumb endpoint (or active-session anchor within [CHAIN_CONNECT_MAX_METERS] = 40 m
+         * and heading delta `<= 45°`) directly to [liveAvatarPoint]. Returns null when masked by an
+         * active navigation corridor (within 20m) or when no compatible anchor lies within 40 m.
          */
         fun computeLiveTailSegment(
             liveAvatarPoint: LatLngPoint,
             segments: List<RenderedBreadcrumbSegment>,
             activeRoutePoints: List<LatLngPoint> = emptyList(),
-            sessionAnchorPoint: LatLngPoint? = null
+            sessionAnchorPoint: LatLngPoint? = null,
+            liveHeadingDeg: Float? = null
         ): LiveBreadcrumbTail? {
             val hasActiveRoute = activeRoutePoints.size >= 2
             val corridorMask = if (hasActiveRoute) {
@@ -1975,6 +2395,13 @@ class CarMapOverlayRenderer {
 
             val avatarLat = liveAvatarPoint.lat
             val avatarLng = liveAvatarPoint.lng
+            val cleanLiveHeading = liveHeadingDeg?.takeIf { it.isFinite() } ?: Float.NaN
+            var newestSegmentAtMs = Long.MIN_VALUE
+            for (i in 0 until segments.size) {
+                val ts = segments[i].lastRecordedAtMs
+                if (ts > newestSegmentAtMs) newestSegmentAtMs = ts
+            }
+
             var foundBestAnchor = false
             var bestAnchorLat = 0.0
             var bestAnchorLng = 0.0
@@ -1987,21 +2414,42 @@ class CarMapOverlayRenderer {
                 if (hasActiveRoute && isSegmentMaskedByActiveRoute(seg, activeRoutePoints, corridorMask, ACTIVE_ROUTE_BREADCRUMB_MASK_METERS)) {
                     continue
                 }
-                val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
-                val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
-                val candLat: Double
-                val candLng: Double
-                val candDist: Double
-                if (dStart <= dEnd) {
-                    candLat = seg.startLat
-                    candLng = seg.startLng
-                    candDist = dStart
-                } else {
-                    candLat = seg.endLat
-                    candLng = seg.endLng
-                    candDist = dEnd
+                if (newestSegmentAtMs > 0L && seg.lastRecordedAtMs > 0L &&
+                    newestSegmentAtMs - seg.lastRecordedAtMs > CHAIN_MAX_TIME_GAP_MS
+                ) {
+                    continue
                 }
+                val segLenMeters = haversineMeters(seg.startLat, seg.startLng, seg.endLat, seg.endLng)
+                val segBearingDeg = if (segLenMeters >= 0.5) {
+                    bearingDegrees(seg.startLat, seg.startLng, seg.endLat, seg.endLng).toFloat()
+                } else {
+                    Float.NaN
+                }
+                if (!cleanLiveHeading.isNaN() && !segBearingDeg.isNaN()) {
+                    if (kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, cleanLiveHeading)) > CHAIN_MAX_HEADING_DELTA_DEG) {
+                        continue
+                    }
+                }
+
+                val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
+                val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
+                val useEnd = dEnd <= CHAIN_CONNECT_MAX_METERS && (dEnd <= dStart + 6.0 || !segBearingDeg.isNaN())
+                val candLat = if (useEnd) seg.endLat else seg.startLat
+                val candLng = if (useEnd) seg.endLng else seg.startLng
+                val candDist = if (useEnd) dEnd else dStart
                 if (candDist > CHAIN_CONNECT_MAX_METERS) continue
+
+                if (candDist > CHAIN_SNAP_DEDUPE_METERS && !segBearingDeg.isNaN()) {
+                    val bridgeBearingDeg = bearingDegrees(candLat, candLng, avatarLat, avatarLng).toFloat()
+                    if (kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, bridgeBearingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG) {
+                        continue
+                    }
+                    if (!cleanLiveHeading.isNaN() &&
+                        kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearingDeg, cleanLiveHeading)) > CHAIN_MAX_HEADING_DELTA_DEG
+                    ) {
+                        continue
+                    }
+                }
 
                 val isClearlyCloser = candDist + 8.0 < bestDistMeters
                 val isSimilarDistanceAndNewer = kotlin.math.abs(candDist - bestDistMeters) <= 8.0 &&
@@ -2031,10 +2479,23 @@ class CarMapOverlayRenderer {
                 }
                 val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
                 if (sessionDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
-                    return LiveBreadcrumbTail(
-                        tier = 1,
-                        points = listOf(sessionAnchorPoint, liveAvatarPoint)
-                    )
+                    val sessionBridgeValid = if (!cleanLiveHeading.isNaN() && sessionDist > CHAIN_SNAP_DEDUPE_METERS) {
+                        val bridgeBearing = bearingDegrees(
+                            sessionAnchorPoint.lat,
+                            sessionAnchorPoint.lng,
+                            avatarLat,
+                            avatarLng
+                        ).toFloat()
+                        kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearing, cleanLiveHeading)) <= CHAIN_MAX_HEADING_DELTA_DEG
+                    } else {
+                        true
+                    }
+                    if (sessionBridgeValid) {
+                        return LiveBreadcrumbTail(
+                            tier = 1,
+                            points = listOf(sessionAnchorPoint, liveAvatarPoint)
+                        )
+                    }
                 }
             }
 

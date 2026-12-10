@@ -73,6 +73,36 @@ data class ActiveNavigationState(
     val thenStepLegDistanceMeters: Int
         get() = if (nextStep != null) (thenStep?.legDistanceMeters ?: 0) else 0
 
+    /**
+     * Number of route steps remaining including the active step (`1` on the final arrival step,
+     * `0` when inactive or step list is empty).
+     */
+    val remainingSteps: Int
+        get() = if (!isActive || steps.isEmpty() || activeStepIndex !in steps.indices) {
+            0
+        } else {
+            (steps.size - activeStepIndex).coerceAtLeast(0)
+        }
+
+    /**
+     * `true` ONLY during active navigation when on the last leg (`remainingSteps <= 1` / final
+     * arrival step) AND either within `<= 0.3 mi` (`1,500 ft`) of the destination OR the stripped
+     * current road matches the destination street name.
+     */
+    val isOnFinalApproachDestinationStreet: Boolean
+        get() = AddressDisplayFormatter.isOnFinalApproachDestinationStreet(currentRoad, this)
+
+    /**
+     * Returns the display-formatted current road name, preserving live passing house numbers
+     * only during final approach onto the destination street and stripping house numbers
+     * everywhere else.
+     */
+    fun formattedCurrentRoad(rawRoadOverride: String? = null): String =
+        AddressDisplayFormatter.formatCurrentRoadForDisplay(
+            currentRoadRaw = rawRoadOverride ?: currentRoad,
+            activeNavState = this
+        )
+
     companion object {
         val INACTIVE: ActiveNavigationState = ActiveNavigationState()
 

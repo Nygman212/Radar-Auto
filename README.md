@@ -1,11 +1,12 @@
 # RadarHUD (`com.aistudio.radarhud.v8k2m`)
 
-Open-source Android & Android Auto radar detector companion HUD with multi-detector BLE telemetry, smart GPS lockouts, Waze IPC, and Bring-Your-Own-Key (BYOK) routing & AI.
+Open-source Android & Android Auto radar detector companion HUD with multi-detector BLE telemetry (Uniden & Valentine One ESP), smart GPS lockouts, Waze IPC, and Bring-Your-Own-Key (BYOK) routing & AI.
 
 ## Core Features
 
 * **Multi-Detector BLE (`RadarDetectorAdapter`) & WzSabre v2.3 (`SABRE v1.2` IPC):**
-  * Extensible detector adapter supporting **Uniden R4/R4w** (omnidirectional radius lockouts), **R8/R8w**, and **R9/R9w** over BLE GATT with screen-off pocket discovery, integer MHz frequency normalization, manufacturer-aware K-band BSM filtering, per-profile **X-Band Alert Threshold** (`2–8`, default `4`), stationary re-lock coalescing, GPS/directional auto-lockouts, speed-based sensitivity automation, 30-second Instant Mute, and hands-free voice commands (`mute`, `unmute`, `lockout` with Ka/Laser safety refusal).
+  * Extensible detector adapter supporting **Uniden R4/R4w** (omnidirectional radius lockouts), **R8/R8w**, and **R9/R9w**, plus **Valentine One V1 Gen2** (native BLE) and **V1 Gen1 ESP via V1connection LE**, with a Hardware Selector (**Auto-Detect**, **Uniden**, **Valentine One V1 Gen2**) and screen-off pocket discovery.
+  * **V1 Analyzer Modes** (`All Bogeys`, `Logic`, `Advanced Logic`), **K-Verifier** false-alert junk filtering, bidirectional **remote mute**, integer MHz frequency normalization, manufacturer-aware K-band BSM filtering, per-profile **X-Band Alert Threshold** (`2–8`, default `4`), stationary re-lock coalescing, GPS/directional auto-lockouts, speed-based sensitivity automation, 30-second Instant Mute, and hands-free voice commands (`mute`, `unmute`, `lockout` with Ka/Laser safety refusal).
   * Ahead-on-my-road **WzSabre** corridor alerts with persistent distance countdowns, auto-dismissal, and 7-toggle **Waze Alert Filters** (including Car Stopped on Shoulder).
   * Live **Devices** BLE raw hex console (`5 MB` / `3,000`-frame FIFO cap) with one-tap `.txt` export and clear.
 
@@ -26,7 +27,7 @@ Open-source Android & Android Auto radar detector companion HUD with multi-detec
 
 ## Bring Your Own Key (BYOK) Setup
 
-RadarHUD runs out of the box with zero API keys using free/open defaults (osmdroid/OSM tiles, OSRM routing, Photon geocoding, Uniden BLE telemetry, and WzSabre IPC) and supports two optional BYOK paths:
+RadarHUD runs out of the box with zero API keys using free/open defaults (osmdroid/OSM tiles, OSRM routing, Photon geocoding, Uniden & Valentine One ESP BLE telemetry, and WzSabre IPC) and supports two optional BYOK paths:
 
 1. **In-App Settings (Zero-Key / Prebuilt APK):**
    * Open **Settings → API Keys & Integrations** to enter your own **Google Gemini** (direct REST API) and/or **TomTom** keys (plus up to 3 custom keys). Keys are encrypted on-device via Android Keystore and masked to their last 6 characters.

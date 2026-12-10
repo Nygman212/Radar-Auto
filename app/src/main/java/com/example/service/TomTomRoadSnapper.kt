@@ -40,6 +40,10 @@ object TomTomRoadSnapper {
     private const val SPUR_CORRIDOR_REJOIN_MAX_ANGLE_DEG: Double = 38.0
     private const val SPUR_MAX_SPAN_VERTICES: Int = 5
 
+    // Lateral & bearing spike rejection thresholds for snapped breadcrumb coordinates
+    const val MAX_LATERAL_SPIKE_METERS: Double = 18.0
+    const val MAX_BEARING_JUMP_DEG: Double = 45.0
+
     // Overpass & parallel-road snap hysteresis weights (equivalent lateral-meter penalties)
     private const val HEADING_PENALTY_PER_DEG_METERS: Double = 0.65
     private const val OPPOSITE_HEADING_REJECT_DEG: Double = 115.0
@@ -174,6 +178,85 @@ object TomTomRoadSnapper {
             out.add(lastPt)
         }
         return if (out.size >= 2) out else points
+    }
+
+    /**
+     * Validates a road-snapped breadcrumb polyline against the vehicle's current travel vector
+     * ([travelStart] -> [travelEnd]) and measured heading/yaw:
+     * - Rejects any snapped vertex whose perpendicular offset from the vehicle's travel vector
+     *   exceeds [maxLateralOffsetMeters] (`18 m`), preventing off-ramp snaps and 35m+ sideways cliffs.
+     * - Rejects any snapped segment whose bearing jumps `> [maxBearingJumpDeg]` (`45°`) without
+     *   matching vehicle yaw.
+     *
+     * Returns `null` when a spike is detected so callers fall back cleanly to smoothed GNSS.
+     */
+    fun filterSnappedPathSpikes(
+        snappedPath: List<LatLngPoint>,
+        travelStart: LatLngPoint,
+        travelEnd: LatLngPoint,
+        previousHeadingDeg: Double? = null,
+        currentHeadingDeg: Double? = null,
+        maxLateralOffsetMeters: Double = MAX_LATERAL_SPIKE_METERS,
+        maxBearingJumpDeg: Double = MAX_BEARING_JUMP_DEG
+    ): List<LatLngPoint>? {
+        if (snappedPath.size < 2) return null
+        val travelSpanMeters = AheadFilter.haversineMeters(travelStart, travelEnd)
+        val travelBearingDeg = if (travelSpanMeters >= 2.0) {
+            AheadFilter.bearingDegrees(travelStart, travelEnd)
+        } else {
+            currentHeadingDeg ?: previousHeadingDeg
+        }
+        val vehicleYawDeg = if (previousHeadingDeg != null && previousHeadingDeg.isFinite() &&
+            currentHeadingDeg != null && currentHeadingDeg.isFinite()
+        ) {
+            AheadFilter.shortestCircularAngleDiffDeg(previousHeadingDeg, currentHeadingDeg)
+        } else {
+            0.0
+        }
+
+        // 1. Reject any snapped vertex displaced > 18m perpendicularly from the vehicle travel vector
+        for (pt in snappedPath) {
+            if (!pt.lat.isFinite() || !pt.lng.isFinite()) return null
+            val perpOffset = if (travelSpanMeters >= 2.0) {
+                AheadFilter.pointToSegmentMeters(pt, travelStart, travelEnd).first
+            } else {
+                AheadFilter.haversineMeters(pt, travelEnd)
+            }
+            if (!perpOffset.isFinite() || perpOffset > maxLateralOffsetMeters) {
+                return null
+            }
+        }
+
+        // 2. Reject any snapped segment bearing jump > 45° that is not explained by vehicle yaw
+        val refBearings = buildList {
+            if (travelBearingDeg != null && travelBearingDeg.isFinite()) add(travelBearingDeg)
+            if (previousHeadingDeg != null && previousHeadingDeg.isFinite()) add(previousHeadingDeg)
+            if (currentHeadingDeg != null && currentHeadingDeg.isFinite()) add(currentHeadingDeg)
+        }
+        if (refBearings.isNotEmpty()) {
+            var prevSegBearing: Double? = null
+            for (i in 0 until snappedPath.lastIndex) {
+                val a = snappedPath[i]
+                val b = snappedPath[i + 1]
+                if (AheadFilter.haversineMeters(a, b) < 2.0) continue
+                val segBearing = AheadFilter.bearingDegrees(a, b)
+                val minDiffToVehicle = refBearings.minOf { ref ->
+                    AheadFilter.shortestCircularAngleDiffDeg(segBearing, ref)
+                }
+                if (minDiffToVehicle > maxBearingJumpDeg) {
+                    return null
+                }
+                if (prevSegBearing != null) {
+                    val internalTurn = AheadFilter.shortestCircularAngleDiffDeg(prevSegBearing, segBearing)
+                    if (internalTurn > maxBearingJumpDeg && internalTurn > (vehicleYawDeg + 20.0)) {
+                        return null
+                    }
+                }
+                prevSegBearing = segBearing
+            }
+        }
+
+        return snappedPath
     }
 
     /**

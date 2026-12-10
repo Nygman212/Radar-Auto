@@ -342,12 +342,19 @@ object AddressDisplayFormatter {
         stripDanglingManeuverPreposition(normalizeTriStateRoadName(raw))
 
     /**
-     * Strips individual street/house numbers (e.g., `"18 Bryant Ave"` -> `"Bryant Ave"`,
-     * `"245-A Bryant Avenue, White Plains"` -> `"Bryant Ave"`) while preserving highway and
-     * numbered route designations (e.g., `"I-95"`, `"NY-100"`, `"US-1"`, `"Route 18"`).
+     * Maximum remaining route distance (`~0.3 mi` / `1,584 ft`) for preserving live passing
+     * house numbers when on the final leg of active navigation.
      */
-    fun stripHouseNumber(raw: String?): String {
-        val cleaned = normalizeWhitespace(raw)
+    const val FINAL_APPROACH_MAX_DISTANCE_METERS: Int = 483
+
+    /**
+     * Strips individual street/house numbers from a single street/route segment
+     * (e.g., `"18 Bryant Ave"` -> `"Bryant Ave"`, `"306 Bryant Ave, White Plains"` -> `"Bryant Ave"`)
+     * while preserving highway and numbered route designations (e.g., `"I-95"`, `"NY-100"`,
+     * `"US-1"`, `"Route 18"`, `"County Hwy 153"`).
+     */
+    private fun stripHouseNumberSingleSegment(segmentRaw: String): String {
+        val cleaned = normalizeWhitespace(segmentRaw)
         if (cleaned.isEmpty()) return ""
         val streetSegment = cleaned.substringBefore(",").trim()
         if (streetSegment.isEmpty()) return ""
@@ -364,6 +371,160 @@ object AddressDisplayFormatter {
             }
         } ?: withoutLeading
         return normalizeTriStateRoadName(withoutTrailing)
+    }
+
+    /**
+     * Strips individual street/house numbers from every `•`-separated segment
+     * (e.g., `"County Hwy 153 • 306 Bryant Ave"` -> `"County Hwy 153 • Bryant Ave"`,
+     * `"245-A Bryant Avenue, White Plains"` -> `"Bryant Ave"`) while preserving highway and
+     * numbered route designations (e.g., `"I-95"`, `"NY-100"`, `"US-1"`, `"Route 18"`, `"County Hwy 153"`).
+     */
+    fun stripHouseNumber(raw: String?): String {
+        val cleaned = normalizeWhitespace(raw)
+        if (cleaned.isEmpty()) return ""
+        val segments = cleaned.split('•')
+        if (segments.size == 1) {
+            return stripHouseNumberSingleSegment(segments[0])
+        }
+        val seenKeys = LinkedHashSet<String>(segments.size)
+        val result = ArrayList<String>(segments.size)
+        for (seg in segments) {
+            val stripped = stripHouseNumberSingleSegment(seg)
+            if (stripped.isEmpty()) continue
+            val dedupeKey = stripped.lowercase()
+            if (seenKeys.add(dedupeKey)) {
+                result.add(stripped)
+            }
+        }
+        return result.joinToString(" • ")
+    }
+
+    /**
+     * Formats a single street segment while preserving any house number in `[Number] [Street]`
+     * form (e.g., `"14 Vermont Avenue, Rochester"` -> `"14 Vermont Ave"`).
+     */
+    private fun formatStreetSegmentPreservingHouseNumber(segmentRaw: String): String {
+        val cleaned = normalizeWhitespace(segmentRaw)
+        if (cleaned.isEmpty()) return ""
+        val streetSegment = cleaned.substringBefore(",").trim()
+        if (streetSegment.isEmpty()) return ""
+        val houseFirst = formatStreetAddressHouseNumberFirst(
+            streetNumber = null,
+            streetName = null,
+            streetNameAndNumber = streetSegment
+        ) ?: streetSegment
+        return normalizeTriStateRoadName(houseFirst)
+    }
+
+    private fun extractDestinationStreetCandidates(
+        activeNavState: com.example.state.ActiveNavigationState
+    ): List<String> {
+        val candidates = ArrayList<String>(3)
+        activeNavState.destination?.address?.let { addr ->
+            val stripped = stripHouseNumber(addr)
+            if (stripped.isNotEmpty()) candidates.add(stripped)
+        }
+        activeNavState.destination?.name?.let { name ->
+            val stripped = stripHouseNumber(name)
+            if (stripped.isNotEmpty()) candidates.add(stripped)
+        }
+        activeNavState.activeStep?.roadName?.let { road ->
+            val stripped = stripHouseNumber(road)
+            if (stripped.isNotEmpty() && !stripped.equals("Destination", ignoreCase = true)) {
+                candidates.add(stripped)
+            }
+        }
+        return candidates
+    }
+
+    private fun matchesAnyDestinationStreet(
+        segmentStripped: String,
+        destinationCandidates: List<String>
+    ): Boolean {
+        if (segmentStripped.isEmpty() || destinationCandidates.isEmpty()) return false
+        return destinationCandidates.any { dest ->
+            com.example.state.ActiveNavigationState.isSameRoadName(segmentStripped, dest)
+        }
+    }
+
+    /**
+     * Returns `true` ONLY during active navigation when on the **last leg**
+     * (`remainingSteps <= 1` or final arrival step) AND either within `<= 0.3 mi` (`~1,500 ft`)
+     * of the destination OR any stripped segment of [currentRoadRaw] matches the destination
+     * street name.
+     */
+    fun isOnFinalApproachDestinationStreet(
+        currentRoadRaw: String?,
+        activeNavState: com.example.state.ActiveNavigationState
+    ): Boolean {
+        if (!activeNavState.isActive || activeNavState.destination == null) return false
+        val isLastLeg = activeNavState.remainingSteps <= 1 ||
+            activeNavState.activeStep?.maneuverDirection == com.example.state.ManeuverDirection.ARRIVE ||
+            activeNavState.nextStep == null
+        if (!isLastLeg) return false
+
+        val remainingMeters = activeNavState.destinationRemainingMeters
+        if (remainingMeters in 1..FINAL_APPROACH_MAX_DISTANCE_METERS) {
+            return true
+        }
+
+        val cleanedRoad = normalizeWhitespace(currentRoadRaw)
+        if (cleanedRoad.isEmpty()) return false
+        val destinationCandidates = extractDestinationStreetCandidates(activeNavState)
+        if (destinationCandidates.isEmpty()) return false
+
+        return cleanedRoad.split('•').any { seg ->
+            val stripped = stripHouseNumberSingleSegment(seg)
+            matchesAnyDestinationStreet(stripped, destinationCandidates)
+        }
+    }
+
+    /**
+     * Formats [currentRoadRaw] for live HUD display:
+     * - During final approach onto the destination street ([isOnFinalApproachDestinationStreet] == `true`),
+     *   preserves live passing house numbers (e.g., `"14 Vermont Ave"`, `"16 Vermont Ave"`, `"18 Vermont Ave"`).
+     * - Everywhere else during en-route navigation and Free-Drive, strips house numbers from every
+     *   `•`-separated segment via [stripHouseNumber].
+     */
+    fun formatCurrentRoadForDisplay(
+        currentRoadRaw: String?,
+        activeNavState: com.example.state.ActiveNavigationState
+    ): String {
+        val cleaned = normalizeWhitespace(currentRoadRaw)
+        if (cleaned.isEmpty()) return ""
+        if (!isOnFinalApproachDestinationStreet(cleaned, activeNavState)) {
+            return stripHouseNumber(cleaned)
+        }
+
+        val segments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return ""
+        val destinationCandidates = extractDestinationStreetCandidates(activeNavState)
+
+        // If a multi-segment label contains the destination street with a live house number,
+        // surface that clean house-numbered street (e.g., "16 Vermont Ave").
+        if (segments.size > 1 && destinationCandidates.isNotEmpty()) {
+            val matchedWithNumber = segments.firstOrNull { seg ->
+                val formatted = formatStreetSegmentPreservingHouseNumber(seg)
+                val stripped = stripHouseNumberSingleSegment(seg)
+                LEADING_HOUSE_NUMBER_REGEX.matches(formatted) &&
+                    matchesAnyDestinationStreet(stripped, destinationCandidates)
+            }
+            if (matchedWithNumber != null) {
+                return formatStreetSegmentPreservingHouseNumber(matchedWithNumber)
+            }
+        }
+
+        val seenKeys = LinkedHashSet<String>(segments.size)
+        val formattedSegments = ArrayList<String>(segments.size)
+        for (seg in segments) {
+            val formatted = formatStreetSegmentPreservingHouseNumber(seg)
+            if (formatted.isEmpty()) continue
+            val key = formatted.lowercase()
+            if (seenKeys.add(key)) {
+                formattedSegments.add(formatted)
+            }
+        }
+        return formattedSegments.joinToString(" • ")
     }
 
     private fun buildLocalityTail(addr: JSONObject): String {

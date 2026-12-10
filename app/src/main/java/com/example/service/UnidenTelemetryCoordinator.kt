@@ -120,6 +120,12 @@ class UnidenTelemetryCoordinator(
     private val onActiveRadarVisualChanged: () -> Unit = {},
     private val sendActiveAdapterCommand: (DetectorCommand) -> Boolean = { bleManager.sendDetectorCommand(it) }
 ) {
+    companion object {
+        /** Independent active-bogey staleness TTL (separate from 5s BLE connection keepalive watchdog). */
+        const val ACTIVE_BOGEY_STALENESS_MS: Long = 2_800L
+        private const val ACTIVE_BOGEY_WATCHDOG_POLL_MS: Long = 400L
+    }
+
     private val controller = BsmFilterAndModeController().apply {
         val existingMode = RadarAppState.unidenAutomation.value.activeMode
         if (existingMode != UnidenSensitivityMode.AUTO) {
@@ -129,17 +135,143 @@ class UnidenTelemetryCoordinator(
     private val splitAutoMuteTracker = SplitBandAutoMuteTracker()
     private val encounterTracker = AlertEncounterTracker()
     private val recentBogeyWindow = ArrayDeque<UnidenAlert>()
+    private val bogeyFreshnessLock = Any()
+    private val activeBogeyLastSeenMs = LinkedHashMap<String, Long>()
+    private val activeNormalizedBogeysByKey = LinkedHashMap<String, Bogey>()
     private var lastAutoLockoutMuteAtMs: Long = 0L
     private var lastGpsLossMuteTxAtMs: Long = 0L
     private var lastAutoThreatSummaryMs: Long = 0L
     private var lastLoggedBsmCount: Int = 0
     private var encounterFlushJob: Job? = null
     private var ghostTailTickerJob: Job? = null
+    private var activeBogeyWatchdogJob: Job? = null
+    @Volatile private var lastCompletedEncounterCallback: ((AlertEncounter) -> Unit)? = null
     private var lastGhostTickBaseNowMs: Long = 0L
     private var lastGhostTickWallMs: Long = 0L
 
     val currentSessionState: RadarSessionState
         get() = sessionManager.currentState
+
+    private fun bogeyFreshnessKey(band: RadarBand, frequencyMhz: Int?, frequencyGhz: Double?): String {
+        val normalizedMhz = frequencyMhz ?: Bogey.normalizeGhzToMhz(frequencyGhz)
+        return RadarSignalIntelligence.frequencyKeyMhz(band, normalizedMhz)
+    }
+
+    private fun recordActiveBogeySeen(
+        band: RadarBand,
+        frequencyMhz: Int?,
+        frequencyGhz: Double?,
+        nowMs: Long,
+        normalizedBogey: Bogey? = null
+    ) {
+        val key = bogeyFreshnessKey(band, frequencyMhz, frequencyGhz)
+        synchronized(bogeyFreshnessLock) {
+            activeBogeyLastSeenMs[key] = nowMs
+            if (normalizedBogey != null) {
+                activeNormalizedBogeysByKey[key] = normalizedBogey
+            }
+        }
+        startActiveBogeyWatchdog()
+    }
+
+    private fun clearTrackedActiveBogeyMap() {
+        synchronized(bogeyFreshnessLock) {
+            activeBogeyLastSeenMs.clear()
+            activeNormalizedBogeysByKey.clear()
+        }
+    }
+
+    private fun startActiveBogeyWatchdog() {
+        if (activeBogeyWatchdogJob?.isActive == true) return
+        activeBogeyWatchdogJob = scope.launch {
+            while (isActive) {
+                delay(ACTIVE_BOGEY_WATCHDOG_POLL_MS)
+                val hasTracked = synchronized(bogeyFreshnessLock) { activeBogeyLastSeenMs.isNotEmpty() }
+                val liveAlert = RadarAppState.activeRadarAlert.value
+                val hasLiveNonGhostAlert = liveAlert != null && !liveAlert.isGhostTail
+                if (!hasTracked && !hasLiveNonGhostAlert) {
+                    break
+                }
+                sweepStaleActiveBogeys(System.currentTimeMillis())
+                val stillTracked = synchronized(bogeyFreshnessLock) { activeBogeyLastSeenMs.isNotEmpty() }
+                val stillLive = RadarAppState.activeRadarAlert.value?.let { !it.isGhostTail } == true
+                if (!stillTracked && !stillLive) {
+                    break
+                }
+            }
+            activeBogeyWatchdogJob = null
+        }
+    }
+
+    /**
+     * Expires any active bogey that has not been refreshed within [ACTIVE_BOGEY_STALENESS_MS] (2,800 ms),
+     * running independently of the 5-second BLE connection watchdog. When all active bogeys expire,
+     * clears `activeRadarAlert`, resets `ActiveThreatUiState` radar state to idle, and immediately clears
+     * alert-scoped mute/suppression states (`<= LIMIT`, `LOCKOUT`, `AUTO-MUTE`, `LOW SPEED`, `LOW BAR`,
+     * `BSM`, `DETECTOR`) while preserving explicit manual user mute independently.
+     */
+    fun sweepStaleActiveBogeys(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val activeAlert = RadarAppState.activeRadarAlert.value
+        val isActiveGhostTail = sessionManager.isGhostTailActive && activeAlert?.isGhostTail == true
+        val hadAnyTracked: Boolean
+        val expiredKeys = mutableListOf<String>()
+        val remainingNormalized: List<Bogey>
+        val remainingCount: Int
+
+        synchronized(bogeyFreshnessLock) {
+            hadAnyTracked = activeBogeyLastSeenMs.isNotEmpty()
+            val it = activeBogeyLastSeenMs.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if ((nowMs - entry.value) > ACTIVE_BOGEY_STALENESS_MS) {
+                    expiredKeys.add(entry.key)
+                    activeNormalizedBogeysByKey.remove(entry.key)
+                    it.remove()
+                }
+            }
+            remainingCount = activeBogeyLastSeenMs.size
+            remainingNormalized = activeNormalizedBogeysByKey.values.toList()
+        }
+
+        val liveAlertStaleWithoutEntry = activeAlert != null &&
+            !activeAlert.isGhostTail &&
+            remainingCount == 0 &&
+            (nowMs - activeAlert.timestampMs) > ACTIVE_BOGEY_STALENESS_MS
+
+        if (expiredKeys.isEmpty() && !liveAlertStaleWithoutEntry) {
+            return false
+        }
+
+        if (!isActiveGhostTail) {
+            RadarAppState.updateActiveNormalizedBogeys(remainingNormalized)
+            RadarAppState.pruneTrackedBogeys(nowMs, ttlMs = ACTIVE_BOGEY_STALENESS_MS)
+        }
+
+        if (remainingCount == 0 && (hadAnyTracked || liveAlertStaleWithoutEntry) && !isActiveGhostTail) {
+            sessionManager.reset()
+            recentBogeyWindow.clear()
+            splitAutoMuteTracker.reset()
+            cancelGhostTailTicker()
+            RadarAppState.clearAlertScopedMuteAndSuppressionStates(nowMs)
+            RadarAppState.updateActiveRadarAlert(null)
+            RadarAppState.updateActiveThreatUiState(
+                RadarAppState.activeThreatUiState.value.withoutActiveRadar(nowMs)
+            )
+            onActiveRadarVisualChanged()
+            lastCompletedEncounterCallback?.let { cb ->
+                encounterTracker.flushIfIdle(
+                    nowMs = nowMs + 3_000L,
+                    weakSignalThresholdTen = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
+                )?.let(cb)
+            }
+            return true
+        }
+
+        if (expiredKeys.isNotEmpty() && !isActiveGhostTail) {
+            onActiveRadarVisualChanged()
+        }
+        return expiredKeys.isNotEmpty()
+    }
 
     /**
      * Processes a normalized [Bogey] frame from a [com.example.uniden.RadarDetectorAdapter],
@@ -154,7 +286,31 @@ class UnidenTelemetryCoordinator(
         nowMs: Long = System.currentTimeMillis(),
         onCompletedEncounter: (AlertEncounter) -> Unit
     ) {
+        lastCompletedEncounterCallback = onCompletedEncounter
         val validBogeys = bogeys.filterNot { it.isJunked }
+        if (validBogeys.isEmpty()) {
+            clearTrackedActiveBogeyMap()
+        } else {
+            val presentKeys = HashSet<String>(validBogeys.size)
+            synchronized(bogeyFreshnessLock) {
+                validBogeys.forEach { b ->
+                    val key = bogeyFreshnessKey(b.band, b.frequencyMhz, b.frequencyGhz)
+                    presentKeys.add(key)
+                    activeBogeyLastSeenMs[key] = nowMs
+                    activeNormalizedBogeysByKey[key] = b
+                }
+                // Drop bogeys no longer present in this complete frame once past staleness TTL
+                val it = activeBogeyLastSeenMs.entries.iterator()
+                while (it.hasNext()) {
+                    val entry = it.next()
+                    if (entry.key !in presentKeys && (nowMs - entry.value) > ACTIVE_BOGEY_STALENESS_MS) {
+                        activeNormalizedBogeysByKey.remove(entry.key)
+                        it.remove()
+                    }
+                }
+            }
+            startActiveBogeyWatchdog()
+        }
         RadarAppState.updateActiveNormalizedBogeys(validBogeys)
         val junked = bogeys.filter { it.isJunked }
         for (junk in junked) {
@@ -207,6 +363,7 @@ class UnidenTelemetryCoordinator(
         isPriority: Boolean = false,
         onCompletedEncounter: (AlertEncounter) -> Unit
     ) {
+        lastCompletedEncounterCallback = onCompletedEncounter
         val loc = RadarAppState.currentLocation.value
         val speedMph = RadarAppState.currentSpeedMph.value
         val speedLimit = RadarAppState.speedLimitMph.value
@@ -222,6 +379,16 @@ class UnidenTelemetryCoordinator(
             } else {
                 a
             }
+        }
+        if (capabilityNormalizedAlert != null && !capabilityNormalizedAlert.isJunked) {
+            recordActiveBogeySeen(
+                band = capabilityNormalizedAlert.band,
+                frequencyMhz = capabilityNormalizedAlert.frequencyMhz,
+                frequencyGhz = capabilityNormalizedAlert.frequencyGhz,
+                nowMs = nowMs
+            )
+        } else if (capabilityNormalizedAlert == null) {
+            clearTrackedActiveBogeyMap()
         }
 
         // Reject detector-flagged junk (isJunked == true) immediately before Heatmap, Risk Score, or AutoMute
@@ -499,8 +666,9 @@ class UnidenTelemetryCoordinator(
 
         val promotedAlert = sessionUpdate.displayAlert
         if (promotedAlert == null) {
+            clearTrackedActiveBogeyMap()
             splitAutoMuteTracker.pruneExpired(nowMs)
-            RadarAppState.pruneTrackedBogeys(nowMs)
+            RadarAppState.clearAlertScopedMuteAndSuppressionStates(nowMs)
             if (encounterFlushJob?.isActive != true) {
                 encounterFlushJob = scope.launch {
                     delay(2_500L)
@@ -1114,6 +1282,9 @@ class UnidenTelemetryCoordinator(
     fun cancelJobs() {
         encounterFlushJob?.cancel()
         encounterFlushJob = null
+        activeBogeyWatchdogJob?.cancel()
+        activeBogeyWatchdogJob = null
+        clearTrackedActiveBogeyMap()
         cancelGhostTailTicker()
     }
 

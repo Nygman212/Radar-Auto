@@ -670,8 +670,8 @@ class Phase9Step95VerificationTest {
 
     @Test
     fun checklist6_versionBumpV57AndPackageIdentity() {
-        assertEquals(63, BuildConfig.VERSION_CODE)
-        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
+        assertEquals(64, BuildConfig.VERSION_CODE)
+        assertEquals("64.10.3", BuildConfig.VERSION_NAME)
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
     }
 }

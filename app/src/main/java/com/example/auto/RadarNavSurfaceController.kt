@@ -892,9 +892,29 @@ internal class RadarNavSurfaceController(
         } else {
             if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH) {
                 val prevTrailAnchor = screen.lastLiveTrailAnchorPoint
-                if (prevTrailAnchor == null ||
-                    AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint) > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS
+                val anchorDist = if (prevTrailAnchor != null) {
+                    AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint)
+                } else {
+                    Double.MAX_VALUE
+                }
+                val anchorHeadingDelta = if (
+                    prevTrailAnchor != null &&
+                    anchorDist >= 3.0 &&
+                    liveTailHeadingDeg != null &&
+                    liveTailHeadingDeg.isFinite()
                 ) {
+                    val anchorBearing = AheadFilter.bearingDegrees(prevTrailAnchor, smoothPoint).toFloat()
+                    kotlin.math.abs(HeadingSmoother.shortestArcDelta(anchorBearing, liveTailHeadingDeg))
+                } else {
+                    0f
+                }
+                if (prevTrailAnchor == null ||
+                    anchorDist > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS ||
+                    anchorHeadingDelta > CarMapOverlayRenderer.CHAIN_MAX_HEADING_DELTA_DEG
+                ) {
+                    if (prevTrailAnchor != null && anchorDist > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS) {
+                        screen.overlayRenderer.clearLiveTailHistory()
+                    }
                     screen.lastLiveTrailAnchorPoint = smoothPoint
                 }
             }

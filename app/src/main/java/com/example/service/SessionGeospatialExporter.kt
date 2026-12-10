@@ -206,6 +206,62 @@ object SessionGeospatialExporter {
     }
 
     /**
+     * Splits ordered breadcrumbs into strictly continuous same-trip chains where consecutive segments
+     * stay within `< 40 m`, `< 30 s`, and `< 45°` heading delta, discarding orphan stub chains with
+     * fewer than 3 vertices (`< 2` segments) so GPX/GeoJSON exports never bridge opposing passes or
+     * emit crisscross artifacts.
+     */
+    internal fun splitIntoContinuousChains(
+        orderedBreadcrumbs: List<RouteBreadcrumbEntity>
+    ): List<List<RouteBreadcrumbEntity>> {
+        if (orderedBreadcrumbs.isEmpty()) return emptyList()
+        val chains = ArrayList<List<RouteBreadcrumbEntity>>()
+        var current = ArrayList<RouteBreadcrumbEntity>()
+        var prevSeg: RouteBreadcrumbEntity? = null
+        var prevHeading: Double? = null
+
+        fun flushCurrent() {
+            // A chain of N connected segments has at least N + 1 distinct vertices;
+            // discard orphan stub chains with < 3 vertices (< 2 segments).
+            if (current.size >= 2) {
+                chains.add(current)
+            }
+            current = ArrayList()
+        }
+
+        for (seg in orderedBreadcrumbs) {
+            val segHeading = com.example.sabre.AheadFilter.bearingDegrees(
+                com.example.state.LatLngPoint(seg.startLat, seg.startLng),
+                com.example.state.LatLngPoint(seg.endLat, seg.endLng)
+            )
+            val prev = prevSeg
+            if (prev != null) {
+                val gapMeters = com.example.sabre.AheadFilter.haversineMeters(
+                    com.example.state.LatLngPoint(prev.endLat, prev.endLng),
+                    com.example.state.LatLngPoint(seg.startLat, seg.startLng)
+                )
+                val elapsedMs = seg.recordedAtMs - prev.recordedAtMs
+                val canChain = RouteBreadcrumbRepository.canChainSegments(
+                    previousTripSessionId = prev.tripSessionId,
+                    currentTripSessionId = seg.tripSessionId,
+                    elapsedMs = elapsedMs,
+                    distanceMeters = gapMeters,
+                    previousHeadingDeg = prevHeading,
+                    currentHeadingDeg = segHeading
+                )
+                if (!canChain) {
+                    flushCurrent()
+                }
+            }
+            current.add(seg)
+            prevSeg = seg
+            prevHeading = segHeading
+        }
+        flushCurrent()
+        return chains
+    }
+
+    /**
      * Generates a valid GPX 1.1 XML document containing:
      * - `<wpt>` entries for recorded Uniden R8 encounters and active WzSabre alerts
      * - `<trk><trkseg><trkpt>` track segments built from chronological route breadcrumbs
@@ -283,18 +339,19 @@ object SessionGeospatialExporter {
             sb.append("  </wpt>\n")
         }
 
-        // Track: Chronological route breadcrumbs grouped by tripSessionId in forward traversal order
+        // Track: Chronological route breadcrumbs split into strict same-trip, same-heading chains (<40m, <30s, <45 deg)
+        // discarding orphan stub segments with < 3 points
         val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
-        if (sortedCrumbs.isNotEmpty()) {
+        val continuousChains = splitIntoContinuousChains(sortedCrumbs)
+        if (continuousChains.isNotEmpty()) {
             sb.append("  <trk>\n")
             sb.append("    <name>RadarHUD Driven Breadcrumbs (Last 24h)</name>\n")
-            val bySession = sortedCrumbs.groupBy { it.tripSessionId.ifBlank { "default" } }
-            bySession.values.forEach { sessionCrumbs ->
-                sb.append("    <trkseg>\n")
+            continuousChains.forEach { chainCrumbs ->
+                val trkPts = ArrayList<Triple<Double, Double, Long>>(chainCrumbs.size + 1)
                 var lastLat: Double? = null
                 var lastLng: Double? = null
                 var lastEmittedTsMs = Long.MIN_VALUE
-                sessionCrumbs.forEach { seg ->
+                chainCrumbs.forEach { seg ->
                     val segTsMs = seg.recordedAtMs
                     val needStartVertex = lastLat == null || lastLng == null ||
                         !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.startLat, seg.startLng)
@@ -306,15 +363,7 @@ object SessionGeospatialExporter {
                             segTsMs
                         }
                         if (startTsMs > lastEmittedTsMs) {
-                            sb.append(
-                                String.format(
-                                    Locale.US,
-                                    "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
-                                    seg.startLat,
-                                    seg.startLng,
-                                    formatIsoUtc(startTsMs)
-                                )
-                            )
+                            trkPts.add(Triple(seg.startLat, seg.startLng, startTsMs))
                             lastLat = seg.startLat
                             lastLng = seg.startLng
                             lastEmittedTsMs = startTsMs
@@ -324,21 +373,27 @@ object SessionGeospatialExporter {
                             !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.endLat, seg.endLng)) &&
                         segTsMs > lastEmittedTsMs
                     ) {
-                        sb.append(
-                            String.format(
-                                Locale.US,
-                                "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
-                                seg.endLat,
-                                seg.endLng,
-                                formatIsoUtc(segTsMs)
-                            )
-                        )
+                        trkPts.add(Triple(seg.endLat, seg.endLng, segTsMs))
                         lastLat = seg.endLat
                         lastLng = seg.endLng
                         lastEmittedTsMs = segTsMs
                     }
                 }
-                sb.append("    </trkseg>\n")
+                if (trkPts.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS) {
+                    sb.append("    <trkseg>\n")
+                    trkPts.forEach { (lat, lng, tsMs) ->
+                        sb.append(
+                            String.format(
+                                Locale.US,
+                                "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
+                                lat,
+                                lng,
+                                formatIsoUtc(tsMs)
+                            )
+                        )
+                    }
+                    sb.append("    </trkseg>\n")
+                }
             }
             sb.append("  </trk>\n")
         }
@@ -361,51 +416,50 @@ object SessionGeospatialExporter {
     ): String {
         val features = JSONArray()
 
-        // 1. LineString feature per tripSessionId (forward traversal order, deduplicated vertices)
+        // 1. LineString feature per strict continuous same-trip/same-heading chain (>= 3 vertices)
         val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
-        if (sortedCrumbs.isNotEmpty()) {
-            val bySession = sortedCrumbs.groupBy { it.tripSessionId.ifBlank { "default" } }
-            bySession.forEach { (sessionId, sessionCrumbs) ->
-                val coords = JSONArray()
-                var lastLat: Double? = null
-                var lastLng: Double? = null
-                sessionCrumbs.forEach { seg ->
-                    if (lastLat == null || lastLng == null ||
-                        !coordsMatch(lastLat!!, lastLng!!, seg.startLat, seg.startLng, VERTEX_EPSILON_DEG)
-                    ) {
-                        coords.put(JSONArray().put(seg.startLng).put(seg.startLat))
-                        lastLat = seg.startLat
-                        lastLng = seg.startLng
-                    }
-                    if (!coordsMatch(lastLat!!, lastLng!!, seg.endLat, seg.endLng, VERTEX_EPSILON_DEG)) {
-                        coords.put(JSONArray().put(seg.endLng).put(seg.endLat))
-                        lastLat = seg.endLat
-                        lastLng = seg.endLng
-                    }
+        val continuousChains = splitIntoContinuousChains(sortedCrumbs)
+        continuousChains.forEach { chainCrumbs ->
+            val sessionId = chainCrumbs.first().tripSessionId.ifBlank { "default" }
+            val coords = JSONArray()
+            var lastLat: Double? = null
+            var lastLng: Double? = null
+            chainCrumbs.forEach { seg ->
+                if (lastLat == null || lastLng == null ||
+                    !coordsMatch(lastLat!!, lastLng!!, seg.startLat, seg.startLng, VERTEX_EPSILON_DEG)
+                ) {
+                    coords.put(JSONArray().put(seg.startLng).put(seg.startLat))
+                    lastLat = seg.startLat
+                    lastLng = seg.startLng
                 }
-                if (coords.length() >= 2) {
-                    val feature = JSONObject().apply {
-                        put("type", "Feature")
-                        put(
-                            "geometry",
-                            JSONObject().apply {
-                                put("type", "LineString")
-                                put("coordinates", coords)
-                            }
-                        )
-                        put(
-                            "properties",
-                            JSONObject().apply {
-                                put("feature_type", "route_breadcrumbs")
-                                put("trip_session_id", sessionId)
-                                put("segment_count", sessionCrumbs.size)
-                                put("started_at", formatIsoUtc(sessionCrumbs.first().recordedAtMs))
-                                put("ended_at", formatIsoUtc(sessionCrumbs.last().recordedAtMs))
-                            }
-                        )
-                    }
-                    features.put(feature)
+                if (!coordsMatch(lastLat!!, lastLng!!, seg.endLat, seg.endLng, VERTEX_EPSILON_DEG)) {
+                    coords.put(JSONArray().put(seg.endLng).put(seg.endLat))
+                    lastLat = seg.endLat
+                    lastLng = seg.endLng
                 }
+            }
+            if (coords.length() >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS) {
+                val feature = JSONObject().apply {
+                    put("type", "Feature")
+                    put(
+                        "geometry",
+                        JSONObject().apply {
+                            put("type", "LineString")
+                            put("coordinates", coords)
+                        }
+                    )
+                    put(
+                        "properties",
+                        JSONObject().apply {
+                            put("feature_type", "route_breadcrumbs")
+                            put("trip_session_id", sessionId)
+                            put("segment_count", chainCrumbs.size)
+                            put("started_at", formatIsoUtc(chainCrumbs.first().recordedAtMs))
+                            put("ended_at", formatIsoUtc(chainCrumbs.last().recordedAtMs))
+                        }
+                    )
+                }
+                features.put(feature)
             }
         }
 
@@ -437,7 +491,7 @@ object SessionGeospatialExporter {
                         put("speed_mph", enc.speedMph)
                         put("is_instant_on", enc.isInstantOn)
                         put("sabre_corroborated", enc.sabreCorroborated)
-                        put("road_name", enc.roadName)
+                        put("road_name", AddressDisplayFormatter.stripHouseNumber(enc.roadName))
                         put("timestamp", formatIsoUtc(enc.endedAtMs.takeIf { it > 0L } ?: enc.startedAtMs))
                     }
                 )

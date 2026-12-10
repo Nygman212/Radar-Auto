@@ -272,6 +272,14 @@ class RadarForegroundService : Service() {
         onStateChanged = { snapshot ->
             if (!RadarAppState.isSimulationLoopActive.value && !SelfModeDriveReplayEngine.isSyntheticReplayActive()) {
                 RadarAppState.updateTelemetryGaugeState(snapshot)
+                if (snapshot.isAltitudeLocked && snapshot.currentAltitudeMeters != null) {
+                    val fusedFeet = (snapshot.currentAltitudeMeters * 3.2808399).roundToInt()
+                    RadarAppState.updateCanonicalAltitudeMsl(snapshot.currentAltitudeMeters)
+                    if (fusedFeet != lastAltitudeFeet) {
+                        lastAltitudeFeet = fusedFeet
+                        publishFreeDriveLocationInfo(System.currentTimeMillis())
+                    }
+                }
             }
         },
         onDownsampledSample = { sample ->
@@ -322,7 +330,16 @@ class RadarForegroundService : Service() {
     private var gpsWatchdogJob: Job? = null
     private var deadReckoningJob: Job? = null
     private var drReconcileJob: Job? = null
+    private data class PendingBreadcrumbFix(
+        val location: Location,
+        val speedMph: Double,
+        val nowMs: Long,
+        val isDeadReckoned: Boolean,
+        val tripSessionId: String
+    )
+
     private var breadcrumbRefreshJob: Job? = null
+    private val pendingBreadcrumbFix = java.util.concurrent.atomic.AtomicReference<PendingBreadcrumbFix?>(null)
     private var cameraRefreshJob: Job? = null
     private var imuHealthyGnssSinceMs: Long = 0L
     private var isShuttingDown = false
@@ -1342,28 +1359,37 @@ class RadarForegroundService : Service() {
             nowMs = nowMs
         )
 
-        // Update altitude & Free-Drive location info (suppress cold-start negative geoid spikes
-        // until horizontal accuracy settles strictly below 15m, showing "ALT --" until locked)
-        val (resolvedAltFeet, nextAltLock) = resolveLockedAltitudeFeet(
-            hasAltitude = enrichedLocation.hasAltitude(),
-            altitudeMeters = enrichedLocation.altitude,
+        // Convert raw WGS84 ellipsoidal Location.altitude to Mean Sea Level (MSL) orthometric
+        // altitude before feeding TelemetryGaugeTracker's barometer + GPS complementary filter,
+        // publishing a single canonical fused MSL altitude for both HUD and altimeter gauge.
+        val mslAltitudeMeters = MslAltitudeConverter.toMslAltitudeMeters(enrichedLocation)
+        val gaugeSnapshot = telemetryGaugeTracker.onGpsAltitudeFix(
+            hasAltitude = mslAltitudeMeters != null,
+            altitudeMeters = mslAltitudeMeters ?: Double.NaN,
             hasAccuracy = enrichedLocation.hasAccuracy(),
-            accuracyMeters = enrichedLocation.accuracy,
-            hasEverLocked = hasAltitudeAccuracyLock,
-            previousAltitudeFeet = lastAltitudeFeet
+            accuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else Float.MAX_VALUE,
+            nowMs = nowMs
         )
+        val fusedMslMeters = gaugeSnapshot.takeIf { it.isAltitudeLocked }?.currentAltitudeMeters
+        val (resolvedAltFeet, nextAltLock) = if (fusedMslMeters != null && fusedMslMeters.isFinite()) {
+            (fusedMslMeters * 3.2808399).roundToInt() to true
+        } else {
+            resolveLockedAltitudeFeet(
+                hasAltitude = mslAltitudeMeters != null,
+                altitudeMeters = mslAltitudeMeters ?: Double.NaN,
+                hasAccuracy = enrichedLocation.hasAccuracy(),
+                accuracyMeters = enrichedLocation.accuracy,
+                hasEverLocked = hasAltitudeAccuracyLock,
+                previousAltitudeFeet = lastAltitudeFeet
+            )
+        }
         hasAltitudeAccuracyLock = nextAltLock
+        val canonicalMeters = fusedMslMeters ?: resolvedAltFeet?.let { it / 3.2808399 }
+        RadarAppState.updateCanonicalAltitudeMsl(canonicalMeters)
         if (resolvedAltFeet != lastAltitudeFeet) {
             lastAltitudeFeet = resolvedAltFeet
             publishFreeDriveLocationInfo(nowMs)
         }
-        telemetryGaugeTracker.onGpsAltitudeFix(
-            hasAltitude = enrichedLocation.hasAltitude(),
-            altitudeMeters = enrichedLocation.altitude,
-            hasAccuracy = enrichedLocation.hasAccuracy(),
-            accuracyMeters = enrichedLocation.accuracy,
-            nowMs = nowMs
-        )
         evaluateTelemetrySensorLifecycle(nowMs)
 
         // Monitor GPS signal health for parking garage / dead-zone radar auto-mute
@@ -1809,25 +1835,45 @@ class RadarForegroundService : Service() {
         if (RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
         ) {
+            pendingBreadcrumbFix.set(null)
             return
         }
+        // Coalesce/queue the latest fix when a breadcrumb DB/snap job is already running instead of dropping it
+        pendingBreadcrumbFix.set(
+            PendingBreadcrumbFix(
+                location = Location(location),
+                speedMph = speedMph,
+                nowMs = nowMs,
+                isDeadReckoned = isDeadReckoned,
+                tripSessionId = currentTripSessionId
+            )
+        )
         if (breadcrumbRefreshJob?.isActive == true) return
-        val snapshotLoc = Location(location)
-        val tripId = currentTripSessionId
         breadcrumbRefreshJob = serviceScope.launch(Dispatchers.IO) {
-            runCatching {
-                val activeRouteSnapshot = RadarAppState.routePoints.value
-                val recorded = breadcrumbRepository.recordLocation(
-                    location = snapshotLoc,
-                    speedMph = speedMph,
-                    tripSessionId = tripId,
-                    nowMs = nowMs,
-                    isDeadReckoned = isDeadReckoned,
-                    activeRoutePoints = activeRouteSnapshot
-                )
+            var anyRecorded = false
+            var lastProcessedNowMs = nowMs
+            while (isActive) {
+                val nextFix = pendingBreadcrumbFix.getAndSet(null) ?: break
+                lastProcessedNowMs = nextFix.nowMs
+                val recorded = runCatching {
+                    val activeRouteSnapshot = RadarAppState.routePoints.value
+                    breadcrumbRepository.recordLocation(
+                        location = nextFix.location,
+                        speedMph = nextFix.speedMph,
+                        tripSessionId = nextFix.tripSessionId,
+                        nowMs = nextFix.nowMs,
+                        isDeadReckoned = nextFix.isDeadReckoned,
+                        activeRoutePoints = activeRouteSnapshot
+                    )
+                }.getOrDefault(false)
                 if (recorded) {
-                    val trail = breadcrumbRepository.loadAggregated7DayTrail(nowMs)
-                    val count = breadcrumbRepository.countActiveSegments(nowMs)
+                    anyRecorded = true
+                }
+            }
+            if (anyRecorded) {
+                runCatching {
+                    val trail = breadcrumbRepository.loadAggregated7DayTrail(lastProcessedNowMs)
+                    val count = breadcrumbRepository.countActiveSegments(lastProcessedNowMs)
                     RadarAppState.updateBreadcrumbs7Day(trail, count)
                 }
             }
@@ -2637,6 +2683,7 @@ class RadarForegroundService : Service() {
         commandCollectorJob?.cancel()
         commandCollectorJob = null
         voiceCoordinator.destroy()
+        unidenCoordinator.cancelJobs()
         adapterCoordinator.teardown()
         com.example.uniden.BlePacketLogger.flushToDiskNow()
         audioManager.shutdown()

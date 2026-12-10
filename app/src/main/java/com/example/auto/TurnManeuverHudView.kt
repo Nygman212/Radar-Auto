@@ -787,21 +787,30 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         } else {
             basePreview
         }
-        val normalizedCurrentRoad = AddressDisplayFormatter.stripHouseNumber(
-            navState.currentRoad.ifBlank {
-                fallbackCurrentRoadName?.takeIf { it.isNotBlank() }
-                    ?: activeStepPreview.roadName.ifBlank { activeStepPreview.instruction }
-            }
+        val rawCurrentRoad = fallbackCurrentRoadName?.takeIf {
+            it.isNotBlank() && AddressDisplayFormatter.isOnFinalApproachDestinationStreet(it, navState)
+        } ?: navState.currentRoad.ifBlank {
+            fallbackCurrentRoadName?.takeIf { it.isNotBlank() }
+                ?: activeStepPreview.roadName.ifBlank { activeStepPreview.instruction }
+        }
+        val isFinalApproachHouseRoad = AddressDisplayFormatter.isOnFinalApproachDestinationStreet(
+            currentRoadRaw = rawCurrentRoad,
+            activeNavState = navState
+        )
+        val formattedCurrentRoad = AddressDisplayFormatter.formatCurrentRoadForDisplay(
+            currentRoadRaw = rawCurrentRoad,
+            activeNavState = navState
         )
         updateManeuver(
             step = activeStepPreview,
             isNight = isNight,
             bearingDeg = bearingDeg,
-            currentRoadName = normalizedCurrentRoad,
+            currentRoadName = formattedCurrentRoad,
             highwayAdvanceMiles = highwayAdvanceMiles,
             surfaceAdvanceFeet = surfaceAdvanceFeet,
             useMetricUnits = useMetricUnits,
-            alwaysShowCurrentRoadBelowProgressBar = true
+            alwaysShowCurrentRoadBelowProgressBar = true,
+            preserveCurrentRoadHouseNumber = isFinalApproachHouseRoad
         )
     }
 
@@ -849,10 +858,24 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        val liveGauge = com.example.state.RadarAppState.telemetryGaugeState.value
+        val baroAltMeters = liveGauge.currentAltitudeMeters?.takeIf { it.isFinite() }
+        val baroLocked = liveGauge.isAltitudeLocked && baroAltMeters != null
+        val liveLoc = com.example.state.RadarAppState.currentLocation.value
+        val effectiveAccuracyMeters = gpsAccuracyMeters
+            ?: liveLoc?.takeIf { it.hasAccuracy() }?.accuracy
+        val canonicalAltitudeMeters = altitudeMeters ?: resolveUnifiedFreeDriveAltitudeMeters(
+            barometerFilteredAltitudeMeters = baroAltMeters,
+            isBarometerAltitudeLocked = baroLocked,
+            rawLocationAltitudeMeters = liveLoc?.let { com.example.service.MslAltitudeConverter.toMslAltitudeMeters(it) },
+            freeDriveLocationAltitudeFeet = com.example.state.RadarAppState.freeDriveLocationInfo.value.altitudeFeet,
+            gpsAccuracyMeters = effectiveAccuracyMeters
+        )
         val altText = formatFreeDriveAltitude(
-            altitudeMeters = altitudeMeters,
-            gpsAccuracyMeters = gpsAccuracyMeters,
-            useMetricUnits = useMetricUnits
+            altitudeMeters = canonicalAltitudeMeters,
+            gpsAccuracyMeters = effectiveAccuracyMeters,
+            useMetricUnits = useMetricUnits,
+            isBarometerAltitudeLocked = baroLocked
         )
         val tempText = formatFreeDriveAmbientTemp(
             ambientWeather = ambientWeather,
@@ -882,7 +905,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         highwayAdvanceMiles: Float = 1.5f,
         surfaceAdvanceFeet: Int = 750,
         useMetricUnits: Boolean = false,
-        alwaysShowCurrentRoadBelowProgressBar: Boolean = false
+        alwaysShowCurrentRoadBelowProgressBar: Boolean = false,
+        preserveCurrentRoadHouseNumber: Boolean = false
     ) {
         setFreeDriveLayoutVisible(false)
         if (endTripButtonView.visibility != View.VISIBLE) {
@@ -1000,9 +1024,11 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             if (etaDividerView.visibility != View.GONE) etaDividerView.visibility = View.GONE
         }
 
-        val normalizedCurrentRoad = deduplicateRoadDisplay(
-            AddressDisplayFormatter.stripHouseNumber(currentRoadName)
-        )
+        val normalizedCurrentRoad = if (preserveCurrentRoadHouseNumber) {
+            deduplicateRoadDisplay(AddressDisplayFormatter.normalizeTriStateRoadName(currentRoadName))
+        } else {
+            deduplicateRoadDisplay(AddressDisplayFormatter.stripHouseNumber(currentRoadName))
+        }
         val roadForNowTraveling = normalizedCurrentRoad.takeIf { it.isNotBlank() }
             ?: nextRoad.takeIf { it.isNotBlank() }
         val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(

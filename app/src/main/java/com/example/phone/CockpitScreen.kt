@@ -766,6 +766,7 @@ private fun CockpitQuickActionDockSlot(
     recordAudioGranted: Boolean
 ) {
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
+    val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val activeAlert by viewModel.activeRadarAlert.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
 
@@ -785,6 +786,7 @@ private fun CockpitQuickActionDockSlot(
 
     CockpitQuickActionDock(
         isR8Connected = unidenState is UnidenConnectionState.Connected,
+        supportsUserMark = detectorCapabilities.supportsUserMark,
         hasActiveLockoutCandidate = hasActiveLockoutCandidate,
         voiceState = voiceState,
         onMarkClick = { viewModel.markActiveOrSendR8Mark() },
@@ -928,7 +930,11 @@ private fun CockpitRouteAndTripSectionSlot(
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
     val detectorShortName = if (unidenState is UnidenConnectionState.Connected) {
-        detectorCapabilities.shortName.ifBlank { "Radar" }
+        if (detectorCapabilities.adapterType == com.example.state.AdapterType.V1_GEN2) {
+            "V1 Gen2"
+        } else {
+            detectorCapabilities.shortName.ifBlank { "Radar" }
+        }
     } else {
         "Radar"
     }
@@ -956,6 +962,7 @@ private fun CockpitActiveBandBogeySlot(
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorSessionMode by viewModel.detectorSessionMode.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val v1AnalyzerMode by viewModel.v1AnalyzerMode.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
     val trackedBogeys by viewModel.activeTrackedBogeys.collectAsStateWithLifecycle()
     val normalizedBogeys by viewModel.activeNormalizedBogeys.collectAsStateWithLifecycle()
@@ -977,6 +984,8 @@ private fun CockpitActiveBandBogeySlot(
         connectionState = unidenState,
         detectorSessionMode = detectorSessionMode,
         detectorCapabilities = detectorCapabilities,
+        v1AnalyzerMode = v1AnalyzerMode,
+        onSelectV1AnalyzerMode = { viewModel.setV1AnalyzerMode(it) },
         normalizedBogeys = normalizedBogeys,
         isMuted = r8Muted,
         trackedBogeys = trackedBogeys,

@@ -88,6 +88,7 @@ import com.example.service.ReplayBogeyPreset
 import com.example.service.SelfModeDriveReplayEngine
 import com.example.service.SelfModeReplayState
 import com.example.service.SessionGeospatialExporter.SessionExportStorageStats
+import com.example.uniden.BinderSafeClipboard
 import com.example.state.AiModelOverrides
 import com.example.state.AircraftTarget
 import com.example.state.BanditModePreferences
@@ -602,10 +603,15 @@ fun DiagnosticsContent(
                     }
                     IconButton(
                         onClick = {
-                            clipboard.setText(
-                                AnnotatedString(com.example.service.ApiKeyVault.redactSecrets(onExportText()))
+                            val result = BinderSafeClipboard.copyTextSafely(
+                                context = context,
+                                rawText = com.example.service.ApiKeyVault.redactSecrets(
+                                    BlePacketLogger.buildClipboardSafeLogText(context = context)
+                                ),
+                                clipboard = clipboard,
+                                label = "RadarHUD BLE Hex Log"
                             )
-                            copiedNotice = true
+                            copiedNotice = result.copied
                         },
                         modifier = Modifier
                             .size(48.dp)
@@ -755,14 +761,15 @@ fun DiagnosticsContent(
             DiagnosticsSnapshotActionRow(
                 snapshotCopiedNotice = fullSnapshotCopiedNotice,
                 onCopyFullSnapshot = {
-                    clipboard.setText(
-                        AnnotatedString(
-                            com.example.service.ApiKeyVault.redactSecrets(
-                                effectiveSnapshot.formatFullSystemSnapshotReport()
-                            )
-                        )
+                    val result = BinderSafeClipboard.copyTextSafely(
+                        context = context,
+                        rawText = com.example.service.ApiKeyVault.redactSecrets(
+                            effectiveSnapshot.formatFullSystemSnapshotReport()
+                        ),
+                        clipboard = clipboard,
+                        label = "RadarHUD System Snapshot"
                     )
-                    fullSnapshotCopiedNotice = true
+                    fullSnapshotCopiedNotice = result.copied
                 },
                 onRefreshSnapshot = {
                     fullSnapshotCopiedNotice = false
@@ -799,10 +806,13 @@ fun DiagnosticsContent(
                 entries = crashRingEntries,
                 copiedNotice = crashLogCopiedNotice,
                 onCopyCrashLog = {
-                    clipboard.setText(
-                        AnnotatedString(com.example.service.ApiKeyVault.redactSecrets(onExportCrashLogText()))
+                    val result = BinderSafeClipboard.copyTextSafely(
+                        context = context,
+                        rawText = com.example.service.ApiKeyVault.redactSecrets(onExportCrashLogText()),
+                        clipboard = clipboard,
+                        label = "RadarHUD Crash Log"
                     )
-                    crashLogCopiedNotice = true
+                    crashLogCopiedNotice = result.copied
                 },
                 onClearCrashLog = {
                     crashLogCopiedNotice = false
@@ -1436,12 +1446,13 @@ fun DiagnosticsContent(
                         }
                         OutlinedButton(
                             onClick = {
-                                clipboard.setText(
-                                    AnnotatedString(
-                                        com.example.service.ApiKeyVault.redactSecrets(onExportSabreIpcText())
-                                    )
+                                val result = BinderSafeClipboard.copyTextSafely(
+                                    context = context,
+                                    rawText = com.example.service.ApiKeyVault.redactSecrets(onExportSabreIpcText()),
+                                    clipboard = clipboard,
+                                    label = "RadarHUD SABRE IPC Trace"
                                 )
-                                sabreCopiedNotice = true
+                                sabreCopiedNotice = result.copied
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                             shape = RoundedCornerShape(12.dp),

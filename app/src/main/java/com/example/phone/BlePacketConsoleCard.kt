@@ -55,6 +55,7 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
 import com.example.ui.theme.RadarTheme
 import com.example.ui.theme.SignalEmerald
+import com.example.uniden.BinderSafeClipboard
 import com.example.uniden.BleHexPacketEntry
 import com.example.uniden.BlePacketDirection
 import com.example.uniden.BlePacketLogger
@@ -192,10 +193,20 @@ fun BleRawPacketConsoleCard(
                     IconButton(
                         onClick = {
                             exportStatusNotice = null
-                            clipboard.setText(
-                                AnnotatedString(com.example.service.ApiKeyVault.redactSecrets(onExportText()))
+                            val rawText = runCatching { onExportText() }
+                                .getOrElse { BlePacketLogger.buildClipboardSafeLogText(context = context) }
+                            val result = BinderSafeClipboard.copyTextSafely(
+                                context = context,
+                                rawText = com.example.service.ApiKeyVault.redactSecrets(rawText),
+                                clipboard = clipboard,
+                                label = "RadarHUD BLE Hex Log"
                             )
-                            copiedNotice = true
+                            copiedNotice = result.copied
+                            if (result.wasTruncated && result.copied) {
+                                exportStatusNotice = "Copied latest ~240 KB — use Export Log for full file"
+                            } else if (!result.copied) {
+                                exportStatusNotice = "Clipboard copy failed — use Export Log for full file"
+                            }
                         },
                         modifier = Modifier
                             .size(48.dp)

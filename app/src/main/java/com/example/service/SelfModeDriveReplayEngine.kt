@@ -205,6 +205,7 @@ enum class LoopDetectorProfile(
     R8("R8", "R8", UnidenDetectorModel.R8, "Uniden R8 (Loop)"),
     R4("R4", "R4", UnidenDetectorModel.R4, "Uniden R4 (Loop)"),
     R9("R9", "R9", UnidenDetectorModel.R9, "Uniden R9 (Loop)"),
+    V1_GEN2("V1 Gen2", "V1 Gen2", null, "Valentine One V1 Gen2 (Loop)"),
     STANDALONE_GPS("Standalone GPS", "STANDALONE GPS", null, null)
 }
 

@@ -18,14 +18,19 @@ import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.ExpirableBitmapDrawable
 import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.modules.IFilesystemCache
+import org.osmdroid.tileprovider.modules.MapTileDownloader
 import org.osmdroid.tileprovider.modules.MapTileFilesystemProvider
 import org.osmdroid.tileprovider.modules.MapTileModuleProviderBase
 import org.osmdroid.tileprovider.modules.MapTileSqlCacheProvider
 import org.osmdroid.tileprovider.modules.SqlTileWriter
 import org.osmdroid.tileprovider.tilesource.ITileSource
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -304,9 +309,147 @@ internal class DualTtlDiskCacheModuleProvider(
 }
 
 /**
+ * Non-destructive tile downloader replacing osmdroid's default [MapTileDownloader] inside
+ * [DualTtlMapTileProvider].
+ *
+ * - Runs strictly AFTER [DualTtlDiskCacheModuleProvider], so every already-cached TomTom tile in
+ *   disk cache is served immediately and NEVER purged or overwritten.
+ * - On an uncached TomTom tile miss, attempts the TomTom HTTP request when not in 401/403 cooldown.
+ * - If TomTom responds with HTTP 401 or 403 (entitlement error or quota limit), records the
+ *   anti-spin cooldown via [MapsConfig.recordUnauthorizedResponse] and immediately falls back on
+ *   that cache miss to a keyless tile URL (Esri World Imagery for Satellite/Hybrid; standard OSM
+ *   for Day/Night), storing fallback tiles strictly under their own distinct fallback source names.
+ */
+internal class TomTomFallbackTileDownloader(
+    initialTileSource: ITileSource,
+    private val cacheWriter: DualTtlTileCacheWriter
+) : MapTileModuleProviderBase(4, 40) {
+
+    @Volatile
+    private var currentTileSource: ITileSource? = initialTileSource
+
+    override fun getUsesDataConnection(): Boolean = true
+
+    override fun getName(): String = "TomTom Fallback Tile Downloader"
+
+    override fun getThreadGroupName(): String = "tomtom-fallback-downloader"
+
+    override fun getTileLoader(): TileLoader = FallbackTileLoader()
+
+    override fun getMinimumZoomLevel(): Int = currentTileSource?.minimumZoomLevel ?: 0
+
+    override fun getMaximumZoomLevel(): Int = currentTileSource?.maximumZoomLevel ?: 22
+
+    override fun setTileSource(pTileSource: ITileSource?) {
+        currentTileSource = pTileSource
+    }
+
+    private inner class FallbackTileLoader : TileLoader() {
+        override fun loadTile(pMapTileIndex: Long): Drawable? {
+            val source = currentTileSource as? OnlineTileSourceBase ?: return null
+            val sourceName = source.name()
+            val isTomTomSource = sourceName.startsWith("TomTom", ignoreCase = true)
+            val fallbackSource = if (isTomTomSource) {
+                com.example.auto.MapThemeResolver.resolveKeylessFallbackTileSource(sourceName)
+            } else {
+                null
+            }
+
+            if (isTomTomSource && MapsConfig.isInUnauthorizedCooldown()) {
+                return loadFromKeylessFallback(fallbackSource, pMapTileIndex)
+            }
+
+            val primaryUrl = runCatching { source.getTileURLString(pMapTileIndex) }.getOrNull().orEmpty()
+            if (primaryUrl.isBlank()) {
+                return loadFromKeylessFallback(fallbackSource, pMapTileIndex)
+            }
+
+            val primaryResult = fetchBytes(primaryUrl)
+            return when {
+                primaryResult.httpCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
+                    primaryResult.httpCode == HttpURLConnection.HTTP_FORBIDDEN -> {
+                    if (isTomTomSource) {
+                        MapsConfig.recordUnauthorizedResponse()
+                    }
+                    loadFromKeylessFallback(fallbackSource, pMapTileIndex)
+                }
+                primaryResult.bytes != null && primaryResult.bytes.isNotEmpty() -> {
+                    decodeAndCache(source, pMapTileIndex, primaryResult.bytes)
+                }
+                else -> null
+            }
+        }
+
+        private fun loadFromKeylessFallback(
+            fallbackSource: OnlineTileSourceBase?,
+            pMapTileIndex: Long
+        ): Drawable? {
+            if (fallbackSource == null) return null
+            // Check disk cache under the dedicated fallback source name first (TomTom cache stays pristine)
+            runCatching { cacheWriter.loadTile(fallbackSource, pMapTileIndex) }
+                .getOrNull()
+                ?.let { return it }
+
+            val fallbackUrl = runCatching { fallbackSource.getTileURLString(pMapTileIndex) }
+                .getOrNull()
+                .orEmpty()
+            if (fallbackUrl.isBlank()) return null
+
+            val fallbackResult = fetchBytes(fallbackUrl)
+            val bytes = fallbackResult.bytes ?: return null
+            if (bytes.isEmpty()) return null
+            return decodeAndCache(fallbackSource, pMapTileIndex, bytes)
+        }
+
+        private fun decodeAndCache(
+            source: OnlineTileSourceBase,
+            pMapTileIndex: Long,
+            bytes: ByteArray
+        ): Drawable? {
+            val drawable = runCatching {
+                source.getDrawable(ByteArrayInputStream(bytes))
+            }.getOrNull() ?: return null
+            runCatching {
+                cacheWriter.saveFile(source, pMapTileIndex, ByteArrayInputStream(bytes), null)
+            }
+            return drawable
+        }
+    }
+
+    private data class TileFetchResult(
+        val httpCode: Int,
+        val bytes: ByteArray? = null
+    )
+
+    private fun fetchBytes(urlStr: String): TileFetchResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", MapsConfig.USER_AGENT)
+            }
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_OK) {
+                val payload = conn.inputStream.use { it.readBytes() }
+                TileFetchResult(httpCode = code, bytes = payload)
+            } else {
+                TileFetchResult(httpCode = code, bytes = null)
+            }
+        } catch (_: Exception) {
+            TileFetchResult(httpCode = -1, bytes = null)
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+}
+
+/**
  * [MapTileProviderBasic] subclass whose disk cache module is wired directly to our shared
- * [DualTtlTileCacheWriter], guaranteeing 21-day static disk serving and accurate API/data savings
- * telemetry on both Phone and Android Auto maps.
+ * [DualTtlTileCacheWriter] and whose network downloader uses [TomTomFallbackTileDownloader],
+ * guaranteeing 21-day static disk serving, non-destructive 401/403 cache-miss fallback, and
+ * accurate API/data savings telemetry on both Phone and Android Auto maps.
  */
 internal class DualTtlMapTileProvider(
     context: Context,
@@ -315,10 +458,12 @@ internal class DualTtlMapTileProvider(
 ) : MapTileProviderBasic(context, tileSource, cacheWriter) {
     init {
         val diskModule = DualTtlDiskCacheModuleProvider(tileSource, cacheWriter)
+        val fallbackDownloader = TomTomFallbackTileDownloader(tileSource, cacheWriter)
         var insertIndex = 0
         val iterator = mTileProviderList.listIterator()
         var currentIndex = 0
         var removedDefaultDiskProvider = false
+        var replacedDownloader = false
         while (iterator.hasNext()) {
             val module = iterator.next()
             if (module is MapTileSqlCacheProvider || module is MapTileFilesystemProvider) {
@@ -328,6 +473,11 @@ internal class DualTtlMapTileProvider(
                 }
                 runCatching { module.detach() }
                 iterator.remove()
+            } else if (module is MapTileDownloader) {
+                runCatching { module.detach() }
+                iterator.set(fallbackDownloader)
+                replacedDownloader = true
+                currentIndex++
             } else {
                 currentIndex++
             }
@@ -338,6 +488,9 @@ internal class DualTtlMapTileProvider(
             1.coerceAtMost(mTileProviderList.size)
         }
         mTileProviderList.add(safeInsertIdx, diskModule)
+        if (!replacedDownloader) {
+            mTileProviderList.add(fallbackDownloader)
+        }
     }
 }
 

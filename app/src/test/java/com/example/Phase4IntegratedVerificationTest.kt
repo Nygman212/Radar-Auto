@@ -488,31 +488,44 @@ class Phase4IntegratedVerificationTest {
             abs(dayOpaqueBounds.height() - nightOpaqueBounds.height()) <= 8
         )
 
-        // 3. Breadcrumb trail bridges gaps up to 150 m into one continuous polyline and snaps live tail
-        // ~100 m gap between seg1 end and seg2 start (~0.0009 deg latitude)
+        // 3. Breadcrumb trail bridges gaps up to 40 m (Build 64 10.2b-2 anti-crisscross) and splits > 40 m gaps
+        // ~25 m gap between segClose1 end and segClose2 start (~0.00022 deg latitude)
+        val segClose1 = RenderedBreadcrumbSegment(40.7500, -73.9800, 40.7505, -73.9800, tripCount = 1, lastRecordedAtMs = 1_000L)
+        val segClose2 = RenderedBreadcrumbSegment(40.75072, -73.9800, 40.7512, -73.9800, tripCount = 1, lastRecordedAtMs = 2_000L)
+        val activeCloseChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(segClose1, segClose2), activeSessionCutoffMs = 0L)
+        assertEquals("25 m gap (<= 40 m) must bridge into a single continuous breadcrumb chain", 1, activeCloseChains.size)
+        assertTrue(activeCloseChains.single().points.size >= 4)
+
+        val archivedCloseChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(segClose1, segClose2))
+        assertEquals("Archived collinear chain still bridges 25 m gap into 1 simplified chain", 1, archivedCloseChains.size)
+        assertTrue(archivedCloseChains.single().points.size >= 2)
+
+        // ~100 m gap between seg1 end and seg2 start (~0.0009 deg latitude) exceeds 40 m anti-crisscross limit
         val seg1 = RenderedBreadcrumbSegment(40.7500, -73.9800, 40.7505, -73.9800, tripCount = 1, lastRecordedAtMs = 1_000L)
         val seg2 = RenderedBreadcrumbSegment(40.7514, -73.9800, 40.7520, -73.9800, tripCount = 1, lastRecordedAtMs = 2_000L)
-        val activeChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(seg1, seg2), activeSessionCutoffMs = 0L)
-        assertEquals("100 m gap must bridge into a single continuous breadcrumb chain", 1, activeChains.size)
-        assertTrue(activeChains.single().points.size >= 4)
+        val activeSplitChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(seg1, seg2), activeSessionCutoffMs = 0L)
+        assertEquals("100 m gap (> 40 m) must split into 2 chains to prevent corridor crisscrossing", 2, activeSplitChains.size)
 
-        val archivedChains = CarMapOverlayRenderer.batchSegmentsIntoChains(listOf(seg1, seg2))
-        assertEquals("Archived collinear chain still bridges 100 m gap into 1 simplified chain", 1, archivedChains.size)
-        assertTrue(archivedChains.single().points.size >= 2)
-
-        // Live tail anchors directly to interpolated avatar coordinate within 150 m
-        val liveAvatar = LatLngPoint(40.7526, -73.9800) // ~66 m ahead of seg2 end
+        // Live tail anchors directly to interpolated avatar coordinate within 40 m (and rejects > 40 m cross-corridor jumps)
+        val liveAvatar = LatLngPoint(40.75225, -73.9800) // ~28 m ahead of seg2 end
         val tail = CarMapOverlayRenderer.computeLiveTailSegment(
             liveAvatarPoint = liveAvatar,
             segments = listOf(seg1, seg2)
         )
-        assertNotNull("Live tail must connect nearest breadcrumb to avatar", tail)
+        assertNotNull("Live tail must connect nearest breadcrumb within 40 m to avatar", tail)
         assertEquals(liveAvatar, tail!!.points.last())
+        assertNull(
+            "Live tail > 40 m away must not bridge across corridors",
+            CarMapOverlayRenderer.computeLiveTailSegment(
+                liveAvatarPoint = LatLngPoint(40.7526, -73.9800), // ~66 m ahead
+                segments = listOf(seg1, seg2)
+            )
+        )
 
-        // Road-snap stitching prepends anchor when within 150 m
+        // Road-snap stitching prepends anchor when within 40 m
         val stitched = RouteBreadcrumbRepository.stitchPathFromAnchor(
             anchor = LatLngPoint(40.7500, -73.9800),
-            snappedPath = listOf(LatLngPoint(40.7508, -73.9800), LatLngPoint(40.7515, -73.9800))
+            snappedPath = listOf(LatLngPoint(40.75025, -73.9800), LatLngPoint(40.7505, -73.9800))
         )
         assertEquals(LatLngPoint(40.7500, -73.9800), stitched.first())
     }

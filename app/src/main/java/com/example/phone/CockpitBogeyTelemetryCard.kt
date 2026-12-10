@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.auto.RadarBandMeterRenderer
+import com.example.state.AdapterType
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.BsmManufacturer
@@ -76,6 +77,7 @@ import com.example.state.TrackedBogey
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
 import com.example.state.UnidenSensitivityMode
+import com.example.state.V1AnalyzerModeOption
 import com.example.ui.theme.LaserCrimson
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarAmber
@@ -107,6 +109,8 @@ internal fun ActiveBandBogeyTelemetryCard(
     onOpenDiagnostics: () -> Unit,
     detectorSessionMode: DetectorSessionMode = DetectorSessionMode.STANDALONE_GPS,
     detectorCapabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+    v1AnalyzerMode: V1AnalyzerModeOption = RadarAppState.v1AnalyzerMode.value,
+    onSelectV1AnalyzerMode: (V1AnalyzerModeOption) -> Unit = {},
     normalizedBogeys: List<Bogey> = emptyList(),
     modifier: Modifier = Modifier
 ) {
@@ -114,7 +118,11 @@ internal fun ActiveBandBogeyTelemetryCard(
     val isConnected = connectionState is UnidenConnectionState.Connected
     val supportsArrows = detectorCapabilities.supportsArrows
     val modelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
-    val shortName = detectorCapabilities.shortName.ifBlank { "DET" }
+    val shortName = if (detectorCapabilities.adapterType == AdapterType.V1_GEN2) {
+        "V1 Gen2"
+    } else {
+        detectorCapabilities.shortName.ifBlank { "DET" }
+    }
 
     val prioritySortedBogeys = remember(trackedBogeys, normalizedBogeys, supportsArrows) {
         val cleanTracked = trackedBogeys.filterNot { it.isJunked }
@@ -280,7 +288,7 @@ internal fun ActiveBandBogeyTelemetryCard(
                     UnidenSensitivityMode.CITY -> UnidenSensitivityMode.AUTO
                     UnidenSensitivityMode.ADVANCED -> UnidenSensitivityMode.AUTO
                 }
-                if (detectorCapabilities.adapterType == com.example.state.AdapterType.UNIDEN) {
+                if (detectorCapabilities.adapterType == AdapterType.UNIDEN) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = tc.accentContainer,
@@ -345,6 +353,49 @@ internal fun ActiveBandBogeyTelemetryCard(
                             contentDescription = "Open BLE Hex Diagnostics",
                             tint = tc.accent
                         )
+                    }
+                }
+            }
+
+            if (detectorCapabilities.adapterType == AdapterType.V1_GEN2) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cockpit_v1_analyzer_mode_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    V1AnalyzerModeOption.entries.forEach { mode ->
+                        val selected = v1AnalyzerMode == mode
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) tc.accentContainer else tc.cardElevated,
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) tc.accent else tc.outline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectV1AnalyzerMode(mode) }
+                                .testTag("cockpit_v1_mode_chip_${mode.name.lowercase()}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) tc.onAccentContainer else tc.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }

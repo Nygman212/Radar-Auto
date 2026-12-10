@@ -4,7 +4,9 @@ import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
 import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
+import com.example.state.DetectorCapabilities
 import com.example.state.DetectorSessionMode
+import com.example.uniden.V1EspPacketCodec
 import com.example.state.EnforcementRiskState
 import com.example.state.FilterMode
 import com.example.state.HeatMapCluster
@@ -31,6 +33,7 @@ import com.example.state.TripSummary
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.state.UpcomingHotspotAlert
+import java.util.Locale
 import kotlin.math.roundToInt
 
 internal data class CorridorKeyframe(
@@ -708,20 +711,72 @@ internal object SelfModeCorridorFixtures {
         headingDeg: Double,
         nowMs: Long
     ) {
+        val currentProfile = SelfModeDriveReplayEngine.state.value.detectorProfile
+        val isV1Profile = currentProfile == LoopDetectorProfile.V1_GEN2
         when (preset) {
             ReplayBogeyPreset.MULTI_3_R8 -> {
                 RadarAppState.updateUnidenConnectionState(
                     UnidenConnectionState.Connected(
-                        deviceName = "Uniden R8 (Replay)",
-                        deviceAddress = "00:R8:RE:PL:AY:08",
+                        deviceName = if (isV1Profile) "Valentine One V1 Gen2 (Replay)" else "Uniden R8 (Replay)",
+                        deviceAddress = if (isV1Profile) "00:V1:ES:P2:79:4C" else "00:R8:RE:PL:AY:08",
                         isMuted = false
                     )
                 )
                 RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+                RadarAppState.updateActiveDetectorCapabilities(
+                    if (isV1Profile) DetectorCapabilities.VALENTINE_V1_GEN2 else DetectorCapabilities.UNIDEN_R8
+                )
                 RadarAppState.pruneTrackedBogeys(nowMs = nowMs + 10_000L, ttlMs = 0L)
 
+                if (isV1Profile) {
+                    val activeV1Mode = RadarAppState.v1AnalyzerMode.value
+                    val espPayload = V1EspPacketCodec.concatFrames(
+                        V1EspPacketCodec.encodeInfDisplayData(
+                            isMuted = false,
+                            analyzerMode = activeV1Mode,
+                            isLaserActive = false,
+                            signalStrengthBarMask = 0x7F
+                        ),
+                        V1EspPacketCodec.encodeInfAlertData(
+                            index = 1,
+                            count = 3,
+                            band = RadarBand.KA,
+                            frequencyMhz = 34_712,
+                            frontRawStrength = 224,
+                            rearRawStrength = 0,
+                            direction = RadarDirection.FRONT,
+                            isPriority = true,
+                            isJunked = false
+                        ),
+                        V1EspPacketCodec.encodeInfAlertData(
+                            index = 2,
+                            count = 3,
+                            band = RadarBand.KA,
+                            frequencyMhz = 35_504,
+                            frontRawStrength = 128,
+                            rearRawStrength = 0,
+                            direction = RadarDirection.FRONT,
+                            isPriority = false,
+                            isJunked = false
+                        ),
+                        V1EspPacketCodec.encodeInfAlertData(
+                            index = 3,
+                            count = 3,
+                            band = RadarBand.K,
+                            frequencyMhz = 24_150,
+                            frontRawStrength = 0,
+                            rearRawStrength = 64,
+                            direction = RadarDirection.REAR,
+                            isPriority = false,
+                            isJunked = false
+                        )
+                    )
+                    val normalizedBogeys = SelfModeLoopScheduler.feedEphemeralV1EspPayload(espPayload)
+                    RadarAppState.updateActiveNormalizedBogeys(normalizedBogeys)
+                }
+
                 val primaryKa = UnidenAlert(
-                    id = "replay_r8_ka_34712",
+                    id = if (isV1Profile) "replay_v1_ka_34712" else "replay_r8_ka_34712",
                     band = RadarBand.KA,
                     frequencyGhz = 34.712,
                     signalBars = 7,
@@ -752,7 +807,7 @@ internal object SelfModeCorridorFixtures {
                 RadarAppState.upsertTrackedBogey(
                     TrackedBogey(
                         key = "KA_35.504_FRONT",
-                        alertId = "replay_r8_ka_35504",
+                        alertId = if (isV1Profile) "replay_v1_ka_35504" else "replay_r8_ka_35504",
                         band = RadarBand.KA,
                         frequencyGhz = 35.504,
                         direction = RadarDirection.FRONT,
@@ -768,7 +823,7 @@ internal object SelfModeCorridorFixtures {
                 RadarAppState.upsertTrackedBogey(
                     TrackedBogey(
                         key = "K_24.150_REAR",
-                        alertId = "replay_r8_k_24150",
+                        alertId = if (isV1Profile) "replay_v1_k_24150" else "replay_r8_k_24150",
                         band = RadarBand.K,
                         frequencyGhz = 24.150,
                         direction = RadarDirection.REAR,
@@ -835,7 +890,7 @@ internal object SelfModeCorridorFixtures {
                 )
                 RadarAppState.updateActiveHotspotAlert(hotspot)
                 SelfModeDriveReplayEngine.recomputeUnifiedThreats(anchorPt, headingDeg, primaryKa, wazeAlerts, hotspot, nowMs)
-                RadarAppState.appendLog("REPLAY", "Injected 3-Bogey R8 (34.712/35.504/24.150) + Waze Police/Traffic + 850ft Hotspot")
+                RadarAppState.appendLog("REPLAY", "Injected 3-Bogey (34.712/35.504/24.150) + Waze Police/Traffic + 850ft Hotspot")
             }
 
             ReplayBogeyPreset.SINGLE_R8 -> {
@@ -843,14 +898,41 @@ internal object SelfModeCorridorFixtures {
                 SelfModeDriveReplayEngine.hasSyntheticThreatOverride = true
                 RadarAppState.updateUnidenConnectionState(
                     UnidenConnectionState.Connected(
-                        deviceName = "Uniden R8 (Replay)",
-                        deviceAddress = "00:R8:RE:PL:AY:08",
+                        deviceName = if (isV1Profile) "Valentine One V1 Gen2 (Replay)" else "Uniden R8 (Replay)",
+                        deviceAddress = if (isV1Profile) "00:V1:ES:P2:79:4C" else "00:R8:RE:PL:AY:08",
                         isMuted = false
                     )
                 )
                 RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+                RadarAppState.updateActiveDetectorCapabilities(
+                    if (isV1Profile) DetectorCapabilities.VALENTINE_V1_GEN2 else DetectorCapabilities.UNIDEN_R8
+                )
+                if (isV1Profile) {
+                    val activeV1Mode = RadarAppState.v1AnalyzerMode.value
+                    val espPayload = V1EspPacketCodec.concatFrames(
+                        V1EspPacketCodec.encodeInfDisplayData(
+                            isMuted = false,
+                            analyzerMode = activeV1Mode,
+                            isLaserActive = false,
+                            signalStrengthBarMask = 0x3F
+                        ),
+                        V1EspPacketCodec.encodeInfAlertData(
+                            index = 1,
+                            count = 1,
+                            band = RadarBand.KA,
+                            frequencyMhz = 34_712,
+                            frontRawStrength = 192,
+                            rearRawStrength = 0,
+                            direction = RadarDirection.FRONT,
+                            isPriority = true,
+                            isJunked = false
+                        )
+                    )
+                    val normalizedBogeys = SelfModeLoopScheduler.feedEphemeralV1EspPayload(espPayload)
+                    RadarAppState.updateActiveNormalizedBogeys(normalizedBogeys)
+                }
                 val singleKa = UnidenAlert(
-                    id = "replay_r8_single_ka",
+                    id = if (isV1Profile) "replay_v1_single_ka" else "replay_r8_single_ka",
                     band = RadarBand.KA,
                     frequencyGhz = 34.712,
                     signalBars = 6,
@@ -878,7 +960,7 @@ internal object SelfModeCorridorFixtures {
                 )
                 RadarAppState.updateRfIntelligence(bogeys = 1, instantOn = false, suppressionReason = null)
                 SelfModeDriveReplayEngine.recomputeUnifiedThreats(anchorPt, headingDeg, singleKa, emptyList(), null, nowMs)
-                RadarAppState.appendLog("REPLAY", "Switched bogey preset -> Single R8 Bogey (Ka 34.712 GHz Front)")
+                RadarAppState.appendLog("REPLAY", "Switched bogey preset -> Single Bogey (Ka 34.712 GHz Front)")
             }
 
             ReplayBogeyPreset.R4_OMNI -> {
@@ -892,6 +974,7 @@ internal object SelfModeCorridorFixtures {
                     )
                 )
                 RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+                RadarAppState.updateActiveDetectorCapabilities(DetectorCapabilities.UNIDEN_R4)
                 val r4Omni = UnidenAlert(
                     id = "replay_r4_omni_ka",
                     band = RadarBand.KA,
@@ -926,14 +1009,31 @@ internal object SelfModeCorridorFixtures {
 
             ReplayBogeyPreset.CLEAR_0 -> {
                 SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = false)
+                if (isV1Profile) {
+                    val activeV1Mode = RadarAppState.v1AnalyzerMode.value
+                    val espPayload = V1EspPacketCodec.concatFrames(
+                        V1EspPacketCodec.encodeInfDisplayData(
+                            isMuted = false,
+                            analyzerMode = activeV1Mode,
+                            isLaserActive = false,
+                            signalStrengthBarMask = 0
+                        ),
+                        V1EspPacketCodec.encodeEmptyAlertTable()
+                    )
+                    val clearedBogeys = SelfModeLoopScheduler.feedEphemeralV1EspPayload(espPayload)
+                    RadarAppState.updateActiveNormalizedBogeys(clearedBogeys)
+                }
                 RadarAppState.updateUnidenConnectionState(
                     UnidenConnectionState.Connected(
-                        deviceName = "Uniden R8 (Replay)",
-                        deviceAddress = "00:R8:RE:PL:AY:08",
+                        deviceName = if (isV1Profile) "Valentine One V1 Gen2 (Replay)" else "Uniden R8 (Replay)",
+                        deviceAddress = if (isV1Profile) "00:V1:ES:P2:79:4C" else "00:R8:RE:PL:AY:08",
                         isMuted = false
                     )
                 )
                 RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+                RadarAppState.updateActiveDetectorCapabilities(
+                    if (isV1Profile) DetectorCapabilities.VALENTINE_V1_GEN2 else DetectorCapabilities.UNIDEN_R8
+                )
                 SelfModeDriveReplayEngine.recomputeUnifiedThreats(anchorPt, headingDeg, null, emptyList(), null, nowMs)
                 RadarAppState.appendLog("REPLAY", "Cleared synthetic bogeys, Waze burst, and hotspot (0 Bogeys)")
             }
@@ -963,12 +1063,17 @@ internal object SelfModeCorridorFixtures {
         var hotspotAlert: UpcomingHotspotAlert? = null
         var activePreset = ReplayBogeyPreset.CLEAR_0
         val isStandaloneGps = detectorProfile == LoopDetectorProfile.STANDALONE_GPS
-        val supportsArrows = detectorProfile.unidenModel?.capabilities?.supportsArrows ?: false
+        val supportsArrows = when (detectorProfile) {
+            LoopDetectorProfile.V1_GEN2 -> DetectorCapabilities.VALENTINE_V1_GEN2.supportsArrows
+            LoopDetectorProfile.STANDALONE_GPS -> false
+            else -> detectorProfile.unidenModel?.capabilities?.supportsArrows ?: false
+        }
 
         when (sec) {
             // 1) 0:00–0:25 (0..24s): Clean cruise & primary turn countdown with Clear radar (alert card hidden)
             in 0..24 -> {
                 SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                SelfModeLoopScheduler.clearEphemeralV1LoopTableIfActive()
                 RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(
@@ -1146,27 +1251,51 @@ internal object SelfModeCorridorFixtures {
                     RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 } else {
                     activePreset = if (supportsArrows) ReplayBogeyPreset.MULTI_3_R8 else ReplayBogeyPreset.R4_OMNI
-                    val normalizedPrimary = SelfModeLoopScheduler.feedEphemeralLoopAlertFrame(
-                        profile = detectorProfile,
-                        bandByte = 0x03,
-                        signalBars = 7,
-                        directionByte = 0x01,
-                        isMuted = effectiveMuted,
-                        frequencyMhz = 34_712
-                    ).firstOrNull()
-                    val dir1 = normalizedPrimary?.direction ?: if (supportsArrows) RadarDirection.FRONT else RadarDirection.UNKNOWN
-                    val dir2 = if (supportsArrows) RadarDirection.SIDE else RadarDirection.UNKNOWN
-                    val dir3 = if (supportsArrows) RadarDirection.REAR else RadarDirection.UNKNOWN
-                    val freq1Ghz = (normalizedPrimary?.frequencyMhz ?: 34_712) / 1000.0
-                    val bars1 = normalizedPrimary?.signalStrength ?: 7
-
-                    RadarAppState.updateActiveNormalizedBogeys(
+                    val normalizedMulti: List<Bogey> = if (detectorProfile == LoopDetectorProfile.V1_GEN2) {
+                        SelfModeLoopScheduler.feedEphemeralLoopMultiBogeyFrames(
+                            profile = detectorProfile,
+                            bogeys = listOf(
+                                LoopBogeyFrameSpec(
+                                    band = RadarBand.KA,
+                                    frequencyMhz = 34_712,
+                                    signalBars = 7,
+                                    direction = RadarDirection.FRONT,
+                                    isPriority = true
+                                ),
+                                LoopBogeyFrameSpec(
+                                    band = RadarBand.KA,
+                                    frequencyMhz = 35_504,
+                                    signalBars = 4,
+                                    direction = RadarDirection.SIDE
+                                ),
+                                LoopBogeyFrameSpec(
+                                    band = RadarBand.K,
+                                    frequencyMhz = 24_150,
+                                    signalBars = 2,
+                                    direction = RadarDirection.REAR
+                                )
+                            ),
+                            isMuted = effectiveMuted
+                        )
+                    } else {
+                        val normalizedPrimary = SelfModeLoopScheduler.feedEphemeralLoopAlertFrame(
+                            profile = detectorProfile,
+                            bandByte = 0x03,
+                            signalBars = 7,
+                            directionByte = 0x01,
+                            isMuted = effectiveMuted,
+                            frequencyMhz = 34_712
+                        ).firstOrNull()
+                        val dir1 = normalizedPrimary?.direction ?: if (supportsArrows) RadarDirection.FRONT else RadarDirection.UNKNOWN
+                        val dir2 = if (supportsArrows) RadarDirection.SIDE else RadarDirection.UNKNOWN
+                        val dir3 = if (supportsArrows) RadarDirection.REAR else RadarDirection.UNKNOWN
+                        val bars1Fallback = normalizedPrimary?.signalStrength ?: 7
                         listOf(
                             Bogey(
                                 id = "loop_multi_ka_34712",
                                 band = RadarBand.KA,
                                 frequencyMhz = 34_712,
-                                signalStrength = bars1,
+                                signalStrength = bars1Fallback,
                                 direction = dir1,
                                 isMuted = effectiveMuted,
                                 isPriority = true
@@ -1188,7 +1317,15 @@ internal object SelfModeCorridorFixtures {
                                 isMuted = effectiveMuted
                             )
                         )
-                    )
+                    }
+                    val normalizedPrimary = normalizedMulti.firstOrNull()
+                    val dir1 = normalizedPrimary?.direction ?: if (supportsArrows) RadarDirection.FRONT else RadarDirection.UNKNOWN
+                    val dir2 = normalizedMulti.getOrNull(1)?.direction ?: if (supportsArrows) RadarDirection.SIDE else RadarDirection.UNKNOWN
+                    val dir3 = normalizedMulti.getOrNull(2)?.direction ?: if (supportsArrows) RadarDirection.REAR else RadarDirection.UNKNOWN
+                    val freq1Ghz = (normalizedPrimary?.frequencyMhz ?: 34_712) / 1000.0
+                    val bars1 = normalizedPrimary?.signalStrength ?: 7
+
+                    RadarAppState.updateActiveNormalizedBogeys(normalizedMulti)
 
                     val primaryKa = UnidenAlert(
                         id = "loop_r8_multi_ka_34712",
@@ -1325,6 +1462,7 @@ internal object SelfModeCorridorFixtures {
             // 1:50–2:30 (110..149s): Return to Clear (card hides) across Brief Reroute, GPS Dropout, and Final Approach
             else -> {
                 SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                SelfModeLoopScheduler.clearEphemeralV1LoopTableIfActive()
                 RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(
@@ -1363,12 +1501,17 @@ internal object SelfModeCorridorFixtures {
         var wazeAlerts: List<RoadAlert> = emptyList()
         var activePreset = ReplayBogeyPreset.CLEAR_0
         val isStandaloneGps = detectorProfile == LoopDetectorProfile.STANDALONE_GPS
-        val supportsArrows = detectorProfile.unidenModel?.capabilities?.supportsArrows ?: false
+        val supportsArrows = when (detectorProfile) {
+            LoopDetectorProfile.V1_GEN2 -> DetectorCapabilities.VALENTINE_V1_GEN2.supportsArrows
+            LoopDetectorProfile.STANDALONE_GPS -> false
+            else -> detectorProfile.unidenModel?.capabilities?.supportsArrows ?: false
+        }
 
         when (clampedSec) {
             // 0:00–0:12 (0..11s): Clear Free-Drive baseline
             in 0..11 -> {
                 SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                SelfModeLoopScheduler.clearEphemeralV1LoopTableIfActive()
                 RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(score = 14, tier = RiskTier.LOW, updatedAtMs = nowMs)
@@ -1489,6 +1632,7 @@ internal object SelfModeCorridorFixtures {
             // 0:33–0:45 (33..44s): Clear Free-Drive wind-down
             else -> {
                 SelfModeDriveReplayEngine.clearSyntheticRadarAndThreats(disconnectDetector = isStandaloneGps)
+                SelfModeLoopScheduler.clearEphemeralV1LoopTableIfActive()
                 RadarAppState.updateActiveNormalizedBogeys(emptyList())
                 RadarAppState.updateEnforcementRisk(
                     EnforcementRiskState(score = 12, tier = RiskTier.LOW, updatedAtMs = nowMs)

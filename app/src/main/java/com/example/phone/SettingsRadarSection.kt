@@ -1,6 +1,9 @@
 package com.example.phone
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
@@ -17,6 +21,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Traffic
@@ -26,6 +31,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,8 +39,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -45,6 +54,8 @@ import com.example.state.DriverModeUiPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
+import com.example.state.V1AnalyzerModeOption
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import com.example.uniden.BsmFilterAndModeController
@@ -66,10 +77,13 @@ internal fun SettingsAutoLockoutsSection(
     val gpsLossZones by viewModel.gpsLossZones.collectAsStateWithLifecycle()
     val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
+    val v1AnalyzerMode by viewModel.v1AnalyzerMode.collectAsStateWithLifecycle()
     val quietLabel = if (settings.lowSpeedQuietMph > 0) "<${settings.lowSpeedQuietMph} mph" else "Off"
     val isConnected = unidenState is UnidenConnectionState.Connected
+    val isMotionLocked = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH && !passengerOverrideConfirmed
 
     CollapsibleSectionCard(
         title = "Auto-Lockouts & Quiet Ride",
@@ -124,6 +138,19 @@ internal fun SettingsAutoLockoutsSection(
                 modifier = Modifier.padding(start = 8.dp)
             )
         }
+        SettingsRadarHardwareSelectorBlock(
+            selectedAdapterType = settings.adapterType,
+            selectedUnidenModel = settings.unidenDetectorModel,
+            activeCapabilities = detectorCapabilities,
+            v1AnalyzerMode = v1AnalyzerMode,
+            isMotionLocked = isMotionLocked,
+            onConfirmPassenger = { viewModel.confirmPassengerOverride() },
+            onSelectAdapterType = { viewModel.selectAdapterType(it) },
+            onSelectUnidenModel = { model ->
+                viewModel.selectUnidenDetectorModel(model = model, autoDetect = false)
+            },
+            onSelectV1AnalyzerMode = { viewModel.setV1AnalyzerMode(it) }
+        )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.GpsFixed,
@@ -325,41 +352,43 @@ internal fun SettingsAutoLockoutsSection(
             onCheckedChange = { viewModel.setRedLightCameraAlertsEnabled(it) },
             testTag = "toggle_red_light_camera_alerts"
         )
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        val effectiveCityMax = DriverModeSilo.effectiveCityMaxMph(uiPolicy.mode, settings)
-        val effectiveHighwayMin = DriverModeSilo.effectiveHighwayMinMph(uiPolicy.mode, settings)
-        ToggleSettingRow(
-            icon = Icons.Default.Tune,
-            title = stringResource(R.string.auto_r8_mode_title),
-            subtitle = "City <= $effectiveCityMax mph • Hold ${effectiveCityMax + 1}–${effectiveHighwayMin - 1} mph • Highway >= $effectiveHighwayMin mph",
-            checked = settings.autoR8ModeEnabled,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(autoR8ModeEnabled = it)) },
-            testTag = "toggle_auto_r8_mode"
-        )
-        if (uiPolicy.showCityHighwaySpeedTriggerSliders && settings.autoR8ModeEnabled) {
-            SliderSettingRow(
-                title = "City Mode Max Speed",
-                value = settings.cityMaxMph.toFloat(),
-                valueRange = 15f..50f,
-                valueFormatter = { "${it.roundToInt()} mph" },
-                onValueCommitted = { v ->
-                    val cityMax = v.roundToInt()
-                    val hwyMin = settings.highwayMinMph.coerceAtLeast(cityMax + 10)
-                    viewModel.saveSettings(settings.copy(cityMaxMph = cityMax, highwayMinMph = hwyMin))
-                },
-                testTag = "slider_r8_city_max_speed"
+        if (detectorCapabilities.adapterType != AdapterType.V1_GEN2) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            val effectiveCityMax = DriverModeSilo.effectiveCityMaxMph(uiPolicy.mode, settings)
+            val effectiveHighwayMin = DriverModeSilo.effectiveHighwayMinMph(uiPolicy.mode, settings)
+            ToggleSettingRow(
+                icon = Icons.Default.Tune,
+                title = stringResource(R.string.auto_r8_mode_title),
+                subtitle = "City <= $effectiveCityMax mph • Hold ${effectiveCityMax + 1}–${effectiveHighwayMin - 1} mph • Highway >= $effectiveHighwayMin mph",
+                checked = settings.autoR8ModeEnabled,
+                onCheckedChange = { viewModel.saveSettings(settings.copy(autoR8ModeEnabled = it)) },
+                testTag = "toggle_auto_r8_mode"
             )
-            SliderSettingRow(
-                title = "Highway Mode Min Speed",
-                value = settings.highwayMinMph.toFloat(),
-                valueRange = 40f..80f,
-                valueFormatter = { "${it.roundToInt()} mph" },
-                onValueCommitted = { v ->
-                    val hwyMin = v.roundToInt().coerceAtLeast(settings.cityMaxMph + 10)
-                    viewModel.saveSettings(settings.copy(highwayMinMph = hwyMin))
-                },
-                testTag = "slider_r8_highway_min_speed"
-            )
+            if (uiPolicy.showCityHighwaySpeedTriggerSliders && settings.autoR8ModeEnabled) {
+                SliderSettingRow(
+                    title = "City Mode Max Speed",
+                    value = settings.cityMaxMph.toFloat(),
+                    valueRange = 15f..50f,
+                    valueFormatter = { "${it.roundToInt()} mph" },
+                    onValueCommitted = { v ->
+                        val cityMax = v.roundToInt()
+                        val hwyMin = settings.highwayMinMph.coerceAtLeast(cityMax + 10)
+                        viewModel.saveSettings(settings.copy(cityMaxMph = cityMax, highwayMinMph = hwyMin))
+                    },
+                    testTag = "slider_r8_city_max_speed"
+                )
+                SliderSettingRow(
+                    title = "Highway Mode Min Speed",
+                    value = settings.highwayMinMph.toFloat(),
+                    valueRange = 40f..80f,
+                    valueFormatter = { "${it.roundToInt()} mph" },
+                    onValueCommitted = { v ->
+                        val hwyMin = v.roundToInt().coerceAtLeast(settings.cityMaxMph + 10)
+                        viewModel.saveSettings(settings.copy(highwayMinMph = hwyMin))
+                    },
+                    testTag = "slider_r8_highway_min_speed"
+                )
+            }
         }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
@@ -627,3 +656,221 @@ internal fun SettingsSmartProtectionSection(
         }
     }
 }
+
+@Composable
+private fun SettingsRadarHardwareSelectorBlock(
+    selectedAdapterType: AdapterType,
+    selectedUnidenModel: UnidenDetectorModel,
+    activeCapabilities: com.example.state.DetectorCapabilities,
+    v1AnalyzerMode: V1AnalyzerModeOption,
+    isMotionLocked: Boolean,
+    onConfirmPassenger: () -> Unit,
+    onSelectAdapterType: (AdapterType) -> Unit,
+    onSelectUnidenModel: (UnidenDetectorModel) -> Unit,
+    onSelectV1AnalyzerMode: (V1AnalyzerModeOption) -> Unit
+) {
+    val colors = RadarTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_radar_hardware_selector_block"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (isMotionLocked) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onConfirmPassenger)
+                    .testTag("settings_radar_hardware_passenger_unlock")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = colors.warningAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Locked > 5 mph",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.warningAccent
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.garage_passenger_confirm_button),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.accent
+                    )
+                }
+            }
+        }
+
+        // Top row: 3 family pills (Auto-Detect, Uniden, V1 Gen2)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_hardware_family_row"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SettingsHardwareSelectorPill(
+                label = "Auto-Detect",
+                selected = selectedAdapterType == AdapterType.AUTO,
+                onClick = {
+                    if (isMotionLocked) onConfirmPassenger() else onSelectAdapterType(AdapterType.AUTO)
+                },
+                testTag = "settings_hardware_family_auto",
+                modifier = Modifier.weight(1f)
+            )
+            SettingsHardwareSelectorPill(
+                label = "Uniden",
+                selected = selectedAdapterType == AdapterType.UNIDEN,
+                onClick = {
+                    if (isMotionLocked) onConfirmPassenger() else onSelectAdapterType(AdapterType.UNIDEN)
+                },
+                testTag = "settings_hardware_family_uniden",
+                modifier = Modifier.weight(1f)
+            )
+            SettingsHardwareSelectorPill(
+                label = "V1 Gen2",
+                selected = selectedAdapterType == AdapterType.V1_GEN2,
+                onClick = {
+                    if (isMotionLocked) onConfirmPassenger() else onSelectAdapterType(AdapterType.V1_GEN2)
+                },
+                testTag = "settings_hardware_family_v1_gen2",
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // Conditional R4 / R8 / R9 sub-row shown underneath only when Uniden is selected
+        if (selectedAdapterType == AdapterType.UNIDEN) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_uniden_model_sub_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SettingsHardwareSelectorPill(
+                    label = "R4",
+                    selected = selectedUnidenModel == UnidenDetectorModel.R4,
+                    onClick = {
+                        if (isMotionLocked) onConfirmPassenger() else onSelectUnidenModel(UnidenDetectorModel.R4)
+                    },
+                    testTag = "settings_uniden_model_r4",
+                    modifier = Modifier.weight(1f)
+                )
+                SettingsHardwareSelectorPill(
+                    label = "R8",
+                    selected = selectedUnidenModel == UnidenDetectorModel.R8,
+                    onClick = {
+                        if (isMotionLocked) onConfirmPassenger() else onSelectUnidenModel(UnidenDetectorModel.R8)
+                    },
+                    testTag = "settings_uniden_model_r8",
+                    modifier = Modifier.weight(1f)
+                )
+                SettingsHardwareSelectorPill(
+                    label = "R9",
+                    selected = selectedUnidenModel == UnidenDetectorModel.R9,
+                    onClick = {
+                        if (isMotionLocked) onConfirmPassenger() else onSelectUnidenModel(UnidenDetectorModel.R9)
+                    },
+                    testTag = "settings_uniden_model_r9",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Compact V1 Analyzer Mode selector shown strictly when active capabilities belong to V1
+        if (activeCapabilities.adapterType == AdapterType.V1_GEN2) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "V1 Analyzer Mode",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textSecondary
+                )
+                Text(
+                    text = v1AnalyzerMode.label,
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_v1_analyzer_mode_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                V1AnalyzerModeOption.entries.forEach { mode ->
+                    SettingsHardwareSelectorPill(
+                        label = mode.label,
+                        selected = v1AnalyzerMode == mode,
+                        onClick = {
+                            if (isMotionLocked) onConfirmPassenger() else onSelectV1AnalyzerMode(mode)
+                        },
+                        testTag = "settings_v1_mode_chip_${mode.name.lowercase()}",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsHardwareSelectorPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) colors.accentContainer else colors.cardElevated,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) colors.accent else colors.outline
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) colors.onAccentContainer else colors.textSecondary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+

@@ -483,7 +483,7 @@ class AlertEncounterTracker(
             endLat = p.endLat,
             endLng = p.endLng,
             bearingDeg = p.bearingDeg,
-            roadName = p.roadName,
+            roadName = com.example.service.AddressDisplayFormatter.stripHouseNumber(p.roadName),
             band = p.band,
             frequencyGhz = p.frequencyGhz,
             initialBars = p.initialBars,

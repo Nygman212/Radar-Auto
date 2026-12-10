@@ -41,11 +41,72 @@ object ThemeVehicleOverlayCompositor {
     private const val RAW_CACHE_MAX_ENTRIES = 24
     private const val COMPOSITE_CACHE_MAX_ENTRIES = 32
 
+    /**
+     * Normalized `.zip` theme sprites from [ThemeAssetNormalizer] occupy `236 / 256 = 92.1875%`
+     * of the 256×256 canvas, whereas standard Garage vehicle silhouettes
+     * ([com.example.overlays.VehicleAvatarSilhouetteRenderer] / [com.example.overlays.MachEVehicleDrawable])
+     * occupy ~74% of canvas height (`~0.16..0.90`) and ~52% of canvas width (`0.24..0.76`).
+     * Scaling the normalized sprite into a centered sub-rect matching those physical car-body
+     * proportions brings custom `.zip` vehicle icons into exact 1:1 visual footprint parity with
+     * standard Garage vehicle avatars before `Map Icon Scale` (`1.0x`–`2.5x`) is applied.
+     */
+    const val NORMALIZED_THEME_SPRITE_FILL_FRACTION: Float = 236f / 256f // 0.921875f
+    const val STANDARD_GARAGE_BODY_HEIGHT_FRACTION: Float = 0.74f
+    const val STANDARD_GARAGE_BODY_WIDTH_FRACTION: Float = 0.52f
+    const val CUSTOM_SPRITE_MAX_PARITY_SCALE: Float =
+        STANDARD_GARAGE_BODY_HEIGHT_FRACTION / NORMALIZED_THEME_SPRITE_FILL_FRACTION // ~0.8027f
+    private const val CUSTOM_SPRITE_MIN_PARITY_SCALE: Float = 0.52f
+
     private val cacheLock = Any()
 
     private val rawLayerCache = object : LruCache<String, Bitmap>(RAW_CACHE_MAX_ENTRIES) {}
     private val layerOpaqueBoundsCache = object : LruCache<String, Rect>(RAW_CACHE_MAX_ENTRIES) {}
     private val compositeCache = object : LruCache<String, Bitmap>(COMPOSITE_CACHE_MAX_ENTRIES) {}
+
+    /**
+     * Computes the canonical target canvas pixel size for a map vehicle avatar so that
+     * `Map Icon Scale` (`1.0x`–`2.5x`) is applied strictly once to the base physical pixel height.
+     */
+    fun resolveNormalizedAvatarTargetSizePx(
+        baseSizeDp: Float,
+        density: Float,
+        mapIconScale: Float,
+        minDp: Float = 28f,
+        maxDp: Float = 180f
+    ): Int {
+        val safeDensity = density.coerceAtLeast(1f)
+        val clampedScale = if (mapIconScale.isFinite()) {
+            mapIconScale.coerceIn(1.0f, 2.5f)
+        } else {
+            1.0f
+        }
+        val basePx = baseSizeDp * safeDensity
+        val minPx = (minDp * safeDensity).roundToInt().coerceAtLeast(28)
+        val maxPx = (maxDp * safeDensity).roundToInt().coerceAtLeast(minPx)
+        return (basePx * clampedScale).roundToInt().coerceIn(minPx, maxPx)
+    }
+
+    /**
+     * Resolves the uniform body-footprint parity scale factor `[0.52..0.803]` for a normalized
+     * `256×256` custom `.zip` theme vehicle sprite so its rendered car body height (`<= 0.74 * targetPx`)
+     * and width (`<= 0.52 * targetPx`) match [com.example.overlays.VehicleAvatarSilhouetteRenderer].
+     */
+    internal fun computeCanonicalBodyParityScale(
+        themeId: String,
+        canonicalBaseAsset: String,
+        canonicalBaseBitmap: Bitmap
+    ): Float {
+        val w = canonicalBaseBitmap.width.coerceAtLeast(1).toFloat()
+        val h = canonicalBaseBitmap.height.coerceAtLeast(1).toFloat()
+        val opaqueBounds = loadOpaqueBounds(themeId, canonicalBaseAsset, canonicalBaseBitmap)
+            ?: return CUSTOM_SPRITE_MAX_PARITY_SCALE
+        val bodyWFraction = (opaqueBounds.width().toFloat() / w).coerceIn(0.25f, 1.0f)
+        val bodyHFraction = (opaqueBounds.height().toFloat() / h).coerceIn(0.25f, 1.0f)
+        val heightParity = STANDARD_GARAGE_BODY_HEIGHT_FRACTION / bodyHFraction
+        val widthParity = STANDARD_GARAGE_BODY_WIDTH_FRACTION / bodyWFraction
+        return minOf(heightParity, widthParity, CUSTOM_SPRITE_MAX_PARITY_SCALE)
+            .coerceIn(CUSTOM_SPRITE_MIN_PARITY_SCALE, CUSTOM_SPRITE_MAX_PARITY_SCALE)
+    }
 
     fun evictTheme(themeId: String) {
         if (themeId.isBlank()) return
@@ -119,6 +180,11 @@ object ThemeVehicleOverlayCompositor {
      * Resolves a composited [BitmapDrawable] sized to [pixelSizePx]×[pixelSizePx] for [runtimeTheme],
      * or returns `null` when no custom theme vehicle PNG artwork is active (so callers seamlessly
      * render the built-in Garage / Bandit vector vehicle drawable).
+     *
+     * Note: The output [Bitmap]'s density is locked to `context.resources.displayMetrics.densityDpi`
+     * and wrapped in `BitmapDrawable(context.resources, ...)` so `intrinsicWidth` and `intrinsicHeight`
+     * equal [pixelSizePx] (`1:1` physical pixels) on both Phone Map and Android Auto surfaces without
+     * cross-display density inflation.
      */
     fun resolveDrawable(
         context: Context,
@@ -139,6 +205,8 @@ object ThemeVehicleOverlayCompositor {
         }
         if (!hasArtwork) return null
         val appContext = context.applicationContext
+        val targetResources = context.resources
+        val targetDensityDpi = targetResources.displayMetrics.densityDpi
         val spec = runtimeTheme.spec
         val targetPx = pixelSizePx.coerceIn(28, 512)
         val openRoof = openRoofOverride ?: isOpenRoofWeatherFavorable(weather)
@@ -151,6 +219,7 @@ object ThemeVehicleOverlayCompositor {
             append(spec.version).append('|')
             append(runtimeTheme.activeSwatchIndex).append('|')
             append(targetPx).append('|')
+            append(targetDensityDpi).append('|')
             append(if (headlightsOn) '1' else '0').append('|')
             append(if (openRoof) '1' else '0').append('|')
             append(if (effectiveFlashOn) '1' else '0')
@@ -158,7 +227,8 @@ object ThemeVehicleOverlayCompositor {
 
         val cached = synchronized(cacheLock) { compositeCache.get(key) }
         if (cached != null && !cached.isRecycled) {
-            return BitmapDrawable(appContext.resources, cached)
+            cached.density = targetDensityDpi
+            return BitmapDrawable(targetResources, cached)
         }
 
         val baseBitmap = loadLayerBitmap(appContext, spec.id, baseAsset) ?: return null
@@ -183,12 +253,22 @@ object ThemeVehicleOverlayCompositor {
             null
         }
 
-        val output = Bitmap.createBitmap(targetPx, targetPx, Bitmap.Config.ARGB_8888)
+        val parityScale = computeCanonicalBodyParityScale(
+            themeId = spec.id,
+            canonicalBaseAsset = canonicalBaseAsset,
+            canonicalBaseBitmap = canonicalBaseBitmap
+        )
+        val scaledSpanPx = (targetPx.toFloat() * parityScale).coerceIn(18f, targetPx.toFloat())
+        val insetPx = (targetPx.toFloat() - scaledSpanPx) * 0.5f
+
+        val output = Bitmap.createBitmap(targetPx, targetPx, Bitmap.Config.ARGB_8888).apply {
+            density = targetDensityDpi
+        }
         val canvas = Canvas(output)
         val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-        // Leave a tiny outer margin for optional headlight beam or alert glow without shrinking vehicle
-        val destRect = RectF(0f, 0f, targetPx.toFloat(), targetPx.toFloat())
+        // Centered normalized destination rect matching standard Garage vehicle silhouette body footprint
+        val destRect = RectF(insetPx, insetPx, insetPx + scaledSpanPx, insetPx + scaledSpanPx)
 
         // 1. Optional headlight beam cones driven by vehicle.headlightTemp
         if (headlightsOn) {
@@ -220,7 +300,6 @@ object ThemeVehicleOverlayCompositor {
             baseBitmap = baseBitmap,
             canonicalBaseAsset = canonicalBaseAsset,
             canonicalBaseBitmap = canonicalBaseBitmap,
-            targetPx = targetPx,
             fullDestRect = destRect
         )
         canvas.drawBitmap(
@@ -272,7 +351,7 @@ object ThemeVehicleOverlayCompositor {
         synchronized(cacheLock) {
             compositeCache.put(key, output)
         }
-        return BitmapDrawable(appContext.resources, output)
+        return BitmapDrawable(targetResources, output)
     }
 
     private fun loadLayerBitmap(
@@ -312,7 +391,6 @@ object ThemeVehicleOverlayCompositor {
         baseBitmap: Bitmap,
         canonicalBaseAsset: String,
         canonicalBaseBitmap: Bitmap,
-        targetPx: Int,
         fullDestRect: RectF
     ): Pair<Rect, RectF> {
         val fullSrcRect = Rect(0, 0, baseBitmap.width, baseBitmap.height)
@@ -326,13 +404,13 @@ object ThemeVehicleOverlayCompositor {
         if (canonicalBounds == swatchBounds) {
             return fullSrcRect to fullDestRect
         }
-        val scaleX = targetPx.toFloat() / canonicalBaseBitmap.width.coerceAtLeast(1).toFloat()
-        val scaleY = targetPx.toFloat() / canonicalBaseBitmap.height.coerceAtLeast(1).toFloat()
+        val scaleX = fullDestRect.width() / canonicalBaseBitmap.width.coerceAtLeast(1).toFloat()
+        val scaleY = fullDestRect.height() / canonicalBaseBitmap.height.coerceAtLeast(1).toFloat()
         val alignedDest = RectF(
-            canonicalBounds.left * scaleX,
-            canonicalBounds.top * scaleY,
-            canonicalBounds.right * scaleX,
-            canonicalBounds.bottom * scaleY
+            fullDestRect.left + canonicalBounds.left * scaleX,
+            fullDestRect.top + canonicalBounds.top * scaleY,
+            fullDestRect.left + canonicalBounds.right * scaleX,
+            fullDestRect.top + canonicalBounds.bottom * scaleY
         )
         return swatchBounds to alignedDest
     }

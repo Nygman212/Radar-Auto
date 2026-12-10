@@ -501,7 +501,7 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
             trafficLightIcon.layoutParams = LayoutParams(dp(16f), dp(32f)).apply {
                 marginEnd = dp(if (lowDpi) 5f else 7f)
             }
-            AutoHudTextFit.applyScaledSingleLineText(delayTextView, 13.5f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(delayTextView, 14.5f, isCompactLowDpi = lowDpi)
             delayTextView.layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -520,7 +520,7 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
             }
             cardDrawable.cornerRadius = dp(13f).toFloat()
             trafficLightIcon.layoutParams = LayoutParams(dp(22f), dp(38f))
-            AutoHudTextFit.applyScaledSingleLineText(delayTextView, 13f, isCompactLowDpi = lowDpi)
+            AutoHudTextFit.applyScaledSingleLineText(delayTextView, 14f, isCompactLowDpi = lowDpi)
             delayTextView.layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -553,19 +553,30 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
         contentDescription = String.format(Locale.US, "Traffic %s %s delay", level.label, formatted)
 
         val accentColor = when (level) {
-            NyTrafficDelayLevel.GREEN -> if (isNight) Color.rgb(110, 231, 183) else Color.rgb(6, 95, 70)
-            NyTrafficDelayLevel.YELLOW -> if (isNight) Color.rgb(253, 224, 71) else Color.rgb(146, 64, 14)
-            NyTrafficDelayLevel.RED -> if (isNight) Color.rgb(252, 165, 165) else Color.rgb(153, 27, 27)
+            NyTrafficDelayLevel.GREEN -> if (isNight) Color.rgb(167, 243, 208) else Color.rgb(4, 120, 87)
+            NyTrafficDelayLevel.YELLOW -> if (isNight) Color.rgb(254, 240, 138) else Color.rgb(146, 64, 14)
+            NyTrafficDelayLevel.RED -> if (isNight) Color.rgb(255, 228, 230) else Color.rgb(153, 27, 27)
         }
         val strokeColor = when (level) {
-            NyTrafficDelayLevel.GREEN -> Color.rgb(34, 197, 94)
-            NyTrafficDelayLevel.YELLOW -> Color.rgb(245, 158, 11)
-            NyTrafficDelayLevel.RED -> Color.rgb(239, 68, 68)
+            NyTrafficDelayLevel.GREEN -> if (isNight) Color.rgb(52, 211, 153) else Color.rgb(22, 163, 74)
+            NyTrafficDelayLevel.YELLOW -> if (isNight) Color.rgb(250, 204, 21) else Color.rgb(217, 119, 6)
+            NyTrafficDelayLevel.RED -> if (isNight) Color.rgb(255, 77, 109) else Color.rgb(220, 38, 38)
+        }
+        val surfaceColor = when {
+            !isNight -> Color.argb(252, 255, 255, 255)
+            level == NyTrafficDelayLevel.RED -> Color.argb(248, 28, 14, 26)
+            level == NyTrafficDelayLevel.YELLOW -> Color.argb(248, 26, 21, 14)
+            else -> Color.argb(248, 12, 22, 36)
         }
 
-        cardDrawable.setColor(if (isNight) Color.argb(236, 11, 17, 30) else Color.argb(246, 248, 250, 252))
-        cardDrawable.setStroke(dp(1.6f).coerceAtLeast(1), strokeColor)
+        cardDrawable.setColor(surfaceColor)
+        cardDrawable.setStroke(dp(2.0f).coerceAtLeast(2), strokeColor)
         delayTextView.setTextColor(accentColor)
+        if (isNight) {
+            delayTextView.setShadowLayer(dp(2f).toFloat(), 0f, 0f, Color.argb(210, 0, 0, 0))
+        } else {
+            delayTextView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+        }
     }
 
     internal class TrafficLightIconView(context: Context) : View(context) {
@@ -577,7 +588,7 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
         private val housingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.2f * density
+            strokeWidth = 1.4f * density
         }
         private val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -596,29 +607,29 @@ class TrafficStatusBoxView(context: Context) : LinearLayout(context) {
             val pad = 1.5f * density
             val corner = 6f * density
 
-            housingPaint.color = if (isNight) Color.rgb(22, 31, 48) else Color.rgb(30, 41, 59)
-            borderPaint.color = if (isNight) Color.argb(145, 148, 163, 184) else Color.argb(175, 71, 85, 105)
+            housingPaint.color = if (isNight) Color.rgb(18, 27, 44) else Color.rgb(30, 41, 59)
+            borderPaint.color = if (isNight) Color.argb(195, 186, 200, 220) else Color.argb(200, 71, 85, 105)
             canvas.drawRoundRect(pad, pad, w - pad, h - pad, corner, corner, housingPaint)
             canvas.drawRoundRect(pad, pad, w - pad, h - pad, corner, corner, borderPaint)
 
             val cx = w * 0.5f
-            val r = (minOf(w - pad * 4f, (h - pad * 4f) / 3.4f) * 0.44f).coerceAtLeast(2.5f * density)
+            val r = (minOf(w - pad * 4f, (h - pad * 4f) / 3.4f) * 0.46f).coerceAtLeast(2.6f * density)
             val redY = h * 0.22f
             val yellowY = h * 0.50f
             val greenY = h * 0.78f
 
-            drawLens(canvas, cx, redY, r, active = level == NyTrafficDelayLevel.RED, activeColor = Color.rgb(255, 59, 92))
+            drawLens(canvas, cx, redY, r, active = level == NyTrafficDelayLevel.RED, activeColor = Color.rgb(255, 77, 109))
             drawLens(canvas, cx, yellowY, r, active = level == NyTrafficDelayLevel.YELLOW, activeColor = Color.rgb(250, 204, 21))
-            drawLens(canvas, cx, greenY, r, active = level == NyTrafficDelayLevel.GREEN, activeColor = Color.rgb(34, 197, 94))
+            drawLens(canvas, cx, greenY, r, active = level == NyTrafficDelayLevel.GREEN, activeColor = Color.rgb(52, 211, 153))
         }
 
         private fun drawLens(canvas: Canvas, cx: Float, cy: Float, r: Float, active: Boolean, activeColor: Int) {
             if (active) {
-                glowPaint.color = Color.argb(85, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
-                canvas.drawCircle(cx, cy, r * 1.42f, glowPaint)
+                glowPaint.color = Color.argb(130, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
+                canvas.drawCircle(cx, cy, r * 1.52f, glowPaint)
                 lensPaint.color = activeColor
             } else {
-                lensPaint.color = Color.argb(65, 148, 163, 184)
+                lensPaint.color = Color.argb(72, 148, 163, 184)
             }
             canvas.drawCircle(cx, cy, r, lensPaint)
         }

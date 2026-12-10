@@ -602,8 +602,8 @@ class Phase6IntegratedVerificationTest {
 
         // Check package identity & version bump in BuildConfig
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(63, BuildConfig.VERSION_CODE)
-        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
+        assertEquals(64, BuildConfig.VERSION_CODE)
+        assertEquals("64.10.3", BuildConfig.VERSION_NAME)
         val pkgInfo = appContext.packageManager.getPackageInfo(appContext.packageName, PackageManager.GET_META_DATA)
         assertNotNull(pkgInfo)
     }

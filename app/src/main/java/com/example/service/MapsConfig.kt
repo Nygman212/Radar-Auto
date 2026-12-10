@@ -24,6 +24,7 @@ object MapsConfig {
     const val NEXRAD_TILE_BASE_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/"
     const val OSRM_ROUTING_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
     const val OSM_FALLBACK_TILE_BASE_URL = "https://tile.openstreetmap.org/"
+    const val ESRI_WORLD_IMAGERY_TILE_BASE_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/"
 
     const val UNAUTHORIZED_COOLDOWN_MS: Long = 5L * 60L * 1000L
 

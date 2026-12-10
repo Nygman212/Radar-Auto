@@ -278,7 +278,11 @@ internal fun HeroTelemetryBanner(
                 val isScanningDetector = unidenState is UnidenConnectionState.Scanning ||
                     detectorSessionMode == DetectorSessionMode.SCANNING
                 val detectorPillLabel = when {
-                    isDetectorActive -> detectorCapabilities.shortName.ifBlank { "DET" }
+                    isDetectorActive -> if (detectorCapabilities.adapterType == com.example.state.AdapterType.V1_GEN2) {
+                        "V1 Gen2"
+                    } else {
+                        detectorCapabilities.shortName.ifBlank { "DET" }
+                    }
                     isScanningDetector -> stringResource(R.string.detector_scanning_pill)
                     else -> stringResource(R.string.detector_standalone_gps_pill)
                 }
@@ -423,9 +427,11 @@ internal fun CockpitQuickActionDock(
     voiceState: VoiceListeningState,
     onMarkClick: () -> Unit,
     onReportTrap: () -> Unit,
-    onVoiceClick: () -> Unit
+    onVoiceClick: () -> Unit,
+    supportsUserMark: Boolean = true
 ) {
     val isListening = voiceState is VoiceListeningState.Listening
+    val markEnabled = hasActiveLockoutCandidate || supportsUserMark
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -439,11 +445,11 @@ internal fun CockpitQuickActionDock(
                 icon = Icons.Default.BookmarkAdd,
                 tint = when {
                     hasActiveLockoutCandidate -> RadarAmber
-                    isR8Connected -> SignalEmerald
+                    isR8Connected && supportsUserMark -> SignalEmerald
                     else -> SignalEmerald.copy(alpha = 0.85f)
                 },
                 highlighted = hasActiveLockoutCandidate,
-                enabled = true,
+                enabled = markEnabled,
                 onClick = onMarkClick,
                 modifier = Modifier
                     .weight(1f)

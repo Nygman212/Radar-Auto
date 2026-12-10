@@ -959,8 +959,9 @@ object RadarAiRepository {
             if (activeRadar?.isJunked == false) 1 else 0
         )
 
+        val detectorModelName = RadarAppState.activeDetectorCapabilities.value.modelName.ifBlank { "Radar Detector" }
         val recordsText = if (records.isEmpty()) {
-            "No recent Uniden R8 radar or laser detections recorded in the past 10 minutes."
+            "No recent $detectorModelName radar or laser detections recorded in the past 10 minutes."
         } else {
             records.takeLast(12).joinToString("\n") { rec ->
                 val ageSec = ((nowMs - rec.recordedAtMs).coerceAtLeast(0L) / 1000L)
@@ -979,7 +980,7 @@ object RadarAiRepository {
         }
 
         return """
-            Assess the current Uniden R8 radar threat level and write a natural-language TTS summary:
+            Assess the current $detectorModelName radar threat level and write a natural-language TTS summary:
             - Current Speed: ${currentSpeedMph.toInt()} mph
             - Detector Status: $r8Status
             - Active Radar Bogeys ($activeCount):
@@ -994,12 +995,13 @@ object RadarAiRepository {
         alertsAnalyzed: Int,
         nowMs: Long = System.currentTimeMillis()
     ): R8ThreatSummary {
+        val detectorModelName = RadarAppState.activeDetectorCapabilities.value.modelName.ifBlank { "Radar Detector" }
         val json = JSONObject(stripMarkdownJsonFence(rawJson))
         return R8ThreatSummary(
             threatLevel = json.optString("threatLevel", "LOW").uppercase(Locale.US),
-            headline = json.optString("headline", "Uniden R8 Threat Update"),
+            headline = json.optString("headline", "$detectorModelName Threat Update"),
             spokenSummary = json.optString("spokenSummary", "").ifBlank {
-                json.optString("headline", "Uniden R8 threat summary ready.")
+                json.optString("headline", "$detectorModelName threat summary ready.")
             },
             recommendation = json.optString("recommendation", ""),
             alertsAnalyzed = alertsAnalyzed,

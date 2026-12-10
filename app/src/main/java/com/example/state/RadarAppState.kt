@@ -517,6 +517,13 @@ object RadarAppState {
     private val _freeDriveLocationInfo = MutableStateFlow(FreeDriveLocationInfo())
     val freeDriveLocationInfo: StateFlow<FreeDriveLocationInfo> = _freeDriveLocationInfo.asStateFlow()
 
+    /** Single canonical fused MSL altitude (barometer + MSL-converted GPS/detector) shared by HUD & gauge. */
+    private val _canonicalAltitudeMslMeters = MutableStateFlow<Double?>(null)
+    val canonicalAltitudeMslMeters: StateFlow<Double?> = _canonicalAltitudeMslMeters.asStateFlow()
+
+    private val _canonicalAltitudeMslFeet = MutableStateFlow<Int?>(null)
+    val canonicalAltitudeMslFeet: StateFlow<Int?> = _canonicalAltitudeMslFeet.asStateFlow()
+
     private val _trafficCameras = MutableStateFlow<List<TrafficCamera>>(emptyList())
     val trafficCameras: StateFlow<List<TrafficCamera>> = _trafficCameras.asStateFlow()
 
@@ -724,6 +731,12 @@ object RadarAppState {
 
     private val _freeDriveLocationInfoLiveData = MutableLiveData(FreeDriveLocationInfo())
     val freeDriveLocationInfoLiveData: LiveData<FreeDriveLocationInfo> = _freeDriveLocationInfoLiveData
+
+    private val _canonicalAltitudeMslMetersLiveData = MutableLiveData<Double?>(null)
+    val canonicalAltitudeMslMetersLiveData: LiveData<Double?> = _canonicalAltitudeMslMetersLiveData
+
+    private val _canonicalAltitudeMslFeetLiveData = MutableLiveData<Int?>(null)
+    val canonicalAltitudeMslFeetLiveData: LiveData<Int?> = _canonicalAltitudeMslFeetLiveData
 
     private val _trafficCamerasLiveData = MutableLiveData<List<TrafficCamera>>(emptyList())
     val trafficCamerasLiveData: LiveData<List<TrafficCamera>> = _trafficCamerasLiveData
@@ -1567,6 +1580,32 @@ object RadarAppState {
             ) {
                 _activeAlertSuppressionReason.value = null
             }
+        }
+    }
+
+    /**
+     * Clears all alert-scoped mute/suppression states (`<= LIMIT`, `LOCKOUT`, `AUTO-MUTE`,
+     * `LOW SPEED`, `LOW BAR`, `BSM`, `DETECTOR`, tracked bogeys, bogey count) when all active
+     * bogeys expire, while strictly preserving any explicit manual user mute (`30s` / manual toggle).
+     */
+    fun clearAlertScopedMuteAndSuppressionStates(nowMs: Long = System.currentTimeMillis()) {
+        _autoMuteHoldUntilMs.value = null
+        _activeAlertSuppressionReason.value = null
+        _activeBogeyCount.value = 0
+        _activeInstantOn.value = false
+        if (_activeTrackedBogeys.value.isNotEmpty()) {
+            _activeTrackedBogeys.value = emptyList()
+        }
+        if (_activeNormalizedBogeys.value.isNotEmpty()) {
+            _activeNormalizedBogeys.value = emptyList()
+            _activeNormalizedBogeysLiveData.setOrPost(emptyList())
+        }
+        val explicitManualMuteActive = RadarAdapterCoordinator.isManualMuteLatched() ||
+            isInstantMuteActive(nowMs) ||
+            (_manualMuteUntilMs.value?.let { nowMs < it } == true)
+        if (!explicitManualMuteActive && _r8Muted.value) {
+            updateR8MutedValue(false)
+            syncConnectedMuteFlag(false)
         }
     }
 
@@ -2552,9 +2591,38 @@ object RadarAppState {
     }
 
     fun updateTelemetryGaugeState(state: TelemetryGaugeState) {
+        if (state.isAltitudeLocked && state.currentAltitudeMeters != null) {
+            updateCanonicalAltitudeMsl(state.currentAltitudeMeters)
+        }
         if (_telemetryGaugeState.value == state) return
         _telemetryGaugeState.value = state
         _telemetryGaugeStateLiveData.setOrPost(state)
+    }
+
+    /**
+     * Publishes the single fused Mean Sea Level (MSL) altitude source shared across the top-left
+     * Free-Drive card, bottom-right altimeter gauge, and Phone HUD.
+     */
+    fun updateCanonicalAltitudeMsl(altitudeMeters: Double?) {
+        val cleanMeters = altitudeMeters?.takeIf { it.isFinite() && it in -500.0..9_500.0 }
+        val cleanFeet = cleanMeters?.let { kotlin.math.round(it * 3.2808399).toInt() }
+        if (_canonicalAltitudeMslMeters.value != cleanMeters) {
+            _canonicalAltitudeMslMeters.value = cleanMeters
+            _canonicalAltitudeMslMetersLiveData.setOrPost(cleanMeters)
+        }
+        if (_canonicalAltitudeMslFeet.value != cleanFeet) {
+            _canonicalAltitudeMslFeet.value = cleanFeet
+            _canonicalAltitudeMslFeetLiveData.setOrPost(cleanFeet)
+            val currentFreeDrive = _freeDriveLocationInfo.value
+            if (currentFreeDrive.altitudeFeet != cleanFeet) {
+                val synced = currentFreeDrive.copy(
+                    altitudeFeet = cleanFeet,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                _freeDriveLocationInfo.value = synced
+                _freeDriveLocationInfoLiveData.setOrPost(synced)
+            }
+        }
     }
 
     fun updateTelemetryLogStorageStats(stats: com.example.service.TelemetryLogStorageStats) {

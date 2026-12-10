@@ -272,10 +272,10 @@ data class DetectorCapabilities(
     }
 }
 
-enum class V1AnalyzerModeOption {
-    ALL_BOGEYS,
-    LOGIC,
-    ADVANCED_LOGIC
+enum class V1AnalyzerModeOption(val label: String) {
+    ALL_BOGEYS("All Bogeys"),
+    LOGIC("Logic"),
+    ADVANCED_LOGIC("Advanced Logic")
 }
 
 /**

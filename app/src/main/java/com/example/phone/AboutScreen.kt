@@ -156,7 +156,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         badgeText = "Driving",
         testTag = "about_help_card_cockpit",
         bullets = listOf(
-            "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), and compact SESSION badges (Ka, K, L, X, M, W). Tap the Enforcement Risk circle for 2-way mute/unmute, or watch explicit MUTED status badges.",
+            "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), V1 K-Verifier junk filtering, and compact SESSION badges (Ka, K, L, X, M, W). Tap the Enforcement Risk circle for 2-way hardware/app mute & unmute, or watch explicit MUTED status badges.",
             "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, live-GPS off-route recalculation with stationary (< 3 mph) reroute lockouts, and CarHardware wheel-speed fallback when GPS drops.",
             "Startup Chips & Entrance Pins" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, and customize Favorite Entrance Pins via Pin Here or manual Lat/Lon coordinates for exact garage or ramp arrivals.",
             "Saved Trips & History Filter" to "Cockpit Saved Trips retain a 30-trip FIFO history with up to 5 pinned trips protected from eviction and Clear All, auto-saving qualifying drives (> 0.30 mi, >= 3 min, >= 3 mph) for CSV/JSON export."
@@ -173,7 +173,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
             "Garage vs. Guest Profiles" to "Permanent Garage profiles stay pinned in custom order, while unrecognized rentals appear in Guest and auto-prune after 45 days without connection. Back up or restore all profiles via SAF JSON export/import.",
             "Pinned Preview & Standardized Editor" to "Customize 10 vehicle bodies using the standardized editor order: Vehicle Model, Color & Finish (clean model-specific paint names across factory and generic models), Stripes (including Motorcycle), Roof/Trim & Cabin, Reactive Effects, and Map Scale & Storage.",
             "Custom .zip Themes & Pit Wall Preview" to "Import shareable .zip Custom Theme Packs in both Standard and Enthusiast modes, or switch to the Enthusiast Pit Wall suite with 3 ephemeral preview chips (Daytime DRL / Night Headlights, Preview Wet Track, Test Alert Flash) that reset on exit.",
-            "BLE Detectors & Full-Trip Cluster" to "Pair Uniden R4/R4w, R8/R8w, or R9/R9w detectors in Devices, inspect or export/clear the 5 MB disk-backed BLE hex log (.txt), check WzSabre status, and project 1 Hz Full-Trip guidance to your instrument cluster."
+            "BLE Detectors, Modes & Full-Trip Cluster" to "Choose Auto-Detect, Uniden (R4/R4w, R8/R8w, R9/R9w), or Valentine One V1 Gen2 (also compatible with V1 Gen1 ESP via V1connection LE) in Devices. Switch V1 Analyzer Modes (All Bogeys, Logic, Advanced Logic), send remote mute, export/clear the 5 MB BLE hex log (.txt), check WzSabre status, and project 1 Hz Full-Trip guidance to your cluster."
         )
     ),
     HelpGuideTopic(
@@ -227,7 +227,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         bullets = listOf(
             "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
             "X-Band Threshold & Waze Alert Filters" to "Tune the per-profile X-Band Alert Threshold slider (2–8 bars, default 4; never affects Ka, Laser, or MRCD) and customize Waze Alert Filters across 7 categories in both Standard and Enthusiast modes (Stopped Car on Shoulder defaults to OFF).",
-            "HUD Scaling & BSM / Speed Margins" to "Adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), manufacturer-aware K-band BSM suppression (24.125/24.150 GHz police safeguards), X/K and Ka auto-mute delays, and speed-limit voice margins.",
+            "HUD Scaling, Hardware Selector & BSM Filters" to "Select your Hardware profile (Auto-Detect, Uniden, Valentine One V1 Gen2) or V1 Analyzer Mode, adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, auto-mute delays, and speed-limit voice margins.",
             "Solar + Rain Headlights, Cache & Exports" to "Use System/Day/Night themes, solar/rain avatar headlights, 7-day breadcrumbs (20 MB FIFO), 21-day TomTom tile caching, 24h GPX 1.1 / GeoJSON exports with current-road attribution, and >5 mph passenger confirmation locks."
         )
     )
@@ -553,7 +553,7 @@ internal fun AboutHeaderCard(
                         Text(
                             text = "Mapping & Live Routing: TomTom Maps, TomTom Orbis Live Traffic & Extended Routing.\n" +
                                 "Speed Limits & Camera Data: OpenStreetMap (OSM) & Overpass API contributors.\n" +
-                                "Radar Hardware Telemetry: Uniden R8 / R7 Bluetooth Low Energy (BLE) telemetry.\n" +
+                                "Radar Hardware Telemetry: Uniden R4/R8/R9 & Valentine One V1 Gen2 / V1 Gen1 ESP (V1connection LE) Bluetooth Low Energy (BLE) telemetry.\n" +
                                 "Crowdsourced Road Alerts: WzSabre (SABRE v1.2 IPC) police, speed trap, camera & hazard feed.\n" +
                                 "Weather & Aviation Overlays: Open-Meteo, NOAA / IEM NEXRAD weather radar & ADS-B Exchange.",
                             style = MaterialTheme.typography.bodySmall,

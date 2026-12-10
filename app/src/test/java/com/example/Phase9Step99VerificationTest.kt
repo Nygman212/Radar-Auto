@@ -315,15 +315,10 @@ class Phase9Step99VerificationTest {
             .map { it.groupValues[1] }
             .toList()
 
-        // 9.9.5a GPX equal-ms deduplication guarantees strictly monotonic timestamps (no duplicate <time> values)
+        // 9.9.5a GPX equal-ms deduplication guarantees strictly monotonic timestamps (no duplicate <time> values),
+        // and Build 64 Step 10.2b-1 MIN_CHAIN_POINTS=3 discards collapsed < 3-point GPX track segments
         assertEquals(timesEqualTs.distinct(), timesEqualTs)
-        assertEquals(
-            listOf(
-                "41.000000" to "-73.800000",
-                "41.001000" to "-73.800000"
-            ),
-            trkptsEqualTs
-        )
+        assertEquals(emptyList<Pair<String, String>>(), trkptsEqualTs)
 
         // With strictly increasing timestamps, shared junction (41.001000) deduplicates into exact 3 vertices
         val monotonicCrumbs = listOf(
@@ -704,14 +699,14 @@ class Phase9Step99VerificationTest {
     @Test
     fun `11 build 63 release stamp and application identity are intact`() {
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
-        assertEquals(63, BuildConfig.VERSION_CODE)
-        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
+        assertEquals(64, BuildConfig.VERSION_CODE)
+        assertEquals("64.10.3", BuildConfig.VERSION_NAME)
 
         val snapshot = buildDiagnosticsSystemSnapshot(appContext).formatFullSystemSnapshotReport()
-        assertTrue(snapshot.contains("Build / Version: v63.9.9.5 (Build 63)"))
+        assertTrue(snapshot.contains("Build / Version: v64.10.3 (Build 64)"))
         assertTrue(snapshot.contains("Package: com.aistudio.radarhud.v8k2m"))
         assertEquals(
-            "v63.9.9.5 (Build 63)",
+            "v64.10.3 (Build 64)",
             appContext.getString(R.string.about_version_format, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
         )
     }

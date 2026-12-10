@@ -84,9 +84,13 @@ fun CopilotScreen(
             "radar detector"
         }
     }
-    val activeDetectorShortCode = remember(isDetectorConnected, detectorCapabilities.shortName) {
+    val activeDetectorShortCode = remember(isDetectorConnected, detectorCapabilities.adapterType, detectorCapabilities.shortName) {
         if (isDetectorConnected) {
-            detectorCapabilities.shortName.takeIf { it.isNotBlank() }?.uppercase() ?: "DET"
+            if (detectorCapabilities.adapterType == com.example.state.AdapterType.V1_GEN2) {
+                "V1 Gen2"
+            } else {
+                detectorCapabilities.shortName.takeIf { it.isNotBlank() }?.uppercase() ?: "DET"
+            }
         } else {
             "DET"
         }

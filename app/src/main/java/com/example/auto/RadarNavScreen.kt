@@ -115,7 +115,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         }
 
         const val HEATMAP_PROXIMITY_METERS: Double = 300.0
-        const val BOTTOM_FLOAT_MARGIN_DP: Float = 14f
+        const val BOTTOM_FLOAT_MARGIN_DP: Float = 16f
 
         internal fun isNearActiveHeatmapZone(
             location: Location?,
@@ -569,6 +569,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     override fun onClick(x: Float, y: Float) {
+        hudBinder.ensureBottomHudLayoutSyncedForHitTest()
         if (surfaceController.isEmptyMapTap(x, y)) {
             surfaceController.wakeMapControlsOnEmptyTap()
             return

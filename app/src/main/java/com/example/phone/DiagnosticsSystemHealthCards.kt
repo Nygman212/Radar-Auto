@@ -1189,6 +1189,8 @@ fun DiagnosticsSelfModeReplayCard(
                 fontSize = 11.sp,
                 fontWeight = if (replayState.isSimulationLoopActive) FontWeight.Bold else FontWeight.Normal,
                 color = if (replayState.isSimulationLoopActive) SignalEmerald else secondaryTextColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("diagnostics_open_headunit_loop_status")
             )
 
@@ -1201,7 +1203,7 @@ fun DiagnosticsSelfModeReplayCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 LoopDetectorProfile.entries.forEach { profile ->
                     val selected = replayState.detectorProfile == profile

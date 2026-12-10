@@ -121,6 +121,26 @@ enum class RadarMuteReason(
     BAND_SILENT(shortTag = "SILENT BAND", badgeLabel = "MUTED · SILENT BAND"),
     DETECTOR_MUTED(shortTag = "DETECTOR", badgeLabel = "MUTED · DETECTOR");
 
+    /**
+     * True for mute/suppression states that are scoped strictly to an active radar encounter
+     * and must clear immediately once all active bogeys expire (preserving explicit manual user
+     * mute and GPS dead-zone mute independently).
+     */
+    val isAlertScoped: Boolean
+        get() = when (this) {
+            LOCKOUT,
+            UNDER_SPEED_LIMIT,
+            LOW_SPEED,
+            BSM,
+            AUTO_MUTE,
+            LOW_BAR,
+            REAR_FILTER,
+            BAND_SILENT,
+            DETECTOR_MUTED -> true
+            MANUAL,
+            GPS_LOSS -> false
+        }
+
     companion object {
         /**
          * Resolves an explicit [RadarMuteReason] from suppression metadata, giving `LOCKOUT`
@@ -239,7 +259,25 @@ data class ActiveThreatUiState(
     val primaryRadarMuteLabel: String? = null,
     val enforcementRisk: EnforcementRiskState = EnforcementRiskState(),
     val updatedAtMs: Long = 0L
-)
+) {
+    /**
+     * Returns an idle radar snapshot preserving any non-radar threats while immediately clearing
+     * active radar lock and all alert-scoped mute badges when active bogeys expire.
+     */
+    fun withoutActiveRadar(nowMs: Long = System.currentTimeMillis()): ActiveThreatUiState {
+        val remaining = rankedThreats.filterNot { it.isRadar }
+        return copy(
+            primaryThreat = remaining.firstOrNull(),
+            rankedThreats = remaining,
+            additionalThreatsCount = (remaining.size - 1).coerceAtLeast(0),
+            hasActiveRadarLock = false,
+            isPrimaryRadarMuted = false,
+            primaryRadarMuteReason = null,
+            primaryRadarMuteLabel = null,
+            updatedAtMs = nowMs
+        )
+    }
+}
 
 /**
  * Pure, deterministic resolver that computes distances once, ranks all active threats by
@@ -655,7 +693,7 @@ object ActiveThreatResolver {
                 carPoint = carPoint,
                 clusters = clusters,
                 aheadAlerts = synchronizedAlertsForRisk,
-                activeRadar = activeRadar,
+                activeRadar = cleanActiveRadar,
                 recentR8Telemetry = recentR8Telemetry,
                 aircraftTargets = aircraftTargets,
                 nowMs = nowMs,

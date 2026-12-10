@@ -146,26 +146,26 @@ class Phase9Step94VerificationTest {
         assertTrue(unidenAdapter is UnidenAdapter)
         assertEquals(AdapterType.UNIDEN, coordinator.getSelectedAdapterType())
 
-        // Phase 9 safe fallback: V1_GEN2 falls back to UnidenAdapter until Phase 10 V1Gen2Adapter
-        val v1FallbackAdapter = coordinator.selectAdapterType(AdapterType.V1_GEN2)
-        assertTrue(v1FallbackAdapter is UnidenAdapter)
+        // Phase 10: V1_GEN2 instantiates V1Gen2Adapter natively
+        val v1Adapter = coordinator.selectAdapterType(AdapterType.V1_GEN2)
+        assertTrue(v1Adapter is com.example.uniden.V1Gen2Adapter)
         assertEquals(AdapterType.V1_GEN2, coordinator.getSelectedAdapterType())
 
         // Register extra duplicate listener directly to confirm teardown clears all adapter listeners
-        v1FallbackAdapter.onBogeyFrame { }
-        v1FallbackAdapter.onStateChange { }
-        assertTrue(v1FallbackAdapter.bogeyListenerCount() >= 1)
-        assertTrue(v1FallbackAdapter.stateListenerCount() >= 1)
+        v1Adapter.onBogeyFrame { }
+        v1Adapter.onStateChange { }
+        assertTrue(v1Adapter.bogeyListenerCount() >= 1)
+        assertTrue(v1Adapter.stateListenerCount() >= 1)
 
         // Verify mid-session disconnectDetector(teardownListeners = false) cleanly rebinds canonical listeners
         coordinator.disconnectDetector(teardownListeners = false)
-        assertTrue(v1FallbackAdapter.bogeyListenerCount() >= 1)
-        assertTrue(v1FallbackAdapter.stateListenerCount() >= 1)
+        assertTrue(v1Adapter.bogeyListenerCount() >= 1)
+        assertTrue(v1Adapter.stateListenerCount() >= 1)
 
         // Verify teardown clears all active adapter listeners and cancels coroutines with zero leaks
         coordinator.teardown()
-        assertEquals(0, v1FallbackAdapter.bogeyListenerCount())
-        assertEquals(0, v1FallbackAdapter.stateListenerCount())
+        assertEquals(0, v1Adapter.bogeyListenerCount())
+        assertEquals(0, v1Adapter.stateListenerCount())
 
         // Restore default AUTO pref & clean up test resources
         coordinator.selectAdapterType(AdapterType.AUTO)
@@ -512,9 +512,9 @@ class Phase9Step94VerificationTest {
 
     @Test
     fun step93b_aiModelsGlobalPersistenceDiagnosticsPresetsAndV56ReleaseBump() {
-        // Release metadata & v63.9.9.5 invariants
-        assertEquals(63, BuildConfig.VERSION_CODE)
-        assertEquals("63.9.9.5", BuildConfig.VERSION_NAME)
+        // Release metadata & v64.10.3 invariants
+        assertEquals(64, BuildConfig.VERSION_CODE)
+        assertEquals("64.10.3", BuildConfig.VERSION_NAME)
         assertEquals("com.aistudio.radarhud.v8k2m", BuildConfig.APPLICATION_ID)
 
         // Default AI model overrides

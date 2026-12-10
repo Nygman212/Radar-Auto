@@ -6,6 +6,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
+import android.location.Location
+import android.os.Build
 import android.view.Display
 import android.view.Surface
 import com.example.state.ActiveTelemetryGauge
@@ -41,6 +43,145 @@ import kotlin.math.sqrt
  *    validated GPS (and optional detector altitude), and falls back cleanly to GPS-only when
  *    barometric hardware is absent.
  */
+/**
+ * Zero-dependency Mean Sea Level (MSL) orthometric altitude converter:
+ * 1. On Android 14+ (API 34+), uses `Location.mslAltitudeMeters` directly when `hasMslAltitude()` is true.
+ * 2. Otherwise applies a compact bilinear-interpolated EGM96 geoid-undulation `N(lat, lng)` table
+ *    (`msl = wgs84Ellipsoidal - N`, refined across North America and coarse globally) with graceful
+ *    degradation so both standalone driving and V1 Gen2 / Uniden R8 agree closely on MSL elevation.
+ */
+object MslAltitudeConverter {
+
+    // Refined 5-degree CONUS / Southern Canada / Northern Mexico EGM96 geoid undulation N (meters)
+    // Rows: lat 25..50 N (step 5° -> 6 rows); Cols: lng -125..-65 (step 5° -> 13 cols)
+    private const val CONUS_MIN_LAT = 25.0
+    private const val CONUS_MAX_LAT = 50.0
+    private const val CONUS_MIN_LNG = -125.0
+    private const val CONUS_MAX_LNG = -65.0
+    private const val CONUS_STEP = 5.0
+    private val CONUS_GEOID_N_METERS: Array<DoubleArray> = arrayOf(
+        // lat = 25°N (lng -125 -> -65)
+        doubleArrayOf(-38.0, -37.0, -35.0, -32.0, -29.0, -26.0, -25.0, -24.0, -25.0, -27.0, -31.0, -37.0, -45.0),
+        // lat = 30°N
+        doubleArrayOf(-38.0, -36.0, -33.0, -29.0, -26.0, -25.0, -26.0, -27.0, -28.0, -30.0, -33.0, -38.0, -43.0),
+        // lat = 35°N
+        doubleArrayOf(-36.0, -34.0, -30.0, -26.0, -22.0, -22.0, -26.0, -29.0, -31.0, -32.0, -34.0, -37.0, -39.0),
+        // lat = 40°N (NY/NJ/CT around -75..-70 -> ~ -32m to -30m; Rockies around -105 -> ~ -18m)
+        doubleArrayOf(-30.0, -26.0, -22.0, -18.0, -17.0, -22.0, -28.0, -32.0, -34.0, -34.0, -32.0, -31.0, -30.0),
+        // lat = 45°N
+        doubleArrayOf(-24.0, -20.0, -16.0, -14.0, -16.0, -22.0, -29.0, -34.0, -36.0, -35.0, -30.0, -26.0, -22.0),
+        // lat = 50°N
+        doubleArrayOf(-18.0, -15.0, -13.0, -14.0, -19.0, -26.0, -33.0, -39.0, -42.0, -40.0, -32.0, -24.0, -16.0)
+    )
+
+    // Coarse global 30-degree EGM96 geoid undulation N (meters) fallback outside CONUS
+    // Rows: lat -90..90 (step 30° -> 7 rows); Cols: lng -180..180 (step 30° -> 13 cols)
+    private val GLOBAL_GEOID_N_METERS: Array<DoubleArray> = arrayOf(
+        // -90°
+        doubleArrayOf(-30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0, -30.0),
+        // -60°
+        doubleArrayOf(-35.0, -30.0, -15.0, 5.0, 15.0, 5.0, -5.0, 10.0, 15.0, -10.0, -30.0, -40.0, -35.0),
+        // -30°
+        doubleArrayOf(5.0, -5.0, -10.0, 10.0, 15.0, -15.0, -5.0, 25.0, 10.0, -25.0, -10.0, 30.0, 5.0),
+        // 0°
+        doubleArrayOf(20.0, 5.0, -15.0, 15.0, -5.0, -25.0, 15.0, 5.0, -45.0, -85.0, 30.0, 65.0, 20.0),
+        // 30°
+        doubleArrayOf(10.0, -15.0, -32.0, -28.0, -38.0, 5.0, 35.0, 25.0, -30.0, -45.0, -5.0, 25.0, 10.0),
+        // 60°
+        doubleArrayOf(15.0, 10.0, -15.0, -45.0, -15.0, 45.0, 40.0, 15.0, -5.0, -25.0, -10.0, 15.0, 15.0),
+        // 90°
+        doubleArrayOf(15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0)
+    )
+
+    fun estimateGeoidUndulationMeters(latitudeDeg: Double, longitudeDeg: Double): Double {
+        if (!latitudeDeg.isFinite() || !longitudeDeg.isFinite()) return 0.0
+        val lat = latitudeDeg.coerceIn(-90.0, 90.0)
+        var lng = longitudeDeg
+        while (lng > 180.0) lng -= 360.0
+        while (lng < -180.0) lng += 360.0
+
+        if (lat in CONUS_MIN_LAT..CONUS_MAX_LAT && lng in CONUS_MIN_LNG..CONUS_MAX_LNG) {
+            return bilinearSample(
+                grid = CONUS_GEOID_N_METERS,
+                lat = lat,
+                lng = lng,
+                minLat = CONUS_MIN_LAT,
+                minLng = CONUS_MIN_LNG,
+                stepDeg = CONUS_STEP
+            )
+        }
+        return bilinearSample(
+            grid = GLOBAL_GEOID_N_METERS,
+            lat = lat,
+            lng = lng,
+            minLat = -90.0,
+            minLng = -180.0,
+            stepDeg = 30.0
+        )
+    }
+
+    private fun bilinearSample(
+        grid: Array<DoubleArray>,
+        lat: Double,
+        lng: Double,
+        minLat: Double,
+        minLng: Double,
+        stepDeg: Double
+    ): Double {
+        val maxRow = grid.lastIndex
+        val maxCol = grid[0].lastIndex
+        val rPos = ((lat - minLat) / stepDeg).coerceIn(0.0, maxRow.toDouble())
+        val cPos = ((lng - minLng) / stepDeg).coerceIn(0.0, maxCol.toDouble())
+        val r0 = rPos.toInt().coerceIn(0, maxRow)
+        val c0 = cPos.toInt().coerceIn(0, maxCol)
+        val r1 = (r0 + 1).coerceAtMost(maxRow)
+        val c1 = (c0 + 1).coerceAtMost(maxCol)
+        val dr = rPos - r0
+        val dc = cPos - c0
+        val v00 = grid[r0][c0]
+        val v01 = grid[r0][c1]
+        val v10 = grid[r1][c0]
+        val v11 = grid[r1][c1]
+        val top = v00 + (v01 - v00) * dc
+        val bottom = v10 + (v11 - v10) * dc
+        return top + (bottom - top) * dr
+    }
+
+    fun wgs84ToMslMeters(
+        wgs84AltitudeMeters: Double,
+        latitudeDeg: Double,
+        longitudeDeg: Double
+    ): Double {
+        if (!wgs84AltitudeMeters.isFinite()) return wgs84AltitudeMeters
+        val undulationN = estimateGeoidUndulationMeters(latitudeDeg, longitudeDeg)
+        return wgs84AltitudeMeters - undulationN
+    }
+
+    /**
+     * Extracts Mean Sea Level (MSL) orthometric altitude in meters from an Android [Location]:
+     * - API 34+: prefers `location.mslAltitudeMeters` when `location.hasMslAltitude()` is true.
+     * - Earlier APIs / missing MSL field: converts WGS84 ellipsoidal `location.altitude` via
+     *   [wgs84ToMslMeters].
+     */
+    fun toMslAltitudeMeters(location: Location): Double? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val nativeMsl = runCatching {
+                if (location.hasMslAltitude()) location.mslAltitudeMeters else null
+            }.getOrNull()
+            if (nativeMsl != null && nativeMsl.isFinite() && nativeMsl in -500.0..9_500.0) {
+                return nativeMsl
+            }
+        }
+        if (!location.hasAltitude() || !location.altitude.isFinite()) return null
+        val msl = wgs84ToMslMeters(
+            wgs84AltitudeMeters = location.altitude,
+            latitudeDeg = location.latitude,
+            longitudeDeg = location.longitude
+        )
+        return msl.takeIf { it.isFinite() && it in -500.0..9_500.0 }
+    }
+}
+
 class TelemetryGaugeTracker(
     private val onStateChanged: ((TelemetryGaugeState) -> Unit)? = null,
     private val onDownsampledSample: ((TelemetryLogSample) -> Unit)? = null
@@ -622,8 +763,30 @@ class TelemetryGaugeTracker(
     }
 
     /**
-     * Ingests a raw GPS fix with horizontal accuracy gating (`< 15m` cold-start gate) and
-     * single-sample outlier spike rejection before fusing with barometric pressure deltas.
+     * Convenience entry point that converts raw WGS84 ellipsoidal [Location.altitude] into Mean Sea
+     * Level (MSL) orthometric altitude (via API 34+ `mslAltitudeMeters` or local geoid undulation)
+     * before feeding the barometer + GPS complementary filter.
+     */
+    @Synchronized
+    fun onGpsLocationFix(
+        location: Location,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryGaugeState {
+        val mslMeters = MslAltitudeConverter.toMslAltitudeMeters(location)
+        return onGpsAltitudeFix(
+            hasAltitude = mslMeters != null,
+            altitudeMeters = mslMeters ?: Double.NaN,
+            hasAccuracy = location.hasAccuracy(),
+            accuracyMeters = if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE,
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Ingests a Mean Sea Level (MSL) GPS altitude fix with horizontal accuracy gating (`< 15m`
+     * cold-start gate) and single-sample outlier spike rejection before fusing with barometric
+     * pressure deltas. Runs even when [TelemetrySlotMode.NONE] is selected so the fused MSL
+     * altitude remains the single canonical altitude source for both Free-Drive HUD and gauge.
      */
     @Synchronized
     fun onGpsAltitudeFix(
@@ -633,7 +796,6 @@ class TelemetryGaugeTracker(
         accuracyMeters: Float,
         nowMs: Long = System.currentTimeMillis()
     ): TelemetryGaugeState {
-        if (!state.slotMode.isEnabled) return state
         if (!hasAltitude || !altitudeMeters.isFinite() || altitudeMeters !in -500.0..9_500.0) {
             return state
         }
@@ -690,7 +852,7 @@ class TelemetryGaugeTracker(
     )
 
     /**
-     * Optional detector altitude hook (e.g., Uniden R8 GPS/POI channel when altitude is exposed).
+     * Optional detector MSL altitude hook (e.g., Uniden R8 GPS/POI channel when altitude is exposed).
      * Participates in the same spike gate and slow complementary-filter re-anchor.
      */
     @Synchronized
@@ -698,7 +860,6 @@ class TelemetryGaugeTracker(
         altitudeMeters: Double,
         nowMs: Long = System.currentTimeMillis()
     ): TelemetryGaugeState {
-        if (!state.slotMode.isEnabled) return state
         if (!altitudeMeters.isFinite() || altitudeMeters !in -500.0..9_500.0) return state
         if (!isAltitudeLocked) {
             // Detector altitude can also establish initial lock only if plausible (above -150m)

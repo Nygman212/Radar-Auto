@@ -608,13 +608,16 @@ internal fun RouteOverviewMapCanvas(
             location = avatarPoint,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
         )
-        val scaledPhoneAvatarDp = (
-            MachEVehicleDrawable.PHONE_MAP_SIZE_DP *
-                (activeMapIconScale / com.example.state.VehicleProfile.MAP_ICON_SCALE_LARGE)
-            ).coerceIn(44f, 140f)
-        val scaledPhoneAvatarPx = (scaledPhoneAvatarDp * context.resources.displayMetrics.density)
-            .roundToInt()
-            .coerceAtLeast(36)
+        val phoneBaseAvatarDp =
+            MachEVehicleDrawable.PHONE_MAP_SIZE_DP / com.example.state.VehicleProfile.MAP_ICON_SCALE_LARGE
+        val phoneDensity = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val scaledPhoneAvatarPx = com.example.auto.CarMapOverlayRenderer.resolveVehicleAvatarTargetSizePx(
+            baseSizeDp = phoneBaseAvatarDp,
+            density = phoneDensity,
+            mapIconScale = activeMapIconScale,
+            minDp = 44f,
+            maxDp = 140f
+        )
         val customThemeDrawable = com.example.theme.ThemeVehicleOverlayCompositor.resolveDrawable(
             context = context,
             runtimeTheme = runtimeTheme,
@@ -646,9 +649,9 @@ internal fun RouteOverviewMapCanvas(
         } else {
             null
         }
-        val avatarIcon = customThemeDrawable ?: pitWallDrawable ?: MachEVehicleDrawable.create(
+        val avatarIcon = customThemeDrawable ?: pitWallDrawable ?: MachEVehicleDrawable.createWithPixelSize(
             context = context,
-            sizeDp = scaledPhoneAvatarDp,
+            sizePx = scaledPhoneAvatarPx,
             headlightsOn = vehicleHeadlightsOn,
             model = avatarAppearance.model,
             paintColor = avatarAppearance.effectivePaintColor,
@@ -657,6 +660,7 @@ internal fun RouteOverviewMapCanvas(
             appearance = avatarAppearance,
             convertibleTopDown = convertibleTopDown,
             mysteryAnimationFrame = liveMysteryFrame,
+            normalizePadding = false,
             banditRenderState = liveBanditRenderState,
             reactiveEffects = liveReactiveEffects
         )

@@ -1,9 +1,13 @@
 package com.example.uniden
 
 import android.content.ClipData
+import android.content.ClipboardManager as AndroidClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import android.widget.Toast
+import androidx.compose.ui.platform.ClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -644,6 +648,26 @@ object BlePacketLogger {
         }
     }
 
+    const val DEFAULT_CLIPBOARD_MAX_UTF8_BYTES: Int = 240_000
+    const val CLIPBOARD_TRUNCATION_NOTICE: String =
+        "# Truncated to latest ~240 KB for clipboard safety — use Export Log for full file"
+
+    /**
+     * Builds a Binder-safe clipboard representation of the rolling BLE hex log capped to
+     * [maxUtf8Bytes] (default `240 KB`, safely under Android's 1 MB Binder IPC parcel limit
+     * even after UTF-16 expansion), retaining the newest lines and prepending a truncation
+     * notice when trimmed.
+     */
+    fun buildClipboardSafeLogText(
+        maxUtf8Bytes: Int = DEFAULT_CLIPBOARD_MAX_UTF8_BYTES,
+        context: Context? = null
+    ): String {
+        return BinderSafeClipboard.truncateTailForClipboard(
+            rawText = exportTextReport(context),
+            maxUtf8Bytes = maxUtf8Bytes
+        ).text
+    }
+
     fun shareExportLog(
         context: Context,
         nowMs: Long = System.currentTimeMillis()
@@ -652,5 +676,151 @@ object BlePacketLogger {
         val shareIntent = buildShareLogIntent(context = context, file = file)
         context.startActivity(shareIntent)
         return file
+    }
+}
+
+data class TruncatedClipboardPayload(
+    val text: String,
+    val wasTruncated: Boolean,
+    val originalUtf8Bytes: Int,
+    val copiedUtf8Bytes: Int
+)
+
+data class ClipboardCopyResult(
+    val copied: Boolean,
+    val wasTruncated: Boolean,
+    val originalUtf8Bytes: Int,
+    val copiedUtf8Bytes: Int,
+    val errorMessage: String? = null
+)
+
+/**
+ * Guards Android clipboard writes against `TransactionTooLargeException` by trimming oversized
+ * diagnostic payloads to the newest lines within [BlePacketLogger.DEFAULT_CLIPBOARD_MAX_UTF8_BYTES]
+ * (`240 KB` UTF-8) and wrapping IPC calls inside `runCatching` with user-facing Toast feedback.
+ */
+object BinderSafeClipboard {
+    private const val TAG = "BinderSafeClipboard"
+
+    fun truncateTailForClipboard(
+        rawText: String,
+        maxUtf8Bytes: Int = BlePacketLogger.DEFAULT_CLIPBOARD_MAX_UTF8_BYTES
+    ): TruncatedClipboardPayload {
+        val budget = maxUtf8Bytes.coerceAtLeast(1_024)
+        val rawBytes = rawText.toByteArray(Charsets.UTF_8)
+        if (rawBytes.size <= budget) {
+            return TruncatedClipboardPayload(
+                text = rawText,
+                wasTruncated = false,
+                originalUtf8Bytes = rawBytes.size,
+                copiedUtf8Bytes = rawBytes.size
+            )
+        }
+
+        val noticePrefix = "${BlePacketLogger.CLIPBOARD_TRUNCATION_NOTICE}\n"
+        val noticeBytes = noticePrefix.toByteArray(Charsets.UTF_8).size
+        val bodyBudget = (budget - noticeBytes).coerceAtLeast(256)
+
+        val lines = rawText.split('\n')
+        val keptNewestFirst = ArrayList<String>()
+        var usedBytes = 0
+        for (idx in lines.lastIndex downTo 0) {
+            val line = lines[idx]
+            val lineBytes = line.toByteArray(Charsets.UTF_8).size
+            val separatorBytes = if (keptNewestFirst.isEmpty()) 0 else 1
+            if (usedBytes + lineBytes + separatorBytes > bodyBudget) {
+                if (keptNewestFirst.isEmpty()) {
+                    keptNewestFirst.add(sliceTailUtf8(line, bodyBudget))
+                }
+                break
+            }
+            keptNewestFirst.add(line)
+            usedBytes += lineBytes + separatorBytes
+        }
+        keptNewestFirst.reverse()
+        val finalText = noticePrefix + keptNewestFirst.joinToString("\n")
+        return TruncatedClipboardPayload(
+            text = finalText,
+            wasTruncated = true,
+            originalUtf8Bytes = rawBytes.size,
+            copiedUtf8Bytes = finalText.toByteArray(Charsets.UTF_8).size
+        )
+    }
+
+    private fun sliceTailUtf8(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || text.isEmpty()) return ""
+        var bytes = 0
+        var startIdx = text.length
+        while (startIdx > 0) {
+            val cp = Character.codePointBefore(text, startIdx)
+            val charCount = Character.charCount(cp)
+            val cpBytes = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (bytes + cpBytes > maxBytes) break
+            bytes += cpBytes
+            startIdx -= charCount
+        }
+        return text.substring(startIdx)
+    }
+
+    fun copyTextSafely(
+        context: Context,
+        rawText: String,
+        clipboard: ClipboardManager? = null,
+        label: String = "RadarHUD Log",
+        maxUtf8Bytes: Int = BlePacketLogger.DEFAULT_CLIPBOARD_MAX_UTF8_BYTES
+    ): ClipboardCopyResult {
+        val payload = truncateTailForClipboard(rawText = rawText, maxUtf8Bytes = maxUtf8Bytes)
+        val effectiveTruncated = payload.wasTruncated ||
+            payload.text.startsWith(BlePacketLogger.CLIPBOARD_TRUNCATION_NOTICE)
+        val result = runCatching {
+            if (clipboard != null) {
+                clipboard.setText(AnnotatedString(payload.text))
+            } else {
+                val mgr = context.getSystemService(Context.CLIPBOARD_SERVICE) as? AndroidClipboardManager
+                    ?: error("ClipboardManager unavailable")
+                mgr.setPrimaryClip(ClipData.newPlainText(label, payload.text))
+            }
+        }
+        return result.fold(
+            onSuccess = {
+                if (effectiveTruncated) {
+                    runCatching {
+                        Toast.makeText(
+                            context,
+                            "Copied latest ~240 KB — use Export Log for full file",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                ClipboardCopyResult(
+                    copied = true,
+                    wasTruncated = effectiveTruncated,
+                    originalUtf8Bytes = payload.originalUtf8Bytes,
+                    copiedUtf8Bytes = payload.copiedUtf8Bytes
+                )
+            },
+            onFailure = { err ->
+                Log.w(TAG, "Binder-safe clipboard copy failed: ${err.message}")
+                runCatching {
+                    Toast.makeText(
+                        context,
+                        "Clipboard copy failed — use Export Log for full file",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                ClipboardCopyResult(
+                    copied = false,
+                    wasTruncated = effectiveTruncated,
+                    originalUtf8Bytes = payload.originalUtf8Bytes,
+                    copiedUtf8Bytes = payload.copiedUtf8Bytes,
+                    errorMessage = err.localizedMessage ?: err.javaClass.simpleName
+                )
+            }
+        )
     }
 }

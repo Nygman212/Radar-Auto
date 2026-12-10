@@ -115,10 +115,15 @@ object MapThemeResolver {
                         requiresTomTomKey = true
                     )
                 }
+                val keylessFallback = if (viewTheme == MapViewTheme.SATELLITE) {
+                    esriWorldImageryFallbackTileSource()
+                } else {
+                    osmFallbackTileSource()
+                }
                 return TileStackSpec(
-                    baseTileSource = osmFallbackTileSource(),
+                    baseTileSource = keylessFallback,
                     overlayTileSource = null,
-                    invertBaseColors = isDark,
+                    invertBaseColors = isDark && viewTheme != MapViewTheme.SATELLITE,
                     requiresTomTomKey = true
                 )
             }
@@ -314,6 +319,58 @@ object MapThemeResolver {
                 return "${baseUrl}$zoom/$x/$y.png"
             }
         }
+    }
+
+    /**
+     * Keyless Esri World Imagery raster fallback for uncached Satellite/Hybrid tiles when TomTom
+     * returns HTTP 401/403 or is in unauthorized cooldown. Uses its own distinct source name so
+     * existing cached TomTom satellite tiles remain untouched.
+     */
+    fun esriWorldImageryFallbackTileSource(): OnlineTileSourceBase {
+        return object : OnlineTileSourceBase(
+            "EsriWorldImageryFallback",
+            1,
+            19,
+            256,
+            ".jpg",
+            arrayOf(MapsConfig.ESRI_WORLD_IMAGERY_TILE_BASE_URL),
+            "© Esri"
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val zoom = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "${baseUrl}$zoom/$y/$x"
+            }
+        }
+    }
+
+    /**
+     * Maps a primary TomTom tile source name to its keyless cache-miss fallback tile source:
+     * - Satellite (`TomTomSatelliteMain`) -> Esri World Imagery (`EsriWorldImageryFallback`)
+     * - Day / Night (`TomTomBasicMain`, `TomTomBasicNight`) -> Standard OSM (`OsmStandardFallback`)
+     * - Hybrid label overlays or non-TomTom sources -> `null` (never paint opaque OSM over satellite).
+     */
+    fun resolveKeylessFallbackTileSource(primarySourceName: String?): OnlineTileSourceBase? {
+        val name = primarySourceName?.trim().orEmpty()
+        if (name.isEmpty()) return null
+        return when {
+            name.equals("TomTomSatelliteMain", ignoreCase = true) ||
+                (name.startsWith("TomTom", ignoreCase = true) && name.contains("Satellite", ignoreCase = true)) ->
+                esriWorldImageryFallbackTileSource()
+            name.equals("TomTomBasicMain", ignoreCase = true) ||
+                name.equals("TomTomBasicNight", ignoreCase = true) ->
+                osmFallbackTileSource()
+            else -> null
+        }
+    }
+
+    /**
+     * Returns the keyless fallback URL for an uncached TomTom tile miss (HTTP 401/403 or cooldown),
+     * or `null` if the source does not have a keyless raster fallback.
+     */
+    fun resolveFallbackTileUrl(primarySourceName: String?, pMapTileIndex: Long): String? {
+        return resolveKeylessFallbackTileSource(primarySourceName)?.getTileURLString(pMapTileIndex)
     }
 
     /**

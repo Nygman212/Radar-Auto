@@ -305,7 +305,8 @@ data class AutoViewportMetrics(
         private const val ACTION_STRIP_CLEARANCE_DP = 68f
         const val PLAY_COMPLIANT_ACTION_STRIP_HEIGHT_DP: Float = 76f
         const val PLAY_COMPLIANT_TRAVEL_ESTIMATE_HEIGHT_DP: Float = 68f
-        const val PLAY_COMPLIANT_TRAVEL_ESTIMATE_GAP_DP: Float = 11f
+        const val PLAY_COMPLIANT_TRAVEL_ESTIMATE_GAP_DP: Float = 16f
+        const val MIN_BOTTOM_CLUSTER_FLOAT_DP: Float = 16f
         const val PLAY_COMPLIANT_FLUSH_RIGHT_MARGIN_DP: Float = 14f
         const val PLAY_COMPLIANT_VISIBLE_RAIL_THRESHOLD_DP: Float = 16f
         const val PLAY_COMPLIANT_VISIBLE_RAIL_GAP_DP: Float = 10f
@@ -326,8 +327,47 @@ data class AutoViewportMetrics(
         const val UNIFORM_RIGHT_CARD_MAX_WIDTH_DP: Float = 224f
         const val COMPACT_UNIFORM_RIGHT_CARD_MAX_WIDTH_DP: Float = 204f
         private const val STANDARD_BOTTOM_FLOAT_DP = 18f
-        private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 10f
+        private const val COMPACT_VERTICAL_BOTTOM_FLOAT_DP = 16f
         private const val PORTRAIT_CORNER_SAFE_INSET_DP = 18f
+
+        /**
+         * Enforces the hard minimum bottom clearance floor for the bottom-left `REPORT` / `RISK` /
+         * `+N min` cluster across both Custom HUD and Native Android Auto (`NavigationTemplate`) layouts:
+         * anchors strictly above `min(visibleArea.bottom, stableArea.bottom)` with
+         * `bottomMargin = max(bottomSafeInset, nativeTravelEstimateHeightIfPresent) + 16.dp`.
+         */
+        fun computeBottomLeftClusterTotalMarginPx(
+            surfaceHeightPx: Int,
+            visibleAreaBottomPx: Int,
+            stableAreaBottomPx: Int,
+            density: Float,
+            hasNativeTravelEstimate: Boolean
+        ): Int {
+            val safeDensity = density.coerceAtLeast(1f)
+            val minFloatPx = (MIN_BOTTOM_CLUSTER_FLOAT_DP * safeDensity).roundToInt()
+            val effVisibleBottom = if (surfaceHeightPx > 0 && visibleAreaBottomPx in 1..surfaceHeightPx) {
+                visibleAreaBottomPx
+            } else {
+                surfaceHeightPx
+            }
+            val effStableBottom = if (surfaceHeightPx > 0 && stableAreaBottomPx in 1..surfaceHeightPx) {
+                stableAreaBottomPx
+            } else {
+                surfaceHeightPx
+            }
+            val minSafeBottomY = minOf(effVisibleBottom, effStableBottom)
+            val bottomSafeInsetPx = if (surfaceHeightPx > 0 && minSafeBottomY in 1..surfaceHeightPx) {
+                (surfaceHeightPx - minSafeBottomY).coerceAtLeast(0)
+            } else {
+                0
+            }
+            val nativeTravelEstimateHeightPx = if (hasNativeTravelEstimate) {
+                (PLAY_COMPLIANT_TRAVEL_ESTIMATE_HEIGHT_DP * safeDensity).roundToInt()
+            } else {
+                0
+            }
+            return maxOf(bottomSafeInsetPx, nativeTravelEstimateHeightPx) + minFloatPx
+        }
 
         fun compute(
             surfaceWidthPx: Int,

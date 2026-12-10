@@ -397,13 +397,15 @@ class DetectorStatusPillView @JvmOverloads constructor(
             isManualScanFeedbackActive: Boolean = false
         ): String {
             val preferred = detectorShortName.trim()
+            val activeCapShortName = com.example.state.RadarAppState.activeDetectorCapabilities.value.shortName.trim()
+            val fallbackShortName = activeCapShortName.ifEmpty { TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME }
             val candidate = when {
                 preferred.isNotEmpty() -> preferred
                 unidenState is UnidenConnectionState.Connected && unidenState.deviceName.isNotBlank() ->
                     unidenState.deviceName
                 isManualScanFeedbackActive || unidenState is UnidenConnectionState.Scanning ->
-                    TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME
-                else -> TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME
+                    fallbackShortName
+                else -> fallbackShortName
             }
             return normalizeDetectorShortName(candidate)
         }
@@ -429,7 +431,7 @@ class DetectorStatusPillView @JvmOverloads constructor(
     init {
         maxLines = 1
         setSingleLine(true)
-        ellipsize = TextUtils.TruncateAt.END
+        ellipsize = null
         includeFontPadding = false
         gravity = Gravity.CENTER
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -442,7 +444,7 @@ class DetectorStatusPillView @JvmOverloads constructor(
         background = pillBackground
         updateStatus(
             unidenState = UnidenConnectionState.Disconnected,
-            detectorShortName = TopRightAlertHudView.DEFAULT_DETECTOR_SHORT_NAME,
+            capabilities = com.example.state.RadarAppState.activeDetectorCapabilities.value,
             isManualScanFeedbackActive = false
         )
     }

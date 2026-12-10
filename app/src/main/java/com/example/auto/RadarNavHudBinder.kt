@@ -283,26 +283,29 @@ internal class RadarNavHudBinder(
             density: Float,
             playCompliantModeEnabled: Boolean = false
         ): Int {
-            val stableInset = if (surfaceHeight > 0 && stableAreaBottom in 1 until surfaceHeight) {
-                surfaceHeight - stableAreaBottom
-            } else {
-                0
+            val safeDensity = density.coerceAtLeast(1f)
+            if (!playCompliantModeEnabled) {
+                return AutoViewportMetrics.computeBottomLeftClusterTotalMarginPx(
+                    surfaceHeightPx = surfaceHeight,
+                    visibleAreaBottomPx = visibleAreaBottom,
+                    stableAreaBottomPx = stableAreaBottom,
+                    density = safeDensity,
+                    hasNativeTravelEstimate = false
+                )
             }
             val visibleInset = if (surfaceHeight > 0 && visibleAreaBottom in 1 until surfaceHeight) {
                 surfaceHeight - visibleAreaBottom
             } else {
                 0
             }
-            val systemBottomInset = if (playCompliantModeEnabled) {
-                // Step 9.9.5b-2: In Play-Compliant mode, visibleArea.bottom / stableArea.bottom includes
-                // the bottom-left native Travel Estimate card (68dp), which is cleared per-corner on
-                // bottomLeftContainer. The bottom-right corner only clears a full-width system bar (<= 32dp).
-                val maxSystemBarPx = kotlin.math.round(32f * density).toInt()
-                if (visibleInset in 1..maxSystemBarPx) visibleInset else 0
-            } else {
-                maxOf(stableInset, visibleInset)
-            }
-            val floatMarginPx = kotlin.math.round(RadarNavScreen.BOTTOM_FLOAT_MARGIN_DP * density).toInt()
+            // Step 9.9.5b-2 & Step 10.2b-2: In Play-Compliant mode, visibleArea.bottom / stableArea.bottom
+            // may include the bottom-left native Travel Estimate card (68dp), which is cleared per-corner
+            // on bottomLeftContainer. The shared row clears full-width system bars (<= 32dp) + 16dp float.
+            val maxSystemBarPx = kotlin.math.round(32f * safeDensity).toInt()
+            val systemBottomInset = if (visibleInset in 1..maxSystemBarPx) visibleInset else 0
+            val floatMarginPx = kotlin.math.round(
+                maxOf(RadarNavScreen.BOTTOM_FLOAT_MARGIN_DP, AutoViewportMetrics.MIN_BOTTOM_CLUSTER_FLOAT_DP) * safeDensity
+            ).toInt()
             return systemBottomInset + floatMarginPx
         }
 
@@ -1283,11 +1286,39 @@ internal class RadarNavHudBinder(
         return screen.hotspotCountdownAlertView?.visibility == View.VISIBLE
     }
 
+    internal fun ensureBottomHudLayoutSyncedForHitTest() {
+        val layer = screen.persistentHudLayer ?: return
+        val row = screen.bottomHudBarRow ?: return
+        val layerW = layer.width
+        val layerH = layer.height
+        if (layerW <= 0 || layerH <= 0) return
+        val bottomLeft = screen.bottomLeftContainer
+        if (!row.isLayoutRequested &&
+            row.height > 0 &&
+            (bottomLeft == null || (!bottomLeft.isLayoutRequested && bottomLeft.height > 0))
+        ) {
+            return
+        }
+        val rowLp = row.layoutParams as? FrameLayout.LayoutParams ?: return
+        val availW = (layerW - rowLp.leftMargin - rowLp.rightMargin).coerceAtLeast(0)
+        val availH = (layerH - rowLp.topMargin - rowLp.bottomMargin).coerceAtLeast(0)
+        row.measure(
+            View.MeasureSpec.makeMeasureSpec(availW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(availH, View.MeasureSpec.AT_MOST)
+        )
+        val measuredH = row.measuredHeight
+        val left = rowLp.leftMargin
+        val bottom = (layerH - rowLp.bottomMargin).coerceAtLeast(measuredH)
+        val top = (bottom - measuredH).coerceAtLeast(0)
+        row.layout(left, top, left + availW, bottom)
+    }
+
     internal fun syncHudSafeZones() {
         val map = screen.osmMapView ?: return
         val mapW = map.width
         val mapH = map.height
         if (mapW <= 0 || mapH <= 0) return
+        ensureBottomHudLayoutSyncedForHitTest()
 
         val mapLoc = IntArray(2)
         map.getLocationInWindow(mapLoc)
@@ -1643,7 +1674,7 @@ internal class RadarNavHudBinder(
                 updateHudOverlay()
                 CarToast.makeText(
                     screen.carContext,
-                    "Scanning for ${DetectorStatusPillView.normalizeDetectorShortName(screen.detectorShortName)}...",
+                    "Scanning for ${DetectorStatusPillView.normalizeDetectorShortName(screen.activeDetectorCapabilities.shortName.ifBlank { screen.detectorShortName })}...",
                     CarToast.LENGTH_SHORT
                 ).show()
             }
@@ -2163,43 +2194,27 @@ internal class RadarNavHudBinder(
         val lp = bottomLeft.layoutParams as? LinearLayout.LayoutParams ?: return
         val metrics = screen.viewportMetrics
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
-        val desiredBottomMarginPx = if (playCompliantModeEnabled && isActiveNavigation) {
-            val stableBottomInset = if (metrics.surfaceHeightPx > 0 && metrics.stableRect.bottom in 1 until metrics.surfaceHeightPx) {
-                metrics.surfaceHeightPx - metrics.stableRect.bottom
-            } else {
-                0
-            }
-            val visibleBottomInset = if (metrics.surfaceHeightPx > 0 && metrics.visibleRect.bottom in 1 until metrics.surfaceHeightPx) {
-                metrics.surfaceHeightPx - metrics.visibleRect.bottom
-            } else {
-                0
-            }
-            val rowBottomMarginPx = computeBottomSafeMarginPx(
+        val rowBottomMarginPx = (screen.bottomHudBarRow?.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin
+            ?: computeBottomSafeMarginPx(
                 surfaceHeight = metrics.surfaceHeightPx,
                 stableAreaBottom = metrics.stableRect.bottom,
                 visibleAreaBottom = metrics.visibleRect.bottom,
                 density = density,
-                playCompliantModeEnabled = true
+                playCompliantModeEnabled = playCompliantModeEnabled
             )
-            val nativeEtaCardHeightPx = (TrafficStatusBoxView.PLAY_COMPLIANT_NATIVE_ETA_CLEARANCE_DP * density).roundToInt()
-            val reportedInset = maxOf(stableBottomInset, visibleBottomInset)
-            val maxReasonableEtaHeightPx = (116f * density).roundToInt()
-            val nativeEtaTopFromBottomPx = if (reportedInset in nativeEtaCardHeightPx..maxReasonableEtaHeightPx) {
-                reportedInset
-            } else {
-                nativeEtaCardHeightPx
-            }
-            // Step 9.9.5b-2: Stack REPORT + RISK directly above Android Auto's native bottom-left
-            // Travel Estimate card with an 11dp (10–12dp) vertical gap and zero double-offset.
-            val gapPx = (AutoViewportMetrics.PLAY_COMPLIANT_TRAVEL_ESTIMATE_GAP_DP * density).roundToInt()
-            (nativeEtaTopFromBottomPx + gapPx - rowBottomMarginPx).coerceAtLeast(0)
-        } else {
-            0
-        }
+        val requiredTotalBottomLeftMarginPx = AutoViewportMetrics.computeBottomLeftClusterTotalMarginPx(
+            surfaceHeightPx = metrics.surfaceHeightPx,
+            visibleAreaBottomPx = metrics.visibleRect.bottom,
+            stableAreaBottomPx = metrics.stableRect.bottom,
+            density = density,
+            hasNativeTravelEstimate = playCompliantModeEnabled && isActiveNavigation
+        )
+        val desiredBottomMarginPx = (requiredTotalBottomLeftMarginPx - rowBottomMarginPx).coerceAtLeast(0)
         if (lp.bottomMargin != desiredBottomMarginPx) {
             lp.bottomMargin = desiredBottomMarginPx
             bottomLeft.layoutParams = lp
             bottomLeft.requestLayout()
+            ensureBottomHudLayoutSyncedForHitTest()
             screen.osmMapView?.post { syncHudSafeZones() }
         }
     }
@@ -2241,14 +2256,15 @@ internal class RadarNavHudBinder(
         val activeDest = RadarAppState.activeDestination.value
         val step = screen.navStepPreview
         if (activeDest != null && step != null && TurnManeuverHudView.shouldShowForActiveRoute(step)) {
+            val rawCurrentRoad = screen.currentRoadName?.takeIf { it.isNotBlank() }
+                ?: screen.freeDriveLocationInfo.streetName?.takeIf { it.isNotBlank() }
+                ?: step.roadName
             return ActiveNavigationState.fromPreviewAndPlan(
                 destination = activeDest,
                 plan = RadarAppState.activeRoutePlan.value,
                 stepIndex = RadarAppState.activeRouteStepIndex.value,
                 preview = step,
-                currentRoad = screen.currentRoadName
-                    ?.let { AddressDisplayFormatter.normalizeTriStateRoadName(it).ifBlank { it } }
-                    ?: AddressDisplayFormatter.normalizeTriStateRoadName(step.roadName).ifBlank { step.roadName }
+                currentRoad = AddressDisplayFormatter.normalizeTriStateRoadName(rawCurrentRoad).ifBlank { rawCurrentRoad }
             )
         }
         return stateFromFlow
@@ -2300,10 +2316,11 @@ internal class RadarNavHudBinder(
         }
         val baroAltMeters = activeGaugeState.currentAltitudeMeters?.takeIf { it.isFinite() }
         val baroLocked = activeGaugeState.isAltitudeLocked && baroAltMeters != null
+        val mslLocationAltMeters = loc?.let { com.example.service.MslAltitudeConverter.toMslAltitudeMeters(it) }
         val altitudeMeters = TurnSubPillBinder.resolveUnifiedFreeDriveAltitudeMeters(
             barometerFilteredAltitudeMeters = baroAltMeters,
             isBarometerAltitudeLocked = baroLocked,
-            rawLocationAltitudeMeters = loc?.takeIf { it.hasAltitude() }?.altitude,
+            rawLocationAltitudeMeters = mslLocationAltMeters,
             freeDriveLocationAltitudeFeet = screen.freeDriveLocationInfo.altitudeFeet,
             gpsAccuracyMeters = rawAccuracy
         )
