@@ -7,6 +7,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.location.Location
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -350,12 +352,84 @@ internal class RadarNavHudBinder(
         }
 
     private var podBottomRowView: LinearLayout? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isSyncingHudSafeZones: Boolean = false
+    private var isSyncingBottomHudLayout: Boolean = false
+    private var isHudSafeZoneSyncPending: Boolean = false
+    private var isBottomHudLayoutSyncPending: Boolean = false
 
-    internal val hudSafeZoneLayoutListener =
-        View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+    private val deferredHudSafeZoneSyncRunnable = Runnable {
+        isHudSafeZoneSyncPending = false
+        if (isSyncingHudSafeZones || isSyncingBottomHudLayout) return@Runnable
+        if (screen.osmMapView == null) return@Runnable
+        if (isHudHierarchyInLayout()) {
+            scheduleDeferredHudSafeZoneSync()
+            return@Runnable
+        }
+        isSyncingHudSafeZones = true
+        try {
             syncDynamicTopClearance()
             syncCompactBottomTickerVisibility()
-            syncHudSafeZones()
+            syncHudSafeZonesInternal(allowDeferBottomLayout = true)
+        } finally {
+            isSyncingHudSafeZones = false
+        }
+    }
+
+    private val deferredBottomHudLayoutSyncRunnable = Runnable {
+        isBottomHudLayoutSyncPending = false
+        if (isSyncingBottomHudLayout || isSyncingHudSafeZones) return@Runnable
+        if (screen.persistentHudLayer == null || screen.bottomHudBarRow == null) return@Runnable
+        if (isHudHierarchyInLayout()) {
+            scheduleDeferredBottomHudLayoutSync()
+            return@Runnable
+        }
+        performBottomHudLayoutSyncNow()
+        if (screen.osmMapView != null && !isSyncingHudSafeZones) {
+            isSyncingHudSafeZones = true
+            try {
+                syncHudSafeZonesInternal(allowDeferBottomLayout = false)
+            } finally {
+                isSyncingHudSafeZones = false
+            }
+        }
+    }
+
+    private fun isHudHierarchyInLayout(): Boolean {
+        return screen.osmMapView?.isInLayout == true ||
+            screen.persistentHudLayer?.isInLayout == true ||
+            screen.bottomHudBarRow?.isInLayout == true ||
+            screen.bottomLeftContainer?.isInLayout == true ||
+            screen.hudContainer?.isInLayout == true
+    }
+
+    private fun scheduleDeferredHudSafeZoneSync() {
+        if (isHudSafeZoneSyncPending) return
+        isHudSafeZoneSyncPending = true
+        mainHandler.post(deferredHudSafeZoneSyncRunnable)
+    }
+
+    private fun scheduleDeferredBottomHudLayoutSync() {
+        if (isBottomHudLayoutSyncPending) return
+        isBottomHudLayoutSyncPending = true
+        mainHandler.post(deferredBottomHudLayoutSyncRunnable)
+    }
+
+    private fun attachHudSafeZoneListener(view: View) {
+        view.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
+        view.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
+    }
+
+    internal val hudSafeZoneLayoutListener =
+        View.OnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (isSyncingHudSafeZones || isSyncingBottomHudLayout) {
+                return@OnLayoutChangeListener
+            }
+            val boundsChanged = left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom
+            if (!boundsChanged && !view.isLayoutRequested) {
+                return@OnLayoutChangeListener
+            }
+            scheduleDeferredHudSafeZoneSync()
         }
 
     internal fun attachHudHierarchy(
@@ -722,21 +796,21 @@ internal class RadarNavHudBinder(
 
         applyCompactLowDpiToHudViews()
 
-        mapView.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        overlay.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        actionRail.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        unifiedBottomRow.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        topBarStack.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        turnStack.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        sessionPanel.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        rightAlertStack.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        radarAlertCard.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        playCompliantWazeCard.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        hotspotCard.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        wazeHazardCard.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        transientCenterStack.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        bottomControlsRow.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
-        middleTickerSlot.addOnLayoutChangeListener(hudSafeZoneLayoutListener)
+        attachHudSafeZoneListener(mapView)
+        attachHudSafeZoneListener(overlay)
+        attachHudSafeZoneListener(actionRail)
+        attachHudSafeZoneListener(unifiedBottomRow)
+        attachHudSafeZoneListener(topBarStack)
+        attachHudSafeZoneListener(turnStack)
+        attachHudSafeZoneListener(sessionPanel)
+        attachHudSafeZoneListener(rightAlertStack)
+        attachHudSafeZoneListener(radarAlertCard)
+        attachHudSafeZoneListener(playCompliantWazeCard)
+        attachHudSafeZoneListener(hotspotCard)
+        attachHudSafeZoneListener(wazeHazardCard)
+        attachHudSafeZoneListener(transientCenterStack)
+        attachHudSafeZoneListener(bottomControlsRow)
+        attachHudSafeZoneListener(middleTickerSlot)
     }
 
     internal fun syncInitialOverlaysAfterShow(root: FrameLayout) {
@@ -1286,39 +1360,78 @@ internal class RadarNavHudBinder(
         return screen.hotspotCountdownAlertView?.visibility == View.VISIBLE
     }
 
-    internal fun ensureBottomHudLayoutSyncedForHitTest() {
+    private fun needsBottomHudLayoutSync(): Boolean {
+        val layer = screen.persistentHudLayer ?: return false
+        val row = screen.bottomHudBarRow ?: return false
+        if (layer.width <= 0 || layer.height <= 0) return false
+        val bottomLeft = screen.bottomLeftContainer
+        val rowNeedsSync = row.visibility == View.VISIBLE && (row.isLayoutRequested || row.height <= 0)
+        val bottomLeftNeedsSync = bottomLeft != null &&
+            bottomLeft.visibility == View.VISIBLE &&
+            (bottomLeft.isLayoutRequested || bottomLeft.height <= 0)
+        return rowNeedsSync || bottomLeftNeedsSync
+    }
+
+    internal fun ensureBottomHudLayoutSyncedForHitTest(allowImmediateSync: Boolean = true) {
+        if (isSyncingBottomHudLayout) return
+        if (!needsBottomHudLayoutSync()) return
+        if (!allowImmediateSync || isHudHierarchyInLayout() || isSyncingHudSafeZones) {
+            scheduleDeferredBottomHudLayoutSync()
+            return
+        }
+        performBottomHudLayoutSyncNow()
+    }
+
+    private fun performBottomHudLayoutSyncNow() {
+        if (isSyncingBottomHudLayout) return
         val layer = screen.persistentHudLayer ?: return
         val row = screen.bottomHudBarRow ?: return
         val layerW = layer.width
         val layerH = layer.height
         if (layerW <= 0 || layerH <= 0) return
-        val bottomLeft = screen.bottomLeftContainer
-        if (!row.isLayoutRequested &&
-            row.height > 0 &&
-            (bottomLeft == null || (!bottomLeft.isLayoutRequested && bottomLeft.height > 0))
-        ) {
-            return
-        }
+        if (!needsBottomHudLayoutSync()) return
         val rowLp = row.layoutParams as? FrameLayout.LayoutParams ?: return
         val availW = (layerW - rowLp.leftMargin - rowLp.rightMargin).coerceAtLeast(0)
         val availH = (layerH - rowLp.topMargin - rowLp.bottomMargin).coerceAtLeast(0)
-        row.measure(
-            View.MeasureSpec.makeMeasureSpec(availW, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(availH, View.MeasureSpec.AT_MOST)
-        )
-        val measuredH = row.measuredHeight
-        val left = rowLp.leftMargin
-        val bottom = (layerH - rowLp.bottomMargin).coerceAtLeast(measuredH)
-        val top = (bottom - measuredH).coerceAtLeast(0)
-        row.layout(left, top, left + availW, bottom)
+        isSyncingBottomHudLayout = true
+        try {
+            row.measure(
+                View.MeasureSpec.makeMeasureSpec(availW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(availH, View.MeasureSpec.AT_MOST)
+            )
+            val measuredH = row.measuredHeight
+            val left = rowLp.leftMargin
+            val bottom = (layerH - rowLp.bottomMargin).coerceAtLeast(measuredH)
+            val top = (bottom - measuredH).coerceAtLeast(0)
+            row.layout(left, top, left + availW, bottom)
+        } finally {
+            isSyncingBottomHudLayout = false
+        }
     }
 
     internal fun syncHudSafeZones() {
+        if (isSyncingHudSafeZones) return
+        if (screen.osmMapView == null) return
+        if (isSyncingBottomHudLayout || isHudHierarchyInLayout()) {
+            scheduleDeferredHudSafeZoneSync()
+            return
+        }
+        isSyncingHudSafeZones = true
+        try {
+            syncHudSafeZonesInternal(allowDeferBottomLayout = true)
+        } finally {
+            isSyncingHudSafeZones = false
+        }
+    }
+
+    private fun syncHudSafeZonesInternal(allowDeferBottomLayout: Boolean) {
         val map = screen.osmMapView ?: return
         val mapW = map.width
         val mapH = map.height
         if (mapW <= 0 || mapH <= 0) return
-        ensureBottomHudLayoutSyncedForHitTest()
+        if (allowDeferBottomLayout && needsBottomHudLayoutSync()) {
+            scheduleDeferredBottomHudLayoutSync()
+        }
 
         val mapLoc = IntArray(2)
         map.getLocationInWindow(mapLoc)
@@ -2214,8 +2327,8 @@ internal class RadarNavHudBinder(
             lp.bottomMargin = desiredBottomMarginPx
             bottomLeft.layoutParams = lp
             bottomLeft.requestLayout()
-            ensureBottomHudLayoutSyncedForHitTest()
-            screen.osmMapView?.post { syncHudSafeZones() }
+            ensureBottomHudLayoutSyncedForHitTest(allowImmediateSync = false)
+            scheduleDeferredHudSafeZoneSync()
         }
     }
 
@@ -3772,6 +3885,12 @@ internal class RadarNavHudBinder(
     }
 
     internal fun releaseHudViewReferences() {
+        mainHandler.removeCallbacks(deferredHudSafeZoneSyncRunnable)
+        mainHandler.removeCallbacks(deferredBottomHudLayoutSyncRunnable)
+        isHudSafeZoneSyncPending = false
+        isBottomHudLayoutSyncPending = false
+        isSyncingHudSafeZones = false
+        isSyncingBottomHudLayout = false
         screen.topRightContainer?.animate()?.cancel()
         screen.hudContainer?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
         screen.rightActionRailView?.removeOnLayoutChangeListener(hudSafeZoneLayoutListener)
