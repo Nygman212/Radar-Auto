@@ -19,26 +19,13 @@ android {
     versionCode = 66
     versionName = "66.11.4"
 
-    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-  }
+    val isPlayStoreBuild =
+      (providers.gradleProperty("isPlayStore").orNull
+        ?: System.getenv("IS_PLAY_STORE"))
+        ?.equals("true", ignoreCase = true) == true
+    buildConfigField("boolean", "IS_PLAY_STORE", isPlayStoreBuild.toString())
 
-  flavorDimensions += "distribution"
-  productFlavors {
-    create("enthusiast") {
-      dimension = "distribution"
-      isDefault = true
-      buildConfigField("boolean", "IS_PLAY_STORE", "false")
-    }
-    create("playStore") {
-      dimension = "distribution"
-      buildConfigField("boolean", "IS_PLAY_STORE", "true")
-      val customPlayAppId =
-        providers.gradleProperty("playStoreApplicationId").orNull
-          ?: System.getenv("PLAY_STORE_APPLICATION_ID")
-      if (!customPlayAppId.isNullOrBlank()) {
-        applicationId = customPlayAppId
-      }
-    }
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
