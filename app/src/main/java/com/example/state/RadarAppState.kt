@@ -66,6 +66,9 @@ object RadarAppState {
     private val _detectorAdapterStateLiveData = MutableLiveData(DetectorAdapterState.DISCONNECTED)
     val detectorAdapterStateLiveData: LiveData<DetectorAdapterState> = _detectorAdapterStateLiveData
 
+    private val _v1AnalyzerMode = MutableStateFlow(V1AnalyzerModeOption.ALL_BOGEYS)
+    val v1AnalyzerMode: StateFlow<V1AnalyzerModeOption> = _v1AnalyzerMode.asStateFlow()
+
     private val _vehicleProfiles = MutableStateFlow(
         VehicleProfileClassifier.ensureBaseProfiles(emptyMap())
     )
@@ -1158,6 +1161,12 @@ object RadarAppState {
         }
         if (state == DetectorAdapterState.DISCONNECTED && _detectorSessionMode.value != DetectorSessionMode.SCANNING) {
             _detectorSessionMode.value = DetectorSessionMode.STANDALONE_GPS
+        }
+    }
+
+    fun updateV1AnalyzerMode(mode: V1AnalyzerModeOption) {
+        if (_v1AnalyzerMode.value != mode) {
+            _v1AnalyzerMode.value = mode
         }
     }
 

@@ -249,6 +249,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val activeTrackedBogeys = RadarAppState.activeTrackedBogeys
     val activeNormalizedBogeys = RadarAppState.activeNormalizedBogeys
     val activeDetectorCapabilities = RadarAppState.activeDetectorCapabilities
+    val detectorAdapterState = RadarAppState.detectorAdapterState
+    val v1AnalyzerMode = RadarAppState.v1AnalyzerMode
     val activeInstantOn = RadarAppState.activeInstantOn
     val activeAlertSuppressionReason = RadarAppState.activeAlertSuppressionReason
     val aircraftTargets = RadarAppState.aircraftTargets
@@ -1547,6 +1549,54 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
+     * Persists the selected radar detector adapter family (`AUTO`, `UNIDEN`, `V1_GEN2`), updates
+     * active capability preview cleanly, and switches the live coordinator session without
+     * overwriting `AUTO` during auto-discovery.
+     */
+    fun selectAdapterType(adapterType: com.example.state.AdapterType) {
+        val currentSettings = RadarAppState.settings.value
+        val updatedSettings = currentSettings.copy(adapterType = adapterType)
+        RadarAppState.updateSettings(updatedSettings)
+
+        val previewCapabilities = when (adapterType) {
+            com.example.state.AdapterType.V1_GEN2 ->
+                com.example.state.DetectorCapabilities.VALENTINE_V1_GEN2
+            com.example.state.AdapterType.UNIDEN ->
+                currentSettings.unidenDetectorModel.capabilities
+            com.example.state.AdapterType.AUTO -> {
+                val isConnected =
+                    RadarAppState.unidenConnectionState.value is com.example.state.UnidenConnectionState.Connected
+                when {
+                    isConnected -> RadarAppState.activeDetectorCapabilities.value
+                    currentSettings.lastPairedBleUuid.equals(
+                        com.example.uniden.V1Gen2Adapter.ESP_SERVICE_UUID.toString(),
+                        ignoreCase = true
+                    ) -> com.example.state.DetectorCapabilities.VALENTINE_V1_GEN2
+                    else -> currentSettings.unidenDetectorModel.capabilities
+                }
+            }
+        }
+        RadarAppState.updateActiveDetectorCapabilities(previewCapabilities)
+        RadarAppState.dispatch(RadarCommand.SetAdapterType(adapterType))
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveAdapterType(adapterType)
+        }
+    }
+
+    /**
+     * Dispatches a Valentine One Gen2 Analyzer Mode change (`ALL_BOGEYS`, `LOGIC`,
+     * `ADVANCED_LOGIC`) over the canonical [DetectorCommand] bus and updates reactive mode state.
+     */
+    fun setV1AnalyzerMode(mode: com.example.state.V1AnalyzerModeOption) {
+        RadarAppState.updateV1AnalyzerMode(mode)
+        RadarAppState.dispatch(
+            RadarCommand.SendDetectorCommand(
+                com.example.state.DetectorCommand.SetV1AnalyzerMode(mode)
+            )
+        )
+    }
+
+    /**
      * Persists the selected Uniden detector model (or Auto-Detect) and reconfigures
      * the live [com.example.uniden.UnidenAdapter] capability contract.
      */
@@ -1576,7 +1626,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             unidenDetectorModel = resolvedModel
         )
         RadarAppState.updateSettings(updatedSettings)
-        RadarAppState.updateActiveDetectorCapabilities(resolvedModel.capabilities)
+        if (!autoDetect || RadarAppState.activeDetectorCapabilities.value.adapterType != com.example.state.AdapterType.V1_GEN2) {
+            RadarAppState.updateActiveDetectorCapabilities(resolvedModel.capabilities)
+        }
+        RadarAppState.dispatch(RadarCommand.SetAdapterType(nextAdapterType))
         RadarAppState.dispatch(
             RadarCommand.SetUnidenDetectorModel(
                 model = resolvedModel,

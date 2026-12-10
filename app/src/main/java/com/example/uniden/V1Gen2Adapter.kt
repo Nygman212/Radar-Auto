@@ -1,0 +1,1182 @@
+package com.example.uniden
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.example.state.AdapterType
+import com.example.state.Bogey
+import com.example.state.DetectorAdapterState
+import com.example.state.DetectorCapabilities
+import com.example.state.DetectorCommand
+import com.example.state.RadarAppState
+import com.example.state.UnidenConnectionState
+import com.example.state.V1AnalyzerModeOption
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Hardware adapter for Valentine One Gen2 (native BLE) and V1connection LE using Valentine
+ * Research's Extended Serial Protocol (ESP).
+ *
+ * Responsibilities:
+ * 1. Connects to the Valentine ESP BLE GATT service (`92A0AFF4-9E05-11E2-AA59-F23C91AEC05E`)
+ *    supporting both short and long Client-to-V1 write (`92A0B6D4` / `92A0B8D2`) and V1-to-Client
+ *    notify (`92A0B2D4` / `92A0B4E0`) characteristics.
+ * 2. Gates all outbound ESP frames behind a post-MTU / post-CCCD serialized FIFO TX queue,
+ *    automatically enqueuing `reqVersion` (`0x01`) and `reqStartAlertData` (`0x41`) upon
+ *    handshake completion.
+ * 3. Decodes live multi-bogey radar tables (`infAlertData` `0x43`) and display state
+ *    (`infDisplayData` `0x31`) via [V1EspPacketCodec], merging active native Laser alerts as
+ *    priority alongside radar bogeys, preserving K-Verifier `isJunked` retractions, and
+ *    applying live hardware mute state to emitted bogeys.
+ * 4. Logs raw RX/TX frames and GATT/watchdog transitions to disk-backed [BlePacketLogger]
+ *    (`filesDir/ble_logs/radarhud_ble_rolling.log`) and resets the 5,000ms stale watchdog on
+ *    every valid ESP notification (`infDisplayData` or `infAlertData`).
+ * 5. Supports full offline headless verification via [feedRawPacketForTest] routed directly
+ *    through the real [V1EspPacketCodec] and bogey/state emitters without Android BLE GATT.
+ */
+class V1Gen2Adapter(
+    private val context: Context? = null,
+    scope: CoroutineScope? = null,
+    private val targetDeviceAddressProvider: (() -> String?)? = null,
+    private val bleTxTransport: ((frame: ByteArray, label: String, characteristicUuid: UUID) -> Boolean)? = null,
+    private val onConnectRequested: (() -> Unit)? = null,
+    private val onDisconnectRequested: (() -> Unit)? = null,
+    private val onMuteStateUpdated: (Boolean) -> Unit = {},
+    private val onAnalyzerModeUpdated: (V1AnalyzerModeOption) -> Unit = {},
+    private val onVersionReceived: (String) -> Unit = {},
+    private val onConnectionStateChanged: (UnidenConnectionState) -> Unit = {},
+    private val onPairedEndpointDiscovered: ((macAddress: String, serviceUuid: String, deviceName: String) -> Unit)? = null,
+    private val onWatchdogStale: ((msSinceLastRawNotify: Long, msSinceLastParsedFrame: Long) -> Unit)? = null,
+    watchdogTimeoutMs: Long = HEARTBEAT_WATCHDOG_TIMEOUT_MS,
+    reconnectBackoffMs: Long = RECONNECT_BACKOFF_DELAY_MS
+) : RadarDetectorAdapter(
+    scope = scope,
+    watchdogTimeoutMs = watchdogTimeoutMs,
+    reconnectBackoffMs = reconnectBackoffMs
+) {
+
+    companion object {
+        val ESP_SERVICE_UUID: UUID = UUID.fromString("92A0AFF4-9E05-11E2-AA59-F23C91AEC05E")
+
+        // V1-to-Client Notify Characteristics (native V1 Gen2 & V1connection LE)
+        val V1_TO_CLIENT_SHORT_NOTIFY_UUID: UUID = UUID.fromString("92A0B2D4-9E05-11E2-AA59-F23C91AEC05E")
+        val V1_TO_CLIENT_LONG_NOTIFY_UUID: UUID = UUID.fromString("92A0B4E0-9E05-11E2-AA59-F23C91AEC05E")
+
+        // Client-to-V1 Write Characteristics (native V1 Gen2 & V1connection LE)
+        val CLIENT_TO_V1_SHORT_WRITE_UUID: UUID = UUID.fromString("92A0B6D4-9E05-11E2-AA59-F23C91AEC05E")
+        val CLIENT_TO_V1_LONG_WRITE_UUID: UUID = UUID.fromString("92A0B8D2-9E05-11E2-AA59-F23C91AEC05E")
+
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        val V1_GEN2_CAPABILITIES: DetectorCapabilities = DetectorCapabilities(
+            modelName = "Valentine One V1 Gen2",
+            shortName = "V1",
+            supportsFrequency = true,
+            supportsArrows = true,
+            supportsRemoteMute = true,
+            supportsDetectorGps = false,
+            supportsUserMark = false,
+            adapterType = AdapterType.V1_GEN2
+        )
+
+        /**
+         * Reusable advertisement matcher for Step 10.1b `DetectorBleUuidRegistry` registration.
+         */
+        val V1_SCAN_MATCHER: BleDetectorServiceMatcher = BleDetectorServiceMatcher { deviceName, serviceUuids ->
+            val clean = deviceName?.trim().orEmpty()
+            val nameMatch = clean.contains("V1connection", ignoreCase = true) ||
+                clean.contains("V1C", ignoreCase = true) ||
+                clean.contains("Valentine", ignoreCase = true) ||
+                clean.startsWith("V1 ", ignoreCase = true) ||
+                clean.equals("V1", ignoreCase = true) ||
+                clean.contains("V1G2", ignoreCase = true) ||
+                clean.contains("V1 Gen2", ignoreCase = true)
+            val uuidMatch = serviceUuids.any { it == ESP_SERVICE_UUID }
+            nameMatch || uuidMatch
+        }
+
+        private const val PREFERRED_ATT_MTU: Int = 247
+        private const val SHORT_CHARACTERISTIC_MAX_BYTES: Int = 20
+        private const val MAX_TX_QUEUE_SIZE: Int = 32
+        private const val MTU_SAFETY_TIMEOUT_MS: Long = 1_500L
+        private const val CCCD_SAFETY_TIMEOUT_MS: Long = 1_500L
+        private const val TX_WRITE_SAFETY_TIMEOUT_MS: Long = 400L
+    }
+
+    private data class QueuedEspTx(
+        val frame: ByteArray,
+        val label: String
+    )
+
+    override val adapterType: AdapterType = AdapterType.V1_GEN2
+
+    override val capabilities: DetectorCapabilities = V1_GEN2_CAPABILITIES
+
+    private val streamReassembler = V1EspStreamReassembler()
+    private val alertTableAssembler = V1AlertTableAssembler()
+    private val txLock = Any()
+    private val bogeyMergeLock = Any()
+
+    private val txQueue = ArrayDeque<QueuedEspTx>()
+    private val pendingCccdChars = ArrayDeque<BluetoothGattCharacteristic>()
+
+    @Volatile
+    private var bluetoothGatt: BluetoothGatt? = null
+
+    @Volatile
+    private var shortWriteChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var longWriteChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var shortNotifyChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var longNotifyChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var negotiatedMtu: Int = 23
+
+    @Volatile
+    private var handshakeComplete: Boolean = false
+
+    @Volatile
+    private var txInFlight: Boolean = false
+
+    @Volatile
+    private var servicesDiscoveryRequested: Boolean = false
+
+    @Volatile
+    private var activeDeviceAddress: String? = null
+
+    @Volatile
+    private var activeDeviceName: String? = null
+
+    private var mtuSafetyJob: Job? = null
+    private var cccdSafetyJob: Job? = null
+    private var txSafetyJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    @Volatile
+    private var manualDisconnect: Boolean = false
+
+    @Volatile
+    var isMuted: Boolean = false
+        private set
+
+    @Volatile
+    var activeAnalyzerMode: V1AnalyzerModeOption = V1AnalyzerModeOption.ALL_BOGEYS
+        private set
+
+    @Volatile
+    var firmwareVersion: String? = null
+        private set
+
+    @Volatile
+    var lastDisplayData: V1DisplayData? = null
+        private set
+
+    private var activeLaserBogey: Bogey? = null
+    private var activeRadarRows: List<V1AlertRow> = emptyList()
+
+    private val _commandHistory = CopyOnWriteArrayList<DetectorCommand>()
+    val commandHistory: List<DetectorCommand> get() = _commandHistory
+
+    private val _transmittedFramesHistory = CopyOnWriteArrayList<ByteArray>()
+    val transmittedFramesHistory: List<ByteArray> get() = _transmittedFramesHistory
+
+    val isHandshakeComplete: Boolean get() = handshakeComplete
+    val pendingTxQueueSize: Int get() = synchronized(txLock) { txQueue.size }
+    fun isGattConnected(): Boolean = bluetoothGatt != null && state == DetectorAdapterState.CONNECTED
+    fun getActiveDeviceAddress(): String? = activeDeviceAddress
+
+    init {
+        context?.let { BlePacketLogger.init(it) }
+    }
+
+    override fun connect() {
+        context?.let { BlePacketLogger.init(it) }
+        transitionToState(DetectorAdapterState.RECONNECTING)
+        onConnectRequested?.invoke()
+
+        val ctx = context ?: return
+        val address = targetDeviceAddressProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?: activeDeviceAddress?.takeIf { it.isNotBlank() }
+            ?: DetectorAdapterPrefs.getLastPairedBleMac(ctx).takeIf { it.isNotBlank() }
+        if (address.isNullOrBlank()) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_CONNECT_DEFERRED",
+                detail = "No target V1 BLE address configured",
+                characteristicLabel = "V1GATT"
+            )
+            return
+        }
+        connectByAddress(address)
+    }
+
+    /**
+     * Initiates a direct BLE GATT connection to a Valentine One Gen2 or V1connection LE MAC address.
+     */
+    @SuppressLint("MissingPermission")
+    fun connectByAddress(macAddress: String): Boolean {
+        val ctx = context ?: return false
+        BlePacketLogger.init(ctx)
+        val cleanMac = macAddress.trim().uppercase(Locale.US)
+        if (!BluetoothAdapter.checkBluetoothAddress(cleanMac)) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_INVALID_MAC",
+                detail = "Rejected invalid V1 BLE address: $macAddress",
+                characteristicLabel = "V1GATT"
+            )
+            return false
+        }
+        if (!hasBluetoothConnectPermission(ctx)) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_MISSING_PERMISSION",
+                detail = "BLUETOOTH_CONNECT permission not granted for $cleanMac",
+                characteristicLabel = "V1GATT"
+            )
+            return false
+        }
+        val btManager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = btManager?.adapter ?: return false
+        val device = runCatching { adapter.getRemoteDevice(cleanMac) }.getOrNull() ?: return false
+        return connectDevice(device)
+    }
+
+    /**
+     * Initiates a direct BLE GATT connection to a discovered [BluetoothDevice].
+     */
+    @SuppressLint("MissingPermission")
+    fun connectDevice(device: BluetoothDevice): Boolean {
+        val ctx = context ?: return false
+        BlePacketLogger.init(ctx)
+        if (!hasBluetoothConnectPermission(ctx)) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_MISSING_PERMISSION",
+                detail = "BLUETOOTH_CONNECT permission not granted for ${device.address}",
+                characteristicLabel = "V1GATT"
+            )
+            return false
+        }
+
+        manualDisconnect = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        closeGattInternal(resetBuffers = true)
+        activeDeviceAddress = device.address
+        val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: capabilities.modelName
+        activeDeviceName = resolvedName
+        transitionToState(DetectorAdapterState.RECONNECTING)
+        onConnectionStateChanged(UnidenConnectionState.Connecting(resolvedName))
+
+        BlePacketLogger.logDiagnosticEvent(
+            eventType = "V1_GATT_CONNECTING",
+            detail = "Connecting to $resolvedName (${device.address})",
+            characteristicLabel = "V1GATT"
+        )
+
+        val gatt = runCatching {
+            device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }.onFailure { err ->
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_GATT_CONNECT_ERROR",
+                detail = "connectGatt failed for ${device.address}: ${err.message}",
+                characteristicLabel = "V1GATT",
+                flushImmediately = true
+            )
+        }.getOrNull()
+
+        bluetoothGatt = gatt
+        if (gatt == null) {
+            transitionToState(DetectorAdapterState.DISCONNECTED)
+            onConnectionStateChanged(UnidenConnectionState.Error("Unable to open BLE GATT for $resolvedName"))
+        }
+        return gatt != null
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun disconnect() {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        cancelWatchdogJobs()
+        BlePacketLogger.logDiagnosticEvent(
+            eventType = "V1_DISCONNECT",
+            detail = "Disconnecting V1 Gen2 adapter (${activeDeviceAddress ?: "headless"})",
+            characteristicLabel = "V1GATT",
+            flushImmediately = true
+        )
+        closeGattInternal(resetBuffers = true)
+        clearAlertStateLocked()
+        transitionToState(DetectorAdapterState.DISCONNECTED)
+        onConnectionStateChanged(UnidenConnectionState.Disconnected)
+        BlePacketLogger.flushToDiskNow()
+        onDisconnectRequested?.invoke()
+    }
+
+    /**
+     * Maps supported [DetectorCommand]s into queued Valentine ESP writes and safely no-ops
+     * commands unsupported by V1 Gen2 (`UserMark`, `SetSensitivityMode`).
+     */
+    override fun sendCommand(cmd: DetectorCommand): Boolean {
+        return when (cmd) {
+            DetectorCommand.Mute -> {
+                if (!capabilities.supportsRemoteMute) return false
+                _commandHistory.add(cmd)
+                isMuted = true
+                onMuteStateUpdated(true)
+                enqueueEspTx(V1EspPacketCodec.encodeReqMuteOn(), "REQ_MUTE_ON")
+            }
+            DetectorCommand.Unmute -> {
+                if (!capabilities.supportsRemoteMute) return false
+                _commandHistory.add(cmd)
+                isMuted = false
+                onMuteStateUpdated(false)
+                enqueueEspTx(V1EspPacketCodec.encodeReqMuteOff(), "REQ_MUTE_OFF")
+            }
+            is DetectorCommand.V1AnalyzerMode -> {
+                _commandHistory.add(cmd)
+                activeAnalyzerMode = cmd.mode
+                onAnalyzerModeUpdated(cmd.mode)
+                enqueueEspTx(
+                    V1EspPacketCodec.encodeReqChangeMode(cmd.mode),
+                    "REQ_CHANGE_MODE_${cmd.mode.name}"
+                )
+            }
+            DetectorCommand.UserMark,
+            is DetectorCommand.SetSensitivityMode -> false
+        }
+    }
+
+    /**
+     * Enqueues an outbound ESP frame onto the post-CCCD/MTU FIFO TX queue.
+     *
+     * When a live BLE GATT connection is active, frames wait until MTU + CCCD handshake completes
+     * and drain strictly one GATT write at a time. In headless/test mode (no `BluetoothGatt`
+     * attached): if [handshakeComplete] is `true` (or no live GATT is active and headless transport
+     * is ready), frames drain immediately; tests may also hold the queue pre-handshake via
+     * [setHandshakeReadyForTest].
+     */
+    fun enqueueEspTx(frame: ByteArray, label: String): Boolean {
+        if (!V1EspPacketCodec.validateChecksummedFrame(frame)) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_TX_INVALID_FRAME",
+                detail = "Refused to enqueue malformed outbound ESP frame ($label, ${frame.size}B)",
+                characteristicLabel = "V1TX"
+            )
+            return false
+        }
+        synchronized(txLock) {
+            if (txQueue.size >= MAX_TX_QUEUE_SIZE) {
+                val dropped = txQueue.removeFirstOrNull()
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_TX_QUEUE_OVERFLOW",
+                    detail = "Dropped oldest queued TX ${dropped?.label ?: "?"} (cap=$MAX_TX_QUEUE_SIZE)",
+                    characteristicLabel = "V1TX"
+                )
+            }
+            txQueue.addLast(QueuedEspTx(frame = frame.copyOf(), label = label))
+        }
+        drainTxQueue()
+        return true
+    }
+
+    /**
+     * Deterministic headless hook allowing tests to simulate pre-handshake queueing vs.
+     * post-MTU/CCCD handshake completion (which automatically enqueues `reqVersion` `0x01`
+     * and `reqStartAlertData` `0x41` and drains the FIFO TX queue).
+     */
+    fun completeHandshakeForTest() {
+        onGattHandshakeComplete()
+    }
+
+    fun setHandshakeReadyForTest(ready: Boolean) {
+        synchronized(txLock) {
+            handshakeComplete = ready
+            txInFlight = false
+        }
+        if (ready) {
+            drainTxQueue()
+        }
+    }
+
+    /**
+     * Routes raw BLE bytes directly through the real [V1EspStreamReassembler], [V1EspPacketCodec],
+     * watchdog heartbeat reset, [BlePacketLogger], and normalized bogey/state emitters without
+     * requiring Android BLE GATT.
+     */
+    override fun feedRawPacketForTest(bytes: ByteArray) {
+        onEspBytesReceived(
+            bytes = bytes,
+            characteristicUuid = V1_TO_CLIENT_SHORT_NOTIFY_UUID,
+            nowMs = currentClockMs()
+        )
+    }
+
+    /**
+     * Ingests a raw BLE notification chunk from either live Android GATT callbacks or offline
+     * replay/unit tests, reassembling fragmented or coalesced ESP frames safely.
+     */
+    fun onEspBytesReceived(
+        bytes: ByteArray,
+        characteristicUuid: UUID? = V1_TO_CLIENT_SHORT_NOTIFY_UUID,
+        nowMs: Long = currentClockMs()
+    ): Int {
+        if (bytes.isEmpty()) {
+            ingestRawPacket(bytes = bytes, characteristicUuid = characteristicUuid, nowMs = nowMs)
+            return 0
+        }
+
+        val reassembled = streamReassembler.feed(bytes)
+        for (malformed in reassembled.droppedMalformedBytes) {
+            ingestRawPacket(
+                bytes = malformed,
+                characteristicUuid = characteristicUuid,
+                nowMs = nowMs
+            )
+        }
+
+        var processedCount = 0
+        for (frame in reassembled.frames) {
+            if (ingestRawPacket(
+                    bytes = frame.rawBytes,
+                    characteristicUuid = characteristicUuid,
+                    nowMs = nowMs
+                )
+            ) {
+                processedCount++
+            }
+        }
+        return processedCount
+    }
+
+    override fun validateFrameChecksum(bytes: ByteArray): Boolean {
+        return V1EspPacketCodec.validateChecksummedFrame(bytes)
+    }
+
+    override fun onMalformedPacketDropped(
+        bytes: ByteArray,
+        characteristicUuid: UUID?
+    ) {
+        BlePacketLogger.logPacket(
+            direction = BlePacketDirection.RX_NOTIFY,
+            characteristicUuid = characteristicUuid,
+            bytes = bytes,
+            parseSummary = "V1 ESP dropped malformed/bad-checksum frame (${bytes.size}B)",
+            isParserMatch = false
+        )
+    }
+
+    override fun parseValidatedPacket(
+        bytes: ByteArray,
+        characteristicUuid: UUID?
+    ): List<Bogey>? {
+        val frame = V1EspPacketCodec.parseFrame(bytes) ?: return null
+        return when (frame.packetId) {
+            V1EspPacketCodec.PACKET_INF_DISPLAY_DATA -> handleInfDisplayData(frame, characteristicUuid)
+            V1EspPacketCodec.PACKET_INF_ALERT_DATA -> handleInfAlertData(frame, characteristicUuid)
+            V1EspPacketCodec.PACKET_RESP_VERSION -> handleRespVersion(frame, characteristicUuid)
+            else -> {
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.RX_NOTIFY,
+                    characteristicUuid = characteristicUuid,
+                    bytes = frame.rawBytes,
+                    parseSummary = "V1 ESP ${V1EspPacketCodec.packetIdLabel(frame.packetId)} (${frame.payload.size}B payload)",
+                    isParserMatch = true
+                )
+                RadarAppState.recordTelemetryPacket(isAlert = false)
+                null
+            }
+        }
+    }
+
+    private fun handleInfDisplayData(
+        frame: V1EspFrame,
+        characteristicUuid: UUID?
+    ): List<Bogey>? {
+        val display = V1EspPacketCodec.parseInfDisplayData(frame.payload)
+        if (display == null) {
+            BlePacketLogger.logPacket(
+                direction = BlePacketDirection.RX_NOTIFY,
+                characteristicUuid = characteristicUuid,
+                bytes = frame.rawBytes,
+                parseSummary = "V1 infDisplayData truncated (${frame.payload.size}B payload)",
+                isParserMatch = false
+            )
+            return null
+        }
+
+        lastDisplayData = display
+        val prevMuted = isMuted
+        if (display.isMuted != prevMuted) {
+            isMuted = display.isMuted
+            onMuteStateUpdated(display.isMuted)
+        }
+        display.analyzerMode?.let { mode ->
+            val modeChanged = mode != activeAnalyzerMode
+            activeAnalyzerMode = mode
+            if (modeChanged) {
+                onAnalyzerModeUpdated(mode)
+            }
+        }
+
+        val laserBogey = display.toLaserBogey(isMutedOverride = display.isMuted)
+        val mergedBogeys: List<Bogey>?
+        synchronized(bogeyMergeLock) {
+            val laserChanged = activeLaserBogey != laserBogey
+            activeLaserBogey = laserBogey
+            mergedBogeys = if (laserChanged || (display.isMuted != prevMuted && (laserBogey != null || activeRadarRows.isNotEmpty()))) {
+                buildMergedBogeysLocked(muted = display.isMuted)
+            } else {
+                null
+            }
+        }
+
+        val modeLabel = display.analyzerMode?.name ?: activeAnalyzerMode.name
+        val laserNote = if (display.isLaserActive) " • LASER(${display.laserDirection.shortLabel})" else ""
+        BlePacketLogger.logPacket(
+            direction = BlePacketDirection.RX_NOTIFY,
+            characteristicUuid = characteristicUuid,
+            bytes = frame.rawBytes,
+            parseSummary = "V1 infDisplayData: muted=${display.isMuted} mode=$modeLabel$laserNote",
+            isParserMatch = true
+        )
+        RadarAppState.recordTelemetryPacket(isAlert = display.isLaserActive)
+        return mergedBogeys
+    }
+
+    private fun handleInfAlertData(
+        frame: V1EspFrame,
+        characteristicUuid: UUID?
+    ): List<Bogey>? {
+        val row = V1EspPacketCodec.parseInfAlertDataRow(frame.payload)
+        if (row == null) {
+            BlePacketLogger.logPacket(
+                direction = BlePacketDirection.RX_NOTIFY,
+                characteristicUuid = characteristicUuid,
+                bytes = frame.rawBytes,
+                parseSummary = "V1 infAlertData truncated (${frame.payload.size}B payload)",
+                isParserMatch = false
+            )
+            return null
+        }
+
+        val freqSummary = row.frequencyMhz?.let {
+            String.format(Locale.US, "%.3f GHz", it / 1_000.0)
+        } ?: "--"
+        val flags = buildString {
+            if (row.isPriority) append(" PRI")
+            if (row.isJunked) append(" JUNK")
+        }
+        BlePacketLogger.logPacket(
+            direction = BlePacketDirection.RX_NOTIFY,
+            characteristicUuid = characteristicUuid,
+            bytes = frame.rawBytes,
+            parseSummary = if (row.count == 0) {
+                "V1 infAlertData: CLEAR (0/0)"
+            } else {
+                "V1 infAlertData ${row.index}/${row.count}: ${row.band.displayName} $freqSummary • ${row.direction.displayName} • S${row.signalStrength}/8 (F${row.frontBars}/R${row.rearBars})$flags"
+            },
+            isParserMatch = true
+        )
+        RadarAppState.recordTelemetryPacket(isAlert = row.count > 0)
+
+        val snapshot = alertTableAssembler.onAlertRow(row) ?: return null
+        return synchronized(bogeyMergeLock) {
+            activeRadarRows = snapshot.rows
+            buildMergedBogeysLocked(muted = isMuted)
+        }
+    }
+
+    private fun handleRespVersion(
+        frame: V1EspFrame,
+        characteristicUuid: UUID?
+    ): List<Bogey>? {
+        val version = V1EspPacketCodec.parseRespVersion(frame.payload)
+        if (version != null) {
+            firmwareVersion = version
+            onVersionReceived(version)
+        }
+        BlePacketLogger.logPacket(
+            direction = BlePacketDirection.RX_NOTIFY,
+            characteristicUuid = characteristicUuid,
+            bytes = frame.rawBytes,
+            parseSummary = "V1 respVersion: ${version ?: "<empty>"}",
+            isParserMatch = version != null
+        )
+        RadarAppState.recordTelemetryPacket(isAlert = false)
+        return null
+    }
+
+    private fun buildMergedBogeysLocked(muted: Boolean): List<Bogey> {
+        val radarBogeys = activeRadarRows.map { it.toBogey(isMuted = muted) }
+        val laser = activeLaserBogey?.copy(isMuted = muted, isPriority = true)
+        if (laser == null) {
+            return radarBogeys
+        }
+        // Merge active Laser from infDisplayData as priority alongside radar bogeys,
+        // avoiding duplicate Laser rows if an alert table also reported Laser.
+        val nonLaserRadar = radarBogeys.filter { it.band != com.example.state.RadarBand.LASER }
+        return listOf(laser) + nonLaserRadar
+    }
+
+    private fun clearAlertStateLocked() {
+        synchronized(bogeyMergeLock) {
+            activeLaserBogey = null
+            activeRadarRows = emptyList()
+        }
+        alertTableAssembler.reset()
+        streamReassembler.reset()
+    }
+
+    override fun onWatchdogStaleTriggered(
+        msSinceLastRawNotify: Long,
+        msSinceLastParsedFrame: Long
+    ) {
+        clearAlertStateLocked()
+        if (onWatchdogStale != null) {
+            onWatchdogStale.invoke(msSinceLastRawNotify, msSinceLastParsedFrame)
+        } else {
+            val parsedLabel = if (msSinceLastParsedFrame >= 0L) "${msSinceLastParsedFrame}ms" else "never"
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_WATCHDOG_STALE_TRIGGERED",
+                detail = "sinceLastRawNotify=${msSinceLastRawNotify}ms, sinceLastParsedFrame=$parsedLabel, timeout=${watchdogTimeoutMs}ms",
+                characteristicLabel = "V1WDOG",
+                flushImmediately = true
+            )
+        }
+    }
+
+    override fun onWatchdogReconnectTriggered() {
+        BlePacketLogger.logDiagnosticEvent(
+            eventType = "V1_WATCHDOG_RECONNECT_TRIGGERED",
+            detail = "Stale watchdog backoff (${reconnectBackoffMs}ms) elapsed — reconnecting V1 Gen2",
+            characteristicLabel = "V1WDOG",
+            flushImmediately = true
+        )
+        val addr = activeDeviceAddress
+        if (!addr.isNullOrBlank() && context != null) {
+            connectByAddress(addr)
+        } else {
+            onConnectRequested?.invoke()
+        }
+    }
+
+    // ── BLE GATT Lifecycle, Post-MTU/CCCD Handshake & FIFO TX Queue ─────────────────────────
+
+    private fun onGattHandshakeComplete() {
+        val newlyCompleted: Boolean
+        synchronized(txLock) {
+            newlyCompleted = !handshakeComplete
+            handshakeComplete = true
+            txInFlight = false
+        }
+        cccdSafetyJob?.cancel()
+        cccdSafetyJob = null
+
+        if (newlyCompleted) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_HANDSHAKE_COMPLETE",
+                detail = "MTU=$negotiatedMtu + CCCD ready — enqueuing reqVersion(0x01) & reqStartAlertData(0x41)",
+                characteristicLabel = "V1GATT"
+            )
+            // Automatically enqueue reqVersion (0x01) and reqStartAlertData (0x41) ahead of or
+            // into the post-handshake FIFO TX stream.
+            synchronized(txLock) {
+                val pendingUserCommands = ArrayList(txQueue)
+                txQueue.clear()
+                txQueue.addLast(
+                    QueuedEspTx(
+                        frame = V1EspPacketCodec.encodeReqVersion(),
+                        label = "REQ_VERSION"
+                    )
+                )
+                txQueue.addLast(
+                    QueuedEspTx(
+                        frame = V1EspPacketCodec.encodeReqStartAlertData(),
+                        label = "REQ_START_ALERT_DATA"
+                    )
+                )
+                pendingUserCommands.forEach { cmd ->
+                    if (txQueue.size < MAX_TX_QUEUE_SIZE) {
+                        txQueue.addLast(cmd)
+                    }
+                }
+            }
+            recordValidHeartbeat(currentClockMs())
+        }
+        drainTxQueue()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun drainTxQueue() {
+        while (true) {
+            val next: QueuedEspTx
+            val gatt: BluetoothGatt?
+            synchronized(txLock) {
+                if (!handshakeComplete) return
+                if (txInFlight) return
+                next = txQueue.removeFirstOrNull() ?: return
+                gatt = bluetoothGatt
+                if (gatt != null) {
+                    txInFlight = true
+                }
+            }
+
+            if (gatt == null) {
+                // Headless / injected transport execution (no Android BluetoothGatt attached)
+                val targetUuid = if (next.frame.size > SHORT_CHARACTERISTIC_MAX_BYTES) {
+                    CLIENT_TO_V1_LONG_WRITE_UUID
+                } else {
+                    CLIENT_TO_V1_SHORT_WRITE_UUID
+                }
+                _transmittedFramesHistory.add(next.frame)
+                val customTransport = bleTxTransport
+                val sent = customTransport?.invoke(next.frame, next.label, targetUuid) ?: true
+                BlePacketLogger.logPacket(
+                    direction = BlePacketDirection.TX_WRITE,
+                    characteristicUuid = targetUuid,
+                    bytes = next.frame,
+                    parseSummary = "V1 TX ${next.label} (${if (customTransport != null) "transport=$sent" else "headless"})",
+                    isParserMatch = sent
+                )
+                continue
+            }
+
+            val writeChar = selectWriteCharacteristic(next.frame.size)
+            if (writeChar == null) {
+                synchronized(txLock) { txInFlight = false }
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_TX_NO_WRITE_CHAR",
+                    detail = "No V1 Client-to-V1 write characteristic available for ${next.label}",
+                    characteristicLabel = "V1TX"
+                )
+                return
+            }
+
+            _transmittedFramesHistory.add(next.frame)
+            val initiated = writeCharacteristicCompat(gatt, writeChar, next.frame)
+            BlePacketLogger.logPacket(
+                direction = BlePacketDirection.TX_WRITE,
+                characteristicUuid = writeChar.uuid,
+                bytes = next.frame,
+                parseSummary = "V1 TX ${next.label} (queued=${pendingTxQueueSize}, initiated=$initiated)",
+                isParserMatch = initiated
+            )
+
+            if (!initiated) {
+                synchronized(txLock) { txInFlight = false }
+                continue
+            }
+
+            // Arm safety timeout so a dropped onCharacteristicWrite callback cannot stall the queue.
+            txSafetyJob?.cancel()
+            txSafetyJob = scope?.launch {
+                delay(TX_WRITE_SAFETY_TIMEOUT_MS)
+                val recovered: Boolean
+                synchronized(txLock) {
+                    recovered = txInFlight
+                    txInFlight = false
+                }
+                if (recovered) {
+                    BlePacketLogger.logDiagnosticEvent(
+                        eventType = "V1_TX_TIMEOUT_RECOVERY",
+                        detail = "Write callback timed out after ${TX_WRITE_SAFETY_TIMEOUT_MS}ms for ${next.label} — advancing FIFO queue",
+                        characteristicLabel = "V1TX"
+                    )
+                    drainTxQueue()
+                }
+            }
+            return
+        }
+    }
+
+    private fun selectWriteCharacteristic(frameSize: Int): BluetoothGattCharacteristic? {
+        return if (frameSize > SHORT_CHARACTERISTIC_MAX_BYTES) {
+            longWriteChar ?: shortWriteChar
+        } else {
+            shortWriteChar ?: longWriteChar
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeCharacteristicCompat(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        payload: ByteArray
+    ): Boolean {
+        val props = characteristic.properties
+        val writeType = if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(characteristic, payload, writeType) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.writeType = writeType
+                @Suppress("DEPRECATION")
+                characteristic.value = payload
+                @Suppress("DEPRECATION")
+                gatt.writeCharacteristic(characteristic)
+            }
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun enableNextNotifyCccd(gatt: BluetoothGatt) {
+        val nextChar = synchronized(txLock) { pendingCccdChars.removeFirstOrNull() }
+        if (nextChar == null) {
+            onGattHandshakeComplete()
+            return
+        }
+
+        val notifEnabled = runCatching { gatt.setCharacteristicNotification(nextChar, true) }.getOrDefault(false)
+        val cccd = nextChar.getDescriptor(CCCD_UUID)
+        if (!notifEnabled || cccd == null) {
+            BlePacketLogger.logDiagnosticEvent(
+                eventType = "V1_CCCD_SKIPPED",
+                detail = "Notify char ${BlePacketLogger.shortUuid(nextChar.uuid)} enabled=$notifEnabled cccdPresent=${cccd != null}",
+                characteristicLabel = "V1GATT"
+            )
+            enableNextNotifyCccd(gatt)
+            return
+        }
+
+        val writeStarted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                    BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(cccd)
+            }
+        }.getOrDefault(false)
+
+        BlePacketLogger.logEvent(
+            summary = "V1 CCCD enable ${BlePacketLogger.shortUuid(nextChar.uuid)} started=$writeStarted",
+            characteristicLabel = "V1GATT"
+        )
+
+        if (!writeStarted) {
+            enableNextNotifyCccd(gatt)
+            return
+        }
+
+        cccdSafetyJob?.cancel()
+        cccdSafetyJob = scope?.launch {
+            delay(CCCD_SAFETY_TIMEOUT_MS)
+            if (!handshakeComplete && bluetoothGatt === gatt) {
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_CCCD_SAFETY_FALLBACK",
+                    detail = "CCCD write callback delayed >${CCCD_SAFETY_TIMEOUT_MS}ms — advancing V1 handshake",
+                    characteristicLabel = "V1GATT"
+                )
+                enableNextNotifyCccd(gatt)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeGattInternal(resetBuffers: Boolean) {
+        mtuSafetyJob?.cancel()
+        mtuSafetyJob = null
+        cccdSafetyJob?.cancel()
+        cccdSafetyJob = null
+        txSafetyJob?.cancel()
+        txSafetyJob = null
+
+        val gatt = bluetoothGatt
+        bluetoothGatt = null
+        shortWriteChar = null
+        longWriteChar = null
+        shortNotifyChar = null
+        longNotifyChar = null
+        servicesDiscoveryRequested = false
+        negotiatedMtu = 23
+
+        synchronized(txLock) {
+            handshakeComplete = false
+            txInFlight = false
+            pendingCccdChars.clear()
+            if (resetBuffers) {
+                txQueue.clear()
+            }
+        }
+
+        if (gatt != null) {
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
+        }
+    }
+
+    private fun hasBluetoothConnectPermission(ctx: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (bluetoothGatt != null && bluetoothGatt !== gatt) {
+                runCatching { gatt.close() }
+                return
+            }
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        BlePacketLogger.logDiagnosticEvent(
+                            eventType = "V1_GATT_CONNECT_BAD_STATUS",
+                            detail = "Connected callback returned status=$status — closing GATT",
+                            characteristicLabel = "V1GATT",
+                            flushImmediately = true
+                        )
+                        closeGattInternal(resetBuffers = false)
+                        transitionToState(DetectorAdapterState.RECONNECTING)
+                        return
+                    }
+                    BlePacketLogger.logDiagnosticEvent(
+                        eventType = "V1_GATT_CONNECTED",
+                        detail = "GATT link up (${gatt.device.address}) — requesting MTU=$PREFERRED_ATT_MTU",
+                        characteristicLabel = "V1GATT"
+                    )
+                    servicesDiscoveryRequested = false
+                    val mtuRequested = runCatching { gatt.requestMtu(PREFERRED_ATT_MTU) }.getOrDefault(false)
+                    if (!mtuRequested) {
+                        servicesDiscoveryRequested = true
+                        runCatching { gatt.discoverServices() }
+                    } else {
+                        mtuSafetyJob?.cancel()
+                        mtuSafetyJob = scope?.launch {
+                            delay(MTU_SAFETY_TIMEOUT_MS)
+                            if (!servicesDiscoveryRequested && bluetoothGatt === gatt) {
+                                servicesDiscoveryRequested = true
+                                BlePacketLogger.logDiagnosticEvent(
+                                    eventType = "V1_MTU_SAFETY_FALLBACK",
+                                    detail = "MTU callback delayed >${MTU_SAFETY_TIMEOUT_MS}ms — proceeding to discoverServices()",
+                                    characteristicLabel = "V1GATT"
+                                )
+                                runCatching { gatt.discoverServices() }
+                            }
+                        }
+                    }
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    val wasConnected = state == DetectorAdapterState.CONNECTED
+                    val unexpectedDrop = wasConnected && !manualDisconnect && status != BluetoothGatt.GATT_SUCCESS
+                    BlePacketLogger.logDiagnosticEvent(
+                        eventType = "V1_GATT_DISCONNECTED",
+                        detail = "GATT disconnected (status=$status, wasConnected=$wasConnected, manual=$manualDisconnect)",
+                        characteristicLabel = "V1GATT",
+                        flushImmediately = true
+                    )
+                    closeGattInternal(resetBuffers = true)
+                    clearAlertStateLocked()
+                    publishBogeyFrame(emptyList())
+                    if (unexpectedDrop) {
+                        val targetName = activeDeviceName ?: capabilities.modelName
+                        val targetAddr = activeDeviceAddress
+                        transitionToState(DetectorAdapterState.RECONNECTING)
+                        onConnectionStateChanged(UnidenConnectionState.Connecting(targetName))
+                        if (!targetAddr.isNullOrBlank() && context != null) {
+                            reconnectJob?.cancel()
+                            reconnectJob = scope?.launch {
+                                delay(reconnectBackoffMs)
+                                if (!manualDisconnect && bluetoothGatt == null) {
+                                    connectByAddress(targetAddr)
+                                }
+                            }
+                        }
+                    } else {
+                        transitionToState(DetectorAdapterState.DISCONNECTED)
+                        onConnectionStateChanged(UnidenConnectionState.Disconnected)
+                    }
+                    BlePacketLogger.flushToDiskNow()
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (bluetoothGatt !== gatt) return
+            mtuSafetyJob?.cancel()
+            mtuSafetyJob = null
+            negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) mtu else 23
+            BlePacketLogger.logEvent(
+                summary = "V1 MTU negotiated=$negotiatedMtu (status=$status)",
+                characteristicLabel = "V1GATT"
+            )
+            if (!servicesDiscoveryRequested) {
+                servicesDiscoveryRequested = true
+                runCatching { gatt.discoverServices() }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (bluetoothGatt !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_DISCOVER_FAILED",
+                    detail = "discoverServices failed (status=$status)",
+                    characteristicLabel = "V1GATT",
+                    flushImmediately = true
+                )
+                closeGattInternal(resetBuffers = true)
+                transitionToState(DetectorAdapterState.DISCONNECTED)
+                onConnectionStateChanged(UnidenConnectionState.Error("V1 service discovery failed (status $status)"))
+                return
+            }
+
+            val espService = gatt.getService(ESP_SERVICE_UUID)
+            if (espService == null) {
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_ESP_SERVICE_MISSING",
+                    detail = "ESP service ${BlePacketLogger.shortUuid(ESP_SERVICE_UUID)} not found on ${gatt.device.address}",
+                    characteristicLabel = "V1GATT",
+                    flushImmediately = true
+                )
+                closeGattInternal(resetBuffers = true)
+                transitionToState(DetectorAdapterState.DISCONNECTED)
+                onConnectionStateChanged(UnidenConnectionState.Error("Valentine ESP GATT service not found on ${gatt.device.address}"))
+                return
+            }
+
+            shortWriteChar = espService.getCharacteristic(CLIENT_TO_V1_SHORT_WRITE_UUID)
+            longWriteChar = espService.getCharacteristic(CLIENT_TO_V1_LONG_WRITE_UUID)
+            shortNotifyChar = espService.getCharacteristic(V1_TO_CLIENT_SHORT_NOTIFY_UUID)
+            longNotifyChar = espService.getCharacteristic(V1_TO_CLIENT_LONG_NOTIFY_UUID)
+
+            BlePacketLogger.logEvent(
+                summary = "V1 ESP Service resolved | writeShort=${shortWriteChar != null} writeLong=${longWriteChar != null} notifyShort=${shortNotifyChar != null} notifyLong=${longNotifyChar != null}",
+                characteristicLabel = "V1GATT"
+            )
+
+            val resolvedName = runCatching { gatt.device?.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: activeDeviceName
+                ?: capabilities.modelName
+            activeDeviceName = resolvedName
+            val deviceAddress = gatt.device.address
+            activeDeviceAddress = deviceAddress
+
+            // Preserve persisted AdapterType (e.g., AdapterType.AUTO stays AUTO during auto-discovery).
+            context?.let { ctx ->
+                DetectorAdapterPrefs.saveLastPairedBleEndpoint(
+                    context = ctx,
+                    macAddress = deviceAddress,
+                    serviceOrCharUuid = ESP_SERVICE_UUID.toString(),
+                    adapterType = null
+                )
+            }
+            onPairedEndpointDiscovered?.invoke(deviceAddress, ESP_SERVICE_UUID.toString(), resolvedName)
+            onConnectionStateChanged(
+                UnidenConnectionState.Connected(
+                    deviceName = resolvedName,
+                    deviceAddress = deviceAddress,
+                    isMuted = isMuted
+                )
+            )
+
+            synchronized(txLock) {
+                pendingCccdChars.clear()
+                shortNotifyChar?.let { pendingCccdChars.addLast(it) }
+                longNotifyChar?.let { pendingCccdChars.addLast(it) }
+            }
+            enableNextNotifyCccd(gatt)
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            if (bluetoothGatt !== gatt) return
+            cccdSafetyJob?.cancel()
+            cccdSafetyJob = null
+            BlePacketLogger.logEvent(
+                summary = "V1 CCCD write complete for ${BlePacketLogger.shortUuid(descriptor.characteristic.uuid)} (status=$status)",
+                characteristicLabel = "V1GATT"
+            )
+            enableNextNotifyCccd(gatt)
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (bluetoothGatt !== gatt) return
+            txSafetyJob?.cancel()
+            txSafetyJob = null
+            synchronized(txLock) {
+                txInFlight = false
+            }
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_TX_WRITE_STATUS_ERR",
+                    detail = "onCharacteristicWrite ${BlePacketLogger.shortUuid(characteristic.uuid)} status=$status",
+                    characteristicLabel = "V1TX"
+                )
+            }
+            drainTxQueue()
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            if (bluetoothGatt !== gatt) return
+            onEspBytesReceived(
+                bytes = value,
+                characteristicUuid = characteristic.uuid,
+                nowMs = currentClockMs()
+            )
+        }
+
+        @Deprecated("Deprecated in Android 13; kept for API 26-32 compatibility")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+            if (bluetoothGatt !== gatt) return
+            val value = characteristic.value ?: return
+            onEspBytesReceived(
+                bytes = value,
+                characteristicUuid = characteristic.uuid,
+                nowMs = currentClockMs()
+            )
+        }
+    }
+}

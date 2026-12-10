@@ -59,6 +59,7 @@ object DetectorBleUuidRegistry {
                 nameMatch || uuidMatch
             }
         )
+        add(AdapterType.V1_GEN2 to V1Gen2Adapter.V1_SCAN_MATCHER)
     }
 
     fun registerMatcher(adapterType: AdapterType, matcher: BleDetectorServiceMatcher) {
@@ -138,11 +139,12 @@ class UnidenR8BleManager(
         ): List<ScanFilter> {
             val filters = mutableListOf<ScanFilter>()
 
-            // Known Uniden BLE service UUIDs (screen-off hardware offload on Android 8.1+ / targetSdk 36)
+            // Known Uniden & Valentine One Gen2 ESP BLE service UUIDs (screen-off hardware offload on Android 8.1+ / targetSdk 36)
             listOf(
                 UnidenPacketParser.R8W_SERVICE_UUID,
                 UnidenPacketParser.UNIDEN_SERVICE_UUID,
-                UnidenPacketParser.NUS_SERVICE_UUID
+                UnidenPacketParser.NUS_SERVICE_UUID,
+                V1Gen2Adapter.ESP_SERVICE_UUID
             ).forEach { uuid ->
                 runCatching {
                     filters.add(
@@ -216,6 +218,11 @@ class UnidenR8BleManager(
                 name.contains("Uniden", ignoreCase = true)
         }
 
+        internal fun isLikelyDetectorName(name: String): Boolean {
+            return isLikelyUnidenName(name) ||
+                DetectorBleUuidRegistry.matchesAnyRegisteredDetector(name, emptyList())
+        }
+
         @SuppressLint("MissingPermission")
         fun refreshPairedDevices(context: Context): List<PairedBtDevice> {
             if (!hasBluetoothPermissions(context)) {
@@ -239,7 +246,7 @@ class UnidenR8BleManager(
                 PairedBtDevice(
                     name = name,
                     address = device.address,
-                    likelyUnidenR8 = isLikelyUnidenName(name),
+                    likelyUnidenR8 = isLikelyDetectorName(name),
                     majorDeviceClass = majorClass,
                     isWearable = wearable
                 )
@@ -320,7 +327,27 @@ class UnidenR8BleManager(
     }
 
     private val discoveredDevices = ConcurrentHashMap<String, BluetoothDevice>()
+    private val discoveredServiceUuids = ConcurrentHashMap<String, List<UUID>>()
     private val scannedEntries = ConcurrentHashMap<String, ScannedBleDevice>()
+
+    /**
+     * Pre-GATT routing interceptor invoked before opening Uniden GATT characteristics.
+     * Returns `true` when [RadarAdapterCoordinator] routes the target peripheral to a non-Uniden
+     * adapter (e.g. [V1Gen2Adapter]) so Uniden GATT is never opened on a V1 device.
+     */
+    var onExternalAdapterDeviceSelected: ((device: BluetoothDevice, deviceName: String, serviceUuids: List<UUID>, passiveDiscovery: Boolean) -> Boolean)? = null
+
+    /**
+     * Returns `true` when a non-Uniden adapter (e.g. [V1Gen2Adapter]) currently holds an active
+     * detector connection, preventing passive discovery scans from interrupting it.
+     */
+    var isExternalAdapterConnected: (() -> Boolean)? = null
+
+    fun getDiscoveredServiceUuids(address: String): List<UUID> =
+        discoveredServiceUuids[address].orEmpty()
+
+    fun getScannedDeviceName(address: String): String? =
+        scannedEntries[address]?.name
     private val pendingCccdQueue = ArrayDeque<BluetoothGattCharacteristic>()
     private val pendingTxQueue = ArrayDeque<PendingTxCommand>()
     private var descriptorWriteInFlight = false
@@ -460,7 +487,9 @@ class UnidenR8BleManager(
             wasDetectorConnectedThisSession = false
             RadarAppState.setWasDetectorConnectedThisSession(false)
         }
-        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected &&
+            (gatt != null || isExternalAdapterConnected?.invoke() == true)
+        ) {
             sessionDiscoveryRetryJob?.cancel()
             sessionDiscoveryRetryJob = null
             passiveDiscoveryRetryCount = 0
@@ -506,7 +535,7 @@ class UnidenR8BleManager(
         val activeGattMatch = connectedGattDevices.firstOrNull { device ->
             effectivePreferred.isNotBlank() && device.address.equals(effectivePreferred, ignoreCase = true)
         } ?: connectedGattDevices.firstOrNull { device ->
-            isLikelyUnidenName(runCatching { device.name }.getOrNull().orEmpty())
+            isLikelyDetectorName(runCatching { device.name }.getOrNull().orEmpty())
         }
         if (activeGattMatch != null) {
             passiveFastPathAttemptedThisWindow = true
@@ -524,7 +553,7 @@ class UnidenR8BleManager(
         val fastPathCandidate = bondedDevices.firstOrNull { device ->
             effectivePreferred.isNotBlank() && device.address.equals(effectivePreferred, ignoreCase = true)
         } ?: bondedDevices.firstOrNull { device ->
-            isLikelyUnidenName(runCatching { device.name }.getOrNull().orEmpty())
+            isLikelyDetectorName(runCatching { device.name }.getOrNull().orEmpty())
         } ?: effectivePreferred
             .takeIf { it.isNotBlank() && BluetoothAdapter.checkBluetoothAddress(it.uppercase()) }
             ?.let { mac -> runCatching { adapter.getRemoteDevice(mac.uppercase()) }.getOrNull() }
@@ -573,7 +602,7 @@ class UnidenR8BleManager(
         val bondedUnidenAddresses = bondedDevices
             .filter { device ->
                 val name = runCatching { device.name }.getOrNull().orEmpty()
-                isLikelyUnidenName(name) ||
+                isLikelyDetectorName(name) ||
                     (effectivePreferred.isNotBlank() && device.address.equals(effectivePreferred, ignoreCase = true))
             }
             .mapNotNull { it.address }
@@ -610,7 +639,7 @@ class UnidenR8BleManager(
         if (effectivePreferred.isNotBlank()) return true
         if (!hasBluetoothPermissions()) return false
         val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrElse { emptySet() }
-        return bonded.any { isLikelyUnidenName(runCatching { it.name }.getOrNull().orEmpty()) }
+        return bonded.any { isLikelyDetectorName(runCatching { it.name }.getOrNull().orEmpty()) }
     }
 
     private fun scheduleColdStartRetryIfConfigured() {
@@ -635,7 +664,9 @@ class UnidenR8BleManager(
         sessionDiscoveryRetryJob = scope.launch {
             delay(delayMs)
             if (manualDisconnect || wasDetectorConnectedThisSession) return@launch
-            if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+            if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected &&
+                (gatt != null || isExternalAdapterConnected?.invoke() == true)
+            ) {
                 return@launch
             }
             if (!hasBluetoothPermissions() || bluetoothAdapter?.isEnabled != true) return@launch
@@ -660,7 +691,9 @@ class UnidenR8BleManager(
         sessionDiscoveryDeadlineJob?.cancel()
         sessionDiscoveryDeadlineJob = null
         if (!isPassiveSessionDiscovery) return
-        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected && gatt != null) {
+        if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected &&
+            (gatt != null || isExternalAdapterConnected?.invoke() == true)
+        ) {
             isPassiveSessionDiscovery = false
             sessionDiscoveryRetryJob?.cancel()
             sessionDiscoveryRetryJob = null
@@ -728,7 +761,7 @@ class UnidenR8BleManager(
             .getOrElse { emptySet() }
             .filter { device ->
                 val name = runCatching { device.name }.getOrNull().orEmpty()
-                isLikelyUnidenName(name) ||
+                isLikelyDetectorName(name) ||
                     (preferred.isNotBlank() && device.address.equals(preferred, ignoreCase = true))
             }
             .mapNotNull { it.address }
@@ -829,12 +862,21 @@ class UnidenR8BleManager(
             ?: ""
 
         val serviceUuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
-        val likelyKnownDetector = isLikelyUnidenName(deviceName) ||
+        if (serviceUuids.isNotEmpty()) {
+            discoveredServiceUuids[address] = serviceUuids
+        }
+        val likelyKnownDetector = isLikelyDetectorName(deviceName) ||
             DetectorBleUuidRegistry.matchesAnyRegisteredDetector(deviceName, serviceUuids)
 
         if (deviceName.isBlank() && !likelyKnownDetector) return
 
-        val displayName = deviceName.ifBlank { "Radar Detector" }
+        val displayName = deviceName.ifBlank {
+            if (DetectorBleUuidRegistry.matchesAdapterType(AdapterType.V1_GEN2, deviceName, serviceUuids)) {
+                "Valentine One V1 Gen2"
+            } else {
+                "Radar Detector"
+            }
+        }
         val isBonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
 
         discoveredDevices[address] = device
@@ -892,7 +934,7 @@ class UnidenR8BleManager(
         val match = pool.firstOrNull {
             preferredAddress.isNotBlank() && it.address.equals(preferredAddress, ignoreCase = true)
         } ?: pool.firstOrNull {
-            isLikelyUnidenName(runCatching { it.name }.getOrNull().orEmpty())
+            isLikelyDetectorName(runCatching { it.name }.getOrNull().orEmpty())
         } ?: discoveredDevices.values.firstOrNull {
             val addr = it.address
             (preferredAddress.isNotBlank() && addr.equals(preferredAddress, ignoreCase = true)) ||
@@ -960,6 +1002,16 @@ class UnidenR8BleManager(
             return
         }
 
+        val deviceName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: scannedEntries[device.address]?.name
+            ?: "Radar Detector"
+        val serviceUuids = discoveredServiceUuids[device.address].orEmpty()
+        if (onExternalAdapterDeviceSelected?.invoke(device, deviceName, serviceUuids, passiveDiscovery) == true) {
+            // Routed to external adapter (e.g. V1Gen2Adapter); never open Uniden GATT on this peripheral.
+            cancelDiscoveryAndCloseUnidenGatt()
+            return
+        }
+
         isPassiveSessionDiscovery = passiveDiscovery
         if (!passiveDiscovery) {
             sessionDiscoveryDeadlineJob?.cancel()
@@ -977,13 +1029,30 @@ class UnidenR8BleManager(
         packetCounter = 0L
 
         targetDevice = device
-        val deviceName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: scannedEntries[device.address]?.name
-            ?: "Radar Detector"
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Connecting(deviceName))
         RadarAppState.appendLog("R8 BLE", "Connecting GATT to $deviceName (${device.address})")
 
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    /**
+     * Stops BLE scanning, cancels Uniden discovery/reconnect timers, and closes any active Uniden
+     * GATT client without overwriting `RadarAppState.unidenConnectionState` (used when handing off
+     * a session to another adapter such as [V1Gen2Adapter]).
+     */
+    @SuppressLint("MissingPermission")
+    fun cancelDiscoveryAndCloseUnidenGatt() {
+        isPassiveSessionDiscovery = false
+        sessionDiscoveryDeadlineJob?.cancel()
+        sessionDiscoveryDeadlineJob = null
+        sessionDiscoveryRetryJob?.cancel()
+        sessionDiscoveryRetryJob = null
+        passiveDiscoveryRetryCount = 0
+        reconnectJob?.cancel()
+        reconnectJob = null
+        stopBleScanInternal(updateStandaloneIfIdle = false)
+        targetDevice = null
+        closeGattOnly()
     }
 
     @SuppressLint("MissingPermission")
@@ -1408,6 +1477,15 @@ class UnidenR8BleManager(
             )
             return
         }
+        val deviceName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: scannedEntries[device.address]?.name
+            ?: "Radar Detector"
+        val serviceUuids = discoveredServiceUuids[device.address].orEmpty()
+        if (onExternalAdapterDeviceSelected?.invoke(device, deviceName, serviceUuids, false) == true) {
+            cancelDiscoveryAndCloseUnidenGatt()
+            return
+        }
+
         stopBleScan()
         manualDisconnect = false
         reconnectJob?.cancel()
@@ -1415,9 +1493,6 @@ class UnidenR8BleManager(
         packetCounter = 0L
 
         targetDevice = device
-        val deviceName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: scannedEntries[device.address]?.name
-            ?: "Radar Detector"
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Connecting(deviceName))
         RadarAppState.appendLog("R8 BLE", "Reconnecting GATT to $deviceName (${device.address})")
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)

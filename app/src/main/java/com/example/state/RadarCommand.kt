@@ -21,6 +21,7 @@ sealed interface RadarCommand {
     data class ConnectR8Address(val address: String) : RadarCommand
     data object DisconnectR8 : RadarCommand
     data class SetR8SensitivityMode(val mode: UnidenSensitivityMode) : RadarCommand
+    data class SetAdapterType(val adapterType: AdapterType) : RadarCommand
     data class SetUnidenDetectorModel(val model: UnidenDetectorModel, val autoDetect: Boolean = false) : RadarCommand
     data class SendDetectorCommand(val command: DetectorCommand) : RadarCommand
 

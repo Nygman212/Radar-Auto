@@ -249,7 +249,7 @@ data class DetectorCapabilities(
         )
 
         val VALENTINE_V1_GEN2 = DetectorCapabilities(
-            modelName = "Valentine One Gen2",
+            modelName = "Valentine One V1 Gen2",
             shortName = "V1",
             supportsFrequency = true,
             supportsArrows = true,
@@ -288,6 +288,15 @@ sealed interface DetectorCommand {
     data object UserMark : DetectorCommand
     data class SetSensitivityMode(val mode: UnidenSensitivityMode) : DetectorCommand
     data class V1AnalyzerMode(val mode: V1AnalyzerModeOption) : DetectorCommand
+
+    companion object {
+        /**
+         * Canonical factory alias for dispatching V1 Analyzer Mode changes without adding
+         * a duplicate sealed subtype across exhaustive adapter `when` blocks.
+         */
+        @Suppress("FunctionName")
+        fun SetV1AnalyzerMode(mode: V1AnalyzerModeOption): DetectorCommand = V1AnalyzerMode(mode)
+    }
 }
 
 /**

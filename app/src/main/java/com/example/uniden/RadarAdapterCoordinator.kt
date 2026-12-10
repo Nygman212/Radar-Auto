@@ -12,6 +12,7 @@ import com.example.state.AlertEncounter
 import com.example.state.DetectorAdapterState
 import com.example.state.DetectorCapabilities
 import com.example.state.DetectorCommand
+import com.example.state.DetectorSessionMode
 import com.example.state.GeoLockoutRule
 import com.example.state.RadarAppState
 import com.example.state.RadarAppState.R8CommandFeedback
@@ -24,12 +25,13 @@ import com.example.trip.TripSessionTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /**
  * Boundary D coordinator owning radar detector adapter selection/factory ([AdapterType]:
- * `AUTO`, `UNIDEN`, `V1_GEN2` with safe fallback handling until Phase 10 registers `V1Gen2Adapter`),
- * [UnidenR8BleManager] lifecycle wiring, adapter state/capability collection, detector command
- * dispatch, and hardware mute latch orchestration.
+ * `AUTO`, `UNIDEN`, `V1_GEN2`), [UnidenR8BleManager] & [V1Gen2Adapter] lifecycle wiring,
+ * adapter state/capability collection, detector command dispatch, and hardware mute latch
+ * orchestration.
  */
 class RadarAdapterCoordinator(
     private val context: Context,
@@ -321,7 +323,49 @@ class RadarAdapterCoordinator(
         bleManager = bleManager,
         audioManager = audioManager,
         tripTracker = tripTracker,
-        onActiveRadarVisualChanged = onActiveRadarVisualChanged
+        onActiveRadarVisualChanged = onActiveRadarVisualChanged,
+        sendActiveAdapterCommand = { cmd -> sendCommandToActiveAdapter(cmd) }
+    )
+
+    val v1Gen2Adapter: V1Gen2Adapter = V1Gen2Adapter(
+        context = context,
+        scope = scope,
+        targetDeviceAddressProvider = {
+            RadarAppState.settings.value.preferredR8Address.trim().ifBlank { null }
+        },
+        onMuteStateUpdated = { muted ->
+            if (activeAdapter === v1Gen2Adapter) {
+                syncHardwareMuteState(muted)
+            }
+        },
+        onAnalyzerModeUpdated = { mode ->
+            if (activeAdapter === v1Gen2Adapter) {
+                RadarAppState.updateV1AnalyzerMode(mode)
+            }
+        },
+        onVersionReceived = { version ->
+            RadarAppState.appendLog("V1 BLE", "Valentine One V1 Gen2 firmware: $version")
+        },
+        onConnectionStateChanged = { connState ->
+            if (activeAdapter === v1Gen2Adapter) {
+                RadarAppState.updateUnidenConnectionState(connState)
+                if (connState is UnidenConnectionState.Connected) {
+                    RadarAppState.setWasDetectorConnectedThisSession(true)
+                    RadarAppState.updateDetectorSessionMode(DetectorSessionMode.R8_ACTIVE)
+                }
+                onEvaluateStandaloneLockoutCue()
+            }
+        },
+        onPairedEndpointDiscovered = { macAddress, serviceUuid, _ ->
+            scope.launch {
+                // Preserve persisted AdapterType (e.g., AUTO stays AUTO during auto-discovery).
+                settingsStore.savePreferredR8Address(
+                    address = macAddress,
+                    serviceOrCharUuid = serviceUuid,
+                    adapterType = null
+                )
+            }
+        }
     )
 
     @Volatile
@@ -333,8 +377,16 @@ class RadarAdapterCoordinator(
     private var connectionStateJob: Job? = null
     private var capabilityCollectorJob: Job? = null
 
-    private val bogeyFrameCallback: (List<Bogey>) -> Unit = { bogeys ->
-        RadarAppState.updateActiveNormalizedBogeys(bogeys)
+    private val v1BogeyFrameCallback: (List<Bogey>) -> Unit = { bogeys ->
+        if (activeAdapter === v1Gen2Adapter) {
+            telemetryCoordinator.handleBogeyFrame(
+                bogeys = bogeys,
+                cachedAutoMuteZones = cachedAutoMuteZonesProvider(),
+                cachedLockoutRules = cachedLockoutRulesProvider(),
+                capabilities = v1Gen2Adapter.capabilities,
+                onCompletedEncounter = onCompletedEncounter
+            )
+        }
     }
 
     private val adapterStateCallback: (DetectorAdapterState) -> Unit = { adapterState ->
@@ -348,6 +400,14 @@ class RadarAdapterCoordinator(
     }
 
     init {
+        bleManager.isExternalAdapterConnected = {
+            activeAdapter === v1Gen2Adapter &&
+                (v1Gen2Adapter.isGattConnected() ||
+                    RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected)
+        }
+        bleManager.onExternalAdapterDeviceSelected = { device, deviceName, serviceUuids, _ ->
+            routeDiscoveredDeviceToActiveAdapter(device, deviceName, serviceUuids)
+        }
         bindActiveAdapter(resolveAdapterForType(selectedAdapterType), teardownPrevious = false)
     }
 
@@ -356,36 +416,133 @@ class RadarAdapterCoordinator(
     fun getActiveAdapter(): RadarDetectorAdapter = activeAdapter
 
     /**
-     * Resolves [AdapterType] (`AUTO`, `UNIDEN`, `V1_GEN2`) to a concrete [RadarDetectorAdapter].
-     * Until Phase 10 registers `V1Gen2Adapter`, `V1_GEN2` safely falls back to [UnidenAdapter].
+     * Persists and selects the user's [AdapterType] (`AUTO`, `UNIDEN`, `V1_GEN2`), cleanly tearing
+     * down the prior adapter's GATT client, coroutines, TX queues, and watchdogs on switch.
      */
     fun selectAdapterType(type: AdapterType): RadarDetectorAdapter {
-        val previousAdapter = activeAdapter
         selectedAdapterType = type
         DetectorAdapterPrefs.setAdapterType(context, type)
         val targetAdapter = resolveAdapterForType(type)
-        if (previousAdapter !== targetAdapter) {
-            previousAdapter.clearListeners()
-            previousAdapter.disconnect()
-            bindActiveAdapter(targetAdapter, teardownPrevious = false)
+        if (activeAdapter !== targetAdapter) {
+            switchSessionAdapter(targetAdapter)
         } else {
-            bindActiveAdapter(targetAdapter, teardownPrevious = true)
+            RadarAppState.updateActiveDetectorCapabilities(activeAdapter.capabilities)
+            RadarAppState.updateDetectorAdapterState(activeAdapter.state)
         }
         return activeAdapter
     }
 
     private fun resolveAdapterForType(type: AdapterType): RadarDetectorAdapter {
         return when (type) {
-            AdapterType.AUTO,
             AdapterType.UNIDEN -> bleManager.unidenAdapter
-            AdapterType.V1_GEN2 -> {
-                RadarAppState.appendLog(
-                    "ADAPTER",
-                    "V1 Gen2 adapter requested — using safe Uniden fallback until Phase 10 V1Gen2Adapter registration"
-                )
-                bleManager.unidenAdapter
+            AdapterType.V1_GEN2 -> v1Gen2Adapter
+            AdapterType.AUTO -> {
+                if (activeAdapter === v1Gen2Adapter && v1Gen2Adapter.isGattConnected()) {
+                    v1Gen2Adapter
+                } else {
+                    val lastUuid = RadarAppState.settings.value.lastPairedBleUuid
+                        .ifBlank { DetectorAdapterPrefs.getLastPairedBleUuid(context) }
+                    if (lastUuid.equals(V1Gen2Adapter.ESP_SERVICE_UUID.toString(), ignoreCase = true)) {
+                        v1Gen2Adapter
+                    } else {
+                        bleManager.unidenAdapter
+                    }
+                }
             }
         }
+    }
+
+    private fun shouldRouteToV1Adapter(
+        device: BluetoothDevice,
+        deviceName: String,
+        serviceUuids: List<UUID>
+    ): Boolean {
+        val matchesV1 = DetectorBleUuidRegistry.matchesAdapterType(
+            adapterType = AdapterType.V1_GEN2,
+            deviceName = deviceName,
+            serviceUuids = serviceUuids
+        )
+        if (matchesV1) return true
+
+        val matchesUniden = DetectorBleUuidRegistry.matchesAdapterType(
+            adapterType = AdapterType.UNIDEN,
+            deviceName = deviceName,
+            serviceUuids = serviceUuids
+        )
+        if (matchesUniden) return false
+
+        if (selectedAdapterType == AdapterType.V1_GEN2) {
+            return true
+        }
+
+        if (selectedAdapterType == AdapterType.AUTO) {
+            val savedMac = RadarAppState.settings.value.preferredR8Address
+                .ifBlank { DetectorAdapterPrefs.getLastPairedBleMac(context) }
+            val savedUuid = RadarAppState.settings.value.lastPairedBleUuid
+                .ifBlank { DetectorAdapterPrefs.getLastPairedBleUuid(context) }
+            if (savedMac.isNotBlank() &&
+                device.address.equals(savedMac, ignoreCase = true) &&
+                savedUuid.equals(V1Gen2Adapter.ESP_SERVICE_UUID.toString(), ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Pre-GATT device router invoked by [UnidenR8BleManager] before opening Uniden GATT.
+     *
+     * - If the target device is a V1 Gen2 / V1connection LE peripheral (or matches saved V1 mode),
+     *   switches only the active session adapter to [v1Gen2Adapter] (preserving persisted
+     *   [AdapterType.AUTO] when in Auto-Detect), stops BLE scanning / tears down Uniden GATT, and
+     *   connects [v1Gen2Adapter]'s own BLE GATT client. Returns `true` so Uniden GATT is never opened.
+     * - If the target device is Uniden while [activeAdapter] is [v1Gen2Adapter], cleanly tears down
+     *   [v1Gen2Adapter] and switches the active session back to [UnidenAdapter] (preserving `AUTO`),
+     *   returning `false` so [UnidenR8BleManager] proceeds with Uniden GATT connection.
+     */
+    private fun routeDiscoveredDeviceToActiveAdapter(
+        device: BluetoothDevice,
+        deviceName: String,
+        serviceUuids: List<UUID>
+    ): Boolean {
+        if (shouldRouteToV1Adapter(device, deviceName, serviceUuids)) {
+            bleManager.cancelDiscoveryAndCloseUnidenGatt()
+            if (activeAdapter !== v1Gen2Adapter) {
+                switchSessionAdapter(v1Gen2Adapter)
+            }
+            RadarAppState.appendLog(
+                "V1 BLE",
+                "Routing $deviceName (${device.address}) to Valentine One V1 Gen2 adapter (pref=${selectedAdapterType.storageKey})"
+            )
+            v1Gen2Adapter.connectDevice(device)
+            return true
+        }
+
+        if (activeAdapter === v1Gen2Adapter) {
+            switchSessionAdapter(bleManager.unidenAdapter)
+        }
+        return false
+    }
+
+    /**
+     * Switches the active session adapter without overwriting persisted [selectedAdapterType],
+     * cleanly tearing down the prior adapter's GATT callbacks, coroutines, TX queues, and watchdogs.
+     */
+    private fun switchSessionAdapter(targetAdapter: RadarDetectorAdapter) {
+        val previousAdapter = activeAdapter
+        if (previousAdapter === targetAdapter) return
+
+        previousAdapter.clearListeners()
+        if (previousAdapter === bleManager.unidenAdapter) {
+            bleManager.cancelDiscoveryAndCloseUnidenGatt()
+            bleManager.unidenAdapter.onGattDisconnected(unexpected = false)
+        } else {
+            previousAdapter.disconnect()
+        }
+        handleRawUnidenAlert(null)
+        RadarAppState.updateActiveNormalizedBogeys(emptyList())
+        bindActiveAdapter(targetAdapter, teardownPrevious = false)
     }
 
     private fun bindActiveAdapter(adapter: RadarDetectorAdapter, teardownPrevious: Boolean) {
@@ -404,8 +561,11 @@ class RadarAdapterCoordinator(
             }
         } else {
             adapter.clearListeners()
-            adapter.onBogeyFrame(bogeyFrameCallback)
+            adapter.onBogeyFrame(v1BogeyFrameCallback)
             adapter.onStateChange(adapterStateCallback)
+            if (adapter === v1Gen2Adapter) {
+                RadarAppState.updateV1AnalyzerMode(v1Gen2Adapter.activeAnalyzerMode)
+            }
         }
         RadarAppState.updateActiveDetectorCapabilities(adapter.capabilities)
         RadarAppState.updateDetectorAdapterState(adapter.state)
@@ -418,6 +578,15 @@ class RadarAdapterCoordinator(
             cachedLockoutRules = cachedLockoutRulesProvider(),
             onCompletedEncounter = onCompletedEncounter
         )
+    }
+
+    fun sendCommandToActiveAdapter(command: DetectorCommand): Boolean {
+        val current = activeAdapter
+        return if (current === bleManager.unidenAdapter) {
+            bleManager.sendDetectorCommand(command)
+        } else {
+            current.sendCommand(command)
+        }
     }
 
     fun startStateCollectors() {
@@ -475,13 +644,13 @@ class RadarAdapterCoordinator(
         )
     }
 
-    fun sendMuteCommand(): Boolean = bleManager.sendMuteCommand()
+    fun sendMuteCommand(): Boolean = sendCommandToActiveAdapter(DetectorCommand.Mute)
 
     /**
      * Handles all detector-specific [RadarCommand]s (`MuteR8`, `UserMarkR8`, `AutoConnectR8`,
      * `StartSessionDetectorScan`, `StartBleScan`, `StopBleScan`, `ConnectR8Device`,
-     * `ConnectR8Address`, `DisconnectR8`, `SetR8SensitivityMode`, `SetUnidenDetectorModel`,
-     * `SendDetectorCommand`).
+     * `ConnectR8Address`, `DisconnectR8`, `SetR8SensitivityMode`, `SetAdapterType`,
+     * `SetUnidenDetectorModel`, `SendDetectorCommand`).
      *
      * Returns `true` if [command] was a detector command handled here, or `false` otherwise.
      */
@@ -489,12 +658,15 @@ class RadarAdapterCoordinator(
         return when (command) {
             is RadarCommand.MuteR8 -> {
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
+                val caps = activeAdapter.capabilities
+                val modelName = caps.modelName
                 val targetMuted = command.targetMuted ?: RadarAppState.r8Muted.value
-                val sent = if (targetMuted) {
-                    bleManager.sendMuteCommand()
+                val sent = if (!caps.supportsRemoteMute) {
+                    false
+                } else if (targetMuted) {
+                    sendCommandToActiveAdapter(DetectorCommand.Mute)
                 } else {
-                    bleManager.sendUnmuteCommand()
+                    sendCommandToActiveAdapter(DetectorCommand.Unmute)
                 }
                 if (connected) {
                     val verb = if (targetMuted) "MUTE" else "UNMUTE"
@@ -514,8 +686,19 @@ class RadarAdapterCoordinator(
             }
             RadarCommand.UserMarkR8 -> {
                 val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
-                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
-                val sent = bleManager.sendUserMarkCommand()
+                val caps = activeAdapter.capabilities
+                val modelName = caps.modelName
+                if (!caps.supportsUserMark) {
+                    RadarAppState.publishR8CommandFeedback(
+                        R8CommandFeedback(
+                            command = "USER MARK",
+                            deliveredToHardware = false,
+                            message = "User Mark not supported by $modelName"
+                        )
+                    )
+                    return true
+                }
+                val sent = sendCommandToActiveAdapter(DetectorCommand.UserMark)
                 if (connected) {
                     RadarAppState.publishR8CommandFeedback(
                         R8CommandFeedback(
@@ -568,7 +751,17 @@ class RadarAdapterCoordinator(
                 true
             }
             is RadarCommand.SetR8SensitivityMode -> {
-                telemetryCoordinator.setManualSensitivityMode(command.mode)
+                if (activeAdapter.capabilities.adapterType == AdapterType.UNIDEN) {
+                    telemetryCoordinator.setManualSensitivityMode(command.mode)
+                }
+                true
+            }
+            is RadarCommand.SetAdapterType -> {
+                val resolved = selectAdapterType(command.adapterType)
+                RadarAppState.appendLog(
+                    "ADAPTER",
+                    "Hardware preference set to ${command.adapterType.displayName} (active=${resolved.capabilities.modelName})"
+                )
                 true
             }
             is RadarCommand.SetUnidenDetectorModel -> {
@@ -581,10 +774,37 @@ class RadarAdapterCoordinator(
                 } else {
                     bleManager.unidenAdapter.setUserSelectedModel(command.model)
                 }
+                if (activeAdapter === bleManager.unidenAdapter) {
+                    RadarAppState.updateActiveDetectorCapabilities(bleManager.unidenAdapter.capabilities)
+                }
                 true
             }
             is RadarCommand.SendDetectorCommand -> {
-                telemetryCoordinator.sendDetectorCommand(command.command)
+                val cmd = command.command
+                if (cmd is DetectorCommand.V1AnalyzerMode) {
+                    RadarAppState.updateV1AnalyzerMode(cmd.mode)
+                    val sent = sendCommandToActiveAdapter(cmd)
+                    val modelName = activeAdapter.capabilities.modelName
+                    val modeLabel = when (cmd.mode) {
+                        com.example.state.V1AnalyzerModeOption.ALL_BOGEYS -> "All Bogeys"
+                        com.example.state.V1AnalyzerModeOption.LOGIC -> "Logic"
+                        com.example.state.V1AnalyzerModeOption.ADVANCED_LOGIC -> "Advanced Logic"
+                    }
+                    RadarAppState.publishR8CommandFeedback(
+                        R8CommandFeedback(
+                            command = "V1 MODE",
+                            deliveredToHardware = sent,
+                            message = if (sent) {
+                                "$modelName mode set to $modeLabel"
+                            } else {
+                                "$modelName mode queued ($modeLabel)"
+                            }
+                        )
+                    )
+                    RadarAppState.appendLog("V1 MODE", "$modelName analyzer mode -> $modeLabel (sent=$sent)")
+                } else {
+                    telemetryCoordinator.sendDetectorCommand(cmd)
+                }
                 true
             }
             else -> false
@@ -595,7 +815,10 @@ class RadarAdapterCoordinator(
      * Cleanly disconnects the active BLE detector and resets adapter listeners & heartbeat watchdogs.
      */
     fun disconnectDetector(teardownListeners: Boolean = false) {
-        activeAdapter.clearListeners()
+        bleManager.stopBleScan()
+        v1Gen2Adapter.clearListeners()
+        v1Gen2Adapter.disconnect()
+        bleManager.unidenAdapter.clearListeners()
         bleManager.disconnect(clearAdapterListenersOnTeardown = teardownListeners)
         if (!teardownListeners) {
             bindActiveAdapter(activeAdapter, teardownPrevious = false)
@@ -608,6 +831,8 @@ class RadarAdapterCoordinator(
         capabilityCollectorJob?.cancel()
         capabilityCollectorJob = null
         telemetryCoordinator.cancelJobs()
+        bleManager.onExternalAdapterDeviceSelected = null
+        bleManager.isExternalAdapterConnected = null
         bleManager.stopBleScan()
         disconnectDetector(teardownListeners = true)
     }

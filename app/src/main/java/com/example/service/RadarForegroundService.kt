@@ -225,7 +225,10 @@ class RadarForegroundService : Service() {
                 adapterState != com.example.uniden.DetectorAdapterState.DISCONNECTED ||
                 preferredR8Address.isNotBlank() ||
                 lastPairedBleUuid.isNotBlank() ||
-                pairedDevices.any { it.likelyUnidenR8 }
+                pairedDevices.any {
+                    it.likelyUnidenR8 ||
+                        com.example.uniden.DetectorBleUuidRegistry.matchesAnyRegisteredDetector(it.name, emptyList())
+                }
         }
     }
 
@@ -2390,7 +2393,7 @@ class RadarForegroundService : Service() {
             RadarAppState.appendLog("LOCKOUT", "Saved manual geofence mute for ${alert.band.displayName} ${alert.formattedFrequency()}")
         }
         if (!alert.isMuted) {
-            bleManager.sendMuteCommand()
+            adapterCoordinator.sendMuteCommand()
         }
     }
 

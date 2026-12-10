@@ -117,7 +117,8 @@ class UnidenTelemetryCoordinator(
     private val audioManager: AlertAudioManager,
     private val tripTracker: TripSessionTracker,
     val sessionManager: SessionManager = SessionManager(),
-    private val onActiveRadarVisualChanged: () -> Unit = {}
+    private val onActiveRadarVisualChanged: () -> Unit = {},
+    private val sendActiveAdapterCommand: (DetectorCommand) -> Boolean = { bleManager.sendDetectorCommand(it) }
 ) {
     private val controller = BsmFilterAndModeController().apply {
         val existingMode = RadarAppState.unidenAutomation.value.activeMode
@@ -250,7 +251,7 @@ class UnidenTelemetryCoordinator(
                 (nowMs - lastGpsLossMuteTxAtMs) > 10_000L
             ) {
                 lastGpsLossMuteTxAtMs = nowMs
-                bleManager.sendDetectorCommand(DetectorCommand.Mute)
+                sendActiveAdapterCommand(DetectorCommand.Mute)
                 RadarAppState.appendLog(
                     "GPS-LOSS MUTE",
                     "Muted ${capabilityNormalizedAlert.band.displayName} in $zoneLabel until GPS lock recovers"
@@ -440,7 +441,7 @@ class UnidenTelemetryCoordinator(
                 ) {
                     lastAutoLockoutMuteAtMs = nowMs
                     RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
-                    bleManager.sendDetectorCommand(DetectorCommand.Mute)
+                    sendActiveAdapterCommand(DetectorCommand.Mute)
                     RadarAppState.appendLog("LOCKOUT", "Auto-muted via $lockoutReason (max 30s)")
                 }
                 return
@@ -683,10 +684,10 @@ class UnidenTelemetryCoordinator(
         ) {
             lastAutoLockoutMuteAtMs = nowMs
             RadarAppState.startAutoMuteHold(VoiceAlertPolicy.MAX_MUTE_DURATION_MS, nowMs)
-            bleManager.sendDetectorCommand(DetectorCommand.Mute)
+            sendActiveAdapterCommand(DetectorCommand.Mute)
             RadarAppState.appendLog("LOCKOUT", "Auto-muted via ${suppression.reason} (max 30s)")
         } else if (timedAutoMute.shouldSendBleMute && !promotedAlert.isMuted && capabilities.supportsRemoteMute) {
-            bleManager.sendDetectorCommand(DetectorCommand.Mute)
+            sendActiveAdapterCommand(DetectorCommand.Mute)
             RadarAppState.appendLog(
                 "AUTO-MUTE",
                 "${promotedAlert.band.displayName} auto-muted after ${timedAutoMute.delaySec}s (BLE TX)"
@@ -934,7 +935,11 @@ class UnidenTelemetryCoordinator(
         drivingMode: DrivingEnvironmentMode = RadarAppState.drivingEnvironmentMode.value
     ) {
         val speedMph = if (location.hasSpeed()) location.speed * 2.23693629 else RadarAppState.currentSpeedMph.value
-        if (isConnected && settings.autoR8ModeEnabled) {
+        val activeCaps = RadarAppState.activeDetectorCapabilities.value
+        if (isConnected &&
+            settings.autoR8ModeEnabled &&
+            activeCaps.adapterType == com.example.state.AdapterType.UNIDEN
+        ) {
             val switched = controller.evaluateLocationAwareModeSwitch(
                 environmentMode = drivingMode,
                 settings = settings,
@@ -942,8 +947,8 @@ class UnidenTelemetryCoordinator(
                 speedMph = speedMph
             ) ?: controller.evaluateAutoModeSwitch(speedMph, settings, nowMs)
             if (switched != null) {
-                val sent = bleManager.sendDetectorCommand(DetectorCommand.SetSensitivityMode(switched))
-                val modelName = RadarAppState.activeDetectorCapabilities.value.modelName
+                val sent = sendActiveAdapterCommand(DetectorCommand.SetSensitivityMode(switched))
+                val modelName = activeCaps.modelName
                 RadarAppState.appendLog(
                     "R8 MODE",
                     "Auto-switched $modelName mode to ${switched.displayName} (${drivingMode.displayName}, ${speedMph.toInt()} mph, ${if (sent) "BLE TX" else "queued"})"
@@ -955,7 +960,7 @@ class UnidenTelemetryCoordinator(
 
     fun setManualSensitivityMode(mode: UnidenSensitivityMode): Boolean {
         controller.forceSetMode(mode)
-        val sent = bleManager.sendDetectorCommand(DetectorCommand.SetSensitivityMode(mode))
+        val sent = sendActiveAdapterCommand(DetectorCommand.SetSensitivityMode(mode))
         publishAutomationState()
         val isConnected = RadarAppState.unidenConnectionState.value is com.example.state.UnidenConnectionState.Connected
         val modelName = if (isConnected) RadarAppState.activeDetectorCapabilities.value.modelName.ifBlank { "Radar" } else "Radar"
@@ -983,7 +988,7 @@ class UnidenTelemetryCoordinator(
     fun sendDetectorCommand(command: DetectorCommand): Boolean {
         return when (command) {
             is DetectorCommand.SetSensitivityMode -> setManualSensitivityMode(command.mode)
-            else -> bleManager.sendDetectorCommand(command)
+            else -> sendActiveAdapterCommand(command)
         }
     }
 
