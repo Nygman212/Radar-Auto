@@ -265,11 +265,16 @@ object ApiKeyVault {
         }
     }
 
+    private fun readOptionalBuildConfigString(fieldName: String): String? =
+        runCatching {
+            BuildConfig::class.java.getField(fieldName).get(null) as? String
+        }.getOrNull()
+
     fun buildConfigGeminiApiKey(): String? {
         val raw = if (hasTestBuildConfigOverride) {
             testBuildConfigGeminiOverride
         } else {
-            runCatching { BuildConfig.GEMINI_API_KEY }.getOrNull()
+            readOptionalBuildConfigString("GEMINI_API_KEY")
         }
         return sanitizeApiKey(raw)
     }
@@ -278,7 +283,7 @@ object ApiKeyVault {
         val raw = if (hasTestBuildConfigOverride) {
             testBuildConfigTomTomOverride
         } else {
-            runCatching { BuildConfig.TOMTOM_API_KEY }.getOrNull()
+            readOptionalBuildConfigString("TOMTOM_API_KEY")
         }
         return sanitizeApiKey(raw)
     }
