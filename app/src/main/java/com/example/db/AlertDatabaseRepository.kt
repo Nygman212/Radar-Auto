@@ -37,6 +37,8 @@ class AlertDatabaseRepository(
     private val alertDao: AlertHistoryDao = database.alertHistoryDao()
     private val zoneDao: AutoMuteZoneDao = database.autoMuteZoneDao()
     private val rejectedDao: RejectedSuggestionDao = database.rejectedSuggestionDao()
+    private val learnedRoadControlDao: LearnedRoadControlDao = database.learnedRoadControlDao()
+    private val importedTrafficCameraDao: ImportedTrafficCameraDao = database.importedTrafficCameraDao()
     private val migrationMutex = Mutex()
     @Volatile private var migrationChecked = false
     @Volatile private var lastPruneAtMs = 0L
@@ -431,4 +433,84 @@ class AlertDatabaseRepository(
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Learned Road Controls (Personal Stop Signs & Traffic Lights)
+    // -------------------------------------------------------------------------
+
+    fun observeLearnedRoadControls(): Flow<List<LearnedRoadControlEntity>> =
+        learnedRoadControlDao.observeAll().distinctUntilChanged()
+
+    suspend fun getLearnedRoadControlsSnapshot(): List<LearnedRoadControlEntity> =
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.getAll()
+        }
+
+    suspend fun upsertLearnedRoadControl(entity: LearnedRoadControlEntity) {
+        if (!isValidCoordinate(entity.latitude, entity.longitude)) return
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.upsert(entity)
+        }
+    }
+
+    suspend fun updateRoadControlStatus(
+        id: String,
+        status: String,
+        updatedAtMs: Long = clock()
+    ) {
+        if (id.isBlank()) return
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.updateStatus(id, status, updatedAtMs)
+        }
+    }
+
+    suspend fun updateRoadControlType(
+        id: String,
+        controlType: String,
+        updatedAtMs: Long = clock()
+    ) {
+        if (id.isBlank()) return
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.updateControlType(id, controlType, updatedAtMs)
+        }
+    }
+
+    suspend fun deleteRoadControl(id: String) {
+        if (id.isBlank()) return
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.deleteById(id)
+        }
+    }
+
+    suspend fun clearAllLearnedRoadControls() {
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.deleteAll()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // User-Imported Traffic Cameras (GeoJSON / JSON / CSV)
+    // -------------------------------------------------------------------------
+
+    fun observeImportedCameras(): Flow<List<ImportedTrafficCameraEntity>> =
+        importedTrafficCameraDao.observeAll().distinctUntilChanged()
+
+    suspend fun replaceImportedCameras(cameras: List<ImportedTrafficCameraEntity>) {
+        val valid = cameras.filter { isValidCoordinate(it.latitude, it.longitude) }
+        withContext(Dispatchers.IO) {
+            importedTrafficCameraDao.replaceAll(valid)
+        }
+    }
+
+    suspend fun getImportedCameras(): List<ImportedTrafficCameraEntity> =
+        withContext(Dispatchers.IO) {
+            importedTrafficCameraDao.getAll()
+        }
+
+    suspend fun clearImportedCameras() {
+        withContext(Dispatchers.IO) {
+            importedTrafficCameraDao.deleteAll()
+        }
+    }
 }
+

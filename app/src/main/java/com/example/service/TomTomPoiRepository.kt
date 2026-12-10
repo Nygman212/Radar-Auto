@@ -53,7 +53,7 @@ object TomTomPoiRepository {
         apiKeyOverride: String? = null
     ): List<RoutePoi> {
         if (categories.isEmpty()) return emptyList()
-        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) return emptyList()
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.POI)) return emptyList()
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyList()
         val origin = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) } ?: routePoints.firstOrNull()
         val sampled = subsampleUpcomingRoute(routePoints, origin, maxSamples = MAX_ROUTE_SAMPLES)
@@ -84,7 +84,7 @@ object TomTomPoiRepository {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.POI)
                     }
                     Log.w(TAG, "TomTom searchAlongRoute HTTP ${resp.code}")
                     return emptyList()
@@ -103,7 +103,7 @@ object TomTomPoiRepository {
         apiKeyOverride: String? = null
     ): List<RoutePoi> {
         if (categories.isEmpty()) return emptyList()
-        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) return emptyList()
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.POI)) return emptyList()
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyList()
         val categorySet = categories.joinToString(",") { it.tomTomCategorySet }
         val url = String.format(
@@ -130,7 +130,7 @@ object TomTomPoiRepository {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.POI)
                     }
                     Log.w(TAG, "TomTom nearbySearch HTTP ${resp.code}")
                     return emptyList()
@@ -161,7 +161,7 @@ object TomTomPoiRepository {
             }
         }
 
-        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(nowMs)) return null
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.EV_AVAILABILITY, nowMs)) return null
         val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return null
         val url = "${MapsConfig.TOMTOM_SEARCH_BASE_URL}/chargingAvailability.json" +
             "?chargingAvailability=${Uri.encode(cleanId)}&key=$apiKey"
@@ -176,7 +176,7 @@ object TomTomPoiRepository {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.EV_AVAILABILITY)
                     }
                     Log.w(TAG, "TomTom chargingAvailability HTTP ${resp.code}")
                     return null

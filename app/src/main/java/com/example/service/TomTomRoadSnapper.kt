@@ -526,7 +526,7 @@ object TomTomRoadSnapper {
         fixes: List<RawGpsFix>,
         apiKeyOverride: String? = null
     ): List<LatLngPoint>? {
-        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) return null
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROAD_SNAP)) return null
         val cleanKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return null
         if (fixes.size < 2) return null
 
@@ -542,7 +542,7 @@ object TomTomRoadSnapper {
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     if (apiKeyOverride == null && (response.code == 401 || response.code == 403)) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROAD_SNAP)
                     }
                     return null
                 }

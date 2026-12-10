@@ -416,6 +416,35 @@ class SabreClient(private val context: Context) {
         fun isHandshakeCached(pluginPkg: String): Boolean =
             pluginPkg in sessionHandshakeConfirmedPackages && cachedDiscoveryProfiles[pluginPkg] != null
 
+        fun checkInstalledSabrePlugin(context: Context): String? {
+            val pm = context.packageManager
+            var found: String? = null
+            for (pkg in KNOWN_PLUGIN_PACKAGES) {
+                val installed = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(pkg, 0)
+                    }
+                    true
+                }.getOrDefault(false)
+                if (installed) {
+                    found = pkg
+                    break
+                }
+            }
+            if (found == null) {
+                found = runCatching {
+                    pm.queryBroadcastReceivers(Intent(handshakeActionFor("app.sabre.wzsabre")), 0)
+                        .mapNotNull { it.activityInfo?.packageName }
+                        .firstOrNull { it.startsWith("app.sabre.") }
+                }.getOrNull()
+            }
+            RadarAppState.updateWzSabreInstalled(installed = found != null, pluginPackage = found)
+            return found
+        }
+
         internal fun invalidateCachedHandshake(pluginPkg: String? = null) {
             if (pluginPkg == null) {
                 sessionHandshakeConfirmedPackages.clear()
@@ -819,6 +848,7 @@ class SabreClient(private val context: Context) {
             val safePayload = payload ?: "{}"
             val errorMsg = extractErrorMessage(safePayload)
             if (!sourcePackage.isNullOrBlank()) {
+                RadarAppState.updateWzSabreInstalled(installed = true, pluginPackage = sourcePackage)
                 if (errorMsg == null) {
                     sessionHandshakeConfirmedPackages.add(sourcePackage)
                 }
@@ -1374,6 +1404,7 @@ class SabreClient(private val context: Context) {
         }
         cachedPluginPackage = found
         lastPluginScanMs = now
+        RadarAppState.updateWzSabreInstalled(installed = found != null, pluginPackage = found)
         return found
     }
 

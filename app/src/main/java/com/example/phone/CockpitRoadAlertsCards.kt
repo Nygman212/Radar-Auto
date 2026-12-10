@@ -1297,22 +1297,41 @@ internal fun UnifiedPriorityThreatCard(
                 }
             }
 
+            val headerText = com.example.state.DriverModeSilo.formatThreatHeaderForMode(driverMode, primary)
+            val rawSubtitleText = com.example.state.DriverModeSilo.formatThreatSubtitleForMode(driverMode, primary)
+            val isInlineWazeCard = !primary.isRadar && primary.isSabreAlert
+            val sanitizedWazeSub = if (isInlineWazeCard) {
+                com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
+                    rawText = rawSubtitleText,
+                    primaryHeaderOrLabel = headerText
+                )
+            } else {
+                rawSubtitleText
+            }
+            val primaryDisplayLine = if (isInlineWazeCard) {
+                com.example.auto.TopLeftWazeHazardHudView.formatInlineWazePrimaryText(headerText, sanitizedWazeSub)
+            } else {
+                headerText
+            }
+
             Text(
-                text = com.example.state.DriverModeSilo.formatThreatHeaderForMode(driverMode, primary),
+                text = primaryDisplayLine,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                maxLines = if (isInlineWazeCard) 2 else 1,
                 overflow = TextOverflow.Ellipsis
             )
 
-            Text(
-                text = com.example.state.DriverModeSilo.formatThreatSubtitleForMode(driverMode, primary),
-                style = MaterialTheme.typography.bodySmall,
-                color = tc.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (!isInlineWazeCard && rawSubtitleText.isNotBlank()) {
+                Text(
+                    text = rawSubtitleText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tc.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             if (showRadarBars) {
                 val maxBars = primary.radarMaxBars.coerceAtLeast(1)

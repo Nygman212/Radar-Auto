@@ -231,7 +231,7 @@ object NavigatorHolder {
         val statusLabel = if (hasKey) {
             "TomTom Navigation Ready"
         } else {
-            "Add TomTom key in Settings → API Keys & Integrations"
+            "OpenMaps Ready (OSRM)"
         }
         val hasActiveDestination = RadarAppState.activeDestination.value != null
         if (!initialized) {
@@ -239,7 +239,7 @@ object NavigatorHolder {
             if (!hasActiveDestination) {
                 RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, statusLabel)
             }
-            RadarAppState.appendLog("NAV", statusLabel, isWarning = !hasKey)
+            RadarAppState.appendLog("NAV", statusLabel, isWarning = false)
         } else if (!hasActiveDestination &&
             RadarAppState.navSdkStatus.value != NavSdkStatus.READY
         ) {
@@ -626,13 +626,8 @@ object NavigatorHolder {
         val directPreview = buildDirectCorridorPreview(initialOrigin, effectiveDestination)
         applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
 
-        if (!MapsConfig.hasConfiguredTomTomKey()) {
-            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "TomTom key required for road routing")
-            RadarAppState.appendLog("NAV", "Direct heading preview active (add a TomTom key in Settings → API Keys & Integrations for traffic routing)", isWarning = true)
-            return
-        }
-
-        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "TomTom routing to ${effectiveDestination.name}...")
+        val providerLabel = MapProviderRegistry.activeRoutingProviderLabel()
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Routing to ${effectiveDestination.name}...")
         if (usedEntrancePinOverride) {
             RadarAppState.appendLog(
                 "NAV",
@@ -643,10 +638,10 @@ object NavigatorHolder {
             val detail = resolvedOriginInfo?.fallbackReason ?: "temporary origin"
             RadarAppState.appendLog(
                 "NAV",
-                "Dead-zone origin fallback ($detail) — dispatching TomTom route immediately & armed first-fix refresh -> ${effectiveDestination.name}"
+                "Dead-zone origin fallback ($detail) — dispatching $providerLabel route immediately & armed first-fix refresh -> ${effectiveDestination.name}"
             )
         } else {
-            RadarAppState.appendLog("NAV", "Computing fastest TomTom Traffic route -> ${effectiveDestination.name}")
+            RadarAppState.appendLog("NAV", "Computing fastest $providerLabel route -> ${effectiveDestination.name}")
         }
 
         isRecalculatingRoute = true
@@ -663,7 +658,7 @@ object NavigatorHolder {
                 } else {
                     initialOrigin
                 }
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = resolvedOrigin,
                     destination = effectiveDestination,
                     vehicleHeadingDeg = sanitizedHeading,
@@ -698,7 +693,7 @@ object NavigatorHolder {
                     val statusMsg = if (outcome.timedOut) {
                         "Route timed out (12s) — retrying on next fix"
                     } else {
-                        "TomTom offline — retrying on next fix"
+                        "Routing offline — retrying on next fix"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
                     RadarAppState.appendLog("NAV", "$statusMsg -> ${effectiveDestination.name}", isWarning = true)
@@ -718,7 +713,6 @@ object NavigatorHolder {
     fun recalculateForRoutePreferences() {
         if (isSimulationActive()) return
         val currentDest = RadarAppState.activeDestination.value ?: return
-        if (!MapsConfig.hasConfiguredTomTomKey()) return
         val resolvedOrigin = resolveOriginForRouting() ?: return
         val origin = resolvedOrigin.point
         val sanitizedHeading = if (resolvedOrigin.usedDeadZoneFallback) null else resolveSanitizedVehicleHeadingDeg()
@@ -742,7 +736,7 @@ object NavigatorHolder {
             var applied = false
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = origin,
                     destination = currentDest,
                     waypoint = waypoint,
@@ -765,7 +759,7 @@ object NavigatorHolder {
                     applyPlan(chosen, alternatives = plans, selectedIndex = 0)
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated ($prefTags)")
-                    RadarAppState.appendLog("NAV", "Recalculated TomTom route with preferences: $prefTags")
+                    RadarAppState.appendLog("NAV", "Recalculated ${chosen.routingProvider} route with preferences: $prefTags")
                 } else {
                     pendingTimeoutRetryReroute = true
                     val msg = if (outcome.timedOut) {
@@ -820,7 +814,7 @@ object NavigatorHolder {
             var applied = false
             try {
                 val waypointPt = LatLngPoint(poi.lat, poi.lng)
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = origin,
                     destination = currentDest,
                     waypoint = waypointPt,
@@ -850,7 +844,7 @@ object NavigatorHolder {
                     val statusMsg = if (outcome.timedOut) {
                         "Pit-stop timed out (12s) — retrying on next fix"
                     } else {
-                        "Pit-stop saved (TomTom offline)"
+                        "Pit-stop saved (routing offline)"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
                     RadarAppState.appendLog("PIT-STOP", "Could not fetch waypoint route; keeping current path", isWarning = true)
@@ -888,7 +882,7 @@ object NavigatorHolder {
         routeFetchJob = scope.launch {
             var applied = false
             try {
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = origin,
                     destination = currentDest,
                     vehicleHeadingDeg = sanitizedHeading,
@@ -976,20 +970,20 @@ object NavigatorHolder {
         val previousStep = RadarAppState.navStepPreview.value
         isRecalculatingRoute = true
         publishRecalculatingPreview(currentDest)
-        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Calculating TomTom detour...")
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Calculating detour...")
         RadarAppState.appendLog(
             "DETOUR",
             if (resolvedOrigin.usedDeadZoneFallback) {
-                "Requesting TomTom alternate corridor using dead-zone fallback (${resolvedOrigin.fallbackReason})"
+                "Requesting alternate corridor using dead-zone fallback (${resolvedOrigin.fallbackReason})"
             } else {
-                "Requesting TomTom alternate corridor via bypass waypoint"
+                "Requesting alternate corridor via bypass waypoint"
             }
         )
 
         routeFetchJob = scope.launch {
             var applied = false
             try {
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = origin,
                     destination = currentDest,
                     waypoint = bypass,
@@ -1341,13 +1335,13 @@ object NavigatorHolder {
             "REROUTE",
             "Off-route detected from live GPS (${String.format(java.util.Locale.US, "%.5f,%.5f", effectiveOrigin.lat, effectiveOrigin.lng)}" +
                 (sanitizedHeading?.let { ", hdg=$it°" } ?: ", hdg=omitted") +
-                ") — silently updating TomTom route toward ${destination.name}"
+                ") — silently updating route toward ${destination.name}"
         )
 
         routeFetchJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = effectiveOrigin,
                     destination = destination,
                     waypoint = waypoint,
@@ -1367,7 +1361,7 @@ object NavigatorHolder {
                     applyPlan(primary, alternatives = resolved, selectedIndex = 0)
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated -> ${destination.name}")
-                    RadarAppState.appendLog("REROUTE", "New TomTom route active toward ${destination.name}")
+                    RadarAppState.appendLog("REROUTE", "New ${primary.routingProvider} route active toward ${destination.name}")
                 } else {
                     pendingTimeoutRetryReroute = true
                     val reason = if (outcome.timedOut) "timed out (12s)" else "offline"
@@ -1397,23 +1391,17 @@ object NavigatorHolder {
         val activeStop = RadarAppState.activePitStop.value
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg()
 
-        if (!MapsConfig.hasConfiguredTomTomKey()) {
-            val directPreview = buildDirectCorridorPreview(origin, destination)
-            applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
-            isRecalculatingRoute = false
-            return
-        }
-
+        val providerLabel = MapProviderRegistry.activeRoutingProviderLabel()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Locking route to live GPS...")
         RadarAppState.appendLog(
             "NAV",
-            "First live GNSS fix acquired — recalculating TomTom route from true position -> ${destination.name}"
+            "First live GNSS fix acquired — recalculating $providerLabel route from true position -> ${destination.name}"
         )
 
         routeFetchJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = origin,
                     destination = destination,
                     waypoint = waypoint,
@@ -1499,7 +1487,7 @@ object NavigatorHolder {
         currentRemainingSeconds: Int,
         remainingMeters: Double
     ) {
-        if (!MapsConfig.hasConfiguredTomTomKey()) return
+        if (!MapsConfig.canAttemptTomTomNetwork(TomTomEndpointFamily.ROUTING)) return
         if (isRecalculatingRoute || isTrafficReevaluating) return
         if (remainingMeters < MIN_REMAINING_METERS_FOR_REEVAL) return
 
@@ -1519,7 +1507,7 @@ object NavigatorHolder {
         trafficReevalJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = TomTomRoutingClient.fetchRoutesSuspend(
+                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
                     origin = liveOrigin,
                     destination = destination,
                     waypoint = waypoint,
@@ -2685,8 +2673,8 @@ object NavigatorHolder {
             ),
             totalDistanceMeters = distMeters,
             totalDurationSeconds = durationSec,
-            routeSummary = "TomTom Traffic",
-            routingProvider = TomTomRoutingClient.PROVIDER_LABEL
+            routeSummary = MapProviderRegistry.activeRoutingProviderLabel(),
+            routingProvider = MapProviderRegistry.activeRoutingProviderLabel()
         )
     }
 

@@ -128,6 +128,7 @@ fun DiagnosticsCh19StatusBanner(
     onAdvanceQuip: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (com.example.BuildConfig.IS_PLAY_STORE) return
     val colors = RadarTheme.colors
     val safeQuips = DIAGNOSTICS_CH19_QUIPS
     val activeQuip = safeQuips[quipIndex.mod(safeQuips.size)]
@@ -224,6 +225,7 @@ fun DiagnosticsChannel19BanditCard(
     isTestCbAudioEnabled: Boolean = banditPreferences.banditModeEnabled &&
         banditPreferences.banditVoicePromptsEnabled
 ) {
+    if (com.example.BuildConfig.IS_PLAY_STORE) return
     val colors = RadarTheme.colors
     val isMasterOn = banditPreferences.banditModeEnabled
     val primaryTextColor = if (colors.isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)

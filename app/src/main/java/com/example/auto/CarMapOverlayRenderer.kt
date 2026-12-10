@@ -20,9 +20,11 @@ import com.example.state.AircraftTarget
 import com.example.state.LatLngPoint
 import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RiskTier
+import com.example.state.RoadControlSource
 import com.example.state.ThreatRouteSegment
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
+import com.example.state.UpcomingRoadControl
 import com.example.state.VehicleProfile
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
@@ -54,7 +56,7 @@ import kotlin.math.sqrt
  * - Active Navigation Route Corridor & Risk Segments (full-opacity cyan with dark high-contrast outer casing)
  * - Speed & Red-Light Traffic Camera Markers
  * - ADS-B Aircraft Markers
- * - Deterministic persistent layer z-ordering from bottom to top on the map canvas.
+ * - deterministic persistent layer z-ordering from bottom to top on the map canvas.
  */
 class CarMapOverlayRenderer {
 
@@ -67,11 +69,13 @@ class CarMapOverlayRenderer {
     private val breadcrumbOverlayScratch = ArrayList<Overlay>(32)
     private val cameraMarkers = mutableListOf<Marker>()
     private val aircraftMarkers = mutableListOf<Marker>()
+    private val roadControlMarkers = mutableListOf<Marker>()
     private var lastBreadcrumbSig: Int? = null
     private var lastDeadReckoningSig: Int? = null
     private var lastRouteSig: Int? = null
     private var lastCameraSig: Int? = null
     private var lastAircraftSig: Int? = null
+    private var lastRoadControlSig: Int? = null
 
     // Reusable per-instance drawing primitives & scratch buffers for 60fps camera/location ticks
     private val scratchPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -123,6 +127,9 @@ class CarMapOverlayRenderer {
 
     private var lastAircraftMapRef: WeakReference<MapView>? = null
     private val aircraftMarkerPool = HashMap<String, Marker>(32)
+
+    private var lastRoadControlMapRef: WeakReference<MapView>? = null
+    private val roadControlMarkerPool = HashMap<String, Marker>(48)
 
     fun routeOverlayList(): List<Overlay> = readOnlyRouteOverlays
 
@@ -1331,6 +1338,104 @@ class CarMapOverlayRenderer {
         return true
     }
 
+    fun renderRoadControlMarkers(
+        map: MapView,
+        showRoadControls: Boolean,
+        controls: List<UpcomingRoadControl>,
+        hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE,
+        carPoint: LatLngPoint? = null,
+        carHeadingDeg: Double? = null,
+        activeRoutePoints: List<LatLngPoint> = emptyList()
+    ): Boolean {
+        val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
+        var sig = if (showRoadControls) 1 else 0
+        if (showRoadControls) {
+            sig = 31 * sig + (normalizedScale * 100f).roundToInt()
+            val limit = minOf(controls.size, 32)
+            for (i in 0 until limit) {
+                val rc = controls[i]
+                sig = 31 * sig + rc.id.hashCode()
+                sig = 31 * sig + rc.controlType.ordinal
+                sig = 31 * sig + (rc.latitude * 10_000).roundToInt()
+                sig = 31 * sig + (rc.longitude * 10_000).roundToInt()
+            }
+        }
+        if (lastRoadControlSig == sig) return false
+        lastRoadControlSig = sig
+
+        if (lastRoadControlMapRef?.get() !== map) {
+            roadControlMarkerPool.clear()
+            lastRoadControlMapRef = WeakReference(map)
+        }
+
+        if (roadControlMarkers.isNotEmpty()) {
+            map.overlays.removeAll(roadControlMarkers)
+            roadControlMarkers.clear()
+        }
+
+        if (showRoadControls && controls.isNotEmpty()) {
+            val ctx = map.context
+            val limit = minOf(controls.size, 32)
+            for (i in 0 until limit) {
+                val rc = controls[i]
+                if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                        eventLat = rc.latitude,
+                        eventLng = rc.longitude,
+                        carPoint = carPoint,
+                        carHeadingDeg = carHeadingDeg,
+                        routePoints = activeRoutePoints
+                    )
+                ) {
+                    continue
+                }
+                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                    eventLat = rc.latitude,
+                    eventLng = rc.longitude,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = activeRoutePoints,
+                    baseAlpha = 0.88f
+                )
+                if (fadeAlpha <= 0.01f) continue
+                val existing = roadControlMarkerPool[rc.id]
+                val marker = existing ?: Marker(map).also { created ->
+                    created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    created.isFlat = false
+                    created.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                    created.subDescription = ROAD_CONTROL_MARKER_TAG
+                    roadControlMarkerPool[rc.id] = created
+                }
+                val pos = marker.position
+                if (pos == null) {
+                    marker.position = GeoPoint(rc.latitude, rc.longitude)
+                } else if (pos.latitude != rc.latitude || pos.longitude != rc.longitude) {
+                    pos.setCoords(rc.latitude, rc.longitude)
+                }
+                marker.alpha = fadeAlpha
+                val isLearned = rc.source == RoadControlSource.LEARNED
+                val styleTag = "${rc.controlType.name}_${isLearned}_${(normalizedScale * 100f).roundToInt()}"
+                if (existing == null || marker.relatedObject != styleTag) {
+                    if (ctx != null) {
+                        marker.icon = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                            context = ctx,
+                            controlType = rc.controlType,
+                            hazardIconScale = normalizedScale,
+                            isLearned = isLearned
+                        )
+                    }
+                    marker.title = rc.controlType.label
+                    val roadSuffix = rc.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                    marker.snippet = "${rc.source.label}$roadSuffix"
+                    marker.relatedObject = styleTag
+                }
+                // Insert ahead of active threat markers so road controls stay below threat pins
+                roadControlMarkers.add(marker)
+                map.overlays.add(marker)
+            }
+        }
+        return true
+    }
+
     fun reset() {
         breadcrumbPolylines.clear()
         liveBreadcrumbTailCasingPolyline = null
@@ -1340,10 +1445,13 @@ class CarMapOverlayRenderer {
         breadcrumbOverlayScratch.clear()
         cameraMarkers.clear()
         aircraftMarkers.clear()
+        roadControlMarkers.clear()
         cameraMarkerPool.clear()
         aircraftMarkerPool.clear()
+        roadControlMarkerPool.clear()
         lastCameraMapRef = null
         lastAircraftMapRef = null
+        lastRoadControlMapRef = null
         lastCameraIconScale = Float.NaN
         lastCameraIconDensity = Float.NaN
         deadReckoningGeoScratch.clear()
@@ -1363,6 +1471,7 @@ class CarMapOverlayRenderer {
         lastRouteSig = null
         lastCameraSig = null
         lastAircraftSig = null
+        lastRoadControlSig = null
         scratchPaint.reset()
         scratchPath.rewind()
         scratchRect.setEmpty()
@@ -1397,6 +1506,7 @@ class CarMapOverlayRenderer {
         const val LIVE_TAIL_TURN_MIN_DIST_METERS: Double = 4.0
         const val LIVE_TAIL_TURN_HEADING_DELTA_DEG: Float = 15.0f
         private const val LIVE_TAIL_TRIM_SNAP_METERS: Double = 30.0
+        const val ROAD_CONTROL_MARKER_TAG: String = "ROAD_CONTROL_MARKER"
 
         /**
          * Canonical vehicle avatar target canvas pixel size shared across Android Auto and Phone Map,
@@ -1760,6 +1870,7 @@ class CarMapOverlayRenderer {
             val tier5GeofenceRings = ArrayList<Overlay>(16)
             val tier6TrafficPolylines = ArrayList<Overlay>(16)
             val tier7ActiveRoutes = ArrayList<Overlay>(8)
+            val tier75RoadControls = ArrayList<Overlay>(32)
             val tier8MarkersAndHazards = ArrayList<Overlay>(64)
             val tier9ZoneBadges = ArrayList<Overlay>(1)
             val tier10Vehicle = ArrayList<Overlay>(1)
@@ -1781,6 +1892,7 @@ class CarMapOverlayRenderer {
                 tier5GeofenceRings.clear()
                 tier6TrafficPolylines.clear()
                 tier7ActiveRoutes.clear()
+                tier75RoadControls.clear()
                 tier8MarkersAndHazards.clear()
                 tier9ZoneBadges.clear()
                 tier10Vehicle.clear()
@@ -2747,6 +2859,7 @@ class CarMapOverlayRenderer {
                 val tier5GeofenceRings = scratch.tier5GeofenceRings
                 val tier6TrafficPolylines = scratch.tier6TrafficPolylines
                 val tier7ActiveRoutes = scratch.tier7ActiveRoutes
+                val tier75RoadControls = scratch.tier75RoadControls
                 val tier8MarkersAndHazards = scratch.tier8MarkersAndHazards
                 val tier9ZoneBadges = scratch.tier9ZoneBadges
                 val tier10Vehicle = scratch.tier10Vehicle
@@ -2772,6 +2885,7 @@ class CarMapOverlayRenderer {
                             tier5GeofenceRings.add(ov)
                         }
                         ov in breadcrumbSet || ov is Polyline -> tier4Breadcrumbs.add(ov)
+                        ov is Marker && ov.subDescription == ROAD_CONTROL_MARKER_TAG -> tier75RoadControls.add(ov)
                         else -> tier8MarkersAndHazards.add(ov)
                     }
                 }
@@ -2813,6 +2927,7 @@ class CarMapOverlayRenderer {
                 ordered.addAll(tier5GeofenceRings)
                 ordered.addAll(tier6TrafficPolylines)
                 ordered.addAll(tier7ActiveRoutes)
+                ordered.addAll(tier75RoadControls)
                 ordered.addAll(tier9ZoneBadges)
                 ordered.addAll(tier8MarkersAndHazards)
                 ordered.addAll(tier10Vehicle)

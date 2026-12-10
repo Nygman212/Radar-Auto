@@ -2058,6 +2058,7 @@ fun DiagnosticsPlayCompliantAaLayoutCard(
     onTogglePlayCompliantAaLayout: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (com.example.BuildConfig.IS_PLAY_STORE) return
     val colors = RadarTheme.colors
     val primaryTextColor = colors.textPrimary
     val secondaryTextColor = colors.textSecondary

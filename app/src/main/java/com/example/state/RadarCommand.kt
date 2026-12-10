@@ -81,4 +81,16 @@ sealed interface RadarCommand {
     data object CalibrateGForceZero : RadarCommand
     data object DisconnectAndExit : RadarCommand
     data object FinishCarApp : RadarCommand
+
+    // Learned Road Controls (Stop Signs & Traffic Lights)
+    data class ConfirmRoadControl(val id: String) : RadarCommand
+    data class DismissRoadControl(val id: String) : RadarCommand
+    data class ToggleRoadControlType(val id: String) : RadarCommand
+    data class DeleteRoadControl(val id: String) : RadarCommand
+    data object ClearLearnedRoadControls : RadarCommand
+
+    // Traffic Camera Database Import & Regional Refresh
+    data object RefreshRegionalCamerasNow : RadarCommand
+    data object ReloadImportedCameras : RadarCommand
 }
+

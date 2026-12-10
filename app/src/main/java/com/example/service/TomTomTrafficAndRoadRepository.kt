@@ -66,12 +66,8 @@ object TomTomTrafficAndRoadRepository {
         apiKeyOverride: String? = null
     ): Map<String, FavoriteEtaSummary> {
         if (favorites.isEmpty()) return emptyMap()
-        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
-        if (apiKey == null) {
-            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Matrix")
-            return emptyMap()
-        }
-        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) {
+        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyMap()
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TRAFFIC)) {
             return emptyMap()
         }
         val cappedFavs = favorites.take(10)
@@ -95,12 +91,13 @@ object TomTomTrafficAndRoadRepository {
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
                     if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.TRAFFIC)
                     }
                     RadarAppState.recordTomTomApiResult(
                         httpCode = resp.code,
                         latencyMs = elapsedMs,
-                        endpoint = "Matrix"
+                        endpoint = "Matrix",
+                        isPrimaryEndpoint = false
                     )
                     Log.w(TAG, "TomTom Matrix v2 HTTP ${resp.code}")
                     return emptyMap()
@@ -208,12 +205,8 @@ object TomTomTrafficAndRoadRepository {
         routePoints: List<LatLngPoint>,
         apiKeyOverride: String? = null
     ): List<TrafficIncident> {
-        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey())
-        if (apiKey == null) {
-            RadarAppState.recordTomTomApiResult(missingKey = true, endpoint = "Traffic")
-            return emptyList()
-        }
-        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown()) {
+        val apiKey = MapsConfig.sanitizeApiKey(apiKeyOverride ?: MapsConfig.tomTomApiKey()) ?: return emptyList()
+        if (apiKeyOverride == null && MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TRAFFIC)) {
             return emptyList()
         }
         val origin = LatLngPoint(location.latitude, location.longitude)
@@ -240,12 +233,13 @@ object TomTomTrafficAndRoadRepository {
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
                     if (apiKeyOverride == null && (resp.code == 401 || resp.code == 403)) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.TRAFFIC)
                     }
                     RadarAppState.recordTomTomApiResult(
                         httpCode = resp.code,
                         latencyMs = elapsedMs,
-                        endpoint = "Traffic"
+                        endpoint = "Traffic",
+                        isPrimaryEndpoint = false
                     )
                     Log.w(TAG, "TomTom Traffic Incidents v5 HTTP ${resp.code}")
                     return emptyList()

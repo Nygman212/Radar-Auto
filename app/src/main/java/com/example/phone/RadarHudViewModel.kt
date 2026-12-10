@@ -171,6 +171,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val telemetryStats = RadarAppState.telemetryStats
     val sabreStatus = RadarAppState.sabreStatus
     val sabrePluginPackage = RadarAppState.sabrePluginPackage
+    val isWzSabreInstalled: StateFlow<Boolean> = RadarAppState.isWzSabreInstalled
+    val dismissedSabreAlertIds: StateFlow<Set<String>> = RadarAppState.dismissedSabreAlertIds
     val sabreDiagnostic = RadarAppState.sabreDiagnostic
     val sabreIpcDiagnostics = RadarAppState.sabreIpcDiagnostics
     val lastSabrePollMs = RadarAppState.lastSabrePollMs
@@ -269,6 +271,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val freeDriveLocationInfo = RadarAppState.freeDriveLocationInfo
     val trafficCameras = RadarAppState.trafficCameras
     val activeCameraAlert = RadarAppState.activeCameraAlert
+    val trafficCameraDbStatus: StateFlow<com.example.state.TrafficCameraDbStatus> = RadarAppState.trafficCameraDbStatus
+    val learnedRoadControls: StateFlow<List<com.example.state.LearnedRoadControl>> = RadarAppState.learnedRoadControls
+    val upcomingRoadControls: StateFlow<List<com.example.state.UpcomingRoadControl>> = RadarAppState.upcomingRoadControls
+    val hasCompletedFirstInstallSetup: StateFlow<Boolean> = RadarAppState.hasCompletedFirstInstallSetup
+
+    private val _lastCameraImportResult = MutableStateFlow<com.example.state.CameraImportResult?>(null)
+    val lastCameraImportResult: StateFlow<com.example.state.CameraImportResult?> = _lastCameraImportResult.asStateFlow()
+
+    private val _isImportingCameras = MutableStateFlow(false)
+    val isImportingCameras: StateFlow<Boolean> = _isImportingCameras.asStateFlow()
+
     val gpsLossZones = RadarAppState.gpsLossZones
     val gpsLossMuteState = RadarAppState.gpsLossMuteState
     val activeStandaloneLockoutCue: StateFlow<StandaloneLockoutCue?> = RadarAppState.activeStandaloneLockoutCue
@@ -628,14 +641,250 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        viewModelScope.launch {
+            settingsStore.trafficCameraDbStatusFlow.collect { status ->
+                RadarAppState.updateTrafficCameraDbStatus(status)
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.hasCompletedFirstInstallSetupFlow.collect { completed ->
+                RadarAppState.updateHasCompletedFirstInstallSetup(completed)
+            }
+        }
+        viewModelScope.launch {
+            alertDbRepository.observeLearnedRoadControls().collect { entities ->
+                RadarAppState.updateLearnedRoadControls(
+                    entities.map { com.example.service.RoadControlLearningEngine.toDomainModel(it) }
+                )
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.getHasCompletedFirstInstallSetup() }
+            runCatching { settingsStore.getTrafficCameraDbStatus() }
+            runCatching {
+                if (!RadarAppState.serviceRunning.value && RadarAppState.trafficCameras.value.isEmpty()) {
+                    val repo = com.example.service.TrafficCameraRepository(getApplication<Application>())
+                    RadarAppState.updateTrafficCameras(repo.loadCachedCameras())
+                }
+            }
+        }
+        refreshWzSabreInstalledStatus()
     }
 
     fun refreshPermissions() {
         val snap = readPermissionsSnapshot()
         _permissions.value = snap
         refreshPairedDevices()
+        refreshWzSabreInstalledStatus()
         if (!serviceRunning.value && !RadarAppState.userStoppedService.value && snap.canStartForegroundService) {
             startHudService()
+        }
+    }
+
+    fun refreshWzSabreInstalledStatus(): Boolean {
+        val pkg = com.example.sabre.SabreClient.checkInstalledSabrePlugin(getApplication())
+        return pkg != null
+    }
+
+    fun completeFirstInstallSetup() {
+        RadarAppState.updateHasCompletedFirstInstallSetup(true)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.markFirstInstallSetupCompleted() }
+        }
+    }
+
+    fun setShowRoadControlsEnabled(enabled: Boolean) {
+        saveSettings(settings.value.copy(showRoadControlsEnabled = enabled))
+        if (!enabled) {
+            RadarAppState.updateUpcomingRoadControls(emptyList())
+        }
+    }
+
+    fun setRoadControlLearningEnabled(enabled: Boolean) {
+        saveSettings(settings.value.copy(roadControlLearningEnabled = enabled))
+    }
+
+    fun confirmRoadControl(id: String) {
+        if (serviceRunning.value) {
+            RadarAppState.requestConfirmRoadControl(id)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    alertDbRepository.updateRoadControlStatus(
+                        id,
+                        com.example.db.LearnedRoadControlEntity.STATUS_CONFIRMED
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissRoadControl(id: String) {
+        if (serviceRunning.value) {
+            RadarAppState.requestDismissRoadControl(id)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    alertDbRepository.updateRoadControlStatus(
+                        id,
+                        com.example.db.LearnedRoadControlEntity.STATUS_DISMISSED
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleRoadControlType(id: String) {
+        if (serviceRunning.value) {
+            RadarAppState.requestToggleRoadControlType(id)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val existing = alertDbRepository.getLearnedRoadControlsSnapshot()
+                        .firstOrNull { it.id == id }
+                    if (existing != null) {
+                        val nextType = if (existing.controlType.equals(
+                                com.example.db.LearnedRoadControlEntity.TYPE_STOP_SIGN,
+                                ignoreCase = true
+                            )
+                        ) {
+                            com.example.db.LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT
+                        } else {
+                            com.example.db.LearnedRoadControlEntity.TYPE_STOP_SIGN
+                        }
+                        alertDbRepository.updateRoadControlType(id, nextType)
+                    }
+                }
+            }
+        }
+    }
+
+    fun deleteRoadControl(id: String) {
+        if (serviceRunning.value) {
+            RadarAppState.requestDeleteRoadControl(id)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { alertDbRepository.deleteRoadControl(id) }
+            }
+        }
+    }
+
+    fun clearLearnedRoadControls() {
+        if (serviceRunning.value) {
+            RadarAppState.requestClearLearnedRoadControls()
+        } else {
+            RadarAppState.updateUpcomingRoadControls(emptyList())
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { alertDbRepository.clearAllLearnedRoadControls() }
+            }
+        }
+    }
+
+    fun clearCameraImportResult() {
+        _lastCameraImportResult.value = null
+    }
+
+    fun importTrafficCameraFile(
+        uri: android.net.Uri,
+        sourceLabelOverride: String? = null,
+        onResult: (com.example.state.CameraImportResult) -> Unit = {}
+    ) {
+        if (_isImportingCameras.value) return
+        _isImportingCameras.value = true
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                val nowMs = System.currentTimeMillis()
+                val appCtx = getApplication<Application>()
+                val (parsedResult, entities) = com.example.service.TrafficCameraFileImporter.importFromUri(
+                    context = appCtx,
+                    uri = uri,
+                    sourceLabelOverride = sourceLabelOverride,
+                    nowMs = nowMs
+                )
+                if (parsedResult.success && entities.isNotEmpty()) {
+                    alertDbRepository.replaceImportedCameras(entities)
+                    settingsStore.saveCameraImportMetadata(
+                        importedAtMs = nowMs,
+                        importedCount = entities.size,
+                        sourceName = parsedResult.sourceName
+                    )
+                    if (serviceRunning.value) {
+                        RadarAppState.requestReloadImportedCameras()
+                    } else {
+                        val repo = com.example.service.TrafficCameraRepository(appCtx)
+                        RadarAppState.updateTrafficCameras(repo.loadCachedCameras())
+                    }
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Imported ${entities.size} traffic camera(s) from ${parsedResult.sourceName}" +
+                            if (parsedResult.skippedMalformedCount > 0) " (${parsedResult.skippedMalformedCount} skipped)" else ""
+                    )
+                } else {
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Camera import failed: ${parsedResult.message.ifBlank { "Invalid file" }}",
+                        isWarning = true
+                    )
+                }
+                parsedResult
+            }
+            _lastCameraImportResult.value = result
+            _isImportingCameras.value = false
+            onResult(result)
+        }
+    }
+
+    fun clearImportedTrafficCameras() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                alertDbRepository.clearImportedCameras()
+                settingsStore.clearCameraImportMetadata()
+                if (serviceRunning.value) {
+                    RadarAppState.requestReloadImportedCameras()
+                } else {
+                    val repo = com.example.service.TrafficCameraRepository(getApplication<Application>())
+                    RadarAppState.updateTrafficCameras(repo.loadCachedCameras())
+                }
+                RadarAppState.appendLog("CAMERAS", "Cleared imported local traffic camera database")
+            }
+        }
+    }
+
+    fun refreshRegionalCamerasNow() {
+        if (serviceRunning.value) {
+            RadarAppState.requestRefreshRegionalCamerasNow()
+            return
+        }
+        val loc = currentLocation.value ?: run {
+            val s = settings.value
+            val lat = s.lastValidGpsLat
+            val lng = s.lastValidGpsLng
+            if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
+                android.location.Location("last_known").apply {
+                    latitude = lat
+                    longitude = lng
+                }
+            } else {
+                null
+            }
+        }
+        if (loc == null) {
+            RadarAppState.appendLog("CAMERAS", "GPS fix required to refresh regional Overpass cameras", isWarning = true)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val nowMs = System.currentTimeMillis()
+                val repo = com.example.service.TrafficCameraRepository(getApplication<Application>())
+                val (ok, merged) = repo.refreshRegionalCamerasNow(loc, nowMs)
+                RadarAppState.updateTrafficCameras(merged)
+                if (ok) {
+                    settingsStore.saveOverpassCameraRefreshAtMs(nowMs)
+                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh complete (${merged.size} active camera(s))")
+                } else {
+                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh unavailable — keeping cached cameras", isWarning = true)
+                }
+            }
         }
     }
 

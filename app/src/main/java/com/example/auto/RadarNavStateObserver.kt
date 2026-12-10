@@ -43,7 +43,8 @@ internal class RadarNavStateObserver(
         val showAircraft: Boolean,
         val showBreadcrumbs7Day: Boolean,
         val speedCameraAlertsEnabled: Boolean,
-        val redLightCameraAlertsEnabled: Boolean
+        val redLightCameraAlertsEnabled: Boolean,
+        val showRoadControlsEnabled: Boolean = false
     )
 
     private var lastOverlaySettingsKey: OverlaySettingsKey? = null
@@ -255,13 +256,15 @@ internal class RadarNavStateObserver(
                     showAircraft = updated.showAircraftLayer,
                     showBreadcrumbs7Day = updated.showBreadcrumbs7Day,
                     speedCameraAlertsEnabled = updated.speedCameraAlertsEnabled,
-                    redLightCameraAlertsEnabled = updated.redLightCameraAlertsEnabled
+                    redLightCameraAlertsEnabled = updated.redLightCameraAlertsEnabled,
+                    showRoadControlsEnabled = updated.showRoadControlsEnabled
                 )
                 if (overlayKey != lastOverlaySettingsKey) {
                     lastOverlaySettingsKey = overlayKey
                     screen.surfaceController.renderMapOverlays()
                     screen.surfaceController.renderBreadcrumbs7Day()
                     screen.surfaceController.renderTrafficCameras()
+                    screen.surfaceController.renderRoadControlMarkers()
                     screen.surfaceController.renderAircraftMarkers()
                 }
                 screen.hudBinder.updateTopCornerBadges()
@@ -708,7 +711,25 @@ internal class RadarNavStateObserver(
                 screen.surfaceController.renderSabreMarkers(forceRefresh = true)
                 screen.surfaceController.renderIncidentMarkers(forceRefresh = true)
                 screen.surfaceController.renderTrafficCameras()
+                screen.surfaceController.renderRoadControlMarkers()
                 syncClusterNavigation()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.dismissedSabreAlertIds.collect {
+                screen.surfaceController.renderSabreMarkers()
+                screen.surfaceController.renderIncidentMarkers()
+                screen.hudBinder.updateTopRightAlertOverlay()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.isWzSabreInstalled.collect {
+                screen.hudBinder.syncQuickReportButtonVisibility()
+            }
+        }
+        screen.screenScope.launch {
+            RadarAppState.upcomingRoadControls.collect {
+                screen.surfaceController.renderRoadControlMarkers()
             }
         }
         screen.screenScope.launch {

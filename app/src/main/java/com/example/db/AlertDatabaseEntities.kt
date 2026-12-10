@@ -532,3 +532,105 @@ data class PerformanceRunEntity(
     }
 }
 
+/**
+ * Personally learned stop sign or traffic light intersection stored locally in Room.
+ * Never synced to cloud; supports CANDIDATE -> CONFIRMED progression and user DISMISSED overrides.
+ */
+@Entity(
+    tableName = "learned_road_controls",
+    indices = [
+        Index(value = ["status"]),
+        Index(value = ["controlType", "status"]),
+        Index(value = ["latitude", "longitude"])
+    ]
+)
+data class LearnedRoadControlEntity(
+    @PrimaryKey val id: String,
+    val controlType: String, // "STOP_SIGN" | "TRAFFIC_LIGHT"
+    val latitude: Double,
+    val longitude: Double,
+    val headingDeg: Double? = null,
+    val roadName: String? = null,
+    val stopCount: Int = 1,
+    val passThroughCount: Int = 0,
+    val avgStopDurationMs: Long = 0L,
+    val distinctTripIdsCsv: String = "",
+    val status: String = STATUS_CANDIDATE, // "CANDIDATE" | "CONFIRMED" | "DISMISSED"
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastSeenAtMs: Long = System.currentTimeMillis()
+) {
+    fun distinctTripIds(): Set<String> =
+        distinctTripIdsCsv.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+    fun distinctTripCount(): Int = distinctTripIds().size
+
+    companion object {
+        const val TYPE_STOP_SIGN = "STOP_SIGN"
+        const val TYPE_TRAFFIC_LIGHT = "TRAFFIC_LIGHT"
+
+        const val STATUS_CANDIDATE = "CANDIDATE"
+        const val STATUS_CONFIRMED = "CONFIRMED"
+        const val STATUS_DISMISSED = "DISMISSED"
+
+        fun encodeTripIds(tripIds: Collection<String>): String =
+            tripIds.map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .takeLast(24)
+                .joinToString(",")
+    }
+}
+
+/**
+ * User-imported speed, red-light, or combined enforcement camera stored locally in Room
+ * from GeoJSON, JSON, or CSV files selected via Storage Access Framework.
+ */
+@Entity(
+    tableName = "imported_traffic_cameras",
+    indices = [
+        Index(value = ["cameraType"]),
+        Index(value = ["latitude", "longitude"]),
+        Index(value = ["importedAtMs"])
+    ]
+)
+data class ImportedTrafficCameraEntity(
+    @PrimaryKey val id: String,
+    val cameraType: String, // "SPEED" | "RED_LIGHT" | "COMBINED"
+    val latitude: Double,
+    val longitude: Double,
+    val headingDeg: Double? = null,
+    val speedLimitMph: Int? = null,
+    val roadName: String? = null,
+    val sourceLabel: String = "Imported",
+    val importedAtMs: Long = System.currentTimeMillis()
+) {
+    fun toTrafficCamera(): com.example.state.TrafficCamera {
+        val mappedType = when (cameraType.trim().uppercase(java.util.Locale.US)) {
+            TYPE_RED_LIGHT, "RED_LIGHT_CAMERA" -> com.example.state.TrafficCameraType.RED_LIGHT_CAMERA
+            TYPE_COMBINED -> com.example.state.TrafficCameraType.COMBINED
+            else -> com.example.state.TrafficCameraType.SPEED_CAMERA
+        }
+        return com.example.state.TrafficCamera(
+            id = id,
+            type = mappedType,
+            lat = latitude,
+            lng = longitude,
+            bearingDeg = headingDeg,
+            speedLimitMph = speedLimitMph,
+            roadName = roadName.orEmpty(),
+            source = sourceLabel.ifBlank { "Imported" },
+            updatedAtMs = importedAtMs
+        )
+    }
+
+    companion object {
+        const val TYPE_SPEED = "SPEED"
+        const val TYPE_RED_LIGHT = "RED_LIGHT"
+        const val TYPE_COMBINED = "COMBINED"
+    }
+}
+
+

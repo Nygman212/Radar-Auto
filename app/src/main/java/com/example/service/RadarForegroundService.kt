@@ -249,6 +249,7 @@ class RadarForegroundService : Service() {
     private lateinit var pollingCoordinator: BackgroundPollingCoordinator
     private lateinit var breadcrumbRepository: RouteBreadcrumbRepository
     private lateinit var trafficCameraRepository: TrafficCameraRepository
+    private lateinit var roadControlLearningEngine: RoadControlLearningEngine
     private lateinit var radarDb: RadarAlertDatabase
     private lateinit var vehicleProfileMonitor: VehicleProfileMonitor
 
@@ -341,6 +342,8 @@ class RadarForegroundService : Service() {
     private var breadcrumbRefreshJob: Job? = null
     private val pendingBreadcrumbFix = java.util.concurrent.atomic.AtomicReference<PendingBreadcrumbFix?>(null)
     private var cameraRefreshJob: Job? = null
+    private var roadControlTickJob: Job? = null
+    private var roadControlOsmRefreshJob: Job? = null
     private var imuHealthyGnssSinceMs: Long = 0L
     private var isShuttingDown = false
     private var carConnection: CarConnection? = null
@@ -369,7 +372,11 @@ class RadarForegroundService : Service() {
         alertDbRepository = AlertDatabaseRepository.getInstance(this)
         radarDb = RadarAlertDatabase.getInstance(this)
         breadcrumbRepository = RouteBreadcrumbRepository(radarDb.routeBreadcrumbDao())
-        trafficCameraRepository = TrafficCameraRepository(radarDb.trafficCameraDao())
+        trafficCameraRepository = TrafficCameraRepository(
+            dao = radarDb.trafficCameraDao(),
+            importedDao = radarDb.importedTrafficCameraDao()
+        )
+        roadControlLearningEngine = RoadControlLearningEngine(this, alertDbRepository)
         sabreClient = SabreClient(this)
         audioManager = AlertAudioManager(this)
         voiceCoordinator = VoiceCommandCoordinator(this, serviceScope, audioManager)
@@ -403,6 +410,8 @@ class RadarForegroundService : Service() {
                 cachedTrafficCameras = cams
                 RadarAppState.updateTrafficCameras(cams)
             }
+            runCatching { settingsStore.getTrafficCameraDbStatus() }
+            runCatching { settingsStore.getHasCompletedFirstInstallSetup() }
             runCatching {
                 val runs = radarDb.performanceRunDao().getAllRuns().mapNotNull { it.toModel() }
                 val lastTripId = settingsStore.getLastPerformanceTripSessionId()
@@ -413,6 +422,12 @@ class RadarForegroundService : Service() {
                     holdAsLastTrip = true
                 )
                 RadarAppState.updatePerformanceSummary(performanceEngine.buildSummary())
+            }
+        }
+        serviceScope.launch {
+            alertDbRepository.observeLearnedRoadControls().collect { entities ->
+                roadControlLearningEngine.updateCachedLearnedControls(entities)
+                recomputeUpcomingRoadControlsNow()
             }
         }
         serviceScope.launch {
@@ -717,6 +732,16 @@ class RadarForegroundService : Service() {
                     )
                     evaluateTelemetrySensorLifecycle()
                 }
+                if (settings.showRoadControlsEnabled != prev.showRoadControlsEnabled) {
+                    if (!settings.showRoadControlsEnabled) {
+                        RadarAppState.updateUpcomingRoadControls(emptyList())
+                    } else {
+                        recomputeUpcomingRoadControlsNow()
+                        RadarAppState.currentLocation.value?.let { loc ->
+                            maybeRefreshOsmRoadControlsAsync(loc, settings, System.currentTimeMillis())
+                        }
+                    }
+                }
             }
         }
         serviceScope.launch {
@@ -778,7 +803,11 @@ class RadarForegroundService : Service() {
             RadarAppState.carSessionActive.collect { active ->
                 if (active && !previouslyActive) {
                     vehicleProfileMonitor.refreshNow()
-                    if (RadarAppState.unidenConnectionState.value !is UnidenConnectionState.Connected) {
+                    val connState = RadarAppState.unidenConnectionState.value
+                    if (connState !is UnidenConnectionState.Connected &&
+                        connState !is UnidenConnectionState.Connecting &&
+                        connState !is UnidenConnectionState.Scanning
+                    ) {
                         bleManager.startSessionDiscoveryScan(
                             preferredAddress = RadarAppState.settings.value.preferredR8Address,
                             resetSessionConnectedFlag = true
@@ -1181,6 +1210,71 @@ class RadarForegroundService : Service() {
                     RadarAppState.appendLog("GAUGE", feedback)
                 }
             }
+            is RadarCommand.ConfirmRoadControl -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        alertDbRepository.updateRoadControlStatus(
+                            command.id,
+                            com.example.db.LearnedRoadControlEntity.STATUS_CONFIRMED
+                        )
+                    }
+                }
+            }
+            is RadarCommand.DismissRoadControl -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        alertDbRepository.updateRoadControlStatus(
+                            command.id,
+                            com.example.db.LearnedRoadControlEntity.STATUS_DISMISSED
+                        )
+                    }
+                }
+            }
+            is RadarCommand.ToggleRoadControlType -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val existing = alertDbRepository.getLearnedRoadControlsSnapshot()
+                            .firstOrNull { it.id == command.id }
+                        if (existing != null) {
+                            val nextType = if (existing.controlType.equals(
+                                    com.example.db.LearnedRoadControlEntity.TYPE_STOP_SIGN,
+                                    ignoreCase = true
+                                )
+                            ) {
+                                com.example.db.LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT
+                            } else {
+                                com.example.db.LearnedRoadControlEntity.TYPE_STOP_SIGN
+                            }
+                            alertDbRepository.updateRoadControlType(command.id, nextType)
+                        }
+                    }
+                }
+            }
+            is RadarCommand.DeleteRoadControl -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { alertDbRepository.deleteRoadControl(command.id) }
+                }
+            }
+            RadarCommand.ClearLearnedRoadControls -> {
+                roadControlLearningEngine.clearPendingStops()
+                RadarAppState.updateUpcomingRoadControls(emptyList())
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { alertDbRepository.clearAllLearnedRoadControls() }
+                }
+                RadarAppState.appendLog("ROAD CTRL", "Cleared all learned stop signs & traffic lights")
+            }
+            RadarCommand.RefreshRegionalCamerasNow -> {
+                refreshRegionalCamerasNowAsync()
+            }
+            RadarCommand.ReloadImportedCameras -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val merged = trafficCameraRepository.loadCachedCameras()
+                        cachedTrafficCameras = merged
+                        RadarAppState.updateTrafficCameras(merged)
+                    }
+                }
+            }
             RadarCommand.DisconnectAndExit -> disconnectAndExitService()
             RadarCommand.FinishCarApp -> {
                 // Handled directly by RadarCarAppService's session-bound command collector
@@ -1518,12 +1612,27 @@ class RadarForegroundService : Service() {
             refreshThreatSegmentsIfNeeded()
             evaluateTrafficCamerasAhead(enrichedLocation, speedMph, settings, nowMs)
             maybeRefreshOsmCamerasAsync(enrichedLocation, nowMs)
+            if (settings.showRoadControlsEnabled) {
+                maybeRefreshOsmRoadControlsAsync(enrichedLocation, settings, nowMs)
+            }
 
             unidenCoordinator.flushIfIdle(nowMs) { completed ->
                 handleCompletedEncounter(completed)
             }
             pollingCoordinator.refreshRoutePoisIfNeeded(force = false)
             pollingCoordinator.refreshFavoriteEtasIfNeeded(force = false)
+        }
+
+        if (settings.roadControlLearningEnabled || settings.showRoadControlsEnabled) {
+            processRoadControlTickAsync(
+                location = enrichedLocation,
+                speedMph = speedMph,
+                settings = settings,
+                roadName = roadNameForMode ?: activeRoadName,
+                nowMs = nowMs
+            )
+        } else if (RadarAppState.upcomingRoadControls.value.isNotEmpty()) {
+            RadarAppState.updateUpcomingRoadControls(emptyList())
         }
     }
 
@@ -1885,11 +1994,122 @@ class RadarForegroundService : Service() {
         val snapshotLoc = Location(location)
         cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
+                val prevSuccessAt = trafficCameraRepository.lastOverpassFetchSucceededAtMs
                 val updated = trafficCameraRepository.maybeRefreshOsmCameras(snapshotLoc, nowMs)
                 if (updated != null) {
                     cachedTrafficCameras = updated
                     RadarAppState.updateTrafficCameras(updated)
+                    val newSuccessAt = trafficCameraRepository.lastOverpassFetchSucceededAtMs
+                    if (newSuccessAt > prevSuccessAt) {
+                        settingsStore.saveOverpassCameraRefreshAtMs(newSuccessAt)
+                    }
                 }
+            }
+        }
+    }
+
+    private fun refreshRegionalCamerasNowAsync() {
+        val currentLoc = RadarAppState.currentLocation.value
+        val fallbackLoc = if (currentLoc == null) {
+            val s = RadarAppState.settings.value
+            val lat = s.lastValidGpsLat
+            val lng = s.lastValidGpsLng
+            if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
+                Location("last_known").apply {
+                    latitude = lat
+                    longitude = lng
+                }
+            } else {
+                null
+            }
+        } else {
+            Location(currentLoc)
+        }
+        if (fallbackLoc == null) {
+            RadarAppState.appendLog("CAMERAS", "GPS fix required to refresh regional Overpass cameras", isWarning = true)
+            return
+        }
+        cameraRefreshJob?.cancel()
+        cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val nowMs = System.currentTimeMillis()
+                val (ok, merged) = trafficCameraRepository.refreshRegionalCamerasNow(fallbackLoc, nowMs)
+                cachedTrafficCameras = merged
+                RadarAppState.updateTrafficCameras(merged)
+                if (ok) {
+                    settingsStore.saveOverpassCameraRefreshAtMs(nowMs)
+                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh complete (${merged.size} active camera(s))")
+                } else {
+                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh unavailable — keeping cached cameras", isWarning = true)
+                }
+            }
+        }
+    }
+
+    private fun recomputeUpcomingRoadControlsNow() {
+        val settings = RadarAppState.settings.value
+        if (!settings.showRoadControlsEnabled) {
+            RadarAppState.updateUpcomingRoadControls(emptyList())
+            return
+        }
+        val loc = RadarAppState.currentLocation.value ?: return
+        val upcoming = roadControlLearningEngine.evaluateUpcomingRoadControls(
+            location = loc,
+            routePoints = RadarAppState.routePoints.value,
+            corridorWidthMeters = settings.corridorWidthMeters.toDouble()
+        )
+        RadarAppState.updateUpcomingRoadControls(upcoming)
+    }
+
+    private fun maybeRefreshOsmRoadControlsAsync(
+        location: Location,
+        settings: com.example.state.RadarHudSettings,
+        nowMs: Long
+    ) {
+        if (!settings.showRoadControlsEnabled) return
+        if (roadControlOsmRefreshJob?.isActive == true) return
+        val snapshotLoc = Location(location)
+        roadControlOsmRefreshJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                roadControlLearningEngine.maybeRefreshOsmRoadControls(snapshotLoc, settings, nowMs)
+                recomputeUpcomingRoadControlsNow()
+            }
+        }
+    }
+
+    private fun processRoadControlTickAsync(
+        location: Location,
+        speedMph: Double,
+        settings: com.example.state.RadarHudSettings,
+        roadName: String?,
+        nowMs: Long
+    ) {
+        if (roadControlTickJob?.isActive == true) return
+        val snapshotLoc = Location(location)
+        val tripId = currentTripSessionId
+        val roadTags = RadarAppState.currentRoadUseTags.value
+        val limitMph = RadarAppState.speedLimitMph.value
+        val favs = RadarAppState.favoriteDestinations.value
+        val lossZones = cachedGpsLossZones
+        val routePts = RadarAppState.routePoints.value
+        val corridorWidth = settings.corridorWidthMeters.toDouble()
+        roadControlTickJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val upcoming = roadControlLearningEngine.processLocationTick(
+                    location = snapshotLoc,
+                    speedMph = speedMph,
+                    tripSessionId = tripId,
+                    settings = settings,
+                    roadName = roadName,
+                    roadUseTags = roadTags,
+                    speedLimitMph = limitMph,
+                    favorites = favs,
+                    gpsLossZones = lossZones,
+                    routePoints = routePts,
+                    corridorWidthMeters = corridorWidth,
+                    nowMs = nowMs
+                )
+                RadarAppState.updateUpcomingRoadControls(upcoming)
             }
         }
     }
@@ -2148,8 +2368,9 @@ class RadarForegroundService : Service() {
         }
         RadarAppState.updateActiveSabreBannerQueue(queueEval.queuedBanners)
 
+        val dismissedSabreIds = RadarAppState.dismissedSabreAlertIds.value
         val imminentAlerts = RadarAppState.filteredSabreAlerts.value.filter {
-            it.distanceMiles <= effectiveAlertThresholdMiles
+            it.distanceMiles <= effectiveAlertThresholdMiles && it.id !in dismissedSabreIds
         }
         val imminent = imminentAlerts.firstOrNull()
         if (imminentAlerts.isNotEmpty()) {

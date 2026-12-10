@@ -171,6 +171,13 @@ class SettingsStore(private val context: Context) {
         val WAZE_FILTER_SHOULDER_CAR = booleanPreferencesKey("waze_filter_shoulder_car")
         val WAZE_FILTER_WEATHER_HAZARDS = booleanPreferencesKey("waze_filter_weather_hazards")
         val WAZE_FILTER_TRAFFIC_JAMS = booleanPreferencesKey("waze_filter_traffic_jams")
+        val SHOW_ROAD_CONTROLS_ENABLED = booleanPreferencesKey("show_road_controls_enabled")
+        val ROAD_CONTROL_LEARNING_ENABLED = booleanPreferencesKey("road_control_learning_enabled")
+        val LAST_CAMERA_IMPORT_AT_MS = longPreferencesKey("last_camera_import_at_ms")
+        val IMPORTED_CAMERA_COUNT = intPreferencesKey("imported_camera_count")
+        val LAST_CAMERA_IMPORT_SOURCE_NAME = stringPreferencesKey("last_camera_import_source_name")
+        val LAST_OVERPASS_CAMERA_REFRESH_AT_MS = longPreferencesKey("last_overpass_camera_refresh_at_ms")
+        val HAS_COMPLETED_FIRST_INSTALL_SETUP = booleanPreferencesKey("has_completed_first_install_setup")
     }
 
     private fun decodeForgottenPresetIds(raw: String?): Set<String> {
@@ -413,7 +420,11 @@ class SettingsStore(private val context: Context) {
             topHudFontScale = TopHudFontScale.snap(
                 prefs[Keys.TOP_HUD_FONT_SCALE] ?: TopHudFontScale.DEFAULT_SCALE
             ),
-            playCompliantAaLayoutEnabled = prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false,
+            playCompliantAaLayoutEnabled = if (com.example.BuildConfig.IS_PLAY_STORE) {
+                true
+            } else {
+                prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false
+            },
             wazeAlertFilters = WazeAlertFilterConfig(
                 policeEnabled = prefs[Keys.WAZE_FILTER_POLICE] ?: true,
                 accidentsEnabled = prefs[Keys.WAZE_FILTER_ACCIDENTS] ?: true,
@@ -422,7 +433,9 @@ class SettingsStore(private val context: Context) {
                 shoulderCarEnabled = prefs[Keys.WAZE_FILTER_SHOULDER_CAR] ?: false,
                 weatherHazardsEnabled = prefs[Keys.WAZE_FILTER_WEATHER_HAZARDS] ?: true,
                 trafficJamsEnabled = prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] ?: true
-            )
+            ),
+            showRoadControlsEnabled = prefs[Keys.SHOW_ROAD_CONTROLS_ENABLED] ?: false,
+            roadControlLearningEnabled = prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] ?: false
         )
     }
 
@@ -628,7 +641,11 @@ class SettingsStore(private val context: Context) {
         }
 
     private fun parsePlayCompliantAaLayoutEnabledFromPreferences(prefs: Preferences): Boolean {
-        return prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false
+        return if (com.example.BuildConfig.IS_PLAY_STORE) {
+            true
+        } else {
+            prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] ?: false
+        }
     }
 
     val playCompliantAaLayoutEnabledFlow: Flow<Boolean> =
@@ -818,7 +835,9 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.UNIDEN_DETECTOR_MODEL] = settings.unidenDetectorModel.name
         prefs[Keys.VOLUME_KEY_QUICK_MUTE_ENABLED] = settings.volumeKeyQuickMuteEnabled
         prefs[Keys.TOP_HUD_FONT_SCALE] = TopHudFontScale.snap(settings.topHudFontScale)
-        prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = settings.playCompliantAaLayoutEnabled
+        if (!com.example.BuildConfig.IS_PLAY_STORE) {
+            prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = settings.playCompliantAaLayoutEnabled
+        }
         prefs[Keys.WAZE_FILTER_POLICE] = settings.wazeAlertFilters.policeEnabled
         prefs[Keys.WAZE_FILTER_ACCIDENTS] = settings.wazeAlertFilters.accidentsEnabled
         prefs[Keys.WAZE_FILTER_ROAD_CLOSURES] = settings.wazeAlertFilters.roadClosuresEnabled
@@ -826,6 +845,8 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.WAZE_FILTER_SHOULDER_CAR] = settings.wazeAlertFilters.shoulderCarEnabled
         prefs[Keys.WAZE_FILTER_WEATHER_HAZARDS] = settings.wazeAlertFilters.weatherHazardsEnabled
         prefs[Keys.WAZE_FILTER_TRAFFIC_JAMS] = settings.wazeAlertFilters.trafficJamsEnabled
+        prefs[Keys.SHOW_ROAD_CONTROLS_ENABLED] = settings.showRoadControlsEnabled
+        prefs[Keys.ROAD_CONTROL_LEARNING_ENABLED] = settings.roadControlLearningEnabled
     }
 
     private fun writeEnthusiastTurnTolerancesToPreferences(
@@ -1688,11 +1709,162 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun savePlayCompliantAaLayoutEnabled(enabled: Boolean): Boolean {
-        context.radarSettingsDataStore.edit { prefs ->
-            prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = enabled
+        val effective = if (com.example.BuildConfig.IS_PLAY_STORE) true else enabled
+        if (!com.example.BuildConfig.IS_PLAY_STORE) {
+            context.radarSettingsDataStore.edit { prefs ->
+                prefs[Keys.PLAY_COMPLIANT_AA_LAYOUT_ENABLED] = effective
+            }
         }
-        RadarAppState.updatePlayCompliantAaLayoutEnabled(enabled)
-        return enabled
+        RadarAppState.updatePlayCompliantAaLayoutEnabled(effective)
+        return effective
+    }
+
+    // -------------------------------------------------------------------------
+    // Local Traffic Camera Database Metadata (Import + Regional Overpass)
+    // -------------------------------------------------------------------------
+
+    private fun parseTrafficCameraDbStatus(prefs: Preferences): TrafficCameraDbStatus {
+        return TrafficCameraDbStatus(
+            lastCameraImportAtMs = prefs[Keys.LAST_CAMERA_IMPORT_AT_MS] ?: 0L,
+            importedCameraCount = (prefs[Keys.IMPORTED_CAMERA_COUNT] ?: 0).coerceAtLeast(0),
+            lastCameraImportSourceName = prefs[Keys.LAST_CAMERA_IMPORT_SOURCE_NAME].orEmpty(),
+            lastOverpassCameraRefreshAtMs = prefs[Keys.LAST_OVERPASS_CAMERA_REFRESH_AT_MS] ?: 0L,
+            totalActiveCameraCount = RadarAppState.trafficCameras.value.size
+        )
+    }
+
+    val trafficCameraDbStatusFlow: Flow<TrafficCameraDbStatus> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            parseTrafficCameraDbStatus(prefs)
+        }
+
+    suspend fun getTrafficCameraDbStatus(): TrafficCameraDbStatus {
+        val status = trafficCameraDbStatusFlow.first()
+        RadarAppState.updateTrafficCameraDbStatus(status)
+        return status
+    }
+
+    suspend fun saveCameraImportMetadata(
+        importedAtMs: Long,
+        importedCount: Int,
+        sourceName: String
+    ): TrafficCameraDbStatus {
+        var updated = TrafficCameraDbStatus()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.LAST_CAMERA_IMPORT_AT_MS] = importedAtMs.coerceAtLeast(0L)
+            prefs[Keys.IMPORTED_CAMERA_COUNT] = importedCount.coerceAtLeast(0)
+            prefs[Keys.LAST_CAMERA_IMPORT_SOURCE_NAME] = sourceName.trim().take(120)
+            updated = parseTrafficCameraDbStatus(prefs)
+        }
+        RadarAppState.updateTrafficCameraDbStatus(updated)
+        return updated
+    }
+
+    suspend fun clearCameraImportMetadata(): TrafficCameraDbStatus {
+        var updated = TrafficCameraDbStatus()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.LAST_CAMERA_IMPORT_AT_MS] = 0L
+            prefs[Keys.IMPORTED_CAMERA_COUNT] = 0
+            prefs[Keys.LAST_CAMERA_IMPORT_SOURCE_NAME] = ""
+            updated = parseTrafficCameraDbStatus(prefs)
+        }
+        RadarAppState.updateTrafficCameraDbStatus(updated)
+        return updated
+    }
+
+    suspend fun saveOverpassCameraRefreshAtMs(refreshedAtMs: Long): TrafficCameraDbStatus {
+        var updated = TrafficCameraDbStatus()
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.LAST_OVERPASS_CAMERA_REFRESH_AT_MS] = refreshedAtMs.coerceAtLeast(0L)
+            updated = parseTrafficCameraDbStatus(prefs)
+        }
+        RadarAppState.updateTrafficCameraDbStatus(updated)
+        return updated
+    }
+
+    // -------------------------------------------------------------------------
+    // Fresh-Install-Only First-Install Setup Flag
+    // -------------------------------------------------------------------------
+
+    /**
+     * Resolves whether first-install setup has completed.
+     * Automatically resolves to `true` for existing/upgrading installs whenever ANY prior
+     * persisted settings, Garage vehicle profiles, saved destinations, or lockouts already exist,
+     * and `false` ONLY on a genuinely fresh install.
+     */
+    val hasCompletedFirstInstallSetupFlow: Flow<Boolean> =
+        context.radarSettingsDataStore.data.map { prefs ->
+            resolveFirstInstallSetupCompleted(prefs)
+        }
+
+    suspend fun getHasCompletedFirstInstallSetup(): Boolean {
+        val prefs = context.radarSettingsDataStore.data.first()
+        val resolvedFromPrefs = resolveFirstInstallSetupCompleted(prefs)
+        if (resolvedFromPrefs) {
+            if (prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] != true) {
+                context.radarSettingsDataStore.edit { mutable ->
+                    mutable[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] = true
+                }
+            }
+            RadarAppState.updateHasCompletedFirstInstallSetup(true)
+            return true
+        }
+
+        // Check secondary stores (saved destinations, lockouts, Room encounters/zones) to ensure
+        // existing/upgrading installs never see the fresh-install wizard.
+        val hasExistingUserState = hasExistingPersistedUserData()
+        if (hasExistingUserState) {
+            context.radarSettingsDataStore.edit { mutable ->
+                mutable[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] = true
+            }
+            RadarAppState.updateHasCompletedFirstInstallSetup(true)
+            return true
+        }
+
+        RadarAppState.updateHasCompletedFirstInstallSetup(false)
+        return false
+    }
+
+    suspend fun markFirstInstallSetupCompleted() {
+        context.radarSettingsDataStore.edit { prefs ->
+            prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] = true
+        }
+        RadarAppState.updateHasCompletedFirstInstallSetup(true)
+    }
+
+    internal fun resolveFirstInstallSetupCompleted(prefs: Preferences): Boolean {
+        prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP]?.let { explicit ->
+            return explicit
+        }
+        // Any previously saved key in radar_hud_settings (including Garage vehicle profiles,
+        // driver mode, preferences, or GPS fixes) indicates an existing/upgrading install.
+        val priorKeys = prefs.asMap().keys.filterNot { it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP }
+        return priorKeys.isNotEmpty()
+    }
+
+    private suspend fun hasExistingPersistedUserData(): Boolean {
+        val hasFavorites = runCatching {
+            FavoriteDestinationsStore(context).favoriteDestinationsFlow.first().isNotEmpty()
+        }.getOrDefault(false)
+        if (hasFavorites) return true
+
+        val hasRecents = runCatching {
+            RecentDestinationsStore(context).recentDestinationsFlow.first().isNotEmpty()
+        }.getOrDefault(false)
+        if (hasRecents) return true
+
+        val hasLegacyLockouts = runCatching {
+            com.example.lockout.LockoutStore(context).lockoutsFlow.first().isNotEmpty()
+        }.getOrDefault(false)
+        if (hasLegacyLockouts) return true
+
+        val hasRoomRecords = runCatching {
+            val db = com.example.db.RadarAlertDatabase.getInstance(context)
+            db.autoMuteZoneDao().getAllZones().isNotEmpty() ||
+                db.alertHistoryDao().countAll() > 0 ||
+                db.gpsLossMuteZoneDao().getAllZones().isNotEmpty()
+        }.getOrDefault(false)
+        return hasRoomRecords
     }
 
     private companion object {

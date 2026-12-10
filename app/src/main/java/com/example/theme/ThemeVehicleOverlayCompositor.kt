@@ -45,17 +45,17 @@ object ThemeVehicleOverlayCompositor {
      * Normalized `.zip` theme sprites from [ThemeAssetNormalizer] occupy `236 / 256 = 92.1875%`
      * of the 256×256 canvas, whereas standard Garage vehicle silhouettes
      * ([com.example.overlays.VehicleAvatarSilhouetteRenderer] / [com.example.overlays.MachEVehicleDrawable])
-     * occupy ~74% of canvas height (`~0.16..0.90`) and ~52% of canvas width (`0.24..0.76`).
+     * have a painted car-body footprint of ~65–68% (`~66.5%`) inner canvas height and ~46.5% canvas width.
      * Scaling the normalized sprite into a centered sub-rect matching those physical car-body
      * proportions brings custom `.zip` vehicle icons into exact 1:1 visual footprint parity with
-     * standard Garage vehicle avatars before `Map Icon Scale` (`1.0x`–`2.5x`) is applied.
+     * standard Garage vehicle avatars before `Map Icon Scale` (`1.0x`–`2.5x`) is applied once.
      */
     const val NORMALIZED_THEME_SPRITE_FILL_FRACTION: Float = 236f / 256f // 0.921875f
-    const val STANDARD_GARAGE_BODY_HEIGHT_FRACTION: Float = 0.74f
-    const val STANDARD_GARAGE_BODY_WIDTH_FRACTION: Float = 0.52f
+    const val STANDARD_GARAGE_BODY_HEIGHT_FRACTION: Float = 0.665f
+    const val STANDARD_GARAGE_BODY_WIDTH_FRACTION: Float = 0.465f
     const val CUSTOM_SPRITE_MAX_PARITY_SCALE: Float =
-        STANDARD_GARAGE_BODY_HEIGHT_FRACTION / NORMALIZED_THEME_SPRITE_FILL_FRACTION // ~0.8027f
-    private const val CUSTOM_SPRITE_MIN_PARITY_SCALE: Float = 0.52f
+        STANDARD_GARAGE_BODY_HEIGHT_FRACTION / NORMALIZED_THEME_SPRITE_FILL_FRACTION // ~0.7214f
+    private const val CUSTOM_SPRITE_MIN_PARITY_SCALE: Float = 0.48f
 
     private val cacheLock = Any()
 

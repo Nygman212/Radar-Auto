@@ -148,7 +148,7 @@ internal class BackgroundPollingCoordinator(
 
     fun refreshFavoriteEtasIfNeeded(force: Boolean) {
         val favorites = RadarAppState.favoriteDestinations.value
-        if (favorites.isEmpty() || !MapsConfig.hasConfiguredTomTomKey()) {
+        if (favorites.isEmpty() || !MapsConfig.canAttemptTomTomNetwork(TomTomEndpointFamily.TRAFFIC)) {
             if (RadarAppState.favoriteEtas.value.isNotEmpty()) {
                 RadarAppState.updateFavoriteEtas(emptyMap())
             }
@@ -172,7 +172,7 @@ internal class BackgroundPollingCoordinator(
 
         favoriteEtasJob?.cancel()
         favoriteEtasJob = scope.launch(Dispatchers.IO) {
-            val etaMap = TomTomTrafficAndRoadRepository.fetchFavoriteEtas(
+            val etaMap = MapProviderRegistry.trafficProvider.fetchFavoriteEtas(
                 origin = snapshotLoc,
                 favorites = favorites,
                 avoidTolls = settings.avoidTolls,
@@ -295,10 +295,10 @@ internal class BackgroundPollingCoordinator(
                     delayInterruptible(30_000L)
                     continue
                 }
-                if (MapsConfig.hasConfiguredTomTomKey() && RadarAppState.settings.value.showTrafficLayer) {
+                if (MapsConfig.canAttemptTomTomNetwork(TomTomEndpointFamily.TRAFFIC) && RadarAppState.settings.value.showTrafficLayer) {
                     val loc = RadarAppState.currentLocation.value
                     if (loc != null) {
-                        val incidents = TomTomTrafficAndRoadRepository.fetchTrafficIncidents(
+                        val incidents = MapProviderRegistry.trafficProvider.fetchTrafficIncidents(
                             location = loc,
                             routePoints = RadarAppState.routePoints.value
                         )

@@ -8,6 +8,7 @@ import android.location.Location
 import com.example.service.MapTileCacheManager
 import com.example.service.MapsConfig
 import com.example.service.SharedHttpClient
+import com.example.service.TomTomEndpointFamily
 import com.example.state.AircraftTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -87,7 +88,7 @@ object MapOverlaysRepository {
                 val activeKey = if (pinnedKey != null) {
                     pinnedKey
                 } else {
-                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TRAFFIC)) return ""
                     MapsConfig.tomTomApiKey() ?: return ""
                 }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)
@@ -132,7 +133,7 @@ object MapOverlaysRepository {
                 val activeKey = if (pinnedKey != null) {
                     pinnedKey
                 } else {
-                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TRAFFIC)) return ""
                     MapsConfig.tomTomApiKey() ?: return ""
                 }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)

@@ -91,7 +91,13 @@ fun NavigateScreen(
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
     val mapSabreAlerts = remember(filteredSabreAlerts, rawSabreAlerts) {
-        if (filteredSabreAlerts.isNotEmpty()) filteredSabreAlerts else rawSabreAlerts
+        if (filteredSabreAlerts.isEmpty()) {
+            rawSabreAlerts
+        } else if (rawSabreAlerts.isEmpty()) {
+            filteredSabreAlerts
+        } else {
+            (filteredSabreAlerts + rawSabreAlerts).distinctBy { it.id }
+        }
     }
 
     var showSearchSheet by remember { mutableStateOf(false) }
@@ -139,6 +145,16 @@ fun NavigateScreen(
             settings = settings,
             deadReckoningState = deadReckoningState,
             sabreAlerts = mapSabreAlerts,
+            onMapViewThemeChange = { theme ->
+                if (!isSimulationLoopActive) {
+                    viewModel.saveSettings(settings.copy(mapViewTheme = theme))
+                }
+            },
+            onReportWazeClick = {
+                if (!isSimulationLoopActive) {
+                    viewModel.reportPoliceTrap()
+                }
+            },
             onSelectAlternativeRoute = { idx ->
                 if (!isSimulationLoopActive) {
                     viewModel.selectRouteAlternative(idx)

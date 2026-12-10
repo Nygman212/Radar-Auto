@@ -621,7 +621,7 @@ internal class RadarNavHudBinder(
         }
         val reportTrigger = AutoQuickReportButtonView(carContext).apply {
             applyTheme(initialIsDark)
-            visibility = View.VISIBLE
+            visibility = if (RadarAppState.isWzSabreInstalled.value) View.VISIBLE else View.GONE
         }
         screen.quickReportButton = reportTrigger
         bottomControlsRow.addView(
@@ -1771,8 +1771,10 @@ internal class RadarNavHudBinder(
             screen.invalidateTemplateIfChanged()
             return
         }
-        if (screen.quickReportButton?.hitTest(x, y) == true ||
-            hitTestViewBounds(screen.quickReportButton, x, y, padDp = 3f)
+        if (screen.quickReportButton?.visibility == View.VISIBLE &&
+            RadarAppState.isWzSabreInstalled.value &&
+            (screen.quickReportButton?.hitTest(x, y) == true ||
+                hitTestViewBounds(screen.quickReportButton, x, y, padDp = 3f))
         ) {
             showIncidentReportOverlay()
             return
@@ -3248,7 +3250,7 @@ internal class RadarNavHudBinder(
             if (!screen.isRouteOverviewMode) {
                 screen.bottomHudBarRow?.visibility = View.VISIBLE
                 screen.hudContainer?.visibility = View.VISIBLE
-                screen.quickReportButton?.visibility = View.VISIBLE
+                screen.quickReportButton?.visibility = if (shouldShowQuickReportButton()) View.VISIBLE else View.GONE
                 updateTopCornerBadges()
                 updateTurnManeuverOverlay()
                 updateDrivingSessionOverlay()
@@ -3260,6 +3262,26 @@ internal class RadarNavHudBinder(
             }
         }
         screen.osmMapView?.post { syncHudSafeZones() }
+    }
+
+    internal fun shouldShowQuickReportButton(): Boolean {
+        return RadarAppState.isWzSabreInstalled.value &&
+            screen.completedTripSummary == null &&
+            !screen.isRouteOverviewMode
+    }
+
+    internal fun syncQuickReportButtonVisibility() {
+        val button = screen.quickReportButton ?: return
+        val desiredVisibility = if (shouldShowQuickReportButton()) View.VISIBLE else View.GONE
+        if (button.visibility != desiredVisibility) {
+            button.visibility = desiredVisibility
+            if (desiredVisibility == View.GONE) {
+                dismissIncidentReportOverlay()
+            }
+            screen.bottomHudBarRow?.requestLayout()
+            ensureBottomHudLayoutSyncedForHitTest(allowImmediateSync = false)
+            syncHudSafeZones()
+        }
     }
 
     internal fun handleDismissTripSummary() {
@@ -3308,7 +3330,7 @@ internal class RadarNavHudBinder(
             if (screen.completedTripSummary == null) {
                 screen.bottomHudBarRow?.visibility = View.VISIBLE
                 screen.hudContainer?.visibility = View.VISIBLE
-                screen.quickReportButton?.visibility = View.VISIBLE
+                screen.quickReportButton?.visibility = if (shouldShowQuickReportButton()) View.VISIBLE else View.GONE
                 updateTopCornerBadges()
                 updateTurnManeuverOverlay()
                 updateDrivingSessionOverlay()

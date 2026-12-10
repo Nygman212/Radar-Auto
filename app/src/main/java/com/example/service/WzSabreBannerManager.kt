@@ -381,12 +381,12 @@ object WzSabreBannerManager {
         val candidates = mutableListOf<Pair<RoadAlert, Double>>()
 
         for (alert in aheadAlerts) {
-            if (alert.id in dismissedIds) continue
             val distMeters = VoiceAlertPolicy.haversineMeters(carLat, carLng, alert.lat, alert.lng)
             if (hasVehiclePassedAlert(carLat, carLng, carHeadingDeg, alert.lat, alert.lng)) {
                 passedIds.add(alert.id)
                 continue
             }
+            if (alert.id in dismissedIds) continue
             val distMiles = distMeters / METERS_PER_MILE
             if (distMiles > alertThresholdMiles) continue
             candidates.add(alert to distMeters)

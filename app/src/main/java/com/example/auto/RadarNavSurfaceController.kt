@@ -282,6 +282,7 @@ internal class RadarNavSurfaceController(
             renderBreadcrumbs7Day()
             renderRouteCorridor()
             renderTrafficCameras()
+            renderRoadControlMarkers()
             renderSabreMarkers()
             renderIncidentMarkers()
             renderPoiMarkers()
@@ -1745,6 +1746,32 @@ internal class RadarNavSurfaceController(
         }
     }
 
+    internal fun renderRoadControlMarkers() {
+        val map = screen.osmMapView ?: return
+        val settings = RadarAppState.settings.value
+        val showRoadControls = screen.completedTripSummary == null &&
+            !screen.isRouteOverviewMode &&
+            settings.showRoadControlsEnabled
+        val carLoc = RadarAppState.currentLocation.value
+        val carPt = carLoc?.let { LatLngPoint(it.latitude, it.longitude) }
+        val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
+            ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
+        if (screen.overlayRenderer.renderRoadControlMarkers(
+                map = map,
+                showRoadControls = showRoadControls,
+                controls = RadarAppState.upcomingRoadControls.value,
+                hazardIconScale = hazardScale,
+                carPoint = carPt,
+                carHeadingDeg = carHeadingDeg,
+                activeRoutePoints = screen.routePoints
+            )
+        ) {
+            screen.bringVehicleToFront(map)
+            map.invalidate()
+        }
+    }
+
     internal fun renderMapOverlays(
         allowClearHeatmap: Boolean = false,
         forceHeatmapCacheFlush: Boolean = false
@@ -2140,28 +2167,33 @@ internal class RadarNavSurfaceController(
         }
         val aheadIds = activeAhead.map { it.id }.toSet()
         val activeOffCorridor = activeRaw.filterNot { it.id in aheadIds }
+        val dismissedIds = RadarAppState.dismissedSabreAlertIds.value
         val fadeSig = buildString {
             activeAhead.forEach { alert ->
+                val isDismissed = alert.id in dismissedIds
+                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
                 val alphaPct = (WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = alert.lat,
                     eventLng = alert.lng,
                     carPoint = carPt,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = screen.routePoints,
-                    baseAlpha = 1.0f
+                    baseAlpha = baseAlpha
                 ) * 100f).roundToInt()
-                append(alert.id).append(':').append(alphaPct).append('|')
+                append(alert.id).append(':').append(alphaPct).append(':').append(if (isDismissed) 'D' else 'A').append('|')
             }
             activeOffCorridor.forEach { alert ->
+                val isDismissed = alert.id in dismissedIds
+                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 0.62f
                 val alphaPct = (WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = alert.lat,
                     eventLng = alert.lng,
                     carPoint = carPt,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = screen.routePoints,
-                    baseAlpha = 0.62f
+                    baseAlpha = baseAlpha
                 ) * 100f).roundToInt()
-                append(alert.id).append(':').append(alphaPct).append('|')
+                append(alert.id).append(':').append(alphaPct).append(':').append(if (isDismissed) 'D' else 'A').append('|')
             }
         }
 
@@ -2183,13 +2215,15 @@ internal class RadarNavSurfaceController(
         map.overlays.removeAll(screen.sabreMarkers)
         screen.sabreMarkers.clear()
         activeAhead.forEach { alert ->
+            val isDismissed = alert.id in dismissedIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
             val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                 eventLat = alert.lat,
                 eventLng = alert.lng,
                 carPoint = carPt,
                 carHeadingDeg = carHeadingDeg,
                 routePoints = screen.routePoints,
-                baseAlpha = 1.0f
+                baseAlpha = baseAlpha
             )
             if (fadeAlpha <= 0f) return@forEach
             val m = Marker(map).apply {
@@ -2198,7 +2232,7 @@ internal class RadarNavSurfaceController(
                 isFlat = false
                 rotation = ProximityRingStyle.ICON_ROTATE_DEG
                 alpha = fadeAlpha
-                title = alert.label
+                title = if (isDismissed) "${alert.label} (Dismissed)" else alert.label
                 snippet = "${WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)} ahead"
                 icon = WzSabreMarkerDrawables.createMarkerDrawable(
                     context = screen.carContext,
@@ -2209,20 +2243,23 @@ internal class RadarNavSurfaceController(
                         hazardIconScale = hazardScale
                     ),
                     dimmed = false,
-                    hazardIconScale = hazardScale
+                    hazardIconScale = hazardScale,
+                    dismissed = isDismissed
                 )
             }
             screen.sabreMarkers.add(m)
             map.overlays.add(m)
         }
         activeOffCorridor.forEach { alert ->
+            val isDismissed = alert.id in dismissedIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 0.62f
             val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                 eventLat = alert.lat,
                 eventLng = alert.lng,
                 carPoint = carPt,
                 carHeadingDeg = carHeadingDeg,
                 routePoints = screen.routePoints,
-                baseAlpha = 0.62f
+                baseAlpha = baseAlpha
             )
             if (fadeAlpha <= 0f) return@forEach
             val m = Marker(map).apply {
@@ -2230,7 +2267,7 @@ internal class RadarNavSurfaceController(
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                 isFlat = false
                 rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                title = "${alert.label} (Off Corridor)"
+                title = if (isDismissed) "${alert.label} (Dismissed)" else "${alert.label} (Off Corridor)"
                 snippet = WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
                 alpha = fadeAlpha
                 icon = WzSabreMarkerDrawables.createMarkerDrawable(
@@ -2242,7 +2279,8 @@ internal class RadarNavSurfaceController(
                         hazardIconScale = hazardScale
                     ),
                     dimmed = true,
-                    hazardIconScale = hazardScale
+                    hazardIconScale = hazardScale,
+                    dismissed = isDismissed
                 )
             }
             screen.sabreMarkers.add(m)
@@ -2270,6 +2308,7 @@ internal class RadarNavSurfaceController(
         val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
+        val dismissedIds = RadarAppState.dismissedSabreAlertIds.value
         val visibleIncidents = screen.trafficIncidents.filterNot { incident ->
             WzSabreMarkerDrawables.isEventCulledAfterPassing(
                 eventLat = incident.lat,
@@ -2281,15 +2320,17 @@ internal class RadarNavSurfaceController(
         }
         val fadeSig = buildString {
             visibleIncidents.take(12).forEach { incident ->
+                val isDismissed = incident.id in dismissedIds
+                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
                 val alphaPct = (WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = incident.lat,
                     eventLng = incident.lng,
                     carPoint = carPt,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = screen.routePoints,
-                    baseAlpha = 1.0f
+                    baseAlpha = baseAlpha
                 ) * 100f).roundToInt()
-                append(incident.id).append(':').append(alphaPct).append('|')
+                append(incident.id).append(':').append(alphaPct).append(':').append(if (isDismissed) 'D' else 'A').append('|')
             }
         }
         val scaleChanged = screen.lastRenderedIncidentHazardScale != hazardScale
@@ -2308,13 +2349,15 @@ internal class RadarNavSurfaceController(
             offCorridor = false
         )
         visibleIncidents.take(12).forEach { incident ->
+            val isDismissed = incident.id in dismissedIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
             val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                 eventLat = incident.lat,
                 eventLng = incident.lng,
                 carPoint = carPt,
                 carHeadingDeg = carHeadingDeg,
                 routePoints = screen.routePoints,
-                baseAlpha = 1.0f
+                baseAlpha = baseAlpha
             )
             if (fadeAlpha <= 0f) return@forEach
             val m = Marker(map).apply {
@@ -2323,13 +2366,14 @@ internal class RadarNavSurfaceController(
                 isFlat = false
                 rotation = ProximityRingStyle.ICON_ROTATE_DEG
                 alpha = fadeAlpha
-                title = incident.category.label
+                title = if (isDismissed) "${incident.category.label} (Dismissed)" else incident.category.label
                 snippet = incident.formattedSummary()
                 icon = WzSabreMarkerDrawables.createHazardBadgeDrawable(
                     context = screen.carContext,
                     sizeDp = scaledHazardSizeDp,
                     dimmed = false,
-                    hazardIconScale = hazardScale
+                    hazardIconScale = hazardScale,
+                    dismissed = isDismissed
                 )
             }
             screen.incidentMarkers.add(m)

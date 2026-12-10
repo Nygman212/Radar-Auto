@@ -105,7 +105,7 @@ Omitted optional fields fall back to safe defaults; numeric and string values ou
 All vehicle PNGs should face **straight UP (North / 12 o'clock)** on a transparent background (max source dimension `4096×4096 px`).
 
 #### Automatic 256×256 Normalization & `1.0x–2.5x` Scale Parity
-On import, RadarHUD inspects opaque pixel bounds across `layers.base` and all same-resolution overlay layers (`roofDown`, `sunroofOpen`, `stripes`, `alertFlash`), computes a shared union bounding box so stacked overlays remain pixel-aligned, trims excess transparent margin, and centers each asset onto a **`256×256` transparent PNG** (`236 px` target content span). At runtime, custom vehicles scale identically to built-in Garage silhouettes using the active vehicle's **Map Icon Scale (`1.0x–2.5x`)** on both Phone and Android Auto.
+On import, RadarHUD inspects opaque pixel bounds across `layers.base` and all same-resolution overlay layers (`roofDown`, `sunroofOpen`, `stripes`, `alertFlash`), computes a shared union bounding box so stacked overlays remain pixel-aligned, trims excess transparent margin, and centers each asset onto a **`256×256` transparent PNG** (`236 px` target content span). At runtime, `ThemeVehicleOverlayCompositor` applies a canonical **`0.72x` car-body footprint calibration** (`CANONICAL_CAR_BODY_SCALE_CALIBRATION`) so `.zip` sprites trimmed to ~92% (`236/256 px`) canvas fill match the ~65–68% inner canvas fill of built-in Garage `VehicleAvatarSilhouetteRenderer` silhouettes before applying the active vehicle's **Map Icon Scale (`1.0x–2.5x`)** once across both Phone and Android Auto.
 
 | Field | Type | Allowed Values / Clamps | Default |
 | :--- | :--- | :--- | :--- |

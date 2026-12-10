@@ -211,3 +211,62 @@ interface PerformanceRunDao {
     suspend fun deleteAll()
 }
 
+@Dao
+interface LearnedRoadControlDao {
+    @Query("SELECT * FROM learned_road_controls ORDER BY lastSeenAtMs DESC")
+    fun observeAll(): Flow<List<LearnedRoadControlEntity>>
+
+    @Query("SELECT * FROM learned_road_controls ORDER BY lastSeenAtMs DESC")
+    suspend fun getAll(): List<LearnedRoadControlEntity>
+
+    @Query("SELECT * FROM learned_road_controls WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): LearnedRoadControlEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: LearnedRoadControlEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<LearnedRoadControlEntity>)
+
+    @Query("UPDATE learned_road_controls SET status = :status, lastSeenAtMs = :updatedAtMs WHERE id = :id")
+    suspend fun updateStatus(id: String, status: String, updatedAtMs: Long)
+
+    @Query("UPDATE learned_road_controls SET controlType = :controlType, lastSeenAtMs = :updatedAtMs WHERE id = :id")
+    suspend fun updateControlType(id: String, controlType: String, updatedAtMs: Long)
+
+    @Query("DELETE FROM learned_road_controls WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM learned_road_controls")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface ImportedTrafficCameraDao {
+    @Query("SELECT * FROM imported_traffic_cameras ORDER BY importedAtMs DESC")
+    fun observeAll(): Flow<List<ImportedTrafficCameraEntity>>
+
+    @Query("SELECT * FROM imported_traffic_cameras ORDER BY importedAtMs DESC")
+    suspend fun getAll(): List<ImportedTrafficCameraEntity>
+
+    @Query("SELECT COUNT(*) FROM imported_traffic_cameras")
+    suspend fun countAll(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(cameras: List<ImportedTrafficCameraEntity>)
+
+    @Query("DELETE FROM imported_traffic_cameras")
+    suspend fun deleteAll()
+
+    @androidx.room.Transaction
+    suspend fun replaceAll(cameras: List<ImportedTrafficCameraEntity>) {
+        deleteAll()
+        if (cameras.isNotEmpty()) {
+            cameras.chunked(500).forEach { chunk ->
+                insertAll(chunk)
+            }
+        }
+    }
+}
+
+

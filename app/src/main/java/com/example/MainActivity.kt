@@ -319,6 +319,7 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
 
     val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
     val commandFeedback by viewModel.lastR8CommandFeedback.collectAsStateWithLifecycle()
+    val hasCompletedFirstInstallSetup by viewModel.hasCompletedFirstInstallSetup.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
     var countdownSnackbarJob by remember { mutableStateOf<Job?>(null) }
@@ -825,6 +826,16 @@ internal fun RadarHudCompanionShell(viewModel: RadarHudViewModel) {
                     openDiagnostics()
                 },
                 onDismiss = { showMoreSheet = false }
+            )
+        }
+
+        if (!hasCompletedFirstInstallSetup) {
+            com.example.phone.FirstInstallSetupWizard(
+                viewModel = viewModel,
+                onOpenApiKeysSettings = {
+                    viewModel.requestExpandApiKeysSection()
+                    navigateToTab(navController, HudTab.SETTINGS.route)
+                }
             )
         }
     }

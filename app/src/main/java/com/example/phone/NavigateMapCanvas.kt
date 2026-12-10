@@ -142,12 +142,21 @@ internal fun RouteOverviewMapCanvas(
     isMapTabActive: Boolean = true,
     settings: RadarHudSettings = RadarHudSettings(),
     deadReckoningState: DeadReckoningState = DeadReckoningState(),
-    sabreAlerts: List<RoadAlert> = emptyList()
+    sabreAlerts: List<RoadAlert> = emptyList(),
+    onMapViewThemeChange: ((MapViewTheme) -> Unit)? = null,
+    onReportWazeClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
     val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
+    val dismissedSabreAlertIds by RadarAppState.dismissedSabreAlertIds.collectAsStateWithLifecycle()
+    val isWzSabreInstalled by RadarAppState.isWzSabreInstalled.collectAsStateWithLifecycle()
+    val upcomingRoadControls by RadarAppState.upcomingRoadControls.collectAsStateWithLifecycle()
+    val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
+    val activeHazardIconScale = remember(activeVehicleProfile) {
+        activeVehicleProfile.effectiveHazardIconScale()
+    }
     val latestOnSelectAlternative by rememberUpdatedState(onSelectAlternativeRoute)
 
     var isLifecycleResumed by remember(lifecycleOwner) {
@@ -198,6 +207,7 @@ internal fun RouteOverviewMapCanvas(
     var labelsTileOverlay by remember { mutableStateOf<Overlay?>(null) }
     val routeOverlays = remember { mutableListOf<Overlay>() }
     val sabreMarkerOverlays = remember { mutableListOf<Marker>() }
+    val roadControlMarkerOverlays = remember { mutableListOf<Marker>() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
     var previousLocation by remember { mutableStateOf<Location?>(null) }
     val headingSession = remember { HeadingSmoother.Session() }
@@ -335,7 +345,6 @@ internal fun RouteOverviewMapCanvas(
         )
     }
 
-    val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val liveSpeedMph by RadarAppState.currentSpeedMph.collectAsStateWithLifecycle()
     val activeRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
     val activeThreatUiState by RadarAppState.activeThreatUiState.collectAsStateWithLifecycle()
@@ -700,11 +709,89 @@ internal fun RouteOverviewMapCanvas(
         mapView.invalidate()
     }
 
-    // Render viewport-locked WzSabre alert markers (30dp high-contrast dark circular badge for hazards;
-    // auto-dismiss passed hazards > 150 ft behind vehicle)
+    // Render opt-in 0.5-mile upcoming traffic light & stop sign pins below active vehicle/route/police threat markers
+    LaunchedEffect(
+        mapView,
+        settings.showRoadControlsEnabled,
+        upcomingRoadControls,
+        activeHazardIconScale,
+        currentLocation?.latitude,
+        currentLocation?.longitude,
+        currentLocation?.bearing,
+        routePoints,
+        isMapPaused
+    ) {
+        if (isMapPaused) return@LaunchedEffect
+        if (roadControlMarkerOverlays.isNotEmpty()) {
+            mapView.overlays.removeAll(roadControlMarkerOverlays)
+            roadControlMarkerOverlays.clear()
+        }
+        if (settings.showRoadControlsEnabled && upcomingRoadControls.isNotEmpty()) {
+            val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+            val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+                ?: headingSession.currentHeadingDeg?.toDouble()
+            upcomingRoadControls.take(32).forEach { rc ->
+                if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                        eventLat = rc.latitude,
+                        eventLng = rc.longitude,
+                        carPoint = carPoint,
+                        carHeadingDeg = carHeadingDeg,
+                        routePoints = routePoints
+                    )
+                ) {
+                    return@forEach
+                }
+                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                    eventLat = rc.latitude,
+                    eventLng = rc.longitude,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = routePoints,
+                    baseAlpha = 0.88f
+                )
+                if (fadeAlpha <= 0.01f) return@forEach
+                val isLearned = rc.source == com.example.state.RoadControlSource.LEARNED
+                val m = Marker(mapView).apply {
+                    position = GeoPoint(rc.latitude, rc.longitude)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    isFlat = false
+                    rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                    alpha = fadeAlpha
+                    title = rc.controlType.label
+                    val roadSuffix = rc.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                    snippet = "${rc.source.label}$roadSuffix"
+                    icon = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                        context = context,
+                        controlType = rc.controlType,
+                        hazardIconScale = activeHazardIconScale,
+                        isLearned = isLearned
+                    )
+                }
+                roadControlMarkerOverlays.add(m)
+                val firstThreatIdx = sabreMarkerOverlays.firstOrNull()?.let { mapView.overlays.indexOf(it) } ?: -1
+                if (firstThreatIdx >= 0) {
+                    mapView.overlays.add(firstThreatIdx, m)
+                } else {
+                    mapView.overlays.add(m)
+                }
+            }
+            carMarker?.let { marker ->
+                mapView.overlays.remove(marker)
+                mapView.overlays.add(marker)
+            }
+            mapView.invalidate()
+        } else {
+            mapView.invalidate()
+        }
+    }
+
+    // Render viewport-locked WzSabre alert markers (desaturated/grayed-out when dismissed;
+    // auto-dismiss passed events > 150 ft behind vehicle)
     LaunchedEffect(
         mapView,
         sabreAlerts,
+        dismissedSabreAlertIds,
+        activeHazardIconScale,
         currentLocation?.latitude,
         currentLocation?.longitude,
         currentLocation?.bearing,
@@ -721,8 +808,7 @@ internal fun RouteOverviewMapCanvas(
         val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
             ?: headingSession.currentHeadingDeg?.toDouble()
         sabreAlerts.forEach { alert ->
-            val isHazard = ZoneLabelBadgeOverlay.isHazardAlertType(alert.type)
-            if (isHazard && ProximityRingStyle.isEventPassedBeyondFeet(
+            if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
                     eventLat = alert.lat,
                     eventLng = alert.lng,
                     carPoint = carPoint,
@@ -732,21 +818,36 @@ internal fun RouteOverviewMapCanvas(
             ) {
                 return@forEach
             }
+            val isDismissed = alert.id in dismissedSabreAlertIds
+            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
+            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                eventLat = alert.lat,
+                eventLng = alert.lng,
+                carPoint = carPoint,
+                carHeadingDeg = carHeadingDeg,
+                routePoints = routePoints,
+                baseAlpha = baseAlpha
+            )
+            if (fadeAlpha <= 0f) return@forEach
             val m = Marker(mapView).apply {
                 position = GeoPoint(alert.lat, alert.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                 isFlat = false
                 rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                title = alert.label
+                alpha = fadeAlpha
+                title = if (isDismissed) "${alert.label} (Dismissed)" else alert.label
                 snippet = WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
                 icon = WzSabreMarkerDrawables.createMarkerDrawable(
                     context = context,
                     alertType = alert.type,
                     sizeDp = WzSabreMarkerDrawables.recommendedSizeDpFor(
                         type = alert.type,
-                        offCorridor = false
+                        offCorridor = false,
+                        hazardIconScale = activeHazardIconScale
                     ),
-                    dimmed = false
+                    dimmed = false,
+                    hazardIconScale = activeHazardIconScale,
+                    dismissed = isDismissed
                 )
             }
             sabreMarkerOverlays.add(m)
@@ -1078,6 +1179,95 @@ internal fun RouteOverviewMapCanvas(
                     }
                 }
         )
+
+        // Compact unobtrusive Map View selector pill (Street / Satellite / Hybrid) below search bar
+        if (onMapViewThemeChange != null) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = tc.cardElevated.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, tc.outline),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 74.dp, end = 14.dp)
+                    .testTag("phone_map_view_selector")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val isSatelliteSelected = viewTheme == MapViewTheme.SATELLITE && hasTomTomKey
+                    val options: List<Pair<String, MapViewTheme>> = listOf(
+                        "Street" to if (viewTheme == MapViewTheme.SATELLITE) MapViewTheme.AUTO_ADAPTIVE else viewTheme,
+                        "Satellite / Hybrid" to MapViewTheme.SATELLITE
+                    )
+                    options.forEach { (shortLabel, themeOpt) ->
+                        val requiresKey = themeOpt == MapViewTheme.SATELLITE && !hasTomTomKey
+                        val isSelected = if (themeOpt == MapViewTheme.SATELLITE) {
+                            isSatelliteSelected
+                        } else {
+                            !isSatelliteSelected
+                        }
+                        Surface(
+                            onClick = {
+                                if (!requiresKey) {
+                                    onMapViewThemeChange(themeOpt)
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) tc.accent.copy(alpha = 0.22f) else androidx.compose.ui.graphics.Color.Transparent,
+                            border = if (isSelected) BorderStroke(1.dp, tc.accent.copy(alpha = 0.65f)) else null,
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .testTag("phone_map_view_${themeOpt.name.lowercase()}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (requiresKey) "$shortLabel (TomTom Key)" else shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) tc.accent else tc.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom-left REPORT button strictly gated by RadarAppState.isWzSabreInstalled (auto-hidden when WzSabre is absent)
+        if (isWzSabreInstalled && onReportWazeClick != null) {
+            Button(
+                onClick = onReportWazeClick,
+                shape = RoundedCornerShape(22.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = tc.cardElevated.copy(alpha = 0.96f),
+                    contentColor = tc.warningAccent
+                ),
+                border = BorderStroke(1.dp, tc.warningAccent.copy(alpha = 0.65f)),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, bottom = if (!hasTomTomKey) 88.dp else 18.dp)
+                    .heightIn(min = 48.dp)
+                    .testTag("phone_map_report_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Report road hazard",
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "REPORT",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+            }
+        }
 
         // Subtle warning banner only if TomTom API key is not configured
         if (!hasTomTomKey) {

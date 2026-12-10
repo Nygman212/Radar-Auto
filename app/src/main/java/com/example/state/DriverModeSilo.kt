@@ -745,6 +745,8 @@ object DriverModeSilo {
         json.put("wazeFilterShoulderCar", settings.wazeAlertFilters.shoulderCarEnabled)
         json.put("wazeFilterWeatherHazards", settings.wazeAlertFilters.weatherHazardsEnabled)
         json.put("wazeFilterTrafficJams", settings.wazeAlertFilters.trafficJamsEnabled)
+        json.put("showRoadControlsEnabled", settings.showRoadControlsEnabled)
+        json.put("roadControlLearningEnabled", settings.roadControlLearningEnabled)
         return json.toString()
     }
 
@@ -952,7 +954,9 @@ object DriverModeSilo {
                     shoulderCarEnabled = json.optBoolean("wazeFilterShoulderCar", fallback.wazeAlertFilters.shoulderCarEnabled),
                     weatherHazardsEnabled = json.optBoolean("wazeFilterWeatherHazards", fallback.wazeAlertFilters.weatherHazardsEnabled),
                     trafficJamsEnabled = json.optBoolean("wazeFilterTrafficJams", fallback.wazeAlertFilters.trafficJamsEnabled)
-                )
+                ),
+                showRoadControlsEnabled = json.optBoolean("showRoadControlsEnabled", fallback.showRoadControlsEnabled),
+                roadControlLearningEnabled = json.optBoolean("roadControlLearningEnabled", fallback.roadControlLearningEnabled)
             )
         } catch (_: Exception) {
             fallback

@@ -115,6 +115,9 @@ object RadarAppState {
     private val _sabrePluginPackage = MutableStateFlow<String?>(null)
     val sabrePluginPackage: StateFlow<String?> = _sabrePluginPackage.asStateFlow()
 
+    private val _isWzSabreInstalled = MutableStateFlow(false)
+    val isWzSabreInstalled: StateFlow<Boolean> = _isWzSabreInstalled.asStateFlow()
+
     enum class SabreIpcDirection(val tag: String) {
         TX("TX"),
         RX("RX"),
@@ -391,10 +394,10 @@ object RadarAppState {
     @Volatile
     private var playCompliantAaLayoutEnabledHydrated: Boolean = false
     private val playCompliantAaLayoutMutationVersion = AtomicLong(0L)
-    private val _playCompliantAaLayoutEnabled = MutableStateFlow(false)
+    private val _playCompliantAaLayoutEnabled = MutableStateFlow(com.example.BuildConfig.IS_PLAY_STORE)
     val playCompliantAaLayoutEnabled: StateFlow<Boolean> = _playCompliantAaLayoutEnabled.asStateFlow()
 
-    private val _playCompliantAaLayoutEnabledLiveData = MutableLiveData(false)
+    private val _playCompliantAaLayoutEnabledLiveData = MutableLiveData(com.example.BuildConfig.IS_PLAY_STORE)
     val playCompliantAaLayoutEnabledLiveData: LiveData<Boolean> = _playCompliantAaLayoutEnabledLiveData
 
     private val _recentDestinations = MutableStateFlow<List<RouteDestination>>(emptyList())
@@ -468,6 +471,22 @@ object RadarAppState {
 
     private val _dismissedSabreIds = MutableStateFlow<Set<String>>(emptySet())
     val dismissedSabreIds: StateFlow<Set<String>> = _dismissedSabreIds.asStateFlow()
+    val dismissedSabreAlertIds: StateFlow<Set<String>> = dismissedSabreIds
+
+    private val _learnedRoadControls = MutableStateFlow<List<LearnedRoadControl>>(emptyList())
+    val learnedRoadControls: StateFlow<List<LearnedRoadControl>> = _learnedRoadControls.asStateFlow()
+
+    private val _upcomingRoadControls = MutableStateFlow<List<UpcomingRoadControl>>(emptyList())
+    val upcomingRoadControls: StateFlow<List<UpcomingRoadControl>> = _upcomingRoadControls.asStateFlow()
+
+    private val _upcomingRoadControlsLiveData = MutableLiveData<List<UpcomingRoadControl>>(emptyList())
+    val upcomingRoadControlsLiveData: LiveData<List<UpcomingRoadControl>> = _upcomingRoadControlsLiveData
+
+    private val _trafficCameraDbStatus = MutableStateFlow(TrafficCameraDbStatus())
+    val trafficCameraDbStatus: StateFlow<TrafficCameraDbStatus> = _trafficCameraDbStatus.asStateFlow()
+
+    private val _hasCompletedFirstInstallSetup = MutableStateFlow(true)
+    val hasCompletedFirstInstallSetup: StateFlow<Boolean> = _hasCompletedFirstInstallSetup.asStateFlow()
 
     private val _confirmedSabreDelta = MutableStateFlow<Map<String, Int>>(emptyMap())
     val confirmedSabreDelta: StateFlow<Map<String, Int>> = _confirmedSabreDelta.asStateFlow()
@@ -1882,8 +1901,14 @@ object RadarAppState {
         missingKey: Boolean = false,
         networkError: Boolean = false,
         endpoint: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        isPrimaryEndpoint: Boolean = true
     ) {
+        if (!isPrimaryEndpoint && (httpCode == 401 || httpCode == 403)) {
+            // Secondary/optional endpoint entitlement error (e.g. Matrix v2 / Traffic v5) must
+            // not poison global primary TomTom health when base tiles & routing are healthy.
+            return
+        }
         val status = when {
             missingKey || httpCode == 401 || httpCode == 403 -> TomTomHealthStatus.KEY_ERROR
             httpCode == 429 -> TomTomHealthStatus.RATE_LIMIT
@@ -2190,13 +2215,14 @@ object RadarAppState {
     }
 
     private fun applyPlayCompliantAaLayoutEnabledInternal(enabled: Boolean) {
-        if (_playCompliantAaLayoutEnabled.value != enabled) {
-            _playCompliantAaLayoutEnabled.value = enabled
-            _playCompliantAaLayoutEnabledLiveData.setOrPost(enabled)
+        val effective = if (com.example.BuildConfig.IS_PLAY_STORE) true else enabled
+        if (_playCompliantAaLayoutEnabled.value != effective) {
+            _playCompliantAaLayoutEnabled.value = effective
+            _playCompliantAaLayoutEnabledLiveData.setOrPost(effective)
         }
         val curSettings = _settings.value
-        if (curSettings.playCompliantAaLayoutEnabled != enabled) {
-            _settings.value = curSettings.copy(playCompliantAaLayoutEnabled = enabled)
+        if (curSettings.playCompliantAaLayoutEnabled != effective) {
+            _settings.value = curSettings.copy(playCompliantAaLayoutEnabled = effective)
         }
     }
 
@@ -2245,6 +2271,21 @@ object RadarAppState {
     fun updateSabreStatus(status: SabreStatus, pluginPackage: String? = _sabrePluginPackage.value) {
         _sabreStatus.value = status
         _sabrePluginPackage.value = pluginPackage
+        if (!pluginPackage.isNullOrBlank()) {
+            _isWzSabreInstalled.value = true
+        }
+    }
+
+    fun updateWzSabreInstalled(
+        installed: Boolean,
+        pluginPackage: String? = if (installed) _sabrePluginPackage.value else null
+    ) {
+        _isWzSabreInstalled.value = installed
+        if (installed && !pluginPackage.isNullOrBlank()) {
+            _sabrePluginPackage.value = pluginPackage
+        } else if (!installed) {
+            _sabrePluginPackage.value = null
+        }
     }
 
     fun updateSabreDiagnostic(message: String?) {
@@ -2271,15 +2312,16 @@ object RadarAppState {
     }
 
     fun updateSabreAlerts(raw: List<RoadAlert>, filtered: List<RoadAlert>, mode: FilterMode) {
-        val dismissed = _dismissedSabreIds.value
         val deltas = _confirmedSabreDelta.value
         val carPoint = _currentLocation.value?.let { LatLngPoint(it.latitude, it.longitude) }
         val driverExtras = ActiveThreatResolver.synchronizeAlerts(_driverReportedAlerts.value, carPoint)
         _driverReportedAlerts.value = driverExtras
+        // Keep dismissed alerts in raw/filtered lists so their pinned map icons remain visible
+        // until the vehicle passes them (> 150 ft) or they expire from the feed; banners & audio
+        // stay suppressed via dismissedSabreAlertIds.
         val applyAdjustments: (List<RoadAlert>) -> List<RoadAlert> = { list ->
             val adjusted = (driverExtras + list)
                 .distinctBy { it.id }
-                .filterNot { it.id in dismissed }
                 .map { a ->
                     val extra = deltas[a.id] ?: 0
                     val withVotes = if (extra > 0) a.copy(confidenceThumbs = a.confidenceThumbs + extra) else a
@@ -2289,6 +2331,10 @@ object RadarAppState {
         }
         val adjustedRaw = applyAdjustments(raw)
         val adjustedFiltered = applyAdjustments(filtered)
+        val activeIds = adjustedRaw.mapTo(HashSet(adjustedRaw.size)) { it.id }
+        _dismissedSabreIds.update { dismissed ->
+            if (dismissed.isEmpty()) dismissed else dismissed.filterTo(LinkedHashSet()) { it in activeIds }
+        }
         _rawSabreAlerts.value = adjustedRaw
         _filteredSabreAlerts.value = adjustedFiltered
         _filteredSabreAlertsLiveData.setOrPost(adjustedFiltered)
@@ -2486,7 +2532,9 @@ object RadarAppState {
             } else {
                 TopHudFontScale.snap(loaded.topHudFontScale)
             }
-            val effectivePlayCompliant = if (playCompliantAaLayoutEnabledHydrated) {
+            val effectivePlayCompliant = if (com.example.BuildConfig.IS_PLAY_STORE) {
+                true
+            } else if (playCompliantAaLayoutEnabledHydrated) {
                 _playCompliantAaLayoutEnabled.value
             } else {
                 loaded.playCompliantAaLayoutEnabled
@@ -2536,7 +2584,9 @@ object RadarAppState {
     fun updateSettings(newSettings: RadarHudSettings) {
         val prevDark = resolveCurrentMapThemeDark(_settings.value, _carDarkMode.value)
         val snappedTopScale = TopHudFontScale.snap(newSettings.topHudFontScale)
-        val effectivePlayCompliant = if (playCompliantAaLayoutEnabledHydrated &&
+        val effectivePlayCompliant = if (com.example.BuildConfig.IS_PLAY_STORE) {
+            true
+        } else if (playCompliantAaLayoutEnabledHydrated &&
             newSettings.playCompliantAaLayoutEnabled == _settings.value.playCompliantAaLayoutEnabled
         ) {
             _playCompliantAaLayoutEnabled.value
@@ -2801,8 +2851,9 @@ object RadarAppState {
     }
 
     /**
-     * Mutes and dismisses the tapped WzSabre alert, removes its pinned map marker from active
-     * lists, and immediately promotes the next queued WzSabre alert (or null if none remain).
+     * Mutes and dismisses the tapped WzSabre alert banner/audio while preserving the underlying
+     * hazard in [_rawSabreAlerts] / [_filteredSabreAlerts] so its map icon remains visible until
+     * passed (`> 150 ft`) or expired, and immediately promotes the next queued WzSabre alert.
      */
     fun dismissSabreAlertOnTap(
         alertId: String,
@@ -2810,9 +2861,6 @@ object RadarAppState {
     ): ThreatBanner? {
         muteAlertOnTap(alertId = alertId, isRadar = false, nowMs = nowMs)
         _dismissedSabreIds.update { it + alertId }
-        _rawSabreAlerts.update { list -> list.filterNot { it.id == alertId } }
-        _filteredSabreAlerts.update { list -> list.filterNot { it.id == alertId } }
-        _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
 
         val remaining = _activeSabreBannerQueue.value
             .filterNot { it.id == alertId }
@@ -2826,13 +2874,14 @@ object RadarAppState {
 
     /**
      * Clears alerts that the vehicle has passed (`bearing delta > 100°` & `distance > 150 ft`),
-     * removing both their pinned map markers and active HUD banner.
+     * removing their pinned map markers, dismissed tracking IDs, and active HUD banner.
      */
     fun markSabreAlertsPassed(passedIds: Set<String>) {
         if (passedIds.isEmpty()) return
         _rawSabreAlerts.update { list -> list.filterNot { it.id in passedIds } }
         _filteredSabreAlerts.update { list -> list.filterNot { it.id in passedIds } }
         _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
+        _dismissedSabreIds.update { it - passedIds }
         val remaining = _activeSabreBannerQueue.value.filterNot { it.id in passedIds }
         _activeSabreBannerQueue.value = remaining
         val nextBanner = remaining.firstOrNull()
@@ -3468,6 +3517,8 @@ object RadarAppState {
         _trafficCamerasLiveData.setOrPost(emptyList())
         _activeCameraAlert.value = null
         _activeCameraAlertLiveData.setOrPost(null)
+        _upcomingRoadControls.value = emptyList()
+        _upcomingRoadControlsLiveData.setOrPost(emptyList())
         _gpsLossZones.value = emptyList()
         _gpsLossMuteState.value = GpsLossMuteState()
         _gpsLossMuteStateLiveData.setOrPost(GpsLossMuteState())
@@ -3528,6 +3579,63 @@ object RadarAppState {
     fun updateTrafficCameras(cameras: List<TrafficCamera>) {
         _trafficCameras.value = cameras
         _trafficCamerasLiveData.setOrPost(cameras)
+        _trafficCameraDbStatus.update { it.copy(totalActiveCameraCount = cameras.size) }
+    }
+
+    fun updateLearnedRoadControls(controls: List<LearnedRoadControl>) {
+        if (_learnedRoadControls.value == controls) return
+        _learnedRoadControls.value = controls
+    }
+
+    fun updateUpcomingRoadControls(controls: List<UpcomingRoadControl>) {
+        if (_upcomingRoadControls.value == controls) return
+        _upcomingRoadControls.value = controls
+        _upcomingRoadControlsLiveData.setOrPost(controls)
+    }
+
+    fun updateTrafficCameraDbStatus(status: TrafficCameraDbStatus) {
+        val merged = status.copy(
+            totalActiveCameraCount = if (status.totalActiveCameraCount > 0) {
+                status.totalActiveCameraCount
+            } else {
+                _trafficCameras.value.size
+            }
+        )
+        if (_trafficCameraDbStatus.value == merged) return
+        _trafficCameraDbStatus.value = merged
+    }
+
+    fun updateHasCompletedFirstInstallSetup(completed: Boolean) {
+        if (_hasCompletedFirstInstallSetup.value == completed) return
+        _hasCompletedFirstInstallSetup.value = completed
+    }
+
+    fun requestConfirmRoadControl(controlId: String) {
+        dispatch(RadarCommand.ConfirmRoadControl(controlId))
+    }
+
+    fun requestDismissRoadControl(controlId: String) {
+        dispatch(RadarCommand.DismissRoadControl(controlId))
+    }
+
+    fun requestToggleRoadControlType(controlId: String) {
+        dispatch(RadarCommand.ToggleRoadControlType(controlId))
+    }
+
+    fun requestDeleteRoadControl(controlId: String) {
+        dispatch(RadarCommand.DeleteRoadControl(controlId))
+    }
+
+    fun requestClearLearnedRoadControls() {
+        dispatch(RadarCommand.ClearLearnedRoadControls)
+    }
+
+    fun requestRefreshRegionalCamerasNow() {
+        dispatch(RadarCommand.RefreshRegionalCamerasNow)
+    }
+
+    fun requestReloadImportedCameras() {
+        dispatch(RadarCommand.ReloadImportedCameras)
     }
 
     fun updateActiveCameraAlert(alert: ActiveCameraAlert?) {

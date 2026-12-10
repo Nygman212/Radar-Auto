@@ -679,6 +679,15 @@ internal fun SettingsMapStyleSection(
         appThemeMode = settings.appThemeMode
     )
     val normalizedMapTheme = settings.mapViewTheme.normalizedForTomTom()
+    val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
+    val hasTomTomKey = androidx.compose.runtime.remember(tomTomKeyRevision) {
+        com.example.service.MapsConfig.hasConfiguredTomTomKey()
+    }
+    val activeMapProviderLabel = if (hasTomTomKey) {
+        "TomTom BYOK (Vector Street, Satellite & Live Traffic)"
+    } else {
+        "OpenStreetMap Free Default (Street Map & OSRM Routing)"
+    }
     val headlightsNowOn = MachEHeadlightController.shouldEnableHeadlights(
         mode = settings.machEHeadlightMode,
         offsetMinutes = settings.headlightSolarOffsetMinutes,
@@ -697,14 +706,75 @@ internal fun SettingsMapStyleSection(
     )
 
     CollapsibleSectionCard(
-        title = "TomTom Map Style & Overlays",
-        subtitle = "Active: ${normalizedMapTheme.shortLabel} (${if (resolvedMap.isDark) "Night" else "Day"}) • Cluster: Full-Trip",
+        title = "Map View, Style & Overlays",
+        subtitle = "Active: ${
+            if (!hasTomTomKey && normalizedMapTheme == MapViewTheme.SATELLITE) {
+                "Street (OSM Free)"
+            } else {
+                normalizedMapTheme.shortLabel
+            }
+        } (${if (resolvedMap.isDark) "Night" else "Day"}) • ${if (hasTomTomKey) "TomTom BYOK" else "OSM Free"}",
         icon = Icons.Default.Layers,
-        badgeText = normalizedMapTheme.shortLabel,
+        badgeText = if (!hasTomTomKey && normalizedMapTheme == MapViewTheme.SATELLITE) "Street" else normalizedMapTheme.shortLabel,
         testTag = "section_map_style"
     ) {
         Text(
-            text = "TomTom Map Style",
+            text = "Active Map Provider: $activeMapProviderLabel",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            modifier = Modifier.testTag("settings_active_map_provider_label")
+        )
+
+        Text(
+            text = "Map View Layer (Street / Satellite / Hybrid)",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.accent
+        )
+        val isSatelliteOrHybridSelected = normalizedMapTheme == MapViewTheme.SATELLITE && hasTomTomKey
+        FlowWrapRow(
+            horizontalSpacing = 8.dp,
+            verticalSpacing = 6.dp
+        ) {
+            FilterChip(
+                selected = !isSatelliteOrHybridSelected,
+                onClick = {
+                    val streetTarget = if (normalizedMapTheme == MapViewTheme.SATELLITE) {
+                        MapViewTheme.AUTO_ADAPTIVE
+                    } else {
+                        normalizedMapTheme
+                    }
+                    viewModel.saveSettings(settings.copy(mapViewTheme = streetTarget))
+                },
+                label = { Text("Street") },
+                colors = settingsThemeFilterChipColors(),
+                modifier = Modifier.testTag("settings_map_layer_chip_street")
+            )
+            FilterChip(
+                selected = isSatelliteOrHybridSelected,
+                enabled = hasTomTomKey,
+                onClick = {
+                    if (hasTomTomKey) {
+                        viewModel.saveSettings(settings.copy(mapViewTheme = MapViewTheme.SATELLITE))
+                    }
+                },
+                label = { Text(if (hasTomTomKey) "Satellite / Hybrid" else "Satellite / Hybrid (Requires TomTom Key)") },
+                colors = settingsThemeFilterChipColors(),
+                modifier = Modifier.testTag("settings_map_layer_chip_satellite_hybrid")
+            )
+        }
+        if (!hasTomTomKey) {
+            Text(
+                text = "Free Zero-Key Mode uses OpenStreetMap street tiles (Day & Night). Add a free TomTom API key in API Keys & Integrations to unlock Satellite/Hybrid imagery and live traffic flow.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("settings_map_provider_byok_note")
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        Text(
+            text = "Map Theme & Palette",
             style = MaterialTheme.typography.labelMedium,
             color = colors.accent
         )
@@ -713,10 +783,25 @@ internal fun SettingsMapStyleSection(
             verticalSpacing = 6.dp
         ) {
             MapViewTheme.PRIMARY_THEMES.forEach { theme ->
+                val requiresTomTom = theme == MapViewTheme.SATELLITE
+                val chipEnabled = !requiresTomTom || hasTomTomKey
                 FilterChip(
-                    selected = normalizedMapTheme == theme,
-                    onClick = { viewModel.saveSettings(settings.copy(mapViewTheme = theme)) },
-                    label = { Text(theme.shortLabel) },
+                    selected = normalizedMapTheme == theme && chipEnabled,
+                    enabled = chipEnabled,
+                    onClick = {
+                        if (chipEnabled) {
+                            viewModel.saveSettings(settings.copy(mapViewTheme = theme))
+                        }
+                    },
+                    label = {
+                        Text(
+                            if (requiresTomTom && !hasTomTomKey) {
+                                "${theme.shortLabel} (TomTom Key)"
+                            } else {
+                                theme.shortLabel
+                            }
+                        )
+                    },
                     colors = settingsThemeFilterChipColors(),
                     modifier = Modifier.testTag("settings_map_view_chip_${theme.name.lowercase()}")
                 )
@@ -1335,4 +1420,330 @@ internal fun SettingsWazeAlertFiltersSection(
         )
     }
 }
+
+/**
+ * Collapsible Traffic Lights & Stop Signs section (passenger-gated above 5 mph) with opt-in
+ * 0.5-mile map pins toggle, on-device personal intersection learning toggle, best-effort
+ * provider note, and a collapsible Learned Intersections manager (CANDIDATE / CONFIRMED / DISMISSED)
+ * with Confirm, Dismiss (suppresses matching OSM node within 25 m), Switch Type (Light / Stop),
+ * Delete, and 1.5s hold-to-clear Clear All.
+ */
+@Composable
+internal fun SettingsRoadControlsSection(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val learnedControls by viewModel.learnedRoadControls.collectAsStateWithLifecycle()
+    val upcomingControls by viewModel.upcomingRoadControls.collectAsStateWithLifecycle()
+    val confirmedCount = learnedControls.count { it.status == com.example.state.RoadControlStatus.CONFIRMED }
+    val candidateCount = learnedControls.count { it.status == com.example.state.RoadControlStatus.CANDIDATE }
+    val dismissedCount = learnedControls.count { it.status == com.example.state.RoadControlStatus.DISMISSED }
+
+    val badgeLabel = when {
+        settings.showRoadControlsEnabled && settings.roadControlLearningEnabled -> "Pins + Learn"
+        settings.showRoadControlsEnabled -> "Pins On"
+        settings.roadControlLearningEnabled -> "Learn On"
+        else -> "Off"
+    }
+
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+
+    CollapsibleSectionCard(
+        title = "Traffic Lights & Stop Signs",
+        subtitle = "0.5-mi road control pins • $confirmedCount confirmed, $candidateCount candidates",
+        icon = Icons.Default.Traffic,
+        badgeText = badgeLabel,
+        badgeColor = if (settings.showRoadControlsEnabled || settings.roadControlLearningEnabled) {
+            colors.accentContainer
+        } else {
+            colors.cardElevated
+        },
+        badgeContentColor = if (settings.showRoadControlsEnabled || settings.roadControlLearningEnabled) {
+            colors.onAccentContainer
+        } else {
+            colors.textSecondary
+        },
+        initiallyExpanded = false,
+        testTag = "section_road_controls"
+    ) {
+        if (isMotionLocked) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("road_controls_motion_lock_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Motion locked",
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Locked above 5 mph — tap any control to confirm passenger access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        ToggleSettingRow(
+            icon = Icons.Default.Traffic,
+            title = "Show Upcoming Traffic Lights & Stop Signs (0.5 mi)",
+            subtitle = "Display low-clutter stop-sign and signal pins within 0.5 mi along your route or heading (${upcomingControls.size} active ahead)",
+            checked = settings.showRoadControlsEnabled,
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setShowRoadControlsEnabled(enabled) }
+            },
+            testTag = "toggle_show_road_controls"
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        ToggleSettingRow(
+            icon = Icons.Default.Navigation,
+            title = "Learn Personal Stop Signs & Traffic Lights",
+            subtitle = "Automatically learn intersections from repeat full stops on your daily routes (promotes after 2+ stops across separate trips)",
+            checked = settings.roadControlLearningEnabled,
+            onCheckedChange = { enabled ->
+                guardPassengerEdit { viewModel.setRoadControlLearningEnabled(enabled) }
+            },
+            testTag = "toggle_learn_road_controls"
+        )
+
+        Text(
+            text = "Best-effort & provider-dependent: Combines regional OpenStreetMap intersection data with your locally learned stops. Visual map pins only — never overrides live road signs, signals, or radar/Waze alerts.",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            modifier = Modifier.testTag("road_controls_best_effort_note")
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = "Learned Intersections (${learnedControls.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.accent,
+                    modifier = Modifier.testTag("learned_intersections_header")
+                )
+                Text(
+                    text = "$confirmedCount confirmed • $candidateCount candidates • $dismissedCount dismissed (25m OSM mute)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
+            }
+            if (learnedControls.isNotEmpty()) {
+                HoldToResetSurface(
+                    enabled = true,
+                    onHoldComplete = {
+                        guardPassengerEdit { viewModel.clearLearnedRoadControls() }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    containerColor = colors.cardElevated,
+                    borderColor = colors.dangerAccent.copy(alpha = 0.6f),
+                    testTag = "clear_all_learned_road_controls_button"
+                ) { isHolding ->
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = null,
+                            tint = if (isHolding) colors.dangerAccent else colors.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isHolding) "Hold 1.5s…" else "Hold to Clear All",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isHolding) colors.dangerAccent else colors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        if (learnedControls.isEmpty()) {
+            Text(
+                text = "No learned intersections saved yet. Enable learning above to build your personal stop-sign and traffic-light map.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier.testTag("learned_intersections_empty_state")
+            )
+        } else {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("learned_intersections_list")
+            ) {
+                learnedControls.take(25).forEach { node ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
+                        border = BorderStroke(1.dp, colors.outline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("learned_road_control_item_${node.id}")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp)
+                                ) {
+                                    Text(
+                                        text = node.roadName?.takeIf { it.isNotBlank() }
+                                            ?: String.format(Locale.US, "%.4f, %.4f", node.latitude, node.longitude),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${node.controlType.label} • ${node.stopCount} stops / ${node.passThroughCount} passes • ${node.distinctTripCount} trips",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                                SolidStatusBadge(
+                                    text = node.status.label.uppercase(Locale.US),
+                                    containerColor = when (node.status) {
+                                        com.example.state.RoadControlStatus.CONFIRMED -> colors.successBg
+                                        com.example.state.RoadControlStatus.CANDIDATE -> colors.accentContainer
+                                        com.example.state.RoadControlStatus.DISMISSED -> colors.card
+                                    },
+                                    contentColor = when (node.status) {
+                                        com.example.state.RoadControlStatus.CONFIRMED -> colors.onSuccess
+                                        com.example.state.RoadControlStatus.CANDIDATE -> colors.onAccentContainer
+                                        com.example.state.RoadControlStatus.DISMISSED -> colors.textMuted
+                                    }
+                                )
+                            }
+
+                            FlowWrapRow(
+                                horizontalSpacing = 6.dp,
+                                verticalSpacing = 6.dp
+                            ) {
+                                if (node.status != com.example.state.RoadControlStatus.CONFIRMED) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            guardPassengerEdit { viewModel.confirmRoadControl(node.id) }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        border = BorderStroke(1.dp, colors.accent),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("road_control_confirm_${node.id}")
+                                    ) {
+                                        Text(
+                                            text = "Confirm",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.accent
+                                        )
+                                    }
+                                }
+                                if (node.status != com.example.state.RoadControlStatus.DISMISSED) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            guardPassengerEdit { viewModel.dismissRoadControl(node.id) }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        border = BorderStroke(1.dp, colors.outline),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("road_control_dismiss_${node.id}")
+                                    ) {
+                                        Text(
+                                            text = "Dismiss (25m Mute)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textSecondary
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        guardPassengerEdit { viewModel.toggleRoadControlType(node.id) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    border = BorderStroke(1.dp, colors.outline),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("road_control_switch_type_${node.id}")
+                                ) {
+                                    val nextLabel = if (node.controlType == com.example.state.RoadControlType.STOP_SIGN) {
+                                        "Switch to Light"
+                                    } else {
+                                        "Switch to Stop"
+                                    }
+                                    Text(
+                                        text = nextLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textPrimary
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        guardPassengerEdit { viewModel.deleteRoadControl(node.id) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.5f)),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("road_control_delete_${node.id}")
+                                ) {
+                                    Text(
+                                        text = "Delete",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.dangerAccent
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 

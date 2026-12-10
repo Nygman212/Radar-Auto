@@ -78,6 +78,32 @@ object MapTileCachePolicy {
         nowMs: Long = System.currentTimeMillis()
     ): Long = nowMs + ttlMillisForSource(sourceName)
 
+    fun isTomTomSource(sourceName: String?): Boolean =
+        sourceName.orEmpty().trim().startsWith("TomTom", ignoreCase = true)
+
+    /**
+     * Builds a deterministic, collision-free tile cache namespace for non-TomTom tile providers
+     * keyed by `(providerId, style, dayNightOrSatelliteMode)` which osmdroid pairs with `(z, x, y)`
+     * in its 21-day SQLite tile cache, while keeping existing TomTom tile source names untouched.
+     */
+    fun buildNamespacedSourceName(
+        providerId: String,
+        style: String,
+        dayNightOrSatelliteMode: String
+    ): String {
+        fun cleanToken(raw: String, fallback: String): String {
+            val normalized = raw.trim()
+                .lowercase(Locale.US)
+                .replace(Regex("""[^a-z0-9]+"""), "_")
+                .trim('_')
+            return normalized.ifBlank { fallback }
+        }
+        val p = cleanToken(providerId, "provider")
+        val s = cleanToken(style, "standard")
+        val m = cleanToken(dayNightOrSatelliteMode, "day")
+        return "${p}_${s}_${m}"
+    }
+
     fun isTileFresh(
         expirationMs: Long?,
         nowMs: Long = System.currentTimeMillis()
@@ -248,17 +274,27 @@ internal class DualTtlTileCacheWriter(
         }
 
         // Static base/satellite/label tiles past their 21-day TTL refresh cleanly from network
-        // when TomTom network access is available; if no key is configured (or in 401/403 cooldown),
-        // continue serving existing cached tiles read-only so offline / zero-key maps stay usable.
+        // when network access is available; for TomTom sources when no key is configured (or in
+        // TILES 401/403 cooldown), continue serving existing cached tiles read-only so offline /
+        // zero-key maps stay usable.
         val isStaticSource = !MapTileCachePolicy.isLiveOverlaySource(sourceName)
+        val isTomTomSource = MapTileCachePolicy.isTomTomSource(sourceName)
+        val canRefreshFromNetwork = if (isTomTomSource) {
+            MapsConfig.canAttemptTomTomNetwork(
+                MapsConfig.classifyTileSourceEndpointFamily(sourceName),
+                now
+            )
+        } else {
+            true
+        }
         if (isStaticSource && exp != null && !isFresh) {
-            if (!allowStaleStaticFallback || MapsConfig.canAttemptTomTomNetwork(now)) {
+            if (!allowStaleStaticFallback || canRefreshFromNetwork) {
                 return null
             }
         }
 
         val drawable = delegate.loadTile(pTileSource, pMapTileIndex)
-        if (drawable != null && (isFresh || (isStaticSource && allowStaleStaticFallback && !MapsConfig.canAttemptTomTomNetwork(now)))) {
+        if (drawable != null && (isFresh || (isStaticSource && allowStaleStaticFallback && !canRefreshFromNetwork))) {
             // Ensure osmdroid never treats a fresh 21-day static tile (or offline cached tile) as EXPIRED and re-fetches it
             if (drawable is ExpirableBitmapDrawable) {
                 ExpirableBitmapDrawable.setState(drawable, ExpirableBitmapDrawable.UP_TO_DATE)
@@ -348,14 +384,15 @@ internal class TomTomFallbackTileDownloader(
         override fun loadTile(pMapTileIndex: Long): Drawable? {
             val source = currentTileSource as? OnlineTileSourceBase ?: return null
             val sourceName = source.name()
-            val isTomTomSource = sourceName.startsWith("TomTom", ignoreCase = true)
+            val isTomTomSource = MapTileCachePolicy.isTomTomSource(sourceName)
+            val endpointFamily = MapsConfig.classifyTileSourceEndpointFamily(sourceName)
             val fallbackSource = if (isTomTomSource) {
                 com.example.auto.MapThemeResolver.resolveKeylessFallbackTileSource(sourceName)
             } else {
                 null
             }
 
-            if (isTomTomSource && MapsConfig.isInUnauthorizedCooldown()) {
+            if (isTomTomSource && MapsConfig.isInUnauthorizedCooldown(endpointFamily)) {
                 return loadFromKeylessFallback(fallbackSource, pMapTileIndex)
             }
 
@@ -369,7 +406,7 @@ internal class TomTomFallbackTileDownloader(
                 primaryResult.httpCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
                     primaryResult.httpCode == HttpURLConnection.HTTP_FORBIDDEN -> {
                     if (isTomTomSource) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(endpointFamily)
                     }
                     loadFromKeylessFallback(fallbackSource, pMapTileIndex)
                 }
@@ -622,17 +659,22 @@ object MapTileCacheManager {
         val maxTileCoord = (1 shl safeZoom) - 1
         if (tileX !in 0..maxTileCoord || tileY !in 0..maxTileCoord) return null
         return runCatching {
+            val writer = getOrCreateSharedWriter()
+            val tileIndex = org.osmdroid.util.MapTileIndex.getTileIndex(safeZoom, tileX, tileY)
             val baseSource = com.example.auto.MapThemeResolver.tomTomBasicTileSource(
                 isDark = isDark,
                 apiKey = "local_cache_lookup"
             )
             // Enforce static map category only (never traffic or weather overlay tiles)
-            if (MapTileCachePolicy.classifySource(baseSource.name()) != MapTileCachePolicy.TileCategory.STATIC_MAP) {
-                return null
+            if (MapTileCachePolicy.classifySource(baseSource.name()) == MapTileCachePolicy.TileCategory.STATIC_MAP) {
+                val tomTomDrawable = writer.loadTile(baseSource, tileIndex)
+                val tomTomBitmap = (tomTomDrawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+                if (tomTomBitmap != null) return@runCatching tomTomBitmap
             }
-            val tileIndex = org.osmdroid.util.MapTileIndex.getTileIndex(safeZoom, tileX, tileY)
-            val drawable = getOrCreateSharedWriter().loadTile(baseSource, tileIndex)
-            (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+            // Fall back to namespaced local OSM static tile cache without network I/O
+            val osmSource = com.example.auto.MapThemeResolver.osmFallbackTileSource(isDark = isDark)
+            val osmDrawable = writer.loadTile(osmSource, tileIndex)
+            (osmDrawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
         }.getOrNull()
     }
 

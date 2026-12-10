@@ -8,6 +8,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.util.LruCache
 import com.example.service.MapsConfig
+import com.example.service.TomTomEndpointFamily
 import com.example.state.LatLngPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -236,7 +237,7 @@ class TomTomVectorLabelOverlay(
         val nowMs = System.currentTimeMillis()
         val cleanKey = if (pinnedKeyOverride != null) {
             pinnedKeyOverride
-        } else if (MapsConfig.isInUnauthorizedCooldown(nowMs)) {
+        } else if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.VECTOR_LABELS, nowMs)) {
             null
         } else {
             MapsConfig.tomTomApiKey()
@@ -495,7 +496,7 @@ class TomTomVectorLabelOverlay(
             httpClient.newCall(req).execute().use { resp ->
                 if (resp.code == 401 || resp.code == 403) {
                     if (pinnedKeyOverride == null) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.VECTOR_LABELS)
                     }
                     return null
                 }

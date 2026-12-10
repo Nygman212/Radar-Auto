@@ -126,6 +126,12 @@ object ApiKeyVault {
     private val revisionCounter = AtomicLong(0L)
 
     @Volatile
+    private var initialized: Boolean = false
+
+    @Volatile
+    private var cachedAppContext: Context? = null
+
+    @Volatile
     private var vaultFile: File? = null
 
     @Volatile
@@ -172,15 +178,53 @@ object ApiKeyVault {
      * in-memory AES-GCM cipher/store in headless JVM / Robolectric environments.
      */
     fun init(context: Context) {
-        val appContext = context.applicationContext ?: context
+        hydrateInternal(context = context, forceReload = true)
+    }
+
+    /**
+     * Idempotent, thread-safe hydration guard called synchronously from
+     * [com.example.RadarHudApplication.onCreate] and before any key read so early Android Auto /
+     * foreground-service startup calls never observe an unhydrated empty TomTom or Gemini key.
+     */
+    fun ensureInitialized(context: Context? = null) {
+        if (context != null) {
+            cachedAppContext = context.applicationContext ?: context
+        }
+        if (initialized && (context == null || vaultFile != null)) return
+        hydrateInternal(context = context, forceReload = false)
+    }
+
+    private fun hydrateInternal(context: Context?, forceReload: Boolean) {
+        val resolvedContext = (context?.applicationContext ?: context) ?: cachedAppContext
+        if (resolvedContext != null) {
+            cachedAppContext = resolvedContext
+        }
+        var hydratedNonBlankTomTom = false
         synchronized(lock) {
-            val dir = File(appContext.filesDir, VAULT_SUBDIR).apply { mkdirs() }
-            vaultFile = File(dir, VAULT_FILE_NAME)
-            // Probe / initialize Keystore or in-memory test cipher cleanly
-            resolveSecretKeyLocked()
-            val loaded = loadPayloadLocked()
-            currentPayload = loaded
-            publishStateLocked()
+            if (!forceReload && initialized && (resolvedContext == null || vaultFile != null)) {
+                return
+            }
+            if (resolvedContext != null) {
+                val dir = File(resolvedContext.filesDir, VAULT_SUBDIR).apply { mkdirs() }
+                vaultFile = File(dir, VAULT_FILE_NAME)
+            }
+            if (resolvedContext != null || vaultFile != null || inMemoryCipherBlob != null) {
+                // Probe / initialize Keystore or in-memory test cipher cleanly
+                resolveSecretKeyLocked()
+                val loaded = loadPayloadLocked()
+                currentPayload = loaded
+                initialized = true
+                publishStateLocked()
+                hydratedNonBlankTomTom =
+                    sanitizeApiKey(loaded.tomTomApiKey) != null || buildConfigTomTomApiKey() != null
+            }
+        }
+        if (hydratedNonBlankTomTom) {
+            // Clear any startup 401/403 cooldowns the moment a non-blank key finishes hydrating
+            MapsConfig.resetUnauthorizedCooldown()
+            if (RadarAppState.tomTomApiHealth.value.status == com.example.state.TomTomHealthStatus.KEY_ERROR) {
+                RadarAppState.bumpTomTomKeyRevision()
+            }
         }
     }
 
@@ -207,12 +251,18 @@ object ApiKeyVault {
         return MASK_PREFIX + trimmed.takeLast(MASK_VISIBLE_SUFFIX_CHARS)
     }
 
-    fun inAppGeminiApiKey(): String? = synchronized(lock) {
-        sanitizeApiKey(currentPayload.geminiApiKey)
+    fun inAppGeminiApiKey(): String? {
+        ensureInitialized()
+        return synchronized(lock) {
+            sanitizeApiKey(currentPayload.geminiApiKey)
+        }
     }
 
-    fun inAppTomTomApiKey(): String? = synchronized(lock) {
-        sanitizeApiKey(currentPayload.tomTomApiKey)
+    fun inAppTomTomApiKey(): String? {
+        ensureInitialized()
+        return synchronized(lock) {
+            sanitizeApiKey(currentPayload.tomTomApiKey)
+        }
     }
 
     fun buildConfigGeminiApiKey(): String? {
@@ -233,9 +283,15 @@ object ApiKeyVault {
         return sanitizeApiKey(raw)
     }
 
-    fun effectiveGeminiApiKey(): String? = inAppGeminiApiKey() ?: buildConfigGeminiApiKey()
+    fun effectiveGeminiApiKey(): String? {
+        ensureInitialized()
+        return inAppGeminiApiKey() ?: buildConfigGeminiApiKey()
+    }
 
-    fun effectiveTomTomApiKey(): String? = inAppTomTomApiKey() ?: buildConfigTomTomApiKey()
+    fun effectiveTomTomApiKey(): String? {
+        ensureInitialized()
+        return inAppTomTomApiKey() ?: buildConfigTomTomApiKey()
+    }
 
     fun geminiKeySource(): ApiKeySource = when {
         inAppGeminiApiKey() != null -> ApiKeySource.IN_APP_VAULT
@@ -253,8 +309,11 @@ object ApiKeyVault {
 
     fun hasEffectiveTomTomKey(): Boolean = effectiveTomTomApiKey() != null
 
-    fun customKeys(): List<CustomApiKeyEntry> = synchronized(lock) {
-        currentPayload.customKeys
+    fun customKeys(): List<CustomApiKeyEntry> {
+        ensureInitialized()
+        return synchronized(lock) {
+            currentPayload.customKeys
+        }
     }
 
     fun setGeminiApiKey(rawKey: String?): Boolean {
@@ -529,6 +588,7 @@ object ApiKeyVault {
                 when {
                     resp.isSuccessful -> {
                         MapsConfig.resetUnauthorizedCooldown()
+                        RadarAppState.bumpTomTomKeyRevision()
                         ApiKeyVerificationStatus(
                             state = ApiKeyVerificationState.VALID,
                             message = "TomTom API key verified.",
@@ -536,12 +596,16 @@ object ApiKeyVault {
                             checkedAtMs = now
                         )
                     }
-                    code == 429 -> ApiKeyVerificationStatus(
-                        state = ApiKeyVerificationState.VALID,
-                        message = "TomTom key accepted (rate limited HTTP 429).",
-                        httpCode = code,
-                        checkedAtMs = now
-                    )
+                    code == 429 -> {
+                        MapsConfig.resetUnauthorizedCooldown()
+                        RadarAppState.bumpTomTomKeyRevision()
+                        ApiKeyVerificationStatus(
+                            state = ApiKeyVerificationState.VALID,
+                            message = "TomTom key accepted (rate limited HTTP 429).",
+                            httpCode = code,
+                            checkedAtMs = now
+                        )
+                    }
                     code == 401 || code == 403 -> ApiKeyVerificationStatus(
                         state = ApiKeyVerificationState.INVALID,
                         message = "TomTom key rejected (HTTP $code).",
@@ -914,6 +978,7 @@ object ApiKeyVault {
 
     internal fun resetForTesting() {
         synchronized(lock) {
+            initialized = false
             hasTestBuildConfigOverride = false
             testBuildConfigGeminiOverride = null
             testBuildConfigTomTomOverride = null

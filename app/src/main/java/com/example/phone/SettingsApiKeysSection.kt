@@ -113,7 +113,7 @@ internal fun resolveApiKeyStatusPill(
             contentColor = colors.onAccentContainer
         )
         else -> ApiKeyStatusPillModel(
-            label = "Not Configured",
+            label = "Not Configured — Using Free Default",
             containerColor = colors.cardElevated,
             contentColor = colors.textSecondary
         )
@@ -299,6 +299,34 @@ internal fun SettingsApiKeysSection(
                     }
                 }
 
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.cardElevated,
+                    border = BorderStroke(1.dp, colors.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_api_keys_byok_summary_banner")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Free Zero-Key Mode vs. Optional BYOK Upgrade",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accent
+                        )
+                        Text(
+                            text = "RadarHUD works out of the box with zero API keys using OpenStreetMap tiles, OSRM routing, Photon search, and Open-Meteo weather. Optionally add your own free-tier TomTom key (Satellite/Hybrid & Live Traffic) or Google Gemini key (AI Co-Pilot & Threat Briefs) below.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+
                 // Built-in Block 1: Google Gemini
                 BuiltInApiKeyBlock(
                     serviceName = "Google Gemini",
@@ -315,10 +343,10 @@ internal fun SettingsApiKeysSection(
                     },
                     feedbackMessage = geminiFeedback,
                     feedbackIsError = geminiFeedbackIsError,
-                    guideSteps = "1. Open aistudio.google.com and sign in to create an API key.\n" +
-                        "2. Gemini Flash & Flash-Lite models are eligible for a free tier for Co-Pilot and Threat Briefs.\n" +
+                    guideSteps = "1. Open https://aistudio.google.com/apikey and sign in with your Google account.\n" +
+                        "2. Tap \"Create API key\" (Gemini Flash & Flash-Lite include a free tier for Co-Pilot & Threat Briefs).\n" +
                         "3. Paste your key above and tap Test & Save. Stored encrypted on-device via Android Keystore.",
-                    portalLabel = "Open aistudio.google.com",
+                    portalLabel = "Get Free Key at aistudio.google.com/apikey",
                     onOpenPortal = { launchBrowserUrl(context, GEMINI_PORTAL_URL) },
                     testTagPrefix = "gemini_api_key",
                     onTestAndSave = {
@@ -390,10 +418,10 @@ internal fun SettingsApiKeysSection(
                     },
                     feedbackMessage = tomTomFeedback,
                     feedbackIsError = tomTomFeedbackIsError,
-                    guideSteps = "1. Create a free developer account at developer.tomtom.com.\n" +
-                        "2. Copy your API key from the TomTom Developer Dashboard (Maps, Routing & Traffic).\n" +
-                        "3. Paste your key above and tap Test & Save. Already-cached map tiles remain intact.",
-                    portalLabel = "Open developer.tomtom.com",
+                    guideSteps = "1. Create a free developer account at https://developer.tomtom.com (no credit card required for free tier).\n" +
+                        "2. Copy your API key from the TomTom Developer Dashboard (unlocks Vector Maps, Satellite/Hybrid & Live Traffic).\n" +
+                        "3. Paste your key above and tap Test & Save. Already-cached 21-day map tiles remain intact.",
+                    portalLabel = "Get Free Key at developer.tomtom.com",
                     onOpenPortal = { launchBrowserUrl(context, TOMTOM_PORTAL_URL) },
                     testTagPrefix = "tomtom_api_key",
                     onTestAndSave = {
@@ -906,7 +934,7 @@ private fun BuiltInApiKeyBlock(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "How to get a free key",
+                            text = "How to Get a Free Key",
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.textPrimary
                         )

@@ -284,6 +284,18 @@ class UnidenAdapter(
     }
 
     private fun dispatchCommandFrames(frames: List<ByteArray>, label: String): Boolean {
+        if (frames.isEmpty()) {
+            if (UnidenPacketParser.isR8wNativeProfile(activeProfileLabel) &&
+                !UnidenPacketParser.UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED
+            ) {
+                RadarAppState.appendLog(
+                    "R8 CMD",
+                    "$label TX skipped on 2C86686A (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED=false; local state updated)"
+                )
+                return true
+            }
+            return false
+        }
         _transmittedFramesHistory.addAll(frames)
         val transport = bleCommandTransport
         if (transport != null) {
@@ -414,59 +426,74 @@ class UnidenAdapter(
         val isAsciiCsv = UnidenPacketParser.looksLikeAsciiCsvFrame(bytes)
         return when (val parsed = UnidenPacketParser.parseAlertPacket(bytes)) {
             is UnidenPacketParser.ParsedR8Packet.Alert -> {
-                val rawAlert = parsed.alert
-                val unknownBand = rawAlert.band == RadarBand.UNKNOWN
-                val normalizedDirection = if (caps.supportsArrows) {
-                    rawAlert.direction
-                } else {
-                    RadarDirection.UNKNOWN
-                }
-                val normalizedFreqMhz = if (caps.supportsFrequency && rawAlert.band != RadarBand.LASER) {
-                    parsed.frequencyMhz ?: Bogey.normalizeGhzToMhz(rawAlert.frequencyGhz)
-                } else {
-                    null
-                }
-                val normalizedStrength = if (rawAlert.band == RadarBand.LASER) {
-                    8
-                } else {
-                    rawAlert.signalBars.coerceIn(1, 8)
-                }
-                val rawTag = parsed.rawStrength?.let { " (raw $it)" } ?: ""
+                val rawAlerts = parsed.allAlerts.ifEmpty { listOf(parsed.alert) }
+                val rawAlert = rawAlerts.first()
                 val protoTag = if (isAsciiCsv) "${caps.shortName} CSV" else "${caps.shortName} Bin"
+                val seenIds = HashSet<String>(rawAlerts.size)
+                val normalizedBogeys = ArrayList<Bogey>(rawAlerts.size)
+                val normalizedRawStrengths = ArrayList<Int?>(rawAlerts.size)
+                var primaryAdjustedAlert: UnidenAlert? = null
 
-                val normalizedBogey = Bogey(
-                    id = "${caps.shortName.lowercase(Locale.US)}_${rawAlert.band.name}_${normalizedFreqMhz ?: "any"}_${normalizedDirection.name}",
-                    band = rawAlert.band,
-                    frequencyMhz = normalizedFreqMhz,
-                    signalStrength = normalizedStrength,
-                    direction = normalizedDirection,
-                    isPriority = true,
-                    isMuted = rawAlert.isMuted,
-                    isJunked = false
-                )
-                val capabilityAdjustedAlert = rawAlert.copy(
-                    frequencyGhz = normalizedBogey.frequencyGhz,
-                    signalBars = normalizedStrength,
-                    maxBars = 8,
-                    direction = normalizedDirection
-                )
+                rawAlerts.forEachIndexed { idx, slotAlert ->
+                    if (slotAlert.band == RadarBand.UNKNOWN) return@forEachIndexed
+                    val normalizedDirection = if (caps.supportsArrows) {
+                        slotAlert.direction
+                    } else {
+                        RadarDirection.UNKNOWN
+                    }
+                    val normalizedFreqMhz = if (caps.supportsFrequency && slotAlert.band != RadarBand.LASER) {
+                        slotAlert.frequencyMhz
+                            ?: (if (idx == 0) parsed.frequencyMhz else null)
+                            ?: Bogey.normalizeGhzToMhz(slotAlert.frequencyGhz)
+                    } else {
+                        null
+                    }
+                    val normalizedStrength = if (slotAlert.band == RadarBand.LASER) {
+                        8
+                    } else {
+                        slotAlert.signalBars.coerceIn(1, 8)
+                    }
+                    val baseId = "${caps.shortName.lowercase(Locale.US)}_${slotAlert.band.name}_${normalizedFreqMhz ?: "any"}_${normalizedDirection.name}"
+                    val bogeyId = if (seenIds.add(baseId)) baseId else "${baseId}_s${idx + 1}".also { seenIds.add(it) }
+                    val normalizedBogey = Bogey(
+                        id = bogeyId,
+                        band = slotAlert.band,
+                        frequencyMhz = normalizedFreqMhz,
+                        signalStrength = normalizedStrength,
+                        direction = normalizedDirection,
+                        isPriority = normalizedBogeys.isEmpty(),
+                        isMuted = slotAlert.isMuted,
+                        isJunked = false
+                    )
+                    normalizedBogeys.add(normalizedBogey)
+                    normalizedRawStrengths.add(parsed.allRawStrengths.getOrNull(idx))
+                    if (primaryAdjustedAlert == null) {
+                        primaryAdjustedAlert = slotAlert.copy(
+                            frequencyGhz = normalizedBogey.frequencyGhz,
+                            signalBars = normalizedStrength,
+                            maxBars = 8,
+                            direction = normalizedDirection,
+                            frequencyMhz = normalizedFreqMhz
+                        )
+                    }
+                }
 
-                val freqText = normalizedBogey.formattedFrequency()
-                val bandFreqText = if (freqText.equals(rawAlert.band.displayName, ignoreCase = true)) {
-                    rawAlert.band.displayName
+                val unknownBand = normalizedBogeys.isEmpty()
+                val summary = if (unknownBand) {
+                    "Unknown band byte | S${rawAlert.signalBars} (${bytes.size}B)"
                 } else {
-                    "${rawAlert.band.displayName} $freqText"
+                    BlePacketLogger.formatMultiBogeySummary(
+                        protoTag = protoTag,
+                        bogeys = normalizedBogeys,
+                        rawStrengths = normalizedRawStrengths
+                    )
                 }
 
                 BlePacketLogger.logPacket(
                     direction = BlePacketDirection.RX_NOTIFY,
                     characteristicUuid = characteristicUuid,
                     bytes = bytes,
-                    parseSummary = if (unknownBand) {
-                        "Unknown band byte | S${rawAlert.signalBars} (${bytes.size}B)"
-                    } else {
-                        "$protoTag Alert: $bandFreqText • ${normalizedDirection.displayName} • S$normalizedStrength/8$rawTag"
-                    },
+                    parseSummary = summary,
                     isParserMatch = !unknownBand
                 )
                 RadarAppState.recordTelemetryPacket(isAlert = !unknownBand)
@@ -476,8 +503,8 @@ class UnidenAdapter(
                     onLegacyAlertReceived(null)
                     emptyList()
                 } else {
-                    onLegacyAlertReceived(capabilityAdjustedAlert)
-                    listOf(normalizedBogey)
+                    onLegacyAlertReceived(primaryAdjustedAlert)
+                    normalizedBogeys
                 }
             }
             is UnidenPacketParser.ParsedR8Packet.Heartbeat -> {

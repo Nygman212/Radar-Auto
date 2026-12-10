@@ -1,0 +1,30 @@
+{
+  "_comment": "OPTIONAL TEMPLATE: app/google-services.json is NOT required to build or run RadarHUD. The Gradle build configures googleServices { missingGoogleServicesStrategy = IGNORE }, and public / BYOK installs call the Gemini REST API directly using a user-supplied key stored in EncryptedSharedPreferences (ApiKeyVault). Copy to app/google-services.json only if testing Firebase AI Logic inside a private Firebase project.",
+  "project_info": {
+    "project_number": "000000000000",
+    "project_id": "radarhud-optional-placeholder",
+    "storage_bucket": "radarhud-optional-placeholder.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+        "android_client_info": {
+          "package_name": "com.aistudio.radarhud.v8k2m"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSy000000000000000000000000000000000"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -254,6 +254,47 @@ object BlePacketLogger {
         }
     }
 
+    /**
+     * Formats one or more decoded radar bogeys into a concise single-line summary for BLE
+     * diagnostic logs (preserving single-bogey readability and listing every active slot `1..4`
+     * when multiple bogeys are present in a `6EB675AB` `&`-delimited frame).
+     */
+    fun formatMultiBogeySummary(
+        protoTag: String,
+        bogeys: List<com.example.state.Bogey>,
+        rawStrengths: List<Int?> = emptyList()
+    ): String {
+        if (bogeys.isEmpty()) return "$protoTag Alert: <none>"
+        if (bogeys.size == 1) {
+            val b = bogeys.first()
+            val freqText = b.formattedFrequency()
+            val bandFreqText = if (freqText.equals(b.band.displayName, ignoreCase = true)) {
+                b.band.displayName
+            } else {
+                "${b.band.displayName} $freqText"
+            }
+            val rawTag = rawStrengths.firstOrNull()?.let { " (raw $it)" } ?: ""
+            return "$protoTag Alert: $bandFreqText • ${b.direction.displayName} • S${b.signalStrength}/8$rawTag"
+        }
+        val joined = bogeys.mapIndexed { idx, b ->
+            val freqText = b.formattedFrequency()
+            val bandFreq = if (freqText.equals(b.band.displayName, ignoreCase = true)) {
+                b.band.displayName
+            } else {
+                "${b.band.displayName} $freqText"
+            }
+            val dirToken = when (b.direction) {
+                com.example.state.RadarDirection.FRONT -> "F"
+                com.example.state.RadarDirection.SIDE -> "S"
+                com.example.state.RadarDirection.REAR -> "R"
+                com.example.state.RadarDirection.UNKNOWN -> "?"
+            }
+            val rawTag = rawStrengths.getOrNull(idx)?.let { " raw=$it" } ?: ""
+            "#${idx + 1} $bandFreq $dirToken S${b.signalStrength}/8$rawTag"
+        }.joinToString(" | ")
+        return "$protoTag Alerts (${bogeys.size}): $joined"
+    }
+
     private fun formatEntryLine(entry: BleHexPacketEntry): String {
         val ts = LINE_TS_FORMATTER.format(Instant.ofEpochMilli(entry.timestampMs))
         val cleanSummary = entry.parseSummary.replace('\n', ' ').replace('\r', ' ')

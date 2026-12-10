@@ -1,6 +1,0 @@
-{
-  "name": "RadarHUD",
-  "description": "Android Auto navigation HUD integrating Google Navigation SDK, Uniden R8 BLE radar telemetry, SABRE crowdsourced alerts, and an ahead-on-my-road spatial filter.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

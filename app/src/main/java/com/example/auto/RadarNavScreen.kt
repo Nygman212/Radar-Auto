@@ -587,6 +587,10 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     internal fun handleAlertBannerTap(): Boolean = hudBinder.handleAlertBannerTap()
 
+    internal fun syncQuickReportButtonVisibility() = hudBinder.syncQuickReportButtonVisibility()
+
+    internal fun renderRoadControlMarkers() = surfaceController.renderRoadControlMarkers()
+
     override fun onSurfaceDestroyed(surfaceContainer: SurfaceContainer) {
         surfaceController.onSurfaceDestroyed(surfaceContainer)
     }

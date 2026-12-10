@@ -220,6 +220,19 @@ fun SettingsScreen(
         item(key = "section_map_tile_cache", contentType = "map_cache") {
             SettingsMapTileCacheCard(viewModel = viewModel)
         }
+
+        // 2c. Opt-In Traffic Lights & Stop Signs (0.5 mi) & Learned Intersections Manager
+        item(key = "section_road_controls", contentType = "collapsible_road_controls") {
+            SettingsRoadControlsSection(
+                viewModel = viewModel,
+                settings = settings,
+                isMotionLocked = isDriverModeMotionLocked,
+                onRequirePassengerConfirm = {
+                    pendingDriverModeTarget = null
+                    showPassengerConfirmDialog = true
+                }
+            )
+        }
     }
 
     val radarAudioAndSystemItems: LazyListScope.() -> Unit = {
@@ -262,6 +275,18 @@ fun SettingsScreen(
                 viewModel = viewModel,
                 settings = settings,
                 uiPolicy = uiPolicy
+            )
+        }
+
+        // 5a. Speed & Red-Light Camera Database Import & OSM Overpass Refresh
+        item(key = "section_traffic_camera_db", contentType = "collapsible_camera_db") {
+            SettingsTrafficCameraDatabaseCard(
+                viewModel = viewModel,
+                isMotionLocked = isDriverModeMotionLocked,
+                onRequirePassengerConfirm = {
+                    pendingDriverModeTarget = null
+                    showPassengerConfirmDialog = true
+                }
             )
         }
 

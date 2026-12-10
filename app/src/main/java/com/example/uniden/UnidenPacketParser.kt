@@ -44,6 +44,19 @@ object UnidenPacketParser {
     const val R8W_SECONDARY_NON_ALERT_FRAME_BYTES: Int = 24
     const val R8W_RAW_STATUS_DUMP_FRAME_BYTES: Int = 79
 
+    /**
+     * Gates speculative ASCII (`CITY\r\n`, `HWY\r\n`, `MUTE\r\n`, `UNMUTE\r\n`, `MARK\r\n`) and
+     * legacy `AA 55` TX writes on native Uniden R8w command characteristic `2C86686A` until
+     * verified R/TACH HCI command payloads are confirmed, preventing continuous `RDrespNAK`
+     * replies on `5987B4EF` without affecting Uniden RX telemetry or `V1Gen2Adapter` TX.
+     */
+    const val UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED: Boolean = false
+
+    fun isR8wNativeProfile(profileLabel: String): Boolean {
+        val lower = profileLabel.lowercase(Locale.US)
+        return lower.contains("r8w") || lower.contains("6eb675ab")
+    }
+
     // Standard Bluetooth Base 128-bit UUIDs for B611 / B612
     val UNIDEN_SERVICE_UUID: UUID = UUID.fromString("0000b610-0000-1000-8000-00805f9b34fb")
     val COMMAND_CHAR_UUID: UUID = UUID.fromString("0000b611-0000-1000-8000-00805f9b34fb")
@@ -335,7 +348,8 @@ object UnidenPacketParser {
         val asciiMute = "MUTE\r\n".toByteArray(StandardCharsets.US_ASCII)
         val binaryMute = buildMuteCommand()
         return when {
-            lower.contains("r8w") || lower.contains("6eb675ab") -> listOf(asciiMute, binaryMute)
+            isR8wNativeProfile(profileLabel) ->
+                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiMute, binaryMute) else emptyList()
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryMute, asciiMute)
             else -> listOf(binaryMute)
         }
@@ -349,7 +363,8 @@ object UnidenPacketParser {
         val asciiUnmute = "UNMUTE\r\n".toByteArray(StandardCharsets.US_ASCII)
         val binaryUnmute = buildUnmuteCommand()
         return when {
-            lower.contains("r8w") || lower.contains("6eb675ab") -> listOf(asciiUnmute, binaryUnmute)
+            isR8wNativeProfile(profileLabel) ->
+                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiUnmute, binaryUnmute) else emptyList()
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryUnmute, asciiUnmute)
             else -> listOf(binaryUnmute)
         }
@@ -372,7 +387,8 @@ object UnidenPacketParser {
         val asciiMark = "MARK\r\n".toByteArray(StandardCharsets.US_ASCII)
         val binaryMark = buildUserMarkCommand()
         return when {
-            lower.contains("r8w") || lower.contains("6eb675ab") -> listOf(asciiMark, binaryMark)
+            isR8wNativeProfile(profileLabel) ->
+                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiMark, binaryMark) else emptyList()
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryMark, asciiMark)
             else -> listOf(binaryMark)
         }
@@ -389,7 +405,8 @@ object UnidenPacketParser {
         val asciiCmd = mode.asciiCommand.toByteArray(StandardCharsets.US_ASCII)
         val binaryCmd = buildModeCommand(mode)
         return when {
-            lower.contains("r8w") || lower.contains("6eb675ab") -> listOf(asciiCmd, binaryCmd)
+            isR8wNativeProfile(profileLabel) ->
+                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiCmd, binaryCmd) else emptyList()
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryCmd, asciiCmd)
             else -> listOf(binaryCmd)
         }
@@ -655,30 +672,87 @@ object UnidenPacketParser {
      * - `0&0&0&0` (four empty bogey slots -> Alert Clear)
      * - `0,00,00,0,00,...` (idle / clear heartbeat)
      */
+    private data class ParsedAsciiSlotResult(
+        val alert: UnidenAlert? = null,
+        val rawStrength: Int? = null,
+        val frequencyMhz: Int? = null,
+        val isMuted: Boolean = false,
+        val heartbeatSummary: String? = null
+    )
+
     internal fun parseAsciiCsvAlertPacket(raw: ByteArray): ParsedR8Packet {
         val rawText = String(raw, StandardCharsets.US_ASCII)
             .replace("\u0000", "")
             .trim()
         val starIdx = rawText.lastIndexOf('*')
         val unstarred = if (starIdx > 0) rawText.substring(0, starIdx).trim() else rawText
-        val text = if (unstarred.contains('&')) {
-            val slots = unstarred.split('&').map { it.trim() }
-            if (slots.all { it == "0" || it.isEmpty() }) {
+        val rawSlots: List<String> = if (unstarred.contains('&')) {
+            val split = unstarred.split('&').map { it.trim() }
+            if (split.all { it == "0" || it.isEmpty() }) {
                 return ParsedR8Packet.Heartbeat(
                     isMuted = false,
                     rawSummary = "Alert Clear ($unstarred)",
                     isAlertClear = true
                 )
             }
-            slots.firstOrNull { it.contains(',') && !it.startsWith("0,") }
-                ?: slots.firstOrNull { it.contains(',') }
-                ?: unstarred
+            split.take(4)
         } else {
-            unstarred
+            listOf(unstarred)
         }
-        val tokens = text.split(',').map { it.trim() }
+
+        val parsedAlerts = ArrayList<UnidenAlert>(4)
+        val parsedRawStrengths = ArrayList<Int?>(4)
+        val seenIds = HashSet<String>(4)
+        var primaryFreqMhz: Int? = null
+        var anyMuted = false
+        var firstHeartbeatSummary: String? = null
+
+        for ((slotIdx, slotText) in rawSlots.withIndex()) {
+            if (slotText.isEmpty() || slotText == "0" || !slotText.contains(',')) continue
+            val slotResult = parseSingleAsciiCsvSlot(
+                slotText = slotText,
+                rawByteCount = raw.size,
+                slotIndex = slotIdx,
+                seenIds = seenIds
+            )
+            if (slotResult.isMuted) anyMuted = true
+            if (slotResult.alert != null) {
+                if (parsedAlerts.isEmpty()) {
+                    primaryFreqMhz = slotResult.frequencyMhz
+                }
+                parsedAlerts.add(slotResult.alert)
+                parsedRawStrengths.add(slotResult.rawStrength)
+            } else if (firstHeartbeatSummary == null && !slotResult.heartbeatSummary.isNullOrBlank()) {
+                firstHeartbeatSummary = slotResult.heartbeatSummary
+            }
+        }
+
+        if (parsedAlerts.isEmpty()) {
+            return ParsedR8Packet.Heartbeat(
+                isMuted = anyMuted,
+                rawSummary = firstHeartbeatSummary ?: unstarred
+            )
+        }
+
+        val primaryAlert = parsedAlerts.first()
+        return ParsedR8Packet.Alert(
+            alert = primaryAlert,
+            rawStrength = parsedRawStrengths.firstOrNull(),
+            frequencyMhz = primaryFreqMhz ?: primaryAlert.frequencyMhz,
+            allAlerts = parsedAlerts,
+            allRawStrengths = parsedRawStrengths
+        )
+    }
+
+    private fun parseSingleAsciiCsvSlot(
+        slotText: String,
+        rawByteCount: Int,
+        slotIndex: Int,
+        seenIds: MutableSet<String>
+    ): ParsedAsciiSlotResult {
+        val tokens = slotText.split(',').map { it.trim() }
         if (tokens.size < 3) {
-            return ParsedR8Packet.Heartbeat(isMuted = false, rawSummary = text)
+            return ParsedAsciiSlotResult(heartbeatSummary = slotText)
         }
 
         var bandIdx = -1
@@ -698,7 +772,7 @@ object UnidenPacketParser {
 
         val activeToken = tokens.firstOrNull()?.toIntOrNull()
         if (parsedBand == null || (activeToken != null && activeToken == 0)) {
-            return ParsedR8Packet.Heartbeat(isMuted = hasMuteFlag, rawSummary = text)
+            return ParsedAsciiSlotResult(isMuted = hasMuteFlag, heartbeatSummary = slotText)
         }
 
         val nonEmptyTokenCount = tokens.count { it.isNotEmpty() }
@@ -711,9 +785,9 @@ object UnidenPacketParser {
         if (nonEmptyTokenCount < minRequiredNonEmpty) {
             // Reject truncated pre-MTU fragments that lack complete band/bar/frequency fields
             // so field 5 (raw strength like 90) can never be misread as S8/8.
-            return ParsedR8Packet.Heartbeat(
+            return ParsedAsciiSlotResult(
                 isMuted = hasMuteFlag,
-                rawSummary = "Truncated R8w CSV (${raw.size}B): $text"
+                heartbeatSummary = "Truncated R8w CSV (${rawByteCount}B): $slotText"
             )
         }
 
@@ -752,13 +826,13 @@ object UnidenPacketParser {
             // Field 3 [2]: band (K / KA / X / LA)
             // Field 4 [3]: bar count (1..8) — NEVER read Field 5 (raw signal strength e.g. 90) as bars!
             // Field 5 [4]: raw signal strength / quality (diagnostic only)
-            // Field 6 [5]: frequency GHz (e.g. 24.1840 or 23.9360)
-            // Field 7 [6]: optional arrow/direction (may be empty on 20B pre-MTU frames)
+            // Field 6 [5]: frequency GHz (e.g. 24.1840 or 34.7190)
+            // Field 7 [6]: optional arrow/direction (F/S/R or numeric code)
             val field4Bars = tokens.getOrNull(3)?.toIntOrNull()
             if (parsedBand != RadarBand.LASER && (field4Bars == null || field4Bars !in 1..8)) {
-                return ParsedR8Packet.Heartbeat(
+                return ParsedAsciiSlotResult(
                     isMuted = hasMuteFlag,
-                    rawSummary = "Invalid/truncated bar field ($text)"
+                    heartbeatSummary = "Invalid/truncated bar field ($slotText)"
                 )
             }
             bars = if (parsedBand == RadarBand.LASER) 8 else field4Bars!!.coerceIn(1, 8)
@@ -806,8 +880,9 @@ object UnidenPacketParser {
         val freqMhz = sanitizeFrequencyMhzForBand(parsedBand, Bogey.normalizeGhzToMhz(freqGhz))
         val validFreqGhz = freqMhz?.let { it / 1_000.0 }
 
-        val alertId = "r8w_${parsedBand.name}_${validFreqGhz?.let { String.format(Locale.US, "%.3f", it) } ?: "any"}_${resolvedDirection.name}"
-        return ParsedR8Packet.Alert(
+        val baseId = "r8w_${parsedBand.name}_${validFreqGhz?.let { String.format(Locale.US, "%.3f", it) } ?: "any"}_${resolvedDirection.name}"
+        val alertId = if (seenIds.add(baseId)) baseId else "${baseId}_s${slotIndex + 1}".also { seenIds.add(it) }
+        return ParsedAsciiSlotResult(
             alert = UnidenAlert(
                 id = alertId,
                 band = parsedBand,
@@ -819,13 +894,15 @@ object UnidenPacketParser {
                 frequencyMhz = freqMhz
             ),
             rawStrength = rawStrength,
-            frequencyMhz = freqMhz
+            frequencyMhz = freqMhz,
+            isMuted = hasMuteFlag
         )
     }
 
     /**
      * Parses a validated Uniden packet directly into capability-normalized [Bogey] objects
-     * with integer [Bogey.frequencyMhz] (`34712`) and capability-gated [Bogey.direction].
+     * (all active `&`-delimited slots `1..4`) with integer [Bogey.frequencyMhz] (`34712`) and
+     * capability-gated [Bogey.direction].
      */
     fun parseNormalizedBogeyFrame(
         raw: ByteArray,
@@ -833,40 +910,46 @@ object UnidenPacketParser {
     ): List<Bogey> {
         return when (val parsed = parseAlertPacket(raw)) {
             is ParsedR8Packet.Alert -> {
-                if (parsed.alert.band == RadarBand.UNKNOWN) {
-                    emptyList()
-                } else {
-                    val direction = if (capabilities.supportsArrows) {
-                        parsed.alert.direction
-                    } else {
-                        RadarDirection.UNKNOWN
-                    }
-                    val freqMhz = if (capabilities.supportsFrequency && parsed.alert.band != RadarBand.LASER) {
-                        sanitizeFrequencyMhzForBand(
-                            parsed.alert.band,
-                            parsed.frequencyMhz ?: Bogey.normalizeGhzToMhz(parsed.alert.frequencyGhz)
+                val alerts = parsed.allAlerts.ifEmpty { listOf(parsed.alert) }
+                val seenIds = HashSet<String>(alerts.size)
+                buildList(alerts.size) {
+                    alerts.forEachIndexed { idx, slotAlert ->
+                        if (slotAlert.band == RadarBand.UNKNOWN) return@forEachIndexed
+                        val direction = if (capabilities.supportsArrows) {
+                            slotAlert.direction
+                        } else {
+                            RadarDirection.UNKNOWN
+                        }
+                        val freqMhz = if (capabilities.supportsFrequency && slotAlert.band != RadarBand.LASER) {
+                            sanitizeFrequencyMhzForBand(
+                                slotAlert.band,
+                                slotAlert.frequencyMhz
+                                    ?: (if (idx == 0) parsed.frequencyMhz else null)
+                                    ?: Bogey.normalizeGhzToMhz(slotAlert.frequencyGhz)
+                            )
+                        } else {
+                            null
+                        }
+                        val strength = if (slotAlert.band == RadarBand.LASER) {
+                            8
+                        } else {
+                            slotAlert.signalBars.coerceIn(1, 8)
+                        }
+                        val baseId = "uniden_${capabilities.shortName.lowercase(Locale.US)}_${slotAlert.band.name}_${freqMhz ?: "any"}_${direction.name}"
+                        val bogeyId = if (seenIds.add(baseId)) baseId else "${baseId}_s${idx + 1}".also { seenIds.add(it) }
+                        add(
+                            Bogey(
+                                id = bogeyId,
+                                band = slotAlert.band,
+                                frequencyMhz = freqMhz,
+                                signalStrength = strength,
+                                direction = direction,
+                                isPriority = isEmpty(),
+                                isMuted = slotAlert.isMuted,
+                                isJunked = false
+                            )
                         )
-                    } else {
-                        null
                     }
-                    val strength = if (parsed.alert.band == RadarBand.LASER) {
-                        8
-                    } else {
-                        parsed.alert.signalBars.coerceIn(1, 8)
-                    }
-                    val bogeyId = "uniden_${capabilities.shortName.lowercase(Locale.US)}_${parsed.alert.band.name}_${freqMhz ?: "any"}_${direction.name}"
-                    listOf(
-                        Bogey(
-                            id = bogeyId,
-                            band = parsed.alert.band,
-                            frequencyMhz = freqMhz,
-                            signalStrength = strength,
-                            direction = direction,
-                            isPriority = true,
-                            isMuted = parsed.alert.isMuted,
-                            isJunked = false
-                        )
-                    )
                 }
             }
             is ParsedR8Packet.Heartbeat -> emptyList()
@@ -936,7 +1019,9 @@ object UnidenPacketParser {
         data class Alert(
             val alert: UnidenAlert,
             val rawStrength: Int? = null,
-            val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+            val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(alert.frequencyGhz),
+            val allAlerts: List<UnidenAlert> = listOf(alert),
+            val allRawStrengths: List<Int?> = listOf(rawStrength)
         ) : ParsedR8Packet
 
         data class Heartbeat(

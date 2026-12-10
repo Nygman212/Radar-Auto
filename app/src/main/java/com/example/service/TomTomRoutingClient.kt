@@ -70,12 +70,7 @@ object TomTomRoutingClient {
         timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
     ): RouteFetchOutcome {
         val apiKey = MapsConfig.tomTomApiKey()
-        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown()) {
-            RadarAppState.recordTomTomApiResult(
-                missingKey = apiKey == null,
-                httpCode = if (apiKey != null) 401 else null,
-                endpoint = "Routing"
-            )
+        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROUTING)) {
             return fetchOsrmFallbackRoutesSuspend(
                 origin = origin,
                 destination = destination,
@@ -136,7 +131,7 @@ object TomTomRoutingClient {
                             response.use { resp ->
                                 if (!resp.isSuccessful) {
                                     if (resp.code == 401 || resp.code == 403) {
-                                        MapsConfig.recordUnauthorizedResponse()
+                                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
                                         hitUnauthorized = true
                                     }
                                     RadarAppState.recordTomTomApiResult(
@@ -206,12 +201,7 @@ object TomTomRoutingClient {
         maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
     ): List<OpenRoutePlan> {
         val apiKey = MapsConfig.tomTomApiKey()
-        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown()) {
-            RadarAppState.recordTomTomApiResult(
-                missingKey = apiKey == null,
-                httpCode = if (apiKey != null) 401 else null,
-                endpoint = "Routing"
-            )
+        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROUTING)) {
             return fetchOsrmFallbackRoutes(
                 origin = origin,
                 destination = destination,
@@ -243,7 +233,7 @@ object TomTomRoutingClient {
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 if (!resp.isSuccessful) {
                     if (resp.code == 401 || resp.code == 403) {
-                        MapsConfig.recordUnauthorizedResponse()
+                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
                         hitUnauthorized = true
                     }
                     RadarAppState.recordTomTomApiResult(
@@ -313,7 +303,7 @@ object TomTomRoutingClient {
         return "${MapsConfig.OSRM_ROUTING_BASE_URL}/$coords?overview=full&geometries=geojson&steps=true&alternatives=$alternatives"
     }
 
-    private suspend fun fetchOsrmFallbackRoutesSuspend(
+    internal suspend fun fetchOsrmFallbackRoutesSuspend(
         origin: LatLngPoint,
         destination: RouteDestination,
         waypoint: LatLngPoint?,
@@ -361,7 +351,7 @@ object TomTomRoutingClient {
         return outcome ?: RouteFetchOutcome(emptyList(), timedOut = true, networkError = true)
     }
 
-    private fun fetchOsrmFallbackRoutes(
+    internal fun fetchOsrmFallbackRoutes(
         origin: LatLngPoint,
         destination: RouteDestination,
         waypoint: LatLngPoint?,

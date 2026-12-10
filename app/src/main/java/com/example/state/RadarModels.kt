@@ -935,8 +935,10 @@ data class RadarHudSettings(
     val unidenDetectorModel: UnidenDetectorModel = UnidenDetectorModel.R8,
     val volumeKeyQuickMuteEnabled: Boolean = false,
     val topHudFontScale: Float = TopHudFontScale.DEFAULT_SCALE,
-    val playCompliantAaLayoutEnabled: Boolean = false,
-    val wazeAlertFilters: WazeAlertFilterConfig = WazeAlertFilterConfig()
+    val playCompliantAaLayoutEnabled: Boolean = com.example.BuildConfig.IS_PLAY_STORE,
+    val wazeAlertFilters: WazeAlertFilterConfig = WazeAlertFilterConfig(),
+    val showRoadControlsEnabled: Boolean = false,
+    val roadControlLearningEnabled: Boolean = false
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
@@ -2771,4 +2773,98 @@ data class BanditModePreferences(
         const val DEFAULT_BANDIT_ROGER_BEEP_ENABLED: Boolean = true
     }
 }
+
+enum class RoadControlType(val label: String, val shortLabel: String) {
+    STOP_SIGN("Stop Sign", "STOP"),
+    TRAFFIC_LIGHT("Traffic Light", "SIGNAL");
+
+    fun toggled(): RoadControlType = when (this) {
+        STOP_SIGN -> TRAFFIC_LIGHT
+        TRAFFIC_LIGHT -> STOP_SIGN
+    }
+
+    companion object {
+        fun fromStorageName(raw: String?): RoadControlType =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: STOP_SIGN
+    }
+}
+
+enum class RoadControlStatus(val label: String) {
+    CANDIDATE("Candidate"),
+    CONFIRMED("Confirmed"),
+    DISMISSED("Dismissed");
+
+    companion object {
+        fun fromStorageName(raw: String?): RoadControlStatus =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: CANDIDATE
+    }
+}
+
+enum class RoadControlSource(val label: String) {
+    LEARNED("Learned"),
+    OSM("OSM")
+}
+
+/**
+ * Domain model representing a locally learned stop sign or traffic light intersection.
+ */
+data class LearnedRoadControl(
+    val id: String,
+    val controlType: RoadControlType,
+    val latitude: Double,
+    val longitude: Double,
+    val headingDeg: Double? = null,
+    val roadName: String? = null,
+    val stopCount: Int = 1,
+    val passThroughCount: Int = 0,
+    val avgStopDurationMs: Long = 0L,
+    val distinctTripCount: Int = 1,
+    val status: RoadControlStatus = RoadControlStatus.CANDIDATE,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastSeenAtMs: Long = System.currentTimeMillis()
+)
+
+/**
+ * Merged road control (confirmed learned node or non-suppressed cached OSM node) within the
+ * active 0.5-mile route corridor or cruise heading cone.
+ */
+data class UpcomingRoadControl(
+    val id: String,
+    val controlType: RoadControlType,
+    val latitude: Double,
+    val longitude: Double,
+    val distanceMeters: Int,
+    val headingDeg: Double? = null,
+    val roadName: String = "",
+    val source: RoadControlSource = RoadControlSource.LEARNED,
+    val status: RoadControlStatus = RoadControlStatus.CONFIRMED
+) {
+    val distanceMiles: Double get() = distanceMeters / 1609.344
+
+    fun formattedDistance(): String = ThreatDistanceFormatter.formatDistanceMeters(distanceMeters.toDouble())
+}
+
+/**
+ * Persisted metadata for user-imported local camera databases and regional Overpass camera refreshes.
+ */
+data class TrafficCameraDbStatus(
+    val lastCameraImportAtMs: Long = 0L,
+    val importedCameraCount: Int = 0,
+    val lastCameraImportSourceName: String = "",
+    val lastOverpassCameraRefreshAtMs: Long = 0L,
+    val totalActiveCameraCount: Int = 0
+)
+
+/**
+ * Outcome summary from importing a user-selected `.geojson`, `.json`, or `.csv` camera file.
+ */
+data class CameraImportResult(
+    val success: Boolean,
+    val importedCount: Int = 0,
+    val skippedMalformedCount: Int = 0,
+    val truncatedByLimit: Boolean = false,
+    val sourceName: String = "",
+    val message: String = ""
+)
+
 

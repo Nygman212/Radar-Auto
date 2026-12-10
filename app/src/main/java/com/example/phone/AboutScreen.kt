@@ -142,10 +142,10 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         badgeText = "Setup",
         testTag = "about_help_card_setup",
         bullets = listOf(
-            "In-App API Keys (Settings)" to "Open the collapsible Settings → API Keys & Integrations card on any zero-key build to add and verify your own Google Gemini and TomTom keys (plus up to 3 custom keys), encrypted via Android Keystore and masked to the last 6 characters.",
-            "Optional .env Source Keys" to "For self-compiled source builds, set TOMTOM_API_KEY and GEMINI_API_KEY in .env for maps, live Orbis traffic, routing, speed limits, and direct Gemini REST Co-Pilot briefings; any key saved in Settings takes precedence.",
-            "Required Permissions" to "Grant Fine Location, Bluetooth Scan/Connect, Notification, and Microphone permissions so foreground telemetry, detector auto-reconnect, and hands-free voice commands work reliably.",
-            "Unrestricted Battery & Optional WzSabre" to "Set Android Settings > Apps > Battery to Unrestricted for RadarHUD and optional WzSabre (app.sabre.wzsabre) for reliable corridor alerts and background IPC."
+            "Zero-Key Mode & First-Install Wizard" to "RadarHUD works out of the box with zero API keys using OpenStreetMap tiles, Nominatim search, OSRM routing, Open-Meteo weather, and Overpass camera/road-control data. New installs walk through a parked-only 4-step Setup Wizard.",
+            "Optional BYOK Free API Keys (Settings)" to "Open the collapsible Settings → API Keys & Integrations card while parked to paste your own free TomTom Developer or Google AI Studio Gemini keys (or tap the one-tap registration links), encrypted via Android Keystore and masked to the last 6 characters.",
+            "Optional .env Source Keys & Cooldowns" to "For self-compiled source builds, set TOMTOM_API_KEY and GEMINI_API_KEY in .env; any key saved in Settings takes precedence, and per-endpoint TomTom quota cooldowns automatically fall back to OSM/OSRM until midnight UTC.",
+            "Optional WzSabre Companion" to "When optional WzSabre (app.sabre.wzsabre) is installed, RadarHUD receives crowd-sourced police and hazard alerts via local IPC. Dismissed alerts stay pinned on the map in a grayed-out style until passed (> 150 ft), and the map REPORT button hides automatically when WzSabre is absent."
         )
     ),
     HelpGuideTopic(
@@ -157,9 +157,9 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_cockpit",
         bullets = listOf(
             "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), V1 K-Verifier junk filtering, and compact SESSION badges (Ka, K, L, X, M, W). Tap the Enforcement Risk circle for 2-way hardware/app mute & unmute, or watch explicit MUTED status badges.",
-            "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, live-GPS off-route recalculation with stationary (< 3 mph) reroute lockouts, and CarHardware wheel-speed fallback when GPS drops.",
-            "Startup Chips & Entrance Pins" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, and customize Favorite Entrance Pins via Pin Here or manual Lat/Lon coordinates for exact garage or ramp arrivals.",
-            "Saved Trips & History Filter" to "Cockpit Saved Trips retain a 30-trip FIFO history with up to 5 pinned trips protected from eviction and Clear All, auto-saving qualifying drives (> 0.30 mi, >= 3 min, >= 3 mph) for CSV/JSON export."
+            "Map Views & 0.5-Mile Road Controls" to "Switch between Street, Satellite, and Hybrid map views in Settings or on the Phone Map (capability-gated by active provider), and optionally enable 0.5-mile Traffic Light & Stop Sign pins with passive 3-pass stop learning.",
+            "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, inline Waze banner reasons (e.g., 0.9 mi • Turn Closed), live-GPS off-route recalculation, and CarHardware wheel-speed fallback when GPS drops.",
+            "Startup Chips, Entrance Pins & Saved Trips" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, customize Favorite Entrance Pins, and review the 30-trip FIFO Saved Trips history (with up to 5 pinned trips) for CSV/JSON export."
         )
     ),
     HelpGuideTopic(
@@ -172,7 +172,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         bullets = listOf(
             "Garage vs. Guest Profiles" to "Permanent Garage profiles stay pinned in custom order, while unrecognized rentals appear in Guest and auto-prune after 45 days without connection. Back up or restore all profiles via SAF JSON export/import.",
             "Pinned Preview & Standardized Editor" to "Customize 10 vehicle bodies using the standardized editor order: Vehicle Model, Color & Finish (clean model-specific paint names across factory and generic models), Stripes (including Motorcycle), Roof/Trim & Cabin, Reactive Effects, and Map Scale & Storage.",
-            "Custom .zip Themes & Pit Wall Preview" to "Import shareable .zip Custom Theme Packs in both Standard and Enthusiast modes, or switch to the Enthusiast Pit Wall suite with 3 ephemeral preview chips (Daytime DRL / Night Headlights, Preview Wet Track, Test Alert Flash) that reset on exit.",
+            "Custom .zip Themes & Scale Calibration" to "Import shareable .zip Custom Theme Packs with canonical car-body footprint calibration matching stock silhouettes across 1.0x–2.5x Map Icon Scale, or preview the Enthusiast Pit Wall suite with ephemeral preview chips.",
             "BLE Detectors, Modes & Full-Trip Cluster" to "Choose Auto-Detect, Uniden (R4/R4w, R8/R8w, R9/R9w), or Valentine One V1 Gen2 (also compatible with V1 Gen1 ESP via V1connection LE) in Devices. Switch V1 Analyzer Modes (All Bogeys, Logic, Advanced Logic), send remote mute, export/clear the 5 MB BLE hex log (.txt), check WzSabre status, and project 1 Hz Full-Trip guidance to your cluster."
         )
     ),
@@ -226,9 +226,9 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_settings",
         bullets = listOf(
             "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
+            "Traffic Camera DB Import & Road Controls" to "Import offline .csv, .geojson, .json, or .gpx speed and red-light camera files in Settings, refresh regional OSM cameras (25 km radius), and manage learned stop-sign/traffic-light road controls (with 1.5s hold-to-clear protection).",
             "X-Band Threshold & Waze Alert Filters" to "Tune the per-profile X-Band Alert Threshold slider (2–8 bars, default 4; never affects Ka, Laser, or MRCD) and customize Waze Alert Filters across 7 categories in both Standard and Enthusiast modes (Stopped Car on Shoulder defaults to OFF).",
-            "HUD Scaling, Hardware Selector & BSM Filters" to "Select your Hardware profile (Auto-Detect, Uniden, Valentine One V1 Gen2) or V1 Analyzer Mode, adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, auto-mute delays, and speed-limit voice margins.",
-            "Solar + Rain Headlights, Cache & Exports" to "Use System/Day/Night themes, solar/rain avatar headlights, 7-day breadcrumbs (20 MB FIFO), 21-day TomTom tile caching, 24h GPX 1.1 / GeoJSON exports with current-road attribution, and >5 mph passenger confirmation locks."
+            "HUD Scaling, Hardware Selector & BSM Filters" to "Select your Hardware profile (Auto-Detect, Uniden, Valentine One V1 Gen2) or V1 Analyzer Mode, adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, and >5 mph passenger confirmation locks."
         )
     )
 )
@@ -308,6 +308,34 @@ fun AboutScreen(
                     topic = topic,
                     initiallyExpanded = false
                 )
+            }
+        }
+
+        item(key = "about_community_support_card", contentType = "community_support") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("about_community_support_card"),
+                colors = CardDefaults.cardColors(containerColor = colors.card),
+                border = BorderStroke(colors.cardBorderWidth, colors.outline),
+                shape = RoundedCornerShape(colors.cardCornerRadius)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.about_community_support_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.headerText
+                    )
+                    Text(
+                        text = stringResource(R.string.about_community_support_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
             }
         }
 

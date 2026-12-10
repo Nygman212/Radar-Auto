@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -873,4 +874,277 @@ private fun SettingsHardwareSelectorPill(
         }
     }
 }
+
+/**
+ * Passenger-gated (`> 5 mph`) Speed & Red-Light Camera Database card showing
+ * `importedCameraCount`, `lastCameraImportSourceName`, `lastCameraImportAtMs`, and
+ * `lastOverpassCameraRefreshAtMs`, with **Import Database (.geojson / .csv)** via
+ * `ActivityResultContracts.OpenDocument`, **Refresh OSM Cameras**, and 1.5s hold-to-clear
+ * **Clear Imported DB** wired to [RadarHudViewModel] / `TrafficCameraEngine`.
+ */
+@Composable
+internal fun SettingsTrafficCameraDatabaseCard(
+    viewModel: RadarHudViewModel,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
+) {
+    val colors = RadarTheme.colors
+    val dbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
+    val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
+    val isImporting by viewModel.isImportingCameras.collectAsStateWithLifecycle()
+    val lastImportResult by viewModel.lastCameraImportResult.collectAsStateWithLifecycle()
+
+    val openCameraDbLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importTrafficCameraFile(uri)
+        }
+    }
+
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+
+    val importedCount = dbStatus.importedCameraCount
+    val sourceLabel = dbStatus.lastCameraImportSourceName.ifBlank { "None imported" }
+    val importedAtText = remember(dbStatus.lastCameraImportAtMs) {
+        if (dbStatus.lastCameraImportAtMs <= 0L) {
+            "Never"
+        } else {
+            java.text.SimpleDateFormat("MMM d, yyyy h:mm a", Locale.US)
+                .format(java.util.Date(dbStatus.lastCameraImportAtMs))
+        }
+    }
+    val overpassRefreshText = remember(dbStatus.lastOverpassCameraRefreshAtMs) {
+        if (dbStatus.lastOverpassCameraRefreshAtMs <= 0L) {
+            "Not yet synced"
+        } else {
+            java.text.SimpleDateFormat("MMM d, yyyy h:mm a", Locale.US)
+                .format(java.util.Date(dbStatus.lastOverpassCameraRefreshAtMs))
+        }
+    }
+
+    CollapsibleSectionCard(
+        title = "Speed & Red-Light Camera Database",
+        subtitle = "${trafficCameras.size} active cameras • $importedCount imported ($sourceLabel)",
+        icon = Icons.Default.CameraAlt,
+        badgeText = "${trafficCameras.size} Cameras",
+        badgeColor = if (trafficCameras.isNotEmpty()) colors.accentContainer else colors.cardElevated,
+        badgeContentColor = if (trafficCameras.isNotEmpty()) colors.onAccentContainer else colors.textSecondary,
+        initiallyExpanded = false,
+        testTag = "section_traffic_camera_db"
+    ) {
+        if (isMotionLocked) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("camera_db_motion_lock_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Motion locked",
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Locked above 5 mph — tap any button to confirm passenger access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = colors.cardElevated,
+            border = BorderStroke(1.dp, colors.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("camera_db_status_summary_box")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Imported Local Cameras",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary
+                    )
+                    Text(
+                        text = "$importedCount ($sourceLabel)",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        modifier = Modifier.testTag("camera_db_imported_count_value")
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Last Local Import",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                    Text(
+                        text = importedAtText,
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.testTag("camera_db_last_import_time")
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Last OSM Overpass Refresh",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                    Text(
+                        text = overpassRefreshText,
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.testTag("camera_db_last_overpass_refresh_time")
+                    )
+                }
+            }
+        }
+
+        if (lastImportResult != null) {
+            val res = lastImportResult!!
+            Text(
+                text = res.message.ifBlank {
+                    if (res.success) "Imported ${res.importedCount} camera(s)." else "Camera import failed."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (res.success) colors.successAccent else colors.dangerAccent,
+                modifier = Modifier.testTag("camera_db_import_feedback")
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = {
+                    guardPassengerEdit {
+                        openCameraDbLauncher.launch(
+                            arrayOf(
+                                "application/geo+json",
+                                "application/json",
+                                "text/csv",
+                                "text/comma-separated-values",
+                                "text/plain",
+                                "*/*"
+                            )
+                        )
+                    }
+                },
+                enabled = !isImporting,
+                colors = settingsThemePrimaryButtonColors(),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1.25f)
+                    .heightIn(min = 48.dp)
+                    .testTag("camera_db_import_button")
+            ) {
+                Text(
+                    text = if (isImporting) "Importing…" else "Import Database (.geojson / .csv)",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            androidx.compose.material3.OutlinedButton(
+                onClick = {
+                    guardPassengerEdit { viewModel.refreshRegionalCamerasNow() }
+                },
+                border = BorderStroke(1.dp, colors.outline),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("camera_db_refresh_osm_button")
+            ) {
+                Text(
+                    text = "Refresh OSM Cameras",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (importedCount > 0) {
+            HoldToResetSurface(
+                enabled = !isImporting,
+                onHoldComplete = {
+                    guardPassengerEdit { viewModel.clearImportedTrafficCameras() }
+                },
+                shape = RoundedCornerShape(10.dp),
+                containerColor = colors.cardElevated,
+                borderColor = colors.dangerAccent.copy(alpha = 0.6f),
+                testTag = "camera_db_clear_imported_button",
+                modifier = Modifier.fillMaxWidth()
+            ) { isHolding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = null,
+                        tint = if (isHolding) colors.dangerAccent else colors.textSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isHolding) "Hold 1.5s to Clear Imported DB…" else "Hold 1.5s to Clear Imported DB ($importedCount)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isHolding) colors.dangerAccent else colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
 

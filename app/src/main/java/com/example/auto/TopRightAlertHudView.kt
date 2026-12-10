@@ -1455,6 +1455,7 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             includeFontPadding = false
+            isSingleLine = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LayoutParams(
@@ -1465,6 +1466,8 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             }
         }
 
+        // Zero-footprint state/accessibility anchor so the subtype/reason renders inline inside
+        // wazeTitleView's larger primary-detail font instead of stacking a tiny secondary line.
         wazeSubtitleView = TextView(context).apply {
             text = ""
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1472,12 +1475,7 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(2f)
-            }
+            layoutParams = LayoutParams(0, 0)
         }
 
         wazeContainer.addView(topTagRow)
@@ -1532,6 +1530,10 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         AutoHudTextFit.applyScaledSingleLineText(wazeMuteHintView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(wazeMoreBadgeView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(wazeTitleView, 15f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        // Allow clean 2-line wrap fallback on compact SYNC 3 (<=520px || <=160 dpi) or enlarged font scale (1.15x / 1.30x)
+        wazeTitleView.isSingleLine = false
+        wazeTitleView.maxLines = if (enabled || fontScale >= 1.15f) 2 else 1
+        wazeTitleView.ellipsize = TextUtils.TruncateAt.END
         AutoHudTextFit.applyScaledSingleLineText(wazeSubtitleView, 12f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         requestLayout()
     }
@@ -1572,13 +1574,15 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             rawText = rawSub,
             primaryHeaderOrLabel = header
         )
-        if (wazeTitleView.text != header) wazeTitleView.text = header
-        if (sub.isNotBlank()) {
-            if (wazeSubtitleView.text != sub) wazeSubtitleView.text = sub
+        val inlineReason = formatInlineWazeReason(sub)
+        val inlinePrimary = formatInlineWazePrimaryText(header, inlineReason)
+        if (wazeTitleView.text != inlinePrimary) wazeTitleView.text = inlinePrimary
+        if (inlineReason.isNotBlank()) {
+            if (wazeSubtitleView.text != inlineReason) wazeSubtitleView.text = inlineReason
             if (wazeSubtitleView.visibility != View.VISIBLE) {
                 wazeSubtitleView.visibility = View.VISIBLE
             }
-            contentDescription = "$badgeLabel, $header, $sub"
+            contentDescription = "$badgeLabel, $inlinePrimary"
         } else {
             if (wazeSubtitleView.text.isNotEmpty()) wazeSubtitleView.text = ""
             if (wazeSubtitleView.visibility != View.GONE) {
@@ -1726,6 +1730,57 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             wazeMoreBadgeView.setTextColor(Color.rgb(15, 23, 42))
             wazeTitleView.setTextColor(Color.rgb(15, 23, 42))
             wazeSubtitleView.setTextColor(Color.rgb(51, 65, 85))
+        }
+    }
+
+    companion object {
+        private val MINOR_CONNECTOR_WORDS = setOf(
+            "a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"
+        )
+
+        /**
+         * Normalizes a Waze alert subtype/reason into clean title-cased inline copy
+         * (e.g., `"Turn closed"` -> `"Turn Closed"`, `"Object on road"` -> `"Object on Road"`).
+         */
+        fun formatInlineWazeReason(rawReason: String?): String {
+            val trimmed = rawReason?.trim().orEmpty()
+            if (trimmed.isEmpty()) return ""
+            return trimmed
+                .split("•")
+                .mapNotNull { part ->
+                    val seg = part.trim()
+                    if (seg.isEmpty()) return@mapNotNull null
+                    val words = seg.split(Regex("\\s+"))
+                    words.mapIndexed { idx, word ->
+                        val hasAllUpperAcronym = word.length in 2..6 &&
+                            word.any { it.isLetter() } &&
+                            word.all { !it.isLetter() || it.isUpperCase() }
+                        val lower = word.lowercase(Locale.US)
+                        when {
+                            hasAllUpperAcronym -> word
+                            idx > 0 && lower in MINOR_CONNECTOR_WORDS -> lower
+                            word.firstOrNull()?.isLowerCase() == true ->
+                                word.replaceFirstChar { ch ->
+                                    if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString()
+                                }
+                            else -> word
+                        }
+                    }.joinToString(" ")
+                }
+                .joinToString(" • ")
+        }
+
+        /**
+         * Formats the Waze primary banner line with the subtype/reason rendered inline to the
+         * right of the distance (e.g., `"0.9 mi • Turn Closed"` or `"Road Closed • 0.9 mi • Turn Closed"`).
+         */
+        fun formatInlineWazePrimaryText(header: String, subtitle: String?): String {
+            val cleanHeader = header.trim()
+            val cleanReason = formatInlineWazeReason(subtitle)
+            if (cleanReason.isBlank()) return cleanHeader
+            if (cleanHeader.isBlank()) return cleanReason
+            if (cleanHeader.contains(cleanReason, ignoreCase = true)) return cleanHeader
+            return "$cleanHeader • $cleanReason"
         }
     }
 }

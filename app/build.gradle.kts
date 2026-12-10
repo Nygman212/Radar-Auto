@@ -17,9 +17,28 @@ android {
     minSdk = 26
     targetSdk = 36
     versionCode = 65
-    versionName = "65.0"
+    versionName = "65.11.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  flavorDimensions += "distribution"
+  productFlavors {
+    create("enthusiast") {
+      dimension = "distribution"
+      isDefault = true
+      buildConfigField("boolean", "IS_PLAY_STORE", "false")
+    }
+    create("playStore") {
+      dimension = "distribution"
+      buildConfigField("boolean", "IS_PLAY_STORE", "true")
+      val customPlayAppId =
+        providers.gradleProperty("playStoreApplicationId").orNull
+          ?: System.getenv("PLAY_STORE_APPLICATION_ID")
+      if (!customPlayAppId.isNullOrBlank()) {
+        applicationId = customPlayAppId
+      }
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

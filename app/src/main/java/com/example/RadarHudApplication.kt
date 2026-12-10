@@ -20,7 +20,7 @@ class RadarHudApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        com.example.service.ApiKeyVault.init(this)
+        com.example.service.ApiKeyVault.ensureInitialized(this)
         com.example.service.CrashRingBuffer.install(this)
         com.example.service.SelfModeDriveReplayEngine.resetOnProcessStart()
 

@@ -2,15 +2,12 @@ package com.example.service
 
 import android.content.Context
 import android.location.Location
-import android.net.Uri
 import com.example.sabre.AheadFilter
 import com.example.state.LatLngPoint
 import com.example.state.PoiCategory
 import com.example.state.RouteDestination
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -50,8 +47,10 @@ data class DestinationSuggestion(
 }
 
 /**
- * Pure TomTom Search API v2 destination autocomplete & geocoding repository used across
- * Android Auto (`DestinationSearchScreen`), Phone (`NavigateScreen`), and Voice Commands.
+ * Destination autocomplete & geocoding repository used across Android Auto
+ * (`DestinationSearchScreen`), Phone (`NavigateScreen`), and Voice Commands.
+ * Routes through [MapProviderRegistry.searchProvider] (TomTom Search v2 when configured and
+ * healthy; zero-key Photon OpenStreetMap geocoding otherwise).
  */
 class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Context) {
 
@@ -72,20 +71,10 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
             return@withContext Result.success(emptyList())
         }
 
-        val tomTomKey = MapsConfig.tomTomApiKey()
-            ?: return@withContext Result.failure(
-                IllegalStateException("Add a TomTom API key in Settings → API Keys & Integrations to enable destination search.")
-            )
-        if (MapsConfig.isInUnauthorizedCooldown()) {
-            return@withContext Result.failure(
-                IllegalStateException("TomTom API key was rejected (HTTP 401/403). Verify your key in Settings → API Keys & Integrations.")
-            )
-        }
-
         val originPt = originLocation?.let { LatLngPoint(it.latitude, it.longitude) }
-        val tomTomResult = queryTomTomSearch(trimmed, originPt, tomTomKey)
-        tomTomResult.onSuccess { hits -> cacheSuggestions(hits) }
-        tomTomResult
+        val searchResult = MapProviderRegistry.searchProvider.autocomplete(trimmed, originPt)
+        searchResult.onSuccess { hits -> cacheSuggestions(hits) }
+        searchResult
     }
 
     suspend fun resolvePlaceDestination(
@@ -114,9 +103,9 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
         val lookupQuery = listOf(fallbackName, fallbackAddress)
             .filter { it.isNotBlank() }
             .joinToString(", ")
-        val tomTomKey = MapsConfig.tomTomApiKey()
-        if (lookupQuery.isNotBlank() && tomTomKey != null && !MapsConfig.isInUnauthorizedCooldown()) {
-            val resolved = queryTomTomSearch(lookupQuery, originPoint = null, apiKey = tomTomKey)
+        if (lookupQuery.isNotBlank()) {
+            val resolved = MapProviderRegistry.searchProvider
+                .autocomplete(lookupQuery, originPoint = null)
                 .getOrNull()
                 ?.firstOrNull()
             if (resolved?.lat != null && resolved.lng != null) {
@@ -151,44 +140,7 @@ class PlacesAutocompleteRepository(@Suppress("UNUSED_PARAMETER") context: Contex
         }
     }
 
-    private fun queryTomTomSearch(
-        query: String,
-        originPoint: LatLngPoint?,
-        apiKey: String
-    ): Result<List<DestinationSuggestion>> = runCatching {
-        val encoded = Uri.encode(query)
-        val urlBuilder = Uri.parse("${MapsConfig.TOMTOM_SEARCH_BASE_URL}/search/$encoded.json").buildUpon()
-            .appendQueryParameter("key", apiKey)
-            .appendQueryParameter("typeahead", "true")
-            .appendQueryParameter("limit", "8")
-            .appendQueryParameter("language", "en-US")
-        if (originPoint != null) {
-            urlBuilder.appendQueryParameter("lat", String.format(Locale.US, "%.5f", originPoint.lat))
-            urlBuilder.appendQueryParameter("lon", String.format(Locale.US, "%.5f", originPoint.lng))
-        }
-        val req = Request.Builder()
-            .url(urlBuilder.build().toString())
-            .header("User-Agent", MapsConfig.USER_AGENT)
-            .header("Accept", "application/json")
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                if (resp.code == 401 || resp.code == 403) {
-                    MapsConfig.recordUnauthorizedResponse()
-                }
-                throw IllegalStateException("TomTom Search HTTP ${resp.code}")
-            }
-            parseTomTomSearchResponse(resp.body?.string().orEmpty(), originPoint)
-        }
-    }
-
     companion object {
-        private val httpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
-            connectTimeoutSec = 6L,
-            readTimeoutSec = 8L
-        )
-
         fun parseTomTomSearchResponse(
             rawJson: String,
             originPoint: LatLngPoint? = null

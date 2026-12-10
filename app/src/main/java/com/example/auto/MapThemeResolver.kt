@@ -5,7 +5,9 @@ import android.graphics.ColorFilter
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import com.example.service.MapTileCacheManager
+import com.example.service.MapTileCachePolicy
 import com.example.service.MapsConfig
+import com.example.service.TomTomEndpointFamily
 import com.example.state.AppThemeMode
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
@@ -115,15 +117,20 @@ object MapThemeResolver {
                         requiresTomTomKey = true
                     )
                 }
+                val effectiveDark = when (viewTheme) {
+                    MapViewTheme.STEALTH_DARK -> true
+                    MapViewTheme.DAYLIGHT_CRISP -> false
+                    else -> isDark
+                }
                 val keylessFallback = if (viewTheme == MapViewTheme.SATELLITE) {
                     esriWorldImageryFallbackTileSource()
                 } else {
-                    osmFallbackTileSource()
+                    osmFallbackTileSource(isDark = effectiveDark)
                 }
                 return TileStackSpec(
                     baseTileSource = keylessFallback,
                     overlayTileSource = null,
-                    invertBaseColors = isDark && viewTheme != MapViewTheme.SATELLITE,
+                    invertBaseColors = effectiveDark && viewTheme != MapViewTheme.SATELLITE,
                     requiresTomTomKey = true
                 )
             }
@@ -164,7 +171,7 @@ object MapThemeResolver {
                 invertBaseColors = false,
                 requiresTomTomKey = false,
                 useUprightVectorLabels = true,
-                vectorLabelApiKey = pinnedOverride ?: tomTomKey
+                vectorLabelApiKey = pinnedOverride
             )
         }
     }
@@ -221,7 +228,7 @@ object MapThemeResolver {
                 val activeKey = if (pinnedKey != null) {
                     pinnedKey
                 } else {
-                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TILES)) return ""
                     MapsConfig.tomTomApiKey() ?: return ""
                 }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)
@@ -252,7 +259,7 @@ object MapThemeResolver {
                 val activeKey = if (pinnedKey != null) {
                     pinnedKey
                 } else {
-                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TILES)) return ""
                     MapsConfig.tomTomApiKey() ?: return ""
                 }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)
@@ -286,7 +293,7 @@ object MapThemeResolver {
                 val activeKey = if (pinnedKey != null) {
                     pinnedKey
                 } else {
-                    if (MapsConfig.isInUnauthorizedCooldown()) return ""
+                    if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.TILES)) return ""
                     MapsConfig.tomTomApiKey() ?: return ""
                 }
                 val zoom = MapTileIndex.getZoom(pMapTileIndex)
@@ -299,12 +306,17 @@ object MapThemeResolver {
 
     /**
      * Clean OpenStreetMap standard raster fallback used on zero-key builds when no cached TomTom
-     * tiles are present on disk yet. Uses its own distinct source name so TomTom cache entries are
-     * never touched or overwritten.
+     * tiles are present on disk yet. Namespaced by `(providerId, style, dayNightOrSatelliteMode)`
+     * so TomTom cache entries and day/night OSM variants never collide or get overwritten.
      */
-    fun osmFallbackTileSource(): OnlineTileSourceBase {
+    fun osmFallbackTileSource(isDark: Boolean = false): OnlineTileSourceBase {
+        val sourceName = MapTileCachePolicy.buildNamespacedSourceName(
+            providerId = "osm",
+            style = "standard",
+            dayNightOrSatelliteMode = if (isDark) "night" else "day"
+        )
         return object : OnlineTileSourceBase(
-            "OsmStandardFallback",
+            sourceName,
             1,
             19,
             256,
@@ -323,12 +335,17 @@ object MapThemeResolver {
 
     /**
      * Keyless Esri World Imagery raster fallback for uncached Satellite/Hybrid tiles when TomTom
-     * returns HTTP 401/403 or is in unauthorized cooldown. Uses its own distinct source name so
-     * existing cached TomTom satellite tiles remain untouched.
+     * returns HTTP 401/403 or is in unauthorized cooldown. Namespaced by `(providerId, style, mode)`
+     * so existing cached TomTom satellite tiles remain untouched.
      */
     fun esriWorldImageryFallbackTileSource(): OnlineTileSourceBase {
+        val sourceName = MapTileCachePolicy.buildNamespacedSourceName(
+            providerId = "esri",
+            style = "world_imagery",
+            dayNightOrSatelliteMode = "satellite"
+        )
         return object : OnlineTileSourceBase(
-            "EsriWorldImageryFallback",
+            sourceName,
             1,
             19,
             256,
@@ -347,8 +364,9 @@ object MapThemeResolver {
 
     /**
      * Maps a primary TomTom tile source name to its keyless cache-miss fallback tile source:
-     * - Satellite (`TomTomSatelliteMain`) -> Esri World Imagery (`EsriWorldImageryFallback`)
-     * - Day / Night (`TomTomBasicMain`, `TomTomBasicNight`) -> Standard OSM (`OsmStandardFallback`)
+     * - Satellite (`TomTomSatelliteMain`) -> Esri World Imagery (`esri_world_imagery_satellite`)
+     * - Night (`TomTomBasicNight`) -> Standard OSM (`osm_standard_night`)
+     * - Day (`TomTomBasicMain`) -> Standard OSM (`osm_standard_day`)
      * - Hybrid label overlays or non-TomTom sources -> `null` (never paint opaque OSM over satellite).
      */
     fun resolveKeylessFallbackTileSource(primarySourceName: String?): OnlineTileSourceBase? {
@@ -358,9 +376,10 @@ object MapThemeResolver {
             name.equals("TomTomSatelliteMain", ignoreCase = true) ||
                 (name.startsWith("TomTom", ignoreCase = true) && name.contains("Satellite", ignoreCase = true)) ->
                 esriWorldImageryFallbackTileSource()
-            name.equals("TomTomBasicMain", ignoreCase = true) ||
-                name.equals("TomTomBasicNight", ignoreCase = true) ->
-                osmFallbackTileSource()
+            name.equals("TomTomBasicNight", ignoreCase = true) ->
+                osmFallbackTileSource(isDark = true)
+            name.equals("TomTomBasicMain", ignoreCase = true) ->
+                osmFallbackTileSource(isDark = false)
             else -> null
         }
     }

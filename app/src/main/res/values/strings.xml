@@ -549,4 +549,18 @@
     <string name="x_band_threshold_readout_range">Alert ≥ %1$d/8 bars (Mutes 1–%2$d)</string>
     <string name="x_band_threshold_readout_single">Alert ≥ %1$d/8 bars (Mutes 1)</string>
     <string name="x_band_threshold_caption">Suppresses weak X-band alerts, audio, session counts, and GPX logs below this bar level. Never affects Ka, Laser, or MRCD.</string>
+    <string name="about_help_byok_title">Zero-Key Mode &amp; Optional BYOK API Keys</string>
+    <string name="about_help_byok_badge">ZERO-KEY / BYOK</string>
+    <string name="about_help_byok_summary">RadarHUD works out of the box with zero API keys using OpenStreetMap tiles, Nominatim search, OSRM routing, Open-Meteo weather, and Overpass camera/road-control data. You can optionally enter free personal TomTom or Google Gemini API keys in Settings for Satellite/Hybrid tiles, live traffic incidents, and AI Copilot route briefings.</string>
+    <string name="about_help_byok_b1">Open Settings → Optional API Keys (BYOK) while parked to paste a free TomTom Developer key or Google AI Studio Gemini key, or tap the one-tap registration links to create a free key.</string>
+    <string name="about_help_byok_b2">Keys are encrypted on-device using Android Keystore EncryptedSharedPreferences (ApiKeyVault) and are automatically redacted from exported logs and clipboard snapshots.</string>
+    <string name="about_help_byok_b3">If a TomTom endpoint reaches its daily free quota, RadarHUD automatically cools down that endpoint until midnight UTC and falls back to OSM/OSRM without interrupting navigation.</string>
+    <string name="about_help_map_road_controls_title">Map Views, Road Controls &amp; Camera DB Import</string>
+    <string name="about_help_map_road_controls_badge">MAP &amp; CAMERAS</string>
+    <string name="about_help_map_road_controls_summary">Customize your map style (Street, Satellite, or Hybrid), enable opt-in 0.5-mile traffic-light and stop-sign pins with passive stop-learning, or import offline speed and red-light camera databases.</string>
+    <string name="about_help_map_road_controls_b1">Use the Map View selector in Settings or on the Phone Map to switch between Street (free OSM or TomTom), Satellite (TomTom BYOK), and Hybrid views.</string>
+    <string name="about_help_map_road_controls_b2">Enable Traffic Light &amp; Stop Sign Pins in Settings to display upcoming road controls within 0.5 miles along your route, and optionally enable Passive Road-Control Learning to confirm stops after 3 consistent passes.</string>
+    <string name="about_help_map_road_controls_b3">Import custom .csv, .geojson, .json, or .gpx speed and red-light camera files in Settings → Traffic Camera Database, or tap Refresh Regional OSM Cameras (25 km) for offline caching.</string>
+    <string name="about_community_support_title">Open-Source Project &amp; Community Feedback</string>
+    <string name="about_community_support_body">RadarHUD is free, open-source software (GPL-3.0) with zero ads, zero subscriptions, and zero telemetry servers. If you enjoy using the cockpit, voluntary bug reports, custom theme packs, and community feedback are always appreciated.</string>
 </resources>

@@ -652,8 +652,8 @@ fun DiagnosticsContent(
             }
         }
 
-        // CH 19 Status Banner (Visible when Bandit Mode is ON)
-        if (banditPreferences.banditModeEnabled) {
+        // CH 19 Status Banner (Visible when Bandit Mode is ON in enthusiast builds)
+        if (!com.example.BuildConfig.IS_PLAY_STORE && banditPreferences.banditModeEnabled) {
             item(key = "diag_ch19_status_banner") {
                 DiagnosticsCh19StatusBanner(
                     quipIndex = ch19QuipIndex,
@@ -734,26 +734,28 @@ fun DiagnosticsContent(
             }
         }
 
-        // Channel 19 / Bandit Mode Control Card (just below "Diagnostics Menu Active")
-        item(key = "diag_bandit_mode_card") {
-            DiagnosticsChannel19BanditCard(
-                banditPreferences = banditPreferences,
-                onToggleBanditMode = onToggleBanditMode,
-                onToggleBanditCarAvatar = onToggleBanditCarAvatar,
-                onToggleBanditAlertFlashes = onToggleBanditAlertFlashes,
-                onToggleBanditVoicePrompts = onToggleBanditVoicePrompts,
-                onToggleBanditRogerBeep = onToggleBanditRogerBeep,
-                onTestCbAudio = onTestCbAudio,
-                isTestCbAudioEnabled = isTestCbAudioEnabled
-            )
-        }
+        if (!com.example.BuildConfig.IS_PLAY_STORE) {
+            // Channel 19 / Bandit Mode Control Card (just below "Diagnostics Menu Active")
+            item(key = "diag_bandit_mode_card") {
+                DiagnosticsChannel19BanditCard(
+                    banditPreferences = banditPreferences,
+                    onToggleBanditMode = onToggleBanditMode,
+                    onToggleBanditCarAvatar = onToggleBanditCarAvatar,
+                    onToggleBanditAlertFlashes = onToggleBanditAlertFlashes,
+                    onToggleBanditVoicePrompts = onToggleBanditVoicePrompts,
+                    onToggleBanditRogerBeep = onToggleBanditRogerBeep,
+                    onTestCbAudio = onTestCbAudio,
+                    isTestCbAudioEnabled = isTestCbAudioEnabled
+                )
+            }
 
-        // Play-Compliant AA Layout (Preview) Toggle Card
-        item(key = "diag_play_compliant_aa_card") {
-            DiagnosticsPlayCompliantAaLayoutCard(
-                playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
-                onTogglePlayCompliantAaLayout = onTogglePlayCompliantAaLayout
-            )
+            // Play-Compliant AA Layout (Preview) Toggle Card
+            item(key = "diag_play_compliant_aa_card") {
+                DiagnosticsPlayCompliantAaLayoutCard(
+                    playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
+                    onTogglePlayCompliantAaLayout = onTogglePlayCompliantAaLayout
+                )
+            }
         }
 
         // Copy Full System Snapshot + Manual Refresh Action Row
@@ -775,24 +777,26 @@ fun DiagnosticsContent(
                     fullSnapshotCopiedNotice = false
                     onRefreshSnapshot()
                 },
-                banditModeEnabled = banditPreferences.banditModeEnabled
+                banditModeEnabled = !com.example.BuildConfig.IS_PLAY_STORE && banditPreferences.banditModeEnabled
             )
         }
 
-        // Phase 7.9 Step 7.9.0: SYNC 4A Self-Mode Drive Replay Card
-        item(key = "diag_self_mode_replay_card") {
-            DiagnosticsSelfModeReplayCard(
-                replayState = replayState,
-                onStartReplay = onStartReplay,
-                onStopReplay = onStopReplay,
-                onToggleFreeDrive = onToggleFreeDriveReplay,
-                onTriggerRapidTurns = onTriggerRapidTurnsReplay,
-                onTriggerBriefReroute = onTriggerBriefRerouteReplay,
-                onTriggerGpsDropout = onTriggerGpsDropoutReplay,
-                onSelectBogeyPreset = onSelectBogeyPresetReplay,
-                onToggleOpenHeadunitLoop = onToggleOpenHeadunitLoop,
-                onSelectDetectorProfile = onSelectLoopDetectorProfile
-            )
+        // Phase 7.9 Step 7.9.0: SYNC 4A Self-Mode Drive Replay Card (enthusiast builds only)
+        if (!com.example.BuildConfig.IS_PLAY_STORE) {
+            item(key = "diag_self_mode_replay_card") {
+                DiagnosticsSelfModeReplayCard(
+                    replayState = replayState,
+                    onStartReplay = onStartReplay,
+                    onStopReplay = onStopReplay,
+                    onToggleFreeDrive = onToggleFreeDriveReplay,
+                    onTriggerRapidTurns = onTriggerRapidTurnsReplay,
+                    onTriggerBriefReroute = onTriggerBriefRerouteReplay,
+                    onTriggerGpsDropout = onTriggerGpsDropoutReplay,
+                    onSelectBogeyPreset = onSelectBogeyPresetReplay,
+                    onToggleOpenHeadunitLoop = onToggleOpenHeadunitLoop,
+                    onSelectDetectorProfile = onSelectLoopDetectorProfile
+                )
+            }
         }
 
         // Phase 7.9 Step 7.9.0: Live Cluster TBT Packet Mirror Card
@@ -853,15 +857,17 @@ fun DiagnosticsContent(
             )
         }
 
-        // Hidden Diagnostics AI Runtime Models Picker Card
-        item(key = "diag_ai_runtime_models_card") {
-            DiagnosticsAiRuntimeModelsCard(
-                aiCopilotModelId = aiCopilotModelId,
-                aiTaggingModelId = aiTaggingModelId,
-                onSelectCopilotModel = onSelectAiCopilotModel,
-                onSelectTaggingModel = onSelectAiTaggingModel,
-                onResetToDefaults = onResetAiModels
-            )
+        // Hidden Diagnostics AI Runtime Models Picker Card (enthusiast override only)
+        if (!com.example.BuildConfig.IS_PLAY_STORE) {
+            item(key = "diag_ai_runtime_models_card") {
+                DiagnosticsAiRuntimeModelsCard(
+                    aiCopilotModelId = aiCopilotModelId,
+                    aiTaggingModelId = aiTaggingModelId,
+                    onSelectCopilotModel = onSelectAiCopilotModel,
+                    onSelectTaggingModel = onSelectAiTaggingModel,
+                    onResetToDefaults = onResetAiModels
+                )
+            }
         }
 
         // BLE GATT Link & TX Command Probe Card
@@ -909,7 +915,11 @@ fun DiagnosticsContent(
                                     is UnidenConnectionState.PairingRequired -> unidenState.message
                                     is UnidenConnectionState.Error -> unidenState.message
                                     UnidenConnectionState.Disconnected ->
-                                        "Disconnected • Connect detector or tap a TX probe"
+                                        if (com.example.BuildConfig.IS_PLAY_STORE) {
+                                            "Disconnected • Connect detector to inspect telemetry"
+                                        } else {
+                                            "Disconnected • Connect detector or tap a TX probe"
+                                        }
                                 }
                                 Text(
                                     text = statusText,
@@ -941,56 +951,58 @@ fun DiagnosticsContent(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = onSendMuteTx,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("diagnostics_tx_mute_button")
-                        ) {
-                            Icon(
-                                imageVector = if (r8Muted) {
-                                    Icons.AutoMirrored.Filled.VolumeOff
-                                } else {
-                                    Icons.AutoMirrored.Filled.VolumeUp
-                                },
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (r8Muted) "Unmute" else "Mute",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                        if (supportsUserMark) {
+                        if (!com.example.BuildConfig.IS_PLAY_STORE) {
                             OutlinedButton(
-                                onClick = onSendMarkTx,
+                                onClick = onSendMuteTx,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
-                                    .testTag("diagnostics_tx_mark_button")
+                                    .testTag("diagnostics_tx_mute_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.BookmarkAdd,
+                                    imageVector = if (r8Muted) {
+                                        Icons.AutoMirrored.Filled.VolumeOff
+                                    } else {
+                                        Icons.AutoMirrored.Filled.VolumeUp
+                                    },
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Mark",
+                                    text = if (r8Muted) "Unmute" else "Mute",
                                     maxLines = 1,
                                     softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.labelMedium
                                 )
+                            }
+                            if (supportsUserMark) {
+                                OutlinedButton(
+                                    onClick = onSendMarkTx,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("diagnostics_tx_mark_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.BookmarkAdd,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Mark",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             }
                         }
                         FilledTonalButton(

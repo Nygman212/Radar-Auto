@@ -412,7 +412,11 @@ fun BleRawPacketConsoleCard(
                             )
                             Text(
                                 text = if (entries.isEmpty()) {
-                                    "Waiting for raw radar BLE packets...\nConnect detector or tap Mute / User Mark to inspect byte frames."
+                                    if (com.example.BuildConfig.IS_PLAY_STORE) {
+                                        "Waiting for raw radar BLE packets...\nConnect detector to inspect byte frames."
+                                    } else {
+                                        "Waiting for raw radar BLE packets...\nConnect detector or tap Mute / User Mark to inspect byte frames."
+                                    }
                                 } else {
                                     "No packets match ${selectedFilter.label}."
                                 },

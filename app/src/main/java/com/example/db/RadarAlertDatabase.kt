@@ -15,9 +15,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RouteBreadcrumbEntity::class,
         TrafficCameraEntity::class,
         GpsLossMuteZoneEntity::class,
-        PerformanceRunEntity::class
+        PerformanceRunEntity::class,
+        LearnedRoadControlEntity::class,
+        ImportedTrafficCameraEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class RadarAlertDatabase : RoomDatabase() {
@@ -28,6 +30,8 @@ abstract class RadarAlertDatabase : RoomDatabase() {
     abstract fun trafficCameraDao(): TrafficCameraDao
     abstract fun gpsLossMuteZoneDao(): GpsLossMuteZoneDao
     abstract fun performanceRunDao(): PerformanceRunDao
+    abstract fun learnedRoadControlDao(): LearnedRoadControlDao
+    abstract fun importedTrafficCameraDao(): ImportedTrafficCameraDao
 
     companion object {
         private const val DATABASE_NAME = "radarhud_alerts_v1.db"
@@ -165,6 +169,66 @@ abstract class RadarAlertDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `learned_road_controls` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`controlType` TEXT NOT NULL, " +
+                        "`latitude` REAL NOT NULL, " +
+                        "`longitude` REAL NOT NULL, " +
+                        "`headingDeg` REAL, " +
+                        "`roadName` TEXT, " +
+                        "`stopCount` INTEGER NOT NULL, " +
+                        "`passThroughCount` INTEGER NOT NULL, " +
+                        "`avgStopDurationMs` INTEGER NOT NULL, " +
+                        "`distinctTripIdsCsv` TEXT NOT NULL, " +
+                        "`status` TEXT NOT NULL, " +
+                        "`createdAtMs` INTEGER NOT NULL, " +
+                        "`lastSeenAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_learned_road_controls_status` " +
+                        "ON `learned_road_controls` (`status`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_learned_road_controls_controlType_status` " +
+                        "ON `learned_road_controls` (`controlType`, `status`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_learned_road_controls_latitude_longitude` " +
+                        "ON `learned_road_controls` (`latitude`, `longitude`)"
+                )
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `imported_traffic_cameras` (" +
+                        "`id` TEXT NOT NULL, " +
+                        "`cameraType` TEXT NOT NULL, " +
+                        "`latitude` REAL NOT NULL, " +
+                        "`longitude` REAL NOT NULL, " +
+                        "`headingDeg` REAL, " +
+                        "`speedLimitMph` INTEGER, " +
+                        "`roadName` TEXT, " +
+                        "`sourceLabel` TEXT NOT NULL, " +
+                        "`importedAtMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_imported_traffic_cameras_cameraType` " +
+                        "ON `imported_traffic_cameras` (`cameraType`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_imported_traffic_cameras_latitude_longitude` " +
+                        "ON `imported_traffic_cameras` (`latitude`, `longitude`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_imported_traffic_cameras_importedAtMs` " +
+                        "ON `imported_traffic_cameras` (`importedAtMs`)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: RadarAlertDatabase? = null
 
@@ -175,8 +239,7 @@ abstract class RadarAlertDatabase : RoomDatabase() {
                     RadarAlertDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }
