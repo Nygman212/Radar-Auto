@@ -3068,19 +3068,8 @@ internal object VehicleAvatarSilhouetteRenderer {
         stage: ReactiveAlertHaloStage,
         alertFlashesAllowed: Boolean = true
     ) {
-        if (stage == ReactiveAlertHaloStage.NONE) return
-        if (!alertFlashesAllowed &&
-            (stage == ReactiveAlertHaloStage.ALERT_PULSE_A || stage == ReactiveAlertHaloStage.ALERT_PULSE_B)
-        ) {
-            return
-        }
+        if (!alertFlashesAllowed || stage == ReactiveAlertHaloStage.NONE) return
         when (stage) {
-            ReactiveAlertHaloStage.NIGHT_AMBIENT -> {
-                reactiveHaloOuterPaint.color = Color.argb(115, 56, 189, 248)
-                reactiveHaloOuterPaint.strokeWidth = (size * 0.132f).coerceAtLeast(6.5f)
-                reactiveHaloCorePaint.color = Color.argb(178, 186, 230, 253)
-                reactiveHaloCorePaint.strokeWidth = (size * 0.076f).coerceAtLeast(3.8f)
-            }
             ReactiveAlertHaloStage.ALERT_PULSE_A -> {
                 reactiveHaloOuterPaint.color = Color.argb(182, 239, 68, 68)
                 reactiveHaloOuterPaint.strokeWidth = (size * 0.148f).coerceAtLeast(7.4f)

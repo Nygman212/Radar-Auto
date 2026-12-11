@@ -12,8 +12,10 @@ import com.example.overlays.MachEHeadlightController
 import com.example.service.AddressDisplayFormatter
 import com.example.state.MysteryAnimationFrame
 import com.example.state.RadarAppState
+import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.ThreatSummaryStatus
 import com.example.state.UnidenConnectionState
+import com.example.state.VehicleAvatarModel
 import com.example.voice.VoiceListeningState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -302,14 +304,19 @@ internal class RadarNavStateObserver(
                 }
             }
         }
-        // Lightweight Mystery (?), Bandit, Custom Theme, and Pit Wall Rain Light ticker running ONLY when
-        // live frame animation, wet-track rain light, or bogey-reactive alert flashing is required.
+        // Lightweight Mystery (?), Bandit, Reactive Halo, Custom Theme, and Pit Wall Rain Light ticker running ONLY
+        // when live frame animation, wet-track rain light, or active radar/police alert pulsing is required.
         screen.screenScope.launch {
+            var wasAlertTickActive = false
             while (isActive) {
                 val loc = RadarAppState.currentLocation.value
                 val appearance = RadarAppState.settings.value.toVehicleAvatarAppearance()
                 val alertFlashesAllowed = appearance.isAlertFlashesAllowed
                 val hasLiveAlert = screen.surfaceController.resolveLiveMysteryAlertActive()
+                val effectiveAlertPulseAllowed = alertFlashesAllowed && hasLiveAlert
+                val banditOverrideActive =
+                    RadarAppState.banditModeEnabled.value && RadarAppState.banditCarAvatarEnabled.value
+                val liveSpeedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(loc)
                 val runtimeTheme = com.example.theme.RuntimeThemeResolver.current()
                 val needsThemeFlash = com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
                     runtimeTheme = runtimeTheme,
@@ -336,18 +343,28 @@ internal class RadarNavStateObserver(
                     banditAlertFlashesEnabled = RadarAppState.banditAlertFlashesEnabled.value,
                     hasLiveBogeyOrPoliceAlert = hasLiveAlert,
                     alertFlashesAllowed = alertFlashesAllowed
-                ) || MysteryAnimationFrame.needsAnimationTicker(
+                ) || (
+                    appearance.model == VehicleAvatarModel.MYSTERY &&
+                        !banditOverrideActive &&
+                        MysteryAnimationFrame.needsAnimationTicker(
+                            appearance = appearance,
+                            speedMph = liveSpeedMph,
+                            hasLiveBogeyOrPoliceAlert = effectiveAlertPulseAllowed,
+                            headlightsOn = screen.surfaceController.resolveVehicleHeadlightsOn(loc),
+                            isPreviewCard = false
+                        )
+                    ) || ReactiveAvatarEffectsState.needsAnimationTicker(
                     appearance = appearance,
-                    speedMph = screen.surfaceController.resolveLiveVehicleSpeedMph(loc),
-                    hasLiveBogeyOrPoliceAlert = hasLiveAlert,
-                    headlightsOn = screen.surfaceController.resolveVehicleHeadlightsOn(loc),
-                    isPreviewCard = false
+                    speedMph = liveSpeedMph,
+                    hasLiveBogeyOrPoliceAlert = effectiveAlertPulseAllowed,
+                    banditOverrideActive = banditOverrideActive
                 )
                 val needsTick = screen.isScreenStarted &&
                     screen.osmMapView != null &&
                     screen.vehicleMarker != null &&
                     (needsCoreTick || needsThemeFlash || needsPitWallRainLight)
                 if (needsTick) {
+                    wasAlertTickActive = true
                     val intervalMs = when {
                         needsCoreTick -> MysteryAnimationFrame.TICK_INTERVAL_MS
                         needsPitWallRainLight -> com.example.overlays.PitWallVehicleAvatarRenderer.rainLightTickerIntervalMs(
@@ -363,7 +380,8 @@ internal class RadarNavStateObserver(
                     }
                     screen.surfaceController.refreshVehicleMarkerHeadlights(location = RadarAppState.currentLocation.value)
                 } else {
-                    if (screen.mysteryAnimationPhaseTick != 0) {
+                    if (wasAlertTickActive || screen.mysteryAnimationPhaseTick != 0) {
+                        wasAlertTickActive = false
                         screen.mysteryAnimationPhaseTick = 0
                         screen.surfaceController.refreshVehicleMarkerHeadlights(location = loc)
                     }

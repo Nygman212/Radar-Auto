@@ -1990,7 +1990,7 @@ internal fun VehicleReactiveEffectsSection(
             )
         }
 
-        // 2. Alert Perimeter Halo (OFF | ALERT_PULSE | NIGHT_GLOW_AND_ALERT, default OFF)
+        // 2. Alert Perimeter Halo (OFF | ALERT_PULSE, default OFF; zero idle night glow)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2041,7 +2041,7 @@ internal fun VehicleReactiveEffectsSection(
                 }
             }
             Text(
-                text = "Opt-in red/amber pulsing perimeter halo during active radar/laser bogeys or WzSabre alerts. Setting this to Off also suppresses vehicle alert flashes across all active themes.",
+                text = "Pulse a perimeter halo around the car during active radar or police alerts only (no idle night glow; applies across all themes).",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary
             )

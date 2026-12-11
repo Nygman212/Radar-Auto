@@ -129,10 +129,9 @@ object MachEVehicleDrawable {
         ) {
             ReactiveAvatarEffectsState.INACTIVE
         } else if (!alertFlashesAllowed &&
-            (reactiveEffects.alertHaloStage == com.example.state.ReactiveAlertHaloStage.ALERT_PULSE_A ||
-                reactiveEffects.alertHaloStage == com.example.state.ReactiveAlertHaloStage.ALERT_PULSE_B)
+            reactiveEffects.alertHaloStage != ReactiveAlertHaloStage.NONE
         ) {
-            reactiveEffects.copy(alertHaloStage = com.example.state.ReactiveAlertHaloStage.NONE)
+            reactiveEffects.copy(alertHaloStage = ReactiveAlertHaloStage.NONE)
         } else {
             reactiveEffects
         }
@@ -486,11 +485,11 @@ object MachEVehicleDrawable {
             VehicleAvatarModel.BRONCO -> buildBroncoBodyPath(w, h)
         }
 
-        // 3. Outer aura / halo (dimmed slate-amber aura while dead reckoning is active)
-        val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            shader = if (isDeadReckoning) {
-                RadialGradient(
+        // 3. Dead-reckoning indicator aura only (zero idle ambient glow/shimmer during normal day or night cruising)
+        if (isDeadReckoning) {
+            val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                shader = RadialGradient(
                     cx, h * 0.54f, w * 0.45f,
                     intArrayOf(
                         Color.argb(62, 148, 163, 184),
@@ -500,31 +499,24 @@ object MachEVehicleDrawable {
                     floatArrayOf(0.45f, 0.78f, 1f),
                     Shader.TileMode.CLAMP
                 )
-            } else {
-                RadialGradient(
-                    cx, h * 0.54f, w * 0.46f,
-                    intArrayOf(
-                        Color.argb(110, 148, 226, 255),
-                        Color.argb(55, 190, 238, 255),
-                        Color.argb(0, 190, 238, 255)
-                    ),
-                    floatArrayOf(0.45f, 0.78f, 1f),
-                    Shader.TileMode.CLAMP
-                )
             }
+            canvas.drawOval(
+                RectF(w * 0.14f, h * 0.12f, w * 0.86f, h * 0.96f),
+                auraPaint
+            )
         }
-        canvas.drawOval(
-            RectF(w * 0.14f, h * 0.12f, w * 0.86f, h * 0.96f),
-            auraPaint
-        )
 
-        // Step 9.6.5: Reactive Alert Perimeter Halo (contoured around bodyPath before dark shadow & rim halo)
-        if (!compactMode && reactiveEffects.alertHaloStage != ReactiveAlertHaloStage.NONE) {
+        // Step 9.6.5 / 11.5b: Reactive Alert Perimeter Halo (strictly gated on active alerts + isAlertFlashesAllowed)
+        if (!compactMode &&
+            appearance.isAlertFlashesAllowed &&
+            reactiveEffects.alertHaloStage != ReactiveAlertHaloStage.NONE
+        ) {
             VehicleAvatarSilhouetteRenderer.drawReactiveAlertPerimeterHalo(
                 canvas = canvas,
                 bodyPath = bodyPath,
                 size = size,
-                stage = reactiveEffects.alertHaloStage
+                stage = reactiveEffects.alertHaloStage,
+                alertFlashesAllowed = appearance.isAlertFlashesAllowed
             )
         }
 

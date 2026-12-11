@@ -45,12 +45,12 @@ object UnidenPacketParser {
     const val R8W_RAW_STATUS_DUMP_FRAME_BYTES: Int = 79
 
     /**
-     * Gates speculative ASCII (`CITY\r\n`, `HWY\r\n`, `MUTE\r\n`, `UNMUTE\r\n`, `MARK\r\n`) and
-     * legacy `AA 55` TX writes on native Uniden R8w command characteristic `2C86686A` until
-     * verified R/TACH HCI command payloads are confirmed, preventing continuous `RDrespNAK`
-     * replies on `5987B4EF` without affecting Uniden RX telemetry or `V1Gen2Adapter` TX.
+     * Keeps legacy `2C86686A` fallback TX payloads (`MUTE\r\n`, `UNMUTE\r\n`, `MARK\r\n`,
+     * `HWY/AUTO/CITY\r\n`, and `AA 55` binary frames) active for native Uniden R8w sessions
+     * (staggered by `120ms` in [UnidenR8BleManager]) until verified R/TACH `RDrespACK` binary
+     * opcodes are captured and swapped in.
      */
-    const val UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED: Boolean = false
+    const val UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED: Boolean = true
 
     fun isR8wNativeProfile(profileLabel: String): Boolean {
         val lower = profileLabel.lowercase(Locale.US)
@@ -536,7 +536,7 @@ object UnidenPacketParser {
             val firstInt = tokens.firstOrNull()?.toIntOrNull()
             val hasKnownPrefix = tokens.firstOrNull()?.uppercase(Locale.US) in setOf("GPS", "STS", "STATUS", "POI", "SPD")
             val hasBand = tokens.any { parseAsciiBandToken(it) != null }
-            return firstInt == 0 || firstInt == 1 || hasKnownPrefix || hasBand
+            return (firstInt != null && firstInt in 0..4) || hasKnownPrefix || hasBand
         }
 
         return parseSpeedAndLimitTelemetry(raw) != null
@@ -776,10 +776,13 @@ object UnidenPacketParser {
         }
 
         val nonEmptyTokenCount = tokens.count { it.isNotEmpty() }
-        val isStandardR8wLayout = bandIdx == 2 && (activeToken == 1)
+        val isStandardR8wLayout = bandIdx == 2 && (activeToken != null && activeToken in 1..4)
+        val hasValidField6Freq = tokens.size >= 6 &&
+            parseFrequencyGhzToken(tokens[5], parsedBand) != null
         val minRequiredNonEmpty = when {
             !isStandardR8wLayout -> 3
             parsedBand == RadarBand.LASER -> 4
+            hasValidField6Freq -> 5
             else -> 6
         }
         if (nonEmptyTokenCount < minRequiredNonEmpty) {

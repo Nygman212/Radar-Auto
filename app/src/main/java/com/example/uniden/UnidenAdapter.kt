@@ -403,7 +403,12 @@ class UnidenAdapter(
                 recordDetectorGpsTelemetry(speedTelemetry)
                 val isAlertCsv = UnidenPacketParser.looksLikeAsciiCsvFrame(bytes) &&
                     String(bytes, Charsets.US_ASCII).trim().let { txt ->
-                        txt.startsWith("0,") || txt.startsWith("1,")
+                        txt.contains('&') ||
+                            txt.startsWith("0,") ||
+                            txt.startsWith("1,") ||
+                            txt.startsWith("2,") ||
+                            txt.startsWith("3,") ||
+                            txt.startsWith("4,")
                     }
                 val hasBinaryHeader = bytes.size >= 2 &&
                     bytes[0] == 0xAA.toByte() &&

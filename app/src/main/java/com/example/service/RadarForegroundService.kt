@@ -810,7 +810,7 @@ class RadarForegroundService : Service() {
                     ) {
                         bleManager.startSessionDiscoveryScan(
                             preferredAddress = RadarAppState.settings.value.preferredR8Address,
-                            resetSessionConnectedFlag = true
+                            resetSessionConnectedFlag = !bleManager.wasDetectorConnectedThisSession()
                         )
                     }
                 } else if (!active && previouslyActive) {
@@ -849,7 +849,7 @@ class RadarForegroundService : Service() {
         ) {
             bleManager.startSessionDiscoveryScan(
                 preferredAddress = RadarAppState.settings.value.preferredR8Address,
-                resetSessionConnectedFlag = true
+                resetSessionConnectedFlag = !bleManager.wasDetectorConnectedThisSession()
             )
         }
 
@@ -1294,6 +1294,10 @@ class RadarForegroundService : Service() {
                     }
                     if (RadarAppState.instantMuteUntilMs.value == deadlineMs) {
                         RadarAppState.cancelInstantMute()
+                        unidenCoordinator.handleTimedMuteExpired(
+                            cachedAutoMuteZones = cachedAutoMuteZones,
+                            cachedLockoutRules = cachedLockoutRules
+                        )
                     }
                 }
             }
@@ -1462,7 +1466,8 @@ class RadarForegroundService : Service() {
             altitudeMeters = mslAltitudeMeters ?: Double.NaN,
             hasAccuracy = enrichedLocation.hasAccuracy(),
             accuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else Float.MAX_VALUE,
-            nowMs = nowMs
+            nowMs = nowMs,
+            speedMph = speedMph
         )
         val fusedMslMeters = gaugeSnapshot.takeIf { it.isAltitudeLocked }?.currentAltitudeMeters
         val (resolvedAltFeet, nextAltLock) = if (fusedMslMeters != null && fusedMslMeters.isFinite()) {

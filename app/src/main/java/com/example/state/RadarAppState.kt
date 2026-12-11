@@ -1471,7 +1471,12 @@ object RadarAppState {
         _instantMuteUntilMsLiveData.setOrPost(deadline)
         dispatch(RadarCommand.SilenceAudio)
         val connState = _unidenConnectionState.value
-        if (connState is UnidenConnectionState.Connected && !connState.isMuted && !_r8Muted.value) {
+        val caps = _activeDetectorCapabilities.value
+        val activeUnmutedAlert = _activeRadarAlert.value?.let { !it.isGhostTail && !it.isMuted } == true
+        if (connState is UnidenConnectionState.Connected &&
+            caps.supportsRemoteMute &&
+            (activeUnmutedAlert || (!connState.isMuted && !_r8Muted.value))
+        ) {
             dispatch(RadarCommand.MuteR8(targetMuted = true))
         }
         appendLog("MUTE", "Instant Mute engaged for ${safeDuration / 1000L}s (max 30s)")
@@ -1482,7 +1487,7 @@ object RadarAppState {
      * Quick hands-free bogey/alert mute hook (Voice / App Shortcut / Volume-key quick mute).
      * Immediately engages the 30s timed mute deadline (causing TopRightAlertHudView to render
      * "MUTED 30s"), silences active app alert audio, and dispatches BLE [DetectorCommand.Mute]
-     * only when a detector supporting remote mute is connected with an active unmuted alert.
+     * whenever a detector supporting remote mute is connected with an active alert/bogey.
      */
     fun activateQuickBogeyMute(
         durationMs: Long = MAX_MUTE_DURATION_MS,
@@ -1497,10 +1502,12 @@ object RadarAppState {
         val connState = _unidenConnectionState.value
         val caps = _activeDetectorCapabilities.value
         val activeAlert = _activeRadarAlert.value
-        val hasActiveSignal = activeAlert != null || _activeTrackedBogeys.value.isNotEmpty()
-        val alreadyHardwareMuted = (connState is UnidenConnectionState.Connected && connState.isMuted) ||
-            _r8Muted.value ||
-            activeAlert?.isMuted == true
+        val hasActiveSignal = activeAlert != null ||
+            _activeTrackedBogeys.value.isNotEmpty() ||
+            _activeNormalizedBogeys.value.isNotEmpty()
+        val activeUnmutedAlert = activeAlert?.let { !it.isGhostTail && !it.isMuted } == true
+        val alreadyHardwareMuted = !activeUnmutedAlert &&
+            ((connState is UnidenConnectionState.Connected && connState.isMuted) || _r8Muted.value)
         if (connState is UnidenConnectionState.Connected &&
             caps.supportsRemoteMute &&
             hasActiveSignal &&
@@ -1751,15 +1758,46 @@ object RadarAppState {
     }
 
     fun enforceMuteExpirations(nowMs: Long = System.currentTimeMillis()) {
-        isInstantMuteActive(nowMs)
+        val instantDeadline = _instantMuteUntilMs.value
+        val instantExpired = instantDeadline != null && nowMs >= instantDeadline &&
+            _instantMuteUntilMs.compareAndSet(instantDeadline, null)
+        if (instantExpired) {
+            _instantMuteUntilMsLiveData.setOrPost(null)
+            appendLog("MUTE", "Instant Mute ended — radar audio restored")
+        }
         isAutoMuteHoldActive(nowMs)
         val manualDeadline = _manualMuteUntilMs.value
+        var manualExpired = false
         if (manualDeadline != null && nowMs >= manualDeadline) {
             expireManualMute(nowMs)
+            manualExpired = true
         }
+        val activeAlert = _activeRadarAlert.value
         val activeMap = _mutedAlertDeadlines.value
+        var activeTapExpired = false
         if (activeMap.values.any { it <= nowMs }) {
+            if (activeAlert != null) {
+                val tapDeadline = activeMap[activeAlert.id]
+                if (tapDeadline != null && tapDeadline <= nowMs) {
+                    activeTapExpired = true
+                }
+            }
             _mutedAlertDeadlines.update { current -> current.filterValues { it > nowMs } }
+        }
+        if ((instantExpired || manualExpired || activeTapExpired) &&
+            activeAlert != null &&
+            !activeAlert.isGhostTail &&
+            !isInstantMuteActive(nowMs) &&
+            !isManualMuteActive(nowMs) &&
+            !isAlertMuted(activeAlert.id, nowMs)
+        ) {
+            clearManualAlertSuppressionReason()
+            val conn = _unidenConnectionState.value
+            val caps = _activeDetectorCapabilities.value
+            if (conn is UnidenConnectionState.Connected && caps.supportsRemoteMute) {
+                RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
+                dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.Unmute))
+            }
         }
     }
 

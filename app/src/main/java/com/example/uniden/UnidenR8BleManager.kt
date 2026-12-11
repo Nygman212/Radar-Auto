@@ -98,7 +98,8 @@ class UnidenR8BleManager(
     private val onAlertReceived: (UnidenAlert?) -> Unit,
     private val onMuteStateUpdated: (Boolean) -> Unit,
     private val onR8SpeedTelemetry: (Double?, Int?) -> Unit = { _, _ -> },
-    private val onR8AltitudeTelemetry: (Double) -> Unit = {}
+    private val onR8AltitudeTelemetry: (Double) -> Unit = {},
+    private val onBogeyFrameReceived: ((List<Bogey>) -> Unit)? = null
 ) {
 
     companion object {
@@ -108,6 +109,7 @@ class UnidenR8BleManager(
         private const val RECONNECT_BASE_DELAY_MS = 4_000L
         private const val RECONNECT_MAX_DELAY_MS = 30_000L
         private const val TX_SAFETY_TIMEOUT_MS = 220L
+        internal const val R8W_FALLBACK_TX_STAGGER_MS = 120L
         private const val CCCD_SAFETY_TIMEOUT_MS = 1_500L
         private const val MTU_SAFETY_TIMEOUT_MS = 1_500L
         private const val MAX_PENDING_TX_COMMANDS = 16
@@ -288,6 +290,8 @@ class UnidenR8BleManager(
     @Volatile
     private var isConnectingGatt: Boolean = false
     @Volatile
+    private var isGattHandshakeActive: Boolean = false
+    @Volatile
     private var connectingDeviceAddress: String? = null
     private var commandCharacteristic: BluetoothGattCharacteristic? = null
     private var allWritableVendorCharacteristics: List<BluetoothGattCharacteristic> = emptyList()
@@ -297,6 +301,9 @@ class UnidenR8BleManager(
     private var reconnectJob: Job? = null
     private var scanTimeoutJob: Job? = null
     private var txTimeoutJob: Job? = null
+    private var txStaggerJob: Job? = null
+    @Volatile
+    private var lastR8wTxWriteAtMs: Long = 0L
     private var cccdTimeoutJob: Job? = null
     private var mtuTimeoutJob: Job? = null
     private var reconnectAttempt: Int = 0
@@ -379,6 +386,7 @@ class UnidenR8BleManager(
 
     private val bogeyFrameListener: (List<Bogey>) -> Unit = { bogeys ->
         RadarAppState.updateActiveNormalizedBogeys(bogeys)
+        onBogeyFrameReceived?.invoke(bogeys)
     }
 
     private var externalAdapterStateListener: ((DetectorAdapterState) -> Unit)? = null
@@ -409,7 +417,9 @@ class UnidenR8BleManager(
             closeGattOnly()
         },
         onLegacyAlertReceived = { alert ->
-            onAlertReceived(alert)
+            if (onBogeyFrameReceived == null) {
+                onAlertReceived(alert)
+            }
         },
         onMuteStateUpdated = { muted ->
             onMuteStateUpdated(muted)
@@ -457,7 +467,19 @@ class UnidenR8BleManager(
 
     fun isGattHandshakeReady(): Boolean = isGattReady
 
-    fun wasDetectorConnectedThisSession(): Boolean = wasDetectorConnectedThisSession
+    fun wasDetectorConnectedThisSession(): Boolean = resolveEffectiveWasConnected()
+
+    private fun resolveEffectiveWasConnected(): Boolean {
+        val connected = wasDetectorConnectedThisSession ||
+            packetCounter > 0L ||
+            unidenAdapter.validPacketCount > 0L ||
+            isGattReady
+        if (connected && !wasDetectorConnectedThisSession) {
+            wasDetectorConnectedThisSession = true
+            RadarAppState.setWasDetectorConnectedThisSession(true)
+        }
+        return connected
+    }
 
     /**
      * Runs a bounded 6-second passive BLE discovery window at drive/session startup or when the
@@ -507,19 +529,33 @@ class UnidenR8BleManager(
         }
 
         // Startup GATT deduplication: never tear down or overlap an in-flight connectGatt()
-        // handshake (e.g. when ForegroundService.onStartCommand and Android Auto bind fire back-to-back)
+        // handshake (covering connectGatt -> discoverServices -> CCCD -> MTU -> ready) or
+        // an already-running passive scan when ForegroundService.onStartCommand and Android Auto
+        // bind fire back-to-back.
         val hasInFlightGattConnect = synchronized(gattLifecycleLock) {
-            gatt != null && (isConnectingGatt || currentState is UnidenConnectionState.Connecting)
+            gatt != null && (
+                isConnectingGatt ||
+                    isGattHandshakeActive ||
+                    isGattReady ||
+                    currentState is UnidenConnectionState.Connecting
+                )
         }
         if (hasInFlightGattConnect) {
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Startup discovery deduplicated — GATT connect already in flight (${connectingDeviceAddress ?: targetDevice?.address ?: "--"})"
+                "Startup discovery deduplicated — GATT handshake already active (${connectingDeviceAddress ?: targetDevice?.address ?: "--"})"
+            )
+            return
+        }
+        if (isPassiveSessionDiscovery && isScanning && !isRetry) {
+            RadarAppState.appendLog(
+                "R8 BLE",
+                "Startup discovery deduplicated — passive BLE scan already running"
             )
             return
         }
 
-        if (resetSessionConnectedFlag) {
+        if (resetSessionConnectedFlag && !resolveEffectiveWasConnected()) {
             wasDetectorConnectedThisSession = false
             RadarAppState.setWasDetectorConnectedThisSession(false)
         }
@@ -1043,7 +1079,7 @@ class UnidenR8BleManager(
             val existingGatt = gatt
             val sameTarget = targetDevice?.address.equals(device.address, ignoreCase = true) ||
                 connectingDeviceAddress.equals(device.address, ignoreCase = true)
-            if (existingGatt != null && sameTarget && (isConnectingGatt || isGattReady)) {
+            if (existingGatt != null && sameTarget && (isConnectingGatt || isGattHandshakeActive || isGattReady)) {
                 RadarAppState.appendLog(
                     "R8 BLE",
                     "Skipped duplicate connectGatt to $deviceName (${device.address}) — handshake/session already active"
@@ -1069,6 +1105,7 @@ class UnidenR8BleManager(
 
             targetDevice = device
             isConnectingGatt = true
+            isGattHandshakeActive = true
             connectingDeviceAddress = device.address
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Connecting(deviceName))
             RadarAppState.appendLog("R8 BLE", "Connecting GATT to $deviceName (${device.address})")
@@ -1076,6 +1113,7 @@ class UnidenR8BleManager(
             gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) {
                 isConnectingGatt = false
+                isGattHandshakeActive = false
                 connectingDeviceAddress = null
             }
         }
@@ -1106,10 +1144,11 @@ class UnidenR8BleManager(
         val reason = if (clearAdapterListenersOnTeardown) "service_teardown" else "manual_disconnect"
         lastDisconnectReason = reason
         val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
-        if (gatt != null || wasDetectorConnectedThisSession) {
+        val effectiveWasConnected = resolveEffectiveWasConnected()
+        if (gatt != null || effectiveWasConnected) {
             BlePacketLogger.logDiagnosticEvent(
                 eventType = "BLE_DISCONNECT",
-                detail = "reason=$reason, wasConnected=$wasDetectorConnectedThisSession, rssi=$rssiStr, isInteractive=${isScreenInteractive()}, target=${targetDevice?.address ?: "--"}",
+                detail = "reason=$reason, wasConnected=$effectiveWasConnected, rssi=$rssiStr, isInteractive=${isScreenInteractive()}, target=${targetDevice?.address ?: "--"}",
                 characteristicLabel = "DISC",
                 flushImmediately = true
             )
@@ -1236,6 +1275,36 @@ class UnidenR8BleManager(
         if (!readyToSendNow) {
             return true
         }
+        return scheduleOrDrainNextTxCommand(currentGatt)
+    }
+
+    private fun isR8wFallbackTxChannel(ch: BluetoothGattCharacteristic?): Boolean =
+        UnidenPacketParser.isR8wCommandWriteCharacteristic(ch?.uuid) ||
+            UnidenPacketParser.isR8wNativeProfile(activeProfileLabel)
+
+    @SuppressLint("MissingPermission")
+    private fun scheduleOrDrainNextTxCommand(currentGatt: BluetoothGatt): Boolean {
+        if (!isGattReady) return false
+        val nextChar = synchronized(pendingTxQueue) {
+            if (txWriteInFlight) return true
+            val peek = pendingTxQueue.firstOrNull() ?: return false
+            peek.characteristic ?: commandCharacteristic
+        }
+        if (isR8wFallbackTxChannel(nextChar) && lastR8wTxWriteAtMs > 0L) {
+            val elapsedMs = System.currentTimeMillis() - lastR8wTxWriteAtMs
+            val remainingMs = R8W_FALLBACK_TX_STAGGER_MS - elapsedMs
+            if (remainingMs > 0L) {
+                txStaggerJob?.cancel()
+                txStaggerJob = scope.launch {
+                    delay(remainingMs)
+                    val activeGatt = gatt
+                    if (activeGatt === currentGatt && isGattReady) {
+                        drainNextTxCommand(activeGatt)
+                    }
+                }
+                return true
+            }
+        }
         return drainNextTxCommand(currentGatt)
     }
 
@@ -1262,7 +1331,10 @@ class UnidenR8BleManager(
                 "${next.label} dropped: writable GATT command characteristic missing ($activeProfileLabel)",
                 isWarning = true
             )
-            return if (hasMore) drainNextTxCommand(currentGatt) else false
+            return if (hasMore) scheduleOrDrainNextTxCommand(currentGatt) else false
+        }
+        if (isR8wFallbackTxChannel(targetChar)) {
+            lastR8wTxWriteAtMs = System.currentTimeMillis()
         }
         val sent = writeSingleCommand(currentGatt, targetChar, next.frame, next.label)
         if (!sent) {
@@ -1273,7 +1345,7 @@ class UnidenR8BleManager(
                 pendingTxQueue.isNotEmpty()
             }
             if (hasMore) {
-                return drainNextTxCommand(currentGatt)
+                return scheduleOrDrainNextTxCommand(currentGatt)
             }
             return false
         }
@@ -1284,7 +1356,7 @@ class UnidenR8BleManager(
             delay(TX_SAFETY_TIMEOUT_MS)
             val shouldDrainMore = completeInFlightTxIfMatching(mySeq)
             if (shouldDrainMore) {
-                gatt?.let { drainNextTxCommand(it) }
+                gatt?.let { scheduleOrDrainNextTxCommand(it) }
             }
         }
         return true
@@ -1415,6 +1487,9 @@ class UnidenR8BleManager(
     private fun closeGattOnly() {
         txTimeoutJob?.cancel()
         txTimeoutJob = null
+        txStaggerJob?.cancel()
+        txStaggerJob = null
+        lastR8wTxWriteAtMs = 0L
         cccdTimeoutJob?.cancel()
         cccdTimeoutJob = null
         mtuTimeoutJob?.cancel()
@@ -1435,6 +1510,7 @@ class UnidenR8BleManager(
         isGattReady = false
         synchronized(gattLifecycleLock) {
             isConnectingGatt = false
+            isGattHandshakeActive = false
             connectingDeviceAddress = null
             runCatching {
                 gatt?.disconnect()
@@ -1557,7 +1633,10 @@ class UnidenR8BleManager(
         }
 
         synchronized(gattLifecycleLock) {
-            if (gatt != null && isConnectingGatt && targetDevice?.address.equals(device.address, ignoreCase = true)) {
+            if (gatt != null &&
+                (isConnectingGatt || isGattHandshakeActive || isGattReady) &&
+                targetDevice?.address.equals(device.address, ignoreCase = true)
+            ) {
                 return
             }
             stopBleScan()
@@ -1568,12 +1647,14 @@ class UnidenR8BleManager(
 
             targetDevice = device
             isConnectingGatt = true
+            isGattHandshakeActive = true
             connectingDeviceAddress = device.address
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Connecting(deviceName))
             RadarAppState.appendLog("R8 BLE", "Reconnecting GATT to $deviceName (${device.address})")
             gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) {
                 isConnectingGatt = false
+                isGattHandshakeActive = false
                 connectingDeviceAddress = null
             }
         }
@@ -1595,6 +1676,7 @@ class UnidenR8BleManager(
             val stateName = describeProfileState(newState)
             val rssiStr = lastRssiDbm?.let { "${it}dBm" } ?: "N/A"
             val interactive = isScreenInteractive()
+            val effectiveWasConnected = resolveEffectiveWasConnected()
             val disconnectReason = when {
                 newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS -> "connected"
                 manualDisconnect -> "manual_disconnect"
@@ -1603,12 +1685,12 @@ class UnidenR8BleManager(
                 status == 22 -> "local_host_terminated"
                 status == 133 -> "android_gatt_error_133"
                 lastDisconnectReason == "watchdog_stale" -> "watchdog_stale"
-                !wasDetectorConnectedThisSession -> "connect_attempt_failed"
+                !effectiveWasConnected -> "connect_attempt_failed"
                 else -> "unexpected_gatt_drop"
             }
             BlePacketLogger.logDiagnosticEvent(
                 eventType = "GATT_CONN_STATE",
-                detail = "onConnectionStateChange(status=$status[$statusName], newState=$newState[$stateName]) device=$name($address), reason=$disconnectReason, rssi=$rssiStr, isInteractive=$interactive, manual=$manualDisconnect, wasConnected=$wasDetectorConnectedThisSession",
+                detail = "onConnectionStateChange(status=$status[$statusName], newState=$newState[$stateName]) device=$name($address), reason=$disconnectReason, rssi=$rssiStr, isInteractive=$interactive, manual=$manualDisconnect, wasConnected=$effectiveWasConnected",
                 characteristicLabel = if (newState == BluetoothProfile.STATE_CONNECTED) "CONN" else "DISC",
                 flushImmediately = newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS
             )
@@ -1619,14 +1701,19 @@ class UnidenR8BleManager(
                     RadarAppState.appendLog("R8 BLE", "Ignored duplicate CONNECTED callback on already-ready GATT ($name)")
                     return
                 }
+                isGattHandshakeActive = true
                 RadarAppState.appendLog("R8 BLE", "GATT connected to $name, discovering services")
                 runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 isConnectingGatt = false
+                isGattHandshakeActive = false
                 connectingDeviceAddress = null
                 txTimeoutJob?.cancel()
                 txTimeoutJob = null
+                txStaggerJob?.cancel()
+                txStaggerJob = null
+                lastR8wTxWriteAtMs = 0L
                 cccdTimeoutJob?.cancel()
                 cccdTimeoutJob = null
                 mtuTimeoutJob?.cancel()
@@ -1653,7 +1740,7 @@ class UnidenR8BleManager(
                 allWritableVendorCharacteristics = emptyList()
                 notifyCharacteristic = null
                 unidenAdapter.onGattDisconnected(
-                    unexpected = wasDetectorConnectedThisSession && !manualDisconnect
+                    unexpected = effectiveWasConnected && !manualDisconnect
                 )
                 onAlertReceived(null)
                 handleUnexpectedDisconnectPolicy(status)
@@ -1667,11 +1754,12 @@ class UnidenR8BleManager(
             isConnectingGatt = false
             connectingDeviceAddress = null
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                isGattHandshakeActive = false
                 BlePacketLogger.logEvent(
                     summary = "Service discovery failed (status=$status)",
                     characteristicLabel = "SVC"
                 )
-                if (wasDetectorConnectedThisSession) {
+                if (resolveEffectiveWasConnected()) {
                     RadarAppState.updateUnidenConnectionState(
                         UnidenConnectionState.Error("Service discovery failed (status $status)")
                     )
@@ -1871,7 +1959,7 @@ class UnidenR8BleManager(
                 pendingTxQueue.isNotEmpty()
             }
             if (hasMore) {
-                drainNextTxCommand(g)
+                scheduleOrDrainNextTxCommand(g)
             }
         }
 
@@ -1989,7 +2077,7 @@ class UnidenR8BleManager(
         // and unmapped vendor characteristics) before any filtering or early returns.
         if (value.isNotEmpty()) {
             unidenAdapter.onRawGattNotificationReceived()
-            if (g != null && !wasDetectorConnectedThisSession) {
+            if (!wasDetectorConnectedThisSession) {
                 wasDetectorConnectedThisSession = true
                 RadarAppState.setWasDetectorConnectedThisSession(true)
             }
@@ -2179,6 +2267,7 @@ class UnidenR8BleManager(
     private fun maybeMarkGattReady(g: BluetoothGatt) {
         if (gatt !== g) return
         if (!cccdCompleted || !mtuCompleted || isGattReady) return
+        isGattHandshakeActive = false
         isGattReady = true
         val pendingCount = synchronized(pendingTxQueue) { pendingTxQueue.size }
         RadarAppState.appendLog(
@@ -2186,7 +2275,7 @@ class UnidenR8BleManager(
             "GATT handshake ready (CCCD + MTU complete; flushing $pendingCount queued TX)"
         )
         if (pendingCount > 0) {
-            drainNextTxCommand(g)
+            scheduleOrDrainNextTxCommand(g)
         }
     }
 

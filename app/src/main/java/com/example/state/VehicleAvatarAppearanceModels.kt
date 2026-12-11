@@ -977,21 +977,28 @@ enum class RiderHelmetColor(
 }
 
 /**
- * Per-vehicle reactive perimeter halo mode (`OFF` | `ALERT_PULSE` | `NIGHT_GLOW_AND_ALERT`).
+ * Per-vehicle reactive perimeter halo mode (`OFF` | `ALERT_PULSE`).
  * Opt-in (default `OFF`) and Android Auto SA-1 safe.
+ * Legacy persisted `NIGHT_GLOW_AND_ALERT` values migrate cleanly to [ALERT_PULSE]
+ * so saved Garage profiles never emit idle nighttime glow while keeping alert pulses enabled.
  */
 enum class ReactiveAlertHaloMode(
     val displayName: String,
     val shortLabel: String
 ) {
     OFF("Off", "Off"),
-    ALERT_PULSE("Alert Pulse", "Alert Pulse"),
-    NIGHT_GLOW_AND_ALERT("Night Glow + Alert", "Night + Alert");
+    ALERT_PULSE("Alert Pulse", "Alert Pulse");
 
     companion object {
         fun fromStorageName(raw: String?): ReactiveAlertHaloMode {
             val clean = raw?.trim().orEmpty()
             if (clean.isEmpty()) return OFF
+            if (clean.equals("NIGHT_GLOW_AND_ALERT", ignoreCase = true) ||
+                clean.equals("Night Glow + Alert", ignoreCase = true) ||
+                clean.equals("Night + Alert", ignoreCase = true)
+            ) {
+                return ALERT_PULSE
+            }
             return entries.firstOrNull {
                 it.name.equals(clean, ignoreCase = true) ||
                     it.displayName.equals(clean, ignoreCase = true) ||
@@ -1003,10 +1010,10 @@ enum class ReactiveAlertHaloMode(
 
 /**
  * Quantized render stages for the reactive perimeter halo so bitmap caching remains bounded.
+ * Active-alert pulses only; zero idle nighttime glow.
  */
 enum class ReactiveAlertHaloStage {
     NONE,
-    NIGHT_AMBIENT,
     ALERT_PULSE_A,
     ALERT_PULSE_B
 }
@@ -1078,26 +1085,20 @@ data class ReactiveAvatarEffectsState(
         val INACTIVE = ReactiveAvatarEffectsState()
 
         /**
-         * Returns true when an active Uniden R8 radar/laser bogey, IO Ghost Tail hold,
-         * OR an active WzSabre alert is present for reactive perimeter halo pulsing.
+         * Returns true strictly when an active radar/laser bogey, IO Ghost Tail hold,
+         * OR a nearby Waze/WzSabre police / speed-trap alert is actively firing.
          */
         fun hasActiveBogeyOrSabreAlert(
             activeRadarAlert: UnidenAlert?,
             bandDashboard: RadarBandDashboardState?,
             sabreAlerts: List<RoadAlert>,
             activeThreatUiState: ActiveThreatUiState? = null
-        ): Boolean {
-            if (MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
-                    activeRadarAlert = activeRadarAlert,
-                    bandDashboard = bandDashboard,
-                    sabreAlerts = sabreAlerts,
-                    activeThreatUiState = activeThreatUiState
-                )
-            ) {
-                return true
-            }
-            return sabreAlerts.isNotEmpty()
-        }
+        ): Boolean = MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
+            activeRadarAlert = activeRadarAlert,
+            bandDashboard = bandDashboard,
+            sabreAlerts = sabreAlerts,
+            activeThreatUiState = activeThreatUiState
+        )
 
         fun needsAnimationTicker(
             appearance: VehicleAvatarAppearance,
@@ -1109,7 +1110,7 @@ data class ReactiveAvatarEffectsState(
             if (banditOverrideActive || appearance.model == VehicleAvatarModel.MYSTERY) return false
             val effectiveSpeed = if (testEffectsOverride) 95.0 else speedMph.coerceAtLeast(0.0)
             val effectiveAlert = testEffectsOverride || hasLiveBogeyOrPoliceAlert
-            val haloNeedsPulse = appearance.reactiveAlertHaloMode != ReactiveAlertHaloMode.OFF && effectiveAlert
+            val haloNeedsPulse = appearance.isAlertFlashesAllowed && effectiveAlert
             val slipstreamNeedsTick = appearance.reactiveSlipstreamEnabled &&
                 effectiveSpeed.isFinite() &&
                 effectiveSpeed >= appearance.clampedReactiveSlipstreamMinMph.toDouble()
@@ -1146,32 +1147,15 @@ data class ReactiveAvatarEffectsState(
                 )
             }
 
-            val haloStage = when (appearance.reactiveAlertHaloMode) {
-                ReactiveAlertHaloMode.OFF -> ReactiveAlertHaloStage.NONE
-                ReactiveAlertHaloMode.ALERT_PULSE -> {
-                    if (effectiveAlert) {
-                        if ((rawPhaseTick and 1) == 0) {
-                            ReactiveAlertHaloStage.ALERT_PULSE_A
-                        } else {
-                            ReactiveAlertHaloStage.ALERT_PULSE_B
-                        }
-                    } else {
-                        ReactiveAlertHaloStage.NONE
-                    }
+            // Strictly alert-only perimeter halo: zero idle nighttime glow even when headlightsOn == true.
+            val haloStage = if (appearance.isAlertFlashesAllowed && effectiveAlert) {
+                if ((rawPhaseTick and 1) == 0) {
+                    ReactiveAlertHaloStage.ALERT_PULSE_A
+                } else {
+                    ReactiveAlertHaloStage.ALERT_PULSE_B
                 }
-                ReactiveAlertHaloMode.NIGHT_GLOW_AND_ALERT -> {
-                    if (effectiveAlert) {
-                        if ((rawPhaseTick and 1) == 0) {
-                            ReactiveAlertHaloStage.ALERT_PULSE_A
-                        } else {
-                            ReactiveAlertHaloStage.ALERT_PULSE_B
-                        }
-                    } else if (headlightsOn || testEffectsOverride) {
-                        ReactiveAlertHaloStage.NIGHT_AMBIENT
-                    } else {
-                        ReactiveAlertHaloStage.NONE
-                    }
-                }
+            } else {
+                ReactiveAlertHaloStage.NONE
             }
 
             val minSlipstreamMph = appearance.clampedReactiveSlipstreamMinMph.toDouble()

@@ -82,6 +82,7 @@ import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.RoadAlert
 import com.example.state.RouteDestination
 import com.example.state.TelemetryRenderDataHub
+import com.example.state.VehicleAvatarModel
 import kotlinx.coroutines.delay
 import com.example.ui.theme.CockpitObsidian
 import com.example.ui.theme.CockpitOutline
@@ -403,12 +404,15 @@ internal fun RouteOverviewMapCanvas(
         )
     }
     val alertFlashesAllowed = avatarAppearance.isAlertFlashesAllowed
+    val hasActiveAlertForHalo = alertFlashesAllowed && hasLiveReactiveAlert
+    val banditOverrideActive = banditModeEnabled && banditCarAvatarEnabled
     val needsLiveMysteryTicker = remember(
         avatarAppearance,
         alertFlashesAllowed,
+        hasActiveAlertForHalo,
+        banditOverrideActive,
         effectiveLiveSpeedMph,
         hasLiveBogeyOrPoliceAlert,
-        hasLiveReactiveAlert,
         vehicleHeadlightsOn,
         banditModeEnabled,
         banditCarAvatarEnabled,
@@ -422,17 +426,21 @@ internal fun RouteOverviewMapCanvas(
                 banditAlertFlashesEnabled = banditAlertFlashesEnabled,
                 hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
                 alertFlashesAllowed = alertFlashesAllowed
-            ) || MysteryAnimationFrame.needsAnimationTicker(
+            ) || (
+                avatarAppearance.model == VehicleAvatarModel.MYSTERY &&
+                    !banditOverrideActive &&
+                    MysteryAnimationFrame.needsAnimationTicker(
+                        appearance = avatarAppearance,
+                        speedMph = effectiveLiveSpeedMph,
+                        hasLiveBogeyOrPoliceAlert = alertFlashesAllowed && hasLiveBogeyOrPoliceAlert,
+                        headlightsOn = vehicleHeadlightsOn,
+                        isPreviewCard = false
+                    )
+                ) || ReactiveAvatarEffectsState.needsAnimationTicker(
                 appearance = avatarAppearance,
                 speedMph = effectiveLiveSpeedMph,
-                hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
-                headlightsOn = vehicleHeadlightsOn,
-                isPreviewCard = false
-            ) || ReactiveAvatarEffectsState.needsAnimationTicker(
-                appearance = avatarAppearance,
-                speedMph = effectiveLiveSpeedMph,
-                hasLiveBogeyOrPoliceAlert = hasLiveReactiveAlert,
-                banditOverrideActive = banditModeEnabled && banditCarAvatarEnabled
+                hasLiveBogeyOrPoliceAlert = hasActiveAlertForHalo,
+                banditOverrideActive = banditOverrideActive
             )
             )
     }
@@ -450,6 +458,7 @@ internal fun RouteOverviewMapCanvas(
     val liveMysteryFrame = remember(
         avatarAppearance,
         effectiveLiveSpeedMph,
+        alertFlashesAllowed,
         hasLiveBogeyOrPoliceAlert,
         vehicleHeadlightsOn,
         mysteryPhaseTick
@@ -457,7 +466,7 @@ internal fun RouteOverviewMapCanvas(
         MysteryAnimationFrame.resolve(
             appearance = avatarAppearance,
             speedMph = effectiveLiveSpeedMph,
-            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            hasLiveBogeyOrPoliceAlert = alertFlashesAllowed && hasLiveBogeyOrPoliceAlert,
             headlightsOn = vehicleHeadlightsOn,
             rawPhaseTick = mysteryPhaseTick,
             isPreviewCard = false
@@ -486,7 +495,7 @@ internal fun RouteOverviewMapCanvas(
         avatarAppearance,
         effectiveLiveSpeedMph,
         liveLongitudinalG,
-        hasLiveReactiveAlert,
+        hasActiveAlertForHalo,
         vehicleHeadlightsOn,
         mysteryPhaseTick,
         liveBanditRenderState.isOverrideActive
@@ -495,7 +504,7 @@ internal fun RouteOverviewMapCanvas(
             appearance = avatarAppearance,
             speedMph = effectiveLiveSpeedMph,
             longitudinalG = liveLongitudinalG,
-            hasLiveBogeyOrPoliceAlert = hasLiveReactiveAlert,
+            hasLiveBogeyOrPoliceAlert = hasActiveAlertForHalo,
             headlightsOn = vehicleHeadlightsOn,
             rawPhaseTick = mysteryPhaseTick,
             testEffectsOverride = false,

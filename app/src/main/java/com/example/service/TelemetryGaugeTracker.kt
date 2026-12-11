@@ -770,7 +770,8 @@ class TelemetryGaugeTracker(
     @Synchronized
     fun onGpsLocationFix(
         location: Location,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        speedMph: Double? = if (location.hasSpeed()) location.speed * 2.23693629 else null
     ): TelemetryGaugeState {
         val mslMeters = MslAltitudeConverter.toMslAltitudeMeters(location)
         return onGpsAltitudeFix(
@@ -778,15 +779,17 @@ class TelemetryGaugeTracker(
             altitudeMeters = mslMeters ?: Double.NaN,
             hasAccuracy = location.hasAccuracy(),
             accuracyMeters = if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE,
-            nowMs = nowMs
+            nowMs = nowMs,
+            speedMph = speedMph
         )
     }
 
     /**
      * Ingests a Mean Sea Level (MSL) GPS altitude fix with horizontal accuracy gating (`< 15m`
-     * cold-start gate) and single-sample outlier spike rejection before fusing with barometric
-     * pressure deltas. Runs even when [TelemetrySlotMode.NONE] is selected so the fused MSL
-     * altitude remains the single canonical altitude source for both Free-Drive HUD and gauge.
+     * cold-start gate), urban-canyon spike damping (`accuracy > 8.0m` or `speed < 5 mph`), and
+     * single-sample outlier spike rejection before fusing with barometric pressure deltas.
+     * Runs even when [TelemetrySlotMode.NONE] is selected so the fused MSL altitude remains the
+     * single canonical altitude source for both Free-Drive HUD and gauge.
      */
     @Synchronized
     fun onGpsAltitudeFix(
@@ -794,7 +797,8 @@ class TelemetryGaugeTracker(
         altitudeMeters: Double,
         hasAccuracy: Boolean,
         accuracyMeters: Float,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        speedMph: Double? = null
     ): TelemetryGaugeState {
         if (!hasAltitude || !altitudeMeters.isFinite() || altitudeMeters !in -500.0..9_500.0) {
             return state
@@ -829,9 +833,16 @@ class TelemetryGaugeTracker(
             return state
         }
 
+        val horizontalAccuracy = if (hasAccuracy && accuracyMeters.isFinite() && accuracyMeters > 0f) {
+            accuracyMeters
+        } else {
+            null
+        }
         return ingestValidatedReferenceAltitude(
             referenceAltMeters = altitudeMeters,
-            nowMs = nowMs
+            nowMs = nowMs,
+            horizontalAccuracyMeters = horizontalAccuracy,
+            speedMph = speedMph
         )
     }
 
@@ -881,20 +892,37 @@ class TelemetryGaugeTracker(
     /**
      * Rejects single-sample altitude outliers before applying complementary-filter GPS re-anchoring
      * (when barometer is active) or smooth GPS-only filtering (when barometer is absent).
+     * Heavily damps GPS vertical re-anchoring when horizontal GPS accuracy is degraded (`> 8.0m`)
+     * or vehicle speed is `< 5 mph` so urban-canyon vertical GPS jitter cannot induce `15–20 ft`
+     * altitude spikes while stopped or crawling.
      */
     private fun ingestValidatedReferenceAltitude(
         referenceAltMeters: Double,
-        nowMs: Long
+        nowMs: Long,
+        horizontalAccuracyMeters: Float? = null,
+        speedMph: Double? = null
     ): TelemetryGaugeState {
+        val degradedHorizontalAccuracy = horizontalAccuracyMeters != null &&
+            horizontalAccuracyMeters.isFinite() &&
+            horizontalAccuracyMeters > URBAN_CANYON_DEGRADED_ACCURACY_METERS
+        val isStoppedOrCrawling = speedMph != null &&
+            speedMph.isFinite() &&
+            speedMph < URBAN_CANYON_LOW_SPEED_MPH
+        val applyUrbanCanyonDamping = degradedHorizontalAccuracy || isStoppedOrCrawling
+
         val prevRef = lastValidatedGpsAltMeters
         val prevTime = lastValidatedGpsTimestampMs
         if (prevRef != null && prevTime > 0L) {
             val dtSec = ((nowMs - prevTime).coerceAtLeast(100L)) / 1000.0
             val jump = abs(referenceAltMeters - prevRef)
-            val maxAllowedJump = max(
-                MAX_GPS_SINGLE_STEP_METERS,
-                dtSec * MAX_VERTICAL_SPEED_MPS
-            )
+            val maxAllowedJump = if (isStoppedOrCrawling && dtSec <= 30.0) {
+                DAMPED_MAX_GPS_SINGLE_STEP_METERS
+            } else {
+                max(
+                    MAX_GPS_SINGLE_STEP_METERS,
+                    dtSec * MAX_VERTICAL_SPEED_MPS
+                )
+            }
             if (jump > maxAllowedJump) {
                 // Single-sample spike gate: require a confirming second sample within 15m of the candidate
                 val pending = pendingSpikeCandidateMeters
@@ -924,16 +952,27 @@ class TelemetryGaugeTracker(
             lastBaroIsaAltitudeMeters != null &&
             (nowMs - lastBaroTimestampMs) < BARO_FRESH_WINDOW_MS
 
+        val gpsAnchorAlpha = if (applyUrbanCanyonDamping) {
+            DAMPED_COMPLEMENTARY_GPS_ANCHOR_ALPHA
+        } else {
+            COMPLEMENTARY_GPS_ANCHOR_ALPHA
+        }
+        val gpsOnlyAlpha = if (applyUrbanCanyonDamping) {
+            DAMPED_GPS_ONLY_SMOOTH_ALPHA
+        } else {
+            GPS_ONLY_SMOOTH_ALPHA
+        }
+
         val curFused = fusedAltitudeMeters
         val nextFused = if (curFused == null) {
             referenceAltMeters
         } else if (baroActive) {
             // Complementary filter: barometer drives smooth short-term deltas; GPS slowly re-anchors
             // to cancel long-term weather-driven barometric drift across Trip 1 / Trip 2 drives.
-            curFused + (referenceAltMeters - curFused) * COMPLEMENTARY_GPS_ANCHOR_ALPHA
+            curFused + (referenceAltMeters - curFused) * gpsAnchorAlpha
         } else {
             // Clean GPS-only fallback when TYPE_PRESSURE hardware is absent
-            curFused + (referenceAltMeters - curFused) * GPS_ONLY_SMOOTH_ALPHA
+            curFused + (referenceAltMeters - curFused) * gpsOnlyAlpha
         }
         fusedAltitudeMeters = nextFused
 
@@ -1380,14 +1419,19 @@ class TelemetryGaugeTracker(
         // Altimeter fusion & spike gate constants
         const val GPS_ALTITUDE_LOCK_ACCURACY_METERS: Float = 15.0f
         const val GPS_DEGRADED_ACCURACY_METERS: Float = 25.0f
+        const val URBAN_CANYON_DEGRADED_ACCURACY_METERS: Float = 8.0f
+        const val URBAN_CANYON_LOW_SPEED_MPH: Double = 5.0
         const val MAX_GPS_SINGLE_STEP_METERS: Double = 45.0
+        const val DAMPED_MAX_GPS_SINGLE_STEP_METERS: Double = 4.5
         const val MAX_VERTICAL_SPEED_MPS: Double = 18.0
         const val SPIKE_CONFIRM_TOLERANCE_METERS: Double = 15.0
         const val MAX_BARO_STEP_METERS: Double = 8.0
         const val BARO_DELTA_SMOOTH_ALPHA: Double = 0.65
         const val BARO_FRESH_WINDOW_MS: Long = 5_000L
         const val COMPLEMENTARY_GPS_ANCHOR_ALPHA: Double = 0.08
+        const val DAMPED_COMPLEMENTARY_GPS_ANCHOR_ALPHA: Double = 0.005
         const val GPS_ONLY_SMOOTH_ALPHA: Double = 0.30
+        const val DAMPED_GPS_ONLY_SMOOTH_ALPHA: Double = 0.04
         const val ALTITUDE_DELTA_DEADBAND_METERS: Double = 1.2
         const val MAX_STEP_ALT_DELTA_METERS: Double = 60.0
         const val PLOT_SAMPLE_MIN_DELTA_METERS: Double = 0.6

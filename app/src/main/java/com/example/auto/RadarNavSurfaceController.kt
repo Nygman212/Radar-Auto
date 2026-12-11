@@ -584,11 +584,13 @@ internal class RadarNavSurfaceController(
         val topDown = appearance.isConvertibleTopDown(RadarAppState.ambientWeather.value)
         val headlightsOn = resolveVehicleHeadlightsOn(location)
         val speedMph = resolveLiveVehicleSpeedMph(location)
+        val alertFlashesAllowed = appearance.isAlertFlashesAllowed
         val hasLiveBogeyOrPoliceAlert = resolveLiveMysteryAlertActive()
+        val hasActiveAlertForHalo = alertFlashesAllowed && resolveLiveReactiveAlertActive()
         val mysteryFrame = MysteryAnimationFrame.resolve(
             appearance = appearance,
             speedMph = speedMph,
-            hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
+            hasLiveBogeyOrPoliceAlert = alertFlashesAllowed && hasLiveBogeyOrPoliceAlert,
             headlightsOn = headlightsOn,
             rawPhaseTick = screen.mysteryAnimationPhaseTick,
             isPreviewCard = false
@@ -600,13 +602,13 @@ internal class RadarNavSurfaceController(
             weather = RadarAppState.ambientWeather.value,
             hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
             rawPhaseTick = screen.mysteryAnimationPhaseTick,
-            alertFlashesAllowed = appearance.isAlertFlashesAllowed
+            alertFlashesAllowed = alertFlashesAllowed
         )
         val reactiveEffects = ReactiveAvatarEffectsState.resolve(
             appearance = appearance,
             speedMph = speedMph,
             longitudinalG = resolveLiveLongitudinalG(),
-            hasLiveBogeyOrPoliceAlert = resolveLiveReactiveAlertActive(),
+            hasLiveBogeyOrPoliceAlert = hasActiveAlertForHalo,
             headlightsOn = headlightsOn,
             rawPhaseTick = screen.mysteryAnimationPhaseTick,
             testEffectsOverride = false,

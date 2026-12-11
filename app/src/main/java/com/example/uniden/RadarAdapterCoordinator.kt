@@ -78,6 +78,17 @@ class RadarAdapterCoordinator(
         }
 
         /**
+         * Opens the short hardware telemetry unmute grace window and clears stale manual/hardware
+         * mute latches when an automatic or timed unmute fires while an alert is still active.
+         */
+        fun openUnmuteHardwareGraceWindow(nowMs: Long = System.currentTimeMillis()) {
+            manualMuteLatched = false
+            lastHardwareMuteFlag = false
+            manualMuteTimestampMs = nowMs
+            unmuteGraceUntilMs = nowMs + UNMUTE_HARDWARE_GRACE_MS
+        }
+
+        /**
          * Reconciles incoming hardware mute bit from detector telemetry frames with the user's
          * manual mute latch and recent explicit unmute grace window so stale in-flight R8w
          * telemetry (`isMuted=true` right after user tapped Unmute, or `isMuted=false` right
@@ -305,6 +316,17 @@ class RadarAdapterCoordinator(
         scope = scope,
         onAlertReceived = { alert ->
             handleRawUnidenAlert(alert)
+        },
+        onBogeyFrameReceived = { bogeys ->
+            if (activeAdapter === bleManager.unidenAdapter) {
+                telemetryCoordinator.handleBogeyFrame(
+                    bogeys = bogeys,
+                    cachedAutoMuteZones = cachedAutoMuteZonesProvider(),
+                    cachedLockoutRules = cachedLockoutRulesProvider(),
+                    capabilities = bleManager.unidenAdapter.capabilities,
+                    onCompletedEncounter = onCompletedEncounter
+                )
+            }
         },
         onMuteStateUpdated = { muted ->
             syncHardwareMuteState(muted)
@@ -661,6 +683,10 @@ class RadarAdapterCoordinator(
                 val caps = activeAdapter.capabilities
                 val modelName = caps.modelName
                 val targetMuted = command.targetMuted ?: RadarAppState.r8Muted.value
+                if (!targetMuted) {
+                    openUnmuteHardwareGraceWindow()
+                }
+                telemetryCoordinator.sessionManager.updateActiveSessionMuteState(targetMuted)
                 val sent = if (!caps.supportsRemoteMute) {
                     false
                 } else if (targetMuted) {
@@ -803,6 +829,16 @@ class RadarAdapterCoordinator(
                     )
                     RadarAppState.appendLog("V1 MODE", "$modelName analyzer mode -> $modeLabel (sent=$sent)")
                 } else {
+                    when (cmd) {
+                        DetectorCommand.Mute -> {
+                            telemetryCoordinator.sessionManager.updateActiveSessionMuteState(true)
+                        }
+                        DetectorCommand.Unmute -> {
+                            openUnmuteHardwareGraceWindow()
+                            telemetryCoordinator.sessionManager.updateActiveSessionMuteState(false)
+                        }
+                        else -> Unit
+                    }
                     telemetryCoordinator.sendDetectorCommand(cmd)
                 }
                 true

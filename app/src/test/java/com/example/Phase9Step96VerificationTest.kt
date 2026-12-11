@@ -444,7 +444,7 @@ class Phase9Step96VerificationTest {
             convertibleRoofMode = ConvertibleRoofMode.TOP_DOWN,
             headlightTemp = HeadlightTemp.FRENCH_YELLOW,
             reactiveBrakeLightsEnabled = true,
-            reactiveAlertHaloMode = ReactiveAlertHaloMode.NIGHT_GLOW_AND_ALERT,
+            reactiveAlertHaloMode = ReactiveAlertHaloMode.ALERT_PULSE,
             reactiveSlipstreamEnabled = true,
             reactiveSlipstreamMinMph = 80,
             mapIconScale = 2.5f,
@@ -492,7 +492,11 @@ class Phase9Step96VerificationTest {
         assertEquals(HeadlightTemp.FRENCH_YELLOW, restored.headlightTemp)
         assertEquals(GenericRoofStyle.SUNROOF, restored.genericRoofStyle)
         assertEquals(RoofCargoBoxStyle.BODY_COLOR, restored.roofCargoBoxStyle)
-        assertEquals(ReactiveAlertHaloMode.NIGHT_GLOW_AND_ALERT, restored.reactiveAlertHaloMode)
+        assertEquals(ReactiveAlertHaloMode.ALERT_PULSE, restored.reactiveAlertHaloMode)
+        assertEquals(
+            ReactiveAlertHaloMode.ALERT_PULSE,
+            ReactiveAlertHaloMode.fromStorageName("NIGHT_GLOW_AND_ALERT")
+        )
         assertTrue(restored.reactiveSlipstreamEnabled)
         assertEquals(80, restored.reactiveSlipstreamMinMph)
         assertEquals(2.5f, restored.mapIconScale, 0.01f)

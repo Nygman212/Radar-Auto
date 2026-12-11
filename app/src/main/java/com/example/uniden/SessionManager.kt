@@ -323,6 +323,17 @@ class SessionManager {
     }
 
     /**
+     * Synchronizes the hardware mute flag on an active (or stationary-bridged) session so
+     * explicit unmutes and timed mute expirations do not replay a stale `isMuted` flag.
+     */
+    fun updateActiveSessionMuteState(isMuted: Boolean) {
+        val active = activeSession ?: return
+        if (active.latestAlert.isMuted != isMuted) {
+            active.latestAlert = active.latestAlert.copy(isMuted = isMuted)
+        }
+    }
+
+    /**
      * Advances any active `GHOST_TAIL` countdown timer at [nowMs] without an incoming RF packet.
      */
     fun tick(nowMs: Long = System.currentTimeMillis()): SessionUpdate {
