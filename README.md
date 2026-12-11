@@ -46,6 +46,28 @@ RadarHUD compiles from a single unified `src/main/` source tree across two produ
 
 ---
 
+## Build & Install Your Own Copy (Google AI Studio + Android Auto)
+
+Because Android Auto restricts projection apps to packages installed through Google Play, the cleanest way to run your own build (and customize it) without sideloading hacks is to fork this repository, compile it in Google AI Studio, and install it via your own Google Play Console **Internal Testing** track.
+
+### Prerequisites
+* A free **GitHub** account
+* Access to **Google AI Studio**
+* A **Google Play Developer account** (one-time $25 registration fee) — required only for the private Internal Testing track so Android Auto recognizes the install natively
+
+### Steps (Works Directly on an Android Phone)
+1. **Fork this repository:** Tap **Fork** at the top of this page to create your own writable copy on GitHub.
+2. **Open Google AI Studio:** Go to `aistudio.google.com/apps` in Chrome (enable **Desktop site** if you are on a phone).
+3. **Import your fork:** Tap the **`+`** button in the Build prompt box → **Import from GitHub**, authorize GitHub, and select your forked repository. Wait for the initial Android build to finish.
+4. **Set a unique `applicationId` (Required):** Google Play rejects duplicate package names across all accounts, including private Internal Testing tracks. In the AI Studio chat box, run:
+   > Change `applicationId` in `defaultConfig` inside `app/build.gradle.kts` to `com.yourname.radarauto` (keep `namespace = "com.example"` and all Kotlin package folders unchanged), then rebuild to verify.
+5. **Sync to your fork (Optional):** Under **Settings → GitHub**, link to your fork so you can keep backups and pull future upstream updates.
+6. **Publish to your Play Internal Testing track:** Open **Settings → Publish → Publish to Play Store** and sign in to your Google Play Developer account. AI Studio signs the build automatically and pushes it to your **Internal testing** track (no Google review required; live in minutes).
+7. **Install on your phone:** Open Google Play Console → your app → **Testing → Internal testing**, add your own Gmail address to the tester list, and open the opt-in link on your phone to install from Google Play.
+8. **Configure optional API keys (BYOK):** Core radar telemetry and free OSM/OSRM navigation work out of the box with no keys. To enable optional TomTom traffic/routing or Gemini AI Co-Pilot, open the app and go to **Settings → API Keys & Integrations** to paste your own keys (stored locally with Android Keystore encryption), or supply `TOMTOM_API_KEY` and `GEMINI_API_KEY` in `.env` / AI Studio Secrets before compiling.
+
+> **Note on public Play Store listings:** Keep personal builds on your **Internal testing** track. Submitting a minimally modified fork to public Play Store Production will trigger Play's repetitive-content and Android Auto manual reviews.
+
 ## Quick Start & Local Build
 
 1. Clone the repository. No API keys or `google-services.json` file are required to build or run:
