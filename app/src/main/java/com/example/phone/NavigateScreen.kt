@@ -86,18 +86,15 @@ fun NavigateScreen(
     val carSessionActive by viewModel.carSessionActive.collectAsStateWithLifecycle()
     val deadReckoningState by viewModel.deadReckoningState.collectAsStateWithLifecycle()
     val filteredSabreAlerts by viewModel.filteredSabreAlerts.collectAsStateWithLifecycle()
-    val rawSabreAlerts by viewModel.rawSabreAlerts.collectAsStateWithLifecycle()
+    val tripCompleted by viewModel.tripCompleted.collectAsStateWithLifecycle()
     val isSimulationLoopActive by viewModel.isSimulationLoopActive.collectAsStateWithLifecycle()
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
-    val mapSabreAlerts = remember(filteredSabreAlerts, rawSabreAlerts) {
-        if (filteredSabreAlerts.isEmpty()) {
-            rawSabreAlerts
-        } else if (rawSabreAlerts.isEmpty()) {
-            filteredSabreAlerts
-        } else {
-            (filteredSabreAlerts + rawSabreAlerts).distinctBy { it.id }
-        }
+    val isRouteInProgress = !tripCompleted && (
+        activeDest != null || routeAlternatives.isNotEmpty() || routePoints.size >= 2
+    )
+    val mapSabreAlerts = remember(isRouteInProgress, filteredSabreAlerts) {
+        if (isRouteInProgress) filteredSabreAlerts else emptyList()
     }
 
     var showSearchSheet by remember { mutableStateOf(false) }
@@ -145,14 +142,10 @@ fun NavigateScreen(
             settings = settings,
             deadReckoningState = deadReckoningState,
             sabreAlerts = mapSabreAlerts,
+            tripCompleted = tripCompleted,
             onMapViewThemeChange = { theme ->
                 if (!isSimulationLoopActive) {
                     viewModel.saveSettings(settings.copy(mapViewTheme = theme))
-                }
-            },
-            onReportWazeClick = {
-                if (!isSimulationLoopActive) {
-                    viewModel.reportPoliceTrap()
                 }
             },
             onSelectAlternativeRoute = { idx ->

@@ -68,6 +68,7 @@ import com.example.overlays.MachEHeadlightController
 import com.example.overlays.MachEVehicleDrawable
 import com.example.overlays.WzSabreMarkerDrawables
 import com.example.overlays.ZoneLabelBadgeOverlay
+import com.example.sabre.AheadFilter
 import com.example.service.MapsConfig
 import com.example.service.TomTomRoadSnapper
 import com.example.service.WzSabreBannerManager
@@ -103,6 +104,7 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -115,6 +117,95 @@ internal fun shouldPausePhoneMap(
     carSessionActive: Boolean,
     isMapScreenActive: Boolean
 ): Boolean = carSessionActive && !isMapScreenActive
+
+/**
+ * View-local phone NavigateMapCanvas filter that keeps the idle/arrived map clean and strips
+ * expired, historical/heatmap, under-car, and passed-behind markers locally without altering
+ * shared SABRE or Android Auto pipelines.
+ */
+private object PhoneNavigateMapAlertFilter {
+    const val MAX_ALERT_AGE_SECONDS: Long = 30L * 60L // 30 minutes
+    const val UNDER_CAR_CLEARANCE_METERS: Double = 35.0
+    const val FRESHNESS_TICK_INTERVAL_MS: Long = 30_000L
+    private const val EPOCH_MILLIS_THRESHOLD: Long = 10_000_000_000L
+
+    private val HISTORICAL_OR_HEATMAP_SOURCE_TOKENS = listOf(
+        "HEATMAP",
+        "HISTORICAL",
+        "HISTORY",
+        "ARCHIVE",
+        "HEAT_ZONE",
+        "HEATZONE",
+        "CLUSTER",
+        "TRAP_ZONE"
+    )
+
+    private val HISTORICAL_OR_HEATMAP_ID_PREFIXES = listOf(
+        "HEATMAP_",
+        "HIST_",
+        "HISTORICAL_",
+        "ZONE_"
+    )
+
+    fun isHistoricalOrHeatmapAlert(alert: RoadAlert): Boolean {
+        val sourceUpper = alert.source.trim().uppercase(Locale.US)
+        if (HISTORICAL_OR_HEATMAP_SOURCE_TOKENS.any { token -> sourceUpper.contains(token) }) {
+            return true
+        }
+        val idUpper = alert.id.trim().uppercase(Locale.US)
+        if (HISTORICAL_OR_HEATMAP_ID_PREFIXES.any { prefix -> idUpper.startsWith(prefix) }) {
+            return true
+        }
+        val subtypeUpper = alert.rawSubtype.trim().uppercase(Locale.US)
+        if (subtypeUpper.contains("HEATMAP") || subtypeUpper.contains("HISTORICAL")) {
+            return true
+        }
+        return false
+    }
+
+    fun isExpiredOrStale(alert: RoadAlert, nowEpochMs: Long): Boolean {
+        val rawTs = alert.timestampSec
+        if (rawTs <= 0L) return true
+        val normalizedTsSec = if (rawTs > EPOCH_MILLIS_THRESHOLD) rawTs / 1_000L else rawTs
+        val nowSec = nowEpochMs / 1_000L
+        val ageSec = nowSec - normalizedTsSec
+        return ageSec > MAX_ALERT_AGE_SECONDS
+    }
+
+    fun isUnderCar(lat: Double, lng: Double, carPoint: LatLngPoint?): Boolean {
+        if (carPoint == null || !lat.isFinite() || !lng.isFinite()) return false
+        return AheadFilter.haversineMeters(carPoint, LatLngPoint(lat, lng)) <= UNDER_CAR_CLEARANCE_METERS
+    }
+
+    fun filterActiveRouteAlerts(
+        isRouteInProgress: Boolean,
+        alerts: List<RoadAlert>,
+        carPoint: LatLngPoint?,
+        carHeadingDeg: Double?,
+        routePoints: List<LatLngPoint>,
+        nowEpochMs: Long
+    ): List<RoadAlert> {
+        if (!isRouteInProgress || alerts.isEmpty()) return emptyList()
+        return alerts.filter { alert ->
+            if (!alert.lat.isFinite() || !alert.lng.isFinite()) return@filter false
+            if (alert.lat == 0.0 && alert.lng == 0.0) return@filter false
+            if (isHistoricalOrHeatmapAlert(alert)) return@filter false
+            if (isExpiredOrStale(alert, nowEpochMs)) return@filter false
+            if (isUnderCar(alert.lat, alert.lng, carPoint)) return@filter false
+            if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
+                    eventLat = alert.lat,
+                    eventLng = alert.lng,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = routePoints
+                )
+            ) {
+                return@filter false
+            }
+            true
+        }
+    }
+}
 
 /**
  * Clean, full-bleed phone route overview map canvas.
@@ -144,15 +235,14 @@ internal fun RouteOverviewMapCanvas(
     settings: RadarHudSettings = RadarHudSettings(),
     deadReckoningState: DeadReckoningState = DeadReckoningState(),
     sabreAlerts: List<RoadAlert> = emptyList(),
-    onMapViewThemeChange: ((MapViewTheme) -> Unit)? = null,
-    onReportWazeClick: (() -> Unit)? = null
+    tripCompleted: Boolean = false,
+    onMapViewThemeChange: ((MapViewTheme) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
     val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
     val dismissedSabreAlertIds by RadarAppState.dismissedSabreAlertIds.collectAsStateWithLifecycle()
-    val isWzSabreInstalled by RadarAppState.isWzSabreInstalled.collectAsStateWithLifecycle()
     val upcomingRoadControls by RadarAppState.upcomingRoadControls.collectAsStateWithLifecycle()
     val activeVehicleProfile by RadarAppState.activeVehicleProfile.collectAsStateWithLifecycle()
     val activeHazardIconScale = remember(activeVehicleProfile) {
@@ -221,6 +311,7 @@ internal fun RouteOverviewMapCanvas(
     var lastAppliedKeyRevision by remember { mutableStateOf(tomTomKeyRevision) }
 
     val hasActiveRoute = routeAlternatives.isNotEmpty() || routePoints.size >= 2 || activeDestination != null
+    val isRouteInProgress = hasActiveRoute && !tripCompleted
 
     val routeSetSignature = remember(activeDestination?.placeId, routeAlternatives, routePoints.size) {
         buildString {
@@ -350,7 +441,6 @@ internal fun RouteOverviewMapCanvas(
     val activeRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
     val activeThreatUiState by RadarAppState.activeThreatUiState.collectAsStateWithLifecycle()
     val bandDashboard by RadarAppState.bandDashboardState.collectAsStateWithLifecycle()
-    val liveSabreAlerts by RadarAppState.filteredSabreAlerts.collectAsStateWithLifecycle()
     val banditModeEnabled by RadarAppState.banditModeEnabled.collectAsStateWithLifecycle()
     val banditCarAvatarEnabled by RadarAppState.banditCarAvatarEnabled.collectAsStateWithLifecycle()
     val banditAlertFlashesEnabled by RadarAppState.banditAlertFlashesEnabled.collectAsStateWithLifecycle()
@@ -363,6 +453,38 @@ internal fun RouteOverviewMapCanvas(
             banditModeEnabled = banditModeEnabled,
             themeState = cockpitThemeState,
             pitWallPreferences = pitWallPreferences
+        )
+    }
+
+    var alertClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isRouteInProgress, isMapPaused) {
+        if (!isRouteInProgress || isMapPaused) return@LaunchedEffect
+        alertClockEpochMs = System.currentTimeMillis()
+        while (true) {
+            delay(PhoneNavigateMapAlertFilter.FRESHNESS_TICK_INTERVAL_MS)
+            alertClockEpochMs = System.currentTimeMillis()
+        }
+    }
+    val currentCarPoint = remember(currentLocation?.latitude, currentLocation?.longitude) {
+        currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+    }
+    val currentCarHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        ?: headingSession.currentHeadingDeg?.toDouble()
+    val filteredPhoneMapAlerts = remember(
+        isRouteInProgress,
+        sabreAlerts,
+        currentCarPoint,
+        currentCarHeadingDeg,
+        routePoints,
+        alertClockEpochMs
+    ) {
+        PhoneNavigateMapAlertFilter.filterActiveRouteAlerts(
+            isRouteInProgress = isRouteInProgress,
+            alerts = sabreAlerts,
+            carPoint = currentCarPoint,
+            carHeadingDeg = currentCarHeadingDeg,
+            routePoints = routePoints,
+            nowEpochMs = alertClockEpochMs
         )
     }
 
@@ -379,13 +501,23 @@ internal fun RouteOverviewMapCanvas(
             else -> 0.0
         }
     }
-    val hasLiveBogeyOrPoliceAlert = remember(activeRadarAlert, activeThreatUiState, bandDashboard, liveSabreAlerts, sabreAlerts) {
-        MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
-            activeRadarAlert = activeRadarAlert,
-            bandDashboard = bandDashboard,
-            sabreAlerts = if (liveSabreAlerts.isNotEmpty()) liveSabreAlerts else sabreAlerts,
-            activeThreatUiState = activeThreatUiState
-        )
+    val hasLiveBogeyOrPoliceAlert = remember(
+        isRouteInProgress,
+        activeRadarAlert,
+        activeThreatUiState,
+        bandDashboard,
+        filteredPhoneMapAlerts
+    ) {
+        if (!isRouteInProgress) {
+            false
+        } else {
+            MysteryAnimationFrame.hasActiveBogeyOrPoliceAlert(
+                activeRadarAlert = activeRadarAlert,
+                bandDashboard = bandDashboard,
+                sabreAlerts = filteredPhoneMapAlerts,
+                activeThreatUiState = activeThreatUiState
+            )
+        }
     }
     val telemetryGaugeState by RadarAppState.telemetryGaugeState.collectAsStateWithLifecycle()
     val liveLongitudinalG = remember(telemetryGaugeState.currentLongitudinalG, currentLocation?.time) {
@@ -395,15 +527,25 @@ internal fun RouteOverviewMapCanvas(
             TelemetryRenderDataHub.sanitizeAxisG(telemetryGaugeState.currentLongitudinalG.toFloat())
         }
     }
-    val hasLiveReactiveAlert = remember(activeRadarAlert, activeThreatUiState, bandDashboard, liveSabreAlerts, sabreAlerts) {
-        ReactiveAvatarEffectsState.hasActiveBogeyOrSabreAlert(
-            activeRadarAlert = activeRadarAlert,
-            bandDashboard = bandDashboard,
-            sabreAlerts = if (liveSabreAlerts.isNotEmpty()) liveSabreAlerts else sabreAlerts,
-            activeThreatUiState = activeThreatUiState
-        )
+    val hasLiveReactiveAlert = remember(
+        isRouteInProgress,
+        activeRadarAlert,
+        activeThreatUiState,
+        bandDashboard,
+        filteredPhoneMapAlerts
+    ) {
+        if (!isRouteInProgress) {
+            false
+        } else {
+            ReactiveAvatarEffectsState.hasActiveBogeyOrSabreAlert(
+                activeRadarAlert = activeRadarAlert,
+                bandDashboard = bandDashboard,
+                sabreAlerts = filteredPhoneMapAlerts,
+                activeThreatUiState = activeThreatUiState
+            )
+        }
     }
-    val alertFlashesAllowed = avatarAppearance.isAlertFlashesAllowed
+    val alertFlashesAllowed = isRouteInProgress && avatarAppearance.isAlertFlashesAllowed
     val hasActiveAlertForHalo = alertFlashesAllowed && hasLiveReactiveAlert
     val banditOverrideActive = banditModeEnabled && banditCarAvatarEnabled
     val needsLiveMysteryTicker = remember(
@@ -515,12 +657,21 @@ internal fun RouteOverviewMapCanvas(
     val isPitWallWetTrack = remember(ambientWeather) {
         com.example.overlays.PitWallVehicleAvatarRenderer.isWetTrackActive(ambientWeather)
     }
-    val hasPitWallBogeyOrGhostTail = remember(activeRadarAlert, bandDashboard, activeThreatUiState) {
-        com.example.overlays.PitWallVehicleAvatarRenderer.hasActiveBogeyOrGhostTail(
-            activeRadarAlert = activeRadarAlert,
-            bandDashboard = bandDashboard,
-            activeThreatUiState = activeThreatUiState
-        )
+    val hasPitWallBogeyOrGhostTail = remember(
+        isRouteInProgress,
+        activeRadarAlert,
+        bandDashboard,
+        activeThreatUiState
+    ) {
+        if (!isRouteInProgress) {
+            false
+        } else {
+            com.example.overlays.PitWallVehicleAvatarRenderer.hasActiveBogeyOrGhostTail(
+                activeRadarAlert = activeRadarAlert,
+                bandDashboard = bandDashboard,
+                activeThreatUiState = activeThreatUiState
+            )
+        }
     }
     val needsPitWallRainLightTicker = remember(
         runtimeTheme,
@@ -718,9 +869,10 @@ internal fun RouteOverviewMapCanvas(
         mapView.invalidate()
     }
 
-    // Render opt-in 0.5-mile upcoming traffic light & stop sign pins below active vehicle/route/police threat markers
+    // Render opt-in 0.5-mile upcoming traffic light & stop sign pins ONLY while a route is actively in progress
     LaunchedEffect(
         mapView,
+        isRouteInProgress,
         settings.showRoadControlsEnabled,
         upcomingRoadControls,
         activeHazardIconScale,
@@ -731,15 +883,19 @@ internal fun RouteOverviewMapCanvas(
         isMapPaused
     ) {
         if (isMapPaused) return@LaunchedEffect
-        if (roadControlMarkerOverlays.isNotEmpty()) {
+        val hadExistingRoadControls = roadControlMarkerOverlays.isNotEmpty()
+        if (hadExistingRoadControls) {
             mapView.overlays.removeAll(roadControlMarkerOverlays)
             roadControlMarkerOverlays.clear()
         }
-        if (settings.showRoadControlsEnabled && upcomingRoadControls.isNotEmpty()) {
+        if (isRouteInProgress && settings.showRoadControlsEnabled && upcomingRoadControls.isNotEmpty()) {
             val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
             val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
                 ?: headingSession.currentHeadingDeg?.toDouble()
             upcomingRoadControls.take(32).forEach { rc ->
+                if (PhoneNavigateMapAlertFilter.isUnderCar(rc.latitude, rc.longitude, carPoint)) {
+                    return@forEach
+                }
                 if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
                         eventLat = rc.latitude,
                         eventLng = rc.longitude,
@@ -789,16 +945,17 @@ internal fun RouteOverviewMapCanvas(
                 mapView.overlays.add(marker)
             }
             mapView.invalidate()
-        } else {
+        } else if (hadExistingRoadControls) {
             mapView.invalidate()
         }
     }
 
-    // Render viewport-locked WzSabre alert markers (desaturated/grayed-out when dismissed;
-    // auto-dismiss passed events > 150 ft behind vehicle)
+    // Render locally filtered WzSabre alert markers ONLY while a route is actively in progress
+    // (excludes stale > 30 min, historical/heatmap, under-car <= 35 m, and passed > 150 ft markers)
     LaunchedEffect(
         mapView,
-        sabreAlerts,
+        isRouteInProgress,
+        filteredPhoneMapAlerts,
         dismissedSabreAlertIds,
         activeHazardIconScale,
         currentLocation?.latitude,
@@ -808,25 +965,23 @@ internal fun RouteOverviewMapCanvas(
         isMapPaused
     ) {
         if (isMapPaused) return@LaunchedEffect
-        if (sabreAlerts.isEmpty() && sabreMarkerOverlays.isEmpty()) return@LaunchedEffect
-        if (sabreMarkerOverlays.isNotEmpty()) {
+        val hadExistingMarkers = sabreMarkerOverlays.isNotEmpty()
+        if (!isRouteInProgress || filteredPhoneMapAlerts.isEmpty()) {
+            if (hadExistingMarkers) {
+                mapView.overlays.removeAll(sabreMarkerOverlays)
+                sabreMarkerOverlays.clear()
+                mapView.invalidate()
+            }
+            return@LaunchedEffect
+        }
+        if (hadExistingMarkers) {
             mapView.overlays.removeAll(sabreMarkerOverlays)
             sabreMarkerOverlays.clear()
         }
         val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
         val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
             ?: headingSession.currentHeadingDeg?.toDouble()
-        sabreAlerts.forEach { alert ->
-            if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
-                    eventLat = alert.lat,
-                    eventLng = alert.lng,
-                    carPoint = carPoint,
-                    carHeadingDeg = carHeadingDeg,
-                    routePoints = routePoints
-                )
-            ) {
-                return@forEach
-            }
+        filteredPhoneMapAlerts.forEach { alert ->
             val isDismissed = alert.id in dismissedSabreAlertIds
             val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
             val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
@@ -1244,37 +1399,6 @@ internal fun RouteOverviewMapCanvas(
                         }
                     }
                 }
-            }
-        }
-
-        // Bottom-left REPORT button strictly gated by RadarAppState.isWzSabreInstalled (auto-hidden when WzSabre is absent)
-        if (isWzSabreInstalled && onReportWazeClick != null) {
-            Button(
-                onClick = onReportWazeClick,
-                shape = RoundedCornerShape(22.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tc.cardElevated.copy(alpha = 0.96f),
-                    contentColor = tc.warningAccent
-                ),
-                border = BorderStroke(1.dp, tc.warningAccent.copy(alpha = 0.65f)),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, bottom = if (!hasTomTomKey) 88.dp else 18.dp)
-                    .heightIn(min = 48.dp)
-                    .testTag("phone_map_report_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Warning,
-                    contentDescription = "Report road hazard",
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "REPORT",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 6.dp)
-                )
             }
         }
 
