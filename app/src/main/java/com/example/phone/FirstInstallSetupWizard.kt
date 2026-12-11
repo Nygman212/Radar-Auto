@@ -84,7 +84,7 @@ private enum class FirstInstallRadarChoice(
     ),
     STANDALONE_GPS(
         title = "No Detector (Standalone GPS)",
-        subtitle = "Use WzSabre Waze alerts, OSM/imported speed cameras, and map HUD without BLE radar",
+        subtitle = "Use WzSabre Waze alerts, OpenStreetMap speed cameras, and map HUD without BLE radar",
         adapterType = AdapterType.AUTO,
         isStandaloneGpsOnly = true
     )

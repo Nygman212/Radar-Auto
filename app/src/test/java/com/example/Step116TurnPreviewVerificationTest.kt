@@ -69,7 +69,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w360dp-h800dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class Step116TurnPreviewVerificationTest {
 
     @get:Rule
@@ -269,9 +269,13 @@ class Step116TurnPreviewVerificationTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("settings_screen_list")
-            .performScrollToNode(hasTestTag("section_corridor_filters"))
-        composeRule.onNodeWithTag("section_corridor_filters").performClick()
+        composeRule.onNodeWithTag("settings_accordion_map_header")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("section_corridor_filters")
+            .performScrollTo()
+            .performClick()
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("corridor_highway_turn_tolerances_group")

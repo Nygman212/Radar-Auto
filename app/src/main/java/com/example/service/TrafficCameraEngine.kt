@@ -580,7 +580,9 @@ object OverpassCameraClient {
  * deduplication.
  */
 class TrafficCameraRepository(
-    private val dao: TrafficCameraDao
+    private val dao: TrafficCameraDao,
+    private val mirrors: List<String> = OverpassCameraClient.OVERPASS_MIRRORS,
+    private val isUnmeteredWifiProvider: (Context) -> Boolean = { CameraNetworkPolicy.isOnUnmeteredWifi(it) }
 ) {
     constructor(context: Context) : this(
         dao = RadarAlertDatabase.getInstance(context).trafficCameraDao()
@@ -749,7 +751,8 @@ class TrafficCameraRepository(
             lat = location.latitude,
             lng = location.longitude,
             radiusMiles = safeRadiusMi,
-            nowMs = nowMs
+            nowMs = nowMs,
+            mirrors = mirrors
         )
         if (fetchResult.isSuccess) {
             val (fetchedOsm, mirrorUrl) = fetchResult.getOrThrow()
@@ -801,7 +804,7 @@ class TrafficCameraRepository(
         cachedCameraCount: Int,
         nowMs: Long = System.currentTimeMillis()
     ): RegionalCameraRefreshResult? = withContext(Dispatchers.IO) {
-        val isUnmeteredWifi = CameraNetworkPolicy.isOnUnmeteredWifi(context)
+        val isUnmeteredWifi = isUnmeteredWifiProvider(context)
         val eligible = shouldRunWeeklyAutoRefresh(
             weeklyWifiAutoRefreshEnabled = weeklyWifiAutoRefreshEnabled,
             isOnUnmeteredWifi = isUnmeteredWifi,

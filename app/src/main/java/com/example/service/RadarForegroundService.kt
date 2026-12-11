@@ -2017,7 +2017,7 @@ class RadarForegroundService : Service() {
                     radiusMiles = radiusMi,
                     weeklyWifiAutoRefreshEnabled = settings.cameraWeeklyWifiAutoRefreshEnabled,
                     lastUpdatedMs = dbStatus.lastUpdatedMs,
-                    cachedCameraCount = cachedTrafficCameras.size,
+                    cachedCameraCount = RadarAppState.trafficCameras.value.size,
                     nowMs = nowMs
                 ) ?: return@launch
 
@@ -2202,7 +2202,7 @@ class RadarForegroundService : Service() {
     ) {
         val activeCam = TrafficCameraAlertEngine.findNearestAheadCamera(
             location = location,
-            cameras = cachedTrafficCameras,
+            cameras = RadarAppState.trafficCameras.value,
             settings = settings,
             nowMs = nowMs
         )

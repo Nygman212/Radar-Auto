@@ -360,7 +360,7 @@ internal fun SettingsTrafficCameraDatabaseCard(
 
             // Primary 1-Tap Update Cameras Now Button + Subtle Hold-to-Clear (responsive for narrow 2-column panes)
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val stackActionsVertically = maxWidth < 300.dp
+                val stackActionsVertically = maxWidth < 320.dp
                 val renderUpdateButton: @Composable (Modifier) -> Unit = { buttonModifier ->
                     FilledTonalButton(
                         onClick = {
@@ -418,8 +418,9 @@ internal fun SettingsTrafficCameraDatabaseCard(
                     ) { isHolding ->
                         Row(
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
                         ) {
@@ -459,7 +460,7 @@ internal fun SettingsTrafficCameraDatabaseCard(
                     ) {
                         renderUpdateButton(Modifier.weight(1f))
                         if (totalCount > 0) {
-                            renderClearButton(Modifier, "Clear")
+                            renderClearButton(Modifier.width(96.dp), "Clear")
                         }
                     }
                 }
