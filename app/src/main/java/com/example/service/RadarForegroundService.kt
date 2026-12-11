@@ -2029,22 +2029,28 @@ class RadarForegroundService : Service() {
                         redLightCameraCount = result.counts.redLightCameraCount,
                         combinedCameraCount = result.counts.combinedCameraCount,
                         totalCameraCount = result.counts.totalCameraCount,
-                        lastUpdatedMs = result.updatedAtMs
+                        lastUpdatedMs = result.updatedAtMs,
+                        lastMirrorLabel = result.mirrorLabel
                     )
                     RadarAppState.updateTrafficCameraRefreshState(
                         isRefreshing = false,
-                        message = "Weekly Wi-Fi sync complete (${result.counts.totalCameraCount} cameras • ${radiusMi} mi via ${center.sourceLabel})",
-                        isError = false
+                        message = result.formatUserStatusMessage(
+                            radiusMiles = radiusMi,
+                            centerSourceLabel = center.sourceLabel,
+                            isWeeklyAutoRefresh = true
+                        ),
+                        isError = false,
+                        mirrorLabel = result.mirrorLabel
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
-                        "Weekly Wi-Fi OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                        "Weekly Wi-Fi OSM refresh complete (${result.formatTechnicalAttemptsSummary()}): SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
                             "Combo=${result.counts.combinedCameraCount} Total=${result.counts.totalCameraCount} (${radiusMi} mi via ${center.sourceLabel})"
                     )
                 } else {
                     RadarAppState.appendLog(
                         "CAMERAS",
-                        "Weekly Wi-Fi OSM refresh deferred (${result.errorMessage ?: "Unavailable"}) — keeping cached cameras",
+                        "Weekly Wi-Fi OSM refresh deferred (${result.formatTechnicalAttemptsSummary()}) — keeping ${result.counts.totalCameraCount} cached camera(s)",
                         isWarning = true
                     )
                 }
@@ -2054,7 +2060,13 @@ class RadarForegroundService : Service() {
 
     private fun refreshRegionalCamerasNowAsync() {
         cameraRefreshJob?.cancel()
-        RadarAppState.updateTrafficCameraRefreshState(isRefreshing = true)
+        RadarAppState.updateTrafficCameraRefreshState(
+            isRefreshing = true,
+            message = OverpassCameraClient.formatLiveProgressMessage(
+                label = OverpassCameraClient.PRIMARY_LABEL,
+                isFallback = false
+            )
+        )
         cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
                 val center = resolveCameraDownloadCenter(RadarAppState.currentLocation.value)
@@ -2077,7 +2089,16 @@ class RadarForegroundService : Service() {
                 val result = trafficCameraRepository.refreshRegionalCamerasNow(
                     location = center.location,
                     radiusMiles = radiusMi,
-                    nowMs = nowMs
+                    nowMs = nowMs,
+                    onMirrorAttempt = { label, isFallback ->
+                        RadarAppState.updateTrafficCameraRefreshState(
+                            isRefreshing = true,
+                            message = OverpassCameraClient.formatLiveProgressMessage(
+                                label = label,
+                                isFallback = isFallback
+                            )
+                        )
+                    }
                 )
                 cachedTrafficCameras = result.cameras
                 RadarAppState.updateTrafficCameras(result.cameras)
@@ -2087,34 +2108,42 @@ class RadarForegroundService : Service() {
                         redLightCameraCount = result.counts.redLightCameraCount,
                         combinedCameraCount = result.counts.combinedCameraCount,
                         totalCameraCount = result.counts.totalCameraCount,
-                        lastUpdatedMs = result.updatedAtMs
+                        lastUpdatedMs = result.updatedAtMs,
+                        lastMirrorLabel = result.mirrorLabel
                     )
                     RadarAppState.updateTrafficCameraRefreshState(
                         isRefreshing = false,
-                        message = "Downloaded ${result.counts.totalCameraCount} cameras (${radiusMi} mi via ${center.sourceLabel})",
-                        isError = false
+                        message = result.formatUserStatusMessage(
+                            radiusMiles = radiusMi,
+                            centerSourceLabel = center.sourceLabel
+                        ),
+                        isError = false,
+                        mirrorLabel = result.mirrorLabel
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
-                        "Regional OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                        "Regional OSM refresh complete (${result.formatTechnicalAttemptsSummary()}): SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
                             "Combo=${result.counts.combinedCameraCount} Total=${result.counts.totalCameraCount} (${radiusMi} mi via ${center.sourceLabel})"
                     )
                 } else {
                     RadarAppState.updateTrafficCameraRefreshState(
                         isRefreshing = false,
-                        message = "Overpass unavailable — kept ${result.counts.totalCameraCount} cached camera(s).",
+                        message = result.formatUserStatusMessage(
+                            radiusMiles = radiusMi,
+                            centerSourceLabel = center.sourceLabel
+                        ),
                         isError = true
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
-                        "Regional Overpass refresh unavailable (${result.errorMessage ?: "Network error"}) — keeping cached cameras",
+                        "Regional Overpass refresh failed (${result.formatTechnicalAttemptsSummary()}) — keeping ${result.counts.totalCameraCount} cached camera(s)",
                         isWarning = true
                     )
                 }
             }.onFailure { err ->
                 RadarAppState.updateTrafficCameraRefreshState(
                     isRefreshing = false,
-                    message = "Camera refresh failed — existing cache preserved.",
+                    message = "Primary and Fallback servers failed — existing cache preserved.",
                     isError = true
                 )
                 RadarAppState.appendLog(

@@ -33,6 +33,31 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
+ * Record of a single Overpass mirror attempt during a regional camera refresh.
+ */
+data class OverpassMirrorAttempt(
+    val label: String,
+    val url: String,
+    val succeeded: Boolean,
+    val httpStatusCode: Int? = null,
+    val failureReason: String? = null
+)
+
+/**
+ * Detailed outcome from [OverpassCameraClient.fetchRegionalCamerasDetailed], preserving
+ * per-endpoint attempt diagnostics alongside the winning mirror label.
+ */
+data class OverpassFetchOutcome(
+    val success: Boolean,
+    val cameras: List<TrafficCamera>,
+    val mirrorUsed: String? = null,
+    val mirrorLabel: String? = null,
+    val usedFallback: Boolean = false,
+    val attempts: List<OverpassMirrorAttempt> = emptyList(),
+    val errorMessage: String? = null
+)
+
+/**
  * Outcome of a direct regional OpenStreetMap Overpass camera download.
  * When [success] is `false`, the existing offline Room cache is preserved untouched.
  */
@@ -42,8 +67,70 @@ data class RegionalCameraRefreshResult(
     val counts: TrafficCameraDbStatus,
     val updatedAtMs: Long,
     val mirrorUsed: String? = null,
-    val errorMessage: String? = null
-)
+    val errorMessage: String? = null,
+    val mirrorLabel: String? = null,
+    val usedFallback: Boolean = false,
+    val attempts: List<OverpassMirrorAttempt> = emptyList()
+) {
+    /**
+     * Concise, human-friendly status message naming only short Primary/Fallback server labels
+     * for inline Settings feedback.
+     */
+    fun formatUserStatusMessage(
+        radiusMiles: Int,
+        centerSourceLabel: String,
+        isWeeklyAutoRefresh: Boolean = false
+    ): String {
+        if (success) {
+            val resolvedLabel = mirrorLabel
+                ?: OverpassCameraClient.friendlyLabelForMirror(
+                    mirrorUrl = mirrorUsed.orEmpty(),
+                    index = if (usedFallback) 1 else 0
+                )
+            val endpointSummary = if (usedFallback) {
+                "$resolvedLabel server after Primary failed"
+            } else {
+                "$resolvedLabel server"
+            }
+            return if (isWeeklyAutoRefresh) {
+                "Weekly Wi-Fi sync complete (${counts.totalCameraCount} cameras • ${radiusMiles} mi via $centerSourceLabel • $endpointSummary)"
+            } else {
+                "Downloaded ${counts.totalCameraCount} cameras (${radiusMiles} mi via $centerSourceLabel • $endpointSummary)"
+            }
+        }
+
+        val failedLabels = attempts
+            .filterNot { it.succeeded }
+            .map { it.label }
+            .distinct()
+            .ifEmpty { listOf(OverpassCameraClient.PRIMARY_LABEL, OverpassCameraClient.FALLBACK_LABEL) }
+
+        val failureLead = when (failedLabels.size) {
+            1 -> "${failedLabels[0]} server failed"
+            2 -> "${failedLabels[0]} and ${failedLabels[1]} servers failed"
+            else -> "${failedLabels.dropLast(1).joinToString(", ")} and ${failedLabels.last()} servers failed"
+        }
+        return "$failureLead — kept ${counts.totalCameraCount} cached camera(s)."
+    }
+
+    /**
+     * Compact technical attempt trace for Diagnostics event logs (e.g., `Primary [HTTP 429] -> Fallback [OK]`).
+     */
+    fun formatTechnicalAttemptsSummary(): String {
+        if (attempts.isEmpty()) {
+            return errorMessage ?: mirrorLabel ?: "No attempts"
+        }
+        return attempts.joinToString(" -> ") { attempt ->
+            val detail = when {
+                attempt.succeeded -> "OK"
+                attempt.httpStatusCode != null -> "HTTP ${attempt.httpStatusCode}"
+                !attempt.failureReason.isNullOrBlank() -> attempt.failureReason
+                else -> "Failed"
+            }
+            "${attempt.label} [$detail]"
+        }
+    }
+}
 
 /**
  * Resolved center coordinates and provenance label for a regional Overpass camera download.
@@ -146,6 +233,8 @@ object CameraLocationResolver {
  */
 object OverpassCameraClient {
     private const val TAG = "OverpassCameraClient"
+    const val PRIMARY_LABEL = "Primary"
+    const val FALLBACK_LABEL = "Fallback"
     const val PRIMARY_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
     const val FALLBACK_OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
     val OVERPASS_MIRRORS: List<String> = listOf(
@@ -158,10 +247,30 @@ object OverpassCameraClient {
     private const val MILES_TO_METERS = 1609.344
     private const val OVERPASS_QUERY_TIMEOUT_SEC = 25
 
-    private val httpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
+    internal val defaultHttpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
         connectTimeoutSec = 10L,
         readTimeoutSec = 30L
     )
+
+    fun friendlyLabelForMirror(mirrorUrl: String, index: Int = 0): String {
+        return when {
+            mirrorUrl.equals(PRIMARY_OVERPASS_URL, ignoreCase = true) -> PRIMARY_LABEL
+            mirrorUrl.equals(FALLBACK_OVERPASS_URL, ignoreCase = true) -> FALLBACK_LABEL
+            index == 0 -> PRIMARY_LABEL
+            index == 1 -> FALLBACK_LABEL
+            else -> "$FALLBACK_LABEL #$index"
+        }
+    }
+
+    fun formatLiveProgressMessage(label: String, isFallback: Boolean): String {
+        return if (isFallback) {
+            "Primary server unavailable — trying $label server…"
+        } else {
+            "Downloading from $label server…"
+        }
+    }
+
+    private class OverpassHttpException(val statusCode: Int, message: String) : IllegalStateException(message)
 
     fun buildOverpassQuery(
         lat: Double,
@@ -186,22 +295,38 @@ object OverpassCameraClient {
 
     /**
      * Fetches regional enforcement cameras from Overpass mirrors (`overpass-api.de` ->
-     * `overpass.kumi.systems`). Returns `(cameras, mirrorUrl)` wrapped in [Result].
+     * `overpass.kumi.systems`) with per-endpoint attempt tracking and live failover callbacks.
+     * Automatically fails over on HTTP 429, HTTP 5xx, any non-2xx HTTP status, timeouts,
+     * network/IO errors, or Overpass overload/timeout JSON remarks.
      */
-    suspend fun fetchRegionalCameras(
+    suspend fun fetchRegionalCamerasDetailed(
         lat: Double,
         lng: Double,
         radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
         nowMs: Long = System.currentTimeMillis(),
-        mirrors: List<String> = OVERPASS_MIRRORS
-    ): Result<Pair<List<TrafficCamera>, String>> = withContext(Dispatchers.IO) {
+        mirrors: List<String> = OVERPASS_MIRRORS,
+        client: OkHttpClient = defaultHttpClient,
+        onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
+    ): OverpassFetchOutcome = withContext(Dispatchers.IO) {
+        if (mirrors.isEmpty()) {
+            return@withContext OverpassFetchOutcome(
+                success = false,
+                cameras = emptyList(),
+                errorMessage = "No Overpass mirrors configured"
+            )
+        }
         val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
         val query = buildOverpassQuery(lat, lng, safeRadiusMi)
         val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
         val centerPt = LatLngPoint(lat, lng)
-        var lastFailure: Throwable = IllegalStateException("No Overpass mirrors configured")
+        val attempts = mutableListOf<OverpassMirrorAttempt>()
+        var lastErrorMessage = "Overpass request failed"
 
-        for (mirrorUrl in mirrors) {
+        for ((index, mirrorUrl) in mirrors.withIndex()) {
+            val label = friendlyLabelForMirror(mirrorUrl, index)
+            val isFallback = index > 0
+            onMirrorAttempt?.invoke(label, isFallback)
+
             val attempt = runCatching {
                 val formBody = FormBody.Builder()
                     .add("data", query)
@@ -212,27 +337,96 @@ object OverpassCameraClient {
                     .header("Accept", "application/json")
                     .post(formBody)
                     .build()
-                httpClient.newCall(request).execute().use { resp ->
+                client.newCall(request).execute().use { resp ->
+                    val code = resp.code
                     if (!resp.isSuccessful) {
-                        error("Overpass HTTP ${resp.code}")
+                        val reason = when {
+                            code == 429 -> "HTTP 429 (rate limited)"
+                            code in 500..599 -> "HTTP $code (server error)"
+                            else -> "HTTP $code"
+                        }
+                        throw OverpassHttpException(code, "Overpass $reason")
                     }
                     val body = resp.body?.string().orEmpty()
                     val parsed = parseValidatedOverpassPayload(body, nowMs)
-                    val withinRadius = parsed.filter { cam ->
+                    parsed.filter { cam ->
                         AheadFilter.haversineMeters(centerPt, LatLngPoint(cam.lat, cam.lng)) <= maxDistanceMeters
                     }
-                    withinRadius to mirrorUrl
                 }
             }
             if (attempt.isSuccess) {
-                return@withContext attempt
+                val hadPriorFailure = attempts.any { !it.succeeded }
+                attempts.add(
+                    OverpassMirrorAttempt(
+                        label = label,
+                        url = mirrorUrl,
+                        succeeded = true,
+                        httpStatusCode = 200
+                    )
+                )
+                return@withContext OverpassFetchOutcome(
+                    success = true,
+                    cameras = attempt.getOrThrow(),
+                    mirrorUsed = mirrorUrl,
+                    mirrorLabel = label,
+                    usedFallback = hadPriorFailure || isFallback,
+                    attempts = attempts.toList()
+                )
             }
-            val err = attempt.exceptionOrNull() ?: IllegalStateException("Overpass request failed")
-            lastFailure = err
-            Log.w(TAG, "Overpass mirror failed ($mirrorUrl): ${err.localizedMessage}")
+
+            val err = attempt.exceptionOrNull()
+            val httpCode = (err as? OverpassHttpException)?.statusCode
+            val reason = when {
+                httpCode != null -> "HTTP $httpCode"
+                err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException -> "timeout"
+                else -> err?.localizedMessage?.takeIf { it.isNotBlank() } ?: "request failed"
+            }
+            lastErrorMessage = err?.localizedMessage ?: reason
+            attempts.add(
+                OverpassMirrorAttempt(
+                    label = label,
+                    url = mirrorUrl,
+                    succeeded = false,
+                    httpStatusCode = httpCode,
+                    failureReason = reason
+                )
+            )
+            Log.w(TAG, "Overpass $label mirror failed ($mirrorUrl): $reason")
         }
 
-        Result.failure(lastFailure)
+        val combinedError = attempts.joinToString("; ") { "${it.label}: ${it.failureReason ?: "failed"}" }
+            .ifBlank { lastErrorMessage }
+        OverpassFetchOutcome(
+            success = false,
+            cameras = emptyList(),
+            attempts = attempts.toList(),
+            errorMessage = combinedError
+        )
+    }
+
+    /**
+     * Fetches regional enforcement cameras from Overpass mirrors (`overpass-api.de` ->
+     * `overpass.kumi.systems`). Returns `(cameras, mirrorUrl)` wrapped in [Result].
+     */
+    suspend fun fetchRegionalCameras(
+        lat: Double,
+        lng: Double,
+        radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
+        nowMs: Long = System.currentTimeMillis(),
+        mirrors: List<String> = OVERPASS_MIRRORS
+    ): Result<Pair<List<TrafficCamera>, String>> {
+        val outcome = fetchRegionalCamerasDetailed(
+            lat = lat,
+            lng = lng,
+            radiusMiles = radiusMiles,
+            nowMs = nowMs,
+            mirrors = mirrors
+        )
+        return if (outcome.success && outcome.mirrorUsed != null) {
+            Result.success(outcome.cameras to outcome.mirrorUsed)
+        } else {
+            Result.failure(IllegalStateException(outcome.errorMessage ?: "Overpass request failed"))
+        }
     }
 
     private fun parseValidatedOverpassPayload(
@@ -582,7 +776,8 @@ object OverpassCameraClient {
 class TrafficCameraRepository(
     private val dao: TrafficCameraDao,
     private val mirrors: List<String> = OverpassCameraClient.OVERPASS_MIRRORS,
-    private val isUnmeteredWifiProvider: (Context) -> Boolean = { CameraNetworkPolicy.isOnUnmeteredWifi(it) }
+    private val isUnmeteredWifiProvider: (Context) -> Boolean = { CameraNetworkPolicy.isOnUnmeteredWifi(it) },
+    private val httpClient: OkHttpClient = OverpassCameraClient.defaultHttpClient
 ) {
     constructor(context: Context) : this(
         dao = RadarAlertDatabase.getInstance(context).trafficCameraDao()
@@ -744,20 +939,22 @@ class TrafficCameraRepository(
     suspend fun refreshRegionalCamerasNow(
         location: Location,
         radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult = withContext(Dispatchers.IO) {
         val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
-        val fetchResult = OverpassCameraClient.fetchRegionalCameras(
+        val outcome = OverpassCameraClient.fetchRegionalCamerasDetailed(
             lat = location.latitude,
             lng = location.longitude,
             radiusMiles = safeRadiusMi,
             nowMs = nowMs,
-            mirrors = mirrors
+            mirrors = mirrors,
+            client = httpClient,
+            onMirrorAttempt = onMirrorAttempt
         )
-        if (fetchResult.isSuccess) {
-            val (fetchedOsm, mirrorUrl) = fetchResult.getOrThrow()
+        if (outcome.success) {
             val dedupedOsm = deduplicateCameras(
-                overpassCameras = fetchedOsm,
+                overpassCameras = outcome.cameras,
                 sabreCameras = emptyList(),
                 radiusMeters = DEDUP_RADIUS_METERS
             )
@@ -769,8 +966,11 @@ class TrafficCameraRepository(
                 cameras = merged,
                 counts = counts,
                 updatedAtMs = nowMs,
-                mirrorUsed = mirrorUrl,
-                errorMessage = null
+                mirrorUsed = outcome.mirrorUsed,
+                errorMessage = null,
+                mirrorLabel = outcome.mirrorLabel,
+                usedFallback = outcome.usedFallback,
+                attempts = outcome.attempts
             )
         } else {
             val existing = loadMergedDeduplicatedCameras()
@@ -781,7 +981,10 @@ class TrafficCameraRepository(
                 counts = counts,
                 updatedAtMs = 0L,
                 mirrorUsed = null,
-                errorMessage = fetchResult.exceptionOrNull()?.localizedMessage ?: "Overpass unavailable"
+                errorMessage = outcome.errorMessage ?: "Overpass unavailable",
+                mirrorLabel = null,
+                usedFallback = false,
+                attempts = outcome.attempts
             )
         }
     }
@@ -802,7 +1005,8 @@ class TrafficCameraRepository(
         weeklyWifiAutoRefreshEnabled: Boolean,
         lastUpdatedMs: Long,
         cachedCameraCount: Int,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult? = withContext(Dispatchers.IO) {
         val isUnmeteredWifi = isUnmeteredWifiProvider(context)
         val eligible = shouldRunWeeklyAutoRefresh(
@@ -821,7 +1025,8 @@ class TrafficCameraRepository(
         refreshRegionalCamerasNow(
             location = location,
             radiusMiles = radiusMiles,
-            nowMs = nowMs
+            nowMs = nowMs,
+            onMirrorAttempt = onMirrorAttempt
         )
     }
 }

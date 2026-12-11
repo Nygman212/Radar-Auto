@@ -181,6 +181,7 @@ class SettingsStore(private val context: Context) {
         val CAMERA_DB_COMBINED_COUNT = intPreferencesKey("camera_db_combined_count")
         val CAMERA_DB_TOTAL_COUNT = intPreferencesKey("camera_db_total_count")
         val CAMERA_DB_LAST_UPDATED_MS = longPreferencesKey("camera_db_last_updated_ms")
+        val CAMERA_DB_LAST_MIRROR_LABEL = stringPreferencesKey("camera_db_last_mirror_label")
         val LEGACY_LAST_OVERPASS_CAMERA_REFRESH_AT_MS =
             longPreferencesKey("last_overpass_camera_refresh_at_ms")
         val HAS_COMPLETED_FIRST_INSTALL_SETUP = booleanPreferencesKey("has_completed_first_install_setup")
@@ -1749,6 +1750,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] ?: RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
         )
         val weeklyWifiAutoRefresh = prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] ?: true
+        val lastMirrorLabel = prefs[Keys.CAMERA_DB_LAST_MIRROR_LABEL]?.takeIf { it.isNotBlank() }
         return TrafficCameraDbStatus(
             speedCameraCount = persistedSpeed,
             redLightCameraCount = persistedRedLight,
@@ -1756,7 +1758,8 @@ class SettingsStore(private val context: Context) {
             totalCameraCount = persistedTotal,
             lastUpdatedMs = lastUpdated.coerceAtLeast(0L),
             cameraDownloadRadiusMi = radiusMi,
-            cameraWeeklyWifiAutoRefreshEnabled = weeklyWifiAutoRefresh
+            cameraWeeklyWifiAutoRefreshEnabled = weeklyWifiAutoRefresh,
+            lastMirrorLabel = lastMirrorLabel
         )
     }
 
@@ -1776,7 +1779,8 @@ class SettingsStore(private val context: Context) {
         redLightCameraCount: Int,
         combinedCameraCount: Int,
         totalCameraCount: Int,
-        lastUpdatedMs: Long
+        lastUpdatedMs: Long,
+        lastMirrorLabel: String? = null
     ): TrafficCameraDbStatus {
         var updated = TrafficCameraDbStatus()
         context.radarSettingsDataStore.edit { prefs ->
@@ -1784,11 +1788,16 @@ class SettingsStore(private val context: Context) {
             val safeRedLight = redLightCameraCount.coerceAtLeast(0)
             val safeCombined = combinedCameraCount.coerceAtLeast(0)
             val safeTotal = totalCameraCount.coerceAtLeast(safeSpeed + safeRedLight + safeCombined)
+            val safeUpdatedMs = lastUpdatedMs.coerceAtLeast(0L)
             prefs[Keys.CAMERA_DB_SPEED_COUNT] = safeSpeed
             prefs[Keys.CAMERA_DB_RED_LIGHT_COUNT] = safeRedLight
             prefs[Keys.CAMERA_DB_COMBINED_COUNT] = safeCombined
             prefs[Keys.CAMERA_DB_TOTAL_COUNT] = safeTotal
-            prefs[Keys.CAMERA_DB_LAST_UPDATED_MS] = lastUpdatedMs.coerceAtLeast(0L)
+            prefs[Keys.CAMERA_DB_LAST_UPDATED_MS] = safeUpdatedMs
+            when {
+                safeUpdatedMs <= 0L -> prefs.remove(Keys.CAMERA_DB_LAST_MIRROR_LABEL)
+                !lastMirrorLabel.isNullOrBlank() -> prefs[Keys.CAMERA_DB_LAST_MIRROR_LABEL] = lastMirrorLabel.trim()
+            }
             updated = parseTrafficCameraDbStatus(prefs)
         }
         RadarAppState.updateTrafficCameraDbStatus(updated)

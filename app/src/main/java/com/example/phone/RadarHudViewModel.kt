@@ -690,11 +690,22 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                                     redLightCameraCount = result.counts.redLightCameraCount,
                                     combinedCameraCount = result.counts.combinedCameraCount,
                                     totalCameraCount = result.counts.totalCameraCount,
-                                    lastUpdatedMs = result.updatedAtMs
+                                    lastUpdatedMs = result.updatedAtMs,
+                                    lastMirrorLabel = result.mirrorLabel
+                                )
+                                RadarAppState.updateTrafficCameraRefreshState(
+                                    isRefreshing = false,
+                                    message = result.formatUserStatusMessage(
+                                        radiusMiles = currentSettings.clampedCameraDownloadRadiusMi,
+                                        centerSourceLabel = center.sourceLabel,
+                                        isWeeklyAutoRefresh = true
+                                    ),
+                                    isError = false,
+                                    mirrorLabel = result.mirrorLabel
                                 )
                                 RadarAppState.appendLog(
                                     "CAMERAS",
-                                    "Weekly Wi-Fi OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                                    "Weekly Wi-Fi OSM refresh complete (${result.formatTechnicalAttemptsSummary()}): SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
                                         "Total=${result.counts.totalCameraCount} (${currentSettings.clampedCameraDownloadRadiusMi} mi via ${center.sourceLabel})"
                                 )
                             }
@@ -834,7 +845,13 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             RadarAppState.requestRefreshRegionalCamerasNow()
             return
         }
-        RadarAppState.updateTrafficCameraRefreshState(isRefreshing = true)
+        RadarAppState.updateTrafficCameraRefreshState(
+            isRefreshing = true,
+            message = com.example.service.OverpassCameraClient.formatLiveProgressMessage(
+                label = com.example.service.OverpassCameraClient.PRIMARY_LABEL,
+                isFallback = false
+            )
+        )
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val appCtx = getApplication<Application>()
@@ -867,7 +884,16 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 val result = repo.refreshRegionalCamerasNow(
                     location = center.location,
                     radiusMiles = radiusMi,
-                    nowMs = nowMs
+                    nowMs = nowMs,
+                    onMirrorAttempt = { label, isFallback ->
+                        RadarAppState.updateTrafficCameraRefreshState(
+                            isRefreshing = true,
+                            message = com.example.service.OverpassCameraClient.formatLiveProgressMessage(
+                                label = label,
+                                isFallback = isFallback
+                            )
+                        )
+                    }
                 )
                 RadarAppState.updateTrafficCameras(result.cameras)
                 if (result.success) {
@@ -876,34 +902,42 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                         redLightCameraCount = result.counts.redLightCameraCount,
                         combinedCameraCount = result.counts.combinedCameraCount,
                         totalCameraCount = result.counts.totalCameraCount,
-                        lastUpdatedMs = result.updatedAtMs
+                        lastUpdatedMs = result.updatedAtMs,
+                        lastMirrorLabel = result.mirrorLabel
                     )
                     RadarAppState.updateTrafficCameraRefreshState(
                         isRefreshing = false,
-                        message = "Downloaded ${result.counts.totalCameraCount} cameras (${radiusMi} mi via ${center.sourceLabel})",
-                        isError = false
+                        message = result.formatUserStatusMessage(
+                            radiusMiles = radiusMi,
+                            centerSourceLabel = center.sourceLabel
+                        ),
+                        isError = false,
+                        mirrorLabel = result.mirrorLabel
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
-                        "Regional OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                        "Regional OSM refresh complete (${result.formatTechnicalAttemptsSummary()}): SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
                             "Combo=${result.counts.combinedCameraCount} Total=${result.counts.totalCameraCount} (${radiusMi} mi via ${center.sourceLabel})"
                     )
                 } else {
                     RadarAppState.updateTrafficCameraRefreshState(
                         isRefreshing = false,
-                        message = "Overpass unavailable — kept ${result.counts.totalCameraCount} cached camera(s).",
+                        message = result.formatUserStatusMessage(
+                            radiusMiles = radiusMi,
+                            centerSourceLabel = center.sourceLabel
+                        ),
                         isError = true
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
-                        "Regional Overpass refresh unavailable (${result.errorMessage ?: "Network error"}) — keeping cached cameras",
+                        "Regional Overpass refresh failed (${result.formatTechnicalAttemptsSummary()}) — keeping ${result.counts.totalCameraCount} cached camera(s)",
                         isWarning = true
                     )
                 }
             }.onFailure { err ->
                 RadarAppState.updateTrafficCameraRefreshState(
                     isRefreshing = false,
-                    message = "Camera refresh failed — existing cache preserved.",
+                    message = "Primary and Fallback servers failed — existing cache preserved.",
                     isError = true
                 )
                 RadarAppState.appendLog(
@@ -927,12 +961,14 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     redLightCameraCount = 0,
                     combinedCameraCount = 0,
                     totalCameraCount = 0,
-                    lastUpdatedMs = 0L
+                    lastUpdatedMs = 0L,
+                    lastMirrorLabel = null
                 )
                 RadarAppState.updateTrafficCameraRefreshState(
                     isRefreshing = false,
                     message = "Cached cameras cleared.",
-                    isError = false
+                    isError = false,
+                    clearMirrorLabel = true
                 )
                 RadarAppState.appendLog("CAMERAS", "Cleared cached regional traffic cameras")
             }.onFailure { err ->

@@ -2941,7 +2941,8 @@ data class TrafficCameraDbStatus(
     val cameraWeeklyWifiAutoRefreshEnabled: Boolean = true,
     val isRefreshing: Boolean = false,
     val lastRefreshMessage: String? = null,
-    val lastRefreshWasError: Boolean = false
+    val lastRefreshWasError: Boolean = false,
+    val lastMirrorLabel: String? = null
 ) {
     /** Total speed-enforcing cameras (Speed-only + Combined). */
     val effectiveSpeedCameraCount: Int get() = speedCameraCount + combinedCameraCount

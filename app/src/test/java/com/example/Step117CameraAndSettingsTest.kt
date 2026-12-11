@@ -22,6 +22,7 @@ import com.example.db.TrafficCameraDao
 import com.example.db.TrafficCameraEntity
 import com.example.phone.RadarHudViewModel
 import com.example.phone.SettingsScreen
+import com.example.phone.buildDiagnosticsSystemSnapshot
 import com.example.service.MapsConfig
 import com.example.service.OverpassCameraClient
 import com.example.service.TrafficCameraRepository
@@ -131,7 +132,8 @@ class Step117CameraAndSettingsTest {
 
     private class LocalStubHttpServer(
         private val statusCode: Int,
-        private val responseBody: String
+        private val responseBody: String,
+        private val responseDelayMs: Long = 0L
     ) : AutoCloseable {
         private val socket = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         private val running = AtomicBoolean(true)
@@ -171,6 +173,9 @@ class Step117CameraAndSettingsTest {
                         }
                     }
                     requestCount.incrementAndGet()
+                    if (responseDelayMs > 0L) {
+                        runCatching { Thread.sleep(responseDelayMs) }
+                    }
                     val bodyBytes = responseBody.toByteArray(StandardCharsets.UTF_8)
                     val reason = if (statusCode == 200) "OK" else "Error"
                     val headers = "HTTP/1.1 $statusCode $reason\r\n" +
@@ -760,5 +765,174 @@ class Step117CameraAndSettingsTest {
         assertEquals(0, composeRule.onAllNodesWithTag("slider_corridor_city_compound_turn_gap").fetchSemanticsNodes().size)
         composeRule.onNodeWithTag("corridor_highway_then_native_aa_note").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("corridor_city_then_native_aa_note").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun check7_overpassFallbackOn429TimeoutAndStatusFeedback() = runBlocking {
+        // Verify default mirror list includes Primary -> kumi.systems Fallback
+        assertEquals(
+            listOf(
+                "https://overpass-api.de/api/interpreter",
+                "https://overpass.kumi.systems/api/interpreter"
+            ),
+            OverpassCameraClient.OVERPASS_MIRRORS
+        )
+        assertEquals(
+            OverpassCameraClient.PRIMARY_LABEL,
+            OverpassCameraClient.friendlyLabelForMirror(OverpassCameraClient.PRIMARY_OVERPASS_URL, 0)
+        )
+        assertEquals(
+            OverpassCameraClient.FALLBACK_LABEL,
+            OverpassCameraClient.friendlyLabelForMirror(OverpassCameraClient.FALLBACK_OVERPASS_URL, 1)
+        )
+
+        val validJson = """
+            {
+              "elements": [
+                {
+                  "type": "node", "id": 7701, "lat": 40.7580, "lon": -73.9855,
+                  "tags": { "highway": "speed_camera", "maxspeed": "50 mph" }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val seededExisting = listOf(
+            TrafficCameraEntity.fromModel(
+                TrafficCamera(
+                    id = "osm_seed_1",
+                    type = TrafficCameraType.SPEED_CAMERA,
+                    lat = 40.7200,
+                    lng = -73.9200,
+                    source = "OSM",
+                    updatedAtMs = 10_000L
+                )
+            ),
+            TrafficCameraEntity.fromModel(
+                TrafficCamera(
+                    id = "sabre_seed_1",
+                    type = TrafficCameraType.RED_LIGHT_CAMERA,
+                    lat = 40.7250,
+                    lng = -73.9250,
+                    source = "SABRE",
+                    updatedAtMs = 11_000L
+                )
+            )
+        )
+
+        // 1. Primary returns HTTP 429 -> automatic failover to Fallback with live progress callbacks
+        LocalStubHttpServer(statusCode = 429, responseBody = """{"error":"rate limited"}""").use { primary429 ->
+            LocalStubHttpServer(statusCode = 200, responseBody = validJson).use { fallbackOk ->
+                val dao = FakeTrafficCameraDao(seededExisting)
+                val repo = TrafficCameraRepository(
+                    dao = dao,
+                    mirrors = listOf(primary429.url, fallbackOk.url)
+                )
+                val liveStages = mutableListOf<String>()
+                val res = repo.refreshRegionalCamerasNow(
+                    location = testLocation(),
+                    radiusMiles = 50,
+                    nowMs = 100_000L,
+                    onMirrorAttempt = { label, isFallback ->
+                        liveStages.add(OverpassCameraClient.formatLiveProgressMessage(label, isFallback))
+                    }
+                )
+                assertTrue(res.success)
+                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertTrue(res.usedFallback)
+                assertEquals(2, liveStages.size)
+                assertTrue(liveStages[0].contains("Primary server"))
+                assertTrue(liveStages[1].contains("trying Fallback server"))
+                val msg = res.formatUserStatusMessage(radiusMiles = 50, centerSourceLabel = "GPS")
+                assertTrue("Expected friendly Fallback success label, got: $msg", msg.contains("Fallback server after Primary failed"))
+                assertTrue(res.formatTechnicalAttemptsSummary().contains("HTTP 429"))
+                assertTrue(res.formatTechnicalAttemptsSummary().contains("Fallback [OK]"))
+            }
+        }
+
+        // 2. Primary times out -> automatic failover to Fallback succeeds
+        val fastTimeoutClient = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
+        LocalStubHttpServer(statusCode = 200, responseBody = validJson, responseDelayMs = 600L).use { primaryTimeout ->
+            LocalStubHttpServer(statusCode = 200, responseBody = validJson).use { fallbackOk ->
+                val dao = FakeTrafficCameraDao(seededExisting)
+                val repo = TrafficCameraRepository(
+                    dao = dao,
+                    mirrors = listOf(primaryTimeout.url, fallbackOk.url),
+                    httpClient = fastTimeoutClient
+                )
+                val res = repo.refreshRegionalCamerasNow(
+                    location = testLocation(),
+                    radiusMiles = 50,
+                    nowMs = 120_000L
+                )
+                assertTrue("Expected timeout failover to succeed", res.success)
+                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertTrue(res.usedFallback)
+                assertTrue(res.formatTechnicalAttemptsSummary().contains("timeout"))
+            }
+        }
+
+        // 3. Both Primary (429) and Fallback (503) fail -> existing OSM + SABRE cache preserved intact
+        LocalStubHttpServer(statusCode = 429, responseBody = "Too Many Requests").use { primary429 ->
+            LocalStubHttpServer(statusCode = 503, responseBody = "Service Unavailable").use { fallback503 ->
+                val dao = FakeTrafficCameraDao(seededExisting)
+                val repo = TrafficCameraRepository(
+                    dao = dao,
+                    mirrors = listOf(primary429.url, fallback503.url)
+                )
+                val failRes = repo.refreshRegionalCamerasNow(
+                    location = testLocation(),
+                    radiusMiles = 50,
+                    nowMs = 140_000L
+                )
+                assertFalse(failRes.success)
+                assertNull(failRes.mirrorLabel)
+                assertEquals(0, dao.replaceOsmCallCount)
+                assertEquals(2, failRes.cameras.size)
+                assertTrue(failRes.cameras.any { it.id == "osm_seed_1" })
+                assertTrue(failRes.cameras.any { it.id == "sabre_seed_1" })
+                val failMsg = failRes.formatUserStatusMessage(radiusMiles = 50, centerSourceLabel = "GPS")
+                assertEquals("Primary and Fallback servers failed — kept 2 cached camera(s).", failMsg)
+            }
+        }
+
+        // 4. SettingsStore persists lastMirrorLabel and Diagnostics reflects Source: Fallback + [FALLBACK] badge
+        val store = SettingsStore(appContext)
+        val saved = store.saveTrafficCameraDbMetadata(
+            speedCameraCount = 3,
+            redLightCameraCount = 2,
+            combinedCameraCount = 0,
+            totalCameraCount = 5,
+            lastUpdatedMs = 1_750_000_000_000L,
+            lastMirrorLabel = OverpassCameraClient.FALLBACK_LABEL
+        )
+        assertEquals(OverpassCameraClient.FALLBACK_LABEL, saved.lastMirrorLabel)
+        val reloaded = store.getTrafficCameraDbStatus()
+        assertEquals(OverpassCameraClient.FALLBACK_LABEL, reloaded.lastMirrorLabel)
+
+        val diagFallback = buildDiagnosticsSystemSnapshot(
+            context = appContext,
+            trafficCameraDbStatus = reloaded,
+            nowMs = 1_750_000_060_000L
+        )
+        assertEquals("[FALLBACK]", diagFallback.trafficCameraCacheItem.badgeText)
+        assertTrue(diagFallback.trafficCameraCacheItem.value.contains("Source: Fallback"))
+
+        val diagLive = buildDiagnosticsSystemSnapshot(
+            context = appContext,
+            trafficCameraDbStatus = reloaded.copy(
+                isRefreshing = true,
+                lastRefreshMessage = OverpassCameraClient.formatLiveProgressMessage(
+                    OverpassCameraClient.FALLBACK_LABEL,
+                    isFallback = true
+                )
+            ),
+            nowMs = 1_750_000_060_000L
+        )
+        assertEquals("[SYNC]", diagLive.trafficCameraCacheItem.badgeText)
+        assertTrue(diagLive.trafficCameraCacheItem.value.contains("trying Fallback server"))
     }
 }

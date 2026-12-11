@@ -273,6 +273,39 @@ internal fun SettingsTrafficCameraDatabaseCard(
                             modifier = Modifier.testTag("camera_db_last_overpass_refresh_time")
                         )
                     }
+                    dbStatus.lastMirrorLabel?.takeIf { it.isNotBlank() }?.let { mirrorLabel ->
+                        val isFallback = mirrorLabel.equals(
+                            com.example.service.OverpassCameraClient.FALLBACK_LABEL,
+                            ignoreCase = true
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Last Server",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .padding(end = 8.dp)
+                            )
+                            Text(
+                                text = "$mirrorLabel server",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isFallback) colors.warningAccent else colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("camera_db_last_mirror_source")
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -466,12 +499,17 @@ internal fun SettingsTrafficCameraDatabaseCard(
                 }
             }
 
-            // Inline success/error feedback
+            // Inline live progress / success / error feedback
             dbStatus.lastRefreshMessage?.takeIf { it.isNotBlank() }?.let { feedback ->
+                val feedbackColor = when {
+                    dbStatus.isRefreshing -> colors.accent
+                    dbStatus.lastRefreshWasError -> colors.dangerAccent
+                    else -> colors.successAccent
+                }
                 Text(
                     text = feedback,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (dbStatus.lastRefreshWasError) colors.dangerAccent else colors.successAccent,
+                    color = feedbackColor,
                     modifier = Modifier.testTag("camera_db_refresh_feedback")
                 )
             }

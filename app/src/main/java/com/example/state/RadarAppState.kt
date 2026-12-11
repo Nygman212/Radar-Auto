@@ -3660,7 +3660,9 @@ object RadarAppState {
             cameraDownloadRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(status.cameraDownloadRadiusMi),
             isRefreshing = current.isRefreshing,
             lastRefreshMessage = current.lastRefreshMessage,
-            lastRefreshWasError = current.lastRefreshWasError
+            lastRefreshWasError = current.lastRefreshWasError,
+            lastMirrorLabel = status.lastMirrorLabel
+                ?: if (status.lastUpdatedMs > 0L) current.lastMirrorLabel else null
         )
         if (current == merged) return
         _trafficCameraDbStatus.value = merged
@@ -3669,13 +3671,20 @@ object RadarAppState {
     fun updateTrafficCameraRefreshState(
         isRefreshing: Boolean,
         message: String? = null,
-        isError: Boolean = false
+        isError: Boolean = false,
+        mirrorLabel: String? = null,
+        clearMirrorLabel: Boolean = false
     ) {
         _trafficCameraDbStatus.update { current ->
             current.copy(
                 isRefreshing = isRefreshing,
                 lastRefreshMessage = message ?: if (isRefreshing) current.lastRefreshMessage else null,
-                lastRefreshWasError = if (isRefreshing) false else isError
+                lastRefreshWasError = if (isRefreshing) false else isError,
+                lastMirrorLabel = when {
+                    clearMirrorLabel -> null
+                    !mirrorLabel.isNullOrBlank() -> mirrorLabel
+                    else -> current.lastMirrorLabel
+                }
             )
         }
     }

@@ -658,13 +658,33 @@ fun buildDiagnosticsSystemSnapshot(
         append(" • Total ${trafficCameraDbStatus.totalCameraCount}")
     }
     val cameraWeeklyLabel = if (settings.cameraWeeklyWifiAutoRefreshEnabled) "Weekly Wi-Fi ON" else "Weekly Wi-Fi OFF"
+    val cameraSourceSuffix = trafficCameraDbStatus.lastMirrorLabel
+        ?.takeIf { it.isNotBlank() }
+        ?.let { " • Source: $it" }
+        .orEmpty()
+    val cameraSyncStateSuffix = when {
+        trafficCameraDbStatus.isRefreshing ->
+            trafficCameraDbStatus.lastRefreshMessage
+                ?.takeIf { it.isNotBlank() }
+                ?.let { " • $it" }
+                .orEmpty()
+        trafficCameraDbStatus.lastRefreshWasError ->
+            " • Last sync failed (cache kept)"
+        else -> ""
+    }
     val trafficCameraCacheItem = DiagnosticsHealthItem(
         label = "OSM Traffic Camera Cache",
-        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel",
-        isOk = !cameraCacheStale,
+        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel$cameraSourceSuffix$cameraSyncStateSuffix",
+        isOk = !cameraCacheStale && !trafficCameraDbStatus.lastRefreshWasError,
         badgeText = when {
+            trafficCameraDbStatus.isRefreshing -> "[SYNC]"
+            trafficCameraDbStatus.lastRefreshWasError -> "[WARN]"
             cameraLastUpdatedMs <= 0L -> "[IDLE]"
             cameraCacheStale -> "[STALE]"
+            trafficCameraDbStatus.lastMirrorLabel.equals(
+                com.example.service.OverpassCameraClient.FALLBACK_LABEL,
+                ignoreCase = true
+            ) -> "[FALLBACK]"
             else -> "[OK]"
         }
     )
