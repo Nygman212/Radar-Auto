@@ -162,10 +162,11 @@ internal object MysteryVehicleAvatarRenderer {
         isDeadReckoning: Boolean,
         auraBottomFactor: Float = 0.94f
     ) {
-        val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            shader = if (isDeadReckoning) {
-                RadialGradient(
+        // Dead-reckoning indicator aura only (zero idle light-cyan radial oval during normal day or night cruising)
+        if (isDeadReckoning) {
+            val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                shader = RadialGradient(
                     cx, h * 0.53f, w * 0.45f,
                     intArrayOf(
                         Color.argb(60, 148, 163, 184),
@@ -175,20 +176,9 @@ internal object MysteryVehicleAvatarRenderer {
                     floatArrayOf(0.45f, 0.78f, 1f),
                     Shader.TileMode.CLAMP
                 )
-            } else {
-                RadialGradient(
-                    cx, h * 0.53f, w * 0.45f,
-                    intArrayOf(
-                        Color.argb(95, 148, 226, 255),
-                        Color.argb(45, 190, 238, 255),
-                        Color.argb(0, 190, 238, 255)
-                    ),
-                    floatArrayOf(0.45f, 0.78f, 1f),
-                    Shader.TileMode.CLAMP
-                )
             }
+            canvas.drawOval(RectF(w * 0.14f, h * 0.12f, w * 0.86f, h * auraBottomFactor), auraPaint)
         }
-        canvas.drawOval(RectF(w * 0.14f, h * 0.12f, w * 0.86f, h * auraBottomFactor), auraPaint)
 
         val darkShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(if (isDeadReckoning) 135 else 180, 4, 10, 24)
@@ -861,41 +851,32 @@ internal object MysteryVehicleAvatarRenderer {
         val cy = h * 0.52f
         val discRadius = w * 0.375f
 
-        // Outer ambient saucer aura (cyan/amber glow in Night mode; subtle silver halo in Day)
-        val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            shader = when {
-                isDeadReckoning -> RadialGradient(
-                    cx, cy, discRadius * 1.25f,
-                    intArrayOf(Color.argb(70, 245, 158, 11), Color.argb(0, 245, 158, 11)),
-                    floatArrayOf(0.65f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                nightMode && frame.alertActive -> RadialGradient(
-                    cx, cy, discRadius * 1.28f,
-                    intArrayOf(
-                        Color.argb(if (frame.phaseStep % 2 == 0) 145 else 90, 34, 211, 238),
-                        Color.argb(50, 251, 191, 36),
-                        Color.argb(0, 34, 211, 238)
-                    ),
-                    floatArrayOf(0.55f, 0.80f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                nightMode -> RadialGradient(
-                    cx, cy, discRadius * 1.22f,
-                    intArrayOf(Color.argb(95, 34, 211, 238), Color.argb(0, 34, 211, 238)),
-                    floatArrayOf(0.60f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                else -> RadialGradient(
-                    cx, cy, discRadius * 1.18f,
-                    intArrayOf(Color.argb(70, 226, 232, 240), Color.argb(0, 226, 232, 240)),
-                    floatArrayOf(0.65f, 1f),
-                    Shader.TileMode.CLAMP
-                )
+        // Outer saucer aura strictly for Dead Reckoning or active alerts (zero idle day/night glow)
+        if (isDeadReckoning || frame.alertActive) {
+            val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                shader = if (isDeadReckoning) {
+                    RadialGradient(
+                        cx, cy, discRadius * 1.25f,
+                        intArrayOf(Color.argb(70, 245, 158, 11), Color.argb(0, 245, 158, 11)),
+                        floatArrayOf(0.65f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                } else {
+                    RadialGradient(
+                        cx, cy, discRadius * 1.28f,
+                        intArrayOf(
+                            Color.argb(if (frame.phaseStep % 2 == 0) 145 else 90, 34, 211, 238),
+                            Color.argb(50, 251, 191, 36),
+                            Color.argb(0, 34, 211, 238)
+                        ),
+                        floatArrayOf(0.55f, 0.80f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
             }
+            canvas.drawCircle(cx, cy, discRadius * 1.24f, auraPaint)
         }
-        canvas.drawCircle(cx, cy, discRadius * 1.24f, auraPaint)
 
         // Contrast shadow + crisp rim ring
         val shadowStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
