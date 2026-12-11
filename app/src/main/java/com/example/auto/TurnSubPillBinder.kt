@@ -302,6 +302,88 @@ object CascadingTurnPreviewEvaluator {
         }
     }
 
+    fun isHighwayTurnPreviewContext(
+        navState: ActiveNavigationState,
+        drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY
+    ): Boolean {
+        if (drivingEnvironmentMode == DrivingEnvironmentMode.HIGHWAY) return true
+        val preview = navState.activeStepPreview
+        if (preview != null && isHighwayManeuverContext(preview, drivingEnvironmentMode)) return true
+        val primary = navState.primaryStep
+        if (primary != null) {
+            if (primary.isHighwayApproach) return true
+            if (!primary.exitNumber.isNullOrBlank()) return true
+            when (primary.maneuverDirection) {
+                ManeuverDirection.RAMP_LEFT,
+                ManeuverDirection.RAMP_RIGHT,
+                ManeuverDirection.MERGE,
+                ManeuverDirection.MERGE_LEFT,
+                ManeuverDirection.MERGE_RIGHT -> return true
+                else -> Unit
+            }
+        }
+        return false
+    }
+
+    /**
+     * Evaluates whether the `NEXT` (`activeStepIndex + 1`) preview should be rendered.
+     * - If the active Highway/City Early "NEXT" setting equals [RadarHudSettings.TURN_PREVIEW_ALWAYS],
+     *   returns `true` unconditionally.
+     * - Otherwise returns `true` only when the vehicle's live distance to `activeStepIndex + 1`
+     *   is `<=` the active slider threshold.
+     */
+    fun shouldShowNextTurnPreview(
+        distanceToNextStepMeters: Int,
+        isHighwayContext: Boolean,
+        driverMode: DriverMode = DriverMode.STANDARD,
+        settings: RadarHudSettings = RadarHudSettings()
+    ): Boolean {
+        val tolerances = DriverModeSilo.resolveEffectiveTurnPreviewTolerances(
+            mode = driverMode,
+            settings = settings
+        )
+        val thresholdMiles = if (isHighwayContext) {
+            tolerances.highwayPreGateLookaheadMiles
+        } else {
+            tolerances.cityPreGateLookaheadMiles
+        }
+        if (RadarHudSettings.isTurnPreviewAlways(thresholdMiles)) return true
+        val thresholdMeters = (thresholdMiles * METERS_PER_MILE).roundToInt().coerceAtLeast(1)
+        return distanceToNextStepMeters.coerceAtLeast(0) <= thresholdMeters
+    }
+
+    /**
+     * Evaluates whether the `THEN` (`activeStepIndex + 2`) sub-pill should be rendered.
+     * - Never renders orphaned (`!isNextVisible`) and always respects the SYNC 3 / compact
+     *   viewport 1-sub-pill cap (`isCompactViewport`).
+     * - If the active Highway/City Back-to-Back ("THEN") setting equals [RadarHudSettings.TURN_PREVIEW_ALWAYS],
+     *   returns `true`.
+     * - Otherwise returns `true` only when the step-to-step gap between `NEXT` and `THEN`
+     *   is `<=` the active slider threshold.
+     */
+    fun shouldShowThenTurnPreview(
+        isNextVisible: Boolean,
+        isCompactViewport: Boolean,
+        stepToStepGapMeters: Int,
+        isHighwayContext: Boolean,
+        driverMode: DriverMode = DriverMode.STANDARD,
+        settings: RadarHudSettings = RadarHudSettings()
+    ): Boolean {
+        if (!isNextVisible || isCompactViewport) return false
+        val tolerances = DriverModeSilo.resolveEffectiveTurnPreviewTolerances(
+            mode = driverMode,
+            settings = settings
+        )
+        val thresholdMiles = if (isHighwayContext) {
+            tolerances.highwayCompoundTurnGapMiles
+        } else {
+            tolerances.cityCompoundTurnGapMiles
+        }
+        if (RadarHudSettings.isTurnPreviewAlways(thresholdMiles)) return true
+        val thresholdMeters = (thresholdMiles * METERS_PER_MILE).roundToInt().coerceAtLeast(1)
+        return stepToStepGapMeters.coerceAtLeast(0) <= thresholdMeters
+    }
+
     fun formatGapDistance(distanceMeters: Int, useMetricUnits: Boolean = false): String {
         val meters = distanceMeters.coerceAtLeast(0)
         if (useMetricUnits) {
@@ -485,17 +567,25 @@ object CascadingTurnPreviewEvaluator {
         } else {
             tolerances.cityPreGateLookaheadMiles
         }
-        val preGateLookaheadMeters = (preGateLookaheadMiles * METERS_PER_MILE)
-            .roundToInt()
-            .coerceAtLeast(primaryGateMeters)
+        val preGateLookaheadMeters = if (RadarHudSettings.isTurnPreviewAlways(preGateLookaheadMiles)) {
+            Int.MAX_VALUE
+        } else {
+            (preGateLookaheadMiles * METERS_PER_MILE)
+                .roundToInt()
+                .coerceAtLeast(primaryGateMeters)
+        }
         val compoundGapMiles = if (isHighway) {
             tolerances.highwayCompoundTurnGapMiles
         } else {
             tolerances.cityCompoundTurnGapMiles
         }
-        val compoundGapMeters = (compoundGapMiles * METERS_PER_MILE)
-            .roundToInt()
-            .coerceAtLeast(1)
+        val compoundGapMeters = if (RadarHudSettings.isTurnPreviewAlways(compoundGapMiles)) {
+            Int.MAX_VALUE
+        } else {
+            (compoundGapMiles * METERS_PER_MILE)
+                .roundToInt()
+                .coerceAtLeast(1)
+        }
 
         if (!hasActiveRoute || step == null) {
             return CascadingTurnHudDecision(
@@ -1279,7 +1369,10 @@ class TopLeftCascadingTurnStackView(
         ambientWeather: AmbientWeatherSnapshot? = null,
         useMetricUnits: Boolean = false,
         highwayAdvanceMiles: Float = 1.5f,
-        surfaceAdvanceFeet: Int = 750
+        surfaceAdvanceFeet: Int = 750,
+        drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+        driverMode: DriverMode = DriverMode.STANDARD,
+        settings: RadarHudSettings = RadarHudSettings()
     ) {
         primaryTurnView.bindActiveNavigationState(
             navState = navState,
@@ -1366,7 +1459,20 @@ class TopLeftCascadingTurnStackView(
                 }
             }
 
-            if (nextState != null) {
+            val isHighwayContext = CascadingTurnPreviewEvaluator.isHighwayTurnPreviewContext(
+                navState = navState,
+                drivingEnvironmentMode = drivingEnvironmentMode
+            )
+            val remainingToPrimaryMeters = navState.remainingManeuverDistanceMeters.coerceAtLeast(0)
+            val distanceToNextStepMeters = remainingToPrimaryMeters + (nextState?.distanceMeters?.coerceAtLeast(0) ?: 0)
+            val allowNextByTiming = nextState != null && CascadingTurnPreviewEvaluator.shouldShowNextTurnPreview(
+                distanceToNextStepMeters = distanceToNextStepMeters,
+                isHighwayContext = isHighwayContext,
+                driverMode = driverMode,
+                settings = settings
+            )
+
+            if (nextState != null && allowNextByTiming) {
                 nextPillView.updatePill(nextState, isNight = isNight)
                 if (nextPillView.visibility != View.VISIBLE) {
                     nextPillView.visibility = View.VISIBLE
@@ -1379,7 +1485,7 @@ class TopLeftCascadingTurnStackView(
             // THEN pill MUST be View.GONE so THEN never renders orphaned directly beneath the primary card.
             val nextTargetText = nextState?.roadOrExitText.orEmpty()
             val nextRoadKey = ActiveNavigationState.roadNameComparisonKey(nextTargetText)
-            val rawThenStep = if (resolvedNextStep != null) {
+            val rawThenStep = if (resolvedNextStep != null && nextPillView.visibility == View.VISIBLE) {
                 val stateThen = navState.thenStep?.takeIf {
                     it != primaryStep &&
                         it != resolvedNextStep &&
@@ -1473,7 +1579,16 @@ class TopLeftCascadingTurnStackView(
                 }
             }
 
-            if (thenState != null && nextPillView.visibility == View.VISIBLE) {
+            val allowThenByTiming = thenState != null && CascadingTurnPreviewEvaluator.shouldShowThenTurnPreview(
+                isNextVisible = nextPillView.visibility == View.VISIBLE,
+                isCompactViewport = isCompactLowDpiMode,
+                stepToStepGapMeters = thenState.distanceMeters,
+                isHighwayContext = isHighwayContext,
+                driverMode = driverMode,
+                settings = settings
+            )
+
+            if (thenState != null && allowThenByTiming && nextPillView.visibility == View.VISIBLE) {
                 thenPillView.updatePill(thenState, isNight = isNight)
                 if (thenPillView.visibility != View.VISIBLE) {
                     thenPillView.visibility = View.VISIBLE

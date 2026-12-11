@@ -145,15 +145,14 @@ object DriverModeSilo {
     const val STANDARD_CITY_CORRIDOR_WIDTH_METERS: Double = 30.0
     const val STANDARD_CITY_SABRE_POLL_SEC: Int = 25
 
-    /** Locked `STANDARD` mode turn pre-gate lookahead and compound turn gap (`THEN`) defaults. */
-    const val STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float =
-        RadarHudSettings.DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
-    const val STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES: Float =
-        RadarHudSettings.DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
-    const val STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float =
-        RadarHudSettings.DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
-    const val STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES: Float =
-        RadarHudSettings.DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+    /** JSON-safe sentinel for Turn Preview Timing "Always" mode (`-1f`). */
+    const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
+
+    /** Locked `STANDARD` mode turn pre-gate lookahead and compound turn gap (`THEN`) defaults (`Always`). */
+    const val STANDARD_LOCKED_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = TURN_PREVIEW_ALWAYS
+    const val STANDARD_LOCKED_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = TURN_PREVIEW_ALWAYS
+    const val STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = TURN_PREVIEW_ALWAYS
+    const val STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES: Float = TURN_PREVIEW_ALWAYS
 
     private val ENTHUSIAST_UI_POLICY = DriverModeUiPolicy(
         mode = DriverMode.ENTHUSIAST,
@@ -272,8 +271,8 @@ object DriverModeSilo {
 
     /**
      * Returns the effective Highway Turn Pre-Gate Lookahead distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to `3.0 mi`.
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayPreGateLookaheadMiles] (`1.5..5.0 mi`, step `0.5 mi`).
+     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayPreGateLookaheadMiles] (`1.5..5.0 mi`, step `0.5 mi`, or `Always`).
      */
     fun effectiveHighwayPreGateLookaheadMiles(
         mode: DriverMode,
@@ -285,8 +284,8 @@ object DriverModeSilo {
 
     /**
      * Returns the effective City Turn Pre-Gate Lookahead distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to `0.5 mi`.
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityPreGateLookaheadMiles] (`0.2..1.5 mi`, step `0.1 mi`).
+     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityPreGateLookaheadMiles] (`0.2..1.5 mi`, step `0.1 mi`, or `Always`).
      */
     fun effectiveCityPreGateLookaheadMiles(
         mode: DriverMode,
@@ -298,8 +297,8 @@ object DriverModeSilo {
 
     /**
      * Returns the effective Highway Compound Turn Gap (`THEN`) distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to `0.5 mi`.
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayCompoundTurnGapMiles] (`0.2..1.5 mi`, step `0.1 mi`).
+     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.highwayCompoundTurnGapMiles] (`0.2..1.5 mi`, step `0.1 mi`, or `Always`).
      */
     fun effectiveHighwayCompoundTurnGapMiles(
         mode: DriverMode,
@@ -311,8 +310,8 @@ object DriverModeSilo {
 
     /**
      * Returns the effective City Compound Turn Gap (`THEN`) distance (miles) for [mode]:
-     * - [DriverMode.STANDARD]: locked to `0.15 mi` (`~800 ft`).
-     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityCompoundTurnGapMiles] (`0.05..0.50 mi`, step `0.05 mi`).
+     * - [DriverMode.STANDARD]: locked to [TURN_PREVIEW_ALWAYS] (`-1f`, Always).
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.cityCompoundTurnGapMiles] (`0.05..0.50 mi`, step `0.05 mi`, or `Always`).
      */
     fun effectiveCityCompoundTurnGapMiles(
         mode: DriverMode,

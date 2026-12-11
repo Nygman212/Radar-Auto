@@ -1867,7 +1867,8 @@ class SettingsStore(private val context: Context) {
         return hasRoomRecords
     }
 
-    private companion object {
-        const val EMPTY_SET_SENTINEL = "__NONE__"
+    companion object {
+        const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
+        private const val EMPTY_SET_SENTINEL = "__NONE__"
     }
 }

@@ -483,7 +483,6 @@ internal fun SliderSettingRow(
                 color = colors.textPrimary,
                 maxLines = 2,
                 softWrap = true,
-                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .weight(1f)
                     .padding(end = 8.dp)
@@ -496,6 +495,7 @@ internal fun SliderSettingRow(
                     fontFeatureSettings = "tnum"
                 ),
                 color = colors.accent,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
                 maxLines = 1,
                 softWrap = false,
                 modifier = if (testTag != null) Modifier.testTag("${testTag}_value") else Modifier

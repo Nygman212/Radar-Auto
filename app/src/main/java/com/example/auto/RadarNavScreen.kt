@@ -55,10 +55,12 @@ import com.example.state.MapViewTheme
 import com.example.state.NavStepPreview
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
+import com.example.state.RadarHudSettings
 import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RoadAlert
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
+import com.example.state.legDistanceMeters
 import com.example.state.SabreAlertType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
@@ -203,6 +205,119 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             activeTopLeftWazeKeys = activeTopLeftWazeKeys,
             primaryThreatCoordinate = primaryThreatCoordinate
         )
+
+        /**
+         * Evaluates whether Native Android Auto (`playCompliantAaLayoutEnabled == true`) should
+         * populate `RoutingInfo.Builder.setNextStep(...)` for `activeStepIndex + 1`.
+         *
+         * Native Android Auto supports only a single `NEXT` strip (never a third `THEN` tier):
+         * - Populates `setNextStep(...)` when `activeStepIndex + 1` exists and either the active
+         *   Highway/City `Early "NEXT"` setting equals [RadarHudSettings.TURN_PREVIEW_ALWAYS] or
+         *   the vehicle's live distance to `activeStepIndex + 1` is `<=` the threshold.
+         * - Omits `setNextStep(...)` outside that gate.
+         */
+        internal fun shouldPopulateNativeNextStep(
+            navState: ActiveNavigationState,
+            step: NavStepPreview?,
+            drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            driverMode: DriverMode = DriverMode.STANDARD,
+            settings: RadarHudSettings = RadarHudSettings()
+        ): Boolean {
+            val primaryStep = navState.primaryStep ?: navState.steps.getOrNull(navState.activeStepIndex)
+            val candidateNextStep = navState.nextStep?.takeIf {
+                it != primaryStep && !ActiveNavigationState.isDuplicateManeuverSlot(it, primaryStep)
+            }
+            val hasNextStep = candidateNextStep != null ||
+                (step?.nextStep != null &&
+                    (step.nextStep.instruction.isNotBlank() || step.nextStep.roadName.isNotBlank()))
+            if (!hasNextStep) return false
+
+            val isHighway = if (navState.isActive && (navState.primaryStep != null || navState.activeStepPreview != null)) {
+                CascadingTurnPreviewEvaluator.isHighwayTurnPreviewContext(navState, drivingEnvironmentMode)
+            } else if (step != null) {
+                CascadingTurnPreviewEvaluator.isHighwayManeuverContext(step, drivingEnvironmentMode)
+            } else {
+                drivingEnvironmentMode == DrivingEnvironmentMode.HIGHWAY
+            }
+
+            val remainingToPrimaryMeters = when {
+                navState.isActive && navState.remainingManeuverDistanceMeters > 0 ->
+                    navState.remainingManeuverDistanceMeters
+                step != null -> step.distanceMeters.coerceAtLeast(0)
+                else -> 0
+            }
+            val nextLegMeters = when {
+                candidateNextStep != null && navState.nextStepLegDistanceMeters > 0 ->
+                    navState.nextStepLegDistanceMeters
+                candidateNextStep != null -> candidateNextStep.legDistanceMeters
+                step?.nextStep != null -> step.nextStep.distanceMeters.coerceAtLeast(0)
+                else -> 0
+            }
+            return CascadingTurnPreviewEvaluator.shouldShowNextTurnPreview(
+                distanceToNextStepMeters = remainingToPrimaryMeters + nextLegMeters,
+                isHighwayContext = isHighway,
+                driverMode = driverMode,
+                settings = settings
+            )
+        }
+
+        internal fun buildGatedPlayCompliantNavigationModels(
+            destination: RouteDestination,
+            step: NavStepPreview?,
+            currentRoadName: String?,
+            currentSpeedMps: Double,
+            activeRoutePlan: OpenRoutePlan? = null,
+            useMetricUnits: Boolean = false,
+            activeStepIndex: Int = 0,
+            activeNavigationState: ActiveNavigationState? = null,
+            drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
+            driverMode: DriverMode = DriverMode.STANDARD,
+            settings: RadarHudSettings = RadarHudSettings()
+        ): ClusterNavigationController.Companion.PlayCompliantNavigationModels {
+            val navState = activeNavigationState ?: ActiveNavigationState.INACTIVE
+            val allowNextStep = shouldPopulateNativeNextStep(
+                navState = navState,
+                step = step,
+                drivingEnvironmentMode = drivingEnvironmentMode,
+                driverMode = driverMode,
+                settings = settings
+            )
+            if (allowNextStep) {
+                return ClusterNavigationController.buildPlayCompliantNavigationModels(
+                    destination = destination,
+                    step = step,
+                    currentRoadName = currentRoadName,
+                    currentSpeedMps = currentSpeedMps,
+                    activeRoutePlan = activeRoutePlan,
+                    useMetricUnits = useMetricUnits,
+                    activeStepIndex = activeStepIndex,
+                    activeNavigationState = activeNavigationState
+                )
+            }
+            val primaryRouteStep = navState.primaryStep
+                ?: navState.steps.getOrNull(navState.activeStepIndex)
+                ?: activeRoutePlan?.steps?.getOrNull(activeStepIndex)
+            val singleStepList = listOfNotNull(primaryRouteStep)
+            val gatedPlan = activeRoutePlan?.copy(steps = singleStepList)
+            val gatedNavState = activeNavigationState?.copy(
+                steps = singleStepList,
+                activeStepIndex = if (singleStepList.isNotEmpty()) 0 else -1,
+                activeStep = primaryRouteStep,
+                nextStep = null,
+                thenStep = null,
+                activeStepPreview = activeNavigationState.activeStepPreview?.copy(nextStep = null)
+            )
+            return ClusterNavigationController.buildPlayCompliantNavigationModels(
+                destination = destination,
+                step = step?.copy(nextStep = null),
+                currentRoadName = currentRoadName,
+                currentSpeedMps = currentSpeedMps,
+                activeRoutePlan = gatedPlan,
+                useMetricUnits = useMetricUnits,
+                activeStepIndex = 0,
+                activeNavigationState = gatedNavState
+            )
+        }
 
         internal fun computeFlushRightMarginPx(
             surfaceWidth: Int,
@@ -534,12 +649,20 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         val navState = activeNavigationState
         val drivingRestricted = isDrivingUxRestricted(speedMph)
         val muted = RadarAppState.isUnifiedHudMuted()
-        val useMetric = RadarAppState.settings.value.useMetricUnits
+        val currentSettings = RadarAppState.settings.value
+        val useMetric = currentSettings.useMetricUnits
         val navSig = if (activeDest != null && summary == null && !isRouteOverviewMode) {
+            val allowNativeNextStep = shouldPopulateNativeNextStep(
+                navState = navState,
+                step = step,
+                drivingEnvironmentMode = drivingEnvironmentMode,
+                driverMode = driverMode,
+                settings = currentSettings
+            )
             "${step?.maneuverDirection?.name}:${step?.instruction}:${step?.roadName}:${step?.distanceMeters}:" +
                 "${step?.remainingMeters}:${step?.remainingSeconds}:${step?.isRecalculating}:" +
                 "${step?.nextStep?.maneuverDirection?.name}:${step?.nextStep?.instruction}:${step?.nextStep?.distanceMeters}:" +
-                "${navState.activeStepIndex}:${navState.isRerouting}"
+                "${navState.activeStepIndex}:${navState.isRerouting}:$allowNativeNextStep"
         } else {
             "IDLE"
         }
@@ -864,15 +987,19 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 speedMph > 0.0 -> speedMph / 2.23693629
                 else -> 0.0
             }
-            val models = ClusterNavigationController.buildPlayCompliantNavigationModels(
+            val currentSettings = RadarAppState.settings.value
+            val models = buildGatedPlayCompliantNavigationModels(
                 destination = activeDest,
                 step = navStepPreview,
                 currentRoadName = currentRoadName,
                 currentSpeedMps = currentSpeedMps,
                 activeRoutePlan = activePlan,
-                useMetricUnits = RadarAppState.settings.value.useMetricUnits,
+                useMetricUnits = currentSettings.useMetricUnits,
                 activeStepIndex = RadarAppState.activeRouteStepIndex.value,
-                activeNavigationState = effectiveNavState
+                activeNavigationState = effectiveNavState,
+                drivingEnvironmentMode = drivingEnvironmentMode,
+                driverMode = driverMode,
+                settings = currentSettings
             )
             builder.setNavigationInfo(models.routingInfo)
             builder.setDestinationTravelEstimate(models.destinationTravelEstimate)

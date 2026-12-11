@@ -1145,9 +1145,8 @@ internal fun SettingsCorridorFiltersSection(
                                 text = "Highway Turn Preview Timing",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.accent,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                                maxLines = 2,
+                                softWrap = true,
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -1158,20 +1157,23 @@ internal fun SettingsCorridorFiltersSection(
                         )
                         SliderSettingRow(
                             title = "Early \"NEXT\" Preview Distance",
-                            value = settings.clampedHighwayPreGateLookaheadMiles,
-                            valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
-                            steps = 6,
+                            value = RadarHudSettings.toHighwayPreGateSliderPosition(
+                                settings.clampedHighwayPreGateLookaheadMiles
+                            ),
+                            valueRange = RadarHudSettings.MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
+                            steps = 7,
                             valueFormatter = {
-                                String.format(
-                                    Locale.US,
-                                    "%.1f mi",
-                                    RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
-                                )
+                                val resolved = RadarHudSettings.fromHighwayPreGateSliderPosition(it)
+                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                    "Always"
+                                } else {
+                                    String.format(Locale.US, "%.1f mi", resolved)
+                                }
                             },
                             onValueCommitted = {
                                 viewModel.saveSettings(
                                     settings.copy(
-                                        highwayPreGateLookaheadMiles = RadarHudSettings.snapHighwayPreGateLookaheadMiles(it)
+                                        highwayPreGateLookaheadMiles = RadarHudSettings.fromHighwayPreGateSliderPosition(it)
                                     )
                                 )
                             },
@@ -1179,20 +1181,23 @@ internal fun SettingsCorridorFiltersSection(
                         )
                         SliderSettingRow(
                             title = "Back-to-Back Turn Gap (\"THEN\")",
-                            value = settings.clampedHighwayCompoundTurnGapMiles,
-                            valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                            steps = 12,
+                            value = RadarHudSettings.toHighwayCompoundGapSliderPosition(
+                                settings.clampedHighwayCompoundTurnGapMiles
+                            ),
+                            valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                            steps = 13,
                             valueFormatter = {
-                                String.format(
-                                    Locale.US,
-                                    "%.1f mi",
-                                    RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
-                                )
+                                val resolved = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                    "Always"
+                                } else {
+                                    String.format(Locale.US, "%.1f mi", resolved)
+                                }
                             },
                             onValueCommitted = {
                                 viewModel.saveSettings(
                                     settings.copy(
-                                        highwayCompoundTurnGapMiles = RadarHudSettings.snapHighwayCompoundTurnGapMiles(it)
+                                        highwayCompoundTurnGapMiles = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
                                     )
                                 )
                             },
@@ -1231,9 +1236,8 @@ internal fun SettingsCorridorFiltersSection(
                                 text = "City Turn Preview Timing",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.accent,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                                maxLines = 2,
+                                softWrap = true,
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -1244,20 +1248,23 @@ internal fun SettingsCorridorFiltersSection(
                         )
                         SliderSettingRow(
                             title = "Early \"NEXT\" Preview Distance",
-                            value = settings.clampedCityPreGateLookaheadMiles,
-                            valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.MAX_CITY_PRE_GATE_LOOKAHEAD_MILES,
-                            steps = 12,
+                            value = RadarHudSettings.toCityPreGateSliderPosition(
+                                settings.clampedCityPreGateLookaheadMiles
+                            ),
+                            valueRange = RadarHudSettings.MIN_CITY_PRE_GATE_LOOKAHEAD_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_PRE_GATE_LOOKAHEAD_MILES,
+                            steps = 13,
                             valueFormatter = {
-                                String.format(
-                                    Locale.US,
-                                    "%.1f mi",
-                                    RadarHudSettings.snapCityPreGateLookaheadMiles(it)
-                                )
+                                val resolved = RadarHudSettings.fromCityPreGateSliderPosition(it)
+                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                    "Always"
+                                } else {
+                                    String.format(Locale.US, "%.1f mi", resolved)
+                                }
                             },
                             onValueCommitted = {
                                 viewModel.saveSettings(
                                     settings.copy(
-                                        cityPreGateLookaheadMiles = RadarHudSettings.snapCityPreGateLookaheadMiles(it)
+                                        cityPreGateLookaheadMiles = RadarHudSettings.fromCityPreGateSliderPosition(it)
                                     )
                                 )
                             },
@@ -1265,18 +1272,24 @@ internal fun SettingsCorridorFiltersSection(
                         )
                         SliderSettingRow(
                             title = "Back-to-Back Turn Gap (\"THEN\")",
-                            value = settings.clampedCityCompoundTurnGapMiles,
-                            valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.MAX_CITY_COMPOUND_TURN_GAP_MILES,
-                            steps = 8,
+                            value = RadarHudSettings.toCityCompoundGapSliderPosition(
+                                settings.clampedCityCompoundTurnGapMiles
+                            ),
+                            valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES,
+                            steps = 9,
                             valueFormatter = {
-                                val snapped = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
-                                val approxFeet = ((snapped * 5280f) / 50f).roundToInt() * 50
-                                String.format(Locale.US, "%.2f mi (~%d ft)", snapped, approxFeet)
+                                val resolved = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                    "Always"
+                                } else {
+                                    val approxFeet = ((resolved * 5280f) / 50f).roundToInt() * 50
+                                    String.format(Locale.US, "%.2f mi (~%d ft)", resolved, approxFeet)
+                                }
                             },
                             onValueCommitted = {
                                 viewModel.saveSettings(
                                     settings.copy(
-                                        cityCompoundTurnGapMiles = RadarHudSettings.snapCityCompoundTurnGapMiles(it)
+                                        cityCompoundTurnGapMiles = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
                                     )
                                 )
                             },
@@ -1284,6 +1297,16 @@ internal fun SettingsCorridorFiltersSection(
                         )
                     }
                 }
+
+                Text(
+                    text = "Note: \"THEN\" stacking applies to the Custom Android Auto HUD. Native Android Auto supports only a single \"NEXT\" strip.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textMuted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                        .testTag("corridor_turn_preview_native_aa_note")
+                )
             }
         }
     }

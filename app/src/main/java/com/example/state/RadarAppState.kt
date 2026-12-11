@@ -24,11 +24,16 @@ import kotlinx.coroutines.flow.update
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
+/** JSON-safe sentinel for Turn Preview Timing "Always" mode (`-1f`). */
+const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
+
 /**
  * Shared singleton repository bridging the ForegroundService, Uniden BLE client,
  * SABRE ingestion/AheadFilter, Android Auto CarAppService screens, and Phone Compose UI.
  */
 object RadarAppState {
+
+    const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
 
     private val _serviceRunning = MutableStateFlow(false)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()

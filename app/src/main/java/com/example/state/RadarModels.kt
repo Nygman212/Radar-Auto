@@ -1066,28 +1066,41 @@ data class RadarHudSettings(
         const val MAX_X_BAND_MIN_ALERT_BARS: Int = 8
         const val DEFAULT_X_BAND_MIN_ALERT_BARS: Int = 4
 
-        const val DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 3.0f
+        /** JSON-safe sentinel for Turn Preview Timing "Always" mode (never uses Float.POSITIVE_INFINITY). */
+        const val TURN_PREVIEW_ALWAYS: Float = -1f
+
+        const val DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = TURN_PREVIEW_ALWAYS
         const val MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 1.5f
         const val MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 5.0f
         const val STEP_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.5f
+        const val SLIDER_ALWAYS_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES: Float =
+            MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES + STEP_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
 
-        const val DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.5f
+        const val DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = TURN_PREVIEW_ALWAYS
         const val MIN_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.2f
         const val MAX_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 1.5f
         const val STEP_CITY_PRE_GATE_LOOKAHEAD_MILES: Float = 0.1f
+        const val SLIDER_ALWAYS_CITY_PRE_GATE_LOOKAHEAD_MILES: Float =
+            MAX_CITY_PRE_GATE_LOOKAHEAD_MILES + STEP_CITY_PRE_GATE_LOOKAHEAD_MILES
 
-        const val DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 0.5f
+        const val DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = TURN_PREVIEW_ALWAYS
         const val MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 0.2f
         const val MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 1.5f
         const val STEP_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = 0.1f
+        const val SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float =
+            MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES + STEP_HIGHWAY_COMPOUND_TURN_GAP_MILES
 
-        const val DEFAULT_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.15f
+        const val DEFAULT_CITY_COMPOUND_TURN_GAP_MILES: Float = TURN_PREVIEW_ALWAYS
         const val MIN_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.05f
         const val MAX_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.50f
         const val STEP_CITY_COMPOUND_TURN_GAP_MILES: Float = 0.05f
+        const val SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES: Float =
+            MAX_CITY_COMPOUND_TURN_GAP_MILES + STEP_CITY_COMPOUND_TURN_GAP_MILES
+
+        fun isTurnPreviewAlways(raw: Float): Boolean = raw.isFinite() && raw <= -0.5f
 
         fun snapHighwayPreGateLookaheadMiles(raw: Float): Float {
-            if (!raw.isFinite()) return DEFAULT_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
+            if (!raw.isFinite() || isTurnPreviewAlways(raw)) return TURN_PREVIEW_ALWAYS
             val clamped = raw.coerceIn(
                 MIN_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES,
                 MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES
@@ -1099,7 +1112,7 @@ data class RadarHudSettings(
         }
 
         fun snapCityPreGateLookaheadMiles(raw: Float): Float {
-            if (!raw.isFinite()) return DEFAULT_CITY_PRE_GATE_LOOKAHEAD_MILES
+            if (!raw.isFinite() || isTurnPreviewAlways(raw)) return TURN_PREVIEW_ALWAYS
             val clamped = raw.coerceIn(
                 MIN_CITY_PRE_GATE_LOOKAHEAD_MILES,
                 MAX_CITY_PRE_GATE_LOOKAHEAD_MILES
@@ -1111,7 +1124,7 @@ data class RadarHudSettings(
         }
 
         fun snapHighwayCompoundTurnGapMiles(raw: Float): Float {
-            if (!raw.isFinite()) return DEFAULT_HIGHWAY_COMPOUND_TURN_GAP_MILES
+            if (!raw.isFinite() || isTurnPreviewAlways(raw)) return TURN_PREVIEW_ALWAYS
             val clamped = raw.coerceIn(
                 MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES,
                 MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES
@@ -1123,7 +1136,7 @@ data class RadarHudSettings(
         }
 
         fun snapCityCompoundTurnGapMiles(raw: Float): Float {
-            if (!raw.isFinite()) return DEFAULT_CITY_COMPOUND_TURN_GAP_MILES
+            if (!raw.isFinite() || isTurnPreviewAlways(raw)) return TURN_PREVIEW_ALWAYS
             val clamped = raw.coerceIn(
                 MIN_CITY_COMPOUND_TURN_GAP_MILES,
                 MAX_CITY_COMPOUND_TURN_GAP_MILES
@@ -1132,6 +1145,58 @@ data class RadarHudSettings(
                 MIN_CITY_COMPOUND_TURN_GAP_MILES,
                 MAX_CITY_COMPOUND_TURN_GAP_MILES
             )
+        }
+
+        fun toHighwayPreGateSliderPosition(stored: Float): Float {
+            val snapped = snapHighwayPreGateLookaheadMiles(stored)
+            return if (isTurnPreviewAlways(snapped)) SLIDER_ALWAYS_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES else snapped
+        }
+
+        fun fromHighwayPreGateSliderPosition(sliderPosition: Float): Float {
+            if (!sliderPosition.isFinite() || isTurnPreviewAlways(sliderPosition)) return TURN_PREVIEW_ALWAYS
+            if (sliderPosition >= MAX_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES + (STEP_HIGHWAY_PRE_GATE_LOOKAHEAD_MILES / 2f)) {
+                return TURN_PREVIEW_ALWAYS
+            }
+            return snapHighwayPreGateLookaheadMiles(sliderPosition)
+        }
+
+        fun toCityPreGateSliderPosition(stored: Float): Float {
+            val snapped = snapCityPreGateLookaheadMiles(stored)
+            return if (isTurnPreviewAlways(snapped)) SLIDER_ALWAYS_CITY_PRE_GATE_LOOKAHEAD_MILES else snapped
+        }
+
+        fun fromCityPreGateSliderPosition(sliderPosition: Float): Float {
+            if (!sliderPosition.isFinite() || isTurnPreviewAlways(sliderPosition)) return TURN_PREVIEW_ALWAYS
+            if (sliderPosition >= MAX_CITY_PRE_GATE_LOOKAHEAD_MILES + (STEP_CITY_PRE_GATE_LOOKAHEAD_MILES / 2f)) {
+                return TURN_PREVIEW_ALWAYS
+            }
+            return snapCityPreGateLookaheadMiles(sliderPosition)
+        }
+
+        fun toHighwayCompoundGapSliderPosition(stored: Float): Float {
+            val snapped = snapHighwayCompoundTurnGapMiles(stored)
+            return if (isTurnPreviewAlways(snapped)) SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES else snapped
+        }
+
+        fun fromHighwayCompoundGapSliderPosition(sliderPosition: Float): Float {
+            if (!sliderPosition.isFinite() || isTurnPreviewAlways(sliderPosition)) return TURN_PREVIEW_ALWAYS
+            if (sliderPosition >= MAX_HIGHWAY_COMPOUND_TURN_GAP_MILES + (STEP_HIGHWAY_COMPOUND_TURN_GAP_MILES / 2f)) {
+                return TURN_PREVIEW_ALWAYS
+            }
+            return snapHighwayCompoundTurnGapMiles(sliderPosition)
+        }
+
+        fun toCityCompoundGapSliderPosition(stored: Float): Float {
+            val snapped = snapCityCompoundTurnGapMiles(stored)
+            return if (isTurnPreviewAlways(snapped)) SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES else snapped
+        }
+
+        fun fromCityCompoundGapSliderPosition(sliderPosition: Float): Float {
+            if (!sliderPosition.isFinite() || isTurnPreviewAlways(sliderPosition)) return TURN_PREVIEW_ALWAYS
+            if (sliderPosition >= MAX_CITY_COMPOUND_TURN_GAP_MILES + (STEP_CITY_COMPOUND_TURN_GAP_MILES / 2f)) {
+                return TURN_PREVIEW_ALWAYS
+            }
+            return snapCityCompoundTurnGapMiles(sliderPosition)
         }
     }
 }

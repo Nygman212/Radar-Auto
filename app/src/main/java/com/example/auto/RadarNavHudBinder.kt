@@ -2466,7 +2466,10 @@ internal class RadarNavHudBinder(
                 ambientWeather = weather,
                 useMetricUnits = currentSettings.useMetricUnits,
                 highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
-                surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
+                surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
+                drivingEnvironmentMode = screen.drivingEnvironmentMode,
+                driverMode = screen.driverMode,
+                settings = currentSettings
             )
             updateStartupDestinationChipsInStack(
                 stack = stack,

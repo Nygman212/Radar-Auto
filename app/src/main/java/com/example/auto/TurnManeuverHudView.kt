@@ -107,6 +107,42 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             activeRouteStepIndex = activeRouteStepIndex
         )
 
+        fun isHighwayTurnPreviewContext(
+            navState: ActiveNavigationState,
+            drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY
+        ): Boolean = CascadingTurnPreviewEvaluator.isHighwayTurnPreviewContext(
+            navState = navState,
+            drivingEnvironmentMode = drivingEnvironmentMode
+        )
+
+        fun shouldShowNextTurnPreview(
+            distanceToNextStepMeters: Int,
+            isHighwayContext: Boolean,
+            driverMode: DriverMode = DriverMode.STANDARD,
+            settings: RadarHudSettings = RadarHudSettings()
+        ): Boolean = CascadingTurnPreviewEvaluator.shouldShowNextTurnPreview(
+            distanceToNextStepMeters = distanceToNextStepMeters,
+            isHighwayContext = isHighwayContext,
+            driverMode = driverMode,
+            settings = settings
+        )
+
+        fun shouldShowThenTurnPreview(
+            isNextVisible: Boolean,
+            isCompactViewport: Boolean,
+            stepToStepGapMeters: Int,
+            isHighwayContext: Boolean,
+            driverMode: DriverMode = DriverMode.STANDARD,
+            settings: RadarHudSettings = RadarHudSettings()
+        ): Boolean = CascadingTurnPreviewEvaluator.shouldShowThenTurnPreview(
+            isNextVisible = isNextVisible,
+            isCompactViewport = isCompactViewport,
+            stepToStepGapMeters = stepToStepGapMeters,
+            isHighwayContext = isHighwayContext,
+            driverMode = driverMode,
+            settings = settings
+        )
+
         fun laneGuidanceThresholdMeters(
             isHighwayRoad: Boolean,
             highwayAdvanceMiles: Float = 1.5f,

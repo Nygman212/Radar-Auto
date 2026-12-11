@@ -503,6 +503,9 @@ internal class RadarNavStateObserver(
             screen.surfaceController.renderRouteCorridor()
             screen.surfaceController.refreshVehicleMarkerHeadlights()
             screen.hudBinder.updateHudOverlay()
+            if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+                screen.invalidateTemplateIfChanged()
+            }
         }
         RadarAppState.topHudFontScaleLiveData.observe(screen) {
             screen.hudBinder.refreshAllOverlayBounds()
@@ -544,6 +547,9 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateDrivingSessionOverlay()
             screen.hudBinder.updateHudOverlay()
             syncClusterNavigation()
+            if (RadarAppState.playCompliantAaLayoutEnabled.value) {
+                screen.invalidateTemplateIfChanged()
+            }
         }
         RadarAppState.navStepPreviewLiveData.observe(screen) { preview ->
             screen.navStepPreview = preview
