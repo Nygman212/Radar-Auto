@@ -76,6 +76,7 @@ internal fun SettingsSystemApiHealthRow(
     settings: RadarHudSettings,
     onOpenDiagnostics: () -> Unit,
     diagnosticsUnlocked: Boolean = settings.diagnosticsUnlocked,
+    embeddedInAccordion: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -224,13 +225,16 @@ internal fun SettingsSystemApiHealthRow(
         }
     }
 
+    val cardShape = RoundedCornerShape(if (embeddedInAccordion) 14.dp else 18.dp)
     Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
+        colors = CardDefaults.cardColors(
+            containerColor = if (embeddedInAccordion) colors.cardElevated else colors.card
+        ),
         border = BorderStroke(1.dp, colors.outline),
-        shape = RoundedCornerShape(18.dp),
+        shape = cardShape,
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(cardShape)
             .then(
                 if (diagnosticsUnlocked) {
                     Modifier.clickable(

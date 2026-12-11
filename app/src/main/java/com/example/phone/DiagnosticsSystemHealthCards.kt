@@ -94,6 +94,7 @@ import com.example.state.TelemetryGaugeState
 import com.example.state.TelemetryStats
 import com.example.state.TomTomApiHealthState
 import com.example.state.TomTomHealthStatus
+import com.example.state.TrafficCameraDbStatus
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleIdentity
@@ -157,6 +158,7 @@ data class DiagnosticsSystemSnapshot(
     val firebaseAppCheckItem: DiagnosticsHealthItem,
     val tileCacheSummaryItem: DiagnosticsHealthItem,
     val tileCacheTtlSavingsItem: DiagnosticsHealthItem,
+    val trafficCameraCacheItem: DiagnosticsHealthItem,
     // 5. BLE & SABRE IPC Summary lines for Full System Snapshot clipboard export
     val detectorSummaryLine: String = "None [STANDALONE_GPS]",
     val bleSummaryLine: String,
@@ -197,7 +199,8 @@ data class DiagnosticsSystemSnapshot(
             tomTomApiItem,
             firebaseAppCheckItem,
             tileCacheSummaryItem,
-            tileCacheTtlSavingsItem
+            tileCacheTtlSavingsItem,
+            trafficCameraCacheItem
         )
 
     fun formatFullSystemSnapshotReport(): String {
@@ -263,6 +266,7 @@ fun buildDiagnosticsSystemSnapshot(
     tomTomApiHealth: TomTomApiHealthState = TomTomApiHealthState(),
     aiTriageHealth: AiTriageHealthState = AiTriageHealthState(),
     mapTileCacheStats: MapTileCacheStats = MapTileCacheStats(),
+    trafficCameraDbStatus: TrafficCameraDbStatus = RadarAppState.trafficCameraDbStatus.value,
     unidenState: UnidenConnectionState = UnidenConnectionState.Disconnected,
     detectorCapabilities: com.example.state.DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
     telemetryStats: TelemetryStats = TelemetryStats(),
@@ -636,6 +640,35 @@ fun buildDiagnosticsSystemSnapshot(
         isOk = mapTileCacheStats.retentionDays == 21
     )
 
+    val cameraRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(settings.cameraDownloadRadiusMi)
+    val cameraLastUpdatedMs = trafficCameraDbStatus.lastUpdatedMs
+    val cameraLastUpdatedLabel = if (cameraLastUpdatedMs > 0L) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(cameraLastUpdatedMs))
+    } else {
+        "Never"
+    }
+    val cameraCacheStale = cameraLastUpdatedMs > 0L &&
+        (nowMs - cameraLastUpdatedMs) >= com.example.service.TrafficCameraRepository.WEEKLY_REFRESH_INTERVAL_MS
+    val cameraCountsSummary = buildString {
+        append("SC ${trafficCameraDbStatus.speedCameraCount}")
+        append(" • RLC ${trafficCameraDbStatus.redLightCameraCount}")
+        if (trafficCameraDbStatus.combinedCameraCount > 0) {
+            append(" • Combo ${trafficCameraDbStatus.combinedCameraCount}")
+        }
+        append(" • Total ${trafficCameraDbStatus.totalCameraCount}")
+    }
+    val cameraWeeklyLabel = if (settings.cameraWeeklyWifiAutoRefreshEnabled) "Weekly Wi-Fi ON" else "Weekly Wi-Fi OFF"
+    val trafficCameraCacheItem = DiagnosticsHealthItem(
+        label = "OSM Traffic Camera Cache",
+        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel",
+        isOk = !cameraCacheStale,
+        badgeText = when {
+            cameraLastUpdatedMs <= 0L -> "[IDLE]"
+            cameraCacheStale -> "[STALE]"
+            else -> "[OK]"
+        }
+    )
+
     // 5. BLE & SABRE IPC summaries
     val detectorSummaryLine = if (unidenState is UnidenConnectionState.Connected) {
         "${detectorCapabilities.modelName.ifBlank { "Radar Detector" }} [BLE]"
@@ -688,6 +721,7 @@ fun buildDiagnosticsSystemSnapshot(
         firebaseAppCheckItem = firebaseAppCheckItem,
         tileCacheSummaryItem = tileCacheSummaryItem,
         tileCacheTtlSavingsItem = tileCacheTtlSavingsItem,
+        trafficCameraCacheItem = trafficCameraCacheItem,
         detectorSummaryLine = detectorSummaryLine,
         bleSummaryLine = bleSummaryLine,
         sabreSummaryLine = sabreSummaryLine,

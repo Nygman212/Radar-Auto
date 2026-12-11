@@ -2,6 +2,8 @@ package com.example.phone
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,676 +13,570 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
-import androidx.compose.material.icons.filled.BrightnessAuto
-import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.ReportProblem
-import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
-import com.example.auto.MapThemeResolver
 import com.example.overlays.MachEHeadlightController
+import com.example.service.TrafficCameraRepository
 import com.example.state.ActiveTelemetryGauge
-import com.example.state.AppThemeMode
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
 import com.example.state.MachEHeadlightMode
-import com.example.state.RadarHudSettings
 import com.example.state.MapStyleMode
 import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
+import com.example.state.RadarHudSettings
 import com.example.state.TelemetrySlotMode
 import com.example.state.WazeAlertFilterConfig
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private val CAMERA_RADIUS_OPTIONS_MI = listOf(25, 50, 100)
+
+/**
+ * Upgraded & relocated Direct OSM Regional Speed & Red-Light Camera Database card mounted directly
+ * inside Accordion 4 (**Map, Cameras & Navigation**).
+ *
+ * Bound directly to [com.example.state.TrafficCameraDbStatus] and [RadarHudViewModel] direct
+ * regional download, radius, weekly Wi-Fi auto-refresh, and 1.5s hold-to-clear actions with zero
+ * CSV/GeoJSON file-import or SAF launchers.
+ */
 @Composable
-internal fun SettingsAppearanceCard(
+internal fun SettingsTrafficCameraDatabaseCard(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
-    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
-    onSaveSettings: (RadarHudSettings) -> Unit
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
-    val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
-    val telemetryGaugeState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
-    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+    val dbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
+    val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
+
+    fun guardPassengerEdit(action: () -> Unit) {
+        if (isMotionLocked) {
+            onRequirePassengerConfirm()
+        } else {
+            action()
+        }
+    }
+
+    val totalCount = if (trafficCameras.isNotEmpty()) trafficCameras.size else dbStatus.totalCameraCount
+    val speedCount = dbStatus.speedCameraCount
+    val redLightCount = dbStatus.redLightCameraCount
+    val combinedCount = dbStatus.combinedCameraCount
+    val selectedRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(dbStatus.cameraDownloadRadiusMi)
+    val weeklyWifiEnabled = dbStatus.cameraWeeklyWifiAutoRefreshEnabled
+
+    val nowMs = remember(dbStatus.lastUpdatedMs, dbStatus.isRefreshing) { System.currentTimeMillis() }
+    val lastUpdatedLabel = remember(dbStatus.lastUpdatedMs, nowMs) {
+        formatCameraLastUpdatedLabel(dbStatus.lastUpdatedMs, nowMs)
+    }
+    val nextAutoRefreshLabel = remember(dbStatus.lastUpdatedMs, weeklyWifiEnabled, nowMs) {
+        formatCameraNextRefreshLabel(
+            lastUpdatedMs = dbStatus.lastUpdatedMs,
+            weeklyWifiEnabled = weeklyWifiEnabled,
+            nowMs = nowMs
+        )
+    }
+    val countsSummaryText = remember(speedCount, redLightCount, combinedCount, totalCount) {
+        buildString {
+            append("$speedCount Speed (SC) • $redLightCount Red-Light (RLC)")
+            if (combinedCount > 0) {
+                append(" • $combinedCount Dual")
+            }
+            append(" • $totalCount Total")
+        }
+    }
+
     Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
+        colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
         border = BorderStroke(1.dp, colors.outline),
-        shape = RoundedCornerShape(18.dp),
-        modifier = Modifier
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
             .fillMaxWidth()
-            .testTag("appearance_theme_card")
+            .testTag("section_traffic_camera_db")
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Card Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .padding(end = 8.dp)
+                        .padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
-                        imageVector = when (settings.appThemeMode) {
-                            AppThemeMode.DAY -> Icons.Default.LightMode
-                            AppThemeMode.NIGHT -> Icons.Default.DarkMode
-                            AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
-                        },
+                        imageVector = Icons.Default.CameraAlt,
                         contentDescription = null,
-                        tint = colors.accent
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
                     )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Appearance",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = settings.appThemeMode.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                    }
+                    Text(
+                        text = "Speed & Red-Light Cameras",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 SolidStatusBadge(
-                    text = when (settings.appThemeMode) {
-                        AppThemeMode.SYSTEM -> "Auto"
-                        AppThemeMode.DAY -> "Day"
-                        AppThemeMode.NIGHT -> "Night"
-                    },
-                    containerColor = colors.accentContainer,
-                    contentColor = colors.onAccentContainer,
-                    modifier = Modifier.testTag("appearance_theme_status_pill")
+                    text = if (totalCount > 0) "$totalCount Total" else "Empty",
+                    containerColor = if (totalCount > 0) colors.accentContainer else colors.card,
+                    contentColor = if (totalCount > 0) colors.onAccentContainer else colors.textSecondary,
+                    modifier = Modifier.testTag("camera_db_total_badge")
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                AppThemeMode.entries.forEach { mode ->
-                    val selected = settings.appThemeMode == mode
-                    val icon = when (mode) {
-                        AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
-                        AppThemeMode.DAY -> Icons.Default.LightMode
-                        AppThemeMode.NIGHT -> Icons.Default.DarkMode
-                    }
-                    if (selected) {
-                        Button(
-                            onClick = { onSaveSettings(settings.copy(appThemeMode = mode)) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("app_theme_${mode.name.lowercase()}"),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = if (colors.isDark) colors.canvas else colors.onDanger
-                            )
-                        ) {
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = mode.shortLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = { onSaveSettings(settings.copy(appThemeMode = mode)) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("app_theme_${mode.name.lowercase()}"),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            border = BorderStroke(1.dp, colors.outline)
-                        ) {
-                            Icon(
-                                icon,
-                                contentDescription = null,
-                                tint = colors.textSecondary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = mode.shortLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Top HUD Text Size 3-chip selector (Standard 1.0x / Large 1.15x / XL 1.30x)
-            SettingsTopHudFontScaleSection(
-                viewModel = viewModel
-            )
-
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-            // Distance Units (Imperial mi default vs Metric km)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.units_distance_title),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = stringResource(R.string.units_distance_subtitle),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                    }
-                    SolidStatusBadge(
-                        text = if (settings.useMetricUnits) "Metric" else "Imperial",
-                        containerColor = colors.accentContainer,
-                        contentColor = colors.onAccentContainer,
-                        modifier = Modifier.testTag("settings_distance_units_badge")
-                    )
-                }
-                Row(
+            if (isMotionLocked) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.card,
+                    border = BorderStroke(1.dp, colors.warningAccent.copy(alpha = 0.55f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("settings_distance_units_row"),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val unitOptions = listOf(
-                        false to stringResource(R.string.units_imperial_label),
-                        true to stringResource(R.string.units_metric_label)
-                    )
-                    unitOptions.forEach { (isMetric, label) ->
-                        val selected = settings.useMetricUnits == isMetric
-                        val tag = if (isMetric) "settings_units_metric" else "settings_units_imperial"
-                        if (selected) {
-                            Button(
-                                onClick = { viewModel.setUseMetricUnits(isMetric) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag(tag),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.accent,
-                                    contentColor = if (colors.isDark) colors.canvas else colors.onDanger
-                                )
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = { viewModel.setUseMetricUnits(isMetric) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag(tag),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                border = BorderStroke(1.dp, colors.outline)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-            // Cockpit Upcoming Steps (3 default / 4) — visible in both Enthusiast and Standard Driver Modes
-            val selectedUpcomingSteps = settings.clampedCockpitUpcomingStepsCount
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.testTag("settings_cockpit_upcoming_steps_section")
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.cockpit_upcoming_steps_title),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary
-                        )
-                        Text(
-                            text = stringResource(R.string.cockpit_upcoming_steps_subtitle),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                    }
-                    SolidStatusBadge(
-                        text = "$selectedUpcomingSteps",
-                        containerColor = colors.accentContainer,
-                        contentColor = colors.onAccentContainer,
-                        modifier = Modifier.testTag("settings_cockpit_upcoming_steps_badge")
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("settings_cockpit_upcoming_steps_row"),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val stepOptions = listOf(
-                        RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT to stringResource(R.string.cockpit_upcoming_steps_option_3),
-                        RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT to stringResource(R.string.cockpit_upcoming_steps_option_4)
-                    )
-                    stepOptions.forEach { (stepCount, label) ->
-                        val selected = selectedUpcomingSteps == stepCount
-                        val tag = "settings_cockpit_upcoming_steps_$stepCount"
-                        if (selected) {
-                            Button(
-                                onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag(tag),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.accent,
-                                    contentColor = if (colors.isDark) colors.canvas else colors.onDanger
-                                )
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag(tag),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                                border = BorderStroke(1.dp, colors.outline)
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-            // Speedometer Telemetry Slot (4-State: Altimeter only / G-force only / Both / None + Auto Toggle + L / 1 / 2)
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.testTag("settings_telemetry_slot_section")
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .testTag("camera_db_motion_lock_banner")
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Speed,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.telemetry_slot_settings_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.textPrimary
-                            )
-                            Text(
-                                text = stringResource(R.string.telemetry_slot_settings_subtitle),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-                    val slotBadgeText = when (settings.telemetrySlotMode) {
-                        TelemetrySlotMode.BOTH -> {
-                            val face = when (telemetryGaugeState.activeGauge) {
-                                ActiveTelemetryGauge.G_FORCE -> "G-Force"
-                                ActiveTelemetryGauge.ALTIMETER -> "Altimeter"
-                            }
-                            "Both • $face"
-                        }
-                        else -> settings.telemetrySlotMode.shortLabel
-                    }
-                    SolidStatusBadge(
-                        text = slotBadgeText,
-                        containerColor = colors.accentContainer,
-                        contentColor = colors.onAccentContainer,
-                        modifier = Modifier.testTag("settings_telemetry_slot_badge")
-                    )
-                }
-
-                // Two balanced rows of 2 buttons so all 4 labels remain crisp & >=48dp on narrow phones
-                val slotRows = listOf(
-                    listOf(TelemetrySlotMode.ALTIMETER_ONLY, TelemetrySlotMode.G_FORCE_ONLY),
-                    listOf(TelemetrySlotMode.BOTH, TelemetrySlotMode.NONE)
-                )
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    slotRows.forEach { pair ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            pair.forEach { mode ->
-                                val selected = settings.telemetrySlotMode == mode
-                                val labelRes = when (mode) {
-                                    TelemetrySlotMode.ALTIMETER_ONLY -> R.string.telemetry_slot_mode_altimeter_only
-                                    TelemetrySlotMode.G_FORCE_ONLY -> R.string.telemetry_slot_mode_g_force_only
-                                    TelemetrySlotMode.BOTH -> R.string.telemetry_slot_mode_both
-                                    TelemetrySlotMode.NONE -> R.string.telemetry_slot_mode_none
-                                }
-                                val tag = "telemetry_slot_mode_${mode.name.lowercase()}"
-                                if (selected) {
-                                    Button(
-                                        onClick = { viewModel.setTelemetrySlotMode(mode) },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag(tag),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = colors.accent,
-                                            contentColor = if (colors.isDark) colors.canvas else colors.onDanger
-                                        )
-                                    ) {
-                                        Text(
-                                            text = stringResource(labelRes),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = { viewModel.setTelemetrySlotMode(mode) },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag(tag),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                                        border = BorderStroke(1.dp, colors.outline)
-                                    ) {
-                                        Text(
-                                            text = stringResource(labelRes),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                ToggleSettingRow(
-                    icon = Icons.Default.DirectionsCar,
-                    title = stringResource(R.string.telemetry_slot_auto_toggle_title),
-                    subtitle = stringResource(R.string.telemetry_slot_auto_toggle_subtitle),
-                    checked = settings.showTelemetryGaugeOnAuto,
-                    onCheckedChange = { viewModel.setShowTelemetryGaugeOnAuto(it) },
-                    testTag = "settings_toggle_telemetry_on_auto"
-                )
-
-                if (uiPolicy.showAdvancedTelemetryControls) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = stringResource(R.string.telemetry_trip_selector_title),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.accent
-                        )
-                        TelemetryTripModeSelectorRow(
-                            selectedMode = telemetryGaugeState.tripMode,
-                            liveAutoClearDeadlineMs = telemetryGaugeState.liveAutoClearDeadlineMs,
-                            onSelect = { viewModel.setTelemetryTripMode(it) },
-                            onHoldReset = { viewModel.resetTelemetryTripBucket(it) },
-                            testTagPrefix = "settings_telemetry_trip",
-                            compact = false
-                        )
-                        Text(
-                            text = stringResource(R.string.telemetry_trip_selector_caption),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                        telemetryGaugeState.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
-                            Text(
-                                text = feedback,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.successAccent,
-                                modifier = Modifier.testTag("settings_telemetry_reset_feedback")
-                            )
-                        }
-                    }
-
-                    SliderSettingRow(
-                        title = stringResource(R.string.telemetry_comet_tail_title),
-                        value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
-                        valueRange = 0f..5f,
-                        steps = 9,
-                        valueFormatter = { raw ->
-                            val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
-                            if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
-                        },
-                        onValueCommitted = { raw ->
-                            val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
-                            viewModel.setGForceCometTailSeconds(snapped)
-                        },
-                        testTag = "slider_gforce_comet_tail"
-                    )
-                    Text(
-                        text = stringResource(R.string.telemetry_comet_tail_caption),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary
-                    )
-
-                    val isParkedForCal = currentSpeedMph < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
-                    OutlinedButton(
-                        onClick = { viewModel.calibrateGForceZero() },
-                        enabled = isParkedForCal,
-                        border = BorderStroke(1.dp, if (isParkedForCal) colors.accent else colors.outline),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("button_zero_calibrate_gforce")
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Tune,
-                            contentDescription = null,
-                            tint = if (isParkedForCal) colors.accent else colors.textMuted,
-                            modifier = Modifier.size(18.dp)
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Motion locked",
+                            tint = colors.warningAccent,
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = stringResource(R.string.telemetry_zero_calibrate_button),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (isParkedForCal) colors.textPrimary else colors.textMuted
+                            text = "Locked above 5 mph — tap any control to confirm passenger access.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.weight(1f)
                         )
                     }
-                    Text(
-                        text = stringResource(
-                            if (isParkedForCal) R.string.telemetry_zero_calibrate_parked_hint
-                            else R.string.telemetry_zero_calibrate_moving_hint
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary
-                    )
-                    telemetryGaugeState.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
-                        Text(
-                            text = calFeedback,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.successAccent,
-                            modifier = Modifier.testTag("settings_gforce_calibration_feedback")
-                        )
-                    }
-
-                    HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-                    TelemetryLogExportPanel(
-                        viewModel = viewModel,
-                        testTagPrefix = "settings_telemetry_log",
-                        wrapInCard = false
-                    )
                 }
             }
 
-            if (uiPolicy.showGranularNavigationSliders) {
-                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            // Cached Counts & Sync Timestamps Panel
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.card,
+                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("camera_db_status_summary_box")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = countsSummaryText,
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = colors.textPrimary,
+                        modifier = Modifier.testTag("camera_db_counts_value")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Last Updated",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(end = 8.dp)
+                        )
+                        Text(
+                            text = lastUpdatedLabel,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (dbStatus.lastUpdatedMs > 0L) colors.textPrimary else colors.textMuted,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("camera_db_last_overpass_refresh_time")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Next Auto-Refresh",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(end = 8.dp)
+                        )
+                        Text(
+                            text = nextAutoRefreshLabel,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (weeklyWifiEnabled) colors.accent else colors.textMuted,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("camera_db_next_refresh_time")
+                        )
+                    }
+                }
+            }
 
-                // North-Up Arrival Debrief Duration (0s [Off] – 60s, default 20s)
-                SliderSettingRow(
-                    title = stringResource(R.string.arrival_debrief_duration_title),
-                    value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
-                    valueRange = 0f..60f,
-                    steps = 11,
-                    valueFormatter = { raw ->
-                        val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
-                        if (snapped == 0) "Off" else "${snapped}s"
-                    },
-                    onValueCommitted = { raw ->
-                        val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
-                        onSaveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
-                    },
-                    testTag = "slider_arrival_debrief_duration"
-                )
+            // Compact Radius Selector Chips: 25 mi | 50 mi | 100 mi (non-clipping segmented pills)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = stringResource(R.string.arrival_debrief_duration_caption),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "Download Radius",
+                    style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("camera_db_radius_chips_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CAMERA_RADIUS_OPTIONS_MI.forEach { radiusMi ->
+                        val selected = selectedRadiusMi == radiusMi
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) colors.accent else colors.card,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (selected) colors.accent else colors.outline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        guardPassengerEdit { viewModel.setCameraDownloadRadiusMi(radiusMi) }
+                                    }
+                                )
+                                .testTag("camera_db_radius_chip_$radiusMi")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "$radiusMi mi",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) contrastSafeOnAccent(colors.accent) else colors.textPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Primary 1-Tap Update Cameras Now Button + Subtle Hold-to-Clear (responsive for narrow 2-column panes)
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackActionsVertically = maxWidth < 300.dp
+                val renderUpdateButton: @Composable (Modifier) -> Unit = { buttonModifier ->
+                    FilledTonalButton(
+                        onClick = {
+                            guardPassengerEdit { viewModel.refreshRegionalCamerasNow() }
+                        },
+                        enabled = !dbStatus.isRefreshing,
+                        colors = settingsThemePrimaryButtonColors(),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = buttonModifier
+                            .heightIn(min = 48.dp)
+                            .testTag("camera_db_refresh_osm_button")
+                    ) {
+                        if (dbStatus.isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = contrastSafeOnAccent(colors.accent)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Updating Cameras…",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Update Cameras Now",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                val renderClearButton: @Composable (Modifier, String) -> Unit = { clearModifier, idleLabel ->
+                    HoldToResetSurface(
+                        enabled = !dbStatus.isRefreshing,
+                        onHoldComplete = {
+                            guardPassengerEdit { viewModel.clearCachedTrafficCameras() }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        containerColor = colors.card,
+                        borderColor = colors.dangerAccent.copy(alpha = 0.55f),
+                        modifier = clearModifier,
+                        testTag = "camera_db_clear_button"
+                    ) { isHolding ->
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Hold 1.5 seconds to clear cached cameras",
+                                tint = if (isHolding) colors.dangerAccent else colors.textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isHolding) "Hold 1.5s…" else idleLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isHolding) colors.dangerAccent else colors.textSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (stackActionsVertically) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        renderUpdateButton(Modifier.fillMaxWidth())
+                        if (totalCount > 0) {
+                            renderClearButton(Modifier.fillMaxWidth(), "Hold to Clear Cache")
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        renderUpdateButton(Modifier.weight(1f))
+                        if (totalCount > 0) {
+                            renderClearButton(Modifier, "Clear")
+                        }
+                    }
+                }
+            }
+
+            // Inline success/error feedback
+            dbStatus.lastRefreshMessage?.takeIf { it.isNotBlank() }?.let { feedback ->
+                Text(
+                    text = feedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (dbStatus.lastRefreshWasError) colors.dangerAccent else colors.successAccent,
+                    modifier = Modifier.testTag("camera_db_refresh_feedback")
                 )
             }
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-            // 7-Day Breadcrumb Trail toggle (moved from Map Style; Clear Trail stays in Map Style)
+            // Weekly Wi-Fi Auto-Refresh Toggle (Default ON)
             ToggleSettingRow(
-                icon = Icons.Default.Route,
-                title = stringResource(R.string.breadcrumbs_7day_title),
-                subtitle = "${stringResource(R.string.breadcrumbs_7day_subtitle)} ($breadcrumbSegmentCount segments)",
-                checked = settings.showBreadcrumbs7Day,
-                onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
-                testTag = "settings_toggle_breadcrumbs_7day"
+                icon = Icons.Default.Wifi,
+                title = "Auto-Refresh Weekly on Wi-Fi",
+                subtitle = "Silently refresh regional OpenStreetMap cameras every 7 days on unmetered Wi-Fi",
+                checked = weeklyWifiEnabled,
+                onCheckedChange = { enabled ->
+                    guardPassengerEdit { viewModel.setCameraWeeklyWifiAutoRefreshEnabled(enabled) }
+                },
+                testTag = "camera_db_weekly_wifi_toggle"
+            )
+
+            // Speed & Red-Light Camera Alert Toggles
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            ToggleSettingRow(
+                icon = Icons.Default.CameraAlt,
+                title = stringResource(R.string.speed_camera_alerts_title),
+                subtitle = "${stringResource(R.string.speed_camera_alerts_subtitle)} ($totalCount cached)",
+                checked = settings.speedCameraAlertsEnabled,
+                onCheckedChange = { viewModel.setSpeedCameraAlertsEnabled(it) },
+                testTag = "toggle_speed_camera_alerts"
+            )
+            ToggleSettingRow(
+                icon = Icons.Default.Traffic,
+                title = stringResource(R.string.red_light_camera_alerts_title),
+                subtitle = stringResource(R.string.red_light_camera_alerts_subtitle),
+                checked = settings.redLightCameraAlertsEnabled,
+                onCheckedChange = { viewModel.setRedLightCameraAlertsEnabled(it) },
+                testTag = "toggle_red_light_camera_alerts"
+            )
+
+            // 1-line WzSabre merge note
+            Text(
+                text = "Live WzSabre cameras merge automatically when installed.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("camera_db_wzsabre_merge_note")
             )
         }
     }
 }
 
+private fun formatCameraLastUpdatedLabel(lastUpdatedMs: Long, nowMs: Long): String {
+    if (lastUpdatedMs <= 0L) return "Not downloaded yet"
+    val diffMs = (nowMs - lastUpdatedMs).coerceAtLeast(0L)
+    return when {
+        diffMs < 60_000L -> "Just now"
+        diffMs < 3_600_000L -> "${diffMs / 60_000L}m ago"
+        diffMs < 86_400_000L -> {
+            val hours = diffMs / 3_600_000L
+            val timeStr = SimpleDateFormat("h:mm a", Locale.US).format(Date(lastUpdatedMs))
+            "${hours}h ago ($timeStr)"
+        }
+        else -> SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(lastUpdatedMs))
+    }
+}
+
+private fun formatCameraNextRefreshLabel(
+    lastUpdatedMs: Long,
+    weeklyWifiEnabled: Boolean,
+    nowMs: Long
+): String {
+    if (!weeklyWifiEnabled) return "Off"
+    if (lastUpdatedMs <= 0L) return "On Wi-Fi"
+    val nextMs = lastUpdatedMs + TrafficCameraRepository.WEEKLY_REFRESH_INTERVAL_MS
+    return if (nextMs <= nowMs) {
+        "On Wi-Fi"
+    } else {
+        "${SimpleDateFormat("MMM d", Locale.US).format(Date(nextMs))} (On Wi-Fi)"
+    }
+}
+
+/**
+ * Full content for Accordion 4 (**Map, Cameras & Navigation**):
+ * - Map View, Style & Overlays
+ * - Upgraded Direct OSM Camera Database Card (`SettingsTrafficCameraDatabaseCard`)
+ * - 0.5-mi Road Controls (Traffic Lights & Stop Signs + Learned Intersections)
+ * - Headlight Mode & Sunrise/Sunset offset
+ * - Top HUD Text Size
+ * - Cockpit Upcoming Steps (`3 | 4`)
+ * - Corridor Filters & Turn Preview Timing (Enthusiast)
+ * - Speedometer Telemetry Slot & G-Force controls (Enthusiast)
+ */
 @Composable
-internal fun SettingsMapStyleSection(
+internal fun SettingsMapCamerasAndNavigationContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
-    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
 ) {
     val colors = RadarTheme.colors
     val carDarkMode by RadarAppState.carDarkMode.collectAsStateWithLifecycle()
     val currentLocation by RadarAppState.currentLocation.collectAsStateWithLifecycle()
     val ambientWeather by RadarAppState.ambientWeather.collectAsStateWithLifecycle()
-    val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
-    val resolvedMap = MapThemeResolver.resolve(
-        mode = settings.mapStyleMode,
-        carHeadlightsDarkMode = carDarkMode,
-        viewTheme = settings.mapViewTheme,
-        appThemeMode = settings.appThemeMode
-    )
     val normalizedMapTheme = settings.mapViewTheme.normalizedForTomTom()
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
-    val hasTomTomKey = androidx.compose.runtime.remember(tomTomKeyRevision) {
+    val hasTomTomKey = remember(tomTomKeyRevision) {
         com.example.service.MapsConfig.hasConfiguredTomTomKey()
     }
     val activeMapProviderLabel = if (hasTomTomKey) {
@@ -705,19 +601,13 @@ internal fun SettingsMapStyleSection(
         persistedLongitude = settings.lastValidGpsLng
     )
 
-    CollapsibleSectionCard(
-        title = "Map View, Style & Overlays",
-        subtitle = "Active: ${
-            if (!hasTomTomKey && normalizedMapTheme == MapViewTheme.SATELLITE) {
-                "Street (OSM Free)"
-            } else {
-                normalizedMapTheme.shortLabel
-            }
-        } (${if (resolvedMap.isDark) "Night" else "Day"}) • ${if (hasTomTomKey) "TomTom BYOK" else "OSM Free"}",
-        icon = Icons.Default.Layers,
-        badgeText = if (!hasTomTomKey && normalizedMapTheme == MapViewTheme.SATELLITE) "Street" else normalizedMapTheme.shortLabel,
-        testTag = "section_map_style"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_map_style"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 1. Map View, Style & Overlays
         Text(
             text = "Active Map Provider: $activeMapProviderLabel",
             style = MaterialTheme.typography.bodySmall,
@@ -747,7 +637,9 @@ internal fun SettingsMapStyleSection(
                 },
                 label = { Text("Street") },
                 colors = settingsThemeFilterChipColors(),
-                modifier = Modifier.testTag("settings_map_layer_chip_street")
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_map_layer_chip_street")
             )
             FilterChip(
                 selected = isSatelliteOrHybridSelected,
@@ -759,12 +651,14 @@ internal fun SettingsMapStyleSection(
                 },
                 label = { Text(if (hasTomTomKey) "Satellite / Hybrid" else "Satellite / Hybrid (Requires TomTom Key)") },
                 colors = settingsThemeFilterChipColors(),
-                modifier = Modifier.testTag("settings_map_layer_chip_satellite_hybrid")
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_map_layer_chip_satellite_hybrid")
             )
         }
         if (!hasTomTomKey) {
             Text(
-                text = "Free Zero-Key Mode uses OpenStreetMap street tiles (Day & Night). Add a free TomTom API key in API Keys & Integrations to unlock Satellite/Hybrid imagery and live traffic flow.",
+                text = "Free Zero-Key Mode uses OpenStreetMap street tiles (Day & Night). Add a free TomTom API key in API Keys & Services to unlock Satellite/Hybrid imagery and live traffic flow.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
                 modifier = Modifier.testTag("settings_map_provider_byok_note")
@@ -803,7 +697,9 @@ internal fun SettingsMapStyleSection(
                         )
                     },
                     colors = settingsThemeFilterChipColors(),
-                    modifier = Modifier.testTag("settings_map_view_chip_${theme.name.lowercase()}")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_map_view_chip_${theme.name.lowercase()}")
                 )
             }
         }
@@ -839,14 +735,100 @@ internal fun SettingsMapStyleSection(
                     },
                     label = { Text(mode.label) },
                     colors = settingsThemeFilterChipColors(),
-                    modifier = Modifier.testTag("map_style_chip_${mode.name.lowercase()}")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("map_style_chip_${mode.name.lowercase()}")
                 )
             }
         }
 
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        // Blue Mach-E Map Icon Headlight Mode & Sunrise/Sunset Offset
+        ToggleSettingRow(
+            icon = Icons.Default.Traffic,
+            title = "TomTom Orbis Traffic & Incidents",
+            subtitle = "Overlay live Orbis flow tiles and incident markers on map",
+            checked = settings.showTrafficLayer,
+            onCheckedChange = { viewModel.saveSettings(settings.copy(showTrafficLayer = it)) },
+            testTag = "settings_toggle_traffic"
+        )
+        ToggleSettingRow(
+            icon = Icons.Default.Speed,
+            title = stringResource(R.string.speed_auto_zoom_title),
+            subtitle = stringResource(R.string.speed_auto_zoom_subtitle),
+            checked = settings.speedAutoZoomEnabled,
+            onCheckedChange = { viewModel.saveSettings(settings.copy(speedAutoZoomEnabled = it)) },
+            testTag = "settings_toggle_speed_auto_zoom"
+        )
+        ToggleSettingRow(
+            icon = Icons.AutoMirrored.Filled.AltRoute,
+            title = stringResource(R.string.avoid_tolls_label),
+            subtitle = "Exclude toll roads from TomTom Extended Routing & Matrix ETAs",
+            checked = settings.avoidTolls,
+            onCheckedChange = { if (it != settings.avoidTolls) viewModel.toggleAvoidTolls() },
+            testTag = "settings_toggle_avoid_tolls"
+        )
+        ToggleSettingRow(
+            icon = Icons.AutoMirrored.Filled.AltRoute,
+            title = stringResource(R.string.avoid_highways_label),
+            subtitle = "Prefer surface roads over motorways when routing",
+            checked = settings.avoidHighways,
+            onCheckedChange = { if (it != settings.avoidHighways) viewModel.toggleAvoidHighways() },
+            testTag = "settings_toggle_avoid_highways"
+        )
+        ToggleSettingRow(
+            icon = Icons.Default.Layers,
+            title = "SABRE Trap Heatmap Overlay",
+            subtitle = "Highlight recurring speed trap zones on map",
+            checked = settings.showSabreHeatmapLayer,
+            onCheckedChange = { viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = it)) }
+        )
+        ToggleSettingRow(
+            icon = Icons.Default.Layers,
+            title = "NEXRAD Weather Radar Layer",
+            subtitle = "Overlay live precipitation tiles",
+            checked = settings.showWeatherRadarLayer,
+            onCheckedChange = { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = it)) }
+        )
+        if (uiPolicy.showGranularNavigationSliders) {
+            ToggleSettingRow(
+                icon = Icons.Default.Layers,
+                title = "Overhead Aircraft Layer",
+                subtitle = "Show nearby ADS-B enforcement aircraft",
+                checked = settings.showAircraftLayer,
+                onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) },
+                testTag = "settings_toggle_aircraft_layer"
+            )
+        }
+        ToggleSettingRow(
+            icon = Icons.Default.Landscape,
+            title = stringResource(R.string.altitude_pill_title),
+            subtitle = stringResource(R.string.altitude_pill_subtitle),
+            checked = settings.showAltitudeInStatusPill,
+            onCheckedChange = { viewModel.setShowAltitudeInStatusPill(it) },
+            testTag = "settings_toggle_altitude_pill"
+        )
+
+        // 2. Upgraded Direct OSM Camera Database Card
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        SettingsTrafficCameraDatabaseCard(
+            viewModel = viewModel,
+            settings = settings,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+
+        // 3. 0.5-mi Road Controls (Traffic Lights & Stop Signs + Learned Intersections)
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        SettingsRoadControlsContent(
+            viewModel = viewModel,
+            settings = settings,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+
+        // 4. Headlight Mode & Sunrise/Sunset Solar Offset
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -885,7 +867,14 @@ internal fun SettingsMapStyleSection(
                 FilterChip(
                     selected = settings.machEHeadlightMode == mode,
                     onClick = { viewModel.saveSettings(settings.copy(machEHeadlightMode = mode)) },
-                    label = { Text(mode.label) },
+                    label = {
+                        Text(
+                            text = mode.shortLabel,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     colors = settingsThemeFilterChipColors(),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -918,97 +907,369 @@ internal fun SettingsMapStyleSection(
             )
         }
 
+        // 5. Top HUD Text Scale
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        SettingsTopHudFontScaleSection(viewModel = viewModel)
 
-        ToggleSettingRow(
-            icon = Icons.Default.Traffic,
-            title = "TomTom Orbis Traffic & Incidents",
-            subtitle = "Overlay live Orbis flow tiles and incident markers on map",
-            checked = settings.showTrafficLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showTrafficLayer = it)) },
-            testTag = "settings_toggle_traffic"
-        )
-        ToggleSettingRow(
-            icon = Icons.Default.Speed,
-            title = stringResource(R.string.speed_auto_zoom_title),
-            subtitle = stringResource(R.string.speed_auto_zoom_subtitle),
-            checked = settings.speedAutoZoomEnabled,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(speedAutoZoomEnabled = it)) },
-            testTag = "settings_toggle_speed_auto_zoom"
-        )
-        ToggleSettingRow(
-            icon = Icons.AutoMirrored.Filled.AltRoute,
-            title = stringResource(R.string.avoid_tolls_label),
-            subtitle = "Exclude toll roads from TomTom Extended Routing & Matrix ETAs",
-            checked = settings.avoidTolls,
-            onCheckedChange = { if (it != settings.avoidTolls) viewModel.toggleAvoidTolls() },
-            testTag = "settings_toggle_avoid_tolls"
-        )
-        ToggleSettingRow(
-            icon = Icons.AutoMirrored.Filled.AltRoute,
-            title = stringResource(R.string.avoid_highways_label),
-            subtitle = "Prefer surface roads over motorways when routing",
-            checked = settings.avoidHighways,
-            onCheckedChange = { if (it != settings.avoidHighways) viewModel.toggleAvoidHighways() },
-            testTag = "settings_toggle_avoid_highways"
-        )
+        // 6. Cockpit Upcoming Steps (3 | 4)
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        ToggleSettingRow(
-            icon = Icons.Default.Layers,
-            title = "SABRE Trap Heatmap Overlay",
-            subtitle = "Highlight recurring speed trap zones on map",
-            checked = settings.showSabreHeatmapLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showSabreHeatmapLayer = it)) }
-        )
-        ToggleSettingRow(
-            icon = Icons.Default.Layers,
-            title = "NEXRAD Weather Radar Layer",
-            subtitle = "Overlay live precipitation tiles",
-            checked = settings.showWeatherRadarLayer,
-            onCheckedChange = { viewModel.saveSettings(settings.copy(showWeatherRadarLayer = it)) }
-        )
-        if (uiPolicy.showGranularNavigationSliders) {
-            ToggleSettingRow(
-                icon = Icons.Default.Layers,
-                title = "Overhead Aircraft Layer",
-                subtitle = "Show nearby ADS-B enforcement aircraft",
-                checked = settings.showAircraftLayer,
-                onCheckedChange = { viewModel.saveSettings(settings.copy(showAircraftLayer = it)) },
-                testTag = "settings_toggle_aircraft_layer"
+        val selectedUpcomingSteps = settings.clampedCockpitUpcomingStepsCount
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.testTag("settings_cockpit_upcoming_steps_section")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.cockpit_upcoming_steps_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = stringResource(R.string.cockpit_upcoming_steps_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                SolidStatusBadge(
+                    text = "$selectedUpcomingSteps",
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("settings_cockpit_upcoming_steps_badge")
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_cockpit_upcoming_steps_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val stepOptions = listOf(
+                    RadarHudSettings.MIN_COCKPIT_UPCOMING_STEPS_COUNT to stringResource(R.string.cockpit_upcoming_steps_option_3),
+                    RadarHudSettings.MAX_COCKPIT_UPCOMING_STEPS_COUNT to stringResource(R.string.cockpit_upcoming_steps_option_4)
+                )
+                stepOptions.forEach { (stepCount, label) ->
+                    val selected = selectedUpcomingSteps == stepCount
+                    val tag = "settings_cockpit_upcoming_steps_$stepCount"
+                    if (selected) {
+                        Button(
+                            onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(tag),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = contrastSafeOnAccent(colors.accent)
+                            )
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { viewModel.setCockpitUpcomingStepsCount(stepCount) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(tag),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.outline)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Corridor Filters & Turn Preview Timing (Enthusiast-only)
+        if (uiPolicy.showCorridorFiltersCard) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SettingsCorridorFiltersContent(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
             )
         }
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        OutlinedButton(
-            onClick = { viewModel.clearBreadcrumbs7Day() },
-            border = BorderStroke(1.dp, colors.outline),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .testTag("clear_breadcrumbs_button")
-        ) {
-            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("${stringResource(R.string.breadcrumbs_7day_clear)} ($breadcrumbSegmentCount)")
+
+        // 8. Speedometer Telemetry Slot & G-Force Controls (Enthusiast-only so user is never stranded if set to None)
+        if (uiPolicy.showAdvancedTelemetryControls) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SettingsTelemetrySlotEnthusiastContent(
+                viewModel = viewModel,
+                settings = settings
+            )
         }
-        ToggleSettingRow(
-            icon = Icons.Default.Landscape,
-            title = stringResource(R.string.altitude_pill_title),
-            subtitle = stringResource(R.string.altitude_pill_subtitle),
-            checked = settings.showAltitudeInStatusPill,
-            onCheckedChange = { viewModel.setShowAltitudeInStatusPill(it) },
-            testTag = "settings_toggle_altitude_pill"
-        )
     }
 }
 
 @Composable
-internal fun SettingsCorridorFiltersSection(
+private fun SettingsTelemetrySlotEnthusiastContent(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings
+) {
+    val colors = RadarTheme.colors
+    val telemetryGaugeState by viewModel.telemetryGaugeState.collectAsStateWithLifecycle()
+    val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_telemetry_slot_section")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Speed,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.telemetry_slot_settings_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = stringResource(R.string.telemetry_slot_settings_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+            val slotBadgeText = when (settings.telemetrySlotMode) {
+                TelemetrySlotMode.BOTH -> {
+                    val face = when (telemetryGaugeState.activeGauge) {
+                        ActiveTelemetryGauge.G_FORCE -> "G-Force"
+                        ActiveTelemetryGauge.ALTIMETER -> "Altimeter"
+                    }
+                    "Both • $face"
+                }
+                else -> settings.telemetrySlotMode.shortLabel
+            }
+            SolidStatusBadge(
+                text = slotBadgeText,
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer,
+                modifier = Modifier.testTag("settings_telemetry_slot_badge")
+            )
+        }
+
+        val slotRows = listOf(
+            listOf(TelemetrySlotMode.ALTIMETER_ONLY, TelemetrySlotMode.G_FORCE_ONLY),
+            listOf(TelemetrySlotMode.BOTH, TelemetrySlotMode.NONE)
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            slotRows.forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { mode ->
+                        val selected = settings.telemetrySlotMode == mode
+                        val labelRes = when (mode) {
+                            TelemetrySlotMode.ALTIMETER_ONLY -> R.string.telemetry_slot_mode_altimeter_only
+                            TelemetrySlotMode.G_FORCE_ONLY -> R.string.telemetry_slot_mode_g_force_only
+                            TelemetrySlotMode.BOTH -> R.string.telemetry_slot_mode_both
+                            TelemetrySlotMode.NONE -> R.string.telemetry_slot_mode_none
+                        }
+                        val tag = "telemetry_slot_mode_${mode.name.lowercase()}"
+                        if (selected) {
+                            Button(
+                                onClick = { viewModel.setTelemetrySlotMode(mode) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = contrastSafeOnAccent(colors.accent)
+                                )
+                            ) {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { viewModel.setTelemetrySlotMode(mode) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                border = BorderStroke(1.dp, colors.outline)
+                            ) {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.textPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ToggleSettingRow(
+            icon = Icons.Default.DirectionsCar,
+            title = stringResource(R.string.telemetry_slot_auto_toggle_title),
+            subtitle = stringResource(R.string.telemetry_slot_auto_toggle_subtitle),
+            checked = settings.showTelemetryGaugeOnAuto,
+            onCheckedChange = { viewModel.setShowTelemetryGaugeOnAuto(it) },
+            testTag = "settings_toggle_telemetry_on_auto"
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = stringResource(R.string.telemetry_trip_selector_title),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.accent
+            )
+            TelemetryTripModeSelectorRow(
+                selectedMode = telemetryGaugeState.tripMode,
+                liveAutoClearDeadlineMs = telemetryGaugeState.liveAutoClearDeadlineMs,
+                onSelect = { viewModel.setTelemetryTripMode(it) },
+                onHoldReset = { viewModel.resetTelemetryTripBucket(it) },
+                testTagPrefix = "settings_telemetry_trip",
+                compact = false
+            )
+            Text(
+                text = stringResource(R.string.telemetry_trip_selector_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+            telemetryGaugeState.lastResetFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
+                Text(
+                    text = feedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.successAccent,
+                    modifier = Modifier.testTag("settings_telemetry_reset_feedback")
+                )
+            }
+        }
+
+        SliderSettingRow(
+            title = stringResource(R.string.telemetry_comet_tail_title),
+            value = settings.gForceCometTailSeconds.coerceIn(0f, 5f),
+            valueRange = 0f..5f,
+            steps = 9,
+            valueFormatter = { raw ->
+                val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                if (snapped <= 0.01f) "Off" else String.format(Locale.US, "%.1fs", snapped)
+            },
+            onValueCommitted = { raw ->
+                val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0f, 5f)
+                viewModel.setGForceCometTailSeconds(snapped)
+            },
+            testTag = "slider_gforce_comet_tail"
+        )
+        Text(
+            text = stringResource(R.string.telemetry_comet_tail_caption),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
+
+        val isParkedForCal = currentSpeedMph < com.example.service.TelemetryGaugeTracker.PARKED_CALIBRATION_MAX_MPH
+        OutlinedButton(
+            onClick = { viewModel.calibrateGForceZero() },
+            enabled = isParkedForCal,
+            border = BorderStroke(1.dp, if (isParkedForCal) colors.accent else colors.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("button_zero_calibrate_gforce")
+        ) {
+            Icon(
+                imageVector = Icons.Default.Tune,
+                contentDescription = null,
+                tint = if (isParkedForCal) colors.accent else colors.textMuted,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = stringResource(R.string.telemetry_zero_calibrate_button),
+                style = MaterialTheme.typography.labelLarge,
+                color = if (isParkedForCal) colors.textPrimary else colors.textMuted,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = stringResource(
+                if (isParkedForCal) R.string.telemetry_zero_calibrate_parked_hint
+                else R.string.telemetry_zero_calibrate_moving_hint
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+        )
+        telemetryGaugeState.calibrationFeedback?.takeIf { it.isNotBlank() }?.let { calFeedback ->
+            Text(
+                text = calFeedback,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.successAccent,
+                modifier = Modifier.testTag("settings_gforce_calibration_feedback")
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SettingsCorridorFiltersContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     if (!uiPolicy.showCorridorFiltersCard) return
     val colors = RadarTheme.colors
+    val playCompliantAaLayoutEnabled by viewModel.playCompliantAaLayoutEnabled.collectAsStateWithLifecycle()
+    val isNativeAaLayout = playCompliantAaLayoutEnabled ||
+        settings.playCompliantAaLayoutEnabled ||
+        BuildConfig.IS_PLAY_STORE
     val isHighwayPreset = abs(settings.corridorWidthMeters - 45f) < 3f &&
         abs(settings.lookaheadMiles - 6.0f) < 0.3f &&
         abs(settings.alertThresholdMiles - 1.5f) < 0.2f
@@ -1021,19 +1282,43 @@ internal fun SettingsCorridorFiltersSection(
         else -> "Custom"
     }
 
-    CollapsibleSectionCard(
-        title = "Driving & Corridor Filters",
-        subtitle = String.format(
-            Locale.US,
-            "Alert %.1f mi • Lookahead %.1f mi • Poll %ds",
-            settings.alertThresholdMiles,
-            settings.lookaheadMiles,
-            settings.sabrePollingIntervalSec
-        ),
-        icon = Icons.Default.Tune,
-        badgeText = activePresetBadge,
-        testTag = "section_corridor_filters"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_corridor_filters"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    text = "Driving & Corridor Filters",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent
+                )
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "Alert %.1f mi • Lookahead %.1f mi • Poll %ds",
+                        settings.alertThresholdMiles,
+                        settings.lookaheadMiles,
+                        settings.sabrePollingIntervalSec
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            }
+            SolidStatusBadge(
+                text = activePresetBadge,
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer
+            )
+        }
+
         FlowWrapRow(
             horizontalSpacing = 8.dp,
             verticalSpacing = 6.dp
@@ -1075,8 +1360,6 @@ internal fun SettingsCorridorFiltersSection(
         }
 
         if (uiPolicy.showGranularCorridorSliders) {
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
             SliderSettingRow(
                 title = "Heads-Up Alert Proximity",
                 value = settings.alertThresholdMiles,
@@ -1113,8 +1396,6 @@ internal fun SettingsCorridorFiltersSection(
             )
 
             if (uiPolicy.showTurnPreviewTimingCards && !uiPolicy.isStandardMode) {
-                HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
                 // Card 1: Highway Turn Preview Timing (Enthusiast Mode Only)
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
@@ -1179,30 +1460,39 @@ internal fun SettingsCorridorFiltersSection(
                             },
                             testTag = "slider_corridor_highway_pre_gate_lookahead"
                         )
-                        SliderSettingRow(
-                            title = "Back-to-Back Turn Gap (\"THEN\")",
-                            value = RadarHudSettings.toHighwayCompoundGapSliderPosition(
-                                settings.clampedHighwayCompoundTurnGapMiles
-                            ),
-                            valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES,
-                            steps = 13,
-                            valueFormatter = {
-                                val resolved = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
-                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
-                                    "Always"
-                                } else {
-                                    String.format(Locale.US, "%.1f mi", resolved)
-                                }
-                            },
-                            onValueCommitted = {
-                                viewModel.saveSettings(
-                                    settings.copy(
-                                        highwayCompoundTurnGapMiles = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                        if (!isNativeAaLayout) {
+                            SliderSettingRow(
+                                title = "Back-to-Back Turn Gap (\"THEN\")",
+                                value = RadarHudSettings.toHighwayCompoundGapSliderPosition(
+                                    settings.clampedHighwayCompoundTurnGapMiles
+                                ),
+                                valueRange = RadarHudSettings.MIN_HIGHWAY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_HIGHWAY_COMPOUND_TURN_GAP_MILES,
+                                steps = 13,
+                                valueFormatter = {
+                                    val resolved = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                                    if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                        "Always"
+                                    } else {
+                                        String.format(Locale.US, "%.1f mi", resolved)
+                                    }
+                                },
+                                onValueCommitted = {
+                                    viewModel.saveSettings(
+                                        settings.copy(
+                                            highwayCompoundTurnGapMiles = RadarHudSettings.fromHighwayCompoundGapSliderPosition(it)
+                                        )
                                     )
-                                )
-                            },
-                            testTag = "slider_corridor_highway_compound_turn_gap"
-                        )
+                                },
+                                testTag = "slider_corridor_highway_compound_turn_gap"
+                            )
+                        } else {
+                            Text(
+                                text = "Native Android Auto active — \"THEN\" turn gap hidden (single \"NEXT\" strip only).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                                modifier = Modifier.testTag("corridor_highway_then_native_aa_note")
+                            )
+                        }
                     }
                 }
 
@@ -1270,36 +1560,49 @@ internal fun SettingsCorridorFiltersSection(
                             },
                             testTag = "slider_corridor_city_pre_gate_lookahead"
                         )
-                        SliderSettingRow(
-                            title = "Back-to-Back Turn Gap (\"THEN\")",
-                            value = RadarHudSettings.toCityCompoundGapSliderPosition(
-                                settings.clampedCityCompoundTurnGapMiles
-                            ),
-                            valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES,
-                            steps = 9,
-                            valueFormatter = {
-                                val resolved = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
-                                if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
-                                    "Always"
-                                } else {
-                                    val approxFeet = ((resolved * 5280f) / 50f).roundToInt() * 50
-                                    String.format(Locale.US, "%.2f mi (~%d ft)", resolved, approxFeet)
-                                }
-                            },
-                            onValueCommitted = {
-                                viewModel.saveSettings(
-                                    settings.copy(
-                                        cityCompoundTurnGapMiles = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                        if (!isNativeAaLayout) {
+                            SliderSettingRow(
+                                title = "Back-to-Back Turn Gap (\"THEN\")",
+                                value = RadarHudSettings.toCityCompoundGapSliderPosition(
+                                    settings.clampedCityCompoundTurnGapMiles
+                                ),
+                                valueRange = RadarHudSettings.MIN_CITY_COMPOUND_TURN_GAP_MILES..RadarHudSettings.SLIDER_ALWAYS_CITY_COMPOUND_TURN_GAP_MILES,
+                                steps = 9,
+                                valueFormatter = {
+                                    val resolved = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                                    if (RadarHudSettings.isTurnPreviewAlways(resolved)) {
+                                        "Always"
+                                    } else {
+                                        val approxFeet = ((resolved * 5280f) / 50f).roundToInt() * 50
+                                        String.format(Locale.US, "%.2f mi (~%d ft)", resolved, approxFeet)
+                                    }
+                                },
+                                onValueCommitted = {
+                                    viewModel.saveSettings(
+                                        settings.copy(
+                                            cityCompoundTurnGapMiles = RadarHudSettings.fromCityCompoundGapSliderPosition(it)
+                                        )
                                     )
-                                )
-                            },
-                            testTag = "slider_corridor_city_compound_turn_gap"
-                        )
+                                },
+                                testTag = "slider_corridor_city_compound_turn_gap"
+                            )
+                        } else {
+                            Text(
+                                text = "Native Android Auto active — \"THEN\" turn gap hidden (single \"NEXT\" strip only).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                                modifier = Modifier.testTag("corridor_city_then_native_aa_note")
+                            )
+                        }
                     }
                 }
 
                 Text(
-                    text = "Note: \"THEN\" stacking applies to the Custom Android Auto HUD. Native Android Auto supports only a single \"NEXT\" strip.",
+                    text = if (isNativeAaLayout) {
+                        "Native Android Auto layout is active: \"THEN\" sliders are collapsed because Native AA displays a single \"NEXT\" strip."
+                    } else {
+                        "Note: \"THEN\" stacking applies to the Custom Android Auto HUD. Native Android Auto supports only a single \"NEXT\" strip."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textMuted,
                     modifier = Modifier
@@ -1313,12 +1616,11 @@ internal fun SettingsCorridorFiltersSection(
 }
 
 /**
- * Collapsible Waze Alert Filters card available in BOTH Standard and Enthusiast driver modes,
- * gated behind the `> 5 mph` passenger check, themed with active `RadarTheme.colors.accent`,
- * and using `CollapsibleSectionCard`'s 2-column wrapping rules.
+ * 7-toggle Waze Alert Filters block mounted inside Accordion 3 (**Audio, Voice & Waze**),
+ * available in BOTH Standard and Enthusiast driver modes and passenger-gated above 5 mph.
  */
 @Composable
-internal fun SettingsWazeAlertFiltersSection(
+internal fun SettingsWazeAlertFiltersContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     isMotionLocked: Boolean,
@@ -1337,16 +1639,51 @@ internal fun SettingsWazeAlertFiltersSection(
         }
     }
 
-    CollapsibleSectionCard(
-        title = "Waze Alert Filters",
-        subtitle = "Filter WzSabre map pins, HUD banners, voice cues & Risk Score by category",
-        icon = Icons.Default.FilterList,
-        badgeText = badgeText,
-        badgeColor = colors.accentContainer,
-        badgeContentColor = colors.onAccentContainer,
-        initiallyExpanded = false,
-        testTag = "section_waze_alert_filters"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_waze_alert_filters"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FilterList,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Waze Alert Filters",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.accent
+                    )
+                    Text(
+                        text = "Filter WzSabre map pins, HUD banners, voice cues & Risk Score",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+            SolidStatusBadge(
+                text = badgeText,
+                containerColor = colors.accentContainer,
+                contentColor = colors.onAccentContainer
+            )
+        }
+
         if (isMotionLocked) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
@@ -1445,14 +1782,11 @@ internal fun SettingsWazeAlertFiltersSection(
 }
 
 /**
- * Collapsible Traffic Lights & Stop Signs section (passenger-gated above 5 mph) with opt-in
- * 0.5-mile map pins toggle, on-device personal intersection learning toggle, best-effort
- * provider note, and a collapsible Learned Intersections manager (CANDIDATE / CONFIRMED / DISMISSED)
- * with Confirm, Dismiss (suppresses matching OSM node within 25 m), Switch Type (Light / Stop),
- * Delete, and 1.5s hold-to-clear Clear All.
+ * 0.5-mi Traffic Lights & Stop Signs + Learned Intersections Manager mounted inside
+ * Accordion 4 (**Map, Cameras & Navigation**), passenger-gated above 5 mph.
  */
 @Composable
-internal fun SettingsRoadControlsSection(
+internal fun SettingsRoadControlsContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     isMotionLocked: Boolean,
@@ -1480,24 +1814,52 @@ internal fun SettingsRoadControlsSection(
         }
     }
 
-    CollapsibleSectionCard(
-        title = "Traffic Lights & Stop Signs",
-        subtitle = "0.5-mi road control pins • $confirmedCount confirmed, $candidateCount candidates",
-        icon = Icons.Default.Traffic,
-        badgeText = badgeLabel,
-        badgeColor = if (settings.showRoadControlsEnabled || settings.roadControlLearningEnabled) {
-            colors.accentContainer
-        } else {
-            colors.cardElevated
-        },
-        badgeContentColor = if (settings.showRoadControlsEnabled || settings.roadControlLearningEnabled) {
-            colors.onAccentContainer
-        } else {
-            colors.textSecondary
-        },
-        initiallyExpanded = false,
-        testTag = "section_road_controls"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_road_controls"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Traffic,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "0.5-mi Road Controls",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accent
+                )
+            }
+            SolidStatusBadge(
+                text = badgeLabel,
+                containerColor = if (settings.showRoadControlsEnabled || settings.roadControlLearningEnabled) {
+                    colors.accentContainer
+                } else {
+                    colors.cardElevated
+                },
+                contentColor = if (settings.showRoadControlsEnabled || settings.roadControlLearningEnabled) {
+                    colors.onAccentContainer
+                } else {
+                    colors.textSecondary
+                }
+            )
+        }
+
         if (isMotionLocked) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = colors.cardElevated),
@@ -1541,8 +1903,6 @@ internal fun SettingsRoadControlsSection(
             testTag = "toggle_show_road_controls"
         )
 
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
         ToggleSettingRow(
             icon = Icons.Default.Navigation,
             title = "Learn Personal Stop Signs & Traffic Lights",
@@ -1561,27 +1921,9 @@ internal fun SettingsRoadControlsSection(
             modifier = Modifier.testTag("road_controls_best_effort_note")
         )
 
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(
-                    text = "Learned Intersections (${learnedControls.size})",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.accent,
-                    modifier = Modifier.testTag("learned_intersections_header")
-                )
-                Text(
-                    text = "$confirmedCount confirmed • $candidateCount candidates • $dismissedCount dismissed (25m OSM mute)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textSecondary
-                )
-            }
-            if (learnedControls.isNotEmpty()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val stackLearnedHeader = maxWidth < 300.dp
+            val renderClearLearned: @Composable (Modifier) -> Unit = { clearMod ->
                 HoldToResetSurface(
                     enabled = true,
                     onHoldComplete = {
@@ -1590,12 +1932,15 @@ internal fun SettingsRoadControlsSection(
                     shape = RoundedCornerShape(10.dp),
                     containerColor = colors.cardElevated,
                     borderColor = colors.dangerAccent.copy(alpha = 0.6f),
+                    modifier = clearMod,
                     testTag = "clear_all_learned_road_controls_button"
                 ) { isHolding ->
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
                     ) {
                         Icon(
                             imageVector = Icons.Default.DeleteOutline,
@@ -1608,8 +1953,56 @@ internal fun SettingsRoadControlsSection(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isHolding) colors.dangerAccent else colors.textPrimary,
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+            }
+
+            if (stackLearnedHeader) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Learned Intersections (${learnedControls.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.accent,
+                            modifier = Modifier.testTag("learned_intersections_header")
+                        )
+                        Text(
+                            text = "$confirmedCount confirmed • $candidateCount candidates • $dismissedCount dismissed (25m OSM mute)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    if (learnedControls.isNotEmpty()) {
+                        renderClearLearned(Modifier.fillMaxWidth())
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Learned Intersections (${learnedControls.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.accent,
+                            modifier = Modifier.testTag("learned_intersections_header")
+                        )
+                        Text(
+                            text = "$confirmedCount confirmed • $candidateCount candidates • $dismissedCount dismissed (25m OSM mute)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    if (learnedControls.isNotEmpty()) {
+                        renderClearLearned(Modifier)
                     }
                 }
             }
@@ -1768,5 +2161,3 @@ internal fun SettingsRoadControlsSection(
         }
     }
 }
-
-

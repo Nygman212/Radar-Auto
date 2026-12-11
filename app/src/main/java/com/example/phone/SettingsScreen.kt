@@ -1,16 +1,21 @@
 package com.example.phone
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,25 +23,32 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -68,28 +81,40 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.overlays.MachEVehicleDrawable
+import com.example.service.ApiKeyVerificationState
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.ClusterTelemetryMode
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.DriverModeUiPolicy
 import com.example.state.EffectiveClusterEmissionMode
+import com.example.state.MapViewTheme
 import com.example.state.MysteryAnimationFrame
 import com.example.state.RadarAppState
+import com.example.state.RadarHudSettings
+import com.example.state.SabreStatus
+import com.example.state.TomTomHealthStatus
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleIdentity
 import com.example.state.VehicleProfile
 import com.example.state.VehicleProfileClassifier
+import com.example.state.WazeAlertFilterConfig
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+import java.util.Locale
 
 /**
- * Slim Settings coordinator that delegates section rendering and high-frequency StateFlow
- * collection (activity logs, speed limits, polling stats, lockouts) to focused section composables
- * in [SettingsNavigationSection.kt], [SettingsAudioVoiceSection.kt], and [SettingsRadarSection.kt].
+ * Consolidated 6-Accordion Settings coordinator.
  *
- * Uses an even 50/50 2-column grid on Expanded screens (>= 600dp) and reflows cleanly
- * into a single-column vertical stack on Compact screens (< 600dp).
+ * - Keeps ONLY the top Active Vehicle Context + Driver Mode (`Standard` / `Enthusiast`) cards
+ *   expanded by default (stacked vertically on `< 600dp`, side-by-side full-width row on `>= 600dp`).
+ * - Groups all remaining settings into 6 collapsed-by-default expandable accordions with crisp
+ *   1-line live summaries and `Modifier.animateContentSize()`.
+ * - On unfolded screens (`>= 600dp`), arranges the 6 accordions in two independent vertical columns
+ *   (Left: 1–3, Right: 4–6) with `16.dp` spacing so expanding one column never leaves blank gaps
+ *   in the opposite column.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SettingsScreen(
     viewModel: RadarHudViewModel,
@@ -114,27 +139,25 @@ fun SettingsScreen(
     val isDriverModeMotionLocked = isMovingAboveLockSpeed && !passengerOverrideConfirmed
     var pendingDriverModeTarget by rememberSaveable { mutableStateOf<DriverMode?>(null) }
     var showPassengerConfirmDialog by rememberSaveable { mutableStateOf(false) }
+    var showSetupWizardRerun by rememberSaveable { mutableStateOf(false) }
+
+    // All 6 top-level accordions collapsed by default
+    var generalExpanded by rememberSaveable { mutableStateOf(false) }
+    var radarExpanded by rememberSaveable { mutableStateOf(false) }
+    var audioExpanded by rememberSaveable { mutableStateOf(false) }
+    var mapCamerasExpanded by rememberSaveable { mutableStateOf(false) }
+    var apiKeysExpanded by rememberSaveable { mutableStateOf(false) }
+    var tripsStorageExpanded by rememberSaveable { mutableStateOf(false) }
 
     val pendingExpandApiKeys by viewModel.pendingExpandApiKeysSection.collectAsStateWithLifecycle()
-    var apiKeysExpanded by rememberSaveable { mutableStateOf(false) }
-    val compactListState = rememberLazyListState()
-    val expandedRightListState = rememberLazyListState()
+    val scrollState = rememberScrollState()
+    val apiKeysBringIntoViewRequester = remember { BringIntoViewRequester() }
 
-    LaunchedEffect(pendingExpandApiKeys, isExpandedWidth) {
+    LaunchedEffect(pendingExpandApiKeys) {
         if (pendingExpandApiKeys) {
             apiKeysExpanded = true
             viewModel.consumeExpandApiKeysSection()
-            val targetListState = if (isExpandedWidth) expandedRightListState else compactListState
-            val apiKeysItemIndex = targetListState.layoutInfo.visibleItemsInfo
-                .firstOrNull { it.key == "section_api_keys" }?.index
-            if (apiKeysItemIndex == null) {
-                val fallbackIndex = if (isExpandedWidth) {
-                    if (uiPolicy.showCorridorFiltersCard) 4 else 3
-                } else {
-                    if (uiPolicy.showCorridorFiltersCard) 10 else 9
-                }
-                runCatching { targetListState.animateScrollToItem(fallbackIndex) }
-            }
+            runCatching { apiKeysBringIntoViewRequester.bringIntoView() }
         }
     }
 
@@ -147,6 +170,11 @@ fun SettingsScreen(
                 viewModel.setDriverMode(targetMode)
             }
         }
+    }
+
+    val onRequirePassengerConfirm: () -> Unit = {
+        pendingDriverModeTarget = null
+        showPassengerConfirmDialog = true
     }
 
     val vehicleContextSummary = remember(
@@ -163,246 +191,225 @@ fun SettingsScreen(
         )
     }
 
-    val primaryAppearanceAndMapItems: LazyListScope.() -> Unit = {
-        item(key = "settings_header", contentType = "header") {
-            Text(
-                text = "Settings",
-                style = MaterialTheme.typography.headlineMedium,
-                color = colors.textPrimary,
-                modifier = Modifier.testTag("settings_screen_title")
+    val renderGeneralAccordion: @Composable () -> Unit = {
+        val generalSummary = "${if (settings.useMetricUnits) "Metric" else "Imperial"} • ${settings.appThemeMode.shortLabel} Theme • Setup Wizard"
+        SettingsAccordionCard(
+            title = "General & Setup",
+            summary = generalSummary,
+            icon = Icons.Default.Tune,
+            expanded = generalExpanded,
+            onToggleExpanded = { generalExpanded = !generalExpanded },
+            testTag = "settings_accordion_general"
+        ) {
+            SettingsGeneralAndSetupContent(
+                viewModel = viewModel,
+                settings = settings,
+                isMotionLocked = isDriverModeMotionLocked,
+                onRequirePassengerConfirm = onRequirePassengerConfirm,
+                onRerunSetupWizard = { showSetupWizardRerun = true }
             )
         }
+    }
 
-        // 0. Compact, strictly non-tappable read-only Active-Vehicle Context Summary Card
-        item(key = "active_vehicle_context_summary", contentType = "vehicle_context") {
+    val renderRadarAccordion: @Composable () -> Unit = {
+        SettingsRadarAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            expanded = radarExpanded,
+            onToggleExpanded = { radarExpanded = !radarExpanded }
+        )
+    }
+
+    val renderAudioWazeAccordion: @Composable () -> Unit = {
+        val ttsText = if (settings.ttsEnabled) "TTS On" else "TTS Off"
+        val duckingText = if (settings.audioDuckingEnabled) "Ducking On" else "Ducking Off"
+        val wazeText = "${settings.wazeAlertFilters.enabledCategoryCount}/${WazeAlertFilterConfig.TOTAL_CATEGORY_COUNT} Waze"
+        SettingsAccordionCard(
+            title = "Audio, Voice & Waze",
+            summary = "$ttsText • $duckingText • $wazeText",
+            icon = Icons.Default.RecordVoiceOver,
+            expanded = audioExpanded,
+            onToggleExpanded = { audioExpanded = !audioExpanded },
+            testTag = "settings_accordion_audio"
+        ) {
+            SettingsAudioVoiceContent(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SettingsWazeAlertFiltersContent(
+                viewModel = viewModel,
+                settings = settings,
+                isMotionLocked = isDriverModeMotionLocked,
+                onRequirePassengerConfirm = onRequirePassengerConfirm
+            )
+        }
+    }
+
+    val renderMapCamerasAccordion: @Composable () -> Unit = {
+        SettingsMapCamerasAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            expanded = mapCamerasExpanded,
+            onToggleExpanded = { mapCamerasExpanded = !mapCamerasExpanded },
+            isMotionLocked = isDriverModeMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+
+    val renderApiKeysAccordion: @Composable () -> Unit = {
+        SettingsApiKeysAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            expanded = apiKeysExpanded,
+            onToggleExpanded = { apiKeysExpanded = !apiKeysExpanded },
+            isMotionLocked = isDriverModeMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm,
+            onOpenDiagnostics = onOpenDiagnostics,
+            modifier = Modifier.bringIntoViewRequester(apiKeysBringIntoViewRequester)
+        )
+    }
+
+    val renderTripsStorageAccordion: @Composable () -> Unit = {
+        SettingsTripsStorageAccordion(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            expanded = tripsStorageExpanded,
+            onToggleExpanded = { tripsStorageExpanded = !tripsStorageExpanded }
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 28.dp)
+            .testTag("settings_screen_list"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Settings",
+            style = MaterialTheme.typography.headlineMedium,
+            color = colors.textPrimary,
+            modifier = Modifier.testTag("settings_screen_title")
+        )
+
+        // Always-expanded top context header: side-by-side on >= 600dp, stacked on < 600dp
+        if (isExpandedWidth) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_expanded_top_header_row"),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                SettingsActiveVehicleSummaryCard(
+                    summary = vehicleContextSummary,
+                    ambientWeather = ambientWeather,
+                    modifier = Modifier.weight(1f)
+                )
+                SettingsDriverModeSelectorCard(
+                    activeMode = driverMode,
+                    isMotionLocked = isDriverModeMotionLocked,
+                    isMovingAboveLockSpeed = isMovingAboveLockSpeed,
+                    passengerOverrideConfirmed = passengerOverrideConfirmed,
+                    onSelectMode = handleRequestDriverModeChange,
+                    onRequestPassengerConfirm = onRequirePassengerConfirm,
+                    onRelockPassengerMode = { viewModel.clearPassengerOverride() },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Two independent vertical accordion columns (Left: 1-3, Right: 4-6)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_expanded_left_pane"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    renderGeneralAccordion()
+                    renderRadarAccordion()
+                    renderAudioWazeAccordion()
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_expanded_right_pane"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    renderMapCamerasAccordion()
+                    renderApiKeysAccordion()
+                    renderTripsStorageAccordion()
+                }
+            }
+        } else {
             SettingsActiveVehicleSummaryCard(
                 summary = vehicleContextSummary,
                 ambientWeather = ambientWeather
             )
-        }
-
-        // 0b. Motion-gated Enthusiast / Standard Driver Mode Selector Card anchored directly below active-vehicle card
-        item(key = "driver_mode_selector_card", contentType = "driver_mode") {
             SettingsDriverModeSelectorCard(
                 activeMode = driverMode,
                 isMotionLocked = isDriverModeMotionLocked,
                 isMovingAboveLockSpeed = isMovingAboveLockSpeed,
                 passengerOverrideConfirmed = passengerOverrideConfirmed,
                 onSelectMode = handleRequestDriverModeChange,
-                onRequestPassengerConfirm = {
-                    pendingDriverModeTarget = null
-                    showPassengerConfirmDialog = true
-                },
+                onRequestPassengerConfirm = onRequirePassengerConfirm,
                 onRelockPassengerMode = { viewModel.clearPassengerOverride() }
             )
+
+            renderGeneralAccordion()
+            renderRadarAccordion()
+            renderAudioWazeAccordion()
+            renderMapCamerasAccordion()
+            renderApiKeysAccordion()
+            renderTripsStorageAccordion()
         }
 
-        // 1. Always-visible Appearance & Cockpit Display card
-        item(key = "appearance_card", contentType = "appearance") {
-            SettingsAppearanceCard(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy,
-                onSaveSettings = { viewModel.saveSettings(it) }
-            )
-        }
-
-        // 2. Map Style & Overlays (Collapsible)
-        item(key = "section_map_style", contentType = "collapsible") {
-            SettingsMapStyleSection(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
-        }
-
-        // 2b. 21-Day Map Tile Cache Storage & API Savings
-        item(key = "section_map_tile_cache", contentType = "map_cache") {
-            SettingsMapTileCacheCard(viewModel = viewModel)
-        }
-
-        // 2c. Opt-In Traffic Lights & Stop Signs (0.5 mi) & Learned Intersections Manager
-        item(key = "section_road_controls", contentType = "collapsible_road_controls") {
-            SettingsRoadControlsSection(
-                viewModel = viewModel,
-                settings = settings,
-                isMotionLocked = isDriverModeMotionLocked,
-                onRequirePassengerConfirm = {
-                    pendingDriverModeTarget = null
-                    showPassengerConfirmDialog = true
-                }
-            )
-        }
-    }
-
-    val radarAudioAndSystemItems: LazyListScope.() -> Unit = {
-        // 3. Audio, Voice & Alerts (Collapsible; collects speedLimitMph locally)
-        item(key = "section_audio_voice", contentType = "collapsible") {
-            SettingsAudioVoiceSection(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
-        }
-
-        // 3b. Granular Waze Alert Category Filters (Collapsible; visible in BOTH Standard and Enthusiast modes)
-        item(key = "section_waze_alert_filters", contentType = "collapsible_waze_filters") {
-            SettingsWazeAlertFiltersSection(
-                viewModel = viewModel,
-                settings = settings,
-                isMotionLocked = isDriverModeMotionLocked,
-                onRequirePassengerConfirm = {
-                    pendingDriverModeTarget = null
-                    showPassengerConfirmDialog = true
-                }
-            )
-        }
-
-        // 4. Driving & Corridor Filters (Collapsible; visible in ENTHUSIAST mode only)
-        if (uiPolicy.showCorridorFiltersCard) {
-            item(key = "section_corridor_filters", contentType = "collapsible") {
-                SettingsCorridorFiltersSection(
-                    viewModel = viewModel,
-                    settings = settings,
-                    uiPolicy = uiPolicy
-                )
-            }
-        }
-
-        // 5. Auto-Lockouts & Quiet Ride (Collapsible; collects lockoutRules locally)
-        item(key = "section_lockouts", contentType = "collapsible") {
-            SettingsAutoLockoutsSection(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
-        }
-
-        // 5a. Speed & Red-Light Camera Database Import & OSM Overpass Refresh
-        item(key = "section_traffic_camera_db", contentType = "collapsible_camera_db") {
-            SettingsTrafficCameraDatabaseCard(
-                viewModel = viewModel,
-                isMotionLocked = isDriverModeMotionLocked,
-                onRequirePassengerConfirm = {
-                    pendingDriverModeTarget = null
-                    showPassengerConfirmDialog = true
-                }
-            )
-        }
-
-        // 5b. Smart Protection & Power (Collapsible; collects pollingMode/avgZone locally)
-        item(key = "section_smart_protection", contentType = "collapsible") {
-            SettingsSmartProtectionSection(
-                viewModel = viewModel,
-                settings = settings,
-                uiPolicy = uiPolicy
-            )
-        }
-
-        // 5c. API Keys & Integrations (Collapsible; accessible in both STANDARD and ENTHUSIAST modes)
-        item(key = "section_api_keys", contentType = "collapsible_api_keys") {
-            SettingsApiKeysSection(
-                viewModel = viewModel,
-                expanded = apiKeysExpanded,
-                onToggleExpanded = { apiKeysExpanded = !apiKeysExpanded },
-                isMotionLocked = isDriverModeMotionLocked,
-                onRequirePassengerConfirm = {
-                    pendingDriverModeTarget = null
-                    showPassengerConfirmDialog = true
-                }
-            )
-        }
-
-        // 6. Compact System & API Health Status Row (taps through to Diagnostics only when unlocked)
-        item(key = "section_system_api_health", contentType = "system_health") {
-            SettingsSystemApiHealthRow(
-                viewModel = viewModel,
-                settings = settings,
-                onOpenDiagnostics = onOpenDiagnostics,
-                diagnosticsUnlocked = settings.diagnosticsUnlocked
-            )
-        }
-
-        // 7. Secondary Tools Shortcuts (AI Co-Pilot & gated Diagnostics)
-        item(key = "secondary_shortcuts", contentType = "actions") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (settings.diagnosticsUnlocked) {
-                    OutlinedButton(
-                        onClick = onOpenDiagnostics,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_open_diagnostics_button"),
-                        border = BorderStroke(1.dp, colors.outline)
-                    ) {
-                        Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Diagnostics", maxLines = 1, softWrap = false)
-                    }
-                }
+        // Secondary Tools Shortcuts (AI Co-Pilot & gated Diagnostics)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (settings.diagnosticsUnlocked) {
                 OutlinedButton(
-                    onClick = onOpenCopilot,
+                    onClick = onOpenDiagnostics,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
-                        .testTag("settings_open_copilot_button"),
+                        .testTag("settings_open_diagnostics_button"),
                     border = BorderStroke(1.dp, colors.outline)
                 ) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("AI Co-Pilot", maxLines = 1, softWrap = false)
+                    Text("Diagnostics", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
+            }
+            OutlinedButton(
+                onClick = onOpenCopilot,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_open_copilot_button"),
+                border = BorderStroke(1.dp, colors.outline)
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("AI Co-Pilot", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
 
-        item(key = "settings_bottom_spacer", contentType = "spacer") {
-            Spacer(modifier = Modifier.height(16.dp))
-        }
-    }
-
-    if (isExpandedWidth) {
-        Row(
-            modifier = modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .testTag("settings_screen_list"),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .testTag("settings_expanded_left_pane"),
-                contentPadding = PaddingValues(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                content = primaryAppearanceAndMapItems
-            )
-            LazyColumn(
-                state = expandedRightListState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .testTag("settings_expanded_right_pane"),
-                contentPadding = PaddingValues(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                content = radarAudioAndSystemItems
-            )
-        }
-    } else {
-        LazyColumn(
-            state = compactListState,
-            modifier = modifier
-                .fillMaxSize()
-                .testTag("settings_screen_list"),
-            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            primaryAppearanceAndMapItems()
-            radarAudioAndSystemItems()
-        }
+        Spacer(modifier = Modifier.height(8.dp))
     }
 
     if (showPassengerConfirmDialog) {
@@ -420,6 +427,289 @@ fun SettingsScreen(
                 pendingDriverModeTarget = null
                 showPassengerConfirmDialog = false
             }
+        )
+    }
+
+    if (showSetupWizardRerun) {
+        FirstInstallSetupWizard(
+            viewModel = viewModel,
+            onOpenApiKeysSettings = {
+                showSetupWizardRerun = false
+                viewModel.requestExpandApiKeysSection()
+            },
+            onFinished = {
+                showSetupWizardRerun = false
+            }
+        )
+    }
+}
+
+/**
+ * Top-level collapsed-by-default Settings accordion with smooth `animateContentSize()`,
+ * rotating chevron indicator, 48dp+ tap header, and crisp 1-line live summary.
+ */
+@Composable
+internal fun SettingsAccordionCard(
+    title: String,
+    summary: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    testTag: String,
+    headerTestTag: String? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = RadarTheme.colors
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "settingsAccordionChevron"
+    )
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(
+            width = colors.cardBorderWidth,
+            color = if (expanded) colors.accent.copy(alpha = 0.55f) else colors.outline
+        ),
+        shape = RoundedCornerShape(18.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .testTag(testTag)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 60.dp)
+                    .clickable(role = Role.Button, onClick = onToggleExpanded)
+                    .then(if (headerTestTag != null) Modifier.testTag(headerTestTag) else Modifier.testTag("${testTag}_header"))
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.accentContainer,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = colors.onAccentContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.headerText,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("${testTag}_summary")
+                    )
+                }
+
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = if (expanded) colors.accent else colors.textSecondary,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .rotate(chevronRotation)
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRadarAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit
+) {
+    val lockoutRules by viewModel.lockoutRules.collectAsStateWithLifecycle()
+    val quietText = if (settings.lowSpeedQuietMph > 0) "Quiet <${settings.lowSpeedQuietMph} mph" else "Quiet Off"
+    val bsmText = if (settings.bsmFilterEnabled) "BSM Lvl ${settings.bsmSuppressionThreshold}" else "BSM Off"
+    val lockoutText = if (lockoutRules.isEmpty()) "Lockouts" else "${lockoutRules.size} Lockouts"
+
+    SettingsAccordionCard(
+        title = "Radar & Quiet Ride",
+        summary = "$quietText • $bsmText • $lockoutText",
+        icon = Icons.Default.Radar,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_radar"
+    ) {
+        SettingsRadarQuietRideContent(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy
+        )
+    }
+}
+
+@Composable
+private fun SettingsMapCamerasAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit
+) {
+    val dbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
+    val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
+    val hasTomTomKey = remember(tomTomKeyRevision) {
+        com.example.service.MapsConfig.hasConfiguredTomTomKey()
+    }
+    val normalizedTheme = settings.mapViewTheme.normalizedForTomTom()
+    val mapLabel = if (!hasTomTomKey && normalizedTheme == MapViewTheme.SATELLITE) {
+        "Street"
+    } else {
+        normalizedTheme.shortLabel
+    }
+    val cameraSummary = "${dbStatus.speedCameraCount} SC / ${dbStatus.redLightCameraCount} RLC"
+    val previewSummary = when {
+        uiPolicy.isStandardMode -> "Preview: Auto"
+        RadarHudSettings.isTurnPreviewAlways(settings.clampedHighwayPreGateLookaheadMiles) -> "Preview: Always"
+        else -> String.format(Locale.US, "Preview: %.1f mi", settings.clampedHighwayPreGateLookaheadMiles)
+    }
+
+    SettingsAccordionCard(
+        title = "Map, Cameras & Navigation",
+        summary = "$mapLabel • $cameraSummary • $previewSummary",
+        icon = Icons.Default.Map,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_map"
+    ) {
+        SettingsMapCamerasAndNavigationContent(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+    }
+}
+
+@Composable
+private fun SettingsApiKeysAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val vaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
+    val sabreStatus by viewModel.sabreStatus.collectAsStateWithLifecycle()
+    val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
+    val tomTomHealth by viewModel.tomTomApiHealth.collectAsStateWithLifecycle()
+
+    val tomTomText = when {
+        tomTomHealth.status == TomTomHealthStatus.KEY_ERROR -> "TomTom Err"
+        vaultState.hasEffectiveTomTomKey -> "TomTom OK"
+        else -> "TomTom Free"
+    }
+    val geminiText = when {
+        vaultState.geminiVerification.state == ApiKeyVerificationState.VALID -> "Gemini OK"
+        vaultState.hasEffectiveGeminiKey -> "Gemini Saved"
+        else -> "Gemini None"
+    }
+    val sabreText = when {
+        sabreStatus == SabreStatus.PLUGIN_ACTIVE || sabreIpc.handshakeConfirmed -> "WzSabre OK"
+        sabreStatus == SabreStatus.ERROR || sabreIpc.consecutiveFetchTimeouts > 0 -> "WzSabre Err"
+        else -> "WzSabre Off"
+    }
+
+    SettingsAccordionCard(
+        title = "API Keys & Services",
+        summary = "$tomTomText • $geminiText • $sabreText",
+        icon = Icons.Default.Key,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "section_api_keys",
+        headerTestTag = "settings_api_keys_header",
+        modifier = modifier
+    ) {
+        SettingsApiKeysContent(
+            viewModel = viewModel,
+            isMotionLocked = isMotionLocked,
+            onRequirePassengerConfirm = onRequirePassengerConfirm
+        )
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        SettingsSystemApiHealthRow(
+            viewModel = viewModel,
+            settings = settings,
+            onOpenDiagnostics = onOpenDiagnostics,
+            diagnosticsUnlocked = settings.diagnosticsUnlocked,
+            embeddedInAccordion = true
+        )
+    }
+}
+
+@Composable
+private fun SettingsTripsStorageAccordion(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit
+) {
+    val cacheStats by viewModel.mapTileCacheStats.collectAsStateWithLifecycle()
+    val breadcrumbsText = if (settings.showBreadcrumbs7Day) "Breadcrumbs On" else "Breadcrumbs Off"
+
+    SettingsAccordionCard(
+        title = "Trips & Storage",
+        summary = "${cacheStats.formattedUsedMb()} Cache • $breadcrumbsText",
+        icon = Icons.Default.Storage,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        testTag = "settings_accordion_trips_storage"
+    ) {
+        SettingsTripsAndStorageContent(
+            viewModel = viewModel,
+            settings = settings,
+            uiPolicy = uiPolicy
         )
     }
 }
@@ -756,11 +1046,7 @@ internal fun SettingsActiveVehicleSummaryCard(
 }
 
 /**
- * Motion-gated Driver Mode selector card placed directly below [SettingsActiveVehicleSummaryCard].
- *
- * Allows switching between [DriverMode.ENTHUSIAST] and [DriverMode.STANDARD] while preserving
- * separate profile snapshots (`enthusiastProfile` and `standardProfile`), gated behind the
- * existing `> 5 mph` `"I'm a Passenger"` confirmation safeguard when the vehicle is in motion.
+ * Motion-gated Driver Mode selector card placed directly beside/below [SettingsActiveVehicleSummaryCard].
  */
 @Composable
 internal fun SettingsDriverModeSelectorCard(
@@ -813,7 +1099,9 @@ internal fun SettingsDriverModeSelectorCard(
                         text = stringResource(R.string.settings_driver_mode_title),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -965,7 +1253,7 @@ private fun DriverModeOptionButton(
                 containerColor = colors.accentContainer,
                 contentColor = colors.onAccentContainer
             ),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
             modifier = modifier.heightIn(min = 48.dp)
         ) {
             Icon(
@@ -973,12 +1261,13 @@ private fun DriverModeOptionButton(
                 contentDescription = null,
                 modifier = Modifier.size(16.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = mode.label,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
         }
@@ -990,7 +1279,7 @@ private fun DriverModeOptionButton(
             colors = ButtonDefaults.outlinedButtonColors(
                 contentColor = colors.textPrimary
             ),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
             modifier = modifier.heightIn(min = 48.dp)
         ) {
             Icon(
@@ -999,12 +1288,13 @@ private fun DriverModeOptionButton(
                 tint = if (isMotionLocked) colors.warningAccent else colors.textSecondary,
                 modifier = Modifier.size(16.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = mode.label,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
         }

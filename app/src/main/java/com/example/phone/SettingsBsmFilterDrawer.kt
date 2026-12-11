@@ -34,7 +34,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -88,10 +87,11 @@ internal fun SettingsBsmFilterDrawer(
     val totalCount = BsmManufacturer.entries.size
 
     val headerSubtitle = when {
-        !settings.bsmFilterEnabled -> "Disabled • Tap to configure OEM frequency windows"
+        !settings.bsmFilterEnabled -> "Disabled • Enable to configure Level 1–8 & OEM windows"
         crawlBoostActive -> "Lvl $baseThreshold → $effectiveThreshold (+3 Crawl) • $enabledCount/$totalCount OEMs"
         else -> "Lvl $baseThreshold • $enabledCount/$totalCount OEMs enabled"
     }
+    val drawerExpanded = expanded && settings.bsmFilterEnabled
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -106,7 +106,7 @@ internal fun SettingsBsmFilterDrawer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
-                    .clickable { expanded = !expanded }
+                    .clickable(enabled = settings.bsmFilterEnabled) { expanded = !expanded }
                     .padding(horizontal = 12.dp, vertical = 10.dp)
                     .testTag("bsm_filter_drawer_header"),
                 verticalAlignment = Alignment.CenterVertically,
@@ -137,29 +137,32 @@ internal fun SettingsBsmFilterDrawer(
                 Switch(
                     checked = settings.bsmFilterEnabled,
                     onCheckedChange = { enabled ->
+                        if (!enabled) {
+                            expanded = false
+                        }
                         onSaveSettings(settings.copy(bsmFilterEnabled = enabled))
                     },
                     modifier = Modifier.testTag("toggle_bsm_filter")
                 )
-                Icon(
-                    imageVector = Icons.Default.ExpandMore,
-                    contentDescription = if (expanded) "Collapse BSM filter drawer" else "Expand BSM filter drawer",
-                    tint = colors.textSecondary,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .rotate(chevronRotation)
-                )
+                if (settings.bsmFilterEnabled) {
+                    Icon(
+                        imageVector = Icons.Default.ExpandMore,
+                        contentDescription = if (drawerExpanded) "Collapse BSM filter drawer" else "Expand BSM filter drawer",
+                        tint = colors.textSecondary,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .rotate(chevronRotation)
+                    )
+                }
             }
 
             AnimatedVisibility(
-                visible = expanded,
+                visible = drawerExpanded,
                 enter = expandVertically(animationSpec = tween(200)),
                 exit = shrinkVertically(animationSpec = tween(180))
             ) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .alpha(if (settings.bsmFilterEnabled) 1f else 0.6f)
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     HorizontalDivider(thickness = 1.dp, color = colors.divider)
                     Column(

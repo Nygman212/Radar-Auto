@@ -1,5 +1,7 @@
 package com.example.phone
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -10,9 +12,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.RecordVoiceOver
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -21,14 +21,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
-import com.example.service.VoiceAlertPolicy
 import com.example.state.DriverModeSilo
 import com.example.state.DriverModeUiPolicy
 import com.example.state.RadarAppState
@@ -38,27 +35,21 @@ import com.example.ui.theme.RadarTheme
 import kotlin.math.roundToInt
 
 /**
- * Audio & Voice Alerts settings section.
- * Collects live [RadarHudViewModel.speedLimitMph] locally so speed-limit updates do not
- * recompose sibling Settings sections.
+ * Audio & Voice Alerts controls mounted inside Accordion 3 (**Audio, Voice & Waze**).
  */
 @Composable
-internal fun SettingsAudioVoiceSection(
+internal fun SettingsAudioVoiceContent(
     viewModel: RadarHudViewModel,
     settings: RadarHudSettings,
     uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value)
 ) {
     val colors = RadarTheme.colors
-    val speedLimitMph by viewModel.speedLimitMph.collectAsStateWithLifecycle()
 
-    CollapsibleSectionCard(
-        title = "Audio & Voice Alerts",
-        subtitle = if (settings.ttsEnabled) "Spoken alerts enabled" else "Visual-only silent mode",
-        icon = Icons.Default.RecordVoiceOver,
-        badgeText = if (settings.ttsEnabled) "Voice On" else "Silent",
-        badgeColor = if (settings.ttsEnabled) colors.successBg else colors.warningBg,
-        badgeContentColor = if (settings.ttsEnabled) colors.onSuccess else colors.onWarning,
-        testTag = "section_audio_voice"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("section_audio_voice"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         ToggleSettingRow(
             icon = Icons.Default.RecordVoiceOver,
@@ -86,45 +77,6 @@ internal fun SettingsAudioVoiceSection(
             },
             testTag = "toggle_mute_all_under_speed_limit"
         )
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        ToggleSettingRow(
-            icon = Icons.Default.Speed,
-            title = stringResource(R.string.voice_speed_threshold_title),
-            subtitle = VoiceAlertPolicy.formatSpeedSuppressionReason(
-                speedLimitMph = speedLimitMph,
-                marginPercent = settings.speedThresholdMarginPercent
-            ),
-            checked = settings.speedThresholdSuppressionEnabled,
-            onCheckedChange = {
-                viewModel.saveSettings(settings.copy(speedThresholdSuppressionEnabled = it))
-            },
-            testTag = "toggle_speed_threshold_suppression"
-        )
-        if (uiPolicy.showGranularAudioSlidersAndPreviews && settings.speedThresholdSuppressionEnabled) {
-            SliderSettingRow(
-                title = stringResource(R.string.voice_speed_margin_title),
-                value = settings.speedThresholdMarginPercent.toFloat(),
-                valueRange = VoiceAlertPolicy.MIN_MARGIN_PERCENT.toFloat()..VoiceAlertPolicy.MAX_MARGIN_PERCENT.toFloat(),
-                steps = (VoiceAlertPolicy.MAX_MARGIN_PERCENT - VoiceAlertPolicy.MIN_MARGIN_PERCENT) - 1,
-                valueFormatter = { v ->
-                    val pct = v.roundToInt()
-                    val sign = if (pct >= 0) "+$pct%" else "$pct%"
-                    val effective = VoiceAlertPolicy.effectiveVoiceThresholdMph(speedLimitMph, pct).roundToInt()
-                    "$sign (<= $effective mph)"
-                },
-                onValueCommitted = { v ->
-                    viewModel.saveSettings(
-                        settings.copy(
-                            speedThresholdMarginPercent = v.roundToInt().coerceIn(
-                                VoiceAlertPolicy.MIN_MARGIN_PERCENT,
-                                VoiceAlertPolicy.MAX_MARGIN_PERCENT
-                            )
-                        )
-                    )
-                },
-                testTag = "slider_voice_speed_margin"
-            )
-        }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
         ToggleSettingRow(
             icon = Icons.Default.Tune,

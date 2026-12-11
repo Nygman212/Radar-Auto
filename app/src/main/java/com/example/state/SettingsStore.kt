@@ -173,10 +173,16 @@ class SettingsStore(private val context: Context) {
         val WAZE_FILTER_TRAFFIC_JAMS = booleanPreferencesKey("waze_filter_traffic_jams")
         val SHOW_ROAD_CONTROLS_ENABLED = booleanPreferencesKey("show_road_controls_enabled")
         val ROAD_CONTROL_LEARNING_ENABLED = booleanPreferencesKey("road_control_learning_enabled")
-        val LAST_CAMERA_IMPORT_AT_MS = longPreferencesKey("last_camera_import_at_ms")
-        val IMPORTED_CAMERA_COUNT = intPreferencesKey("imported_camera_count")
-        val LAST_CAMERA_IMPORT_SOURCE_NAME = stringPreferencesKey("last_camera_import_source_name")
-        val LAST_OVERPASS_CAMERA_REFRESH_AT_MS = longPreferencesKey("last_overpass_camera_refresh_at_ms")
+        val CAMERA_DOWNLOAD_RADIUS_MI = intPreferencesKey("camera_download_radius_mi")
+        val CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED =
+            booleanPreferencesKey("camera_weekly_wifi_auto_refresh_enabled")
+        val CAMERA_DB_SPEED_COUNT = intPreferencesKey("camera_db_speed_count")
+        val CAMERA_DB_RED_LIGHT_COUNT = intPreferencesKey("camera_db_red_light_count")
+        val CAMERA_DB_COMBINED_COUNT = intPreferencesKey("camera_db_combined_count")
+        val CAMERA_DB_TOTAL_COUNT = intPreferencesKey("camera_db_total_count")
+        val CAMERA_DB_LAST_UPDATED_MS = longPreferencesKey("camera_db_last_updated_ms")
+        val LEGACY_LAST_OVERPASS_CAMERA_REFRESH_AT_MS =
+            longPreferencesKey("last_overpass_camera_refresh_at_ms")
         val HAS_COMPLETED_FIRST_INSTALL_SETUP = booleanPreferencesKey("has_completed_first_install_setup")
     }
 
@@ -291,6 +297,10 @@ class SettingsStore(private val context: Context) {
             showAltitudeInStatusPill = prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] ?: false,
             speedCameraAlertsEnabled = prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] ?: true,
             redLightCameraAlertsEnabled = prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] ?: true,
+            cameraDownloadRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(
+                prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] ?: RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
+            ),
+            cameraWeeklyWifiAutoRefreshEnabled = prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] ?: true,
             muteAllAlertsUnderSpeedLimit = prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] ?: false,
             machEHeadlightMode = MachEHeadlightMode.entries.firstOrNull {
                 it.name == prefs[Keys.MACH_E_HEADLIGHT_MODE]
@@ -748,6 +758,8 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.SHOW_ALTITUDE_IN_STATUS_PILL] = settings.showAltitudeInStatusPill
         prefs[Keys.SPEED_CAMERA_ALERTS_ENABLED] = settings.speedCameraAlertsEnabled
         prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] = settings.redLightCameraAlertsEnabled
+        prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] = settings.clampedCameraDownloadRadiusMi
+        prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] = settings.cameraWeeklyWifiAutoRefreshEnabled
         prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] = settings.muteAllAlertsUnderSpeedLimit
         prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
         prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
@@ -873,7 +885,8 @@ class SettingsStore(private val context: Context) {
             cityPreGateLookaheadMiles = settings.clampedCityPreGateLookaheadMiles,
             highwayCompoundTurnGapMiles = settings.clampedHighwayCompoundTurnGapMiles,
             cityCompoundTurnGapMiles = settings.clampedCityCompoundTurnGapMiles,
-            xBandMinAlertBars = settings.clampedXBandMinAlertBars
+            xBandMinAlertBars = settings.clampedXBandMinAlertBars,
+            cameraDownloadRadiusMi = settings.clampedCameraDownloadRadiusMi
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
@@ -1720,16 +1733,30 @@ class SettingsStore(private val context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // Local Traffic Camera Database Metadata (Import + Regional Overpass)
+    // Direct Regional OSM Overpass Camera Cache Metadata
     // -------------------------------------------------------------------------
 
     private fun parseTrafficCameraDbStatus(prefs: Preferences): TrafficCameraDbStatus {
+        val persistedSpeed = (prefs[Keys.CAMERA_DB_SPEED_COUNT] ?: 0).coerceAtLeast(0)
+        val persistedRedLight = (prefs[Keys.CAMERA_DB_RED_LIGHT_COUNT] ?: 0).coerceAtLeast(0)
+        val persistedCombined = (prefs[Keys.CAMERA_DB_COMBINED_COUNT] ?: 0).coerceAtLeast(0)
+        val persistedTotal = (prefs[Keys.CAMERA_DB_TOTAL_COUNT]
+            ?: (persistedSpeed + persistedRedLight + persistedCombined)).coerceAtLeast(0)
+        val lastUpdated = prefs[Keys.CAMERA_DB_LAST_UPDATED_MS]
+            ?: prefs[Keys.LEGACY_LAST_OVERPASS_CAMERA_REFRESH_AT_MS]
+            ?: 0L
+        val radiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(
+            prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] ?: RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
+        )
+        val weeklyWifiAutoRefresh = prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] ?: true
         return TrafficCameraDbStatus(
-            lastCameraImportAtMs = prefs[Keys.LAST_CAMERA_IMPORT_AT_MS] ?: 0L,
-            importedCameraCount = (prefs[Keys.IMPORTED_CAMERA_COUNT] ?: 0).coerceAtLeast(0),
-            lastCameraImportSourceName = prefs[Keys.LAST_CAMERA_IMPORT_SOURCE_NAME].orEmpty(),
-            lastOverpassCameraRefreshAtMs = prefs[Keys.LAST_OVERPASS_CAMERA_REFRESH_AT_MS] ?: 0L,
-            totalActiveCameraCount = RadarAppState.trafficCameras.value.size
+            speedCameraCount = persistedSpeed,
+            redLightCameraCount = persistedRedLight,
+            combinedCameraCount = persistedCombined,
+            totalCameraCount = persistedTotal,
+            lastUpdatedMs = lastUpdated.coerceAtLeast(0L),
+            cameraDownloadRadiusMi = radiusMi,
+            cameraWeeklyWifiAutoRefreshEnabled = weeklyWifiAutoRefresh
         )
     }
 
@@ -1744,42 +1771,47 @@ class SettingsStore(private val context: Context) {
         return status
     }
 
-    suspend fun saveCameraImportMetadata(
-        importedAtMs: Long,
-        importedCount: Int,
-        sourceName: String
+    suspend fun saveTrafficCameraDbMetadata(
+        speedCameraCount: Int,
+        redLightCameraCount: Int,
+        combinedCameraCount: Int,
+        totalCameraCount: Int,
+        lastUpdatedMs: Long
     ): TrafficCameraDbStatus {
         var updated = TrafficCameraDbStatus()
         context.radarSettingsDataStore.edit { prefs ->
-            prefs[Keys.LAST_CAMERA_IMPORT_AT_MS] = importedAtMs.coerceAtLeast(0L)
-            prefs[Keys.IMPORTED_CAMERA_COUNT] = importedCount.coerceAtLeast(0)
-            prefs[Keys.LAST_CAMERA_IMPORT_SOURCE_NAME] = sourceName.trim().take(120)
+            val safeSpeed = speedCameraCount.coerceAtLeast(0)
+            val safeRedLight = redLightCameraCount.coerceAtLeast(0)
+            val safeCombined = combinedCameraCount.coerceAtLeast(0)
+            val safeTotal = totalCameraCount.coerceAtLeast(safeSpeed + safeRedLight + safeCombined)
+            prefs[Keys.CAMERA_DB_SPEED_COUNT] = safeSpeed
+            prefs[Keys.CAMERA_DB_RED_LIGHT_COUNT] = safeRedLight
+            prefs[Keys.CAMERA_DB_COMBINED_COUNT] = safeCombined
+            prefs[Keys.CAMERA_DB_TOTAL_COUNT] = safeTotal
+            prefs[Keys.CAMERA_DB_LAST_UPDATED_MS] = lastUpdatedMs.coerceAtLeast(0L)
             updated = parseTrafficCameraDbStatus(prefs)
         }
         RadarAppState.updateTrafficCameraDbStatus(updated)
         return updated
     }
 
-    suspend fun clearCameraImportMetadata(): TrafficCameraDbStatus {
-        var updated = TrafficCameraDbStatus()
-        context.radarSettingsDataStore.edit { prefs ->
-            prefs[Keys.LAST_CAMERA_IMPORT_AT_MS] = 0L
-            prefs[Keys.IMPORTED_CAMERA_COUNT] = 0
-            prefs[Keys.LAST_CAMERA_IMPORT_SOURCE_NAME] = ""
-            updated = parseTrafficCameraDbStatus(prefs)
-        }
-        RadarAppState.updateTrafficCameraDbStatus(updated)
-        return updated
+    suspend fun saveCameraDownloadRadiusMi(radiusMi: Int): Int {
+        val normalized = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMi)
+        val current = RadarAppState.settings.value
+        saveSettings(current.copy(cameraDownloadRadiusMi = normalized))
+        RadarAppState.updateTrafficCameraDbStatus(
+            RadarAppState.trafficCameraDbStatus.value.copy(cameraDownloadRadiusMi = normalized)
+        )
+        return normalized
     }
 
-    suspend fun saveOverpassCameraRefreshAtMs(refreshedAtMs: Long): TrafficCameraDbStatus {
-        var updated = TrafficCameraDbStatus()
-        context.radarSettingsDataStore.edit { prefs ->
-            prefs[Keys.LAST_OVERPASS_CAMERA_REFRESH_AT_MS] = refreshedAtMs.coerceAtLeast(0L)
-            updated = parseTrafficCameraDbStatus(prefs)
-        }
-        RadarAppState.updateTrafficCameraDbStatus(updated)
-        return updated
+    suspend fun saveCameraWeeklyWifiAutoRefreshEnabled(enabled: Boolean): Boolean {
+        val current = RadarAppState.settings.value
+        saveSettings(current.copy(cameraWeeklyWifiAutoRefreshEnabled = enabled))
+        RadarAppState.updateTrafficCameraDbStatus(
+            RadarAppState.trafficCameraDbStatus.value.copy(cameraWeeklyWifiAutoRefreshEnabled = enabled)
+        )
+        return enabled
     }
 
     // -------------------------------------------------------------------------

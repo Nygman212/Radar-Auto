@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
@@ -275,12 +276,6 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val learnedRoadControls: StateFlow<List<com.example.state.LearnedRoadControl>> = RadarAppState.learnedRoadControls
     val upcomingRoadControls: StateFlow<List<com.example.state.UpcomingRoadControl>> = RadarAppState.upcomingRoadControls
     val hasCompletedFirstInstallSetup: StateFlow<Boolean> = RadarAppState.hasCompletedFirstInstallSetup
-
-    private val _lastCameraImportResult = MutableStateFlow<com.example.state.CameraImportResult?>(null)
-    val lastCameraImportResult: StateFlow<com.example.state.CameraImportResult?> = _lastCameraImportResult.asStateFlow()
-
-    private val _isImportingCameras = MutableStateFlow(false)
-    val isImportingCameras: StateFlow<Boolean> = _isImportingCameras.asStateFlow()
 
     val gpsLossZones = RadarAppState.gpsLossZones
     val gpsLossMuteState = RadarAppState.gpsLossMuteState
@@ -660,11 +655,51 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { settingsStore.getHasCompletedFirstInstallSetup() }
-            runCatching { settingsStore.getTrafficCameraDbStatus() }
+            val persistedStatus = runCatching { settingsStore.getTrafficCameraDbStatus() }.getOrNull()
             runCatching {
-                if (!RadarAppState.serviceRunning.value && RadarAppState.trafficCameras.value.isEmpty()) {
-                    val repo = com.example.service.TrafficCameraRepository(getApplication<Application>())
-                    RadarAppState.updateTrafficCameras(repo.loadCachedCameras())
+                if (!RadarAppState.serviceRunning.value) {
+                    val appCtx = getApplication<Application>()
+                    val repo = com.example.service.TrafficCameraRepository(appCtx)
+                    val cached = repo.loadCachedCameras()
+                    if (RadarAppState.trafficCameras.value.isEmpty() && cached.isNotEmpty()) {
+                        RadarAppState.updateTrafficCameras(cached)
+                    }
+                    val currentSettings = settingsStore.settingsFlow.first()
+                    if (currentSettings.cameraWeeklyWifiAutoRefreshEnabled) {
+                        val favorites = favoriteDestinationsStore.favoriteDestinationsFlow.first()
+                        val center = com.example.service.CameraLocationResolver.resolveDownloadCenter(
+                            currentLocation = RadarAppState.currentLocation.value,
+                            favorites = favorites,
+                            settings = currentSettings
+                        )
+                        if (center != null) {
+                            val nowMs = System.currentTimeMillis()
+                            val result = repo.maybeRefreshWeeklyOnWifi(
+                                context = appCtx,
+                                location = center.location,
+                                radiusMiles = currentSettings.clampedCameraDownloadRadiusMi,
+                                weeklyWifiAutoRefreshEnabled = true,
+                                lastUpdatedMs = persistedStatus?.lastUpdatedMs ?: 0L,
+                                cachedCameraCount = cached.size,
+                                nowMs = nowMs
+                            )
+                            if (result != null && result.success) {
+                                RadarAppState.updateTrafficCameras(result.cameras)
+                                settingsStore.saveTrafficCameraDbMetadata(
+                                    speedCameraCount = result.counts.speedCameraCount,
+                                    redLightCameraCount = result.counts.redLightCameraCount,
+                                    combinedCameraCount = result.counts.combinedCameraCount,
+                                    totalCameraCount = result.counts.totalCameraCount,
+                                    lastUpdatedMs = result.updatedAtMs
+                                )
+                                RadarAppState.appendLog(
+                                    "CAMERAS",
+                                    "Weekly Wi-Fi OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                                        "Total=${result.counts.totalCameraCount} (${currentSettings.clampedCameraDownloadRadiusMi} mi via ${center.sourceLabel})"
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -780,110 +815,137 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun clearCameraImportResult() {
-        _lastCameraImportResult.value = null
-    }
-
-    fun importTrafficCameraFile(
-        uri: android.net.Uri,
-        sourceLabelOverride: String? = null,
-        onResult: (com.example.state.CameraImportResult) -> Unit = {}
-    ) {
-        if (_isImportingCameras.value) return
-        _isImportingCameras.value = true
-        viewModelScope.launch {
-            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                val nowMs = System.currentTimeMillis()
-                val appCtx = getApplication<Application>()
-                val (parsedResult, entities) = com.example.service.TrafficCameraFileImporter.importFromUri(
-                    context = appCtx,
-                    uri = uri,
-                    sourceLabelOverride = sourceLabelOverride,
-                    nowMs = nowMs
-                )
-                if (parsedResult.success && entities.isNotEmpty()) {
-                    alertDbRepository.replaceImportedCameras(entities)
-                    settingsStore.saveCameraImportMetadata(
-                        importedAtMs = nowMs,
-                        importedCount = entities.size,
-                        sourceName = parsedResult.sourceName
-                    )
-                    if (serviceRunning.value) {
-                        RadarAppState.requestReloadImportedCameras()
-                    } else {
-                        val repo = com.example.service.TrafficCameraRepository(appCtx)
-                        RadarAppState.updateTrafficCameras(repo.loadCachedCameras())
-                    }
-                    RadarAppState.appendLog(
-                        "CAMERAS",
-                        "Imported ${entities.size} traffic camera(s) from ${parsedResult.sourceName}" +
-                            if (parsedResult.skippedMalformedCount > 0) " (${parsedResult.skippedMalformedCount} skipped)" else ""
-                    )
-                } else {
-                    RadarAppState.appendLog(
-                        "CAMERAS",
-                        "Camera import failed: ${parsedResult.message.ifBlank { "Invalid file" }}",
-                        isWarning = true
-                    )
-                }
-                parsedResult
-            }
-            _lastCameraImportResult.value = result
-            _isImportingCameras.value = false
-            onResult(result)
+    fun setCameraDownloadRadiusMi(radiusMi: Int) {
+        val normalized = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMi)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveCameraDownloadRadiusMi(normalized) }
         }
     }
 
-    fun clearImportedTrafficCameras() {
+    fun setCameraWeeklyWifiAutoRefreshEnabled(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                alertDbRepository.clearImportedCameras()
-                settingsStore.clearCameraImportMetadata()
-                if (serviceRunning.value) {
-                    RadarAppState.requestReloadImportedCameras()
-                } else {
-                    val repo = com.example.service.TrafficCameraRepository(getApplication<Application>())
-                    RadarAppState.updateTrafficCameras(repo.loadCachedCameras())
-                }
-                RadarAppState.appendLog("CAMERAS", "Cleared imported local traffic camera database")
-            }
+            runCatching { settingsStore.saveCameraWeeklyWifiAutoRefreshEnabled(enabled) }
         }
     }
 
     fun refreshRegionalCamerasNow() {
+        if (trafficCameraDbStatus.value.isRefreshing) return
         if (serviceRunning.value) {
             RadarAppState.requestRefreshRegionalCamerasNow()
             return
         }
-        val loc = currentLocation.value ?: run {
-            val s = settings.value
-            val lat = s.lastValidGpsLat
-            val lng = s.lastValidGpsLng
-            if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
-                android.location.Location("last_known").apply {
-                    latitude = lat
-                    longitude = lng
-                }
-            } else {
-                null
-            }
-        }
-        if (loc == null) {
-            RadarAppState.appendLog("CAMERAS", "GPS fix required to refresh regional Overpass cameras", isWarning = true)
-            return
-        }
+        RadarAppState.updateTrafficCameraRefreshState(isRefreshing = true)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val nowMs = System.currentTimeMillis()
-                val repo = com.example.service.TrafficCameraRepository(getApplication<Application>())
-                val (ok, merged) = repo.refreshRegionalCamerasNow(loc, nowMs)
-                RadarAppState.updateTrafficCameras(merged)
-                if (ok) {
-                    settingsStore.saveOverpassCameraRefreshAtMs(nowMs)
-                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh complete (${merged.size} active camera(s))")
-                } else {
-                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh unavailable — keeping cached cameras", isWarning = true)
+                val appCtx = getApplication<Application>()
+                val favorites = RadarAppState.favoriteDestinations.value.ifEmpty {
+                    runCatching { favoriteDestinationsStore.favoriteDestinationsFlow.first() }
+                        .getOrDefault(emptyList())
                 }
+                val currentSettings = settings.value
+                val center = com.example.service.CameraLocationResolver.resolveDownloadCenter(
+                    currentLocation = currentLocation.value,
+                    favorites = favorites,
+                    settings = currentSettings
+                )
+                if (center == null) {
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "GPS fix or saved Home address required to download cameras.",
+                        isError = true
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "GPS fix or saved Home address required to refresh regional Overpass cameras",
+                        isWarning = true
+                    )
+                    return@launch
+                }
+                val radiusMi = currentSettings.clampedCameraDownloadRadiusMi
+                val nowMs = System.currentTimeMillis()
+                val repo = com.example.service.TrafficCameraRepository(appCtx)
+                val result = repo.refreshRegionalCamerasNow(
+                    location = center.location,
+                    radiusMiles = radiusMi,
+                    nowMs = nowMs
+                )
+                RadarAppState.updateTrafficCameras(result.cameras)
+                if (result.success) {
+                    settingsStore.saveTrafficCameraDbMetadata(
+                        speedCameraCount = result.counts.speedCameraCount,
+                        redLightCameraCount = result.counts.redLightCameraCount,
+                        combinedCameraCount = result.counts.combinedCameraCount,
+                        totalCameraCount = result.counts.totalCameraCount,
+                        lastUpdatedMs = result.updatedAtMs
+                    )
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "Downloaded ${result.counts.totalCameraCount} cameras (${radiusMi} mi via ${center.sourceLabel})",
+                        isError = false
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Regional OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                            "Combo=${result.counts.combinedCameraCount} Total=${result.counts.totalCameraCount} (${radiusMi} mi via ${center.sourceLabel})"
+                    )
+                } else {
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "Overpass unavailable — kept ${result.counts.totalCameraCount} cached camera(s).",
+                        isError = true
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Regional Overpass refresh unavailable (${result.errorMessage ?: "Network error"}) — keeping cached cameras",
+                        isWarning = true
+                    )
+                }
+            }.onFailure { err ->
+                RadarAppState.updateTrafficCameraRefreshState(
+                    isRefreshing = false,
+                    message = "Camera refresh failed — existing cache preserved.",
+                    isError = true
+                )
+                RadarAppState.appendLog(
+                    "CAMERAS",
+                    "Regional Overpass refresh failed (${err.localizedMessage ?: "Error"}) — keeping cached cameras",
+                    isWarning = true
+                )
+            }
+        }
+    }
+
+    fun clearCachedTrafficCameras() {
+        if (trafficCameraDbStatus.value.isRefreshing) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dao = com.example.db.RadarAlertDatabase.getInstance(getApplication()).trafficCameraDao()
+                dao.deleteAll()
+                RadarAppState.updateTrafficCameras(emptyList())
+                settingsStore.saveTrafficCameraDbMetadata(
+                    speedCameraCount = 0,
+                    redLightCameraCount = 0,
+                    combinedCameraCount = 0,
+                    totalCameraCount = 0,
+                    lastUpdatedMs = 0L
+                )
+                RadarAppState.updateTrafficCameraRefreshState(
+                    isRefreshing = false,
+                    message = "Cached cameras cleared.",
+                    isError = false
+                )
+                RadarAppState.appendLog("CAMERAS", "Cleared cached regional traffic cameras")
+            }.onFailure { err ->
+                RadarAppState.updateTrafficCameraRefreshState(
+                    isRefreshing = false,
+                    message = "Failed to clear cached cameras.",
+                    isError = true
+                )
+                RadarAppState.appendLog(
+                    "CAMERAS",
+                    "Failed to clear cached cameras: ${err.localizedMessage ?: "Error"}",
+                    isWarning = true
+                )
             }
         }
     }

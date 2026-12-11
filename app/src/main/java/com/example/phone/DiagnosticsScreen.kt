@@ -177,6 +177,7 @@ fun DiagnosticsScreen(
     val bleBufferUsedBytes by viewModel.bleBufferUsedBytes.collectAsStateWithLifecycle()
     val sessionExportStorageStats by viewModel.sessionExportStorageStats.collectAsStateWithLifecycle()
     val apiKeyVaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
+    val trafficCameraDbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -216,7 +217,8 @@ fun DiagnosticsScreen(
         sabreIpc,
         aiCopilotModelId,
         aiTaggingModelId,
-        apiKeyVaultState
+        apiKeyVaultState,
+        trafficCameraDbStatus
     ) {
         buildDiagnosticsSystemSnapshot(
             context = context,
@@ -236,6 +238,7 @@ fun DiagnosticsScreen(
             tomTomApiHealth = tomTomApiHealth,
             aiTriageHealth = aiTriageHealth,
             mapTileCacheStats = mapTileCacheStats,
+            trafficCameraDbStatus = trafficCameraDbStatus,
             unidenState = unidenState,
             detectorCapabilities = detectorCapabilities,
             telemetryStats = telemetryStats,

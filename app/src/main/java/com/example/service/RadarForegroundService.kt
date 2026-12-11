@@ -373,8 +373,7 @@ class RadarForegroundService : Service() {
         radarDb = RadarAlertDatabase.getInstance(this)
         breadcrumbRepository = RouteBreadcrumbRepository(radarDb.routeBreadcrumbDao())
         trafficCameraRepository = TrafficCameraRepository(
-            dao = radarDb.trafficCameraDao(),
-            importedDao = radarDb.importedTrafficCameraDao()
+            dao = radarDb.trafficCameraDao()
         )
         roadControlLearningEngine = RoadControlLearningEngine(this, alertDbRepository)
         sabreClient = SabreClient(this)
@@ -411,6 +410,10 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateTrafficCameras(cams)
             }
             runCatching { settingsStore.getTrafficCameraDbStatus() }
+            runCatching {
+                val nowMs = System.currentTimeMillis()
+                maybeRunWeeklyWifiCameraRefreshAsync(RadarAppState.currentLocation.value, nowMs)
+            }
             runCatching { settingsStore.getHasCompletedFirstInstallSetup() }
             runCatching {
                 val runs = radarDb.performanceRunDao().getAllRuns().mapNotNull { it.toModel() }
@@ -1266,15 +1269,6 @@ class RadarForegroundService : Service() {
             RadarCommand.RefreshRegionalCamerasNow -> {
                 refreshRegionalCamerasNowAsync()
             }
-            RadarCommand.ReloadImportedCameras -> {
-                serviceScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        val merged = trafficCameraRepository.loadCachedCameras()
-                        cachedTrafficCameras = merged
-                        RadarAppState.updateTrafficCameras(merged)
-                    }
-                }
-            }
             RadarCommand.DisconnectAndExit -> disconnectAndExitService()
             RadarCommand.FinishCarApp -> {
                 // Handled directly by RadarCarAppService's session-bound command collector
@@ -1616,7 +1610,7 @@ class RadarForegroundService : Service() {
             refreshEnforcementRiskState()
             refreshThreatSegmentsIfNeeded()
             evaluateTrafficCamerasAhead(enrichedLocation, speedMph, settings, nowMs)
-            maybeRefreshOsmCamerasAsync(enrichedLocation, nowMs)
+            maybeRunWeeklyWifiCameraRefreshAsync(enrichedLocation, nowMs)
             if (settings.showRoadControlsEnabled) {
                 maybeRefreshOsmRoadControlsAsync(enrichedLocation, settings, nowMs)
             }
@@ -1994,59 +1988,140 @@ class RadarForegroundService : Service() {
         }
     }
 
-    private fun maybeRefreshOsmCamerasAsync(location: Location, nowMs: Long) {
+    private suspend fun resolveCameraDownloadCenter(activeLocation: Location?): ResolvedCameraCenter? {
+        val currentFavorites = RadarAppState.favoriteDestinations.value.ifEmpty {
+            runCatching {
+                com.example.state.FavoriteDestinationsStore(this).favoriteDestinationsFlow.first()
+            }.getOrDefault(emptyList())
+        }
+        return CameraLocationResolver.resolveDownloadCenter(
+            currentLocation = activeLocation ?: RadarAppState.currentLocation.value,
+            favorites = currentFavorites,
+            settings = RadarAppState.settings.value
+        )
+    }
+
+    private fun maybeRunWeeklyWifiCameraRefreshAsync(location: Location?, nowMs: Long) {
         if (cameraRefreshJob?.isActive == true) return
-        val snapshotLoc = Location(location)
+        val settings = RadarAppState.settings.value
+        if (!settings.cameraWeeklyWifiAutoRefreshEnabled) return
+        val dbStatus = RadarAppState.trafficCameraDbStatus.value
+        val snapshotLoc = location?.let { Location(it) }
         cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
-                val prevSuccessAt = trafficCameraRepository.lastOverpassFetchSucceededAtMs
-                val updated = trafficCameraRepository.maybeRefreshOsmCameras(snapshotLoc, nowMs)
-                if (updated != null) {
-                    cachedTrafficCameras = updated
-                    RadarAppState.updateTrafficCameras(updated)
-                    val newSuccessAt = trafficCameraRepository.lastOverpassFetchSucceededAtMs
-                    if (newSuccessAt > prevSuccessAt) {
-                        settingsStore.saveOverpassCameraRefreshAtMs(newSuccessAt)
-                    }
+                val center = resolveCameraDownloadCenter(snapshotLoc) ?: return@launch
+                val radiusMi = settings.clampedCameraDownloadRadiusMi
+                val result = trafficCameraRepository.maybeRefreshWeeklyOnWifi(
+                    context = applicationContext,
+                    location = center.location,
+                    radiusMiles = radiusMi,
+                    weeklyWifiAutoRefreshEnabled = settings.cameraWeeklyWifiAutoRefreshEnabled,
+                    lastUpdatedMs = dbStatus.lastUpdatedMs,
+                    cachedCameraCount = cachedTrafficCameras.size,
+                    nowMs = nowMs
+                ) ?: return@launch
+
+                cachedTrafficCameras = result.cameras
+                RadarAppState.updateTrafficCameras(result.cameras)
+                if (result.success) {
+                    settingsStore.saveTrafficCameraDbMetadata(
+                        speedCameraCount = result.counts.speedCameraCount,
+                        redLightCameraCount = result.counts.redLightCameraCount,
+                        combinedCameraCount = result.counts.combinedCameraCount,
+                        totalCameraCount = result.counts.totalCameraCount,
+                        lastUpdatedMs = result.updatedAtMs
+                    )
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "Weekly Wi-Fi sync complete (${result.counts.totalCameraCount} cameras • ${radiusMi} mi via ${center.sourceLabel})",
+                        isError = false
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Weekly Wi-Fi OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                            "Combo=${result.counts.combinedCameraCount} Total=${result.counts.totalCameraCount} (${radiusMi} mi via ${center.sourceLabel})"
+                    )
+                } else {
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Weekly Wi-Fi OSM refresh deferred (${result.errorMessage ?: "Unavailable"}) — keeping cached cameras",
+                        isWarning = true
+                    )
                 }
             }
         }
     }
 
     private fun refreshRegionalCamerasNowAsync() {
-        val currentLoc = RadarAppState.currentLocation.value
-        val fallbackLoc = if (currentLoc == null) {
-            val s = RadarAppState.settings.value
-            val lat = s.lastValidGpsLat
-            val lng = s.lastValidGpsLng
-            if (lat != null && lng != null && lat.isFinite() && lng.isFinite()) {
-                Location("last_known").apply {
-                    latitude = lat
-                    longitude = lng
-                }
-            } else {
-                null
-            }
-        } else {
-            Location(currentLoc)
-        }
-        if (fallbackLoc == null) {
-            RadarAppState.appendLog("CAMERAS", "GPS fix required to refresh regional Overpass cameras", isWarning = true)
-            return
-        }
         cameraRefreshJob?.cancel()
+        RadarAppState.updateTrafficCameraRefreshState(isRefreshing = true)
         cameraRefreshJob = serviceScope.launch(Dispatchers.IO) {
             runCatching {
-                val nowMs = System.currentTimeMillis()
-                val (ok, merged) = trafficCameraRepository.refreshRegionalCamerasNow(fallbackLoc, nowMs)
-                cachedTrafficCameras = merged
-                RadarAppState.updateTrafficCameras(merged)
-                if (ok) {
-                    settingsStore.saveOverpassCameraRefreshAtMs(nowMs)
-                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh complete (${merged.size} active camera(s))")
-                } else {
-                    RadarAppState.appendLog("CAMERAS", "Regional Overpass refresh unavailable — keeping cached cameras", isWarning = true)
+                val center = resolveCameraDownloadCenter(RadarAppState.currentLocation.value)
+                if (center == null) {
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "GPS fix or saved Home address required to download cameras.",
+                        isError = true
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "GPS fix or saved Home address required to refresh regional Overpass cameras",
+                        isWarning = true
+                    )
+                    return@launch
                 }
+                val settings = RadarAppState.settings.value
+                val radiusMi = settings.clampedCameraDownloadRadiusMi
+                val nowMs = System.currentTimeMillis()
+                val result = trafficCameraRepository.refreshRegionalCamerasNow(
+                    location = center.location,
+                    radiusMiles = radiusMi,
+                    nowMs = nowMs
+                )
+                cachedTrafficCameras = result.cameras
+                RadarAppState.updateTrafficCameras(result.cameras)
+                if (result.success) {
+                    settingsStore.saveTrafficCameraDbMetadata(
+                        speedCameraCount = result.counts.speedCameraCount,
+                        redLightCameraCount = result.counts.redLightCameraCount,
+                        combinedCameraCount = result.counts.combinedCameraCount,
+                        totalCameraCount = result.counts.totalCameraCount,
+                        lastUpdatedMs = result.updatedAtMs
+                    )
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "Downloaded ${result.counts.totalCameraCount} cameras (${radiusMi} mi via ${center.sourceLabel})",
+                        isError = false
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Regional OSM refresh complete: SC=${result.counts.speedCameraCount} RLC=${result.counts.redLightCameraCount} " +
+                            "Combo=${result.counts.combinedCameraCount} Total=${result.counts.totalCameraCount} (${radiusMi} mi via ${center.sourceLabel})"
+                    )
+                } else {
+                    RadarAppState.updateTrafficCameraRefreshState(
+                        isRefreshing = false,
+                        message = "Overpass unavailable — kept ${result.counts.totalCameraCount} cached camera(s).",
+                        isError = true
+                    )
+                    RadarAppState.appendLog(
+                        "CAMERAS",
+                        "Regional Overpass refresh unavailable (${result.errorMessage ?: "Network error"}) — keeping cached cameras",
+                        isWarning = true
+                    )
+                }
+            }.onFailure { err ->
+                RadarAppState.updateTrafficCameraRefreshState(
+                    isRefreshing = false,
+                    message = "Camera refresh failed — existing cache preserved.",
+                    isError = true
+                )
+                RadarAppState.appendLog(
+                    "CAMERAS",
+                    "Regional Overpass refresh failed (${err.localizedMessage ?: "Error"}) — keeping cached cameras",
+                    isWarning = true
+                )
             }
         }
     }

@@ -575,7 +575,9 @@ object DriverModeSilo {
             mysteryTestAnimationsEnabled = currentGlobal.mysteryTestAnimationsEnabled,
             clusterTelemetryMode = currentGlobal.clusterTelemetryMode,
             topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale),
-            playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled
+            playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled,
+            cameraDownloadRadiusMi = currentGlobal.clampedCameraDownloadRadiusMi,
+            cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled
         )
     }
 
@@ -719,6 +721,8 @@ object DriverModeSilo {
         json.put("showAltitudeInStatusPill", settings.showAltitudeInStatusPill)
         json.put("speedCameraAlertsEnabled", settings.speedCameraAlertsEnabled)
         json.put("redLightCameraAlertsEnabled", settings.redLightCameraAlertsEnabled)
+        json.put("cameraDownloadRadiusMi", settings.clampedCameraDownloadRadiusMi)
+        json.put("cameraWeeklyWifiAutoRefreshEnabled", settings.cameraWeeklyWifiAutoRefreshEnabled)
         json.put("muteAllAlertsUnderSpeedLimit", settings.muteAllAlertsUnderSpeedLimit)
         json.put("machEHeadlightMode", settings.machEHeadlightMode.name)
         json.put("headlightSolarOffsetMinutes", settings.headlightSolarOffsetMinutes)
@@ -872,6 +876,13 @@ object DriverModeSilo {
                 showAltitudeInStatusPill = json.optBoolean("showAltitudeInStatusPill", fallback.showAltitudeInStatusPill),
                 speedCameraAlertsEnabled = json.optBoolean("speedCameraAlertsEnabled", fallback.speedCameraAlertsEnabled),
                 redLightCameraAlertsEnabled = json.optBoolean("redLightCameraAlertsEnabled", fallback.redLightCameraAlertsEnabled),
+                cameraDownloadRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(
+                    json.optInt("cameraDownloadRadiusMi", fallback.clampedCameraDownloadRadiusMi)
+                ),
+                cameraWeeklyWifiAutoRefreshEnabled = json.optBoolean(
+                    "cameraWeeklyWifiAutoRefreshEnabled",
+                    fallback.cameraWeeklyWifiAutoRefreshEnabled
+                ),
                 muteAllAlertsUnderSpeedLimit = json.optBoolean("muteAllAlertsUnderSpeedLimit", fallback.muteAllAlertsUnderSpeedLimit),
                 machEHeadlightMode = json.optString("machEHeadlightMode", fallback.machEHeadlightMode.name).let { name ->
                     MachEHeadlightMode.entries.firstOrNull { it.name == name } ?: fallback.machEHeadlightMode

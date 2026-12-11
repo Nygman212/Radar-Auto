@@ -121,10 +121,8 @@ internal fun resolveApiKeyStatusPill(
 }
 
 @Composable
-internal fun SettingsApiKeysSection(
+internal fun SettingsApiKeysContent(
     viewModel: RadarHudViewModel,
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
     isMotionLocked: Boolean,
     onRequirePassengerConfirm: () -> Unit,
     modifier: Modifier = Modifier
@@ -133,12 +131,6 @@ internal fun SettingsApiKeysSection(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val vaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
-
-    val activeKeyCount = remember(vaultState) {
-        (if (vaultState.hasEffectiveGeminiKey) 1 else 0) +
-            (if (vaultState.hasEffectiveTomTomKey) 1 else 0) +
-            vaultState.customKeys.size
-    }
 
     var geminiInput by remember { mutableStateOf("") }
     var geminiFeedback by remember { mutableStateOf<String?>(null) }
@@ -165,91 +157,13 @@ internal fun SettingsApiKeysSection(
         }
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
-        border = BorderStroke(
-            colors.cardBorderWidth,
-            if (expanded) colors.accent.copy(alpha = 0.55f) else colors.outline
-        ),
-        shape = RoundedCornerShape(18.dp),
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .animateContentSize()
-            .testTag("settings_api_keys_card")
+            .testTag("settings_api_keys_card"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Single clean collapsible header row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(role = Role.Button, onClick = onToggleExpanded)
-                    .testTag("settings_api_keys_header"),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Key,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "API Keys & Integrations",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.headerText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = if (activeKeyCount > 0) colors.successBg else colors.cardElevated,
-                        border = BorderStroke(
-                            1.dp,
-                            if (activeKeyCount > 0) colors.successAccent.copy(alpha = 0.4f) else colors.outline
-                        ),
-                        modifier = Modifier.testTag("settings_api_keys_count_pill")
-                    ) {
-                        Text(
-                            text = "$activeKeyCount Active",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (activeKeyCount > 0) colors.onSuccess else colors.textSecondary,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    Icon(
-                        imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = if (expanded) "Collapse API Keys & Integrations" else "Expand API Keys & Integrations",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            if (expanded) {
                 if (isMotionLocked) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -680,8 +594,6 @@ internal fun SettingsApiKeysSection(
                             softWrap = false
                         )
                     }
-                }
-            }
         }
     }
 }

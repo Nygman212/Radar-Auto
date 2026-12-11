@@ -879,6 +879,8 @@ data class RadarHudSettings(
     val showAltitudeInStatusPill: Boolean = false,
     val speedCameraAlertsEnabled: Boolean = true,
     val redLightCameraAlertsEnabled: Boolean = true,
+    val cameraDownloadRadiusMi: Int = DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
+    val cameraWeeklyWifiAutoRefreshEnabled: Boolean = true,
     val muteAllAlertsUnderSpeedLimit: Boolean = false,
     val machEHeadlightMode: MachEHeadlightMode = MachEHeadlightMode.SUNRISE_SUNSET,
     val headlightSolarOffsetMinutes: Int = 60,
@@ -942,6 +944,9 @@ data class RadarHudSettings(
 ) {
     val clampedTopHudFontScale: Float
         get() = TopHudFontScale.snap(topHudFontScale)
+
+    val clampedCameraDownloadRadiusMi: Int
+        get() = normalizeCameraDownloadRadiusMi(cameraDownloadRadiusMi)
 
     val clampedXBandMinAlertBars: Int
         get() = xBandMinAlertBars.coerceIn(
@@ -1065,6 +1070,19 @@ data class RadarHudSettings(
         const val MIN_X_BAND_MIN_ALERT_BARS: Int = 2
         const val MAX_X_BAND_MIN_ALERT_BARS: Int = 8
         const val DEFAULT_X_BAND_MIN_ALERT_BARS: Int = 4
+
+        const val DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI: Int = 50
+        val ALLOWED_CAMERA_DOWNLOAD_RADII_MI: List<Int> = listOf(25, 50, 100)
+
+        fun normalizeCameraDownloadRadiusMi(radiusMi: Int): Int = when (radiusMi) {
+            25, 50, 100 -> radiusMi
+            else -> when {
+                radiusMi <= 0 -> DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
+                radiusMi <= 37 -> 25
+                radiusMi >= 75 -> 100
+                else -> 50
+            }
+        }
 
         /** JSON-safe sentinel for Turn Preview Timing "Always" mode (never uses Float.POSITIVE_INFINITY). */
         const val TURN_PREVIEW_ALWAYS: Float = -1f
@@ -2910,26 +2928,47 @@ data class UpcomingRoadControl(
 }
 
 /**
- * Persisted metadata for user-imported local camera databases and regional Overpass camera refreshes.
+ * Persisted and live metadata for the direct regional OpenStreetMap Overpass camera cache
+ * (Speed, Red-Light, and Combined camera counts, radius, weekly Wi-Fi auto-refresh, and sync timestamp).
  */
 data class TrafficCameraDbStatus(
-    val lastCameraImportAtMs: Long = 0L,
-    val importedCameraCount: Int = 0,
-    val lastCameraImportSourceName: String = "",
-    val lastOverpassCameraRefreshAtMs: Long = 0L,
-    val totalActiveCameraCount: Int = 0
-)
+    val speedCameraCount: Int = 0,
+    val redLightCameraCount: Int = 0,
+    val combinedCameraCount: Int = 0,
+    val totalCameraCount: Int = 0,
+    val lastUpdatedMs: Long = 0L,
+    val cameraDownloadRadiusMi: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
+    val cameraWeeklyWifiAutoRefreshEnabled: Boolean = true,
+    val isRefreshing: Boolean = false,
+    val lastRefreshMessage: String? = null,
+    val lastRefreshWasError: Boolean = false
+) {
+    /** Total speed-enforcing cameras (Speed-only + Combined). */
+    val effectiveSpeedCameraCount: Int get() = speedCameraCount + combinedCameraCount
 
-/**
- * Outcome summary from importing a user-selected `.geojson`, `.json`, or `.csv` camera file.
- */
-data class CameraImportResult(
-    val success: Boolean,
-    val importedCount: Int = 0,
-    val skippedMalformedCount: Int = 0,
-    val truncatedByLimit: Boolean = false,
-    val sourceName: String = "",
-    val message: String = ""
-)
+    /** Total red-light-enforcing cameras (Red-Light-only + Combined). */
+    val effectiveRedLightCameraCount: Int get() = redLightCameraCount + combinedCameraCount
+
+    companion object {
+        fun countsFromCameras(cameras: List<TrafficCamera>): TrafficCameraDbStatus {
+            var speed = 0
+            var redLight = 0
+            var combined = 0
+            for (cam in cameras) {
+                when (cam.type) {
+                    TrafficCameraType.SPEED_CAMERA -> speed++
+                    TrafficCameraType.RED_LIGHT_CAMERA -> redLight++
+                    TrafficCameraType.COMBINED -> combined++
+                }
+            }
+            return TrafficCameraDbStatus(
+                speedCameraCount = speed,
+                redLightCameraCount = redLight,
+                combinedCameraCount = combined,
+                totalCameraCount = cameras.size
+            )
+        }
+    }
+}
 
 

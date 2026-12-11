@@ -5,12 +5,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -19,15 +32,394 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.state.AppThemeMode
+import com.example.state.DriverModeSilo
+import com.example.state.DriverModeUiPolicy
+import com.example.state.RadarAppState
+import com.example.state.RadarHudSettings
 import com.example.state.TopHudFontScale
 import com.example.ui.theme.RadarTheme
+import kotlin.math.roundToInt
+
+/**
+ * Accordion 1 (**General & Setup**) content:
+ * - App Theme (`Auto / Day / Night` — does not duplicate Garage's Cockpit Theme Engine)
+ * - Global Units (`Imperial` / `Metric`)
+ * - Re-run Setup Wizard (passenger-gated above 5 mph)
+ */
+@Composable
+internal fun SettingsGeneralAndSetupContent(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    isMotionLocked: Boolean,
+    onRequirePassengerConfirm: () -> Unit,
+    onRerunSetupWizard: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("appearance_theme_card"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. App Theme Mode (Auto / Day / Night)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = when (settings.appThemeMode) {
+                            AppThemeMode.DAY -> Icons.Default.LightMode
+                            AppThemeMode.NIGHT -> Icons.Default.DarkMode
+                            AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                        },
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "App Theme",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = settings.appThemeMode.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+                SolidStatusBadge(
+                    text = when (settings.appThemeMode) {
+                        AppThemeMode.SYSTEM -> "Auto"
+                        AppThemeMode.DAY -> "Day"
+                        AppThemeMode.NIGHT -> "Night"
+                    },
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("appearance_theme_status_pill")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AppThemeMode.entries.forEach { mode ->
+                    val selected = settings.appThemeMode == mode
+                    val icon = when (mode) {
+                        AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                        AppThemeMode.DAY -> Icons.Default.LightMode
+                        AppThemeMode.NIGHT -> Icons.Default.DarkMode
+                    }
+                    if (selected) {
+                        Button(
+                            onClick = { viewModel.saveSettings(settings.copy(appThemeMode = mode)) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("app_theme_${mode.name.lowercase()}"),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = contrastSafeOnAccent(colors.accent)
+                            )
+                        ) {
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { viewModel.saveSettings(settings.copy(appThemeMode = mode)) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("app_theme_${mode.name.lowercase()}"),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.outline)
+                        ) {
+                            Icon(
+                                icon,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // 2. Global Units (Imperial mi/mph vs Metric km/km/h)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.units_distance_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = stringResource(R.string.units_distance_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                SolidStatusBadge(
+                    text = if (settings.useMetricUnits) "Metric" else "Imperial",
+                    containerColor = colors.accentContainer,
+                    contentColor = colors.onAccentContainer,
+                    modifier = Modifier.testTag("settings_distance_units_badge")
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_distance_units_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val unitOptions = listOf(
+                    false to stringResource(R.string.units_imperial_label),
+                    true to stringResource(R.string.units_metric_label)
+                )
+                unitOptions.forEach { (isMetric, label) ->
+                    val selected = settings.useMetricUnits == isMetric
+                    val tag = if (isMetric) "settings_units_metric" else "settings_units_imperial"
+                    if (selected) {
+                        Button(
+                            onClick = { viewModel.setUseMetricUnits(isMetric) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(tag),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = contrastSafeOnAccent(colors.accent)
+                            )
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { viewModel.setUseMetricUnits(isMetric) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag(tag),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.outline)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        // 3. Re-run Setup Wizard (passenger-gated above 5 mph)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Initial Setup Wizard",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.textPrimary
+            )
+            Text(
+                text = "Revisit Driving Mode, Zero-Key vs. BYOK API keys, and radar hardware setup without wiping saved preferences.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+            OutlinedButton(
+                onClick = {
+                    if (isMotionLocked) {
+                        onRequirePassengerConfirm()
+                    } else {
+                        onRerunSetupWizard()
+                    }
+                },
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_rerun_setup_wizard_button")
+            ) {
+                Icon(
+                    imageVector = if (isMotionLocked) Icons.Default.Lock else Icons.Default.AutoFixHigh,
+                    contentDescription = null,
+                    tint = if (isMotionLocked) colors.warningAccent else colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isMotionLocked) "Re-run Setup Wizard (Locked > 5 mph)" else "Re-run Setup Wizard",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Accordion 6 (**Trips & Storage**) content:
+ * - 21-Day Map Tile Cache card
+ * - 7-Day Breadcrumbs toggle + Clear Trail action
+ * - Micro-Trip filter thresholds (Enthusiast)
+ * - North-Up Arrival Debrief duration (Enthusiast)
+ */
+@Composable
+internal fun SettingsTripsAndStorageContent(
+    viewModel: RadarHudViewModel,
+    settings: RadarHudSettings,
+    uiPolicy: DriverModeUiPolicy = DriverModeSilo.uiPolicyFor(RadarAppState.driverMode.value),
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val breadcrumbSegmentCount by viewModel.breadcrumbSegmentCount.collectAsStateWithLifecycle()
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("section_trips_and_storage"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        SettingsMapTileCacheCard(
+            viewModel = viewModel,
+            embeddedInAccordion = true
+        )
+
+        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+        ToggleSettingRow(
+            icon = Icons.Default.Route,
+            title = stringResource(R.string.breadcrumbs_7day_title),
+            subtitle = "${stringResource(R.string.breadcrumbs_7day_subtitle)} ($breadcrumbSegmentCount segments)",
+            checked = settings.showBreadcrumbs7Day,
+            onCheckedChange = { viewModel.setShowBreadcrumbs7Day(it) },
+            testTag = "settings_toggle_breadcrumbs_7day"
+        )
+
+        OutlinedButton(
+            onClick = { viewModel.clearBreadcrumbs7Day() },
+            border = BorderStroke(1.dp, colors.outline),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("clear_breadcrumbs_button")
+        ) {
+            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "${stringResource(R.string.breadcrumbs_7day_clear)} ($breadcrumbSegmentCount)",
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (uiPolicy.showMicroTripSlidersAndSimulators) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SettingsMicroTripFilterContent(
+                viewModel = viewModel,
+                settings = settings,
+                uiPolicy = uiPolicy
+            )
+        }
+
+        if (uiPolicy.showGranularNavigationSliders) {
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SliderSettingRow(
+                title = stringResource(R.string.arrival_debrief_duration_title),
+                value = settings.arrivalDebriefDurationSec.coerceIn(0, 60).toFloat(),
+                valueRange = 0f..60f,
+                steps = 11,
+                valueFormatter = { raw ->
+                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                    if (snapped == 0) "Off" else "${snapped}s"
+                },
+                onValueCommitted = { raw ->
+                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 60)
+                    viewModel.saveSettings(settings.copy(arrivalDebriefDurationSec = snapped))
+                },
+                testTag = "slider_arrival_debrief_duration"
+            )
+            Text(
+                text = stringResource(R.string.arrival_debrief_duration_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+        }
+    }
+}
 
 /**
  * 3-chip selector ("Top HUD Text Size": Standard 1.0x, Large 1.15x, XL 1.30x) rendered inside
- * Settings → Appearance across both Standard and Enthusiast driver modes.
+ * Accordion 4 (**Map, Cameras & Navigation**) across both Standard and Enthusiast driver modes.
  */
 @Composable
 internal fun SettingsTopHudFontScaleSection(
@@ -44,8 +436,6 @@ internal fun SettingsTopHudFontScaleSection(
             .testTag("appearance_top_hud_font_scale_section"),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        HorizontalDivider(thickness = 1.dp, color = colors.divider)
-
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -94,7 +484,7 @@ internal fun SettingsTopHudFontScaleSection(
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accent,
-                            contentColor = if (colors.isDark) colors.canvas else colors.onDanger
+                            contentColor = contrastSafeOnAccent(colors.accent)
                         )
                     ) {
                         Text(
@@ -102,7 +492,8 @@ internal fun SettingsTopHudFontScaleSection(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 } else {
@@ -120,7 +511,8 @@ internal fun SettingsTopHudFontScaleSection(
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.textPrimary,
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

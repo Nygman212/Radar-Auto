@@ -10,9 +10,9 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
   - **Map Tiles:** OpenStreetMap and CARTO dark/light vector-raster tiles with a 21-day offline disk cache.
   - **Search & Turn-by-Turn Routing:** Nominatim geocoding/reverse-geocoding and OSRM turn-by-turn route geometry with automatic rerouting and instrument cluster navigation metadata.
   - **Weather & Environmental Layers:** Open-Meteo ambient weather, sunrise/sunset headlight state, and RainViewer precipitation radar tiles.
-  - **Traffic Cameras & Road Controls:** Overpass API regional speed/red-light camera hydration (25 km radius, 24h TTL) plus local `.csv`, `.geojson`, `.json`, and `.gpx` camera database import in **Settings**.
+  - **Traffic Cameras & Road Controls:** Direct OpenStreetMap Camera Download (Offline Regional Cache with Weekly Wi-Fi Auto-Refresh) in **Settings → Map, Cameras & Navigation** with selectable `25 / 50 / 100 mi` radius, 1-tap refresh, 1.5-second hold-to-clear protection, and automatic merge with live WzSabre cameras when installed.
 - **Optional Bring-Your-Own-Key (BYOK) Upgrades:**
-  - Enter personal free-tier API keys directly in **Settings → Optional API Keys (BYOK)** (encrypted on-device via Android Keystore `EncryptedSharedPreferences` in `ApiKeyVault`) or via `.env` at build time:
+  - Enter personal free-tier API keys directly in **Settings → API Keys & Services** (encrypted on-device via Android Keystore `EncryptedSharedPreferences` in `ApiKeyVault`) or via `.env` at build time:
     - **TomTom API Key (`TOMTOM_API_KEY`):** Unlocks `Satellite` and `Hybrid` map views, TomTom turn-by-turn routing, and live traffic flow/incident overlays with automatic per-endpoint quota cooldown fallback to OSM/OSRM.
     - **Google Gemini API Key (`GEMINI_API_KEY`):** Unlocks AI Copilot threat briefings and natural-language voice report tagging via direct Gemini REST (`generativelanguage.googleapis.com`).
 - **Multi-Detector Bluetooth Low Energy (BLE) Telemetry:**
@@ -53,7 +53,7 @@ RadarHUD compiles from a single unified `src/main/` source tree across two produ
    cp .env.example .env
    ./gradlew :app:assembleEnthusiastDebug
    ```
-2. *(Optional)* Add your personal `TOMTOM_API_KEY` or `GEMINI_API_KEY` to `.env`, or enter them at runtime inside **Settings → Optional API Keys (BYOK)**.
+2. *(Optional)* Add your personal `TOMTOM_API_KEY` or `GEMINI_API_KEY` to `.env`, or enter them at runtime inside **Settings → API Keys & Services**.
 3. *(Optional)* See [`app/google-services.json.example`](app/google-services.json.example) if configuring an optional private Firebase project; the build ignores missing `google-services.json` automatically.
 
 ---

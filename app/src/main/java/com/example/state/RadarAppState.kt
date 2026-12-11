@@ -3622,7 +3622,15 @@ object RadarAppState {
     fun updateTrafficCameras(cameras: List<TrafficCamera>) {
         _trafficCameras.value = cameras
         _trafficCamerasLiveData.setOrPost(cameras)
-        _trafficCameraDbStatus.update { it.copy(totalActiveCameraCount = cameras.size) }
+        val counts = TrafficCameraDbStatus.countsFromCameras(cameras)
+        _trafficCameraDbStatus.update { current ->
+            current.copy(
+                speedCameraCount = counts.speedCameraCount,
+                redLightCameraCount = counts.redLightCameraCount,
+                combinedCameraCount = counts.combinedCameraCount,
+                totalCameraCount = counts.totalCameraCount
+            )
+        }
     }
 
     fun updateLearnedRoadControls(controls: List<LearnedRoadControl>) {
@@ -3637,15 +3645,39 @@ object RadarAppState {
     }
 
     fun updateTrafficCameraDbStatus(status: TrafficCameraDbStatus) {
+        val liveCameras = _trafficCameras.value
+        val current = _trafficCameraDbStatus.value
+        val liveCounts = if (liveCameras.isNotEmpty()) {
+            TrafficCameraDbStatus.countsFromCameras(liveCameras)
+        } else {
+            null
+        }
         val merged = status.copy(
-            totalActiveCameraCount = if (status.totalActiveCameraCount > 0) {
-                status.totalActiveCameraCount
-            } else {
-                _trafficCameras.value.size
-            }
+            speedCameraCount = liveCounts?.speedCameraCount ?: status.speedCameraCount,
+            redLightCameraCount = liveCounts?.redLightCameraCount ?: status.redLightCameraCount,
+            combinedCameraCount = liveCounts?.combinedCameraCount ?: status.combinedCameraCount,
+            totalCameraCount = liveCounts?.totalCameraCount ?: status.totalCameraCount,
+            cameraDownloadRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(status.cameraDownloadRadiusMi),
+            isRefreshing = current.isRefreshing,
+            lastRefreshMessage = current.lastRefreshMessage,
+            lastRefreshWasError = current.lastRefreshWasError
         )
-        if (_trafficCameraDbStatus.value == merged) return
+        if (current == merged) return
         _trafficCameraDbStatus.value = merged
+    }
+
+    fun updateTrafficCameraRefreshState(
+        isRefreshing: Boolean,
+        message: String? = null,
+        isError: Boolean = false
+    ) {
+        _trafficCameraDbStatus.update { current ->
+            current.copy(
+                isRefreshing = isRefreshing,
+                lastRefreshMessage = message ?: if (isRefreshing) current.lastRefreshMessage else null,
+                lastRefreshWasError = if (isRefreshing) false else isError
+            )
+        }
     }
 
     fun updateHasCompletedFirstInstallSetup(completed: Boolean) {
@@ -3675,10 +3707,6 @@ object RadarAppState {
 
     fun requestRefreshRegionalCamerasNow() {
         dispatch(RadarCommand.RefreshRegionalCamerasNow)
-    }
-
-    fun requestReloadImportedCameras() {
-        dispatch(RadarCommand.ReloadImportedCameras)
     }
 
     fun updateActiveCameraAlert(alert: ActiveCameraAlert?) {

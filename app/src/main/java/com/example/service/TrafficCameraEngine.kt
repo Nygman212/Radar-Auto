@@ -2,31 +2,30 @@ package com.example.service
 
 import android.content.Context
 import android.location.Location
-import android.net.Uri
-import android.provider.OpenableColumns
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
-import com.example.db.ImportedTrafficCameraDao
-import com.example.db.ImportedTrafficCameraEntity
 import com.example.db.RadarAlertDatabase
 import com.example.db.TrafficCameraDao
 import com.example.db.TrafficCameraEntity
 import com.example.sabre.AheadFilter
 import com.example.state.ActiveCameraAlert
-import com.example.state.CameraImportResult
+import com.example.state.FavoriteDestination
+import com.example.state.FavoriteDestinationsStore
+import com.example.state.FavoriteSlotType
 import com.example.state.LatLngPoint
 import com.example.state.RadarHudSettings
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraDbStatus
 import com.example.state.TrafficCameraType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -34,59 +33,236 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
- * Queries real speed & red-light enforcement camera nodes from the public OpenStreetMap Overpass API
- * (`highway=speed_camera`, `enforcement=speed|maxspeed|traffic_signals|red_light`) around the
- * vehicle's region, throttled cleanly by distance and TTL and cached locally in Room.
+ * Outcome of a direct regional OpenStreetMap Overpass camera download.
+ * When [success] is `false`, the existing offline Room cache is preserved untouched.
+ */
+data class RegionalCameraRefreshResult(
+    val success: Boolean,
+    val cameras: List<TrafficCamera>,
+    val counts: TrafficCameraDbStatus,
+    val updatedAtMs: Long,
+    val mirrorUsed: String? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * Resolved center coordinates and provenance label for a regional Overpass camera download.
+ */
+data class ResolvedCameraCenter(
+    val location: Location,
+    val sourceLabel: String
+)
+
+/**
+ * Network policy helper enforcing unmetered Wi-Fi gating for automatic weekly background
+ * camera cache refreshes while leaving manual refreshes available on both Wi-Fi and cellular.
+ */
+object CameraNetworkPolicy {
+    fun isOnUnmeteredWifi(context: Context): Boolean {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val activeNetwork = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val notMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+                !cm.isActiveNetworkMetered
+            isWifi && hasInternet && notMetered
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * Resolves the regional camera download center around the active GPS fix, falling back to
+ * saved Home coordinates (and then last known valid GPS coordinates) when no live fix is active.
+ */
+object CameraLocationResolver {
+    fun isValidLatLng(lat: Double?, lng: Double?): Boolean {
+        return lat != null &&
+            lng != null &&
+            lat.isFinite() &&
+            lng.isFinite() &&
+            lat in -90.0..90.0 &&
+            lng in -180.0..180.0 &&
+            (abs(lat) > 1e-5 || abs(lng) > 1e-5)
+    }
+
+    fun resolveDownloadCenter(
+        currentLocation: Location?,
+        favorites: List<FavoriteDestination>,
+        settings: RadarHudSettings
+    ): ResolvedCameraCenter? {
+        if (currentLocation != null && isValidLatLng(currentLocation.latitude, currentLocation.longitude)) {
+            return ResolvedCameraCenter(
+                location = Location(currentLocation),
+                sourceLabel = "GPS"
+            )
+        }
+
+        val home = favorites.firstOrNull {
+            it.slotType == FavoriteSlotType.HOME || it.id == FavoriteDestinationsStore.HOME_ID
+        }
+        if (home != null) {
+            val dest = home.toRoutingDestination()
+            if (isValidLatLng(dest.lat, dest.lng)) {
+                val homeLoc = Location("saved_home").apply {
+                    latitude = dest.lat
+                    longitude = dest.lng
+                }
+                return ResolvedCameraCenter(
+                    location = homeLoc,
+                    sourceLabel = "Home"
+                )
+            }
+        }
+
+        val lastLat = settings.lastValidGpsLat
+        val lastLng = settings.lastValidGpsLng
+        if (isValidLatLng(lastLat, lastLng) && lastLat != null && lastLng != null) {
+            val lastLoc = Location("last_known").apply {
+                latitude = lastLat
+                longitude = lastLng
+            }
+            return ResolvedCameraCenter(
+                location = lastLoc,
+                sourceLabel = "Last GPS"
+            )
+        }
+
+        return null
+    }
+}
+
+/**
+ * Direct OpenStreetMap Overpass API client fetching regional speed and red-light enforcement
+ * cameras across all three OSM schemas:
+ * - `node["highway"="speed_camera"]`
+ * - `node["highway"="red_light_camera"]`
+ * - `relation["type"="enforcement"]["enforcement"~"^(maxspeed|traffic_signals|red_light)$"]`
+ *
+ * Uses primary -> fallback Overpass mirrors with the RadarHUD custom `User-Agent`, sensible
+ * timeouts, and non-destructive error handling.
  */
 object OverpassCameraClient {
     private const val TAG = "OverpassCameraClient"
-    private const val OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-    private const val KPH_TO_MPH = 0.62137119
-
-    private val httpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
-        connectTimeoutSec = 8L,
-        readTimeoutSec = 14L
+    const val PRIMARY_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+    const val FALLBACK_OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
+    val OVERPASS_MIRRORS: List<String> = listOf(
+        PRIMARY_OVERPASS_URL,
+        FALLBACK_OVERPASS_URL
     )
 
-    fun buildOverpassQuery(lat: Double, lng: Double, radiusKm: Double = 15.0): String {
-        val latDelta = radiusKm / 111.132
-        val lngDelta = radiusKm / (111.412 * cos(Math.toRadians(lat)).coerceAtLeast(0.2))
-        val south = lat - latDelta
-        val west = lng - lngDelta
-        val north = lat + latDelta
-        val east = lng + lngDelta
-        val bbox = String.format(Locale.US, "%.5f,%.5f,%.5f,%.5f", south, west, north, east)
-        return "[out:json][timeout:12];(" +
-            "node[\"highway\"=\"speed_camera\"]($bbox);" +
-            "node[\"enforcement\"~\"speed|maxspeed|traffic_signals|red_light\"]($bbox);" +
-            ");out body;"
-    }
+    private const val KPH_TO_MPH = 0.62137119
+    private const val MILES_TO_KM = 1.609344
+    private const val MILES_TO_METERS = 1609.344
+    private const val OVERPASS_QUERY_TIMEOUT_SEC = 25
 
-    suspend fun fetchNearbyCameras(
+    private val httpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
+        connectTimeoutSec = 10L,
+        readTimeoutSec = 30L
+    )
+
+    fun buildOverpassQuery(
         lat: Double,
         lng: Double,
-        radiusKm: Double = 15.0
-    ): Result<List<TrafficCamera>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val query = buildOverpassQuery(lat, lng, radiusKm)
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val request = Request.Builder()
-                .url("$OVERPASS_URL?data=$encoded")
-                .header("User-Agent", MapsConfig.USER_AGENT)
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            httpClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    error("Overpass camera HTTP ${resp.code}")
-                }
-                val body = resp.body?.string().orEmpty()
-                parseOverpassJson(body)
-            }
-        }.onFailure { err ->
-            Log.w(TAG, "Overpass camera refresh skipped: ${err.localizedMessage}")
-        }
+        radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
+    ): String {
+        val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
+        val radiusKm = safeRadiusMi * MILES_TO_KM
+        val latDelta = radiusKm / 111.132
+        val lngDelta = radiusKm / (111.412 * cos(Math.toRadians(lat)).coerceAtLeast(0.2))
+        val south = (lat - latDelta).coerceIn(-89.99999, 89.99999)
+        val north = (lat + latDelta).coerceIn(-89.99999, 89.99999)
+        val west = (lng - lngDelta).coerceIn(-179.99999, 179.99999)
+        val east = (lng + lngDelta).coerceIn(-179.99999, 179.99999)
+        val bbox = String.format(Locale.US, "%.5f,%.5f,%.5f,%.5f", south, west, north, east)
+        return "[out:json][timeout:$OVERPASS_QUERY_TIMEOUT_SEC];(" +
+            "node[\"highway\"=\"speed_camera\"]($bbox);" +
+            "node[\"highway\"=\"red_light_camera\"]($bbox);" +
+            "relation[\"type\"=\"enforcement\"][\"enforcement\"~\"^(maxspeed|traffic_signals|red_light)$\"]($bbox);" +
+            ");out body center;>;out skel qt;"
     }
+
+    /**
+     * Fetches regional enforcement cameras from Overpass mirrors (`overpass-api.de` ->
+     * `overpass.kumi.systems`). Returns `(cameras, mirrorUrl)` wrapped in [Result].
+     */
+    suspend fun fetchRegionalCameras(
+        lat: Double,
+        lng: Double,
+        radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
+        nowMs: Long = System.currentTimeMillis(),
+        mirrors: List<String> = OVERPASS_MIRRORS
+    ): Result<Pair<List<TrafficCamera>, String>> = withContext(Dispatchers.IO) {
+        val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
+        val query = buildOverpassQuery(lat, lng, safeRadiusMi)
+        val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
+        val centerPt = LatLngPoint(lat, lng)
+        var lastFailure: Throwable = IllegalStateException("No Overpass mirrors configured")
+
+        for (mirrorUrl in mirrors) {
+            val attempt = runCatching {
+                val formBody = FormBody.Builder()
+                    .add("data", query)
+                    .build()
+                val request = Request.Builder()
+                    .url(mirrorUrl)
+                    .header("User-Agent", MapsConfig.USER_AGENT)
+                    .header("Accept", "application/json")
+                    .post(formBody)
+                    .build()
+                httpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        error("Overpass HTTP ${resp.code}")
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val parsed = parseValidatedOverpassPayload(body, nowMs)
+                    val withinRadius = parsed.filter { cam ->
+                        AheadFilter.haversineMeters(centerPt, LatLngPoint(cam.lat, cam.lng)) <= maxDistanceMeters
+                    }
+                    withinRadius to mirrorUrl
+                }
+            }
+            if (attempt.isSuccess) {
+                return@withContext attempt
+            }
+            val err = attempt.exceptionOrNull() ?: IllegalStateException("Overpass request failed")
+            lastFailure = err
+            Log.w(TAG, "Overpass mirror failed ($mirrorUrl): ${err.localizedMessage}")
+        }
+
+        Result.failure(lastFailure)
+    }
+
+    private fun parseValidatedOverpassPayload(
+        rawJson: String,
+        nowMs: Long
+    ): List<TrafficCamera> {
+        if (rawJson.isBlank()) error("Empty Overpass response")
+        val root = JSONObject(rawJson)
+        val elements = root.optJSONArray("elements")
+            ?: error("Invalid Overpass response (missing elements array)")
+        val remark = root.optString("remark", "").lowercase(Locale.US)
+        if (elements.length() == 0 && (
+                remark.contains("runtime error") ||
+                    remark.contains("timed out") ||
+                    remark.contains("timeout") ||
+                    remark.contains("too many requests") ||
+                    remark.contains("out of memory")
+                )
+        ) {
+            error("Overpass remark error: ${root.optString("remark")}")
+        }
+        return parseOverpassJson(rawJson, nowMs)
+    }
+
+    private data class IndexedOsmNode(
+        val id: Long,
+        val lat: Double,
+        val lng: Double,
+        val tags: JSONObject?
+    )
 
     internal fun parseOverpassJson(
         rawJson: String,
@@ -95,40 +271,197 @@ object OverpassCameraClient {
         if (rawJson.isBlank()) return emptyList()
         val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
         val elements = root.optJSONArray("elements") ?: return emptyList()
-        return buildList {
-            for (i in 0 until elements.length()) {
-                val el = elements.optJSONObject(i) ?: continue
-                val idNum = el.optLong("id", 0L)
-                val lat = el.optDouble("lat", Double.NaN)
-                val lng = el.optDouble("lon", Double.NaN)
-                if (idNum == 0L || !lat.isFinite() || !lng.isFinite()) continue
-                val tags = el.optJSONObject("tags")
-                val enforcement = tags?.optString("enforcement", "")?.lowercase(Locale.US).orEmpty()
-                val highway = tags?.optString("highway", "")?.lowercase(Locale.US).orEmpty()
-                val desc = tags?.optString("description", "")?.lowercase(Locale.US).orEmpty()
-                val isRedLight = enforcement.contains("red_light") ||
-                    enforcement.contains("traffic_signals") ||
-                    desc.contains("red light") ||
-                    desc.contains("red-light")
-                val isSpeed = highway == "speed_camera" ||
-                    enforcement.contains("speed") ||
-                    enforcement.contains("maxspeed")
-                val type = when {
-                    isRedLight && isSpeed -> TrafficCameraType.COMBINED
-                    isRedLight -> TrafficCameraType.RED_LIGHT_CAMERA
-                    else -> TrafficCameraType.SPEED_CAMERA
+
+        val nodeIndex = HashMap<Long, IndexedOsmNode>(elements.length())
+        val wayNodeRefs = HashMap<Long, List<Long>>()
+        val relationObjects = ArrayList<JSONObject>()
+
+        // Pass 1: Index all nodes and ways for relation member resolution, and collect relations.
+        for (i in 0 until elements.length()) {
+            val el = elements.optJSONObject(i) ?: continue
+            val elType = el.optString("type", "").lowercase(Locale.US)
+            val idNum = el.optLong("id", 0L)
+            if (idNum == 0L) continue
+
+            when (elType) {
+                "node", "" -> {
+                    val lat = el.optDouble("lat", Double.NaN)
+                    val lng = el.optDouble("lon", Double.NaN)
+                    if (CameraLocationResolver.isValidLatLng(lat, lng)) {
+                        val tags = el.optJSONObject("tags")
+                        val existing = nodeIndex[idNum]
+                        // Prefer the body representation (with tags) if both body & skel appear.
+                        if (existing == null || (existing.tags == null && tags != null)) {
+                            nodeIndex[idNum] = IndexedOsmNode(idNum, lat, lng, tags)
+                        }
+                    }
                 }
-                val speedLimitMph = parseMaxSpeedMph(tags?.optString("maxspeed", ""))
-                val bearing = parseDirectionDegrees(tags?.optString("direction", ""))
-                val roadName = tags?.optString("name", "").orEmpty()
-                    .ifBlank { tags?.optString("ref", "").orEmpty() }
-                    .ifBlank { tags?.optString("addr:street", "").orEmpty() }
-                add(
+                "way" -> {
+                    val nodesArr = el.optJSONArray("nodes")
+                    if (nodesArr != null && nodesArr.length() > 0) {
+                        val refs = ArrayList<Long>(nodesArr.length())
+                        for (j in 0 until nodesArr.length()) {
+                            val nodeId = nodesArr.optLong(j, 0L)
+                            if (nodeId != 0L) refs.add(nodeId)
+                        }
+                        if (refs.isNotEmpty()) {
+                            wayNodeRefs[idNum] = refs
+                        }
+                    }
+                }
+                "relation" -> {
+                    relationObjects.add(el)
+                }
+            }
+        }
+
+        // Pass 2: Extract standalone camera nodes (ignore untagged skeleton child nodes).
+        val camerasByNodeId = LinkedHashMap<Long, TrafficCamera>()
+        for (node in nodeIndex.values) {
+            val tags = node.tags ?: continue
+            val highway = tags.optString("highway", "").lowercase(Locale.US)
+            val enforcement = tags.optString("enforcement", "").lowercase(Locale.US)
+            val isCameraNode = highway == "speed_camera" ||
+                highway == "red_light_camera" ||
+                enforcement.contains("speed") ||
+                enforcement.contains("maxspeed") ||
+                enforcement.contains("red_light") ||
+                enforcement.contains("traffic_signals")
+            if (!isCameraNode) continue
+
+            val type = classifyOsmCameraType(
+                highway = highway,
+                enforcement = enforcement,
+                description = tags.optString("description", "")
+            )
+            val speedLimitMph = parseMaxSpeedMph(tags.optString("maxspeed", ""))
+            val bearing = parseDirectionFromTags(tags)
+            val roadName = extractRoadName(tags)
+            camerasByNodeId[node.id] = TrafficCamera(
+                id = "osm_${node.id}",
+                type = type,
+                lat = node.lat,
+                lng = node.lng,
+                bearingDeg = bearing,
+                speedLimitMph = speedLimitMph,
+                roadName = roadName,
+                source = "OSM",
+                updatedAtMs = nowMs
+            )
+        }
+
+        // Pass 3: Resolve enforcement relations and merge into existing device node or append new.
+        val relationCameras = ArrayList<TrafficCamera>(relationObjects.size)
+        for (rel in relationObjects) {
+            val relId = rel.optLong("id", 0L)
+            if (relId == 0L) continue
+            val tags = rel.optJSONObject("tags") ?: continue
+            val relType = tags.optString("type", "").lowercase(Locale.US)
+            val enforcement = tags.optString("enforcement", "").lowercase(Locale.US)
+            if (relType != "enforcement") continue
+            if (!isSupportedEnforcementTag(enforcement)) continue
+
+            val members = rel.optJSONArray("members")
+            var deviceNode: IndexedOsmNode? = null
+            var deviceCoord: LatLngPoint? = null
+            var forceOrFromCoord: LatLngPoint? = null
+            var fromCoord: LatLngPoint? = null
+            var toCoord: LatLngPoint? = null
+            var firstResolvableCoord: LatLngPoint? = null
+
+            if (members != null) {
+                for (m in 0 until members.length()) {
+                    val member = members.optJSONObject(m) ?: continue
+                    val memberType = member.optString("type", "").lowercase(Locale.US)
+                    val refId = member.optLong("ref", 0L)
+                    val role = member.optString("role", "").lowercase(Locale.US)
+                    if (refId == 0L) continue
+
+                    val resolvedNode = if (memberType == "node") nodeIndex[refId] else null
+                    val coord = when (memberType) {
+                        "node" -> resolvedNode?.let { LatLngPoint(it.lat, it.lng) }
+                        "way" -> resolveWayMidpoint(refId, wayNodeRefs, nodeIndex)
+                        else -> null
+                    } ?: continue
+
+                    if (firstResolvableCoord == null) {
+                        firstResolvableCoord = coord
+                    }
+                    when (role) {
+                        "device" -> {
+                            if (deviceCoord == null) {
+                                deviceCoord = coord
+                                if (resolvedNode != null) deviceNode = resolvedNode
+                            }
+                        }
+                        "force" -> {
+                            if (forceOrFromCoord == null) forceOrFromCoord = coord
+                        }
+                        "from" -> {
+                            if (fromCoord == null) fromCoord = coord
+                            if (forceOrFromCoord == null) forceOrFromCoord = coord
+                        }
+                        "to" -> {
+                            if (toCoord == null) toCoord = coord
+                        }
+                    }
+                }
+            }
+
+            val centerCoord = rel.optJSONObject("center")?.let { c ->
+                val cLat = c.optDouble("lat", Double.NaN)
+                val cLng = c.optDouble("lon", Double.NaN)
+                if (CameraLocationResolver.isValidLatLng(cLat, cLng)) LatLngPoint(cLat, cLng) else null
+            }
+
+            val resolvedCoord = deviceCoord ?: forceOrFromCoord ?: centerCoord ?: firstResolvableCoord
+                ?: continue
+
+            val deviceTags = deviceNode?.tags
+            val combinedHighway = deviceTags?.optString("highway", "")?.lowercase(Locale.US).orEmpty()
+            val combinedEnforcement = listOfNotNull(
+                enforcement.takeIf { it.isNotBlank() },
+                deviceTags?.optString("enforcement", "")?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+            ).joinToString(";")
+            val combinedDesc = listOfNotNull(
+                tags.optString("description", "").takeIf { it.isNotBlank() },
+                deviceTags?.optString("description", "")?.takeIf { it.isNotBlank() }
+            ).joinToString(" ")
+
+            val cameraType = classifyOsmCameraType(
+                highway = combinedHighway,
+                enforcement = combinedEnforcement,
+                description = combinedDesc
+            )
+            val speedLimitMph = parseMaxSpeedMph(tags.optString("maxspeed", ""))
+                ?: parseMaxSpeedMph(deviceTags?.optString("maxspeed", ""))
+            val bearingFromTags = parseDirectionFromTags(tags)
+                ?: parseDirectionFromTags(deviceTags)
+            val bearingFromMembers = if (bearingFromTags == null && fromCoord != null && toCoord != null) {
+                val dist = AheadFilter.haversineMeters(fromCoord, toCoord)
+                if (dist >= 2.0) AheadFilter.bearingDegrees(fromCoord, toCoord) else null
+            } else {
+                null
+            }
+            val bearing = bearingFromTags ?: bearingFromMembers
+            val roadName = extractRoadName(tags).ifBlank { extractRoadName(deviceTags) }
+
+            val existingNodeCam = deviceNode?.let { camerasByNodeId[it.id] }
+            if (existingNodeCam != null && deviceNode != null) {
+                camerasByNodeId[deviceNode.id] = existingNodeCam.copy(
+                    type = mergeCameraTypes(existingNodeCam.type, cameraType),
+                    bearingDeg = existingNodeCam.bearingDeg ?: bearing,
+                    speedLimitMph = existingNodeCam.speedLimitMph ?: speedLimitMph,
+                    roadName = existingNodeCam.roadName.ifBlank { roadName },
+                    updatedAtMs = nowMs
+                )
+            } else {
+                relationCameras.add(
                     TrafficCamera(
-                        id = "osm_$idNum",
-                        type = type,
-                        lat = lat,
-                        lng = lng,
+                        id = "osm_rel_$relId",
+                        type = cameraType,
+                        lat = resolvedCoord.lat,
+                        lng = resolvedCoord.lng,
                         bearingDeg = bearing,
                         speedLimitMph = speedLimitMph,
                         roadName = roadName,
@@ -138,36 +471,92 @@ object OverpassCameraClient {
                 )
             }
         }
+
+        val combined = ArrayList<TrafficCamera>(camerasByNodeId.size + relationCameras.size)
+        combined.addAll(camerasByNodeId.values)
+        combined.addAll(relationCameras)
+        return combined
+    }
+
+    private fun isSupportedEnforcementTag(enforcementLower: String): Boolean {
+        if (enforcementLower.isBlank()) return false
+        return enforcementLower.contains("maxspeed") ||
+            enforcementLower.contains("traffic_signals") ||
+            enforcementLower.contains("red_light")
+    }
+
+    private fun resolveWayMidpoint(
+        wayId: Long,
+        wayNodeRefs: Map<Long, List<Long>>,
+        nodeIndex: Map<Long, IndexedOsmNode>
+    ): LatLngPoint? {
+        val refs = wayNodeRefs[wayId] ?: return null
+        val coords = refs.mapNotNull { id -> nodeIndex[id]?.let { LatLngPoint(it.lat, it.lng) } }
+        if (coords.isEmpty()) return null
+        return coords[coords.size / 2]
+    }
+
+    private fun classifyOsmCameraType(
+        highway: String,
+        enforcement: String,
+        description: String
+    ): TrafficCameraType {
+        val descLower = description.lowercase(Locale.US)
+        val isRedLight = highway == "red_light_camera" ||
+            enforcement.contains("red_light") ||
+            enforcement.contains("traffic_signals") ||
+            descLower.contains("red light") ||
+            descLower.contains("red-light")
+        val isSpeed = highway == "speed_camera" ||
+            enforcement.contains("speed") ||
+            enforcement.contains("maxspeed")
+        return when {
+            isRedLight && isSpeed -> TrafficCameraType.COMBINED
+            isRedLight -> TrafficCameraType.RED_LIGHT_CAMERA
+            else -> TrafficCameraType.SPEED_CAMERA
+        }
+    }
+
+    private fun mergeCameraTypes(a: TrafficCameraType, b: TrafficCameraType): TrafficCameraType = when {
+        a == b -> a
+        a == TrafficCameraType.COMBINED || b == TrafficCameraType.COMBINED -> TrafficCameraType.COMBINED
+        else -> TrafficCameraType.COMBINED
+    }
+
+    private fun extractRoadName(tags: JSONObject?): String {
+        if (tags == null) return ""
+        return tags.optString("name", "").trim()
+            .ifBlank { tags.optString("ref", "").trim() }
+            .ifBlank { tags.optString("addr:street", "").trim() }
+            .take(120)
+    }
+
+    private fun parseDirectionFromTags(tags: JSONObject?): Double? {
+        if (tags == null) return null
+        val camDir = tags.optString("camera:direction", "").takeIf { it.isNotBlank() }
+        val dir = tags.optString("direction", "").takeIf { it.isNotBlank() }
+        return parseDirectionDegrees(camDir) ?: parseDirectionDegrees(dir)
     }
 
     internal fun parseMaxSpeedMph(raw: String?): Int? {
         if (raw.isNullOrBlank()) return null
         val cleaned = raw.trim().uppercase(Locale.US)
         val num = Regex("""(\d+)""").find(cleaned)?.groupValues?.get(1)?.toDoubleOrNull() ?: return null
-        val mph = if (cleaned.contains("MPH") || (!cleaned.contains("KM") && !cleaned.contains("KPH"))) {
-            if (cleaned.contains("MPH")) num.roundToInt() else (num * KPH_TO_MPH).roundToInt()
-        } else {
-            (num * KPH_TO_MPH).roundToInt()
-        }
-        return mph.takeIf { it in 10..95 }
-    }
-
-    internal fun parseImportedSpeedLimitMph(raw: String?): Int? {
-        if (raw.isNullOrBlank()) return null
-        val cleaned = raw.trim().uppercase(Locale.US)
-        val num = Regex("""(\d+(?:\.\d+)?)""").find(cleaned)?.groupValues?.get(1)?.toDoubleOrNull()
-            ?: return null
-        val mph = if (cleaned.contains("KM") || cleaned.contains("KPH")) {
-            (num * KPH_TO_MPH).roundToInt()
-        } else {
+        val mph = if (cleaned.contains("MPH")) {
             num.roundToInt()
+        } else {
+            (num * KPH_TO_MPH).roundToInt()
         }
         return mph.takeIf { it in 10..95 }
     }
 
     internal fun parseDirectionDegrees(raw: String?): Double? {
         if (raw.isNullOrBlank()) return null
-        val cleaned = raw.trim().uppercase(Locale.US)
+        val cleaned = raw.trim().uppercase(Locale.US).replace("°", "")
+        // Bi-directional / multi-direction cameras (e.g. "90;270" or "both") should alert omnidirectionally.
+        if (cleaned.contains(";") || cleaned == "BOTH" || cleaned == "ALL" || cleaned == "FORWARD;BACKWARD") {
+            return null
+        }
         cleaned.toDoubleOrNull()?.let { deg ->
             if (deg in 0.0..360.0) return deg % 360.0
         }
@@ -186,527 +575,38 @@ object OverpassCameraClient {
 }
 
 /**
- * Defensive user-supplied local camera file importer supporting `.geojson`, `.json`, and `.csv`
- * files up to 5 MB and 25,000 rows via Android SAF (`ACTION_OPEN_DOCUMENT`), skipping malformed
- * rows cleanly without throwing.
- */
-object TrafficCameraFileImporter {
-    const val MAX_IMPORT_FILE_BYTES: Long = 5L * 1024L * 1024L
-    const val MAX_IMPORT_ROWS: Int = 25_000
-
-    fun resolveDisplayName(context: Context, uri: Uri): String {
-        val queried = runCatching {
-            context.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) cursor.getString(idx) else null
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
-        return queried?.takeIf { it.isNotBlank() }
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: "Imported Cameras"
-    }
-
-    fun importFromUri(
-        context: Context,
-        uri: Uri,
-        sourceLabelOverride: String? = null,
-        nowMs: Long = System.currentTimeMillis()
-    ): Pair<CameraImportResult, List<ImportedTrafficCameraEntity>> {
-        val sourceLabel = sourceLabelOverride?.takeIf { it.isNotBlank() }
-            ?: resolveDisplayName(context, uri)
-        val rawBytes = try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0L
-                while (true) {
-                    val read = stream.read(buf)
-                    if (read <= 0) break
-                    total += read
-                    if (total > MAX_IMPORT_FILE_BYTES) {
-                        return CameraImportResult(
-                            success = false,
-                            sourceName = sourceLabel,
-                            message = "File exceeds the 5 MB safety limit."
-                        ) to emptyList()
-                    }
-                    out.write(buf, 0, read)
-                }
-                out.toByteArray()
-            } ?: return CameraImportResult(
-                success = false,
-                sourceName = sourceLabel,
-                message = "Unable to open selected file."
-            ) to emptyList()
-        } catch (e: Exception) {
-            return CameraImportResult(
-                success = false,
-                sourceName = sourceLabel,
-                message = "Failed to read file: ${e.localizedMessage ?: "I/O error"}"
-            ) to emptyList()
-        }
-
-        val text = rawBytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
-        return importFromText(text = text, sourceLabel = sourceLabel, nowMs = nowMs)
-    }
-
-    fun importFromText(
-        text: String,
-        sourceLabel: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): Pair<CameraImportResult, List<ImportedTrafficCameraEntity>> {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) {
-            return CameraImportResult(
-                success = false,
-                sourceName = sourceLabel,
-                message = "Selected camera file is empty."
-            ) to emptyList()
-        }
-        val lowerName = sourceLabel.lowercase(Locale.US)
-        val isJson = lowerName.endsWith(".geojson") ||
-            lowerName.endsWith(".json") ||
-            trimmed.startsWith("{") ||
-            trimmed.startsWith("[")
-        return if (isJson) {
-            parseGeoJsonOrJson(trimmed, sourceLabel, nowMs)
-        } else {
-            parseCsv(trimmed, sourceLabel, nowMs)
-        }
-    }
-
-    internal fun parseGeoJsonOrJson(
-        raw: String,
-        sourceLabel: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): Pair<CameraImportResult, List<ImportedTrafficCameraEntity>> {
-        val entities = ArrayList<ImportedTrafficCameraEntity>(256)
-        var skipped = 0
-        var truncated = false
-        val seenIds = HashSet<String>(256)
-
-        val itemsArray: JSONArray? = runCatching {
-            if (raw.startsWith("[")) {
-                JSONArray(raw)
-            } else {
-                val root = JSONObject(raw)
-                root.optJSONArray("features")
-                    ?: root.optJSONArray("cameras")
-                    ?: root.optJSONArray("items")
-                    ?: root.optJSONArray("records")
-                    ?: root.optJSONArray("data")
-                    ?: root.optJSONArray("elements")
-            }
-        }.getOrNull()
-
-        if (itemsArray == null) {
-            return CameraImportResult(
-                success = false,
-                sourceName = sourceLabel,
-                message = "Invalid GeoJSON/JSON structure."
-            ) to emptyList()
-        }
-
-        for (i in 0 until itemsArray.length()) {
-            if (entities.size >= MAX_IMPORT_ROWS) {
-                truncated = true
-                break
-            }
-            val obj = itemsArray.optJSONObject(i)
-            if (obj == null) {
-                skipped++
-                continue
-            }
-            val props = obj.optJSONObject("properties") ?: obj.optJSONObject("tags") ?: obj
-            val coords = extractLatLngFromJson(obj, props)
-            if (coords == null) {
-                skipped++
-                continue
-            }
-            val (lat, lng) = coords
-            if (!isValidCoordinate(lat, lng)) {
-                skipped++
-                continue
-            }
-            val rawType = firstNonBlank(
-                props.optClean("cameraType"),
-                props.optClean("camera_type"),
-                props.optClean("type"),
-                props.optClean("category"),
-                props.optClean("enforcement"),
-                props.optClean("highway"),
-                props.optClean("description"),
-                obj.optClean("cameraType"),
-                obj.optClean("type")
-            )
-            val cameraType = classifyImportedCameraType(rawType)
-            val heading = OverpassCameraClient.parseDirectionDegrees(
-                firstNonBlank(
-                    props.optClean("headingDeg"),
-                    props.optClean("heading"),
-                    props.optClean("bearing"),
-                    props.optClean("direction"),
-                    props.optClean("course"),
-                    obj.optClean("heading"),
-                    obj.optClean("bearing")
-                )
-            )
-            val speedLimit = OverpassCameraClient.parseImportedSpeedLimitMph(
-                firstNonBlank(
-                    props.optClean("speedLimitMph"),
-                    props.optClean("speed_limit_mph"),
-                    props.optClean("speed_limit"),
-                    props.optClean("speedLimit"),
-                    props.optClean("maxspeed"),
-                    props.optClean("limit"),
-                    obj.optClean("speed_limit")
-                )
-            )
-            val roadName = firstNonBlank(
-                props.optClean("roadName"),
-                props.optClean("road_name"),
-                props.optClean("road"),
-                props.optClean("street"),
-                props.optClean("name"),
-                props.optClean("ref"),
-                props.optClean("location"),
-                obj.optClean("name")
-            ).takeIf { it.isNotBlank() }?.take(120)
-
-            val rawId = firstNonBlank(obj.optClean("id"), props.optClean("id"))
-            val id = buildUniqueImportedId(rawId, lat, lng, cameraType, i, seenIds)
-            entities.add(
-                ImportedTrafficCameraEntity(
-                    id = id,
-                    cameraType = cameraType,
-                    latitude = lat,
-                    longitude = lng,
-                    headingDeg = heading,
-                    speedLimitMph = speedLimit,
-                    roadName = roadName,
-                    sourceLabel = sourceLabel,
-                    importedAtMs = nowMs
-                )
-            )
-        }
-
-        val ok = entities.isNotEmpty()
-        return CameraImportResult(
-            success = ok,
-            importedCount = entities.size,
-            skippedMalformedCount = skipped,
-            truncatedByLimit = truncated,
-            sourceName = sourceLabel,
-            message = if (ok) "Imported ${entities.size} camera(s)" else "No valid camera coordinates found in file."
-        ) to entities
-    }
-
-    internal fun parseCsv(
-        raw: String,
-        sourceLabel: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): Pair<CameraImportResult, List<ImportedTrafficCameraEntity>> {
-        val lines = raw.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .toList()
-        if (lines.isEmpty()) {
-            return CameraImportResult(
-                success = false,
-                sourceName = sourceLabel,
-                message = "CSV file contains no rows."
-            ) to emptyList()
-        }
-
-        val delimiter = detectCsvDelimiter(lines.first())
-        val firstCells = splitCsvLine(lines.first(), delimiter)
-        val headerMap = buildCsvHeaderMap(firstCells)
-        val hasHeader = headerMap.latIndex >= 0 && headerMap.lngIndex >= 0
-
-        val effectiveMap = if (hasHeader) {
-            headerMap
-        } else {
-            // Fallback for headerless POI CSV (lon,lat,name or lat,lon,name)
-            inferHeaderlessColumns(firstCells) ?: return CameraImportResult(
-                success = false,
-                sourceName = sourceLabel,
-                message = "CSV missing latitude/longitude columns."
-            ) to emptyList()
-        }
-
-        val startIndex = if (hasHeader) 1 else 0
-        val entities = ArrayList<ImportedTrafficCameraEntity>(256)
-        var skipped = 0
-        var truncated = false
-        val seenIds = HashSet<String>(256)
-
-        for (rowIdx in startIndex until lines.size) {
-            if (entities.size >= MAX_IMPORT_ROWS) {
-                truncated = true
-                break
-            }
-            val cells = splitCsvLine(lines[rowIdx], delimiter)
-            val lat = cells.getOrNull(effectiveMap.latIndex)?.trim()?.toDoubleOrNull()
-            val lng = cells.getOrNull(effectiveMap.lngIndex)?.trim()?.toDoubleOrNull()
-            if (lat == null || lng == null || !isValidCoordinate(lat, lng)) {
-                skipped++
-                continue
-            }
-            val rawType = effectiveMap.typeIndex.takeIf { it >= 0 }
-                ?.let { cells.getOrNull(it) }.orEmpty()
-            val roadName = effectiveMap.roadIndex.takeIf { it >= 0 }
-                ?.let { cells.getOrNull(it)?.trim() }
-                ?.takeIf { it.isNotBlank() }
-                ?.take(120)
-            val cameraType = classifyImportedCameraType("$rawType ${roadName.orEmpty()}")
-            val heading = effectiveMap.headingIndex.takeIf { it >= 0 }
-                ?.let { OverpassCameraClient.parseDirectionDegrees(cells.getOrNull(it)) }
-            val speedLimit = effectiveMap.speedLimitIndex.takeIf { it >= 0 }
-                ?.let { OverpassCameraClient.parseImportedSpeedLimitMph(cells.getOrNull(it)) }
-            val rawId = effectiveMap.idIndex.takeIf { it >= 0 }?.let { cells.getOrNull(it)?.trim() }.orEmpty()
-            val id = buildUniqueImportedId(rawId, lat, lng, cameraType, rowIdx, seenIds)
-            entities.add(
-                ImportedTrafficCameraEntity(
-                    id = id,
-                    cameraType = cameraType,
-                    latitude = lat,
-                    longitude = lng,
-                    headingDeg = heading,
-                    speedLimitMph = speedLimit,
-                    roadName = roadName,
-                    sourceLabel = sourceLabel,
-                    importedAtMs = nowMs
-                )
-            )
-        }
-
-        val ok = entities.isNotEmpty()
-        return CameraImportResult(
-            success = ok,
-            importedCount = entities.size,
-            skippedMalformedCount = skipped,
-            truncatedByLimit = truncated,
-            sourceName = sourceLabel,
-            message = if (ok) "Imported ${entities.size} camera(s)" else "No valid camera coordinates found in CSV."
-        ) to entities
-    }
-
-    private data class CsvColumnMap(
-        val latIndex: Int = -1,
-        val lngIndex: Int = -1,
-        val typeIndex: Int = -1,
-        val headingIndex: Int = -1,
-        val speedLimitIndex: Int = -1,
-        val roadIndex: Int = -1,
-        val idIndex: Int = -1
-    )
-
-    private fun buildCsvHeaderMap(cells: List<String>): CsvColumnMap {
-        var lat = -1
-        var lng = -1
-        var type = -1
-        var heading = -1
-        var limit = -1
-        var road = -1
-        var id = -1
-        cells.forEachIndexed { idx, raw ->
-            val key = raw.trim().lowercase(Locale.US).replace(" ", "_")
-            when (key) {
-                "lat", "latitude", "y" -> if (lat < 0) lat = idx
-                "lon", "lng", "long", "longitude", "x" -> if (lng < 0) lng = idx
-                "type", "camera_type", "cameratype", "category", "enforcement" -> if (type < 0) type = idx
-                "heading", "heading_deg", "bearing", "direction", "course" -> if (heading < 0) heading = idx
-                "speed_limit", "speed_limit_mph", "speedlimit", "maxspeed", "limit", "mph" -> if (limit < 0) limit = idx
-                "road", "road_name", "roadname", "street", "name", "location", "description" -> if (road < 0) road = idx
-                "id", "camera_id", "uid" -> if (id < 0) id = idx
-            }
-        }
-        return CsvColumnMap(lat, lng, type, heading, limit, road, id)
-    }
-
-    private fun inferHeaderlessColumns(cells: List<String>): CsvColumnMap? {
-        if (cells.size < 2) return null
-        val a = cells[0].trim().toDoubleOrNull() ?: return null
-        val b = cells[1].trim().toDoubleOrNull() ?: return null
-        val (latIdx, lngIdx) = when {
-            isValidCoordinate(a, b) && abs(a) <= 90.0 && abs(b) > 90.0 -> 0 to 1
-            isValidCoordinate(b, a) && abs(b) <= 90.0 && abs(a) > 90.0 -> 1 to 0
-            // Standard GPS POI CSV (Garmin/PocketGPSWorld) puts lon,lat when first is negative US lon
-            a < -50.0 && b in 15.0..72.0 -> 1 to 0
-            isValidCoordinate(a, b) -> 0 to 1
-            else -> return null
-        }
-        return CsvColumnMap(
-            latIndex = latIdx,
-            lngIndex = lngIdx,
-            roadIndex = if (cells.size > 2) 2 else -1,
-            typeIndex = if (cells.size > 3) 3 else -1
-        )
-    }
-
-    private fun detectCsvDelimiter(headerLine: String): Char {
-        val commas = headerLine.count { it == ',' }
-        val semis = headerLine.count { it == ';' }
-        val tabs = headerLine.count { it == '\t' }
-        return when {
-            tabs > commas && tabs >= semis -> '\t'
-            semis > commas -> ';'
-            else -> ','
-        }
-    }
-
-    private fun splitCsvLine(line: String, delimiter: Char): List<String> {
-        val result = ArrayList<String>(8)
-        val current = StringBuilder()
-        var inQuotes = false
-        var i = 0
-        while (i < line.length) {
-            val ch = line[i]
-            when {
-                ch == '"' -> {
-                    if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
-                        current.append('"')
-                        i++
-                    } else {
-                        inQuotes = !inQuotes
-                    }
-                }
-                ch == delimiter && !inQuotes -> {
-                    result.add(current.toString().trim())
-                    current.setLength(0)
-                }
-                else -> current.append(ch)
-            }
-            i++
-        }
-        result.add(current.toString().trim())
-        return result
-    }
-
-    private fun extractLatLngFromJson(obj: JSONObject, props: JSONObject): Pair<Double, Double>? {
-        val geom = obj.optJSONObject("geometry")
-        val coords = geom?.optJSONArray("coordinates") ?: obj.optJSONArray("coordinates")
-        if (coords != null && coords.length() >= 2) {
-            val lng = coords.optDouble(0, Double.NaN)
-            val lat = coords.optDouble(1, Double.NaN)
-            if (lat.isFinite() && lng.isFinite()) return lat to lng
-        }
-        val lat = obj.optFinite("lat", "latitude", "y")
-            ?: props.optFinite("lat", "latitude", "y")
-        val lng = obj.optFinite("lon", "lng", "longitude", "x")
-            ?: props.optFinite("lon", "lng", "longitude", "x")
-        return if (lat != null && lng != null) lat to lng else null
-    }
-
-    internal fun classifyImportedCameraType(raw: String): String {
-        val lower = raw.lowercase(Locale.US)
-        val hasRedLight = lower.contains("red") ||
-            lower.contains("rlc") ||
-            lower.contains("signal") ||
-            lower.contains("light")
-        val hasSpeed = lower.contains("speed") ||
-            lower.contains("radar") ||
-            lower.contains("maxspeed") ||
-            lower.contains("fixed") ||
-            lower.contains("mobile") ||
-            lower.contains("average")
-        val isCombined = lower.contains("combined") ||
-            lower.contains("combo") ||
-            lower.contains("both") ||
-            (hasRedLight && hasSpeed)
-        return when {
-            isCombined -> ImportedTrafficCameraEntity.TYPE_COMBINED
-            hasRedLight -> ImportedTrafficCameraEntity.TYPE_RED_LIGHT
-            else -> ImportedTrafficCameraEntity.TYPE_SPEED
-        }
-    }
-
-    private fun isValidCoordinate(lat: Double, lng: Double): Boolean {
-        if (!lat.isFinite() || !lng.isFinite()) return false
-        if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return false
-        if (abs(lat) < 1e-5 && abs(lng) < 1e-5) return false
-        return true
-    }
-
-    private fun buildUniqueImportedId(
-        rawId: String,
-        lat: Double,
-        lng: Double,
-        cameraType: String,
-        rowIdx: Int,
-        seenIds: MutableSet<String>
-    ): String {
-        val base = if (rawId.isNotBlank()) {
-            "imp_${rawId.replace(Regex("[^A-Za-z0-9_\\-]"), "_").take(48)}"
-        } else {
-            val latKey = (lat * 100_000.0).roundToInt()
-            val lngKey = (lng * 100_000.0).roundToInt()
-            "imp_${cameraType.lowercase(Locale.US)}_${latKey}_${lngKey}"
-        }
-        var candidate = base
-        if (!seenIds.add(candidate)) {
-            candidate = "${base}_$rowIdx"
-            seenIds.add(candidate)
-        }
-        return candidate
-    }
-
-    private fun JSONObject.optClean(key: String): String {
-        if (!has(key) || isNull(key)) return ""
-        val value = opt(key) ?: return ""
-        if (value === JSONObject.NULL) return ""
-        val str = value.toString().trim()
-        return if (str.equals("null", ignoreCase = true)) "" else str
-    }
-
-    private fun JSONObject.optFinite(vararg keys: String): Double? {
-        for (key in keys) {
-            if (!has(key) || isNull(key)) continue
-            val raw = opt(key)
-            val parsed = when (raw) {
-                is Number -> raw.toDouble()
-                is String -> raw.trim().toDoubleOrNull()
-                else -> null
-            }
-            if (parsed != null && parsed.isFinite()) return parsed
-        }
-        return null
-    }
-
-    private fun firstNonBlank(vararg values: String): String =
-        values.firstOrNull { it.isNotBlank() }.orEmpty()
-}
-
-/**
- * Local Room-backed camera repository merging live OpenStreetMap Overpass camera nodes,
- * user-imported local camera databases (`imported_traffic_cameras`), and SABRE/Waze crowdsourced
- * traffic camera alerts with spatial deduplication within ~35 m.
+ * Local Room-backed camera repository merging direct regional OpenStreetMap Overpass camera
+ * downloads with live WzSabre v2.3 crowdsourced traffic camera alerts using ~35 m spatial
+ * deduplication.
  */
 class TrafficCameraRepository(
-    private val dao: TrafficCameraDao,
-    private val importedDao: ImportedTrafficCameraDao? = null
+    private val dao: TrafficCameraDao
 ) {
     constructor(context: Context) : this(
-        dao = RadarAlertDatabase.getInstance(context).trafficCameraDao(),
-        importedDao = RadarAlertDatabase.getInstance(context).importedTrafficCameraDao()
+        dao = RadarAlertDatabase.getInstance(context).trafficCameraDao()
     )
 
     companion object {
-        private const val REFRESH_DISTANCE_METERS = 5_000f
-        private const val REFRESH_TTL_MS = 30L * 60L * 1_000L
-        private const val CACHE_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1_000L
+        const val WEEKLY_REFRESH_INTERVAL_MS: Long = 7L * 24L * 60L * 60L * 1_000L
+        const val AUTO_REFRESH_RETRY_COOLDOWN_MS: Long = 15L * 60L * 1_000L
         const val DEDUP_RADIUS_METERS: Double = 35.0
         private const val GRID_CELL_DEG: Double = 0.0004 // ~44 m lat cell
+
+        fun shouldRunWeeklyAutoRefresh(
+            weeklyWifiAutoRefreshEnabled: Boolean,
+            isOnUnmeteredWifi: Boolean,
+            lastUpdatedMs: Long,
+            cachedCameraCount: Int,
+            hasValidLocation: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (!weeklyWifiAutoRefreshEnabled) return false
+            if (!isOnUnmeteredWifi) return false
+            if (!hasValidLocation) return false
+            val isEmpty = cachedCameraCount <= 0
+            val isStale = lastUpdatedMs <= 0L || (nowMs - lastUpdatedMs) >= WEEKLY_REFRESH_INTERVAL_MS
+            return isEmpty || isStale
+        }
 
         fun classifySabreCamera(alert: RoadAlert, nowMs: Long = System.currentTimeMillis()): TrafficCamera? {
             if (alert.type != SabreAlertType.CAMERA) return null
@@ -732,20 +632,18 @@ class TrafficCameraRepository(
         }
 
         /**
-         * Spatially deduplicates cameras across user-imported DB, Overpass OSM, and SABRE within
-         * [radiusMeters] (default 35 m) using a fast spatial grid hash so large imports never
-         * double-pin or double-alert the driver.
+         * Spatially deduplicates cameras across regional Overpass OSM cache and live WzSabre v2.3
+         * reports within [radiusMeters] (default 35 m) using a fast spatial grid hash so cameras
+         * never double-pin or double-alert the driver.
          */
         fun deduplicateCameras(
             overpassCameras: List<TrafficCamera>,
-            importedCameras: List<TrafficCamera>,
             sabreCameras: List<TrafficCamera>,
             radiusMeters: Double = DEDUP_RADIUS_METERS
         ): List<TrafficCamera> {
             val ordered = ArrayList<TrafficCamera>(
-                importedCameras.size + overpassCameras.size + sabreCameras.size
+                overpassCameras.size + sabreCameras.size
             ).apply {
-                addAll(importedCameras)
                 addAll(overpassCameras)
                 addAll(sabreCameras)
             }
@@ -805,20 +703,15 @@ class TrafficCameraRepository(
         }
     }
 
-    private var lastOsmQueryLoc: Location? = null
-    private var lastOsmQueryAtMs: Long = 0L
     @Volatile
-    var lastOverpassFetchSucceededAtMs: Long = 0L
-        private set
+    private var lastAutoRefreshAttemptAtMs: Long = 0L
 
     private suspend fun loadMergedDeduplicatedCameras(): List<TrafficCamera> {
         val baseAll = dao.getAllCameras().map { it.toModel() }
         val overpass = baseAll.filterNot { it.source.equals("SABRE", ignoreCase = true) }
         val sabre = baseAll.filter { it.source.equals("SABRE", ignoreCase = true) }
-        val imported = importedDao?.getAll().orEmpty().map { it.toTrafficCamera() }
         return deduplicateCameras(
             overpassCameras = overpass,
-            importedCameras = imported,
             sabreCameras = sabre,
             radiusMeters = DEDUP_RADIUS_METERS
         )
@@ -839,51 +732,94 @@ class TrafficCameraRepository(
         loadMergedDeduplicatedCameras()
     }
 
-    suspend fun maybeRefreshOsmCameras(
-        location: Location,
-        nowMs: Long = System.currentTimeMillis()
-    ): List<TrafficCamera>? = withContext(Dispatchers.IO) {
-        val prev = lastOsmQueryLoc
-        val movedEnough = prev == null || prev.distanceTo(location) >= REFRESH_DISTANCE_METERS
-        val ttlExpired = (nowMs - lastOsmQueryAtMs) >= REFRESH_TTL_MS
-        if (!movedEnough && !ttlExpired) return@withContext null
-
-        lastOsmQueryLoc = Location(location)
-        lastOsmQueryAtMs = nowMs
-
-        val result = OverpassCameraClient.fetchNearbyCameras(location.latitude, location.longitude)
-        if (result.isSuccess) {
-            lastOverpassFetchSucceededAtMs = nowMs
-            val fetched = result.getOrNull().orEmpty()
-            if (fetched.isNotEmpty()) {
-                dao.upsertCameras(fetched.map { TrafficCameraEntity.fromModel(it) })
-                dao.pruneOlderThan(nowMs - CACHE_MAX_AGE_MS)
-            }
-        }
-        loadMergedDeduplicatedCameras()
-    }
-
     /**
-     * Manual on-demand regional Overpass camera refresh bypassing the 5 km / 30 min throttle.
-     * Returns `(fetchSucceeded, deduplicatedMergedCameras)`.
+     * Manual on-demand regional Overpass camera refresh. Works on both Wi-Fi and cellular,
+     * queries all three OSM camera schemas within [radiusMiles] (`25`, `50`, or `100`),
+     * atomically updates the cached OSM cameras on success (preserving live SABRE cameras),
+     * and NEVER overwrites or clears the existing cache if Overpass fails, times out, or is
+     * rate-limited.
      */
     suspend fun refreshRegionalCamerasNow(
         location: Location,
+        radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
         nowMs: Long = System.currentTimeMillis()
-    ): Pair<Boolean, List<TrafficCamera>> = withContext(Dispatchers.IO) {
-        lastOsmQueryLoc = Location(location)
-        lastOsmQueryAtMs = nowMs
-        val result = OverpassCameraClient.fetchNearbyCameras(location.latitude, location.longitude)
-        val ok = result.isSuccess
-        if (ok) {
-            lastOverpassFetchSucceededAtMs = nowMs
-            val fetched = result.getOrNull().orEmpty()
-            if (fetched.isNotEmpty()) {
-                dao.upsertCameras(fetched.map { TrafficCameraEntity.fromModel(it) })
-                dao.pruneOlderThan(nowMs - CACHE_MAX_AGE_MS)
-            }
+    ): RegionalCameraRefreshResult = withContext(Dispatchers.IO) {
+        val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
+        val fetchResult = OverpassCameraClient.fetchRegionalCameras(
+            lat = location.latitude,
+            lng = location.longitude,
+            radiusMiles = safeRadiusMi,
+            nowMs = nowMs
+        )
+        if (fetchResult.isSuccess) {
+            val (fetchedOsm, mirrorUrl) = fetchResult.getOrThrow()
+            val dedupedOsm = deduplicateCameras(
+                overpassCameras = fetchedOsm,
+                sabreCameras = emptyList(),
+                radiusMeters = DEDUP_RADIUS_METERS
+            )
+            dao.replaceOsmCameras(dedupedOsm.map { TrafficCameraEntity.fromModel(it) })
+            val merged = loadMergedDeduplicatedCameras()
+            val counts = TrafficCameraDbStatus.countsFromCameras(merged)
+            RegionalCameraRefreshResult(
+                success = true,
+                cameras = merged,
+                counts = counts,
+                updatedAtMs = nowMs,
+                mirrorUsed = mirrorUrl,
+                errorMessage = null
+            )
+        } else {
+            val existing = loadMergedDeduplicatedCameras()
+            val counts = TrafficCameraDbStatus.countsFromCameras(existing)
+            RegionalCameraRefreshResult(
+                success = false,
+                cameras = existing,
+                counts = counts,
+                updatedAtMs = 0L,
+                mirrorUsed = null,
+                errorMessage = fetchResult.exceptionOrNull()?.localizedMessage ?: "Overpass unavailable"
+            )
         }
-        ok to loadMergedDeduplicatedCameras()
+    }
+
+    /**
+     * Automatic weekly Wi-Fi background refresh. Runs ONLY when:
+     * 1. [weeklyWifiAutoRefreshEnabled] is `true`
+     * 2. Device is currently on unmetered Wi-Fi
+     * 3. Cache is empty or older than 7 days ([WEEKLY_REFRESH_INTERVAL_MS])
+     * 4. Valid location is available and retry cooldown has elapsed
+     *
+     * Returns `null` when skipped without touching the network.
+     */
+    suspend fun maybeRefreshWeeklyOnWifi(
+        context: Context,
+        location: Location,
+        radiusMiles: Int,
+        weeklyWifiAutoRefreshEnabled: Boolean,
+        lastUpdatedMs: Long,
+        cachedCameraCount: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): RegionalCameraRefreshResult? = withContext(Dispatchers.IO) {
+        val isUnmeteredWifi = CameraNetworkPolicy.isOnUnmeteredWifi(context)
+        val eligible = shouldRunWeeklyAutoRefresh(
+            weeklyWifiAutoRefreshEnabled = weeklyWifiAutoRefreshEnabled,
+            isOnUnmeteredWifi = isUnmeteredWifi,
+            lastUpdatedMs = lastUpdatedMs,
+            cachedCameraCount = cachedCameraCount,
+            hasValidLocation = CameraLocationResolver.isValidLatLng(location.latitude, location.longitude),
+            nowMs = nowMs
+        )
+        if (!eligible) return@withContext null
+        if (lastAutoRefreshAttemptAtMs > 0L && (nowMs - lastAutoRefreshAttemptAtMs) < AUTO_REFRESH_RETRY_COOLDOWN_MS) {
+            return@withContext null
+        }
+        lastAutoRefreshAttemptAtMs = nowMs
+        refreshRegionalCamerasNow(
+            location = location,
+            radiusMiles = radiusMiles,
+            nowMs = nowMs
+        )
     }
 }
 

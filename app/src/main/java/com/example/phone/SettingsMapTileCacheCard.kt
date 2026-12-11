@@ -55,7 +55,10 @@ import java.util.Locale
  * API calls & estimated mobile data saved, and a safe one-tap Clear Map Cache control.
  */
 @Composable
-internal fun SettingsMapTileCacheCard(viewModel: RadarHudViewModel) {
+internal fun SettingsMapTileCacheCard(
+    viewModel: RadarHudViewModel,
+    embeddedInAccordion: Boolean = false
+) {
     val stats by viewModel.mapTileCacheStats.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
@@ -65,7 +68,8 @@ internal fun SettingsMapTileCacheCard(viewModel: RadarHudViewModel) {
     MapTileCacheCardContent(
         stats = stats,
         onRefresh = { viewModel.refreshMapTileCacheStats() },
-        onClearCache = { viewModel.clearMapTileCache() }
+        onClearCache = { viewModel.clearMapTileCache() },
+        embeddedInAccordion = embeddedInAccordion
     )
 }
 
@@ -73,7 +77,8 @@ internal fun SettingsMapTileCacheCard(viewModel: RadarHudViewModel) {
 internal fun MapTileCacheCardContent(
     stats: MapTileCacheStats,
     onRefresh: () -> Unit,
-    onClearCache: () -> Unit
+    onClearCache: () -> Unit,
+    embeddedInAccordion: Boolean = false
 ) {
     val colors = RadarTheme.colors
     var showConfirmClear by rememberSaveable { mutableStateOf(false) }
@@ -108,15 +113,17 @@ internal fun MapTileCacheCardContent(
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = colors.card),
+        colors = CardDefaults.cardColors(
+            containerColor = if (embeddedInAccordion) colors.cardElevated else colors.card
+        ),
         border = BorderStroke(1.dp, colors.outline),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(if (embeddedInAccordion) 14.dp else 18.dp),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("map_tile_cache_card")
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(if (embeddedInAccordion) 14.dp else 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(

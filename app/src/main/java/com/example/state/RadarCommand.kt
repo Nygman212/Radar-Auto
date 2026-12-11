@@ -89,8 +89,7 @@ sealed interface RadarCommand {
     data class DeleteRoadControl(val id: String) : RadarCommand
     data object ClearLearnedRoadControls : RadarCommand
 
-    // Traffic Camera Database Import & Regional Refresh
+    // Traffic Camera Regional OSM Refresh
     data object RefreshRegionalCamerasNow : RadarCommand
-    data object ReloadImportedCameras : RadarCommand
 }
 

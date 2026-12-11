@@ -143,7 +143,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_setup",
         bullets = listOf(
             "Zero-Key Mode & First-Install Wizard" to "RadarHUD works out of the box with zero API keys using OpenStreetMap tiles, Nominatim search, OSRM routing, Open-Meteo weather, and Overpass camera/road-control data. New installs walk through a parked-only 4-step Setup Wizard.",
-            "Optional BYOK Free API Keys (Settings)" to "Open the collapsible Settings → API Keys & Integrations card while parked to paste your own free TomTom Developer or Google AI Studio Gemini keys (or tap the one-tap registration links), encrypted via Android Keystore and masked to the last 6 characters.",
+            "Optional BYOK Free API Keys (Settings)" to "Open Settings → API Keys & Services while parked to paste your own free TomTom Developer or Google AI Studio Gemini keys (or tap the one-tap registration links), encrypted via Android Keystore and masked to the last 6 characters.",
             "Optional .env Source Keys & Cooldowns" to "For self-compiled source builds, set TOMTOM_API_KEY and GEMINI_API_KEY in .env; any key saved in Settings takes precedence, and per-endpoint TomTom quota cooldowns automatically fall back to OSM/OSRM until midnight UTC.",
             "Optional WzSabre Companion" to "When optional WzSabre (app.sabre.wzsabre) is installed, RadarHUD receives crowd-sourced police and hazard alerts via local IPC. Dismissed alerts stay pinned on the map in a grayed-out style until passed (> 150 ft), and the map REPORT button hides automatically when WzSabre is absent."
         )
@@ -226,9 +226,9 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_settings",
         bullets = listOf(
             "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
-            "Traffic Camera DB Import & Road Controls" to "Import offline .csv, .geojson, .json, or .gpx speed and red-light camera files in Settings, refresh regional OSM cameras (25 km radius), and manage learned stop-sign/traffic-light road controls (with 1.5s hold-to-clear protection).",
+            "Direct OpenStreetMap Camera Download & Road Controls" to "Use Direct OpenStreetMap Camera Download (Offline Regional Cache with Weekly Wi-Fi Auto-Refresh) in Settings → Map, Cameras & Navigation with 25, 50, or 100 mi radius, 1-tap refresh, automatic live WzSabre merge, and learned stop-sign/traffic-light road controls (with 1.5s hold-to-clear protection).",
             "X-Band Threshold & Waze Alert Filters" to "Tune the per-profile X-Band Alert Threshold slider (2–8 bars, default 4; never affects Ka, Laser, or MRCD) and customize Waze Alert Filters across 7 categories in both Standard and Enthusiast modes (Stopped Car on Shoulder defaults to OFF).",
-            "HUD Scaling, Hardware Selector & BSM Filters" to "Select your Hardware profile (Auto-Detect, Uniden, Valentine One V1 Gen2) or V1 Analyzer Mode, adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, and >5 mph passenger confirmation locks."
+            "HUD Scaling, Quiet Ride & BSM Filters" to "Adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), grouped Speed-Limit Audio Suppression and Low-Speed Quiet Ride rules, manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, and >5 mph passenger confirmation locks."
         )
     )
 )

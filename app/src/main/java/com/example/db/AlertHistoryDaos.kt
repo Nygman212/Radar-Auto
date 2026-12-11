@@ -150,6 +150,17 @@ interface TrafficCameraDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCameras(cameras: List<TrafficCameraEntity>)
 
+    @Query("DELETE FROM traffic_cameras WHERE source = 'OSM'")
+    suspend fun deleteOsmCameras()
+
+    @androidx.room.Transaction
+    suspend fun replaceOsmCameras(cameras: List<TrafficCameraEntity>) {
+        deleteOsmCameras()
+        if (cameras.isNotEmpty()) {
+            upsertCameras(cameras)
+        }
+    }
+
     @Query("DELETE FROM traffic_cameras WHERE updatedAtMs < :cutoffMs")
     suspend fun pruneOlderThan(cutoffMs: Long): Int
 

@@ -100,6 +100,7 @@ private enum class FirstInstallRadarChoice(
 internal fun FirstInstallSetupWizard(
     viewModel: RadarHudViewModel,
     onOpenApiKeysSettings: () -> Unit,
+    onFinished: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -126,10 +127,14 @@ internal fun FirstInstallSetupWizard(
         }
         viewModel.selectAdapterType(selectedRadarChoice.adapterType)
         viewModel.completeFirstInstallSetup()
+        onFinished()
     }
 
     ModalBottomSheet(
-        onDismissRequest = { viewModel.completeFirstInstallSetup() },
+        onDismissRequest = {
+            viewModel.completeFirstInstallSetup()
+            onFinished()
+        },
         sheetState = sheetState,
         containerColor = colors.card,
         contentColor = colors.textPrimary,
@@ -186,7 +191,10 @@ internal fun FirstInstallSetupWizard(
                     }
                 }
                 TextButton(
-                    onClick = { viewModel.completeFirstInstallSetup() },
+                    onClick = {
+                        viewModel.completeFirstInstallSetup()
+                        onFinished()
+                    },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("first_install_wizard_skip_button")
