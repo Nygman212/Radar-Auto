@@ -123,7 +123,7 @@ internal fun shouldPausePhoneMap(
  * expired, historical/heatmap, under-car, and passed-behind markers locally without altering
  * shared SABRE or Android Auto pipelines.
  */
-private object PhoneNavigateMapAlertFilter {
+internal object PhoneNavigateMapAlertFilter {
     const val MAX_ALERT_AGE_SECONDS: Long = 30L * 60L // 30 minutes
     const val UNDER_CAR_CLEARANCE_METERS: Double = 35.0
     const val FRESHNESS_TICK_INTERVAL_MS: Long = 30_000L
