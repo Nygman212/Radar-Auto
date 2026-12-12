@@ -182,6 +182,7 @@ class SettingsStore(private val context: Context) {
         val CAMERA_DB_TOTAL_COUNT = intPreferencesKey("camera_db_total_count")
         val CAMERA_DB_LAST_UPDATED_MS = longPreferencesKey("camera_db_last_updated_ms")
         val CAMERA_DB_LAST_MIRROR_LABEL = stringPreferencesKey("camera_db_last_mirror_label")
+        val OVERPASS_ENDPOINT_URL = stringPreferencesKey("overpass_endpoint_url")
         val LEGACY_LAST_OVERPASS_CAMERA_REFRESH_AT_MS =
             longPreferencesKey("last_overpass_camera_refresh_at_ms")
         val HAS_COMPLETED_FIRST_INSTALL_SETUP = booleanPreferencesKey("has_completed_first_install_setup")
@@ -302,6 +303,7 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] ?: RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
             ),
             cameraWeeklyWifiAutoRefreshEnabled = prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] ?: true,
+            overpassEndpointUrl = prefs[Keys.OVERPASS_ENDPOINT_URL]?.trim().orEmpty(),
             muteAllAlertsUnderSpeedLimit = prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] ?: false,
             machEHeadlightMode = MachEHeadlightMode.entries.firstOrNull {
                 it.name == prefs[Keys.MACH_E_HEADLIGHT_MODE]
@@ -761,6 +763,12 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.RED_LIGHT_CAMERA_ALERTS_ENABLED] = settings.redLightCameraAlertsEnabled
         prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] = settings.clampedCameraDownloadRadiusMi
         prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] = settings.cameraWeeklyWifiAutoRefreshEnabled
+        val trimmedOverpassUrl = settings.overpassEndpointUrl.trim()
+        if (trimmedOverpassUrl.isEmpty()) {
+            prefs.remove(Keys.OVERPASS_ENDPOINT_URL)
+        } else {
+            prefs[Keys.OVERPASS_ENDPOINT_URL] = trimmedOverpassUrl
+        }
         prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] = settings.muteAllAlertsUnderSpeedLimit
         prefs[Keys.MACH_E_HEADLIGHT_MODE] = settings.machEHeadlightMode.name
         prefs[Keys.HEADLIGHT_SOLAR_OFFSET_MIN] = settings.headlightSolarOffsetMinutes.coerceIn(0, 100)
@@ -1821,6 +1829,13 @@ class SettingsStore(private val context: Context) {
             RadarAppState.trafficCameraDbStatus.value.copy(cameraWeeklyWifiAutoRefreshEnabled = enabled)
         )
         return enabled
+    }
+
+    suspend fun saveOverpassEndpointUrl(rawUrl: String): String {
+        val normalized = com.example.service.OverpassCameraClient.normalizeCustomEndpointUrl(rawUrl).orEmpty()
+        val current = RadarAppState.settings.value
+        saveSettings(current.copy(overpassEndpointUrl = normalized))
+        return normalized
     }
 
     // -------------------------------------------------------------------------

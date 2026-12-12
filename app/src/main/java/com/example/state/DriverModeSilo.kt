@@ -577,7 +577,8 @@ object DriverModeSilo {
             topHudFontScale = TopHudFontScale.snap(currentGlobal.topHudFontScale),
             playCompliantAaLayoutEnabled = currentGlobal.playCompliantAaLayoutEnabled,
             cameraDownloadRadiusMi = currentGlobal.clampedCameraDownloadRadiusMi,
-            cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled
+            cameraWeeklyWifiAutoRefreshEnabled = currentGlobal.cameraWeeklyWifiAutoRefreshEnabled,
+            overpassEndpointUrl = currentGlobal.overpassEndpointUrl
         )
     }
 
@@ -723,6 +724,7 @@ object DriverModeSilo {
         json.put("redLightCameraAlertsEnabled", settings.redLightCameraAlertsEnabled)
         json.put("cameraDownloadRadiusMi", settings.clampedCameraDownloadRadiusMi)
         json.put("cameraWeeklyWifiAutoRefreshEnabled", settings.cameraWeeklyWifiAutoRefreshEnabled)
+        json.put("overpassEndpointUrl", settings.overpassEndpointUrl)
         json.put("muteAllAlertsUnderSpeedLimit", settings.muteAllAlertsUnderSpeedLimit)
         json.put("machEHeadlightMode", settings.machEHeadlightMode.name)
         json.put("headlightSolarOffsetMinutes", settings.headlightSolarOffsetMinutes)
@@ -883,6 +885,10 @@ object DriverModeSilo {
                     "cameraWeeklyWifiAutoRefreshEnabled",
                     fallback.cameraWeeklyWifiAutoRefreshEnabled
                 ),
+                overpassEndpointUrl = json.optString(
+                    "overpassEndpointUrl",
+                    fallback.overpassEndpointUrl
+                ).trim(),
                 muteAllAlertsUnderSpeedLimit = json.optBoolean("muteAllAlertsUnderSpeedLimit", fallback.muteAllAlertsUnderSpeedLimit),
                 machEHeadlightMode = json.optString("machEHeadlightMode", fallback.machEHeadlightMode.name).let { name ->
                     MachEHeadlightMode.entries.firstOrNull { it.name == name } ?: fallback.machEHeadlightMode

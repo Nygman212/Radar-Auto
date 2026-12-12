@@ -839,16 +839,51 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setOverpassEndpointUrl(rawUrl: String): Result<String> {
+        val trimmed = rawUrl.trim()
+        if (!com.example.service.OverpassCameraClient.isValidCustomEndpointInput(trimmed)) {
+            return Result.failure(
+                IllegalArgumentException("Enter a valid http:// or https:// Overpass URL, or leave blank for default.")
+            )
+        }
+        val normalized = com.example.service.OverpassCameraClient.normalizeCustomEndpointUrl(trimmed).orEmpty()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveOverpassEndpointUrl(normalized) }
+        }
+        return Result.success(normalized)
+    }
+
+    fun resetOverpassEndpointUrl() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { settingsStore.saveOverpassEndpointUrl("") }
+        }
+    }
+
+    fun setOverpassApiKey(rawKey: String?): Boolean =
+        com.example.service.ApiKeyVault.setOverpassApiKey(rawKey)
+
+    fun clearOverpassApiKey(): Boolean =
+        com.example.service.ApiKeyVault.clearOverpassApiKey()
+
     fun refreshRegionalCamerasNow() {
         if (trafficCameraDbStatus.value.isRefreshing) return
         if (serviceRunning.value) {
             RadarAppState.requestRefreshRegionalCamerasNow()
             return
         }
+        val initialLabel = if (
+            com.example.service.OverpassCameraClient.normalizeCustomEndpointUrl(
+                settings.value.overpassEndpointUrl
+            ) != null
+        ) {
+            com.example.service.OverpassCameraClient.CUSTOM_LABEL
+        } else {
+            com.example.service.OverpassCameraClient.PRIMARY_LABEL
+        }
         RadarAppState.updateTrafficCameraRefreshState(
             isRefreshing = true,
             message = com.example.service.OverpassCameraClient.formatLiveProgressMessage(
-                label = com.example.service.OverpassCameraClient.PRIMARY_LABEL,
+                label = initialLabel,
                 isFallback = false
             )
         )

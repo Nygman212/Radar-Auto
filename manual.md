@@ -80,7 +80,7 @@ RadarHUD works immediately on first launch with **zero API keys, zero accounts, 
 | **Routing & Alternatives** | OSRM turn-by-turn routing with alternate paths | **TomTom API Key:** Unlocks traffic-aware TomTom Routing, Matrix v2 live traffic ETAs on Favorites, and Silent Faster Route offers |
 | **Live Traffic** | Static road network | **TomTom API Key:** Unlocks Orbis real-time traffic flow lines and live traffic incident badges |
 | **Weather & Solar Headlights** | Open-Meteo (ambient temp, precipitation, sunrise/sunset) & RainViewer precipitation radar | Included in Zero-Key |
-| **Cameras & Road Controls** | Overpass API (speed cameras, red-light cameras, stop signs, traffic signals within 25 km, 24h cache) + custom CSV/JSON imports | Included in Zero-Key |
+| **Cameras & Road Controls** | Overpass API offline regional camera cache (`25 / 50 / 100 mi` radius, weekly Wi-Fi sync in **Diagnostics → OSM Traffic Camera Cache**) + 0.5-mi stop signs & traffic signals | Optional custom Overpass URL & Keystore-encrypted Bearer API key in Diagnostics |
 | **Aerial Patrol Tracking** | adsb.fi & Airplanes.live ADS-B aircraft orbit detection | Included in Zero-Key |
 | **AI Co-Pilot & Smart Tagging** | Disabled when no key is set | **Gemini API Key:** Unlocks interactive AI Co-Pilot Q&A, spoken drive briefs, and automated encounter tagging |
 
@@ -101,7 +101,7 @@ RadarHUD is compiled in two Gradle build flavors:
 
 - **Zero Developer Servers:** RadarHUD has no developer-hosted backend, no login accounts, no ad SDKs, and no usage analytics.
 - **On-Device Storage Only:** Trips, heatmaps, lockouts, garage profiles, and settings remain strictly on your device inside Room SQLite and `SharedPreferences`.
-- **Keystore Encryption:** Optional TomTom and Gemini API keys are stored inside Android Keystore–backed `EncryptedSharedPreferences` (`ApiKeyVault`), masked to their last 6 characters in the UI, and scrubbed as `[REDACTED_KEY]` from all diagnostic exports and crash logs.
+- **Keystore Encryption:** Optional TomTom, Gemini, and Overpass API keys are stored inside Android Keystore–backed AES-256-GCM storage (`ApiKeyVault`), masked in the UI, and scrubbed from all diagnostic exports, Full System Snapshots (`API Key: [SET]` / `[NONE]`), and crash logs.
 - **Foreground Location Only:** RadarHUD never requests `ACCESS_BACKGROUND_LOCATION`. GPS tracking operates strictly while the app is open or while the visible Android Foreground Service notification is active.
 
 ---
@@ -440,7 +440,7 @@ Settings are organized into seven clear sections:
    - **Map Theme:** `Auto`, `Night`, `Day`, `Satellite`, or `Satellite Hybrid` *(Satellite requires TomTom key)*.
    - **Map Orientation:** `Heading-Up` or `North-Up`; **Speed Auto-Zoom** toggle; **Route Avoidances** (Tolls, Highways, Ferries).
    - **Overlays:** Orbis Live Traffic, RainViewer Precipitation Radar, 7-Day Breadcrumbs, RF Heatmap, SABRE Trap Heatmap, Enforcement Risk Score toggle, ADS-B Aerial Patrol Aircraft Layer.
-   - **Cameras & Road Controls:** Enable/disable Speed Cameras, Red-Light Cameras, Stop Signs, and Traffic Signals; manage Overpass API cache (25 km radius, 24h TTL); import custom camera databases (`.csv` / `.json`).
+   - **Cameras & Road Controls:** Enable/disable Speed Camera Alerts, Red-Light Camera Alerts, Stop Signs, and Traffic Signals; manage regional OSM Overpass camera downloads (`25 / 50 / 100 mi` radius, Weekly Wi-Fi sync, manual Sync Now, and optional Overpass Endpoint URL / API key overrides) inside **Diagnostics → OSM Traffic Camera Cache**.
    - **WzSabre Category Filters:** Toggle each of the 7 Waze alert categories individually (`Police`, `Speed Trap`, `Crash`, `Hazard`, `Roadwork`, `Weather`, `Traffic Jam`) and configure dismissed pin retention.
    - **Offline Map Tile Cache (`SettingsMapTileCacheCard`):** View current disk usage of the 21-day tile cache and clear cached tiles on demand.
 4. **Audio & Voice (`SettingsAudioVoiceSection`):**
@@ -613,7 +613,7 @@ RadarHUD enforces strict bounded FIFO (First-In, First-Out) storage limits so lo
 | **Crash Ring Buffer** | **3 slots** | Copy/clear in **Diagnostics** |
 | **Heatmap & Lockout Backup** | User-triggered | Portable `.json` export/import in **Heatmap** |
 | **Garage Profiles Backup** | User-triggered | Portable `.json` export/import in **Garage** |
-| **Custom Speed/Red-Light Cameras** | User-triggered + 24h Overpass cache | `.csv` or `.json` import in **Settings → Navigation & Overlays** |
+| **OSM Speed/Red-Light Cameras** | Regional offline cache + Weekly Wi-Fi sync | Managed in **Diagnostics → OSM Traffic Camera Cache** (radius, Sync Now, optional Overpass URL & encrypted API key) |
 
 ---
 

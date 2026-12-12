@@ -560,7 +560,23 @@
     <string name="about_help_map_road_controls_summary">Customize your map style (Street, Satellite, or Hybrid), enable opt-in 0.5-mile traffic-light and stop-sign pins with passive stop-learning, and use Direct OpenStreetMap Camera Download (Offline Regional Cache with Weekly Wi-Fi Auto-Refresh).</string>
     <string name="about_help_map_road_controls_b1">Use the Map View selector in Settings or on the Phone Map to switch between Street (free OSM or TomTom), Satellite (TomTom BYOK), and Hybrid views.</string>
     <string name="about_help_map_road_controls_b2">Enable Traffic Light &amp; Stop Sign Pins in Settings to display upcoming road controls within 0.5 miles along your route, and optionally enable Passive Road-Control Learning to confirm stops after 3 consistent passes.</string>
-    <string name="about_help_map_road_controls_b3">Use Direct OpenStreetMap Camera Download (Offline Regional Cache with Weekly Wi-Fi Auto-Refresh) in Settings → Map, Cameras &amp; Navigation to choose a 25, 50, or 100 mi radius, tap Update Cameras Now, and automatically merge live WzSabre cameras when installed.</string>
+    <string name="about_help_map_road_controls_b3">Toggle Speed and Red-Light Camera proximity alerts in Settings → Map, Cameras &amp; Navigation. Manage offline regional OSM camera downloads (25 / 50 / 100 mi radius, Weekly Wi-Fi sync, manual Sync Now, and optional Overpass endpoint or API key overrides) in Diagnostics → OSM Traffic Camera Cache.</string>
     <string name="about_community_support_title">Open-Source Project &amp; Community Feedback</string>
     <string name="about_community_support_body">RadarHUD is free, open-source software (GPL-3.0) with zero ads, zero subscriptions, and zero telemetry servers. If you enjoy using the cockpit, voluntary bug reports, custom theme packs, and community feedback are always appreciated.</string>
+    <string name="diagnostics_osm_camera_cache_title">OSM TRAFFIC CAMERA CACHE</string>
+    <string name="diagnostics_osm_download_radius_label">Download Radius</string>
+    <string name="diagnostics_osm_weekly_wifi_title">Auto-Refresh Weekly on Wi-Fi</string>
+    <string name="diagnostics_osm_weekly_wifi_subtitle">Silently refresh regional OpenStreetMap cameras every 7 days on unmetered Wi-Fi</string>
+    <string name="diagnostics_osm_sync_now_button">Sync Now</string>
+    <string name="diagnostics_osm_syncing_button">Syncing…</string>
+    <string name="diagnostics_overpass_url_label">Overpass Endpoint URL</string>
+    <string name="diagnostics_overpass_url_save_button">Save URL</string>
+    <string name="diagnostics_overpass_url_reset_button">Reset Default</string>
+    <string name="diagnostics_overpass_url_helper">Optional custom Overpass interpreter URL. Leave blank to use default Primary and Fallback mirrors.</string>
+    <string name="diagnostics_overpass_api_key_label">Optional API Key</string>
+    <string name="diagnostics_overpass_api_key_placeholder">Leave blank to omit auth header</string>
+    <string name="diagnostics_overpass_api_key_save_button">Save Key</string>
+    <string name="diagnostics_overpass_api_key_clear_button">Clear Key</string>
+    <string name="diagnostics_overpass_api_key_helper">Encrypted via Android Keystore. Blank omits auth headers; non-blank sends Authorization: Bearer &lt;key&gt;.</string>
+    <string name="diagnostics_osm_wzsabre_merge_note">Live WzSabre cameras merge automatically when installed.</string>
 </resources>

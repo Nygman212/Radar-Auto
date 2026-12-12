@@ -178,6 +178,7 @@ fun DiagnosticsScreen(
     val sessionExportStorageStats by viewModel.sessionExportStorageStats.collectAsStateWithLifecycle()
     val apiKeyVaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
     val trafficCameraDbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
+    val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -386,7 +387,22 @@ fun DiagnosticsScreen(
             banditPreferences.banditVoicePromptsEnabled &&
             settings.ttsEnabled,
         playCompliantAaLayoutEnabled = playCompliantAaLayoutEnabled,
-        onTogglePlayCompliantAaLayout = { viewModel.setPlayCompliantAaLayoutEnabled(it) }
+        onTogglePlayCompliantAaLayout = { viewModel.setPlayCompliantAaLayoutEnabled(it) },
+        trafficCameraDbStatus = trafficCameraDbStatus,
+        cachedCameraCount = trafficCameras.size,
+        cameraDownloadRadiusMi = settings.clampedCameraDownloadRadiusMi,
+        cameraWeeklyWifiAutoRefreshEnabled = settings.cameraWeeklyWifiAutoRefreshEnabled,
+        overpassEndpointUrl = settings.overpassEndpointUrl,
+        hasOverpassApiKey = apiKeyVaultState.hasInAppOverpassKey,
+        overpassApiKeyMasked = apiKeyVaultState.overpassKeyMasked,
+        onSelectCameraRadiusMi = { viewModel.setCameraDownloadRadiusMi(it) },
+        onToggleCameraWeeklyWifi = { viewModel.setCameraWeeklyWifiAutoRefreshEnabled(it) },
+        onSyncCamerasNow = { viewModel.refreshRegionalCamerasNow() },
+        onClearCachedCameras = { viewModel.clearCachedTrafficCameras() },
+        onSaveOverpassEndpointUrl = { viewModel.setOverpassEndpointUrl(it) },
+        onResetOverpassEndpointUrl = { viewModel.resetOverpassEndpointUrl() },
+        onSaveOverpassApiKey = { viewModel.setOverpassApiKey(it) },
+        onClearOverpassApiKey = { viewModel.clearOverpassApiKey() }
     )
 }
 
@@ -464,7 +480,22 @@ fun DiagnosticsContent(
     onClearSessionExportsAndBreadcrumbs: () -> Unit = {},
     bleBufferUsedBytes: Long = 0L,
     bleExportStatusMessage: String? = null,
-    onShareBleHexLog: () -> Unit = {}
+    onShareBleHexLog: () -> Unit = {},
+    trafficCameraDbStatus: com.example.state.TrafficCameraDbStatus = RadarAppState.trafficCameraDbStatus.value,
+    cachedCameraCount: Int = trafficCameraDbStatus.totalCameraCount,
+    cameraDownloadRadiusMi: Int = trafficCameraDbStatus.cameraDownloadRadiusMi,
+    cameraWeeklyWifiAutoRefreshEnabled: Boolean = trafficCameraDbStatus.cameraWeeklyWifiAutoRefreshEnabled,
+    overpassEndpointUrl: String = RadarAppState.settings.value.overpassEndpointUrl,
+    hasOverpassApiKey: Boolean = com.example.service.ApiKeyVault.state.value.hasInAppOverpassKey,
+    overpassApiKeyMasked: String = com.example.service.ApiKeyVault.state.value.overpassKeyMasked,
+    onSelectCameraRadiusMi: (Int) -> Unit = {},
+    onToggleCameraWeeklyWifi: (Boolean) -> Unit = {},
+    onSyncCamerasNow: () -> Unit = {},
+    onClearCachedCameras: () -> Unit = {},
+    onSaveOverpassEndpointUrl: (String) -> Result<String> = { Result.success(it.trim()) },
+    onResetOverpassEndpointUrl: () -> Unit = {},
+    onSaveOverpassApiKey: (String) -> Boolean = { false },
+    onClearOverpassApiKey: () -> Boolean = { false }
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -857,6 +888,29 @@ fun DiagnosticsContent(
             DiagnosticsApiTileCacheCard(
                 snapshot = effectiveSnapshot,
                 banditModeEnabled = banditPreferences.banditModeEnabled
+            )
+        }
+
+        // Consolidated OSM Traffic Camera Cache & Overpass Override Card
+        item(key = "diag_osm_camera_cache_card") {
+            DiagnosticsOsmCameraCacheCard(
+                trafficCameraDbStatus = trafficCameraDbStatus,
+                cachedCameraCount = cachedCameraCount,
+                cameraDownloadRadiusMi = cameraDownloadRadiusMi,
+                cameraWeeklyWifiAutoRefreshEnabled = cameraWeeklyWifiAutoRefreshEnabled,
+                overpassEndpointUrl = overpassEndpointUrl,
+                hasOverpassApiKey = hasOverpassApiKey,
+                overpassApiKeyMasked = overpassApiKeyMasked,
+                statusBadgeText = effectiveSnapshot.trafficCameraCacheItem.badgeText,
+                statusIsOk = effectiveSnapshot.trafficCameraCacheItem.isOk,
+                onSelectRadiusMi = onSelectCameraRadiusMi,
+                onToggleWeeklyWifi = onToggleCameraWeeklyWifi,
+                onSyncNow = onSyncCamerasNow,
+                onClearCache = onClearCachedCameras,
+                onSaveOverpassEndpointUrl = onSaveOverpassEndpointUrl,
+                onResetOverpassEndpointUrl = onResetOverpassEndpointUrl,
+                onSaveOverpassApiKey = onSaveOverpassApiKey,
+                onClearOverpassApiKey = onClearOverpassApiKey
             )
         }
 

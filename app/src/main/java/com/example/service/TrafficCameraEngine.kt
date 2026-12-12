@@ -25,6 +25,7 @@ import com.example.state.TrafficCameraType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -262,6 +263,7 @@ object OverpassCameraClient {
     const val FALLBACK_LABEL = "Fallback"
     const val FALLBACK_1_LABEL = "Fallback 1"
     const val FALLBACK_2_LABEL = "Fallback 2"
+    const val CUSTOM_LABEL = "Custom"
     const val PRIMARY_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
     const val FALLBACK_1_OVERPASS_URL = "https://overpass.private.coffee/api/interpreter"
     const val FALLBACK_2_OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
@@ -285,6 +287,38 @@ object OverpassCameraClient {
         connectTimeoutSec = 10L,
         readTimeoutSec = OVERPASS_READ_TIMEOUT_SEC
     )
+
+    fun normalizeCustomEndpointUrl(rawUrl: String?): String? {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val parsed = trimmed.toHttpUrlOrNull() ?: return null
+        if (!parsed.scheme.equals("https", ignoreCase = true) &&
+            !parsed.scheme.equals("http", ignoreCase = true)
+        ) {
+            return null
+        }
+        if (parsed.host.isBlank()) return null
+        return parsed.toString()
+    }
+
+    fun isValidCustomEndpointInput(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        return trimmed.isEmpty() || normalizeCustomEndpointUrl(trimmed) != null
+    }
+
+    fun extractEndpointHost(rawUrl: String?): String? {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return trimmed.toHttpUrlOrNull()?.host?.takeIf { it.isNotBlank() }
+    }
+
+    fun resolveEffectiveMirrors(
+        customEndpointUrl: String?,
+        defaultMirrors: List<String> = OVERPASS_MIRRORS
+    ): List<String> {
+        val custom = normalizeCustomEndpointUrl(customEndpointUrl)
+        return if (custom != null) listOf(custom) else defaultMirrors
+    }
 
     fun friendlyLabelForMirror(mirrorUrl: String, index: Int = 0): String {
         return when {
@@ -353,6 +387,8 @@ object OverpassCameraClient {
         nowMs: Long = System.currentTimeMillis(),
         mirrors: List<String> = OVERPASS_MIRRORS,
         client: OkHttpClient = defaultHttpClient,
+        apiKey: String? = null,
+        isCustomEndpoint: Boolean = false,
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): OverpassFetchOutcome = withContext(Dispatchers.IO) {
         if (mirrors.isEmpty()) {
@@ -366,25 +402,29 @@ object OverpassCameraClient {
         val query = buildOverpassQuery(lat, lng, safeRadiusMi)
         val maxDistanceMeters = safeRadiusMi * MILES_TO_METERS
         val centerPt = LatLngPoint(lat, lng)
+        val cleanApiKey = ApiKeyVault.sanitizeApiKey(apiKey)
         val attempts = mutableListOf<OverpassMirrorAttempt>()
         var lastErrorMessage = "Overpass request failed"
 
         for ((index, mirrorUrl) in mirrors.withIndex()) {
-            val label = friendlyLabelForMirror(mirrorUrl, index)
-            val isFallback = index > 0
+            val label = if (isCustomEndpoint) CUSTOM_LABEL else friendlyLabelForMirror(mirrorUrl, index)
+            val isFallback = !isCustomEndpoint && index > 0
             onMirrorAttempt?.invoke(label, isFallback)
 
             val attempt = runCatching {
                 val formBody = FormBody.Builder()
                     .add("data", query)
                     .build()
-                val request = Request.Builder()
+                val requestBuilder = Request.Builder()
                     .url(mirrorUrl)
                     .header("User-Agent", BROWSER_COMPATIBLE_USER_AGENT)
                     .header("Accept", "application/json")
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .post(formBody)
-                    .build()
+                if (cleanApiKey != null) {
+                    requestBuilder.header("Authorization", "Bearer $cleanApiKey")
+                }
+                val request = requestBuilder.build()
                 client.newCall(request).execute().use { resp ->
                     val code = resp.code
                     if (!resp.isSuccessful) {
@@ -417,23 +457,24 @@ object OverpassCameraClient {
                     cameras = attempt.getOrThrow(),
                     mirrorUsed = mirrorUrl,
                     mirrorLabel = label,
-                    usedFallback = hadPriorFailure || isFallback,
+                    usedFallback = !isCustomEndpoint && (hadPriorFailure || isFallback),
                     attempts = attempts.toList()
                 )
             }
 
             val err = attempt.exceptionOrNull()
             val httpCode = (err as? OverpassHttpException)?.statusCode
+            val safeErrMsg = ApiKeyVault.redactSecrets(err?.localizedMessage.orEmpty())
             val reason = when {
                 httpCode != null -> "HTTP $httpCode"
                 err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException -> "Timeout"
                 err is java.net.UnknownHostException -> "DNS Error"
                 err is java.net.ConnectException -> "Connect Failed"
                 err is javax.net.ssl.SSLException -> "TLS Error"
-                err?.localizedMessage?.startsWith("Overpass remark error:", ignoreCase = true) == true -> "Overpass Overload"
-                else -> err?.localizedMessage?.trim()?.takeIf { it.isNotBlank() }?.take(48) ?: "Request Failed"
+                safeErrMsg.startsWith("Overpass remark error:", ignoreCase = true) -> "Overpass Overload"
+                else -> safeErrMsg.trim().takeIf { it.isNotBlank() }?.take(48) ?: "Request Failed"
             }
-            lastErrorMessage = err?.localizedMessage ?: reason
+            lastErrorMessage = safeErrMsg.takeIf { it.isNotBlank() } ?: reason
             attempts.add(
                 OverpassMirrorAttempt(
                     label = label,
@@ -443,7 +484,10 @@ object OverpassCameraClient {
                     failureReason = reason
                 )
             )
-            Log.w(TAG, "Overpass $label mirror failed ($mirrorUrl): $reason")
+            Log.w(
+                TAG,
+                "Overpass $label mirror failed (${extractEndpointHost(mirrorUrl) ?: "unknown"}): $reason"
+            )
         }
 
         val combinedError = attempts
@@ -453,7 +497,7 @@ object OverpassCameraClient {
             success = false,
             cameras = emptyList(),
             attempts = attempts.toList(),
-            errorMessage = combinedError
+            errorMessage = ApiKeyVault.redactSecrets(combinedError)
         )
     }
 
@@ -830,7 +874,13 @@ class TrafficCameraRepository(
     private val dao: TrafficCameraDao,
     private val mirrors: List<String> = OverpassCameraClient.OVERPASS_MIRRORS,
     private val isUnmeteredWifiProvider: (Context) -> Boolean = { CameraNetworkPolicy.isOnUnmeteredWifi(it) },
-    private val httpClient: OkHttpClient = OverpassCameraClient.defaultHttpClient
+    private val httpClient: OkHttpClient = OverpassCameraClient.defaultHttpClient,
+    private val customEndpointProvider: () -> String? = {
+        OverpassCameraClient.normalizeCustomEndpointUrl(RadarAppState.settings.value.overpassEndpointUrl)
+    },
+    private val apiKeyProvider: () -> String? = {
+        ApiKeyVault.effectiveOverpassApiKey()
+    }
 ) {
     constructor(context: Context) : this(
         dao = RadarAlertDatabase.getInstance(context).trafficCameraDao()
@@ -996,13 +1046,20 @@ class TrafficCameraRepository(
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult = withContext(Dispatchers.IO) {
         val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
+        val customUrl = OverpassCameraClient.normalizeCustomEndpointUrl(customEndpointProvider())
+        val effectiveMirrors = OverpassCameraClient.resolveEffectiveMirrors(
+            customEndpointUrl = customUrl,
+            defaultMirrors = mirrors
+        )
         val outcome = OverpassCameraClient.fetchRegionalCamerasDetailed(
             lat = location.latitude,
             lng = location.longitude,
             radiusMiles = safeRadiusMi,
             nowMs = nowMs,
-            mirrors = mirrors,
+            mirrors = effectiveMirrors,
             client = httpClient,
+            apiKey = apiKeyProvider(),
+            isCustomEndpoint = customUrl != null,
             onMirrorAttempt = onMirrorAttempt
         )
         if (outcome.success) {

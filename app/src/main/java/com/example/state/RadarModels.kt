@@ -881,6 +881,7 @@ data class RadarHudSettings(
     val redLightCameraAlertsEnabled: Boolean = true,
     val cameraDownloadRadiusMi: Int = DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
     val cameraWeeklyWifiAutoRefreshEnabled: Boolean = true,
+    val overpassEndpointUrl: String = "",
     val muteAllAlertsUnderSpeedLimit: Boolean = false,
     val machEHeadlightMode: MachEHeadlightMode = MachEHeadlightMode.SUNRISE_SUNSET,
     val headlightSolarOffsetMinutes: Int = 60,

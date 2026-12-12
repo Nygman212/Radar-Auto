@@ -2060,10 +2060,19 @@ class RadarForegroundService : Service() {
 
     private fun refreshRegionalCamerasNowAsync() {
         cameraRefreshJob?.cancel()
+        val initialLabel = if (
+            OverpassCameraClient.normalizeCustomEndpointUrl(
+                RadarAppState.settings.value.overpassEndpointUrl
+            ) != null
+        ) {
+            OverpassCameraClient.CUSTOM_LABEL
+        } else {
+            OverpassCameraClient.PRIMARY_LABEL
+        }
         RadarAppState.updateTrafficCameraRefreshState(
             isRefreshing = true,
             message = OverpassCameraClient.formatLiveProgressMessage(
-                label = OverpassCameraClient.PRIMARY_LABEL,
+                label = initialLabel,
                 isFallback = false
             )
         )

@@ -69,6 +69,8 @@ data class ApiKeyVaultState(
     val hasBuildConfigTomTomKey: Boolean = false,
     val tomTomVerification: ApiKeyVerificationStatus = ApiKeyVerificationStatus(),
     val customKeys: List<CustomApiKeyEntry> = emptyList(),
+    val hasInAppOverpassKey: Boolean = false,
+    val overpassKeyMasked: String = ApiKeyVault.NOT_CONFIGURED_LABEL,
     val usingHardwareKeystore: Boolean = false,
     val revision: Long = 0L
 ) {
@@ -77,6 +79,9 @@ data class ApiKeyVaultState(
 
     val hasEffectiveTomTomKey: Boolean
         get() = tomTomSource != ApiKeySource.NONE
+
+    val hasEffectiveOverpassKey: Boolean
+        get() = hasInAppOverpassKey
 }
 
 /**
@@ -115,10 +120,12 @@ object ApiKeyVault {
 
     private val QUERY_KEY_REGEX = Regex("""(?i)([?&](?:api_?)?key=)[^&\s"'<>]+""")
     private val HEADER_KEY_REGEX = Regex("""(?i)(x-goog-api-key\s*[:=]\s*)[^\s,;'"<>]+""")
+    private val BEARER_AUTH_REGEX = Regex("""(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;'"<>]+""")
 
     private data class VaultPayload(
         val geminiApiKey: String? = null,
         val tomTomApiKey: String? = null,
+        val overpassApiKey: String? = null,
         val customKeys: List<CustomApiKeyEntry> = emptyList()
     )
 
@@ -350,6 +357,30 @@ object ApiKeyVault {
 
     fun clearTomTomApiKey(): Boolean = setTomTomApiKey(null)
 
+    fun inAppOverpassApiKey(): String? {
+        ensureInitialized()
+        return synchronized(lock) {
+            sanitizeApiKey(currentPayload.overpassApiKey)
+        }
+    }
+
+    fun effectiveOverpassApiKey(): String? = inAppOverpassApiKey()
+
+    fun hasEffectiveOverpassKey(): Boolean = effectiveOverpassApiKey() != null
+
+    fun setOverpassApiKey(rawKey: String?): Boolean {
+        ensureInitialized()
+        val sanitized = sanitizeApiKey(rawKey)
+        synchronized(lock) {
+            currentPayload = currentPayload.copy(overpassApiKey = sanitized)
+            val persisted = persistPayloadLocked(currentPayload)
+            publishStateLocked()
+            return persisted
+        }
+    }
+
+    fun clearOverpassApiKey(): Boolean = setOverpassApiKey(null)
+
     fun addCustomKey(name: String, key: String): Result<CustomApiKeyEntry> {
         val cleanName = name.trim()
         val cleanKey = sanitizeApiKey(key)
@@ -464,6 +495,7 @@ object ApiKeyVault {
         }
         out = QUERY_KEY_REGEX.replace(out, "$1$REDACTED_TOKEN")
         out = HEADER_KEY_REGEX.replace(out, "$1$REDACTED_TOKEN")
+        out = BEARER_AUTH_REGEX.replace(out, "$1$REDACTED_TOKEN")
         return out
     }
 
@@ -761,6 +793,7 @@ object ApiKeyVault {
         synchronized(lock) {
             sanitizeApiKey(currentPayload.geminiApiKey)?.let { raw.add(it) }
             sanitizeApiKey(currentPayload.tomTomApiKey)?.let { raw.add(it) }
+            sanitizeApiKey(currentPayload.overpassApiKey)?.let { raw.add(it) }
             currentPayload.customKeys.forEach { entry ->
                 sanitizeApiKey(entry.key)?.let { raw.add(it) }
             }
@@ -890,6 +923,7 @@ object ApiKeyVault {
         root.put("schemaVersion", 1)
         payload.geminiApiKey?.let { root.put("geminiApiKey", it) }
         payload.tomTomApiKey?.let { root.put("tomTomApiKey", it) }
+        payload.overpassApiKey?.let { root.put("overpassApiKey", it) }
         val customArr = JSONArray()
         payload.customKeys.take(MAX_CUSTOM_KEYS).forEach { entry ->
             customArr.put(
@@ -909,6 +943,7 @@ object ApiKeyVault {
             val root = JSONObject(rawJson)
             val gemini = sanitizeApiKey(root.optString("geminiApiKey", ""))
             val tomTom = sanitizeApiKey(root.optString("tomTomApiKey", ""))
+            val overpass = sanitizeApiKey(root.optString("overpassApiKey", ""))
             val customArr = root.optJSONArray("customKeys") ?: JSONArray()
             val seenIds = HashSet<String>()
             val customs = buildList {
@@ -926,6 +961,7 @@ object ApiKeyVault {
             VaultPayload(
                 geminiApiKey = gemini,
                 tomTomApiKey = tomTom,
+                overpassApiKey = overpass,
                 customKeys = customs
             )
         }.getOrDefault(VaultPayload())
@@ -950,6 +986,8 @@ object ApiKeyVault {
             else -> ApiKeySource.NONE
         }
 
+        val inAppOverpass = sanitizeApiKey(currentPayload.overpassApiKey)
+
         return ApiKeyVaultState(
             geminiSource = geminiSrc,
             geminiMasked = maskApiKey(effGemini),
@@ -962,6 +1000,8 @@ object ApiKeyVault {
             hasBuildConfigTomTomKey = buildTomTom != null,
             tomTomVerification = tomTomVerificationStatus,
             customKeys = currentPayload.customKeys,
+            hasInAppOverpassKey = inAppOverpass != null,
+            overpassKeyMasked = maskApiKey(inAppOverpass),
             usingHardwareKeystore = usingHardwareKeystore,
             revision = revisionCounter.get()
         )

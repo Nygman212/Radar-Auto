@@ -679,9 +679,26 @@ fun buildDiagnosticsSystemSnapshot(
             }
         else -> ""
     }
+    val customOverpassUrl = com.example.service.OverpassCameraClient.normalizeCustomEndpointUrl(
+        settings.overpassEndpointUrl
+    )
+    val customOverpassHost = com.example.service.OverpassCameraClient.extractEndpointHost(customOverpassUrl)
+    val defaultOverpassHost = com.example.service.OverpassCameraClient.extractEndpointHost(
+        com.example.service.OverpassCameraClient.PRIMARY_OVERPASS_URL
+    ) ?: "overpass-api.de"
+    val overpassEndpointSummary = if (customOverpassHost != null) {
+        "Endpoint: Custom ($customOverpassHost)"
+    } else {
+        "Endpoint: Default ($defaultOverpassHost)"
+    }
+    val overpassApiKeyStatus = if (vaultState.hasInAppOverpassKey) {
+        "API Key: [SET]"
+    } else {
+        "API Key: [NONE]"
+    }
     val trafficCameraCacheItem = DiagnosticsHealthItem(
         label = "OSM Traffic Camera Cache",
-        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel$cameraSourceSuffix$cameraSyncStateSuffix",
+        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel$cameraSourceSuffix • $overpassEndpointSummary • $overpassApiKeyStatus$cameraSyncStateSuffix",
         isOk = !cameraCacheStale && !trafficCameraDbStatus.lastRefreshWasError,
         badgeText = when {
             trafficCameraDbStatus.isRefreshing -> "[SYNC]"
@@ -931,7 +948,7 @@ fun DiagnosticsApiTileCacheCard(
             }
         ),
         icon = Icons.Default.Map,
-        items = snapshot.apiAndTileCacheItems,
+        items = snapshot.apiAndTileCacheItems.filterNot { it.label == "OSM Traffic Camera Cache" },
         testTag = "diagnostics_api_tile_cache_card",
         modifier = modifier
     )
