@@ -525,7 +525,8 @@ class Step1110cScopedVerificationTest {
         assertEquals(LearnedRoadControlEntity.STATUS_DISMISSED, tombstonedList.first().status)
         engine.updateCachedLearnedControls(tombstonedList)
 
-        // Inject a nearby OSM road control node inside the 25 m tombstone radius
+        // Inject a nearby OSM road control node inside the 25 m tombstone radius AND a distant control node outside 25 m
+        val distantOsmLat = offsetLatNorthMeters(afterPass2.latitude, 350.0)
         RadarAppState.updateCachedOsmRoadControls(
             listOf(
                 CachedOsmRoadControl(
@@ -534,6 +535,13 @@ class Step1110cScopedVerificationTest {
                     latitude = offsetLatNorthMeters(afterPass2.latitude, 12.0),
                     longitude = afterPass2.longitude,
                     roadName = "Main St"
+                ),
+                CachedOsmRoadControl(
+                    id = "osm_rc_distant_visible",
+                    controlType = RoadControlType.STOP_SIGN,
+                    latitude = distantOsmLat,
+                    longitude = afterPass2.longitude,
+                    roadName = "Oak Ave"
                 )
             )
         )
@@ -574,6 +582,7 @@ class Step1110cScopedVerificationTest {
         assertTrue(repository.getLearnedRoadControlsSnapshot().first().userDeleted)
 
         // Verify HeatmapViewModelDelegate hides tombstoned pin AND nearby OSM node (25 m suppression)
+        // while still emitting the un-tombstoned distant OSM node
         val delegateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val delegate = HeatmapViewModelDelegate(
@@ -582,12 +591,14 @@ class Step1110cScopedVerificationTest {
                 settings = MutableStateFlow(RadarHudSettings()),
                 saveSettings = {}
             )
-            // Observe until emissions stabilize after 150ms or validate collection
             val emittedPins = withTimeout(5_000L) {
-                delay(200L)
-                delegate.heatmapRoadControlPins.first()
+                delegate.heatmapRoadControlPins.first { pins ->
+                    pins.any { it.id == "osm_rc_distant_visible" }
+                }
             }
-            assertTrue("Tombstoned pin and nearby OSM node within 25 m must be hidden", emittedPins.isEmpty())
+            assertEquals(listOf("osm_rc_distant_visible"), emittedPins.map { it.id })
+            assertFalse(emittedPins.any { it.id == afterPass2.id })
+            assertFalse(emittedPins.any { it.id == "osm_rc_tombstone_test" })
         } finally {
             delegateScope.cancel()
         }
