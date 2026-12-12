@@ -689,16 +689,18 @@ fun buildDiagnosticsSystemSnapshot(
     val overpassEndpointSummary = if (customOverpassHost != null) {
         "Endpoint: Custom ($customOverpassHost)"
     } else {
-        "Endpoint: Default ($defaultOverpassHost)"
+        "Endpoint: Default ($defaultOverpassHost + 2 fallbacks)"
     }
     val overpassApiKeyStatus = if (vaultState.hasInAppOverpassKey) {
         "API Key: [SET]"
     } else {
         "API Key: [NONE]"
     }
+    val osmSyncLogStats = com.example.service.OsmCameraSyncLogger.stats.value
+    val osmSyncLogSummary = "Sync Log: ${osmSyncLogStats.formatCompactStatus()}"
     val trafficCameraCacheItem = DiagnosticsHealthItem(
         label = "OSM Traffic Camera Cache",
-        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel$cameraSourceSuffix • $overpassEndpointSummary • $overpassApiKeyStatus$cameraSyncStateSuffix",
+        value = "$cameraCountsSummary • Radius ${cameraRadiusMi} mi • $cameraWeeklyLabel • Last Updated: $cameraLastUpdatedLabel$cameraSourceSuffix • $overpassEndpointSummary • $overpassApiKeyStatus • $osmSyncLogSummary$cameraSyncStateSuffix",
         isOk = !cameraCacheStale && !trafficCameraDbStatus.lastRefreshWasError,
         badgeText = when {
             trafficCameraDbStatus.isRefreshing -> "[SYNC]"

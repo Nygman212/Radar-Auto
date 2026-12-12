@@ -3,6 +3,7 @@ package com.example.phone
 import com.example.db.AlertDatabaseRepository
 import com.example.db.AutoMuteOrigin
 import com.example.db.AutoMuteZoneEntity
+import com.example.db.LearnedRoadControlEntity
 import com.example.db.RejectedSuggestionEntity
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.AutoMuteSuggestion
@@ -16,16 +17,24 @@ import com.example.heatmap.MergeBackupPlan
 import com.example.heatmap.RadarFrequencyChartEngine
 import com.example.heatmap.RadarFrequencySeries
 import com.example.lockout.LockoutEngine
+import com.example.sabre.AheadFilter
+import com.example.service.RoadControlLearningEngine
+import com.example.service.TrafficCameraRepository
 import com.example.state.AlertEncounter
 import com.example.state.GeoLockoutRule
 import com.example.state.HeatMapCluster
 import com.example.state.HeatmapBandQuickFilter
 import com.example.state.HeatmapFilterMode
+import com.example.state.HeatmapRoadControlPin
 import com.example.state.HeatmapTimeWindow
+import com.example.state.LatLngPoint
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarBandFilterGroup
 import com.example.state.RadarHudSettings
+import com.example.state.RoadControlSource
+import com.example.state.RoadControlStatus
+import com.example.state.RoadControlType
 import com.example.state.SabreHeatZone
 import com.example.state.SabreHistoricalAlert
 import kotlinx.coroutines.CoroutineScope
@@ -137,6 +146,150 @@ internal class HeatmapViewModelDelegate(
 
     private val _showMuteZonesOverlay = MutableStateFlow(true)
     val showMuteZonesOverlay: StateFlow<Boolean> = _showMuteZonesOverlay.asStateFlow()
+
+    // OFF by default so the radar heatmap stays uncluttered until explicitly toggled ON
+    private val _showRoadControlsOverlay = MutableStateFlow(false)
+    val showRoadControlsOverlay: StateFlow<Boolean> = _showRoadControlsOverlay.asStateFlow()
+
+    /**
+     * Unified Heatmap Road Controls list combining non-deleted locally learned controls
+     * (Confirmed + Candidate) and non-suppressed cached OSM nodes. Any spot with
+     * `userDeleted == true` (or `DISMISSED`) is hidden and suppresses nearby OSM nodes (~25m).
+     *
+     * Also applies 75 m RLC-to-Traffic-Light corroboration (for non-userLocked pins) and attaches
+     * co-located `RED_LIGHT_CAMERA` / `COMBINED` camera metadata + active RLC/MRCD mute status
+     * for Traffic Light pins.
+     */
+    val heatmapRoadControlPins: StateFlow<List<HeatmapRoadControlPin>> =
+        combine(
+            alertDbRepository.observeLearnedRoadControls(),
+            RadarAppState.cachedOsmRoadControls,
+            RadarAppState.trafficCameras,
+            RadarAppState.rawSabreAlerts,
+            alertDbRepository.geoLockoutRulesFlow
+        ) { learnedEntities, osmNodes, cachedCameras, liveSabreAlerts, rules ->
+            val mergedCameras = TrafficCameraRepository.mergedCachedAndLiveCameras(
+                cachedCameras = cachedCameras,
+                liveSabreAlerts = liveSabreAlerts
+            )
+            val suppressionRadius = RoadControlLearningEngine.TOMBSTONE_SUPPRESSION_RADIUS_METERS
+            val activeLearned = learnedEntities.filter { entity ->
+                !entity.userDeleted &&
+                    !entity.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)
+            }
+            val pins = ArrayList<HeatmapRoadControlPin>(activeLearned.size + osmNodes.size)
+            activeLearned.forEach { entity ->
+                val rawType = RoadControlType.fromStorageName(entity.controlType)
+                val rlcCorroborated = !entity.userLocked &&
+                    RoadControlLearningEngine.findCorroboratingRlcCamera(
+                        lat = entity.latitude,
+                        lng = entity.longitude,
+                        cameras = mergedCameras
+                    ) != null
+                val effectiveType = if (rlcCorroborated) RoadControlType.TRAFFIC_LIGHT else rawType
+                val effectiveStatus = if (rlcCorroborated) {
+                    RoadControlStatus.CONFIRMED
+                } else {
+                    RoadControlStatus.fromStorageName(entity.status)
+                }
+                val coLocatedCam = if (effectiveType == RoadControlType.TRAFFIC_LIGHT) {
+                    LockoutEngine.findCoLocatedRlcCamera(
+                        lat = entity.latitude,
+                        lng = entity.longitude,
+                        cameras = mergedCameras
+                    )
+                } else {
+                    null
+                }
+                val isMuted = coLocatedCam != null &&
+                    LockoutEngine.findActiveLinkedRlcMrcdLockout(coLocatedCam, rules) != null
+                pins.add(
+                    HeatmapRoadControlPin(
+                        id = entity.id,
+                        controlType = effectiveType,
+                        latitude = entity.latitude,
+                        longitude = entity.longitude,
+                        roadName = entity.roadName.orEmpty(),
+                        source = if (entity.userLocked) RoadControlSource.USER_LOCKED else RoadControlSource.LEARNED,
+                        status = effectiveStatus,
+                        stopCount = entity.stopCount,
+                        passThroughCount = entity.passThroughCount,
+                        distinctTripCount = entity.distinctTripCount().coerceAtLeast(1),
+                        userLocked = entity.userLocked,
+                        headingDeg = entity.headingDeg,
+                        coLocatedCameraId = coLocatedCam?.id,
+                        coLocatedCameraType = coLocatedCam?.type,
+                        isRlcMrcdMuted = isMuted
+                    )
+                )
+            }
+            osmNodes.forEach { osm ->
+                val osmPt = LatLngPoint(osm.latitude, osm.longitude)
+                val coveredOrTombstoned = learnedEntities.any { entity ->
+                    AheadFilter.haversineMeters(
+                        osmPt,
+                        LatLngPoint(entity.latitude, entity.longitude)
+                    ) <= suppressionRadius
+                }
+                if (coveredOrTombstoned) return@forEach
+                val effectiveOsmType = if (
+                    osm.controlType != RoadControlType.TRAFFIC_LIGHT &&
+                    RoadControlLearningEngine.findCorroboratingRlcCamera(
+                        lat = osm.latitude,
+                        lng = osm.longitude,
+                        cameras = mergedCameras
+                    ) != null
+                ) {
+                    RoadControlType.TRAFFIC_LIGHT
+                } else {
+                    osm.controlType
+                }
+                val duplicateOsm = pins.any { existing ->
+                    existing.source == RoadControlSource.OSM &&
+                        existing.controlType == effectiveOsmType &&
+                        AheadFilter.haversineMeters(
+                            osmPt,
+                            LatLngPoint(existing.latitude, existing.longitude)
+                        ) <= 18.0
+                }
+                if (!duplicateOsm && pins.size < 250) {
+                    val coLocatedCam = if (effectiveOsmType == RoadControlType.TRAFFIC_LIGHT) {
+                        LockoutEngine.findCoLocatedRlcCamera(
+                            lat = osm.latitude,
+                            lng = osm.longitude,
+                            cameras = mergedCameras
+                        )
+                    } else {
+                        null
+                    }
+                    val isMuted = coLocatedCam != null &&
+                        LockoutEngine.findActiveLinkedRlcMrcdLockout(coLocatedCam, rules) != null
+                    pins.add(
+                        HeatmapRoadControlPin(
+                            id = osm.id,
+                            controlType = effectiveOsmType,
+                            latitude = osm.latitude,
+                            longitude = osm.longitude,
+                            roadName = osm.roadName,
+                            source = RoadControlSource.OSM,
+                            status = RoadControlStatus.CONFIRMED,
+                            stopCount = 0,
+                            passThroughCount = 0,
+                            distinctTripCount = 0,
+                            userLocked = false,
+                            headingDeg = null,
+                            coLocatedCameraId = coLocatedCam?.id,
+                            coLocatedCameraType = coLocatedCam?.type,
+                            isRlcMrcdMuted = isMuted
+                        )
+                    )
+                }
+            }
+            pins
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     private val heatmapFilterConfig = combine(
         _heatmapBandQuickFilter,
@@ -287,6 +440,163 @@ internal class HeatmapViewModelDelegate(
     fun setShowMutedHeatmapAlerts(show: Boolean) { _showMutedHeatmapAlerts.value = show }
     fun setShowHeatmapCountCircles(show: Boolean) { _showHeatmapCountCircles.value = show }
     fun setShowMuteZonesOverlay(show: Boolean) { _showMuteZonesOverlay.value = show }
+    fun setShowRoadControlsOverlay(show: Boolean) { _showRoadControlsOverlay.value = show }
+
+    fun switchHeatmapRoadControlType(pin: HeatmapRoadControlPin, serviceRunning: Boolean) {
+        val nextType = pin.controlType.toggled()
+        if (serviceRunning) {
+            RadarAppState.requestSwitchRoadControlType(
+                controlId = pin.id,
+                targetType = nextType,
+                latitude = pin.latitude,
+                longitude = pin.longitude,
+                roadName = pin.roadName
+            )
+        } else {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    alertDbRepository.switchRoadControlTypeAndLock(
+                        id = pin.id,
+                        targetControlType = nextType.name,
+                        fallbackLatitude = pin.latitude,
+                        fallbackLongitude = pin.longitude,
+                        fallbackRoadName = pin.roadName
+                    )
+                    if (nextType == RoadControlType.STOP_SIGN) {
+                        val mergedCameras = TrafficCameraRepository.mergedCachedAndLiveCameras(
+                            cachedCameras = RadarAppState.trafficCameras.value,
+                            liveSabreAlerts = RadarAppState.rawSabreAlerts.value
+                        )
+                        alertDbRepository.cleanupOrphanedRlcLockoutsForRoadControl(
+                            lat = pin.latitude,
+                            lng = pin.longitude,
+                            cameras = mergedCameras
+                        )
+                    }
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "ROAD CTRL",
+            "Switched & locked ${pin.roadName.ifBlank { "intersection" }} to ${nextType.label}"
+        )
+    }
+
+    fun confirmHeatmapRoadControl(pin: HeatmapRoadControlPin, serviceRunning: Boolean) {
+        if (serviceRunning) {
+            RadarAppState.requestConfirmRoadControl(
+                controlId = pin.id,
+                controlType = pin.controlType,
+                latitude = pin.latitude,
+                longitude = pin.longitude,
+                roadName = pin.roadName
+            )
+        } else {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    alertDbRepository.confirmAndLockRoadControl(
+                        id = pin.id,
+                        fallbackControlType = pin.controlType.name,
+                        fallbackLatitude = pin.latitude,
+                        fallbackLongitude = pin.longitude,
+                        fallbackRoadName = pin.roadName
+                    )
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "ROAD CTRL",
+            "Confirmed & locked ${pin.controlType.label} at ${pin.roadName.ifBlank { "intersection" }}"
+        )
+    }
+
+    fun deleteAndIgnoreHeatmapRoadControl(pin: HeatmapRoadControlPin, serviceRunning: Boolean) {
+        if (serviceRunning) {
+            RadarAppState.requestTombstoneRoadControl(
+                controlId = pin.id,
+                controlType = pin.controlType,
+                latitude = pin.latitude,
+                longitude = pin.longitude,
+                roadName = pin.roadName
+            )
+        } else {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    alertDbRepository.tombstoneRoadControl(
+                        id = pin.id,
+                        fallbackControlType = pin.controlType.name,
+                        fallbackLatitude = pin.latitude,
+                        fallbackLongitude = pin.longitude,
+                        fallbackRoadName = pin.roadName
+                    )
+                    val mergedCameras = TrafficCameraRepository.mergedCachedAndLiveCameras(
+                        cachedCameras = RadarAppState.trafficCameras.value,
+                        liveSabreAlerts = RadarAppState.rawSabreAlerts.value
+                    )
+                    alertDbRepository.cleanupOrphanedRlcLockoutsForRoadControl(
+                        lat = pin.latitude,
+                        lng = pin.longitude,
+                        cameras = mergedCameras
+                    )
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "ROAD CTRL",
+            "Ignored & tombstoned ${pin.controlType.label} at ${pin.roadName.ifBlank { "intersection" }}"
+        )
+    }
+
+    fun setTrafficLightRlcMrcdLockout(
+        pin: HeatmapRoadControlPin,
+        enabled: Boolean,
+        serviceRunning: Boolean
+    ) {
+        if (pin.controlType != RoadControlType.TRAFFIC_LIGHT) return
+        val mergedCameras = TrafficCameraRepository.mergedCachedAndLiveCameras(
+            cachedCameras = RadarAppState.trafficCameras.value,
+            liveSabreAlerts = RadarAppState.rawSabreAlerts.value
+        )
+        val camera = pin.coLocatedCameraId?.let { targetId ->
+            mergedCameras.firstOrNull { it.id == targetId && LockoutEngine.isRedLightOrCombinedCamera(it) }
+        } ?: LockoutEngine.findCoLocatedRlcCameraForPin(pin, mergedCameras)
+            ?: return
+
+        val approachHeadingDeg = pin.headingDeg
+            ?: RadarAppState.currentLocation.value
+                ?.takeIf { it.hasBearing() && it.bearing.isFinite() }
+                ?.bearing
+                ?.toDouble()
+
+        if (serviceRunning) {
+            RadarAppState.requestSetTrafficLightRlcMrcdLockout(
+                pin = pin,
+                camera = camera,
+                enabled = enabled,
+                approachHeadingDeg = approachHeadingDeg
+            )
+        } else {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    alertDbRepository.setTrafficLightRlcMrcdLockout(
+                        pin = pin,
+                        camera = camera,
+                        enabled = enabled,
+                        approachHeadingDeg = approachHeadingDeg
+                    )
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "LOCKOUT",
+            if (enabled) {
+                "Muted co-located RLC & MRCD at ${pin.roadName.ifBlank { camera.roadName.ifBlank { "intersection" } }} (MRCD Confirmed)"
+            } else {
+                "Unmuted co-located RLC & MRCD at ${pin.roadName.ifBlank { camera.roadName.ifBlank { "intersection" } }}"
+            }
+        )
+    }
+
     fun setHeatmapWeakSignalThreshold(thresholdTen: Int) {
         saveSettings(settings.value.copy(heatmapWeakSignalThresholdTen = thresholdTen.coerceIn(1, 4)))
     }

@@ -9,13 +9,16 @@ import com.example.service.VoiceAlertPolicy
 import com.example.state.Bogey
 import com.example.state.DetectorCapabilities
 import com.example.state.GeoLockoutRule
+import com.example.state.HeatmapRoadControlPin
 import com.example.state.LatLngPoint
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
+import com.example.state.RoadControlType
 import com.example.state.StandaloneLockoutCue
 import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import java.util.UUID
@@ -41,6 +44,7 @@ object LockoutEngine {
     const val LOW_SPEED_HEADING_GUARD_MPH: Double = 5.0
     const val CAMERA_LOCKOUT_MIN_RADIUS_METERS: Double = 100.0
     const val MRCD_CAMERA_CONFIRM_RADIUS_METERS: Double = 100.0
+    const val TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS: Double = 75.0
     const val CAMERA_DIRECTION_TOLERANCE_DEG: Double = 55.0
     private const val CANDIDATE_RADIUS_METERS = 120.0
     private const val PASSED_CENTER_DEADZONE_METERS = 35.0
@@ -400,6 +404,138 @@ object LockoutEngine {
             suppressCameraCallout = suppressCameraCallout,
             linkedCameraId = camera.id,
             mrcdConfirmed = mrcdConfirmed
+        )
+    }
+
+    fun isRedLightOrCombinedCamera(camera: TrafficCamera): Boolean {
+        return camera.type == TrafficCameraType.RED_LIGHT_CAMERA ||
+            camera.type == TrafficCameraType.COMBINED
+    }
+
+    /**
+     * Locates the nearest co-located `RED_LIGHT_CAMERA` or `COMBINED` camera within
+     * [maxRadiusMeters] (default `75 m`) of a Traffic Light coordinate.
+     */
+    fun findCoLocatedRlcCamera(
+        lat: Double,
+        lng: Double,
+        cameras: List<TrafficCamera>,
+        maxRadiusMeters: Double = TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS
+    ): TrafficCamera? {
+        if (cameras.isEmpty() || !lat.isFinite() || !lng.isFinite()) return null
+        val pinPt = LatLngPoint(lat, lng)
+        val safeRadius = (if (maxRadiusMeters.isFinite()) maxRadiusMeters else TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS)
+            .coerceIn(10.0, 250.0)
+        var bestCam: TrafficCamera? = null
+        var bestDist = Double.POSITIVE_INFINITY
+        for (i in cameras.indices) {
+            val cam = cameras[i]
+            if (!isRedLightOrCombinedCamera(cam)) continue
+            if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+            val dist = AheadFilter.haversineMeters(pinPt, LatLngPoint(cam.lat, cam.lng))
+            if (dist.isFinite() && dist <= safeRadius && dist < bestDist) {
+                bestDist = dist
+                bestCam = cam
+            }
+        }
+        return bestCam
+    }
+
+    /**
+     * Locates a co-located `RED_LIGHT_CAMERA` or `COMBINED` camera within `75 m` of a
+     * [RoadControlType.TRAFFIC_LIGHT] pin. Returns `null` for `STOP_SIGN` pins.
+     */
+    fun findCoLocatedRlcCameraForPin(
+        pin: HeatmapRoadControlPin,
+        cameras: List<TrafficCamera>,
+        maxRadiusMeters: Double = TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS
+    ): TrafficCamera? {
+        if (pin.controlType != RoadControlType.TRAFFIC_LIGHT) return null
+        return findCoLocatedRlcCamera(
+            lat = pin.latitude,
+            lng = pin.longitude,
+            cameras = cameras,
+            maxRadiusMeters = maxRadiusMeters
+        )
+    }
+
+    /**
+     * Checks whether an active linked [GeoLockoutRule] (`enabled == true`,
+     * `linkedCameraId == camera.id`, `suppressCameraCallout == true`) exists for [camera].
+     * Protected radar bands (`Ka`, `Laser`, `POP`) are never matched.
+     */
+    fun findActiveLinkedRlcMrcdLockout(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>
+    ): GeoLockoutRule? {
+        if (lockouts.isEmpty() || camera.id.isBlank()) return null
+        return lockouts.firstOrNull { rule ->
+            rule.enabled &&
+                rule.suppressCameraCallout &&
+                rule.linkedCameraId == camera.id &&
+                !AutoMuteIntelligenceEngine.isRadarBandProtected(rule.band)
+        }
+    }
+
+    /**
+     * Builds (or updates) a Traffic Light co-located RLC + MRCD [GeoLockoutRule]:
+     * - `linkedCameraId = camera.id`
+     * - `suppressCameraCallout = true`
+     * - `band = RadarBand.MRCD` (Ka/Laser/POP strictly protected)
+     * - `mrcdConfirmed = true`
+     * - Directional heading aligned to the camera's valid `direction` tag (`camera.bearingDeg`)
+     *   or [approachHeadingDeg] / `pin.headingDeg`, falling back to omnidirectional only if both
+     *   are null.
+     */
+    fun buildTrafficLightRlcMrcdLockoutRule(
+        pin: HeatmapRoadControlPin,
+        camera: TrafficCamera,
+        approachHeadingDeg: Double? = pin.headingDeg,
+        existingRule: GeoLockoutRule? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): GeoLockoutRule? {
+        if (pin.controlType != RoadControlType.TRAFFIC_LIGHT) return null
+        if (!isRedLightOrCombinedCamera(camera)) return null
+        if (!camera.lat.isFinite() || !camera.lng.isFinite()) return null
+        if (AutoMuteIntelligenceEngine.isRadarBandProtected(RadarBand.MRCD)) return null
+
+        val resolvedHeading = camera.bearingDeg?.takeIf { it.isFinite() }
+            ?: approachHeadingDeg?.takeIf { it.isFinite() }
+            ?: pin.headingDeg?.takeIf { it.isFinite() }
+        val resolvedRadius = (existingRule?.radiusMeters ?: CAMERA_LOCKOUT_MIN_RADIUS_METERS)
+            .takeIf { it.isFinite() }
+            ?.coerceIn(CAMERA_LOCKOUT_MIN_RADIUS_METERS, 600.0)
+            ?: CAMERA_LOCKOUT_MIN_RADIUS_METERS
+        val resolvedTolerance = (existingRule?.headingToleranceDeg
+            ?: AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG)
+            .takeIf { it.isFinite() }
+            ?.coerceIn(15.0, 90.0)
+            ?: AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+        val resolvedRoadName = pin.roadName
+            .ifBlank { camera.roadName }
+            .ifBlank { existingRule?.roadName.orEmpty() }
+            .ifBlank { camera.type.label }
+
+        return GeoLockoutRule(
+            id = existingRule?.id ?: UUID.randomUUID().toString(),
+            lat = camera.lat,
+            lng = camera.lng,
+            radiusMeters = resolvedRadius,
+            band = RadarBand.MRCD,
+            frequencyGhz = existingRule?.frequencyGhz,
+            frequencyToleranceGhz = AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ,
+            bearingDeg = resolvedHeading,
+            headingToleranceDeg = resolvedTolerance,
+            matchHeading = resolvedHeading != null,
+            roadName = resolvedRoadName,
+            isAutoLearned = false,
+            passCount = existingRule?.passCount?.coerceAtLeast(1) ?: 1,
+            enabled = true,
+            createdAtMs = existingRule?.createdAtMs ?: nowMs,
+            frequencyMhz = existingRule?.frequencyMhz ?: Bogey.normalizeGhzToMhz(existingRule?.frequencyGhz),
+            suppressCameraCallout = true,
+            linkedCameraId = camera.id,
+            mrcdConfirmed = true
         )
     }
 

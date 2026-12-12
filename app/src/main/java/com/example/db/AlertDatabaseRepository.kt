@@ -2,14 +2,21 @@ package com.example.db
 
 import android.content.Context
 import com.example.heatmap.AlertEncounterStore
+import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.SabreAlertHistoryStore
+import com.example.lockout.LockoutEngine
 import com.example.lockout.LockoutStore
+import com.example.sabre.AheadFilter
 import com.example.state.AlertEncounter
 import com.example.state.Bogey
 import com.example.state.GeoLockoutRule
+import com.example.state.HeatmapRoadControlPin
+import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
+import com.example.state.RoadControlType
 import com.example.state.SabreHistoricalAlert
+import com.example.state.TrafficCamera
 import com.example.state.sanitizeFrequencyMhzForBand
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -372,6 +379,111 @@ class AlertDatabaseRepository(
         }
     }
 
+    /**
+     * Enables or disables/removes the linked RLC + MRCD [GeoLockoutRule] for a [RoadControlType.TRAFFIC_LIGHT]
+     * pin co-located with a `RED_LIGHT_CAMERA` or `COMBINED` [camera] within 75 m.
+     *
+     * Strictly enforces Ka/Laser/POP protection and preserves visual map/HUD markers.
+     */
+    suspend fun setTrafficLightRlcMrcdLockout(
+        pin: HeatmapRoadControlPin,
+        camera: TrafficCamera,
+        enabled: Boolean,
+        approachHeadingDeg: Double? = pin.headingDeg,
+        nowMs: Long = clock()
+    ): GeoLockoutRule? {
+        if (!LockoutEngine.isRedLightOrCombinedCamera(camera)) return null
+        if (!isValidCoordinate(camera.lat, camera.lng)) return null
+        return withContext(Dispatchers.IO) {
+            val allZones = zoneDao.getAllZones()
+            val linkedZones = allZones.filter { zone ->
+                val band = zone.resolvedRadarBand()
+                zone.linkedCameraId == camera.id &&
+                    (band == null || !AutoMuteIntelligenceEngine.isRadarBandProtected(band))
+            }
+            if (enabled) {
+                if (pin.controlType != RoadControlType.TRAFFIC_LIGHT) return@withContext null
+                val existingRule = (linkedZones.firstOrNull { it.resolvedRadarBand() == RadarBand.MRCD }
+                    ?: linkedZones.firstOrNull())?.toGeoLockoutRule()
+                val rule = LockoutEngine.buildTrafficLightRlcMrcdLockoutRule(
+                    pin = pin,
+                    camera = camera,
+                    approachHeadingDeg = approachHeadingDeg,
+                    existingRule = existingRule,
+                    nowMs = nowMs
+                ) ?: return@withContext null
+                zoneDao.upsertZone(
+                    AutoMuteZoneEntity.fromGeoLockoutRule(
+                        rule = rule,
+                        origin = AutoMuteOrigin.MANUAL_HEATMAP
+                    )
+                )
+                cachedAutoMuteZones = zoneDao.getAllZones()
+                rule
+            } else {
+                var removedAny = false
+                for (zone in linkedZones) {
+                    if (zone.suppressCameraCallout) {
+                        zoneDao.deleteZone(zone.id)
+                        removedAny = true
+                    }
+                }
+                if (removedAny) {
+                    cachedAutoMuteZones = zoneDao.getAllZones()
+                }
+                null
+            }
+        }
+    }
+
+    /**
+     * Orphan-lockout cleanup invoked whenever a Traffic Light road control is switched to a
+     * Stop Sign or deleted/tombstoned so no linked RLC + MRCD [GeoLockoutRule] remains active.
+     */
+    suspend fun cleanupOrphanedRlcLockoutsForRoadControl(
+        lat: Double,
+        lng: Double,
+        cameras: List<TrafficCamera>,
+        maxRadiusMeters: Double = LockoutEngine.TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS
+    ): Int {
+        if (!isValidCoordinate(lat, lng)) return 0
+        val pinPt = LatLngPoint(lat, lng)
+        val safeRadius = (if (maxRadiusMeters.isFinite()) maxRadiusMeters else LockoutEngine.TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS)
+            .coerceIn(10.0, 250.0)
+        val nearbyRlcCameraIds = cameras
+            .asSequence()
+            .filter { cam ->
+                LockoutEngine.isRedLightOrCombinedCamera(cam) &&
+                    isValidCoordinate(cam.lat, cam.lng) &&
+                    AheadFilter.haversineMeters(pinPt, LatLngPoint(cam.lat, cam.lng)) <= safeRadius
+            }
+            .map { it.id }
+            .toSet()
+
+        return withContext(Dispatchers.IO) {
+            val allZones = zoneDao.getAllZones()
+            var removedCount = 0
+            for (zone in allZones) {
+                val band = zone.resolvedRadarBand()
+                if (band != null && AutoMuteIntelligenceEngine.isRadarBandProtected(band)) continue
+                if (!zone.suppressCameraCallout || zone.linkedCameraId.isNullOrBlank()) continue
+                val matchesByCameraId = zone.linkedCameraId in nearbyRlcCameraIds
+                val matchesBySpatialMrcdLink = band == RadarBand.MRCD &&
+                    zone.mrcdConfirmed &&
+                    isValidCoordinate(zone.lat, zone.lng) &&
+                    AheadFilter.haversineMeters(pinPt, LatLngPoint(zone.lat, zone.lng)) <= safeRadius
+                if (matchesByCameraId || matchesBySpatialMrcdLink) {
+                    zoneDao.deleteZone(zone.id)
+                    removedCount += 1
+                }
+            }
+            if (removedCount > 0) {
+                cachedAutoMuteZones = zoneDao.getAllZones()
+            }
+            removedCount
+        }
+    }
+
     suspend fun clearAllAutoMuteZones() {
         withContext(Dispatchers.IO) {
             zoneDao.deleteAll()
@@ -486,7 +598,14 @@ class AlertDatabaseRepository(
     ) {
         if (id.isBlank()) return
         withContext(Dispatchers.IO) {
-            learnedRoadControlDao.updateStatus(id, status, updatedAtMs)
+            when {
+                status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true) ->
+                    learnedRoadControlDao.confirmAndLock(id, updatedAtMs)
+                status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true) ->
+                    learnedRoadControlDao.markUserDeleted(id, updatedAtMs)
+                else ->
+                    learnedRoadControlDao.updateStatus(id, status, updatedAtMs)
+            }
         }
     }
 
@@ -497,7 +616,121 @@ class AlertDatabaseRepository(
     ) {
         if (id.isBlank()) return
         withContext(Dispatchers.IO) {
-            learnedRoadControlDao.updateControlType(id, controlType, updatedAtMs)
+            learnedRoadControlDao.switchTypeAndLock(id, controlType, updatedAtMs)
+        }
+    }
+
+    suspend fun confirmAndLockRoadControl(
+        id: String,
+        fallbackControlType: String? = null,
+        fallbackLatitude: Double? = null,
+        fallbackLongitude: Double? = null,
+        fallbackRoadName: String? = null,
+        updatedAtMs: Long = clock()
+    ) {
+        if (id.isBlank()) return
+        withContext(Dispatchers.IO) {
+            val updated = learnedRoadControlDao.confirmAndLock(id, updatedAtMs)
+            if (updated == 0 &&
+                fallbackLatitude != null &&
+                fallbackLongitude != null &&
+                isValidCoordinate(fallbackLatitude, fallbackLongitude)
+            ) {
+                learnedRoadControlDao.upsert(
+                    LearnedRoadControlEntity(
+                        id = id,
+                        controlType = fallbackControlType ?: LearnedRoadControlEntity.TYPE_STOP_SIGN,
+                        latitude = fallbackLatitude,
+                        longitude = fallbackLongitude,
+                        roadName = fallbackRoadName?.takeIf { it.isNotBlank() },
+                        stopCount = 1,
+                        passThroughCount = 0,
+                        avgStopDurationMs = 0L,
+                        distinctTripIdsCsv = "user_locked",
+                        status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+                        createdAtMs = updatedAtMs,
+                        lastSeenAtMs = updatedAtMs,
+                        userLocked = true,
+                        userDeleted = false
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun switchRoadControlTypeAndLock(
+        id: String,
+        targetControlType: String,
+        fallbackLatitude: Double? = null,
+        fallbackLongitude: Double? = null,
+        fallbackRoadName: String? = null,
+        updatedAtMs: Long = clock()
+    ) {
+        if (id.isBlank()) return
+        withContext(Dispatchers.IO) {
+            val updated = learnedRoadControlDao.switchTypeAndLock(id, targetControlType, updatedAtMs)
+            if (updated == 0 &&
+                fallbackLatitude != null &&
+                fallbackLongitude != null &&
+                isValidCoordinate(fallbackLatitude, fallbackLongitude)
+            ) {
+                learnedRoadControlDao.upsert(
+                    LearnedRoadControlEntity(
+                        id = id,
+                        controlType = targetControlType,
+                        latitude = fallbackLatitude,
+                        longitude = fallbackLongitude,
+                        roadName = fallbackRoadName?.takeIf { it.isNotBlank() },
+                        stopCount = 1,
+                        passThroughCount = 0,
+                        avgStopDurationMs = 0L,
+                        distinctTripIdsCsv = "user_locked",
+                        status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+                        createdAtMs = updatedAtMs,
+                        lastSeenAtMs = updatedAtMs,
+                        userLocked = true,
+                        userDeleted = false
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun tombstoneRoadControl(
+        id: String,
+        fallbackControlType: String? = null,
+        fallbackLatitude: Double? = null,
+        fallbackLongitude: Double? = null,
+        fallbackRoadName: String? = null,
+        updatedAtMs: Long = clock()
+    ) {
+        if (id.isBlank()) return
+        withContext(Dispatchers.IO) {
+            val updated = learnedRoadControlDao.markUserDeleted(id, updatedAtMs)
+            if (updated == 0 &&
+                fallbackLatitude != null &&
+                fallbackLongitude != null &&
+                isValidCoordinate(fallbackLatitude, fallbackLongitude)
+            ) {
+                learnedRoadControlDao.upsert(
+                    LearnedRoadControlEntity(
+                        id = id,
+                        controlType = fallbackControlType ?: LearnedRoadControlEntity.TYPE_STOP_SIGN,
+                        latitude = fallbackLatitude,
+                        longitude = fallbackLongitude,
+                        roadName = fallbackRoadName?.takeIf { it.isNotBlank() },
+                        stopCount = 0,
+                        passThroughCount = 0,
+                        avgStopDurationMs = 0L,
+                        distinctTripIdsCsv = "",
+                        status = LearnedRoadControlEntity.STATUS_DISMISSED,
+                        createdAtMs = updatedAtMs,
+                        lastSeenAtMs = updatedAtMs,
+                        userLocked = true,
+                        userDeleted = true
+                    )
+                )
+            }
         }
     }
 

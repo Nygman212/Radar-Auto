@@ -179,10 +179,13 @@ fun DiagnosticsScreen(
     val apiKeyVaultState by viewModel.apiKeyVaultState.collectAsStateWithLifecycle()
     val trafficCameraDbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
     val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
+    val osmSyncLogStats by viewModel.osmCameraSyncLogStats.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
     var bleExportStatusMessage by remember { mutableStateOf<String?>(null) }
+    var osmSyncLogFeedback by remember { mutableStateOf<String?>(null) }
+    var osmSyncLogFeedbackIsError by remember { mutableStateOf(false) }
     var manualRefreshTick by remember { mutableIntStateOf(0) }
 
     // One-shot refresh on screen entry (zero background polling loops)
@@ -219,7 +222,8 @@ fun DiagnosticsScreen(
         aiCopilotModelId,
         aiTaggingModelId,
         apiKeyVaultState,
-        trafficCameraDbStatus
+        trafficCameraDbStatus,
+        osmSyncLogStats
     ) {
         buildDiagnosticsSystemSnapshot(
             context = context,
@@ -402,7 +406,38 @@ fun DiagnosticsScreen(
         onSaveOverpassEndpointUrl = { viewModel.setOverpassEndpointUrl(it) },
         onResetOverpassEndpointUrl = { viewModel.resetOverpassEndpointUrl() },
         onSaveOverpassApiKey = { viewModel.setOverpassApiKey(it) },
-        onClearOverpassApiKey = { viewModel.clearOverpassApiKey() }
+        onClearOverpassApiKey = { viewModel.clearOverpassApiKey() },
+        osmSyncLogStats = osmSyncLogStats,
+        osmSyncLogFeedback = osmSyncLogFeedback,
+        osmSyncLogFeedbackIsError = osmSyncLogFeedbackIsError,
+        onExportOsmSyncLog = {
+            viewModel.shareOsmCameraSyncLog(context) { result ->
+                result.fold(
+                    onSuccess = { msg ->
+                        osmSyncLogFeedbackIsError = false
+                        osmSyncLogFeedback = msg
+                    },
+                    onFailure = { err ->
+                        osmSyncLogFeedbackIsError = true
+                        osmSyncLogFeedback = "Sync log export failed: ${err.localizedMessage ?: "unknown error"}"
+                    }
+                )
+            }
+        },
+        onDeleteOsmSyncLog = {
+            viewModel.clearOsmCameraSyncLog { result ->
+                result.fold(
+                    onSuccess = { msg ->
+                        osmSyncLogFeedbackIsError = false
+                        osmSyncLogFeedback = msg
+                    },
+                    onFailure = { err ->
+                        osmSyncLogFeedbackIsError = true
+                        osmSyncLogFeedback = "Delete log failed: ${err.localizedMessage ?: "unknown error"}"
+                    }
+                )
+            }
+        }
     )
 }
 
@@ -495,7 +530,12 @@ fun DiagnosticsContent(
     onSaveOverpassEndpointUrl: (String) -> Result<String> = { Result.success(it.trim()) },
     onResetOverpassEndpointUrl: () -> Unit = {},
     onSaveOverpassApiKey: (String) -> Boolean = { false },
-    onClearOverpassApiKey: () -> Boolean = { false }
+    onClearOverpassApiKey: () -> Boolean = { false },
+    osmSyncLogStats: com.example.service.OsmCameraSyncLogStats = com.example.service.OsmCameraSyncLogger.stats.value,
+    osmSyncLogFeedback: String? = null,
+    osmSyncLogFeedbackIsError: Boolean = false,
+    onExportOsmSyncLog: () -> Unit = {},
+    onDeleteOsmSyncLog: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -910,7 +950,12 @@ fun DiagnosticsContent(
                 onSaveOverpassEndpointUrl = onSaveOverpassEndpointUrl,
                 onResetOverpassEndpointUrl = onResetOverpassEndpointUrl,
                 onSaveOverpassApiKey = onSaveOverpassApiKey,
-                onClearOverpassApiKey = onClearOverpassApiKey
+                onClearOverpassApiKey = onClearOverpassApiKey,
+                osmSyncLogStats = osmSyncLogStats,
+                osmSyncLogFeedback = osmSyncLogFeedback,
+                osmSyncLogFeedbackIsError = osmSyncLogFeedbackIsError,
+                onExportSyncLog = onExportOsmSyncLog,
+                onDeleteSyncLog = onDeleteOsmSyncLog
             )
         }
 

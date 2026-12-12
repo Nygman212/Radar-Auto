@@ -45,7 +45,9 @@ data class OverpassMirrorAttempt(
     val url: String,
     val succeeded: Boolean,
     val httpStatusCode: Int? = null,
-    val failureReason: String? = null
+    val failureReason: String? = null,
+    val latencyMs: Long = 0L,
+    val overpassRemark: String? = null
 )
 
 /**
@@ -290,17 +292,62 @@ object OverpassCameraClient {
         readTimeoutSec = OVERPASS_READ_TIMEOUT_SEC
     )
 
+    private val SCHEME_PREFIX_REGEX = Regex("""^(https?)://""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Normalizes a custom Overpass URL:
+     * - Trims surrounding whitespace.
+     * - Lowercases `http://` or `https://` schemes (fixing mobile auto-capitalized `Https://`).
+     * - Auto-appends `/api/interpreter` on bare host URLs (empty or `/` path).
+     * - Appends `/interpreter` when the path ends with `/api`.
+     * - Never duplicates `/interpreter` when already present (and collapses duplicate trailing segments).
+     */
     fun normalizeCustomEndpointUrl(rawUrl: String?): String? {
         val trimmed = rawUrl?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
-        val parsed = trimmed.toHttpUrlOrNull() ?: return null
+        val schemeLowered = SCHEME_PREFIX_REGEX.replace(trimmed) { match ->
+            "${match.groupValues[1].lowercase(Locale.US)}://"
+        }
+        val parsed = schemeLowered.toHttpUrlOrNull() ?: return null
         if (!parsed.scheme.equals("https", ignoreCase = true) &&
             !parsed.scheme.equals("http", ignoreCase = true)
         ) {
             return null
         }
         if (parsed.host.isBlank()) return null
-        return parsed.toString()
+
+        val nonEmptySegments = parsed.pathSegments
+            .filter { it.isNotEmpty() }
+            .toMutableList()
+
+        // Collapse any accidental duplicate trailing `/interpreter/interpreter` segments.
+        while (nonEmptySegments.size >= 2 &&
+            nonEmptySegments.last().equals("interpreter", ignoreCase = true) &&
+            nonEmptySegments[nonEmptySegments.lastIndex - 1].equals("interpreter", ignoreCase = true)
+        ) {
+            nonEmptySegments.removeAt(nonEmptySegments.lastIndex)
+        }
+
+        val normalizedSegments = when {
+            nonEmptySegments.isEmpty() -> listOf("api", "interpreter")
+            nonEmptySegments.last().equals("interpreter", ignoreCase = true) -> {
+                nonEmptySegments[nonEmptySegments.lastIndex] = "interpreter"
+                nonEmptySegments
+            }
+            nonEmptySegments.last().equals("api", ignoreCase = true) -> {
+                nonEmptySegments.add("interpreter")
+                nonEmptySegments
+            }
+            else -> nonEmptySegments
+        }
+
+        val builder = parsed.newBuilder()
+            .scheme(parsed.scheme.lowercase(Locale.US))
+            .encodedPath("/")
+        for (segment in normalizedSegments) {
+            builder.addPathSegment(segment)
+        }
+        return builder.build().toString()
     }
 
     fun isValidCustomEndpointInput(rawUrl: String?): Boolean {
@@ -309,9 +356,9 @@ object OverpassCameraClient {
     }
 
     fun extractEndpointHost(rawUrl: String?): String? {
-        val trimmed = rawUrl?.trim().orEmpty()
-        if (trimmed.isEmpty()) return null
-        return trimmed.toHttpUrlOrNull()?.host?.takeIf { it.isNotBlank() }
+        val normalized = normalizeCustomEndpointUrl(rawUrl) ?: rawUrl?.trim().orEmpty()
+        if (normalized.isEmpty()) return null
+        return normalized.toHttpUrlOrNull()?.host?.takeIf { it.isNotBlank() }
     }
 
     fun resolveEffectiveMirrors(
@@ -354,6 +401,7 @@ object OverpassCameraClient {
     }
 
     private class OverpassHttpException(val statusCode: Int, message: String) : IllegalStateException(message)
+    private class OverpassRemarkException(val remark: String) : IllegalStateException("Overpass remark error: $remark")
 
     fun buildOverpassQuery(
         lat: Double,
@@ -391,6 +439,7 @@ object OverpassCameraClient {
         client: OkHttpClient = defaultHttpClient,
         apiKey: String? = null,
         isCustomEndpoint: Boolean = false,
+        logContext: Context? = null,
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): OverpassFetchOutcome = withContext(Dispatchers.IO) {
         if (mirrors.isEmpty()) {
@@ -411,8 +460,18 @@ object OverpassCameraClient {
         for ((index, mirrorUrl) in mirrors.withIndex()) {
             val label = if (isCustomEndpoint) CUSTOM_LABEL else friendlyLabelForMirror(mirrorUrl, index)
             val isFallback = !isCustomEndpoint && index > 0
+            if (isFallback && logContext != null && attempts.isNotEmpty()) {
+                val previous = attempts.last()
+                OsmCameraSyncLogger.logFailover(
+                    context = logContext,
+                    fromLabel = previous.label,
+                    toLabel = label,
+                    reason = previous.failureReason ?: previous.httpStatusCode?.let { "HTTP $it" } ?: "Failed"
+                )
+            }
             onMirrorAttempt?.invoke(label, isFallback)
 
+            val startedNanos = System.nanoTime()
             val attempt = runCatching {
                 val formBody = FormBody.Builder()
                     .add("data", query)
@@ -439,24 +498,40 @@ object OverpassCameraClient {
                     }
                     val body = resp.body?.string().orEmpty()
                     val parsed = parseValidatedOverpassPayload(body, nowMs)
-                    parsed.filter { cam ->
+                    val filtered = parsed.filter { cam ->
                         AheadFilter.haversineMeters(centerPt, LatLngPoint(cam.lat, cam.lng)) <= maxDistanceMeters
                     }
+                    code to filtered
                 }
             }
+            val latencyMs = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(0L)
             if (attempt.isSuccess) {
+                val (httpCode, cameras) = attempt.getOrThrow()
                 val hadPriorFailure = attempts.any { !it.succeeded }
                 attempts.add(
                     OverpassMirrorAttempt(
                         label = label,
                         url = mirrorUrl,
                         succeeded = true,
-                        httpStatusCode = 200
+                        httpStatusCode = httpCode,
+                        latencyMs = latencyMs
                     )
                 )
+                if (logContext != null) {
+                    OsmCameraSyncLogger.logServerAttempt(
+                        context = logContext,
+                        label = label,
+                        url = mirrorUrl,
+                        latencyMs = latencyMs,
+                        httpStatusCode = httpCode,
+                        failureReason = null,
+                        overpassRemark = null,
+                        succeeded = true
+                    )
+                }
                 return@withContext OverpassFetchOutcome(
                     success = true,
-                    cameras = attempt.getOrThrow(),
+                    cameras = cameras,
                     mirrorUsed = mirrorUrl,
                     mirrorLabel = label,
                     usedFallback = !isCustomEndpoint && (hadPriorFailure || isFallback),
@@ -466,9 +541,11 @@ object OverpassCameraClient {
 
             val err = attempt.exceptionOrNull()
             val httpCode = (err as? OverpassHttpException)?.statusCode
+            val remark = (err as? OverpassRemarkException)?.remark
             val safeErrMsg = ApiKeyVault.redactSecrets(err?.localizedMessage.orEmpty())
             val reason = when {
                 httpCode != null -> "HTTP $httpCode"
+                remark != null -> "Overpass Remark"
                 err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException -> "Timeout"
                 err is java.net.UnknownHostException -> "DNS Error"
                 err is java.net.ConnectException -> "Connect Failed"
@@ -483,12 +560,26 @@ object OverpassCameraClient {
                     url = mirrorUrl,
                     succeeded = false,
                     httpStatusCode = httpCode,
-                    failureReason = reason
+                    failureReason = reason,
+                    latencyMs = latencyMs,
+                    overpassRemark = remark
                 )
             )
+            if (logContext != null) {
+                OsmCameraSyncLogger.logServerAttempt(
+                    context = logContext,
+                    label = label,
+                    url = mirrorUrl,
+                    latencyMs = latencyMs,
+                    httpStatusCode = httpCode,
+                    failureReason = reason,
+                    overpassRemark = remark,
+                    succeeded = false
+                )
+            }
             Log.w(
                 TAG,
-                "Overpass $label mirror failed (${extractEndpointHost(mirrorUrl) ?: "unknown"}): $reason"
+                "Overpass $label mirror failed (${extractEndpointHost(mirrorUrl) ?: "unknown"}, ${latencyMs}ms): $reason"
             )
         }
 
@@ -545,7 +636,7 @@ object OverpassCameraClient {
                     remark.contains("out of memory")
                 )
         ) {
-            error("Overpass remark error: ${root.optString("remark")}")
+            throw OverpassRemarkException(root.optString("remark").trim())
         }
         return parseOverpassJson(rawJson, nowMs)
     }
@@ -882,10 +973,12 @@ class TrafficCameraRepository(
     },
     private val apiKeyProvider: () -> String? = {
         ApiKeyVault.effectiveOverpassApiKey()
-    }
+    },
+    private val appContext: Context? = null
 ) {
     constructor(context: Context) : this(
-        dao = RadarAlertDatabase.getInstance(context).trafficCameraDao()
+        dao = RadarAlertDatabase.getInstance(context).trafficCameraDao(),
+        appContext = context.applicationContext
     )
 
     companion object {
@@ -1003,6 +1096,32 @@ class TrafficCameraRepository(
             }
             return accepted
         }
+
+        /**
+         * Merges cached OSM/SABRE cameras with any live WzSabre [RoadAlert] camera reports
+         * using the standard 35 m deduplication pass so corroboration and co-location checks
+         * always reflect both cached and live cameras.
+         */
+        fun mergedCachedAndLiveCameras(
+            cachedCameras: List<TrafficCamera>,
+            liveSabreAlerts: List<RoadAlert> = emptyList(),
+            nowMs: Long = System.currentTimeMillis()
+        ): List<TrafficCamera> {
+            val liveCameras = liveSabreAlerts.mapNotNull { classifySabreCamera(it, nowMs) }
+            if (liveCameras.isEmpty()) return cachedCameras
+            if (cachedCameras.isEmpty()) {
+                return deduplicateCameras(
+                    overpassCameras = emptyList(),
+                    sabreCameras = liveCameras,
+                    radiusMeters = DEDUP_RADIUS_METERS
+                )
+            }
+            return deduplicateCameras(
+                overpassCameras = cachedCameras,
+                sabreCameras = liveCameras,
+                radiusMeters = DEDUP_RADIUS_METERS
+            )
+        }
     }
 
     @Volatile
@@ -1036,7 +1155,7 @@ class TrafficCameraRepository(
 
     /**
      * Manual on-demand regional Overpass camera refresh. Works on both Wi-Fi and cellular,
-     * queries all three OSM camera schemas within [radiusMiles] (`25`, `50`, or `100`),
+     * queries all three OSM camera schemas within [radiusMiles] (`10`, `15`, or `25`),
      * atomically updates the cached OSM cameras on success (preserving live SABRE cameras),
      * and NEVER overwrites or clears the existing cache if Overpass fails, times out, or is
      * rate-limited.
@@ -1045,6 +1164,9 @@ class TrafficCameraRepository(
         location: Location,
         radiusMiles: Int = RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI,
         nowMs: Long = System.currentTimeMillis(),
+        centerSourceLabel: String = "GPS",
+        isWeeklyAutoRefresh: Boolean = false,
+        logContext: Context? = appContext,
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult = withContext(Dispatchers.IO) {
         val safeRadiusMi = RadarHudSettings.normalizeCameraDownloadRadiusMi(radiusMiles)
@@ -1053,6 +1175,17 @@ class TrafficCameraRepository(
             customEndpointUrl = customUrl,
             defaultMirrors = mirrors
         )
+        val activeLogContext = logContext ?: appContext
+        if (activeLogContext != null) {
+            OsmCameraSyncLogger.logSyncStart(
+                context = activeLogContext,
+                isWeeklyAutoRefresh = isWeeklyAutoRefresh,
+                radiusMiles = safeRadiusMi,
+                centerSourceLabel = centerSourceLabel,
+                isCustomEndpoint = customUrl != null,
+                nowMs = nowMs
+            )
+        }
         val outcome = OverpassCameraClient.fetchRegionalCamerasDetailed(
             lat = location.latitude,
             lng = location.longitude,
@@ -1062,6 +1195,7 @@ class TrafficCameraRepository(
             client = httpClient,
             apiKey = apiKeyProvider(),
             isCustomEndpoint = customUrl != null,
+            logContext = activeLogContext,
             onMirrorAttempt = onMirrorAttempt
         )
         if (outcome.success) {
@@ -1075,6 +1209,21 @@ class TrafficCameraRepository(
             val counts = TrafficCameraDbStatus.countsFromCameras(merged).copy(
                 lastFailureSummary = null
             )
+            val resolvedLabel = outcome.mirrorLabel
+                ?: OverpassCameraClient.friendlyLabelForMirror(
+                    mirrorUrl = outcome.mirrorUsed.orEmpty(),
+                    index = if (outcome.usedFallback) 1 else 0
+                )
+            if (activeLogContext != null) {
+                OsmCameraSyncLogger.logSyncSuccess(
+                    context = activeLogContext,
+                    speedCount = counts.speedCameraCount,
+                    redLightCount = counts.redLightCameraCount,
+                    combinedCount = counts.combinedCameraCount,
+                    totalCount = counts.totalCameraCount,
+                    mirrorLabel = resolvedLabel
+                )
+            }
             runCatching {
                 RadarAppState.updateTrafficCameraDbStatus(
                     RadarAppState.trafficCameraDbStatus.value.copy(lastFailureSummary = null)
@@ -1105,6 +1254,13 @@ class TrafficCameraRepository(
             val counts = TrafficCameraDbStatus.countsFromCameras(existing).copy(
                 lastFailureSummary = failureSummary
             )
+            if (activeLogContext != null) {
+                OsmCameraSyncLogger.logSyncFailure(
+                    context = activeLogContext,
+                    cachedCount = counts.totalCameraCount,
+                    failureSummary = failureSummary
+                )
+            }
             runCatching {
                 RadarAppState.updateTrafficCameraDbStatus(
                     RadarAppState.trafficCameraDbStatus.value.copy(lastFailureSummary = failureSummary)
@@ -1141,6 +1297,7 @@ class TrafficCameraRepository(
         lastUpdatedMs: Long,
         cachedCameraCount: Int,
         nowMs: Long = System.currentTimeMillis(),
+        centerSourceLabel: String = "GPS",
         onMirrorAttempt: ((label: String, isFallback: Boolean) -> Unit)? = null
     ): RegionalCameraRefreshResult? = withContext(Dispatchers.IO) {
         val isUnmeteredWifi = isUnmeteredWifiProvider(context)
@@ -1161,6 +1318,9 @@ class TrafficCameraRepository(
             location = location,
             radiusMiles = radiusMiles,
             nowMs = nowMs,
+            centerSourceLabel = centerSourceLabel,
+            isWeeklyAutoRefresh = true,
+            logContext = appContext ?: context.applicationContext,
             onMirrorAttempt = onMirrorAttempt
         )
     }

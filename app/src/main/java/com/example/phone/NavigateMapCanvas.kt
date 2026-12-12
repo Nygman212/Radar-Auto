@@ -912,10 +912,11 @@ internal fun RouteOverviewMapCanvas(
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = routePoints,
-                    baseAlpha = 0.88f
+                    baseAlpha = 0.92f
                 )
                 if (fadeAlpha <= 0.01f) return@forEach
-                val isLearned = rc.source == com.example.state.RoadControlSource.LEARNED
+                val isLearned = rc.source == com.example.state.RoadControlSource.LEARNED ||
+                    rc.source == com.example.state.RoadControlSource.USER_LOCKED
                 val m = Marker(mapView).apply {
                     position = GeoPoint(rc.latitude, rc.longitude)
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)

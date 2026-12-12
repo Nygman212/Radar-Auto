@@ -1356,6 +1356,7 @@ class CarMapOverlayRenderer {
                 val rc = controls[i]
                 sig = 31 * sig + rc.id.hashCode()
                 sig = 31 * sig + rc.controlType.ordinal
+                sig = 31 * sig + rc.source.ordinal
                 sig = 31 * sig + (rc.latitude * 10_000).roundToInt()
                 sig = 31 * sig + (rc.longitude * 10_000).roundToInt()
             }
@@ -1394,7 +1395,7 @@ class CarMapOverlayRenderer {
                     carPoint = carPoint,
                     carHeadingDeg = carHeadingDeg,
                     routePoints = activeRoutePoints,
-                    baseAlpha = 0.88f
+                    baseAlpha = 0.92f
                 )
                 if (fadeAlpha <= 0.01f) continue
                 val existing = roadControlMarkerPool[rc.id]
@@ -1405,6 +1406,8 @@ class CarMapOverlayRenderer {
                     created.subDescription = ROAD_CONTROL_MARKER_TAG
                     roadControlMarkerPool[rc.id] = created
                 }
+                marker.isFlat = false
+                marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
                 val pos = marker.position
                 if (pos == null) {
                     marker.position = GeoPoint(rc.latitude, rc.longitude)
@@ -1412,7 +1415,7 @@ class CarMapOverlayRenderer {
                     pos.setCoords(rc.latitude, rc.longitude)
                 }
                 marker.alpha = fadeAlpha
-                val isLearned = rc.source == RoadControlSource.LEARNED
+                val isLearned = rc.source == RoadControlSource.LEARNED || rc.source == RoadControlSource.USER_LOCKED
                 val styleTag = "${rc.controlType.name}_${isLearned}_${(normalizedScale * 100f).roundToInt()}"
                 if (existing == null || marker.relatedObject != styleTag) {
                     if (ctx != null) {

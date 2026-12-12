@@ -482,6 +482,9 @@ object RadarAppState {
     private val _learnedRoadControls = MutableStateFlow<List<LearnedRoadControl>>(emptyList())
     val learnedRoadControls: StateFlow<List<LearnedRoadControl>> = _learnedRoadControls.asStateFlow()
 
+    private val _cachedOsmRoadControls = MutableStateFlow<List<CachedOsmRoadControl>>(emptyList())
+    val cachedOsmRoadControls: StateFlow<List<CachedOsmRoadControl>> = _cachedOsmRoadControls.asStateFlow()
+
     private val _upcomingRoadControls = MutableStateFlow<List<UpcomingRoadControl>>(emptyList())
     val upcomingRoadControls: StateFlow<List<UpcomingRoadControl>> = _upcomingRoadControls.asStateFlow()
 
@@ -3654,6 +3657,11 @@ object RadarAppState {
         _learnedRoadControls.value = controls
     }
 
+    fun updateCachedOsmRoadControls(controls: List<CachedOsmRoadControl>) {
+        if (_cachedOsmRoadControls.value == controls) return
+        _cachedOsmRoadControls.value = controls
+    }
+
     fun updateUpcomingRoadControls(controls: List<UpcomingRoadControl>) {
         if (_upcomingRoadControls.value == controls) return
         _upcomingRoadControls.value = controls
@@ -3678,7 +3686,8 @@ object RadarAppState {
             lastRefreshMessage = current.lastRefreshMessage,
             lastRefreshWasError = current.lastRefreshWasError,
             lastMirrorLabel = status.lastMirrorLabel
-                ?: if (status.lastUpdatedMs > 0L) current.lastMirrorLabel else null
+                ?: if (status.lastUpdatedMs > 0L) current.lastMirrorLabel else null,
+            lastFailureSummary = status.lastFailureSummary ?: current.lastFailureSummary
         )
         if (current == merged) return
         _trafficCameraDbStatus.value = merged
@@ -3689,7 +3698,9 @@ object RadarAppState {
         message: String? = null,
         isError: Boolean = false,
         mirrorLabel: String? = null,
-        clearMirrorLabel: Boolean = false
+        clearMirrorLabel: Boolean = false,
+        failureSummary: String? = null,
+        clearFailureSummary: Boolean = false
     ) {
         _trafficCameraDbStatus.update { current ->
             current.copy(
@@ -3700,6 +3711,11 @@ object RadarAppState {
                     clearMirrorLabel -> null
                     !mirrorLabel.isNullOrBlank() -> mirrorLabel
                     else -> current.lastMirrorLabel
+                },
+                lastFailureSummary = when {
+                    clearFailureSummary || isRefreshing || !isError -> null
+                    !failureSummary.isNullOrBlank() -> failureSummary
+                    else -> current.lastFailureSummary
                 }
             )
         }
@@ -3710,8 +3726,22 @@ object RadarAppState {
         _hasCompletedFirstInstallSetup.value = completed
     }
 
-    fun requestConfirmRoadControl(controlId: String) {
-        dispatch(RadarCommand.ConfirmRoadControl(controlId))
+    fun requestConfirmRoadControl(
+        controlId: String,
+        controlType: RoadControlType? = null,
+        latitude: Double? = null,
+        longitude: Double? = null,
+        roadName: String? = null
+    ) {
+        dispatch(
+            RadarCommand.ConfirmRoadControl(
+                id = controlId,
+                controlType = controlType,
+                latitude = latitude,
+                longitude = longitude,
+                roadName = roadName
+            )
+        )
     }
 
     fun requestDismissRoadControl(controlId: String) {
@@ -3722,12 +3752,64 @@ object RadarAppState {
         dispatch(RadarCommand.ToggleRoadControlType(controlId))
     }
 
+    fun requestSwitchRoadControlType(
+        controlId: String,
+        targetType: RoadControlType,
+        latitude: Double? = null,
+        longitude: Double? = null,
+        roadName: String? = null
+    ) {
+        dispatch(
+            RadarCommand.SwitchRoadControlType(
+                id = controlId,
+                targetType = targetType,
+                latitude = latitude,
+                longitude = longitude,
+                roadName = roadName
+            )
+        )
+    }
+
+    fun requestTombstoneRoadControl(
+        controlId: String,
+        controlType: RoadControlType? = null,
+        latitude: Double? = null,
+        longitude: Double? = null,
+        roadName: String? = null
+    ) {
+        dispatch(
+            RadarCommand.TombstoneRoadControl(
+                id = controlId,
+                controlType = controlType,
+                latitude = latitude,
+                longitude = longitude,
+                roadName = roadName
+            )
+        )
+    }
+
     fun requestDeleteRoadControl(controlId: String) {
         dispatch(RadarCommand.DeleteRoadControl(controlId))
     }
 
     fun requestClearLearnedRoadControls() {
         dispatch(RadarCommand.ClearLearnedRoadControls)
+    }
+
+    fun requestSetTrafficLightRlcMrcdLockout(
+        pin: HeatmapRoadControlPin,
+        camera: TrafficCamera,
+        enabled: Boolean,
+        approachHeadingDeg: Double? = pin.headingDeg
+    ) {
+        dispatch(
+            RadarCommand.SetTrafficLightRlcMrcdLockout(
+                pin = pin,
+                camera = camera,
+                enabled = enabled,
+                approachHeadingDeg = approachHeadingDeg
+            )
+        )
     }
 
     fun requestRefreshRegionalCamerasNow() {

@@ -572,7 +572,9 @@ data class LearnedRoadControlEntity(
     val distinctTripIdsCsv: String = "",
     val status: String = STATUS_CANDIDATE, // "CANDIDATE" | "CONFIRMED" | "DISMISSED"
     val createdAtMs: Long = System.currentTimeMillis(),
-    val lastSeenAtMs: Long = System.currentTimeMillis()
+    val lastSeenAtMs: Long = System.currentTimeMillis(),
+    val userLocked: Boolean = false,
+    val userDeleted: Boolean = false
 ) {
     fun distinctTripIds(): Set<String> =
         distinctTripIdsCsv.split(',')

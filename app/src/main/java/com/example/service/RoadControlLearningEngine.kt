@@ -6,6 +6,7 @@ import android.util.Log
 import com.example.db.AlertDatabaseRepository
 import com.example.db.LearnedRoadControlEntity
 import com.example.sabre.AheadFilter
+import com.example.state.CachedOsmRoadControl
 import com.example.state.FavoriteDestination
 import com.example.state.GpsLossZone
 import com.example.state.LatLngPoint
@@ -15,6 +16,8 @@ import com.example.state.RadarHudSettings
 import com.example.state.RoadControlSource
 import com.example.state.RoadControlStatus
 import com.example.state.RoadControlType
+import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import com.example.state.UpcomingRoadControl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -164,7 +167,9 @@ class RoadControlLearningEngine(
         const val QUEUE_DRIFT_MAX_METERS: Double = 160.0
 
         const val LOOKAHEAD_METERS: Double = 804.672 // 0.5 miles
+        const val RLC_CORROBORATION_RADIUS_METERS: Double = 75.0
         const val DISMISSED_OSM_SUPPRESSION_METERS: Double = 25.0
+        const val TOMBSTONE_SUPPRESSION_RADIUS_METERS: Double = 25.0
         const val CRUISE_CONE_HALF_ANGLE_DEG: Double = 40.0
         const val MAX_UPCOMING_CONTROLS: Int = 12
 
@@ -269,8 +274,52 @@ class RoadControlLearningEngine(
             distinctTripCount = entity.distinctTripCount().coerceAtLeast(1),
             status = RoadControlStatus.fromStorageName(entity.status),
             createdAtMs = entity.createdAtMs,
-            lastSeenAtMs = entity.lastSeenAtMs
+            lastSeenAtMs = entity.lastSeenAtMs,
+            userLocked = entity.userLocked,
+            userDeleted = entity.userDeleted
         )
+
+        fun currentMergedTrafficCameras(
+            nowMs: Long = System.currentTimeMillis()
+        ): List<TrafficCamera> {
+            return TrafficCameraRepository.mergedCachedAndLiveCameras(
+                cachedCameras = RadarAppState.trafficCameras.value,
+                liveSabreAlerts = RadarAppState.rawSabreAlerts.value,
+                nowMs = nowMs
+            )
+        }
+
+        /**
+         * Finds the nearest `RED_LIGHT_CAMERA` or `COMBINED` camera within [maxRadiusMeters]
+         * (default `75 m` to account for upstream red-light queues) to corroborate a road control
+         * as a [RoadControlType.TRAFFIC_LIGHT].
+         */
+        fun findCorroboratingRlcCamera(
+            lat: Double,
+            lng: Double,
+            cameras: List<TrafficCamera> = currentMergedTrafficCameras(),
+            maxRadiusMeters: Double = RLC_CORROBORATION_RADIUS_METERS
+        ): TrafficCamera? {
+            if (cameras.isEmpty() || !lat.isFinite() || !lng.isFinite()) return null
+            val targetPt = LatLngPoint(lat, lng)
+            val safeRadius = (if (maxRadiusMeters.isFinite()) maxRadiusMeters else RLC_CORROBORATION_RADIUS_METERS)
+                .coerceIn(10.0, 250.0)
+            var bestCamera: TrafficCamera? = null
+            var bestDist = Double.POSITIVE_INFINITY
+            for (i in cameras.indices) {
+                val cam = cameras[i]
+                if (cam.type != TrafficCameraType.RED_LIGHT_CAMERA && cam.type != TrafficCameraType.COMBINED) {
+                    continue
+                }
+                if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+                val dist = AheadFilter.haversineMeters(targetPt, LatLngPoint(cam.lat, cam.lng))
+                if (dist.isFinite() && dist <= safeRadius && dist < bestDist) {
+                    bestDist = dist
+                    bestCamera = cam
+                }
+            }
+            return bestCamera
+        }
 
         private fun angularDifferenceDeg(a: Double, b: Double): Double {
             val diff = abs((a - b + 540.0) % 360.0 - 180.0)
@@ -359,7 +408,8 @@ class RoadControlLearningEngine(
         gpsLossZones: List<GpsLossZone>,
         routePoints: List<LatLngPoint>,
         corridorWidthMeters: Double,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras(nowMs)
     ): List<UpcomingRoadControl> {
         val isSim = RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isRunning.value ||
@@ -375,7 +425,8 @@ class RoadControlLearningEngine(
                 speedLimitMph = speedLimitMph,
                 favorites = favorites,
                 gpsLossZones = gpsLossZones,
-                nowMs = nowMs
+                nowMs = nowMs,
+                trafficCameras = trafficCameras
             )
         } else {
             synchronized(lock) { activeStop = null }
@@ -388,7 +439,8 @@ class RoadControlLearningEngine(
         return evaluateUpcomingRoadControls(
             location = location,
             routePoints = routePoints,
-            corridorWidthMeters = corridorWidthMeters
+            corridorWidthMeters = corridorWidthMeters,
+            trafficCameras = trafficCameras
         )
     }
 
@@ -414,6 +466,17 @@ class RoadControlLearningEngine(
             .getOrNull()
         if (fetched != null) {
             cachedOsmNodes = fetched
+            RadarAppState.updateCachedOsmRoadControls(
+                fetched.map { node ->
+                    CachedOsmRoadControl(
+                        id = node.id,
+                        controlType = node.controlType,
+                        latitude = node.latitude,
+                        longitude = node.longitude,
+                        roadName = node.roadName
+                    )
+                }
+            )
         }
     }
 
@@ -429,7 +492,8 @@ class RoadControlLearningEngine(
     fun evaluateUpcomingRoadControls(
         location: Location?,
         routePoints: List<LatLngPoint>,
-        corridorWidthMeters: Double
+        corridorWidthMeters: Double,
+        trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras()
     ): List<UpcomingRoadControl> {
         if (location == null || !location.latitude.isFinite() || !location.longitude.isFinite()) {
             return emptyList()
@@ -440,15 +504,20 @@ class RoadControlLearningEngine(
 
         val learnedEntities = cachedLearnedEntities
         val dismissedNodes = learnedEntities.filter {
-            it.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)
+            it.userDeleted || it.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)
         }
-        val confirmedNodes = learnedEntities.filter {
-            it.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true)
+        val confirmedNodes = learnedEntities.filter { entity ->
+            if (entity.userDeleted || entity.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)) {
+                false
+            } else {
+                entity.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true) ||
+                    (!entity.userLocked && findCorroboratingRlcCamera(entity.latitude, entity.longitude, trafficCameras) != null)
+            }
         }
 
         val candidates = ArrayList<UpcomingRoadControl>()
 
-        // 1. Add CONFIRMED locally learned controls first (highest precedence)
+        // 1. Add CONFIRMED locally learned (or user-locked / RLC-corroborated) controls first (highest precedence)
         for (entity in confirmedNodes) {
             val nodePt = LatLngPoint(entity.latitude, entity.longitude)
             val dist = AheadFilter.haversineMeters(carPt, nodePt)
@@ -456,22 +525,29 @@ class RoadControlLearningEngine(
             if (!isAheadInCorridorOrCone(carPt, carHeading, nodePt, routePoints, corridorWidthMeters)) {
                 continue
             }
+            val rlcCorroborated = !entity.userLocked &&
+                findCorroboratingRlcCamera(entity.latitude, entity.longitude, trafficCameras) != null
+            val effectiveType = if (rlcCorroborated) {
+                RoadControlType.TRAFFIC_LIGHT
+            } else {
+                RoadControlType.fromStorageName(entity.controlType)
+            }
             candidates.add(
                 UpcomingRoadControl(
                     id = entity.id,
-                    controlType = RoadControlType.fromStorageName(entity.controlType),
+                    controlType = effectiveType,
                     latitude = entity.latitude,
                     longitude = entity.longitude,
                     distanceMeters = dist.roundToInt(),
                     headingDeg = entity.headingDeg,
                     roadName = entity.roadName.orEmpty(),
-                    source = RoadControlSource.LEARNED,
+                    source = if (entity.userLocked) RoadControlSource.USER_LOCKED else RoadControlSource.LEARNED,
                     status = RoadControlStatus.CONFIRMED
                 )
             )
         }
 
-        // 2. Merge cached OSM nodes, suppressing any within 25m of a DISMISSED or CONFIRMED learned node
+        // 2. Merge cached OSM nodes, suppressing any within 25m of a tombstoned/DISMISSED or CONFIRMED node
         val osmSnapshot = cachedOsmNodes
         for (osm in osmSnapshot) {
             val osmPt = LatLngPoint(osm.latitude, osm.longitude)
@@ -479,22 +555,30 @@ class RoadControlLearningEngine(
             if (dist > LOOKAHEAD_METERS || dist < 8.0) continue
 
             val suppressedByDismissed = dismissedNodes.any { dismissed ->
-                AheadFilter.haversineMeters(osmPt, LatLngPoint(dismissed.latitude, dismissed.longitude)) <= DISMISSED_OSM_SUPPRESSION_METERS
+                AheadFilter.haversineMeters(osmPt, LatLngPoint(dismissed.latitude, dismissed.longitude)) <= TOMBSTONE_SUPPRESSION_RADIUS_METERS
             }
             if (suppressedByDismissed) continue
 
             val coveredByLearned = confirmedNodes.any { confirmed ->
-                AheadFilter.haversineMeters(osmPt, LatLngPoint(confirmed.latitude, confirmed.longitude)) <= DISMISSED_OSM_SUPPRESSION_METERS
+                AheadFilter.haversineMeters(osmPt, LatLngPoint(confirmed.latitude, confirmed.longitude)) <= TOMBSTONE_SUPPRESSION_RADIUS_METERS
             }
             if (coveredByLearned) continue
 
             if (!isAheadInCorridorOrCone(carPt, carHeading, osmPt, routePoints, corridorWidthMeters)) {
                 continue
             }
+            val effectiveOsmType = if (
+                osm.controlType != RoadControlType.TRAFFIC_LIGHT &&
+                findCorroboratingRlcCamera(osm.latitude, osm.longitude, trafficCameras) != null
+            ) {
+                RoadControlType.TRAFFIC_LIGHT
+            } else {
+                osm.controlType
+            }
             candidates.add(
                 UpcomingRoadControl(
                     id = osm.id,
-                    controlType = osm.controlType,
+                    controlType = effectiveOsmType,
                     latitude = osm.latitude,
                     longitude = osm.longitude,
                     distanceMeters = dist.roundToInt(),
@@ -553,7 +637,8 @@ class RoadControlLearningEngine(
         speedLimitMph: Int?,
         favorites: List<FavoriteDestination>,
         gpsLossZones: List<GpsLossZone>,
-        nowMs: Long
+        nowMs: Long,
+        trafficCameras: List<TrafficCamera>
     ) {
         // Quality guard: reject dead reckoning and degraded GPS fixes (accuracy > 20m)
         if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING ||
@@ -579,7 +664,7 @@ class RoadControlLearningEngine(
                 recentCrawlAnchors.forEach { it.reachedCruiseSince = true }
                 recentCrawlAnchors.removeAll { (nowMs - it.recordedAtMs) > 120_000L }
             }
-            checkGreenLightPassThrough(location, tripSessionId, nowMs)
+            checkGreenLightPassThrough(location, tripSessionId, nowMs, trafficCameras)
         }
 
         var completedStop: Pair<ActiveStopSession, Long>? = null
@@ -616,14 +701,16 @@ class RoadControlLearningEngine(
             durationMs = finished.second,
             favorites = favorites,
             gpsLossZones = gpsLossZones,
-            nowMs = nowMs
+            nowMs = nowMs,
+            trafficCameras = trafficCameras
         )
     }
 
     private suspend fun checkGreenLightPassThrough(
         location: Location,
         tripSessionId: String,
-        nowMs: Long
+        nowMs: Long,
+        trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras(nowMs)
     ) {
         if (tripSessionId.isBlank()) return
         val entities = cachedLearnedEntities
@@ -632,7 +719,7 @@ class RoadControlLearningEngine(
         val carHeading = if (location.hasBearing()) location.bearing.toDouble() else lastCruiseHeadingDeg
 
         for (entity in entities) {
-            if (entity.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)) continue
+            if (entity.userDeleted || entity.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)) continue
             if (passThroughCountedForTrip[entity.id] == tripSessionId) continue
 
             val dist = AheadFilter.haversineMeters(carPt, LatLngPoint(entity.latitude, entity.longitude))
@@ -646,15 +733,17 @@ class RoadControlLearningEngine(
             passThroughCountedForTrip[entity.id] = tripSessionId
             val trips = LinkedHashSet(entity.distinctTripIds()).apply { add(tripSessionId) }
             val nextPassCount = entity.passThroughCount + 1
-            // Passing smoothly at > 12 mph through an intersection where we previously stopped
-            // strongly reinforces a Traffic Light (green phase) rather than a mandatory Stop Sign.
-            val nextType = if (entity.stopCount >= 1) {
-                LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT
-            } else {
-                entity.controlType
+            val rlcCorroborated = !entity.userLocked &&
+                findCorroboratingRlcCamera(entity.latitude, entity.longitude, trafficCameras) != null
+            // Never revert a user-locked control type; otherwise passing smoothly at > 12 mph
+            // or matching an RLC within 75m reinforces a Traffic Light over a Stop Sign.
+            val nextType = when {
+                entity.userLocked -> entity.controlType
+                rlcCorroborated || entity.stopCount >= 1 -> LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT
+                else -> entity.controlType
             }
             val nextStatus = when {
-                entity.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true) ->
+                entity.userLocked || rlcCorroborated || entity.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true) ->
                     LearnedRoadControlEntity.STATUS_CONFIRMED
                 trips.size >= 3 -> LearnedRoadControlEntity.STATUS_CONFIRMED
                 else -> LearnedRoadControlEntity.STATUS_CANDIDATE
@@ -675,7 +764,8 @@ class RoadControlLearningEngine(
         durationMs: Long,
         favorites: List<FavoriteDestination>,
         gpsLossZones: List<GpsLossZone>,
-        nowMs: Long
+        nowMs: Long,
+        trafficCameras: List<TrafficCamera> = currentMergedTrafficCameras(nowMs)
     ) {
         if (durationMs < STOP_SIGN_MIN_MS || durationMs > TRAFFIC_LIGHT_MAX_MS) return
         val stopPt = LatLngPoint(session.avgLat, session.avgLng)
@@ -709,8 +799,13 @@ class RoadControlLearningEngine(
             return
         }
 
-        // Classify stop duration window
+        // 75 m RLC-to-Traffic-Light Corroboration (accounts for upstream red-light queues):
+        // Check cached OSM + live WzSabre cameras for RED_LIGHT_CAMERA or COMBINED within 75 m.
+        val corroboratedRlc = findCorroboratingRlcCamera(stopPt.lat, stopPt.lng, trafficCameras)
+
+        // Classify stop duration window (RLC corroboration immediately classifies as TRAFFIC_LIGHT)
         val classifiedType: RoadControlType = when {
+            corroboratedRlc != null -> RoadControlType.TRAFFIC_LIGHT
             durationMs in STOP_SIGN_MIN_MS..STOP_SIGN_MAX_MS && !signalizedParkway -> RoadControlType.STOP_SIGN
             durationMs in TRAFFIC_LIGHT_MIN_MS..TRAFFIC_LIGHT_MAX_MS -> RoadControlType.TRAFFIC_LIGHT
             else -> return // Gap between 7s..8s or brief stop on a signalized parkway
@@ -744,6 +839,15 @@ class RoadControlLearningEngine(
             TRAFFIC_LIGHT_CLUSTER_RADIUS_METERS
         }
 
+        // 0. Permanent Tombstone Guard (~25m): never recreate or update a spot the user deleted/dismissed
+        val nearTombstone = cachedLearnedEntities.any { entity ->
+            (entity.userDeleted || entity.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)) &&
+                AheadFilter.haversineMeters(stopPt, LatLngPoint(entity.latitude, entity.longitude)) <= TOMBSTONE_SUPPRESSION_RADIUS_METERS
+        }
+        if (nearTombstone) {
+            return
+        }
+
         // 1. Check existing Room-persisted learned road controls first
         val existingMatch = cachedLearnedEntities.minByOrNull { entity ->
             AheadFilter.haversineMeters(stopPt, LatLngPoint(entity.latitude, entity.longitude))
@@ -752,8 +856,8 @@ class RoadControlLearningEngine(
         }
 
         if (existingMatch != null) {
-            // Respect user dismissal permanently
-            if (existingMatch.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)) {
+            // Respect user deletion / dismissal permanently
+            if (existingMatch.userDeleted || existingMatch.status.equals(LearnedRoadControlEntity.STATUS_DISMISSED, ignoreCase = true)) {
                 return
             }
             val nextStopCount = existingMatch.stopCount + 1
@@ -761,29 +865,39 @@ class RoadControlLearningEngine(
             val trips = LinkedHashSet(existingMatch.distinctTripIds()).apply {
                 if (session.tripId.isNotBlank()) add(session.tripId)
             }
-            // Promote CANDIDATE -> CONFIRMED once >= 3 distinct trips
+            val rlcPromotesExisting = corroboratedRlc != null && !existingMatch.userLocked
+            // Promote CANDIDATE -> CONFIRMED once >= 3 distinct trips or immediately on 75m RLC corroboration; never demote userLocked
             val nextStatus = when {
-                existingMatch.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true) ->
+                existingMatch.userLocked || rlcPromotesExisting || existingMatch.status.equals(LearnedRoadControlEntity.STATUS_CONFIRMED, ignoreCase = true) ->
                     LearnedRoadControlEntity.STATUS_CONFIRMED
                 trips.size >= 3 -> LearnedRoadControlEntity.STATUS_CONFIRMED
                 else -> LearnedRoadControlEntity.STATUS_CANDIDATE
             }
-            // Re-evaluate type: traffic light if avg duration >= 8s or pass-throughs observed or signalized parkway
+            // Never revert a userLocked type; otherwise RLC corroboration / pass-throughs / duration promote to TRAFFIC_LIGHT
             val nextType = when {
-                existingMatch.passThroughCount > 0 || signalizedParkway || nextAvgDuration >= TRAFFIC_LIGHT_MIN_MS ->
+                existingMatch.userLocked -> existingMatch.controlType
+                rlcPromotesExisting || existingMatch.passThroughCount > 0 || signalizedParkway || nextAvgDuration >= TRAFFIC_LIGHT_MIN_MS ->
                     LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT
                 else -> existingMatch.controlType
             }
-            // Gently refine centroid toward intersection stop line
-            val blendedLat = ((existingMatch.latitude * existingMatch.stopCount) + stopPt.lat) / nextStopCount
-            val blendedLng = ((existingMatch.longitude * existingMatch.stopCount) + stopPt.lng) / nextStopCount
+            // Preserve user-locked anchor coordinates; gently refine centroid for auto-learned pins
+            val blendedLat = if (existingMatch.userLocked) {
+                existingMatch.latitude
+            } else {
+                ((existingMatch.latitude * existingMatch.stopCount) + stopPt.lat) / nextStopCount
+            }
+            val blendedLng = if (existingMatch.userLocked) {
+                existingMatch.longitude
+            } else {
+                ((existingMatch.longitude * existingMatch.stopCount) + stopPt.lng) / nextStopCount
+            }
 
             val updated = existingMatch.copy(
                 controlType = nextType,
                 latitude = blendedLat,
                 longitude = blendedLng,
                 headingDeg = existingMatch.headingDeg ?: session.entryHeadingDeg,
-                roadName = existingMatch.roadName?.takeIf { it.isNotBlank() } ?: session.roadName,
+                roadName = existingMatch.roadName?.takeIf { it.isNotBlank() } ?: session.roadName ?: corroboratedRlc?.roadName?.takeIf { it.isNotBlank() },
                 stopCount = nextStopCount,
                 avgStopDurationMs = nextAvgDuration,
                 distinctTripIdsCsv = LearnedRoadControlEntity.encodeTripIds(trips),
@@ -791,6 +905,50 @@ class RoadControlLearningEngine(
                 lastSeenAtMs = nowMs
             )
             repository.upsertLearnedRoadControl(updated)
+            return
+        }
+
+        // 1b. Pass-1 RLC Corroboration: immediately corroborate and promote to a CONFIRMED TRAFFIC_LIGHT
+        //     even on the very first pass so an intersection with a red-light camera is never misclassified as a STOP_SIGN.
+        if (corroboratedRlc != null) {
+            val promotedFromRlc: LearnedRoadControlEntity
+            synchronized(lock) {
+                ensurePendingStopsLoadedLocked(nowMs)
+                val pendingIdx = pendingSingleTripStops.indexOfFirst { pending ->
+                    AheadFilter.haversineMeters(stopPt, LatLngPoint(pending.latitude, pending.longitude)) <= clusterRadius
+                }
+                val prev = if (pendingIdx >= 0) pendingSingleTripStops.removeAt(pendingIdx) else null
+                if (prev != null) {
+                    persistPendingStopsLocked()
+                }
+                val trips = LinkedHashSet<String>().apply {
+                    prev?.tripId?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    if (session.tripId.isNotBlank()) add(session.tripId)
+                }
+                val mergedLat = if (prev != null) (prev.latitude + stopPt.lat) / 2.0 else stopPt.lat
+                val mergedLng = if (prev != null) (prev.longitude + stopPt.lng) / 2.0 else stopPt.lng
+                val mergedDuration = if (prev != null) (prev.stopDurationMs + durationMs) / 2L else durationMs
+                promotedFromRlc = LearnedRoadControlEntity(
+                    id = "lrc_${UUID.randomUUID().toString().take(12)}",
+                    controlType = LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT,
+                    latitude = mergedLat,
+                    longitude = mergedLng,
+                    headingDeg = session.entryHeadingDeg ?: prev?.headingDeg ?: corroboratedRlc.bearingDeg,
+                    roadName = session.roadName
+                        ?: prev?.roadName
+                        ?: corroboratedRlc.roadName.takeIf { it.isNotBlank() },
+                    stopCount = if (prev != null) 2 else 1,
+                    passThroughCount = 0,
+                    avgStopDurationMs = mergedDuration,
+                    distinctTripIdsCsv = LearnedRoadControlEntity.encodeTripIds(trips),
+                    status = LearnedRoadControlEntity.STATUS_CONFIRMED,
+                    createdAtMs = prev?.observedAtMs ?: nowMs,
+                    lastSeenAtMs = nowMs,
+                    userLocked = false,
+                    userDeleted = false
+                )
+            }
+            repository.upsertLearnedRoadControl(promotedFromRlc)
             return
         }
 

@@ -72,13 +72,17 @@ import com.example.heatmap.HeatmapSpatialCluster
 import com.example.heatmap.RadarHeatmapTileProvider
 import com.example.overlays.ProximityRingStyle
 import com.example.overlays.TomTomVectorLabelOverlay
+import com.example.overlays.WzSabreMarkerDrawables
 import com.example.overlays.ZoneLabelBadgeOverlay
 import com.example.service.MapsConfig
 import com.example.state.AlertEncounter
+import com.example.state.HeatmapRoadControlPin
 import com.example.state.LatLngPoint
 import com.example.state.MapViewTheme
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
+import com.example.state.RoadControlSource
+import com.example.state.RoadControlStatus
 import com.example.state.SabreHistoricalAlert
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LaserCrimson
@@ -124,7 +128,11 @@ internal fun GroupedAlertHeatmapCard(
     viewTheme: MapViewTheme,
     onSpatialClusterTapped: (HeatmapSpatialCluster) -> Unit,
     onSabreGroupTapped: (HeatmapAlertGroup) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    roadControlPins: List<HeatmapRoadControlPin> = emptyList(),
+    selectedRoadControlId: String? = null,
+    showRoadControls: Boolean = false,
+    onRoadControlTapped: (HeatmapRoadControlPin) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -179,6 +187,7 @@ internal fun GroupedAlertHeatmapCard(
         ZoneLabelBadgeOverlay(density = context.resources.displayMetrics.density)
     }
     val clusterMarkers = remember { mutableListOf<Marker>() }
+    val roadControlMarkers = remember { mutableListOf<Marker>() }
     val mutedZonePolygons = remember { mutableListOf<Polygon>() }
     val badgeDrawableCache = remember { HashMap<String, Drawable>(64) }
     var initialAutoCentered by remember { mutableStateOf(false) }
@@ -197,6 +206,9 @@ internal fun GroupedAlertHeatmapCard(
             var showCircles: Boolean? = null
             var enabledZonesSig: List<String>? = null
             var showMuted: Boolean? = null
+            var roadControlPins: List<HeatmapRoadControlPin>? = null
+            var selectedRoadControlId: String? = null
+            var showRoadControls: Boolean? = null
         }
     }
 
@@ -476,6 +488,55 @@ internal fun GroupedAlertHeatmapCard(
                                     }
                                 }
                                 clusterMarkers.add(marker)
+                                view.overlays.add(marker)
+                            }
+                        }
+                        dirty = true
+                    }
+
+                    // 4b. OFF-by-default editable Road Controls layer (upright Stop Sign & Traffic Light pins)
+                    if (cache.roadControlPins != roadControlPins ||
+                        cache.selectedRoadControlId != selectedRoadControlId ||
+                        cache.showRoadControls != showRoadControls
+                    ) {
+                        cache.roadControlPins = roadControlPins
+                        cache.selectedRoadControlId = selectedRoadControlId
+                        cache.showRoadControls = showRoadControls
+
+                        roadControlMarkers.forEach { view.overlays.remove(it) }
+                        roadControlMarkers.clear()
+
+                        if (showRoadControls && roadControlPins.isNotEmpty()) {
+                            roadControlPins.forEach { pin ->
+                                val isSelected = pin.id == selectedRoadControlId
+                                val isLearnedOrLocked = pin.source == RoadControlSource.LEARNED ||
+                                    pin.source == RoadControlSource.USER_LOCKED
+                                val pinScale = if (isSelected) 1.35f else 1.05f
+                                val pinAlpha = when {
+                                    isSelected -> 1.0f
+                                    pin.status == RoadControlStatus.CANDIDATE && !pin.userLocked -> 0.78f
+                                    else -> 0.96f
+                                }
+                                val marker = Marker(view).apply {
+                                    position = GeoPoint(pin.latitude, pin.longitude)
+                                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                    isFlat = false
+                                    rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                                    alpha = pinAlpha
+                                    title = pin.controlType.label
+                                    snippet = pin.roadName.ifBlank { pin.source.label }
+                                    icon = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                                        context = context,
+                                        controlType = pin.controlType,
+                                        hazardIconScale = pinScale,
+                                        isLearned = isLearnedOrLocked
+                                    )
+                                    setOnMarkerClickListener { _, _ ->
+                                        onRoadControlTapped(pin)
+                                        true
+                                    }
+                                }
+                                roadControlMarkers.add(marker)
                                 view.overlays.add(marker)
                             }
                         }

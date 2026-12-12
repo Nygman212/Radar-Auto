@@ -83,11 +83,37 @@ sealed interface RadarCommand {
     data object FinishCarApp : RadarCommand
 
     // Learned Road Controls (Stop Signs & Traffic Lights)
-    data class ConfirmRoadControl(val id: String) : RadarCommand
+    data class ConfirmRoadControl(
+        val id: String,
+        val controlType: RoadControlType? = null,
+        val latitude: Double? = null,
+        val longitude: Double? = null,
+        val roadName: String? = null
+    ) : RadarCommand
     data class DismissRoadControl(val id: String) : RadarCommand
     data class ToggleRoadControlType(val id: String) : RadarCommand
+    data class SwitchRoadControlType(
+        val id: String,
+        val targetType: RoadControlType,
+        val latitude: Double? = null,
+        val longitude: Double? = null,
+        val roadName: String? = null
+    ) : RadarCommand
+    data class TombstoneRoadControl(
+        val id: String,
+        val controlType: RoadControlType? = null,
+        val latitude: Double? = null,
+        val longitude: Double? = null,
+        val roadName: String? = null
+    ) : RadarCommand
     data class DeleteRoadControl(val id: String) : RadarCommand
     data object ClearLearnedRoadControls : RadarCommand
+    data class SetTrafficLightRlcMrcdLockout(
+        val pin: HeatmapRoadControlPin,
+        val camera: TrafficCamera,
+        val enabled: Boolean,
+        val approachHeadingDeg: Double? = pin.headingDeg
+    ) : RadarCommand
 
     // Traffic Camera Regional OSM Refresh
     data object RefreshRegionalCamerasNow : RadarCommand

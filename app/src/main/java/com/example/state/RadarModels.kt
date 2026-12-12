@@ -1072,16 +1072,16 @@ data class RadarHudSettings(
         const val MAX_X_BAND_MIN_ALERT_BARS: Int = 8
         const val DEFAULT_X_BAND_MIN_ALERT_BARS: Int = 4
 
-        const val DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI: Int = 50
-        val ALLOWED_CAMERA_DOWNLOAD_RADII_MI: List<Int> = listOf(25, 50, 100)
+        const val DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI: Int = 25
+        val ALLOWED_CAMERA_DOWNLOAD_RADII_MI: List<Int> = listOf(10, 15, 25)
 
         fun normalizeCameraDownloadRadiusMi(radiusMi: Int): Int = when (radiusMi) {
-            25, 50, 100 -> radiusMi
+            10, 15, 25 -> radiusMi
             else -> when {
                 radiusMi <= 0 -> DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
-                radiusMi <= 37 -> 25
-                radiusMi >= 75 -> 100
-                else -> 50
+                radiusMi <= 12 -> 10
+                radiusMi <= 19 -> 15
+                else -> 25
             }
         }
 
@@ -2901,7 +2901,8 @@ enum class RoadControlStatus(val label: String) {
 
 enum class RoadControlSource(val label: String) {
     LEARNED("Learned"),
-    OSM("OSM")
+    OSM("OSM"),
+    USER_LOCKED("User Locked")
 }
 
 /**
@@ -2920,8 +2921,51 @@ data class LearnedRoadControl(
     val distinctTripCount: Int = 1,
     val status: RoadControlStatus = RoadControlStatus.CANDIDATE,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val lastSeenAtMs: Long = System.currentTimeMillis()
+    val lastSeenAtMs: Long = System.currentTimeMillis(),
+    val userLocked: Boolean = false,
+    val userDeleted: Boolean = false
 )
+
+/**
+ * Cached regional OpenStreetMap intersection control node exposed for Heatmap review.
+ */
+data class CachedOsmRoadControl(
+    val id: String,
+    val controlType: RoadControlType,
+    val latitude: Double,
+    val longitude: Double,
+    val roadName: String = ""
+)
+
+/**
+ * Unified road-control pin displayed on the Heatmap when the Road Controls layer is toggled ON.
+ */
+data class HeatmapRoadControlPin(
+    val id: String,
+    val controlType: RoadControlType,
+    val latitude: Double,
+    val longitude: Double,
+    val roadName: String = "",
+    val source: RoadControlSource = RoadControlSource.LEARNED,
+    val status: RoadControlStatus = RoadControlStatus.CONFIRMED,
+    val stopCount: Int = 0,
+    val passThroughCount: Int = 0,
+    val distinctTripCount: Int = 0,
+    val userLocked: Boolean = false,
+    val headingDeg: Double? = null,
+    val coLocatedCameraId: String? = null,
+    val coLocatedCameraType: TrafficCameraType? = null,
+    val isRlcMrcdMuted: Boolean = false
+) {
+    val totalPassCount: Int
+        get() = (stopCount + passThroughCount).coerceAtLeast(distinctTripCount)
+
+    val hasCoLocatedRlcCamera: Boolean
+        get() = controlType == RoadControlType.TRAFFIC_LIGHT &&
+            !coLocatedCameraId.isNullOrBlank() &&
+            (coLocatedCameraType == TrafficCameraType.RED_LIGHT_CAMERA ||
+                coLocatedCameraType == TrafficCameraType.COMBINED)
+}
 
 /**
  * Merged road control (confirmed learned node or non-suppressed cached OSM node) within the

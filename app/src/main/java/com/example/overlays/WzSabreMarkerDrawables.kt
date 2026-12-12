@@ -730,7 +730,9 @@ object WzSabreMarkerDrawables {
     }
 
     /**
-     * Renders a compact, upright, low-clutter Stop Sign octagon or Traffic Light 3-lens signal badge.
+     * Renders a crisp, viewport-upright (`iconRotate = 0f`) Stop Sign octagon (clean red octagon
+     * with white border, no text) or Traffic Light dark-housing vertical 3-lamp signal graphic,
+     * both framed by a high-contrast dark halo for dark, light, and satellite map readability.
      */
     private fun renderRoadControlMarkerBitmap(
         controlType: RoadControlType,
@@ -745,73 +747,80 @@ object WzSabreMarkerDrawables {
 
         when (controlType) {
             RoadControlType.STOP_SIGN -> {
-                val outerR = s * 0.44f
-                val innerR = s * 0.38f
-                val outerOct = buildOctagonPath(cx, cy, outerR)
-                val innerOct = buildOctagonPath(cx, cy, innerR)
+                val haloOct = buildOctagonPath(cx, cy, s * 0.46f)
+                val borderOct = buildOctagonPath(cx, cy, s * 0.405f)
+                val faceOct = buildOctagonPath(cx, cy, s * 0.345f)
 
                 val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(230, 15, 23, 42)
+                    color = Color.argb(242, 15, 23, 42)
                     style = Paint.Style.FILL
                 }
-                canvas.drawPath(outerOct, haloPaint)
+                canvas.drawPath(haloOct, haloPaint)
+
+                val whiteBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(252, 248, 250, 252)
+                    style = Paint.Style.FILL
+                }
+                canvas.drawPath(borderOct, whiteBorderPaint)
 
                 val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = if (isLearned) Color.rgb(220, 38, 38) else Color.rgb(185, 28, 28)
+                    color = if (isLearned) Color.rgb(220, 38, 38) else Color.rgb(198, 32, 32)
                     style = Paint.Style.FILL
                 }
-                canvas.drawPath(innerOct, fillPaint)
-
-                val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(245, 248, 250, 252)
-                    style = Paint.Style.STROKE
-                    strokeWidth = (s * 0.06f).coerceAtLeast(1.4f)
-                }
-                canvas.drawPath(innerOct, rimPaint)
-
-                // Horizontal white stop bar glyph inside octagon
-                val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.WHITE
-                    style = Paint.Style.STROKE
-                    strokeWidth = (s * 0.095f).coerceAtLeast(1.8f)
-                    strokeCap = Paint.Cap.ROUND
-                }
-                canvas.drawLine(s * 0.31f, cy, s * 0.69f, cy, barPaint)
+                canvas.drawPath(faceOct, fillPaint)
             }
 
             RoadControlType.TRAFFIC_LIGHT -> {
+                // Dark contrast outer halo pill shaped around the vertical signal housing
+                val haloRect = RectF(s * 0.21f, s * 0.06f, s * 0.79f, s * 0.94f)
+                val haloCorner = s * 0.19f
                 val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.argb(235, 15, 23, 42)
+                    color = Color.argb(242, 10, 15, 28)
                     style = Paint.Style.FILL
                 }
-                canvas.drawCircle(cx, cy, s * 0.45f, haloPaint)
+                canvas.drawRoundRect(haloRect, haloCorner, haloCorner, haloPaint)
 
                 val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = if (isLearned) Color.rgb(56, 189, 248) else Color.rgb(148, 163, 184)
+                    color = if (isLearned) Color.argb(235, 226, 232, 240) else Color.argb(215, 148, 163, 184)
                     style = Paint.Style.STROKE
-                    strokeWidth = (s * 0.055f).coerceAtLeast(1.3f)
+                    strokeWidth = (s * 0.045f).coerceAtLeast(1.2f)
                 }
-                canvas.drawCircle(cx, cy, s * 0.41f, rimPaint)
+                val rimRect = RectF(s * 0.25f, s * 0.10f, s * 0.75f, s * 0.90f)
+                canvas.drawRoundRect(rimRect, s * 0.15f, s * 0.15f, rimPaint)
 
-                // Vertical signal housing
-                val housingRect = RectF(s * 0.34f, s * 0.16f, s * 0.66f, s * 0.84f)
+                // Dark vertical 3-lamp housing
+                val housingRect = RectF(s * 0.28f, s * 0.13f, s * 0.72f, s * 0.87f)
                 val housingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.rgb(30, 41, 59)
+                    color = Color.rgb(24, 33, 47)
                     style = Paint.Style.FILL
                 }
-                canvas.drawRoundRect(housingRect, s * 0.08f, s * 0.08f, housingPaint)
+                canvas.drawRoundRect(housingRect, s * 0.12f, s * 0.12f, housingPaint)
 
-                val lensR = (s * 0.082f).coerceAtLeast(1.6f)
+                val lensR = (s * 0.095f).coerceAtLeast(1.8f)
+                val bezelR = lensR * 1.18f
+                val bezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(9, 13, 22)
+                    style = Paint.Style.FILL
+                }
                 val lensPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-                // Top: Red
-                lensPaint.color = Color.rgb(239, 68, 68)
-                canvas.drawCircle(cx, s * 0.30f, lensR, lensPaint)
-                // Middle: Amber
-                lensPaint.color = Color.rgb(245, 158, 11)
-                canvas.drawCircle(cx, s * 0.50f, lensR, lensPaint)
-                // Bottom: Emerald Green
-                lensPaint.color = Color.rgb(16, 185, 129)
-                canvas.drawCircle(cx, s * 0.70f, lensR, lensPaint)
+                val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(120, 255, 255, 255)
+                    style = Paint.Style.FILL
+                }
+
+                val lampYs = floatArrayOf(s * 0.275f, s * 0.50f, s * 0.725f)
+                val lampColors = intArrayOf(
+                    Color.rgb(239, 68, 68),   // Red
+                    Color.rgb(245, 158, 11),  // Amber
+                    Color.rgb(16, 185, 129)   // Green
+                )
+                for (idx in lampYs.indices) {
+                    val ly = lampYs[idx]
+                    canvas.drawCircle(cx, ly, bezelR, bezelPaint)
+                    lensPaint.color = lampColors[idx]
+                    canvas.drawCircle(cx, ly, lensR, lensPaint)
+                    canvas.drawCircle(cx - lensR * 0.28f, ly - lensR * 0.28f, lensR * 0.26f, highlightPaint)
+                }
             }
         }
 

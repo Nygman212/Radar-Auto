@@ -20,9 +20,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
@@ -60,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.service.ApiKeyVault
+import com.example.service.OsmCameraSyncLogStats
+import com.example.service.OsmCameraSyncLogger
 import com.example.service.OverpassCameraClient
 import com.example.service.TrafficCameraRepository
 import com.example.state.RadarHudSettings
@@ -72,7 +76,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val DIAGNOSTICS_CAMERA_RADIUS_OPTIONS_MI = listOf(25, 50, 100)
+private val DIAGNOSTICS_CAMERA_RADIUS_OPTIONS_MI = RadarHudSettings.ALLOWED_CAMERA_DOWNLOAD_RADII_MI
 
 /**
  * Consolidated `OSM Traffic Camera Cache` diagnostic card rendered inside [DiagnosticsScreen].
@@ -101,7 +105,12 @@ fun DiagnosticsOsmCameraCacheCard(
     onResetOverpassEndpointUrl: () -> Unit,
     onSaveOverpassApiKey: (String) -> Boolean,
     onClearOverpassApiKey: () -> Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    osmSyncLogStats: OsmCameraSyncLogStats = OsmCameraSyncLogger.stats.value,
+    osmSyncLogFeedback: String? = null,
+    osmSyncLogFeedbackIsError: Boolean = false,
+    onExportSyncLog: () -> Unit = {},
+    onDeleteSyncLog: () -> Unit = {}
 ) {
     val colors = RadarTheme.colors
     val headerAccent = when {
@@ -288,7 +297,7 @@ fun DiagnosticsOsmCameraCacheCard(
                 }
             }
 
-            // Relocated Download Radius Selector: 25 mi | 50 mi | 100 mi
+            // Relocated Download Radius Selector: 10 mi | 15 mi | 25 mi
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = stringResource(R.string.diagnostics_osm_download_radius_label),
@@ -468,6 +477,169 @@ fun DiagnosticsOsmCameraCacheCard(
                     color = feedbackColor,
                     modifier = Modifier.testTag("diagnostics_osm_refresh_feedback")
                 )
+            }
+
+            // Concise per-attempt failure summary on error (e.g., Primary: HTTP 504, Fallback 1: Timeout, Fallback 2: HTTP 429)
+            val failureSummary = trafficCameraDbStatus.lastFailureSummary?.trim()?.takeIf { it.isNotBlank() }
+            if (!trafficCameraDbStatus.isRefreshing && trafficCameraDbStatus.lastRefreshWasError && failureSummary != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.warningBg.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, colors.dangerAccent.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_osm_failure_summary_box")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.diagnostics_osm_failure_summary_label),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.dangerAccent
+                        )
+                        Text(
+                            text = ApiKeyVault.redactSecrets(failureSummary),
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = colors.textPrimary,
+                            modifier = Modifier.testTag("diagnostics_osm_failure_summary")
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.divider.copy(alpha = 0.6f))
+
+            // Disk-backed OSM Sync Activity Log status + Export / Delete actions
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Description,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.diagnostics_osm_sync_log_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = osmSyncLogStats.formatCompactStatus(),
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = if (osmSyncLogStats.entryCount > 0) colors.accent else colors.textMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("diagnostics_osm_sync_log_stats")
+                    )
+                }
+
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val stackLogActions = maxWidth < 300.dp
+                    val hasLogData = osmSyncLogStats.entryCount > 0 || osmSyncLogStats.sizeBytes > 0L
+                    val renderExportLogButton: @Composable (Modifier) -> Unit = { btnMod ->
+                        FilledTonalButton(
+                            onClick = onExportSyncLog,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = btnMod
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_osm_export_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.diagnostics_osm_export_log_button),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    val renderDeleteLogButton: @Composable (Modifier) -> Unit = { btnMod ->
+                        OutlinedButton(
+                            onClick = onDeleteSyncLog,
+                            enabled = hasLogData,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = btnMod
+                                .heightIn(min = 48.dp)
+                                .testTag("diagnostics_osm_delete_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.diagnostics_osm_delete_log_button),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    if (stackLogActions) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            renderExportLogButton(Modifier.fillMaxWidth())
+                            renderDeleteLogButton(Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            renderExportLogButton(Modifier.weight(1f))
+                            renderDeleteLogButton(Modifier.weight(1f))
+                        }
+                    }
+                }
+
+                osmSyncLogFeedback?.takeIf { it.isNotBlank() }?.let { logFeedback ->
+                    Text(
+                        text = ApiKeyVault.redactSecrets(logFeedback),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (osmSyncLogFeedbackIsError) colors.dangerAccent else colors.successAccent,
+                        modifier = Modifier.testTag("diagnostics_osm_sync_log_feedback")
+                    )
+                }
             }
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider.copy(alpha = 0.6f))

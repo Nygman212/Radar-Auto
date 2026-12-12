@@ -384,6 +384,9 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val showMutedHeatmapAlerts: StateFlow<Boolean> get() = heatmapDelegate.showMutedHeatmapAlerts
     val showHeatmapCountCircles: StateFlow<Boolean> get() = heatmapDelegate.showHeatmapCountCircles
     val showMuteZonesOverlay: StateFlow<Boolean> get() = heatmapDelegate.showMuteZonesOverlay
+    val showRoadControlsOverlay: StateFlow<Boolean> get() = heatmapDelegate.showRoadControlsOverlay
+    val heatmapRoadControlPins: StateFlow<List<com.example.state.HeatmapRoadControlPin>>
+        get() = heatmapDelegate.heatmapRoadControlPins
     val filteredDisplayRadarEncounters: StateFlow<List<AlertEncounter>> get() = heatmapDelegate.filteredDisplayRadarEncounters
     val filteredDisplaySabreHistory: StateFlow<List<SabreHistoricalAlert>> get() = heatmapDelegate.filteredDisplaySabreHistory
     val spatialHeatmapClusters: StateFlow<List<HeatmapSpatialCluster>> get() = heatmapDelegate.spatialHeatmapClusters
@@ -923,6 +926,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     location = center.location,
                     radiusMiles = radiusMi,
                     nowMs = nowMs,
+                    centerSourceLabel = center.sourceLabel,
+                    isWeeklyAutoRefresh = false,
                     onMirrorAttempt = { label, isFallback ->
                         RadarAppState.updateTrafficCameraRefreshState(
                             isRefreshing = true,
@@ -950,7 +955,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                             centerSourceLabel = center.sourceLabel
                         ),
                         isError = false,
-                        mirrorLabel = result.mirrorLabel
+                        mirrorLabel = result.mirrorLabel,
+                        clearFailureSummary = true
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
@@ -964,7 +970,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                             radiusMiles = radiusMi,
                             centerSourceLabel = center.sourceLabel
                         ),
-                        isError = true
+                        isError = true,
+                        failureSummary = result.formatPerAttemptFailureSummary()
                     )
                     RadarAppState.appendLog(
                         "CAMERAS",
@@ -973,17 +980,82 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }.onFailure { err ->
+                val safeErr = com.example.service.ApiKeyVault.redactSecrets(err.localizedMessage ?: "Error")
+                com.example.service.OsmCameraSyncLogger.logSyncFailure(
+                    context = getApplication<Application>(),
+                    cachedCount = trafficCameras.value.size,
+                    failureSummary = safeErr
+                )
                 RadarAppState.updateTrafficCameraRefreshState(
                     isRefreshing = false,
                     message = "Primary and Fallback servers failed — existing cache preserved.",
-                    isError = true
+                    isError = true,
+                    failureSummary = safeErr
                 )
                 RadarAppState.appendLog(
                     "CAMERAS",
-                    "Regional Overpass refresh failed (${err.localizedMessage ?: "Error"}) — keeping cached cameras",
+                    "Regional Overpass refresh failed ($safeErr) — keeping cached cameras",
                     isWarning = true
                 )
             }
+        }
+    }
+
+    val osmCameraSyncLogStats: StateFlow<com.example.service.OsmCameraSyncLogStats> =
+        com.example.service.OsmCameraSyncLogger.stats
+
+    fun refreshOsmCameraSyncLogStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                com.example.service.OsmCameraSyncLogger.refreshStats(getApplication<Application>())
+            }
+        }
+    }
+
+    fun shareOsmCameraSyncLog(
+        activityContext: android.content.Context,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val stats = com.example.service.OsmCameraSyncLogger.refreshStats(appCtx)
+                    val file = com.example.service.OsmCameraSyncLogger.exportLogFile(
+                        context = appCtx,
+                        dbStatus = trafficCameraDbStatus.value,
+                        overpassEndpointUrl = settings.value.overpassEndpointUrl
+                    )
+                    val shareIntent = com.example.service.OsmCameraSyncLogger.buildShareLogIntent(
+                        context = appCtx,
+                        file = file
+                    )
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        activityContext.startActivity(shareIntent)
+                    }
+                    val summary = "Exported OSM sync log: ${stats.formatCompactStatus()} (${file.name})"
+                    RadarAppState.appendLog("EXPORT", summary)
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun clearOsmCameraSyncLog(
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    val cleared = com.example.service.OsmCameraSyncLogger.clearLog(appCtx)
+                    val summary = "Sync log deleted (${cleared.formatCompactStatus()}). Cached cameras kept."
+                    RadarAppState.appendLog("CAMERAS", summary)
+                    summary
+                }
+            }
+            onResult(result)
         }
     }
 
@@ -2365,6 +2437,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     fun clearAllLockoutRules() = heatmapDelegate.clearAllLockoutRules()
     fun clearEncounters() = heatmapDelegate.clearEncounters()
     fun toggleSabreEnforcementOnly() = heatmapDelegate.toggleSabreEnforcementOnly()
+    fun setShowRoadControlsOverlay(show: Boolean) = heatmapDelegate.setShowRoadControlsOverlay(show)
+    fun switchHeatmapRoadControlType(pin: com.example.state.HeatmapRoadControlPin) =
+        heatmapDelegate.switchHeatmapRoadControlType(pin, serviceRunning.value)
+    fun confirmHeatmapRoadControl(pin: com.example.state.HeatmapRoadControlPin) =
+        heatmapDelegate.confirmHeatmapRoadControl(pin, serviceRunning.value)
+    fun deleteAndIgnoreHeatmapRoadControl(pin: com.example.state.HeatmapRoadControlPin) =
+        heatmapDelegate.deleteAndIgnoreHeatmapRoadControl(pin, serviceRunning.value)
+    fun setTrafficLightRlcMrcdLockout(
+        pin: com.example.state.HeatmapRoadControlPin,
+        enabled: Boolean
+    ) = heatmapDelegate.setTrafficLightRlcMrcdLockout(pin, enabled, serviceRunning.value)
     fun clearSabreHistory() = heatmapDelegate.clearSabreHistory()
 
     fun toggleInstantMute60s() {
@@ -2821,6 +2904,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         refreshPermissions()
         refreshTelemetryLogStorageStats()
         refreshSessionExportStorageStats()
+        refreshOsmCameraSyncLogStats()
         runCatching {
             com.example.service.MapTileCacheManager.refreshStatsAsync(getApplication<Application>())
         }

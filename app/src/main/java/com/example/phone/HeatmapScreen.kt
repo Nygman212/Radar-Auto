@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Visibility
@@ -126,10 +127,13 @@ fun HeatmapScreen(
     val showMutedAlerts by viewModel.showMutedHeatmapAlerts.collectAsStateWithLifecycle()
     val showCountCircles by viewModel.showHeatmapCountCircles.collectAsStateWithLifecycle()
     val showMuteZonesOverlay by viewModel.showMuteZonesOverlay.collectAsStateWithLifecycle()
+    val showRoadControlsOverlay by viewModel.showRoadControlsOverlay.collectAsStateWithLifecycle()
+    val roadControlPins by viewModel.heatmapRoadControlPins.collectAsStateWithLifecycle()
 
     var sourceFilter by rememberSaveable { mutableStateOf(HeatmapSourceFilter.ALL) }
     var selectedSpatialClusterId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedSabreGroupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedRoadControlId by rememberSaveable { mutableStateOf<String?>(null) }
     var mapFocusPoint by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var mapFocusNonce by remember { mutableStateOf(0) }
 
@@ -152,6 +156,10 @@ fun HeatmapScreen(
     }
     val selectedSabreGroup = remember(visibleSabreGroups, selectedSabreGroupId) {
         visibleSabreGroups.firstOrNull { it.id == selectedSabreGroupId }
+    }
+    val selectedRoadControl = remember(roadControlPins, selectedRoadControlId, showRoadControlsOverlay) {
+        if (!showRoadControlsOverlay) null
+        else roadControlPins.firstOrNull { it.id == selectedRoadControlId }
     }
 
     val useDarkMap = MapThemeResolver.resolve(
@@ -259,14 +267,26 @@ fun HeatmapScreen(
             viewTheme = settings.mapViewTheme,
             onSpatialClusterTapped = { cluster ->
                 selectedSabreGroupId = null
+                selectedRoadControlId = null
                 selectedSpatialClusterId = cluster.id
                 mapFocusPoint = cluster.centerLat to cluster.centerLng
                 mapFocusNonce++
             },
             onSabreGroupTapped = { group ->
                 selectedSpatialClusterId = null
+                selectedRoadControlId = null
                 selectedSabreGroupId = group.id
                 mapFocusPoint = group.centerLat to group.centerLng
+                mapFocusNonce++
+            },
+            roadControlPins = roadControlPins,
+            selectedRoadControlId = selectedRoadControl?.id,
+            showRoadControls = showRoadControlsOverlay,
+            onRoadControlTapped = { pin ->
+                selectedSpatialClusterId = null
+                selectedSabreGroupId = null
+                selectedRoadControlId = pin.id
+                mapFocusPoint = pin.latitude to pin.longitude
                 mapFocusNonce++
             },
             modifier = mapModifier
@@ -371,6 +391,40 @@ fun HeatmapScreen(
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("toggle_show_muted_alerts")
+                        )
+
+                        FilterChip(
+                            selected = showRoadControlsOverlay,
+                            onClick = {
+                                val next = !showRoadControlsOverlay
+                                viewModel.setShowRoadControlsOverlay(next)
+                                if (!next) selectedRoadControlId = null
+                            },
+                            label = {
+                                val baseLabel = stringResource(R.string.heatmap_toggle_road_controls)
+                                Text(
+                                    text = if (roadControlPins.isNotEmpty()) {
+                                        "$baseLabel (${roadControlPins.size})"
+                                    } else {
+                                        baseLabel
+                                    }
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Traffic,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = colors.dangerBg,
+                                selectedLabelColor = colors.onDanger,
+                                selectedLeadingIconColor = colors.onDanger
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("toggle_road_controls_overlay")
                         )
                     }
 
@@ -1103,6 +1157,53 @@ fun HeatmapScreen(
                 )
             },
             onDismiss = { selectedSpatialClusterId = null }
+        )
+    }
+
+    // Compact Modal Bottom Sheet for inspecting & editing a Road Control pin on the Heatmap
+    selectedRoadControl?.let { pin ->
+        HeatmapRoadControlBottomSheet(
+            pin = pin,
+            onSwitchType = { target ->
+                val nextType = target.controlType.toggled()
+                viewModel.switchHeatmapRoadControlType(target)
+                onShowFeedback(
+                    "Switched & locked to ${nextType.label}",
+                    null,
+                    null
+                )
+            },
+            onConfirm = { target ->
+                viewModel.confirmHeatmapRoadControl(target)
+                selectedRoadControlId = null
+                onShowFeedback(
+                    "Confirmed & locked ${target.controlType.label}",
+                    null,
+                    null
+                )
+            },
+            onDeleteAndIgnore = { target ->
+                viewModel.deleteAndIgnoreHeatmapRoadControl(target)
+                selectedRoadControlId = null
+                onShowFeedback(
+                    "Deleted & ignored ${target.controlType.label} spot (~25 m)",
+                    null,
+                    null
+                )
+            },
+            onDismiss = { selectedRoadControlId = null },
+            onToggleRlcMrcdMute = { target, enabled ->
+                viewModel.setTrafficLightRlcMrcdLockout(target, enabled)
+                onShowFeedback(
+                    if (enabled) {
+                        "Muted RLC & associated MRCD (MRCD Confirmed)"
+                    } else {
+                        "Unmuted RLC & associated MRCD"
+                    },
+                    null,
+                    null
+                )
+            }
         )
     }
 }

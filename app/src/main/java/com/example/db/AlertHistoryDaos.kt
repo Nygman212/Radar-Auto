@@ -258,6 +258,15 @@ interface LearnedRoadControlDao {
     @Query("UPDATE learned_road_controls SET controlType = :controlType, lastSeenAtMs = :updatedAtMs WHERE id = :id")
     suspend fun updateControlType(id: String, controlType: String, updatedAtMs: Long)
 
+    @Query("UPDATE learned_road_controls SET status = 'CONFIRMED', userLocked = 1, userDeleted = 0, lastSeenAtMs = :updatedAtMs WHERE id = :id")
+    suspend fun confirmAndLock(id: String, updatedAtMs: Long): Int
+
+    @Query("UPDATE learned_road_controls SET controlType = :controlType, status = 'CONFIRMED', userLocked = 1, userDeleted = 0, lastSeenAtMs = :updatedAtMs WHERE id = :id")
+    suspend fun switchTypeAndLock(id: String, controlType: String, updatedAtMs: Long): Int
+
+    @Query("UPDATE learned_road_controls SET status = 'DISMISSED', userDeleted = 1, lastSeenAtMs = :updatedAtMs WHERE id = :id")
+    suspend fun markUserDeleted(id: String, updatedAtMs: Long): Int
+
     @Query("DELETE FROM learned_road_controls WHERE id = :id")
     suspend fun deleteById(id: String)
 

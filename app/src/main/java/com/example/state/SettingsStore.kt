@@ -317,7 +317,9 @@ class SettingsStore(private val context: Context) {
                 prefs[Keys.CAMERA_DOWNLOAD_RADIUS_MI] ?: RadarHudSettings.DEFAULT_CAMERA_DOWNLOAD_RADIUS_MI
             ),
             cameraWeeklyWifiAutoRefreshEnabled = prefs[Keys.CAMERA_WEEKLY_WIFI_AUTO_REFRESH_ENABLED] ?: true,
-            overpassEndpointUrl = prefs[Keys.OVERPASS_ENDPOINT_URL]?.trim().orEmpty(),
+            overpassEndpointUrl = prefs[Keys.OVERPASS_ENDPOINT_URL]?.let { raw ->
+                com.example.service.OverpassCameraClient.normalizeCustomEndpointUrl(raw) ?: raw.trim()
+            }.orEmpty(),
             muteAllAlertsUnderSpeedLimit = prefs[Keys.MUTE_ALL_ALERTS_UNDER_SPEED_LIMIT] ?: false,
             machEHeadlightMode = MachEHeadlightMode.entries.firstOrNull {
                 it.name == prefs[Keys.MACH_E_HEADLIGHT_MODE]
