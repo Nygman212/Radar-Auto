@@ -2,6 +2,7 @@ package com.example.uniden
 
 import android.bluetooth.BluetoothDevice
 import android.content.Context
+import android.location.Location
 import com.example.audio.AlertAudioManager
 import com.example.db.AutoMuteZoneEntity
 import com.example.service.DrivingEnvironmentMode
@@ -47,7 +48,8 @@ class RadarAdapterCoordinator(
     private val onActiveRadarVisualChanged: () -> Unit,
     private val onEvaluateStandaloneLockoutCue: () -> Unit,
     private val onR8SpeedTelemetry: (Double?, Int?) -> Unit,
-    private val onR8AltitudeTelemetry: (Double) -> Unit
+    private val onR8AltitudeTelemetry: (Double) -> Unit,
+    private val onEvaluateLiveMrcdCameraConfirmation: ((UnidenAlert, Location, Double) -> GeoLockoutRule?)? = null
 ) {
     companion object {
         private const val UNMUTE_HARDWARE_GRACE_MS = 3_000L
@@ -346,7 +348,8 @@ class RadarAdapterCoordinator(
         audioManager = audioManager,
         tripTracker = tripTracker,
         onActiveRadarVisualChanged = onActiveRadarVisualChanged,
-        sendActiveAdapterCommand = { cmd -> sendCommandToActiveAdapter(cmd) }
+        sendActiveAdapterCommand = { cmd -> sendCommandToActiveAdapter(cmd) },
+        onEvaluateLiveMrcdCameraConfirmation = onEvaluateLiveMrcdCameraConfirmation
     )
 
     val v1Gen2Adapter: V1Gen2Adapter = V1Gen2Adapter(

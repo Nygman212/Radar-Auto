@@ -80,6 +80,19 @@ interface AutoMuteZoneDao {
     @Query("UPDATE auto_mute_zones SET lastMatchedAtMs = :matchedAtMs, hitCount = hitCount + 1 WHERE id = :zoneId")
     suspend fun touchZoneMatched(zoneId: String, matchedAtMs: Long)
 
+    @Query(
+        "UPDATE auto_mute_zones " +
+            "SET mrcdConfirmed = 1, " +
+            "linkedCameraId = COALESCE(:linkedCameraId, linkedCameraId), " +
+            "lastMatchedAtMs = :matchedAtMs, " +
+            "hitCount = hitCount + 1 " +
+            "WHERE id = :zoneId"
+    )
+    suspend fun markZoneMrcdConfirmed(zoneId: String, linkedCameraId: String?, matchedAtMs: Long)
+
+    @Query("UPDATE auto_mute_zones SET suppressCameraCallout = :suppressCameraCallout WHERE id = :zoneId")
+    suspend fun updateZoneSuppressCameraCallout(zoneId: String, suppressCameraCallout: Boolean)
+
     @Query("DELETE FROM auto_mute_zones WHERE id = :zoneId")
     suspend fun deleteZone(zoneId: String)
 

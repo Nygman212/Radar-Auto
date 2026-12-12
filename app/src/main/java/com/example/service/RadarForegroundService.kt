@@ -22,6 +22,7 @@ import com.example.db.AutoMuteZoneEntity
 import com.example.db.GpsLossMuteZoneEntity
 import com.example.db.PerformanceRunEntity
 import com.example.db.RadarAlertDatabase
+import com.example.db.RejectedSuggestionEntity
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.EnforcementRiskEngine
 import com.example.heatmap.HeatmapClusterEngine
@@ -300,6 +301,10 @@ class RadarForegroundService : Service() {
 
     @Volatile private var cachedAutoMuteZones: List<AutoMuteZoneEntity> = emptyList()
     @Volatile private var cachedLockoutRules: List<GeoLockoutRule> = emptyList()
+    @Volatile private var cachedRejectedSuggestions: List<RejectedSuggestionEntity> = emptyList()
+    @Volatile private var lastValidHeadingDeg: Double? = null
+    private val lastMrcdConfirmPersistByZoneMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lastMrcdSuggestionLogByKeyMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val lockoutCandidates = mutableListOf<LockoutEngine.LockoutCandidate>()
     @Volatile private var cachedEncounters: List<AlertEncounter> = emptyList()
     @Volatile private var cachedClusters: List<HeatMapCluster> = emptyList()
@@ -448,6 +453,11 @@ class RadarForegroundService : Service() {
             }
         }
         serviceScope.launch {
+            alertDbRepository.rejectedSuggestionsFlow.collect { rejected ->
+                cachedRejectedSuggestions = rejected
+            }
+        }
+        serviceScope.launch {
             alertDbRepository.allRadarEncountersFlow
                 .map { encounters ->
                     val weakThreshold = RadarAppState.settings.value.heatmapWeakSignalThresholdTen
@@ -488,6 +498,9 @@ class RadarForegroundService : Service() {
             onR8SpeedTelemetry = { r8Speed, r8Limit -> handleR8SpeedTelemetry(r8Speed, r8Limit) },
             onR8AltitudeTelemetry = { r8AltitudeMeters ->
                 telemetryGaugeTracker.onDetectorAltitudeSample(r8AltitudeMeters)
+            },
+            onEvaluateLiveMrcdCameraConfirmation = { alert, loc, speedMph ->
+                handleLiveMrcdCameraConfirmation(alert, loc, speedMph)
             }
         )
 
@@ -1443,6 +1456,12 @@ class RadarForegroundService : Service() {
             snapshot = resolvedSpeedTelemetry.snapshot
         )
         val speedMph = resolvedSpeedTelemetry.speedMph
+        if (speedMph >= LockoutEngine.LOW_SPEED_HEADING_GUARD_MPH &&
+            enrichedLocation.hasBearing() &&
+            enrichedLocation.bearing.isFinite()
+        ) {
+            lastValidHeadingDeg = enrichedLocation.bearing.toDouble()
+        }
         unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
             speedMph = speedMph,
             speedLimitMph = resolvedSpeedTelemetry.speedLimitMph,
@@ -2238,16 +2257,38 @@ class RadarForegroundService : Service() {
         settings: com.example.state.RadarHudSettings,
         nowMs: Long
     ) {
-        val activeCam = TrafficCameraAlertEngine.findNearestAheadCamera(
+        val rawActiveCam = TrafficCameraAlertEngine.findNearestAheadCamera(
             location = location,
             cameras = RadarAppState.trafficCameras.value,
             settings = settings,
             nowMs = nowMs
         )
-        RadarAppState.updateActiveCameraAlert(activeCam)
-        if (activeCam == null) return
+        if (rawActiveCam == null) {
+            RadarAppState.updateActiveCameraAlert(null)
+            return
+        }
 
-        val cam = activeCam.camera
+        val cam = rawActiveCam.camera
+        val vehicleHeadingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
+        val matchedLockout = if (settings.autoLockoutsEnabled) {
+            TrafficCameraAlertEngine.findMatchingLockout(
+                camera = cam,
+                lockouts = cachedLockoutRules,
+                vehicleHeadingDeg = vehicleHeadingDeg,
+                speedMph = speedMph,
+                lastValidHeadingDeg = lastValidHeadingDeg
+            )
+        } else {
+            null
+        }
+        val suppressedByLockout = matchedLockout != null
+        val activeCam = rawActiveCam.copy(
+            isSuppressedByLockout = suppressedByLockout,
+            matchedLockoutId = matchedLockout?.id,
+            mrcdConfirmed = matchedLockout?.mrcdConfirmed == true
+        )
+        RadarAppState.updateActiveCameraAlert(activeCam)
+
         val cooldownElapsed = (nowMs - lastCameraAnnouncedAtMs) > 35_000L
         if (cam.id != lastCameraAnnouncedId || cooldownElapsed) {
             lastCameraAnnouncedId = cam.id
@@ -2260,6 +2301,11 @@ class RadarForegroundService : Service() {
             }
             val limitSuffix = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
             val roadSuffix = cam.roadName.takeIf { it.isNotBlank() }?.let { " on $it" }.orEmpty()
+            val lockoutSuffix = when {
+                suppressedByLockout && matchedLockout?.mrcdConfirmed == true -> " • MRCD CONFIRMED · LOCKOUT"
+                suppressedByLockout -> " • MUTED · LOCKOUT"
+                else -> ""
+            }
             val label = cam.type.label
             val effectiveLimit = cam.speedLimitMph ?: RadarAppState.speedLimitMph.value
             val speedQuiet = VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
@@ -2272,7 +2318,8 @@ class RadarForegroundService : Service() {
                 currentSpeedMph = speedMph,
                 speedLimitMph = effectiveLimit
             )
-            val muted = RadarAppState.isManualMuteActive(nowMs) ||
+            val muted = suppressedByLockout ||
+                RadarAppState.isManualMuteActive(nowMs) ||
                 RadarAppState.isInstantMuteActive(nowMs) ||
                 RadarAppState.activeStandaloneLockoutCue.value != null ||
                 RadarAppState.isAlertMuted(cam.id, nowMs) ||
@@ -2281,21 +2328,29 @@ class RadarForegroundService : Service() {
                 ThreatBanner(
                     id = cam.id,
                     title = "$label • $distLabel",
-                    subtitle = "${cam.source} Database$limitSuffix$roadSuffix",
+                    subtitle = "${cam.source} Database$limitSuffix$roadSuffix$lockoutSuffix",
                     isRadar = false,
                     isCritical = !muted && activeCam.distanceMeters <= 320,
                     isSilent = muted || speedQuiet
                 )
             )
             if (!muted && !speedQuiet) {
-                val spoken = AlertAudioManager.formatCameraSpeech(
-                    label = label,
-                    isRedLightCamera = cam.type == TrafficCameraType.RED_LIGHT_CAMERA,
-                    speedLimitMph = cam.speedLimitMph
+                audioManager.announceTrafficCamera(
+                    camera = cam,
+                    lockouts = cachedLockoutRules,
+                    location = location,
+                    speedMph = speedMph,
+                    speedLimitMph = effectiveLimit,
+                    settings = settings,
+                    lastValidHeadingDeg = lastValidHeadingDeg,
+                    isManuallyOrInstantlyMuted = muted
                 )
-                audioManager.speak(spoken, queueFlush = false, isThreatAlert = true)
             }
-            RadarAppState.appendLog("CAMERA", "$label $distLabel$limitSuffix$roadSuffix", isWarning = true)
+            RadarAppState.appendLog(
+                "CAMERA",
+                "$label $distLabel$limitSuffix$roadSuffix$lockoutSuffix",
+                isWarning = !suppressedByLockout
+            )
         }
     }
 
@@ -2615,6 +2670,117 @@ class RadarForegroundService : Service() {
         RadarAppState.updateThreatRouteSegments(segments)
     }
 
+    /**
+     * Live MRCD/GATSO fixed-camera confirmation hook invoked from [UnidenTelemetryCoordinator].
+     * - Strictly ignores Ka, Laser, and POP (`isRadarBandProtected == true`).
+     * - Queries cached SC/RLC pins within 100 m (honoring camera direction tag + `< 5 mph` guard).
+     * - When an existing lockout rule/zone is confirmed: persists `mrcdConfirmed = true` via
+     *   [AlertDatabaseRepository.markAutoMuteZoneMrcdConfirmed] and returns the confirmed rule
+     *   so the live alert applies `MUTED · LOCKOUT` cleanly.
+     * - When no lockout exists yet: surfaces the pass-1 approval-gated suggestion on
+     *   [RadarAppState.pendingMrcdCameraSuggestions] and returns `null` (never silently auto-mutes).
+     */
+    private fun handleLiveMrcdCameraConfirmation(
+        alert: com.example.state.UnidenAlert,
+        location: Location,
+        speedMph: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): GeoLockoutRule? {
+        if (alert.isJunked || alert.isInstantOnHit) return null
+        if (AutoMuteIntelligenceEngine.isRadarBandProtected(alert.band)) return null
+        if (!LockoutEngine.isMrcdOrGatsoBand(alert.band)) return null
+
+        val activeCameras = cachedTrafficCameras.ifEmpty { RadarAppState.trafficCameras.value }
+        if (activeCameras.isEmpty()) return null
+
+        val headingDeg = if (location.hasBearing()) location.bearing.toDouble() else null
+        val matchedCamera = TrafficCameraAlertEngine.findNearestCameraForMrcdConfirmation(
+            lat = location.latitude,
+            lng = location.longitude,
+            headingDeg = headingDeg,
+            cameras = activeCameras,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        ) ?: return null
+
+        val liveEncounter = AlertEncounter(
+            id = alert.id,
+            lat = location.latitude,
+            lng = location.longitude,
+            bearingDeg = LockoutEngine.resolveEffectiveHeadingDeg(speedMph, headingDeg, lastValidHeadingDeg),
+            roadName = RadarAppState.currentRoadName.value
+                ?: RadarAppState.navStepPreview.value?.roadName
+                ?: lastKnownStreet,
+            band = alert.band,
+            frequencyGhz = alert.frequencyGhz,
+            initialBars = alert.signalBars,
+            peakBars = alert.signalBars,
+            maxBars = alert.maxBars,
+            isInstantOn = alert.isInstantOnHit,
+            direction = alert.direction,
+            endDirection = alert.direction,
+            speedMph = speedMph,
+            speedLimitMph = RadarAppState.speedLimitMph.value,
+            startedAtMs = nowMs,
+            endedAtMs = nowMs,
+            tripSessionId = currentTripSessionId,
+            frequencyMhz = alert.frequencyMhz,
+            isJunked = alert.isJunked
+        )
+
+        val result = AutoMuteIntelligenceEngine.evaluateMrcdCameraConfirmation(
+            encounter = liveEncounter,
+            cachedCameras = listOf(matchedCamera),
+            existingLockouts = cachedLockoutRules,
+            existingZones = cachedAutoMuteZones,
+            rejectedSuggestions = cachedRejectedSuggestions,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg,
+            nowMs = nowMs
+        )
+
+        val confirmedZoneId = result.updatedZone?.id ?: result.updatedLockout?.id
+        if (confirmedZoneId != null) {
+            val prevPersistMs = lastMrcdConfirmPersistByZoneMs[confirmedZoneId] ?: 0L
+            if (nowMs - prevPersistMs >= 30_000L) {
+                lastMrcdConfirmPersistByZoneMs[confirmedZoneId] = nowMs
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        alertDbRepository.markAutoMuteZoneMrcdConfirmed(
+                            zoneId = confirmedZoneId,
+                            linkedCameraId = matchedCamera.id,
+                            matchedAtMs = nowMs
+                        )
+                    }
+                }
+                RadarAppState.appendLog(
+                    "MRCD CAMERA",
+                    "Confirmed fixed-camera ${alert.band.displayName} lockout at ${matchedCamera.roadName.ifBlank { matchedCamera.type.label }}"
+                )
+            }
+            result.updatedLockout?.let { updatedRule ->
+                cachedLockoutRules = cachedLockoutRules.map { if (it.id == updatedRule.id) updatedRule else it }
+            }
+            result.updatedZone?.let { updatedZone ->
+                cachedAutoMuteZones = cachedAutoMuteZones.map { if (it.id == updatedZone.id) updatedZone else it }
+            }
+            return result.updatedLockout ?: result.updatedZone?.toGeoLockoutRule()
+        }
+
+        result.fastTrackSuggestion?.let { suggestion ->
+            RadarAppState.upsertPendingMrcdCameraSuggestion(suggestion)
+            val prevLogMs = lastMrcdSuggestionLogByKeyMs[suggestion.id] ?: 0L
+            if (nowMs - prevLogMs >= 60_000L) {
+                lastMrcdSuggestionLogByKeyMs[suggestion.id] = nowMs
+                RadarAppState.appendLog(
+                    "MRCD CAMERA",
+                    "Confirmed fixed-camera ${alert.band.displayName} near ${matchedCamera.roadName.ifBlank { matchedCamera.type.label }} — approval suggestion ready (not auto-muted)"
+                )
+            }
+        }
+        return null
+    }
+
     private fun handleCompletedEncounter(encounter: AlertEncounter) {
         if (encounter.isBsmFlagged || encounter.isJunked || encounter.isMovingFollowSource) {
             val miles = encounter.travelDistanceMeters / 1609.344
@@ -2625,35 +2791,121 @@ class RadarForegroundService : Service() {
             )
             return
         }
-        val matchedZone = AutoMuteIntelligenceEngine.findMatchingRadarEncounterMuteZone(encounter, cachedAutoMuteZones)
-        if (matchedZone != null) {
+
+        val mrcdConfirmation = if (!AutoMuteIntelligenceEngine.isRadarBandProtected(encounter.band) &&
+            LockoutEngine.isMrcdOrGatsoBand(encounter.band)
+        ) {
+            val activeCameras = cachedTrafficCameras.ifEmpty { RadarAppState.trafficCameras.value }
+            val matchedCamera = TrafficCameraAlertEngine.findNearestCameraForMrcdConfirmation(
+                lat = encounter.lat,
+                lng = encounter.lng,
+                headingDeg = encounter.bearingDeg,
+                cameras = activeCameras,
+                speedMph = encounter.speedMph.takeIf { it > 0.0 },
+                lastValidHeadingDeg = lastValidHeadingDeg
+            )
+            if (matchedCamera != null) {
+                AutoMuteIntelligenceEngine.evaluateMrcdCameraConfirmation(
+                    encounter = encounter,
+                    cachedCameras = listOf(matchedCamera),
+                    existingLockouts = cachedLockoutRules,
+                    existingZones = cachedAutoMuteZones,
+                    rejectedSuggestions = cachedRejectedSuggestions,
+                    speedMph = encounter.speedMph.takeIf { it > 0.0 },
+                    lastValidHeadingDeg = lastValidHeadingDeg,
+                    nowMs = encounter.endedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        val effectiveEncounter = mrcdConfirmation?.encounter ?: encounter
+
+        val confirmedZoneId = mrcdConfirmation?.updatedZone?.id ?: mrcdConfirmation?.updatedLockout?.id
+        val confirmedCameraId = mrcdConfirmation?.matchedCamera?.id
+        if (confirmedZoneId != null && confirmedCameraId != null) {
+            mrcdConfirmation?.updatedLockout?.let { updatedRule ->
+                cachedLockoutRules = cachedLockoutRules.map { if (it.id == updatedRule.id) updatedRule else it }
+            }
+            mrcdConfirmation?.updatedZone?.let { updatedZone ->
+                cachedAutoMuteZones = cachedAutoMuteZones.map { if (it.id == updatedZone.id) updatedZone else it }
+            }
             serviceScope.launch(Dispatchers.IO) {
-                runCatching { alertDbRepository.touchAutoMuteZoneMatched(matchedZone.id) }
+                runCatching {
+                    alertDbRepository.markAutoMuteZoneMrcdConfirmed(
+                        zoneId = confirmedZoneId,
+                        linkedCameraId = confirmedCameraId,
+                        matchedAtMs = effectiveEncounter.endedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    )
+                }
             }
             return
         }
+
+        val matchedZone = AutoMuteIntelligenceEngine.findMatchingRadarEncounterMuteZone(
+            effectiveEncounter,
+            cachedAutoMuteZones
+        )
+        if (matchedZone != null) {
+            if (confirmedCameraId != null && !AutoMuteIntelligenceEngine.isRadarBandProtected(effectiveEncounter.band)) {
+                val updatedZone = matchedZone.copy(
+                    mrcdConfirmed = true,
+                    linkedCameraId = matchedZone.linkedCameraId ?: confirmedCameraId,
+                    hitCount = matchedZone.hitCount.coerceAtLeast(1) + 1
+                )
+                cachedAutoMuteZones = cachedAutoMuteZones.map { if (it.id == updatedZone.id) updatedZone else it }
+                cachedLockoutRules = cachedLockoutRules.map { rule ->
+                    if (rule.id == updatedZone.id) updatedZone.toGeoLockoutRule() ?: rule else rule
+                }
+            }
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching {
+                    if (confirmedCameraId != null && !AutoMuteIntelligenceEngine.isRadarBandProtected(effectiveEncounter.band)) {
+                        alertDbRepository.markAutoMuteZoneMrcdConfirmed(
+                            zoneId = matchedZone.id,
+                            linkedCameraId = confirmedCameraId,
+                            matchedAtMs = effectiveEncounter.endedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        )
+                    } else {
+                        alertDbRepository.touchAutoMuteZoneMatched(matchedZone.id)
+                    }
+                }
+            }
+            return
+        }
+
+        mrcdConfirmation?.fastTrackSuggestion?.let { suggestion ->
+            RadarAppState.upsertPendingMrcdCameraSuggestion(suggestion)
+            RadarAppState.appendLog(
+                "MRCD CAMERA",
+                "Fixed-camera ${effectiveEncounter.band.displayName} confirmed at ${suggestion.roadName} — ready for user approval"
+            )
+        }
+
         serviceScope.launch(Dispatchers.IO) {
-            alertDbRepository.recordRadarEncounter(encounter)
+            alertDbRepository.recordRadarEncounter(effectiveEncounter)
             val currentSettings = RadarAppState.settings.value
             if (currentSettings.autoLockoutsEnabled &&
-                LockoutEngine.isEligibleForAutoLockout(encounter.band)
+                LockoutEngine.isEligibleForAutoLockout(effectiveEncounter.band)
             ) {
                 val learnedRule = synchronized(lockoutCandidates) {
                     LockoutEngine.recordCandidatePass(
                         candidates = lockoutCandidates,
-                        lat = encounter.lat,
-                        lng = encounter.lng,
-                        band = encounter.band,
-                        frequencyGhz = encounter.frequencyGhz,
-                        frequencyMhz = encounter.frequencyMhz,
-                        isJunked = encounter.isJunked,
-                        bearingDeg = encounter.bearingDeg,
+                        lat = effectiveEncounter.lat,
+                        lng = effectiveEncounter.lng,
+                        band = effectiveEncounter.band,
+                        frequencyGhz = effectiveEncounter.frequencyGhz,
+                        frequencyMhz = effectiveEncounter.frequencyMhz,
+                        isJunked = effectiveEncounter.isJunked,
+                        bearingDeg = effectiveEncounter.bearingDeg,
                         capabilities = RadarAppState.activeDetectorCapabilities.value,
-                        roadName = encounter.roadName,
-                        sabreCorroborated = encounter.sabreCorroborated,
+                        roadName = effectiveEncounter.roadName,
+                        sabreCorroborated = effectiveEncounter.sabreCorroborated,
                         existingRules = cachedLockoutRules,
                         requiredPassCount = currentSettings.autoLockoutPassCount,
-                        nowMs = encounter.endedAtMs
+                        nowMs = effectiveEncounter.endedAtMs
                     )
                 }
                 if (learnedRule != null) {
@@ -2664,7 +2916,7 @@ class RadarForegroundService : Service() {
                     )
                 }
             }
-            if (!encounter.aiTagged && !encounter.excludedWeakSignal) {
+            if (!effectiveEncounter.aiTagged && !effectiveEncounter.excludedWeakSignal) {
                 triggerAiEncounterTagging(forceAll = false)
             }
         }
@@ -3012,6 +3264,8 @@ class RadarForegroundService : Service() {
         RadarAppState.updateGpsLossMuteState(com.example.state.GpsLossMuteState())
         RadarAppState.updateActiveStandaloneLockoutCue(null)
         RadarAppState.updateActiveCameraAlert(null)
+        lastMrcdConfirmPersistByZoneMs.clear()
+        lastMrcdSuggestionLogByKeyMs.clear()
         NavigatorHolder.onSimulatedLocationListener = null
         locationController.stop()
         if (::vehicleProfileMonitor.isInitialized) {

@@ -6,6 +6,7 @@ import android.location.Location
 import android.os.Looper
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
+import com.example.heatmap.AutoMuteSuggestion
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.RadarForegroundService
 import com.example.service.TomTomRoadSnapper
@@ -553,6 +554,9 @@ object RadarAppState {
 
     private val _activeCameraAlert = MutableStateFlow<ActiveCameraAlert?>(null)
     val activeCameraAlert: StateFlow<ActiveCameraAlert?> = _activeCameraAlert.asStateFlow()
+
+    private val _pendingMrcdCameraSuggestions = MutableStateFlow<List<AutoMuteSuggestion>>(emptyList())
+    val pendingMrcdCameraSuggestions: StateFlow<List<AutoMuteSuggestion>> = _pendingMrcdCameraSuggestions.asStateFlow()
 
     private val _gpsLossZones = MutableStateFlow<List<GpsLossZone>>(emptyList())
     val gpsLossZones: StateFlow<List<GpsLossZone>> = _gpsLossZones.asStateFlow()
@@ -3734,6 +3738,34 @@ object RadarAppState {
         if (_activeCameraAlert.value == alert) return
         _activeCameraAlert.value = alert
         _activeCameraAlertLiveData.setOrPost(alert)
+    }
+
+    fun upsertPendingMrcdCameraSuggestion(suggestion: AutoMuteSuggestion) {
+        _pendingMrcdCameraSuggestions.update { current ->
+            val filtered = current.filterNot {
+                it.id == suggestion.id ||
+                    it.fingerprintKey == suggestion.fingerprintKey ||
+                    (suggestion.linkedCameraId != null &&
+                        it.linkedCameraId == suggestion.linkedCameraId &&
+                        it.band == suggestion.band)
+            }
+            (listOf(suggestion) + filtered).take(20)
+        }
+    }
+
+    fun removePendingMrcdCameraSuggestion(idOrFingerprint: String) {
+        if (idOrFingerprint.isBlank()) return
+        _pendingMrcdCameraSuggestions.update { current ->
+            current.filterNot {
+                it.id == idOrFingerprint ||
+                    it.fingerprintKey == idOrFingerprint ||
+                    it.linkedCameraId == idOrFingerprint
+            }
+        }
+    }
+
+    fun clearPendingMrcdCameraSuggestions() {
+        _pendingMrcdCameraSuggestions.value = emptyList()
     }
 
     fun updateGpsLossZones(zones: List<GpsLossZone>) {

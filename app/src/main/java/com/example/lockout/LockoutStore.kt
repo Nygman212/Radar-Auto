@@ -42,6 +42,9 @@ class LockoutStore(private val context: Context) {
                     put("passCount", r.passCount)
                     put("enabled", r.enabled)
                     put("createdAtMs", r.createdAtMs)
+                    put("suppressCameraCallout", r.suppressCameraCallout)
+                    r.linkedCameraId?.let { put("linkedCameraId", it) }
+                    put("mrcdConfirmed", r.mrcdConfirmed)
                 }
                 arr.put(obj)
             }
@@ -73,7 +76,10 @@ class LockoutStore(private val context: Context) {
                                 isAutoLearned = obj.optBoolean("isAutoLearned", false),
                                 passCount = obj.optInt("passCount", 1),
                                 enabled = obj.optBoolean("enabled", true),
-                                createdAtMs = obj.optLong("createdAtMs", 0L)
+                                createdAtMs = obj.optLong("createdAtMs", 0L),
+                                suppressCameraCallout = obj.optBoolean("suppressCameraCallout", true),
+                                linkedCameraId = obj.optString("linkedCameraId", "").takeIf { it.isNotBlank() },
+                                mrcdConfirmed = obj.optBoolean("mrcdConfirmed", false)
                             )
                         )
                     }

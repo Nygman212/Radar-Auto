@@ -52,7 +52,9 @@ data class BackupAlertHistoryDto(
     val sabreType: String? = null,
     val sabreDescription: String = "",
     val sabreHitCount: Int = 1,
-    val sabreConfidenceThumbs: Int = 1
+    val sabreConfidenceThumbs: Int = 1,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 ) {
     fun toEntity(): AlertHistoryEntity = AlertHistoryEntity(
         id = id,
@@ -91,7 +93,9 @@ data class BackupAlertHistoryDto(
         sabreType = sabreType,
         sabreDescription = sabreDescription,
         sabreHitCount = sabreHitCount.coerceAtLeast(1),
-        sabreConfidenceThumbs = sabreConfidenceThumbs.coerceAtLeast(1)
+        sabreConfidenceThumbs = sabreConfidenceThumbs.coerceAtLeast(1),
+        linkedCameraId = linkedCameraId,
+        mrcdConfirmed = mrcdConfirmed
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -132,6 +136,8 @@ data class BackupAlertHistoryDto(
         put("sabreDescription", sabreDescription)
         put("sabreHitCount", sabreHitCount)
         put("sabreConfidenceThumbs", sabreConfidenceThumbs)
+        linkedCameraId?.let { put("linkedCameraId", it) }
+        put("mrcdConfirmed", mrcdConfirmed)
     }
 
     companion object {
@@ -172,7 +178,9 @@ data class BackupAlertHistoryDto(
             sabreType = e.sabreType,
             sabreDescription = e.sabreDescription,
             sabreHitCount = e.sabreHitCount,
-            sabreConfidenceThumbs = e.sabreConfidenceThumbs
+            sabreConfidenceThumbs = e.sabreConfidenceThumbs,
+            linkedCameraId = e.linkedCameraId,
+            mrcdConfirmed = e.mrcdConfirmed
         )
 
         fun fromJson(obj: JSONObject): BackupAlertHistoryDto {
@@ -220,7 +228,9 @@ data class BackupAlertHistoryDto(
                 sabreType = obj.optNullableString("sabreType"),
                 sabreDescription = obj.optString("sabreDescription", ""),
                 sabreHitCount = obj.optInt("sabreHitCount", 1).coerceAtLeast(1),
-                sabreConfidenceThumbs = obj.optInt("sabreConfidenceThumbs", 1).coerceAtLeast(1)
+                sabreConfidenceThumbs = obj.optInt("sabreConfidenceThumbs", 1).coerceAtLeast(1),
+                linkedCameraId = obj.optNullableString("linkedCameraId"),
+                mrcdConfirmed = obj.optBoolean("mrcdConfirmed", false)
             )
         }
     }
@@ -244,7 +254,10 @@ data class BackupMuteZoneDto(
     val origin: String = AutoMuteOrigin.MANUAL_HEATMAP.name,
     val hitCount: Int = 1,
     val enabled: Boolean = true,
-    val createdAtMs: Long = 0L
+    val createdAtMs: Long = 0L,
+    val suppressCameraCallout: Boolean = true,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 ) {
     fun toEntity(): AutoMuteZoneEntity = AutoMuteZoneEntity(
         id = id,
@@ -264,7 +277,10 @@ data class BackupMuteZoneDto(
         origin = origin,
         hitCount = hitCount.coerceAtLeast(1),
         enabled = enabled,
-        createdAtMs = createdAtMs
+        createdAtMs = createdAtMs,
+        suppressCameraCallout = suppressCameraCallout,
+        linkedCameraId = linkedCameraId,
+        mrcdConfirmed = mrcdConfirmed
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -286,6 +302,9 @@ data class BackupMuteZoneDto(
         put("hitCount", hitCount)
         put("enabled", enabled)
         put("createdAtMs", createdAtMs)
+        put("suppressCameraCallout", suppressCameraCallout)
+        linkedCameraId?.let { put("linkedCameraId", it) }
+        put("mrcdConfirmed", mrcdConfirmed)
     }
 
     companion object {
@@ -307,7 +326,10 @@ data class BackupMuteZoneDto(
             origin = z.origin,
             hitCount = z.hitCount,
             enabled = z.enabled,
-            createdAtMs = z.createdAtMs
+            createdAtMs = z.createdAtMs,
+            suppressCameraCallout = z.suppressCameraCallout,
+            linkedCameraId = z.linkedCameraId,
+            mrcdConfirmed = z.mrcdConfirmed
         )
 
         fun fromJson(obj: JSONObject): BackupMuteZoneDto = BackupMuteZoneDto(
@@ -328,7 +350,10 @@ data class BackupMuteZoneDto(
             origin = obj.optString("origin", AutoMuteOrigin.MANUAL_HEATMAP.name),
             hitCount = obj.optInt("hitCount", 1).coerceAtLeast(1),
             enabled = obj.optBoolean("enabled", true),
-            createdAtMs = obj.optLong("createdAtMs", 0L)
+            createdAtMs = obj.optLong("createdAtMs", 0L),
+            suppressCameraCallout = obj.optBoolean("suppressCameraCallout", true),
+            linkedCameraId = obj.optNullableString("linkedCameraId"),
+            mrcdConfirmed = obj.optBoolean("mrcdConfirmed", false)
         )
     }
 }

@@ -1988,7 +1988,9 @@ data class AlertEncounter(
     val telemetryTickCount: Int = 1,
     val tripSessionId: String = "",
     val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
-    val isJunked: Boolean = false
+    val isJunked: Boolean = false,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 ) {
     companion object {
         fun computePeakStrengthTen(peakBars: Int, maxBars: Int = 8): Int {
@@ -2099,7 +2101,10 @@ data class GeoLockoutRule(
     val passCount: Int = 1,
     val enabled: Boolean = true,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz)
+    val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
+    val suppressCameraCallout: Boolean = true,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 )
 
 enum class CrowdVoteType(val label: String) {
@@ -2239,7 +2244,10 @@ data class TrafficCamera(
 data class ActiveCameraAlert(
     val camera: TrafficCamera,
     val distanceMeters: Int,
-    val announcedAtMs: Long = System.currentTimeMillis()
+    val announcedAtMs: Long = System.currentTimeMillis(),
+    val isSuppressedByLockout: Boolean = false,
+    val matchedLockoutId: String? = null,
+    val mrcdConfirmed: Boolean = false
 ) {
     val distanceMiles: Double get() = distanceMeters / 1609.344
 

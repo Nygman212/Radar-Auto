@@ -5,15 +5,19 @@ import com.example.db.AlertSource
 import com.example.db.AutoMuteOrigin
 import com.example.db.AutoMuteZoneEntity
 import com.example.db.RejectedSuggestionEntity
+import com.example.lockout.LockoutEngine
 import com.example.sabre.AheadFilter
+import com.example.service.TrafficCameraAlertEngine
 import com.example.state.AlertClassTag
 import com.example.state.AlertEncounter
+import com.example.state.GeoLockoutRule
 import com.example.state.HeatmapTimeWindow
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.SabreHistoricalAlert
+import com.example.state.TrafficCamera
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import java.util.Calendar
@@ -129,8 +133,34 @@ data class AutoMuteSuggestion(
     val recommendedRadiusMeters: Double,
     val confidencePercent: Int,
     val reasonSummary: String,
-    val lastSeenMs: Long
+    val lastSeenMs: Long,
+    val bearingDeg: Double? = null,
+    val matchHeading: Boolean = false,
+    val suppressCameraCallout: Boolean = false,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 )
+
+/**
+ * Result of correlating an incoming MRCD or GATSO encounter against cached OSM SC/RLC camera pins
+ * (within 100 m + directional heading cone when camera has a direction tag).
+ *
+ * - Never silently auto-mutes on pass 1: when no saved lockout exists at the intersection, produces
+ *   a ready-to-approve [fastTrackSuggestion] with [requiresUserApproval] == true.
+ * - When an active lockout already exists at that intersection, marks it `mrcdConfirmed = true`
+ *   and increments its hit stats ([updatedLockout] / [updatedZone]).
+ */
+data class MrcdCameraConfirmationResult(
+    val encounter: AlertEncounter,
+    val matchedCamera: TrafficCamera? = null,
+    val updatedLockout: GeoLockoutRule? = null,
+    val updatedZone: AutoMuteZoneEntity? = null,
+    val fastTrackSuggestion: AutoMuteSuggestion? = null,
+    val requiresUserApproval: Boolean = fastTrackSuggestion != null
+) {
+    val isMrcdConfirmed: Boolean
+        get() = encounter.mrcdConfirmed && matchedCamera != null
+}
 
 /**
  * Pure spatial grouping, geofenced lockout matching, and static low-value K/X suggestion engine.
@@ -150,6 +180,9 @@ object AutoMuteIntelligenceEngine {
     const val SUGGESTION_FREQ_TOLERANCE_GHZ = 0.005
     const val SUGGESTION_FREQ_TOLERANCE_MHZ = 5
     const val MRCD_FREQ_TOLERANCE_GHZ = 0.015
+    const val MRCD_CAMERA_CONFIRM_RADIUS_METERS = 100.0
+    const val MRCD_CONFIRMED_SUGGESTION_CONFIDENCE = 95
+    const val MRCD_CONFIRMED_DEFAULT_RADIUS_METERS = 140.0
     const val DEFAULT_HEADING_TOLERANCE_DEG = 45.0
     const val MIN_DISTINCT_PASSES_FOR_SUGGESTION = 2
     const val DISTINCT_PASS_GAP_MS = 15L * 60L * 1_000L
@@ -333,7 +366,7 @@ object AutoMuteIntelligenceEngine {
         frequencyMhz: Int? = com.example.state.Bogey.normalizeGhzToMhz(frequencyGhz),
         omnidirectionalFallback: Boolean = false
     ): AutoMuteZoneEntity? {
-        if (!isRadarBandEligibleForGeofenceMute(band)) return null
+        if (!lat.isFinite() || !lng.isFinite() || !isRadarBandEligibleForGeofenceMute(band)) return null
         val radarSourceName = AlertSource.RADAR.name
         val bandName = band.name
         var pt: LatLngPoint? = null
@@ -345,19 +378,21 @@ object AutoMuteIntelligenceEngine {
         for (i in zones.indices) {
             val zone = zones[i]
             if (!zone.enabled || zone.source != radarSourceName || zone.radarBand != bandName) continue
+            if (!zone.lat.isFinite() || !zone.lng.isFinite() || !zone.radiusMeters.isFinite()) continue
             if (!isWithinBoundingBox(lat, lng, zone.lat, zone.lng, zone.radiusMeters)) continue
             val origin = pt ?: LatLngPoint(lat, lng).also { pt = it }
             val dist = AheadFilter.haversineMeters(origin, LatLngPoint(zone.lat, zone.lng))
-            if (dist > zone.radiusMeters) continue
+            if (!dist.isFinite() || dist > zone.radiusMeters) continue
 
+            val safeFreqTolGhz = if (zone.frequencyToleranceGhz.isFinite()) zone.frequencyToleranceGhz else 0.015
             val zoneFreqMhz = com.example.state.Bogey.normalizeGhzToMhz(zone.frequencyGhz)
             if (zoneFreqMhz != null && targetFreqMhz != null) {
-                val tolMhz = (zone.frequencyToleranceGhz.coerceAtLeast(0.005) * 1_000.0).roundToInt().coerceAtLeast(5)
+                val tolMhz = (safeFreqTolGhz.coerceAtLeast(0.005) * 1_000.0).roundToInt().coerceAtLeast(5)
                 if (!RadarSignalIntelligence.frequenciesMatchMhz(zoneFreqMhz, targetFreqMhz, tolMhz)) {
                     continue
                 }
             } else if (zone.frequencyGhz != null && frequencyGhz != null) {
-                val tol = zone.frequencyToleranceGhz.coerceAtLeast(0.005)
+                val tol = safeFreqTolGhz.coerceAtLeast(0.005)
                 if (!RadarSignalIntelligence.frequenciesMatch(zone.frequencyGhz, frequencyGhz, tol)) {
                     continue
                 }
@@ -369,7 +404,8 @@ object AutoMuteIntelligenceEngine {
                         // Conservative safety: directional zone does not mute when heading is unavailable
                         continue
                     }
-                    val tolDeg = zone.headingToleranceDeg.coerceIn(15.0, 90.0)
+                    val rawTolDeg = if (zone.headingToleranceDeg.isFinite()) zone.headingToleranceDeg else DEFAULT_HEADING_TOLERANCE_DEG
+                    val tolDeg = rawTolDeg.coerceIn(15.0, 90.0)
                     if (circularHeadingDeltaDeg(bearingDeg, zone.bearingDeg) > tolDeg) {
                         continue
                     }
@@ -614,12 +650,266 @@ object AutoMuteIntelligenceEngine {
         return true
     }
 
+    /**
+     * Guard for fixed-camera MRCD/GATSO confirmation:
+     * - Strictly accepts ONLY `MRCD` or `GATSO` (Ka, Laser, POP are unconditionally rejected).
+     * - Rejects junked, Instant-On, ghost-tail, BSM, and moving follow sources.
+     */
+    fun isEligibleForMrcdCameraConfirmation(
+        encounter: AlertEncounter,
+        isGhostTailSession: Boolean = false
+    ): Boolean {
+        if (isGhostTailSession) return false
+        if (encounter.isJunked || encounter.isInstantOn) return false
+        if (AlertClassTag.INSTANT_ON_TRAP in encounter.tags) return false
+        if (encounter.isBsmFlagged || encounter.isMovingFollowSource) return false
+        if (isRadarBandProtected(encounter.band)) return false
+        return LockoutEngine.isMrcdOrGatsoBand(encounter.band)
+    }
+
+    /**
+     * Evaluates an incoming MRCD or GATSO [AlertEncounter] against cached SC/RLC [TrafficCamera]
+     * pins within 100 m (respecting the camera's direction tag if present, with `< 5 mph`
+     * last-valid-heading guard).
+     *
+     * - If matched: tags the encounter `mrcdConfirmed = true` and `linkedCameraId = camera.id`.
+     * - If a saved SC/RLC lockout already exists at that intersection: returns an updated lockout
+     *   and/or Room zone marked `mrcdConfirmed = true` with incremented hit stats.
+     * - If no lockout exists yet: fast-tracks a pass-1 high-confidence [AutoMuteSuggestion]
+     *   requiring explicit user approval (never silently auto-mutes on pass 1).
+     */
+    fun evaluateMrcdCameraConfirmation(
+        encounter: AlertEncounter,
+        cachedCameras: List<TrafficCamera>,
+        existingLockouts: List<GeoLockoutRule> = emptyList(),
+        existingZones: List<AutoMuteZoneEntity> = emptyList(),
+        rejectedSuggestions: List<RejectedSuggestionEntity> = emptyList(),
+        speedMph: Double? = encounter.speedMph.takeIf { it > 0.0 },
+        lastValidHeadingDeg: Double? = null,
+        isGhostTailSession: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): MrcdCameraConfirmationResult {
+        if (!isEligibleForMrcdCameraConfirmation(encounter, isGhostTailSession) || cachedCameras.isEmpty()) {
+            return MrcdCameraConfirmationResult(encounter = encounter)
+        }
+
+        val matchedCamera = TrafficCameraAlertEngine.findNearestCameraForMrcdConfirmation(
+            lat = encounter.lat,
+            lng = encounter.lng,
+            headingDeg = encounter.bearingDeg,
+            cameras = cachedCameras,
+            maxRadiusMeters = MRCD_CAMERA_CONFIRM_RADIUS_METERS,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        ) ?: return MrcdCameraConfirmationResult(encounter = encounter)
+
+        val taggedEncounter = encounter.copy(
+            mrcdConfirmed = true,
+            linkedCameraId = matchedCamera.id
+        )
+
+        val effectiveHeading = LockoutEngine.resolveEffectiveHeadingDeg(
+            speedMph = speedMph,
+            currentHeadingDeg = encounter.bearingDeg,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
+
+        val mergedRulesById = LinkedHashMap<String, GeoLockoutRule>()
+        existingLockouts.forEach { mergedRulesById[it.id] = it }
+        existingZones.forEach { zone ->
+            if (zone.enabled) {
+                zone.toGeoLockoutRule()?.let { rule ->
+                    mergedRulesById.putIfAbsent(rule.id, rule)
+                }
+            }
+        }
+
+        val matchedExistingRule = LockoutEngine.findExistingLockoutForMrcdCamera(
+            camera = matchedCamera,
+            lockouts = mergedRulesById.values.toList(),
+            vehicleHeadingDeg = effectiveHeading,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
+
+        if (matchedExistingRule != null) {
+            val confirmedRule = LockoutEngine.confirmLockoutWithMrcdCamera(matchedExistingRule, matchedCamera)
+            val existingZone = existingZones.firstOrNull { it.id == matchedExistingRule.id }
+            val confirmedZone = existingZone?.copy(
+                mrcdConfirmed = true,
+                linkedCameraId = existingZone.linkedCameraId ?: matchedCamera.id,
+                hitCount = existingZone.hitCount.coerceAtLeast(1) + 1,
+                lastMatchedAtMs = nowMs
+            ) ?: AutoMuteZoneEntity.fromGeoLockoutRule(confirmedRule).copy(lastMatchedAtMs = nowMs)
+            return MrcdCameraConfirmationResult(
+                encounter = taggedEncounter,
+                matchedCamera = matchedCamera,
+                updatedLockout = confirmedRule,
+                updatedZone = confirmedZone,
+                fastTrackSuggestion = null,
+                requiresUserApproval = false
+            )
+        }
+
+        // Also check non-radar/camera-linked AutoMuteZoneEntity entries directly if present
+        val matchedZoneOnly = findExistingZoneForMrcdCamera(
+            camera = matchedCamera,
+            zones = existingZones,
+            vehicleHeadingDeg = effectiveHeading
+        )
+        if (matchedZoneOnly != null) {
+            val confirmedZone = matchedZoneOnly.copy(
+                mrcdConfirmed = true,
+                linkedCameraId = matchedZoneOnly.linkedCameraId ?: matchedCamera.id,
+                hitCount = matchedZoneOnly.hitCount.coerceAtLeast(1) + 1,
+                lastMatchedAtMs = nowMs
+            )
+            return MrcdCameraConfirmationResult(
+                encounter = taggedEncounter,
+                matchedCamera = matchedCamera,
+                updatedLockout = confirmedZone.toGeoLockoutRule(),
+                updatedZone = confirmedZone,
+                fastTrackSuggestion = null,
+                requiresUserApproval = false
+            )
+        }
+
+        val fingerprint = buildSuggestionFingerprint(
+            band = taggedEncounter.band,
+            frequencyGhz = taggedEncounter.frequencyGhz,
+            lat = matchedCamera.lat,
+            lng = matchedCamera.lng
+        )
+        val alreadyRejected = isRejected(
+            fingerprint = fingerprint,
+            band = taggedEncounter.band,
+            frequencyGhz = taggedEncounter.frequencyGhz,
+            centerLat = matchedCamera.lat,
+            centerLng = matchedCamera.lng,
+            rejectedList = rejectedSuggestions
+        )
+        if (alreadyRejected) {
+            return MrcdCameraConfirmationResult(
+                encounter = taggedEncounter,
+                matchedCamera = matchedCamera,
+                fastTrackSuggestion = null,
+                requiresUserApproval = false
+            )
+        }
+
+        val suggestion = buildMrcdCameraFastTrackSuggestion(
+            encounter = taggedEncounter,
+            camera = matchedCamera,
+            fingerprint = fingerprint,
+            effectiveHeadingDeg = effectiveHeading,
+            hitCount = 1,
+            distinctPasses = 1,
+            spanDays = 1,
+            lastSeenMs = taggedEncounter.endedAtMs.coerceAtLeast(taggedEncounter.startedAtMs).takeIf { it > 0L } ?: nowMs
+        )
+        return MrcdCameraConfirmationResult(
+            encounter = taggedEncounter,
+            matchedCamera = matchedCamera,
+            fastTrackSuggestion = suggestion,
+            requiresUserApproval = true
+        )
+    }
+
+    private fun findExistingZoneForMrcdCamera(
+        camera: TrafficCamera,
+        zones: List<AutoMuteZoneEntity>,
+        vehicleHeadingDeg: Double?
+    ): AutoMuteZoneEntity? {
+        if (zones.isEmpty() || !camera.lat.isFinite() || !camera.lng.isFinite()) return null
+        val camPt = LatLngPoint(camera.lat, camera.lng)
+        var best: AutoMuteZoneEntity? = null
+        var bestDist = Double.POSITIVE_INFINITY
+        for (i in zones.indices) {
+            val zone = zones[i]
+            if (!zone.enabled) continue
+            val band = zone.resolvedRadarBand()
+            if (band != null && isRadarBandProtected(band)) continue
+
+            val isDirectLink = zone.linkedCameraId == camera.id
+            val dist = if (zone.lat.isFinite() && zone.lng.isFinite()) {
+                AheadFilter.haversineMeters(camPt, LatLngPoint(zone.lat, zone.lng))
+            } else {
+                Double.POSITIVE_INFINITY
+            }
+            if (!isDirectLink) {
+                val maxDist = maxOf(zone.radiusMeters.coerceIn(40.0, 600.0), MRCD_CAMERA_CONFIRM_RADIUS_METERS)
+                if (!dist.isFinite() || dist > maxDist) continue
+            }
+
+            val zoneBearing = zone.bearingDeg?.takeIf { it.isFinite() }
+            if (zoneBearing != null &&
+                !LockoutEngine.isHeadingAlignedForCameraLockout(
+                    vehicleHeadingDeg = vehicleHeadingDeg,
+                    targetBearingDeg = zoneBearing,
+                    toleranceDeg = zone.headingToleranceDeg
+                )
+            ) {
+                continue
+            }
+
+            if (isDirectLink) return zone
+            if (dist < bestDist) {
+                bestDist = dist
+                best = zone
+            }
+        }
+        return best
+    }
+
+    private fun buildMrcdCameraFastTrackSuggestion(
+        encounter: AlertEncounter,
+        camera: TrafficCamera,
+        fingerprint: String,
+        effectiveHeadingDeg: Double?,
+        hitCount: Int,
+        distinctPasses: Int,
+        spanDays: Int,
+        lastSeenMs: Long
+    ): AutoMuteSuggestion {
+        val resolvedBearing = camera.bearingDeg?.takeIf { it.isFinite() }
+            ?: effectiveHeadingDeg?.takeIf { it.isFinite() }
+        val resolvedRoad = camera.roadName.ifBlank { encounter.roadName }.ifBlank { "${camera.type.label} Zone" }
+        val freqText = encounter.frequencyGhz?.let { String.format(Locale.US, " %.3f GHz", it) }.orEmpty()
+        val dirText = resolvedBearing?.let { " • ${formatCardinalHeading(it)}" }.orEmpty()
+        val reason = "Confirmed fixed-camera ${encounter.band.displayName}$freqText zone • " +
+            "${camera.type.label}$dirText"
+        return AutoMuteSuggestion(
+            id = "sug_mrcd_cam_${camera.id}_${encounter.band.name}",
+            fingerprintKey = fingerprint,
+            centerLat = camera.lat,
+            centerLng = camera.lng,
+            roadName = resolvedRoad,
+            band = encounter.band,
+            frequencyGhz = encounter.frequencyGhz,
+            hitCount = hitCount.coerceAtLeast(1),
+            distinctPasses = distinctPasses.coerceAtLeast(1),
+            avgPeakBars = encounter.peakBars.toDouble(),
+            maxPeakBars = encounter.peakBars,
+            spanDays = spanDays.coerceAtLeast(1),
+            recommendedRadiusMeters = MRCD_CONFIRMED_DEFAULT_RADIUS_METERS,
+            confidencePercent = MRCD_CONFIRMED_SUGGESTION_CONFIDENCE,
+            reasonSummary = reason,
+            lastSeenMs = lastSeenMs,
+            bearingDeg = resolvedBearing,
+            matchHeading = resolvedBearing != null,
+            suppressCameraCallout = true,
+            linkedCameraId = camera.id,
+            mrcdConfirmed = true
+        )
+    }
+
     fun generateStaticLowValueSuggestions(
         radarEncounters: List<AlertEncounter>,
         activeZones: List<AutoMuteZoneEntity>,
         rejectedSuggestions: List<RejectedSuggestionEntity>,
         nowMs: Long = System.currentTimeMillis(),
-        weakSignalThresholdTen: Int = AlertEncounterTracker.DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN
+        weakSignalThresholdTen: Int = AlertEncounterTracker.DEFAULT_WEAK_SIGNAL_THRESHOLD_TEN,
+        cachedCameras: List<TrafficCamera> = emptyList()
     ): List<AutoMuteSuggestion> {
         if (radarEncounters.isEmpty()) return emptyList()
 
@@ -630,11 +920,76 @@ object AutoMuteIntelligenceEngine {
                 (enc.excludedWeakSignal || enc.peakStrengthTen <= maxCandidatePeakTen || enc.peakBars <= MAX_STATIC_PEAK_BARS) &&
                 findMatchingRadarEncounterMuteZone(enc, activeRadarZones) == null
         }
-        if (candidates.size < MIN_DISTINCT_PASSES_FOR_SUGGESTION) return emptyList()
+        val suggestions = ArrayList<AutoMuteSuggestion>()
+
+        if (cachedCameras.isNotEmpty()) {
+            val confirmedByCameraBand = LinkedHashMap<String, Pair<TrafficCamera, MutableList<AlertEncounter>>>()
+            for (i in radarEncounters.indices) {
+                val enc = radarEncounters[i]
+                if (!isEligibleForMrcdCameraConfirmation(enc, isGhostTailSession = false)) continue
+                if (findMatchingRadarEncounterMuteZone(enc, activeRadarZones) != null) continue
+                val cam = TrafficCameraAlertEngine.findNearestCameraForMrcdConfirmation(
+                    lat = enc.lat,
+                    lng = enc.lng,
+                    headingDeg = enc.bearingDeg,
+                    cameras = cachedCameras,
+                    maxRadiusMeters = MRCD_CAMERA_CONFIRM_RADIUS_METERS,
+                    speedMph = enc.speedMph.takeIf { it > 0.0 }
+                ) ?: continue
+                if (findExistingZoneForMrcdCamera(cam, activeZones, enc.bearingDeg) != null) continue
+                val key = "${cam.id}_${enc.band.name}"
+                val bucket = confirmedByCameraBand.getOrPut(key) { cam to ArrayList(2) }
+                bucket.second.add(enc)
+            }
+            for ((_, pair) in confirmedByCameraBand) {
+                val (cam, group) = pair
+                val sortedGroup = group.sortedBy { it.startedAtMs }
+                val latest = sortedGroup.last()
+                val fingerprint = buildSuggestionFingerprint(latest.band, latest.frequencyGhz, cam.lat, cam.lng)
+                if (isRejected(
+                        fingerprint = fingerprint,
+                        band = latest.band,
+                        frequencyGhz = latest.frequencyGhz,
+                        centerLat = cam.lat,
+                        centerLng = cam.lng,
+                        rejectedList = rejectedSuggestions
+                    )
+                ) {
+                    continue
+                }
+                val distinctTrips = sortedGroup.mapNotNull { it.tripSessionId.takeIf { id -> id.isNotBlank() } }.toSet().size
+                    .coerceAtLeast(1)
+                val firstMs = sortedGroup.first().startedAtMs
+                val lastMs = latest.endedAtMs.coerceAtLeast(latest.startedAtMs).takeIf { it > 0L } ?: nowMs
+                val spanDays = (TimeUnit.MILLISECONDS.toDays((lastMs - firstMs).coerceAtLeast(0L)).toInt() + 1)
+                    .coerceAtLeast(1)
+                val avgBearing = circularMeanBearingDeg(sortedGroup.mapNotNull { it.bearingDeg })
+                suggestions.add(
+                    buildMrcdCameraFastTrackSuggestion(
+                        encounter = latest.copy(mrcdConfirmed = true, linkedCameraId = cam.id),
+                        camera = cam,
+                        fingerprint = fingerprint,
+                        effectiveHeadingDeg = avgBearing ?: latest.bearingDeg,
+                        hitCount = sortedGroup.size,
+                        distinctPasses = distinctTrips,
+                        spanDays = spanDays,
+                        lastSeenMs = lastMs
+                    )
+                )
+            }
+        }
+
+        if (candidates.size < MIN_DISTINCT_PASSES_FOR_SUGGESTION) {
+            suggestions.sortWith(
+                compareByDescending<AutoMuteSuggestion> { it.confidencePercent }
+                    .thenByDescending { it.distinctPasses }
+                    .thenByDescending { it.lastSeenMs }
+            )
+            return suggestions
+        }
 
         val sorted = candidates.sortedBy { it.startedAtMs }
         val consumed = BooleanArray(sorted.size)
-        val suggestions = ArrayList<AutoMuteSuggestion>()
 
         for (i in sorted.indices) {
             if (consumed[i]) continue
@@ -895,6 +1250,12 @@ object AutoMuteIntelligenceEngine {
         suggestion: AutoMuteSuggestion,
         nowMs: Long = System.currentTimeMillis()
     ): AutoMuteZoneEntity {
+        require(!isRadarBandProtected(suggestion.band)) {
+            "Protected radar band ${suggestion.band} cannot be converted to an AutoMuteZoneEntity"
+        }
+        val cleanBearing = suggestion.bearingDeg?.takeIf { it.isFinite() }
+        val isMrcdOrGatso = LockoutEngine.isMrcdOrGatsoBand(suggestion.band)
+        val freqTol = if (isMrcdOrGatso) MRCD_FREQ_TOLERANCE_GHZ else SUGGESTION_FREQ_TOLERANCE_GHZ
         return AutoMuteZoneEntity(
             id = UUID.randomUUID().toString(),
             source = AlertSource.RADAR.name,
@@ -903,12 +1264,22 @@ object AutoMuteIntelligenceEngine {
             radiusMeters = suggestion.recommendedRadiusMeters.coerceIn(100.0, 500.0),
             radarBand = suggestion.band.name,
             frequencyGhz = suggestion.frequencyGhz,
-            frequencyToleranceGhz = SUGGESTION_FREQ_TOLERANCE_GHZ,
+            frequencyToleranceGhz = freqTol,
+            bearingDeg = cleanBearing,
+            headingToleranceDeg = DEFAULT_HEADING_TOLERANCE_DEG,
+            matchHeading = (suggestion.matchHeading || isMrcdOrGatso) && cleanBearing != null,
             roadName = suggestion.roadName,
             origin = AutoMuteOrigin.SUGGESTION_ACCEPTED.name,
             hitCount = suggestion.hitCount.coerceAtLeast(1),
             enabled = true,
-            createdAtMs = nowMs
+            createdAtMs = nowMs,
+            suppressCameraCallout = if (suggestion.linkedCameraId != null || suggestion.mrcdConfirmed) {
+                true
+            } else {
+                suggestion.suppressCameraCallout
+            },
+            linkedCameraId = suggestion.linkedCameraId,
+            mrcdConfirmed = suggestion.mrcdConfirmed
         )
     }
 

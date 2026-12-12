@@ -15,6 +15,7 @@ import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
 import com.example.state.StandaloneLockoutCue
+import com.example.state.TrafficCamera
 import com.example.state.UnidenAlert
 import com.example.uniden.RadarSignalIntelligence
 import java.util.UUID
@@ -37,9 +38,19 @@ object LockoutEngine {
     const val MAX_AUTO_LEARN_PASSES = 8
     const val DEFAULT_FREQ_TOLERANCE_MHZ: Int = 5
     const val DEFAULT_FREQ_TOLERANCE_GHZ: Double = 0.005
+    const val LOW_SPEED_HEADING_GUARD_MPH: Double = 5.0
+    const val CAMERA_LOCKOUT_MIN_RADIUS_METERS: Double = 100.0
+    const val MRCD_CAMERA_CONFIRM_RADIUS_METERS: Double = 100.0
+    const val CAMERA_DIRECTION_TOLERANCE_DEG: Double = 55.0
     private const val CANDIDATE_RADIUS_METERS = 120.0
     private const val PASSED_CENTER_DEADZONE_METERS = 35.0
     private const val PASSED_BEARING_CUTOFF_DEG = 110.0
+
+    enum class CameraHeadingMatchMode {
+        DIRECTIONAL,
+        BIDIRECTIONAL,
+        OMNIDIRECTIONAL
+    }
 
     data class LockoutCandidate(
         val lat: Double,
@@ -50,7 +61,9 @@ object LockoutEngine {
         val roadName: String,
         var passCount: Int,
         var lastPassMs: Long,
-        val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz)
+        val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
+        var linkedCameraId: String? = null,
+        var mrcdConfirmed: Boolean = false
     )
 
     data class AudioSuppressionDecision(
@@ -65,6 +78,329 @@ object LockoutEngine {
 
     fun isEligibleForGeofenceMute(band: RadarBand): Boolean {
         return band == RadarBand.K || band == RadarBand.X || band == RadarBand.MRCD || band == RadarBand.GATSO
+    }
+
+    fun isMrcdOrGatsoBand(band: RadarBand): Boolean {
+        return band == RadarBand.MRCD || band == RadarBand.GATSO
+    }
+
+    /**
+     * Applies the `< 5 mph` last-valid-heading guard so GPS bearing drift while stopped or creeping
+     * through an intersection does not corrupt directional camera/lockout heading checks.
+     */
+    fun resolveEffectiveHeadingDeg(
+        speedMph: Double?,
+        currentHeadingDeg: Double?,
+        lastValidHeadingDeg: Double?
+    ): Double? {
+        val cleanCurrent = currentHeadingDeg?.takeIf { it.isFinite() }
+        val cleanLastValid = lastValidHeadingDeg?.takeIf { it.isFinite() }
+        return if (speedMph != null && speedMph.isFinite() && speedMph < LOW_SPEED_HEADING_GUARD_MPH) {
+            cleanLastValid ?: cleanCurrent
+        } else {
+            cleanCurrent ?: cleanLastValid
+        }
+    }
+
+    /**
+     * Circular heading-cone check supporting DIRECTIONAL, BIDIRECTIONAL, and OMNIDIRECTIONAL modes.
+     */
+    fun isHeadingAlignedForCameraLockout(
+        vehicleHeadingDeg: Double?,
+        targetBearingDeg: Double?,
+        toleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+        mode: CameraHeadingMatchMode = CameraHeadingMatchMode.DIRECTIONAL
+    ): Boolean {
+        if (mode == CameraHeadingMatchMode.OMNIDIRECTIONAL) return true
+        val cleanTarget = targetBearingDeg?.takeIf { it.isFinite() } ?: return true
+        val cleanVehicle = vehicleHeadingDeg?.takeIf { it.isFinite() } ?: return false
+        val cleanTol = if (toleranceDeg.isFinite()) toleranceDeg else AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+        val safeTol = cleanTol.coerceIn(15.0, 90.0)
+        val forwardDelta = AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(cleanVehicle, cleanTarget)
+        if (forwardDelta <= safeTol) return true
+        if (mode == CameraHeadingMatchMode.BIDIRECTIONAL) {
+            val reverseTarget = (cleanTarget + 180.0) % 360.0
+            val reverseDelta = AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(cleanVehicle, reverseTarget)
+            return reverseDelta <= safeTol
+        }
+        return false
+    }
+
+    /**
+     * Matches a cached SC/RLC [TrafficCamera] pin against active [GeoLockoutRule] entries
+     * where `enabled == true` and `suppressCameraCallout == true`.
+     *
+     * Strategy:
+     * - Step A (Direct Link): If an enabled rule has `linkedCameraId == camera.id` and aligns with
+     *   the directional heading cone (guarded by [lastValidHeadingDeg] when `speedMph < 5 mph`),
+     *   return the closest direct match immediately.
+     * - Step B (Spatial + Heading Fallback): Otherwise match via Haversine distance within
+     *   `max(rule.radiusMeters, 100.0)` meters plus circular heading-cone alignment honoring the
+     *   camera's direction tag (`camera.bearingDeg`) when present. Return the closest match.
+     *
+     * Does not require a radar band match for suppressing a camera callout.
+     * Ka, Laser, and POP radar bands remain strictly protected from geofence/camera muting.
+     */
+    fun findMatchingCameraLockout(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>,
+        vehicleHeadingDeg: Double? = null,
+        speedMph: Double? = null,
+        lastValidHeadingDeg: Double? = null,
+        headingMode: CameraHeadingMatchMode = CameraHeadingMatchMode.DIRECTIONAL
+    ): GeoLockoutRule? {
+        if (lockouts.isEmpty() || !camera.lat.isFinite() || !camera.lng.isFinite()) return null
+        val camPt = LatLngPoint(camera.lat, camera.lng)
+        val effectiveHeading = resolveEffectiveHeadingDeg(
+            speedMph = speedMph,
+            currentHeadingDeg = vehicleHeadingDeg,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
+
+        fun matchesHeadingForRule(rule: GeoLockoutRule): Boolean {
+            if (headingMode == CameraHeadingMatchMode.OMNIDIRECTIONAL) return true
+            val camDir = camera.bearingDeg?.takeIf { it.isFinite() }
+            if (camDir != null &&
+                !isHeadingAlignedForCameraLockout(
+                    vehicleHeadingDeg = effectiveHeading,
+                    targetBearingDeg = camDir,
+                    toleranceDeg = CAMERA_DIRECTION_TOLERANCE_DEG,
+                    mode = headingMode
+                )
+            ) {
+                return false
+            }
+            val ruleBearing = rule.bearingDeg?.takeIf { it.isFinite() }
+            if (ruleBearing != null) {
+                val rawTol = rule.headingToleranceDeg
+                val ruleTol = (if (rawTol.isFinite()) rawTol else AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG)
+                    .coerceIn(15.0, 90.0)
+                if (!isHeadingAlignedForCameraLockout(
+                        vehicleHeadingDeg = effectiveHeading,
+                        targetBearingDeg = ruleBearing,
+                        toleranceDeg = ruleTol,
+                        mode = headingMode
+                    )
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // Step A: Direct linkedCameraId match
+        var bestDirect: GeoLockoutRule? = null
+        var bestDirectDist = Double.POSITIVE_INFINITY
+        for (i in lockouts.indices) {
+            val rule = lockouts[i]
+            if (!rule.enabled || !rule.suppressCameraCallout) continue
+            if (rule.linkedCameraId != camera.id) continue
+            if (!matchesHeadingForRule(rule)) continue
+            val dist = if (rule.lat.isFinite() && rule.lng.isFinite()) {
+                AheadFilter.haversineMeters(camPt, LatLngPoint(rule.lat, rule.lng))
+            } else {
+                0.0
+            }
+            if (dist < bestDirectDist) {
+                bestDirectDist = dist
+                bestDirect = rule
+            }
+        }
+        if (bestDirect != null) return bestDirect
+
+        // Step B: Spatial Haversine fallback within max(rule.radiusMeters, 100 m) + heading cone
+        var bestSpatial: GeoLockoutRule? = null
+        var bestSpatialDist = Double.POSITIVE_INFINITY
+        for (i in lockouts.indices) {
+            val rule = lockouts[i]
+            if (!rule.enabled || !rule.suppressCameraCallout) continue
+            if (!rule.lat.isFinite() || !rule.lng.isFinite()) continue
+            val cleanRadius = if (rule.radiusMeters.isFinite()) rule.radiusMeters else CAMERA_LOCKOUT_MIN_RADIUS_METERS
+            val maxDist = maxOf(cleanRadius.coerceIn(40.0, 600.0), CAMERA_LOCKOUT_MIN_RADIUS_METERS)
+            val dist = AheadFilter.haversineMeters(camPt, LatLngPoint(rule.lat, rule.lng))
+            if (!dist.isFinite() || dist > maxDist) continue
+            if (!matchesHeadingForRule(rule)) continue
+            if (dist < bestSpatialDist) {
+                bestSpatialDist = dist
+                bestSpatial = rule
+            }
+        }
+        return bestSpatial
+    }
+
+    fun findMatchingCameraLockout(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>,
+        location: Location,
+        lastValidHeadingDeg: Double? = null,
+        headingMode: CameraHeadingMatchMode = CameraHeadingMatchMode.DIRECTIONAL
+    ): GeoLockoutRule? {
+        val heading = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
+        val speedMph = if (location.hasSpeed() && location.speed.isFinite()) {
+            location.speed.toDouble() * 2.23693629
+        } else {
+            null
+        }
+        return findMatchingCameraLockout(
+            camera = camera,
+            lockouts = lockouts,
+            vehicleHeadingDeg = heading,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg,
+            headingMode = headingMode
+        )
+    }
+
+    /**
+     * Finds an existing enabled [GeoLockoutRule] at a cached camera intersection to update with
+     * `mrcdConfirmed = true` when an MRCD/GATSO encounter confirms the fixed camera.
+     * Strictly refuses to match protected radar bands (Ka, Laser, POP).
+     */
+    fun findExistingLockoutForMrcdCamera(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>,
+        vehicleHeadingDeg: Double? = null,
+        speedMph: Double? = null,
+        lastValidHeadingDeg: Double? = null,
+        headingMode: CameraHeadingMatchMode = CameraHeadingMatchMode.DIRECTIONAL
+    ): GeoLockoutRule? {
+        if (lockouts.isEmpty() || !camera.lat.isFinite() || !camera.lng.isFinite()) return null
+        val eligible = lockouts.filter { rule ->
+            rule.enabled && !AutoMuteIntelligenceEngine.isRadarBandProtected(rule.band)
+        }
+        if (eligible.isEmpty()) return null
+        val camPt = LatLngPoint(camera.lat, camera.lng)
+        val effectiveHeading = resolveEffectiveHeadingDeg(
+            speedMph = speedMph,
+            currentHeadingDeg = vehicleHeadingDeg,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
+
+        fun matchesHeading(rule: GeoLockoutRule): Boolean {
+            if (headingMode == CameraHeadingMatchMode.OMNIDIRECTIONAL) return true
+            val camDir = camera.bearingDeg?.takeIf { it.isFinite() }
+            if (camDir != null &&
+                !isHeadingAlignedForCameraLockout(
+                    vehicleHeadingDeg = effectiveHeading,
+                    targetBearingDeg = camDir,
+                    toleranceDeg = CAMERA_DIRECTION_TOLERANCE_DEG,
+                    mode = headingMode
+                )
+            ) {
+                return false
+            }
+            val ruleBearing = rule.bearingDeg?.takeIf { it.isFinite() }
+            if (ruleBearing != null) {
+                if (!isHeadingAlignedForCameraLockout(
+                        vehicleHeadingDeg = effectiveHeading,
+                        targetBearingDeg = ruleBearing,
+                        toleranceDeg = rule.headingToleranceDeg,
+                        mode = headingMode
+                    )
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        // Direct link check first (even if user disabled camera callout suppression on this lockout)
+        val direct = eligible
+            .filter { it.linkedCameraId == camera.id && matchesHeading(it) }
+            .minByOrNull { rule ->
+                if (rule.lat.isFinite() && rule.lng.isFinite()) {
+                    AheadFilter.haversineMeters(camPt, LatLngPoint(rule.lat, rule.lng))
+                } else {
+                    0.0
+                }
+            }
+        if (direct != null) return direct
+
+        // Spatial fallback within max(rule.radiusMeters, 100 m)
+        var best: GeoLockoutRule? = null
+        var bestDist = Double.POSITIVE_INFINITY
+        for (i in eligible.indices) {
+            val rule = eligible[i]
+            if (!rule.lat.isFinite() || !rule.lng.isFinite()) continue
+            val cleanRadius = if (rule.radiusMeters.isFinite()) rule.radiusMeters else MRCD_CAMERA_CONFIRM_RADIUS_METERS
+            val maxDist = maxOf(cleanRadius.coerceIn(40.0, 600.0), MRCD_CAMERA_CONFIRM_RADIUS_METERS)
+            val dist = AheadFilter.haversineMeters(camPt, LatLngPoint(rule.lat, rule.lng))
+            if (!dist.isFinite() || dist > maxDist) continue
+            if (!matchesHeading(rule)) continue
+            if (dist < bestDist) {
+                bestDist = dist
+                best = rule
+            }
+        }
+        return best
+    }
+
+    /**
+     * Marks an existing intersection lockout rule as MRCD-confirmed, attaches [camera].id if unset,
+     * and increments its hit/pass count.
+     */
+    fun confirmLockoutWithMrcdCamera(
+        rule: GeoLockoutRule,
+        camera: TrafficCamera
+    ): GeoLockoutRule {
+        return rule.copy(
+            mrcdConfirmed = true,
+            linkedCameraId = rule.linkedCameraId ?: camera.id,
+            passCount = rule.passCount.coerceAtLeast(1) + 1
+        )
+    }
+
+    /**
+     * Creates a camera-linked SC/RLC [GeoLockoutRule] defaulting `suppressCameraCallout = true`.
+     * Returns null if [band] is strictly protected (Ka, Laser, POP).
+     */
+    fun createCameraLinkedLockoutRule(
+        camera: TrafficCamera,
+        band: RadarBand = RadarBand.MRCD,
+        frequencyGhz: Double? = null,
+        radiusMeters: Double = CAMERA_LOCKOUT_MIN_RADIUS_METERS,
+        bearingDeg: Double? = camera.bearingDeg,
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+        suppressCameraCallout: Boolean = true,
+        mrcdConfirmed: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): GeoLockoutRule? {
+        if (AutoMuteIntelligenceEngine.isRadarBandProtected(band)) return null
+        if (!camera.lat.isFinite() || !camera.lng.isFinite()) return null
+        val cleanBearing = bearingDeg?.takeIf { it.isFinite() }
+        val cleanRadius = (if (radiusMeters.isFinite()) radiusMeters else CAMERA_LOCKOUT_MIN_RADIUS_METERS)
+            .coerceIn(CAMERA_LOCKOUT_MIN_RADIUS_METERS, 600.0)
+        val cleanTolerance = (if (headingToleranceDeg.isFinite()) {
+            headingToleranceDeg
+        } else {
+            AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+        }).coerceIn(15.0, 90.0)
+        val freqTol = if (isMrcdOrGatsoBand(band)) {
+            AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ
+        } else {
+            DEFAULT_FREQ_TOLERANCE_GHZ
+        }
+        return GeoLockoutRule(
+            id = UUID.randomUUID().toString(),
+            lat = camera.lat,
+            lng = camera.lng,
+            radiusMeters = cleanRadius,
+            band = band,
+            frequencyGhz = frequencyGhz,
+            frequencyToleranceGhz = freqTol,
+            bearingDeg = cleanBearing,
+            headingToleranceDeg = cleanTolerance,
+            matchHeading = cleanBearing != null,
+            roadName = camera.roadName.ifBlank { camera.type.label },
+            isAutoLearned = false,
+            passCount = 1,
+            enabled = true,
+            createdAtMs = nowMs,
+            frequencyMhz = Bogey.normalizeGhzToMhz(frequencyGhz),
+            suppressCameraCallout = suppressCameraCallout,
+            linkedCameraId = camera.id,
+            mrcdConfirmed = mrcdConfirmed
+        )
     }
 
     /**
@@ -97,7 +433,8 @@ object LockoutEngine {
         if (!carLat.isFinite() || !carLng.isFinite() || !zoneLat.isFinite() || !zoneLng.isFinite()) {
             return false
         }
-        val safeRadius = radiusMeters.coerceIn(40.0, 600.0)
+        val safeRadius = (if (radiusMeters.isFinite()) radiusMeters else CANDIDATE_RADIUS_METERS)
+            .coerceIn(40.0, 600.0)
         val carPt = LatLngPoint(carLat, carLng)
         val zonePt = LatLngPoint(zoneLat, zoneLng)
         val dist = AheadFilter.haversineMeters(carPt, zonePt)
@@ -113,7 +450,12 @@ object LockoutEngine {
             if (cleanVehicleHeading == null) {
                 return false
             }
-            val tol = headingToleranceDeg.coerceIn(15.0, 90.0)
+            val cleanTol = if (headingToleranceDeg.isFinite()) {
+                headingToleranceDeg
+            } else {
+                AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
+            }
+            val tol = cleanTol.coerceIn(15.0, 90.0)
             if (AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(cleanVehicleHeading, cleanZoneBearing) > tol) {
                 return false
             }
@@ -320,7 +662,8 @@ object LockoutEngine {
         capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): GeoLockoutRule? {
         if (bogey.isJunked || !isEligibleForGeofenceMute(bogey.band)) return null
-        val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        if (!location.latitude.isFinite() || !location.longitude.isFinite()) return null
+        val bearing = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
         val omniFallback = !capabilities.supportsArrows || bogey.direction == RadarDirection.UNKNOWN
 
         return lockouts.firstOrNull { rule ->
@@ -341,8 +684,9 @@ object LockoutEngine {
             }
             val ruleFreqMhz = rule.frequencyMhz ?: Bogey.normalizeGhzToMhz(rule.frequencyGhz)
             val bogeyFreqMhz = bogey.frequencyMhz
+            val safeFreqTolGhz = if (rule.frequencyToleranceGhz.isFinite()) rule.frequencyToleranceGhz else DEFAULT_FREQ_TOLERANCE_GHZ
             if (ruleFreqMhz != null && bogeyFreqMhz != null) {
-                val tolMhz = (rule.frequencyToleranceGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
+                val tolMhz = (safeFreqTolGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
                 if (!RadarSignalIntelligence.frequenciesMatchMhz(ruleFreqMhz, bogeyFreqMhz, tolMhz)) {
                     return@firstOrNull false
                 }
@@ -358,7 +702,8 @@ object LockoutEngine {
         capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
     ): GeoLockoutRule? {
         if (alert.isJunked || !isEligibleForGeofenceMute(alert.band)) return null
-        val bearing = if (location.hasBearing()) location.bearing.toDouble() else null
+        if (!location.latitude.isFinite() || !location.longitude.isFinite()) return null
+        val bearing = if (location.hasBearing() && location.bearing.isFinite()) location.bearing.toDouble() else null
         val omniFallback = !capabilities.supportsArrows || alert.direction == RadarDirection.UNKNOWN
         val alertFreqMhz = alert.frequencyMhz ?: Bogey.normalizeGhzToMhz(alert.frequencyGhz)
 
@@ -379,13 +724,14 @@ object LockoutEngine {
                 return@firstOrNull false
             }
             val ruleFreqMhz = rule.frequencyMhz ?: Bogey.normalizeGhzToMhz(rule.frequencyGhz)
+            val safeFreqTolGhz = if (rule.frequencyToleranceGhz.isFinite()) rule.frequencyToleranceGhz else DEFAULT_FREQ_TOLERANCE_GHZ
             if (ruleFreqMhz != null && alertFreqMhz != null) {
-                val tolMhz = (rule.frequencyToleranceGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
+                val tolMhz = (safeFreqTolGhz * 1_000.0).roundToInt().coerceAtLeast(DEFAULT_FREQ_TOLERANCE_MHZ)
                 if (!RadarSignalIntelligence.frequenciesMatchMhz(ruleFreqMhz, alertFreqMhz, tolMhz)) {
                     return@firstOrNull false
                 }
             } else if (rule.frequencyGhz != null && alert.frequencyGhz != null &&
-                !RadarSignalIntelligence.frequenciesMatch(rule.frequencyGhz, alert.frequencyGhz, rule.frequencyToleranceGhz)
+                !RadarSignalIntelligence.frequenciesMatch(rule.frequencyGhz, alert.frequencyGhz, safeFreqTolGhz)
             ) {
                 return@firstOrNull false
             }

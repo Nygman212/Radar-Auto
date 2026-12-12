@@ -75,7 +75,9 @@ data class AlertHistoryEntity(
     val sabreType: String? = null,
     val sabreDescription: String = "",
     val sabreHitCount: Int = 1,
-    val sabreConfidenceThumbs: Int = 1
+    val sabreConfidenceThumbs: Int = 1,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 ) {
     fun alertSource(): AlertSource =
         AlertSource.entries.firstOrNull { it.name == source } ?: AlertSource.RADAR
@@ -129,7 +131,9 @@ data class AlertHistoryEntity(
             excludedWeakSignal = excludedWeakSignal,
             isBsmFlagged = isBsmFlagged,
             telemetryTickCount = telemetryTickCount.coerceAtLeast(1),
-            tripSessionId = tripSessionId
+            tripSessionId = tripSessionId,
+            linkedCameraId = linkedCameraId,
+            mrcdConfirmed = mrcdConfirmed
         )
     }
 
@@ -186,7 +190,9 @@ data class AlertHistoryEntity(
                 tagsCsv = encounter.tags.joinToString(",") { it.name },
                 aiConfidence = encounter.aiConfidence,
                 aiExplanation = encounter.aiExplanation,
-                aiTagged = encounter.aiTagged
+                aiTagged = encounter.aiTagged,
+                linkedCameraId = encounter.linkedCameraId,
+                mrcdConfirmed = encounter.mrcdConfirmed
             )
         }
 
@@ -240,7 +246,10 @@ data class AutoMuteZoneEntity(
     val origin: String = AutoMuteOrigin.MANUAL_HEATMAP.name,
     val hitCount: Int = 1,
     val enabled: Boolean = true,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val suppressCameraCallout: Boolean = true,
+    val linkedCameraId: String? = null,
+    val mrcdConfirmed: Boolean = false
 ) {
     fun alertSource(): AlertSource =
         AlertSource.entries.firstOrNull { it.name == source } ?: AlertSource.RADAR
@@ -272,7 +281,10 @@ data class AutoMuteZoneEntity(
             isAutoLearned = resolvedOrigin() == AutoMuteOrigin.SUGGESTION_ACCEPTED,
             passCount = hitCount,
             enabled = enabled,
-            createdAtMs = createdAtMs
+            createdAtMs = createdAtMs,
+            suppressCameraCallout = suppressCameraCallout,
+            linkedCameraId = linkedCameraId,
+            mrcdConfirmed = mrcdConfirmed
         )
     }
 
@@ -297,7 +309,10 @@ data class AutoMuteZoneEntity(
                 origin = origin.name,
                 hitCount = rule.passCount.coerceAtLeast(1),
                 enabled = rule.enabled,
-                createdAtMs = rule.createdAtMs
+                createdAtMs = rule.createdAtMs,
+                suppressCameraCallout = rule.suppressCameraCallout,
+                linkedCameraId = rule.linkedCameraId,
+                mrcdConfirmed = rule.mrcdConfirmed
             )
         }
     }

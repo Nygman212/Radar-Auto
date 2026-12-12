@@ -9,11 +9,13 @@ import com.example.BuildConfig
 import com.example.db.RadarAlertDatabase
 import com.example.db.TrafficCameraDao
 import com.example.db.TrafficCameraEntity
+import com.example.lockout.LockoutEngine
 import com.example.sabre.AheadFilter
 import com.example.state.ActiveCameraAlert
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteSlotType
+import com.example.state.GeoLockoutRule
 import com.example.state.LatLngPoint
 import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
@@ -1172,11 +1174,103 @@ object TrafficCameraAlertEngine {
     const val ALERT_LOOKAHEAD_METERS: Double = 650.0 // ~0.40 miles
     const val ALERT_CONE_HALF_ANGLE_DEG: Double = 38.0
     const val CAMERA_HEADING_TOLERANCE_DEG: Double = 55.0
+    const val MRCD_CAMERA_MATCH_RADIUS_METERS: Double = 100.0
+    const val LOW_SPEED_HEADING_GUARD_MPH: Double = LockoutEngine.LOW_SPEED_HEADING_GUARD_MPH
 
     fun isCameraTypeEnabled(type: TrafficCameraType, settings: RadarHudSettings): Boolean = when (type) {
         TrafficCameraType.SPEED_CAMERA -> settings.speedCameraAlertsEnabled
         TrafficCameraType.RED_LIGHT_CAMERA -> settings.redLightCameraAlertsEnabled
         TrafficCameraType.COMBINED -> settings.speedCameraAlertsEnabled || settings.redLightCameraAlertsEnabled
+    }
+
+    /**
+     * Matches a cached SC/RLC [TrafficCamera] pin against active [GeoLockoutRule] entries using
+     * direct `linkedCameraId` matching first and Haversine radius + directional heading cone
+     * fallback (with `< 5 mph` last-valid-heading guard).
+     */
+    fun findMatchingLockout(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>,
+        vehicleHeadingDeg: Double? = null,
+        speedMph: Double? = null,
+        lastValidHeadingDeg: Double? = null,
+        headingMode: LockoutEngine.CameraHeadingMatchMode = LockoutEngine.CameraHeadingMatchMode.DIRECTIONAL
+    ): GeoLockoutRule? {
+        return LockoutEngine.findMatchingCameraLockout(
+            camera = camera,
+            lockouts = lockouts,
+            vehicleHeadingDeg = vehicleHeadingDeg,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg,
+            headingMode = headingMode
+        )
+    }
+
+    fun isCameraSuppressedByLockout(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>,
+        vehicleHeadingDeg: Double? = null,
+        speedMph: Double? = null,
+        lastValidHeadingDeg: Double? = null,
+        headingMode: LockoutEngine.CameraHeadingMatchMode = LockoutEngine.CameraHeadingMatchMode.DIRECTIONAL
+    ): Boolean {
+        return findMatchingLockout(
+            camera = camera,
+            lockouts = lockouts,
+            vehicleHeadingDeg = vehicleHeadingDeg,
+            speedMph = speedMph,
+            lastValidHeadingDeg = lastValidHeadingDeg,
+            headingMode = headingMode
+        ) != null
+    }
+
+    /**
+     * Finds the nearest cached SC/RLC camera pin within [maxRadiusMeters] (default `100 m`) of an
+     * incoming encounter point. When the camera carries a direction tag (`bearingDeg != null`),
+     * enforces directional heading-cone alignment (using [lastValidHeadingDeg] when `< 5 mph`).
+     */
+    fun findNearestCameraForMrcdConfirmation(
+        lat: Double,
+        lng: Double,
+        headingDeg: Double?,
+        cameras: List<TrafficCamera>,
+        maxRadiusMeters: Double = MRCD_CAMERA_MATCH_RADIUS_METERS,
+        speedMph: Double? = null,
+        lastValidHeadingDeg: Double? = null,
+        headingToleranceDeg: Double = CAMERA_HEADING_TOLERANCE_DEG
+    ): TrafficCamera? {
+        if (cameras.isEmpty() || !lat.isFinite() || !lng.isFinite()) return null
+        val targetPt = LatLngPoint(lat, lng)
+        val safeRadius = (if (maxRadiusMeters.isFinite()) maxRadiusMeters else MRCD_CAMERA_MATCH_RADIUS_METERS)
+            .coerceIn(25.0, 300.0)
+        val effectiveHeading = LockoutEngine.resolveEffectiveHeadingDeg(
+            speedMph = speedMph,
+            currentHeadingDeg = headingDeg,
+            lastValidHeadingDeg = lastValidHeadingDeg
+        )
+        val safeTol = (if (headingToleranceDeg.isFinite()) headingToleranceDeg else CAMERA_HEADING_TOLERANCE_DEG)
+            .coerceIn(15.0, 90.0)
+
+        var bestCam: TrafficCamera? = null
+        var bestDist = Double.POSITIVE_INFINITY
+        for (i in cameras.indices) {
+            val cam = cameras[i]
+            if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
+            val dist = AheadFilter.haversineMeters(targetPt, LatLngPoint(cam.lat, cam.lng))
+            if (!dist.isFinite() || dist > safeRadius) continue
+
+            val camDir = cam.bearingDeg?.takeIf { it.isFinite() }
+            if (camDir != null) {
+                if (effectiveHeading == null) continue
+                if (angularDifferenceDeg(effectiveHeading, camDir) > safeTol) continue
+            }
+
+            if (dist < bestDist) {
+                bestDist = dist
+                bestCam = cam
+            }
+        }
+        return bestCam
     }
 
     fun findNearestAheadCamera(
@@ -1185,24 +1279,27 @@ object TrafficCameraAlertEngine {
         settings: RadarHudSettings,
         nowMs: Long = System.currentTimeMillis()
     ): ActiveCameraAlert? {
-        if (cameras.isEmpty()) return null
+        if (cameras.isEmpty() || !location.latitude.isFinite() || !location.longitude.isFinite()) return null
         val carPt = LatLngPoint(location.latitude, location.longitude)
-        val hasHeading = location.hasBearing() && (!location.hasSpeed() || location.speed >= 1.5f)
-        val carHeading = location.bearing.toDouble()
+        val hasHeading = location.hasBearing() &&
+            location.bearing.isFinite() &&
+            (!location.hasSpeed() || (location.speed.isFinite() && location.speed >= 1.5f))
+        val carHeading = if (hasHeading) location.bearing.toDouble() else 0.0
 
         var best: ActiveCameraAlert? = null
         for (cam in cameras) {
             if (!isCameraTypeEnabled(cam.type, settings)) continue
+            if (!cam.lat.isFinite() || !cam.lng.isFinite()) continue
             val camPt = LatLngPoint(cam.lat, cam.lng)
             val dist = AheadFilter.haversineMeters(carPt, camPt)
-            if (dist > ALERT_LOOKAHEAD_METERS || dist < 12.0) continue
+            if (!dist.isFinite() || dist > ALERT_LOOKAHEAD_METERS || dist < 12.0) continue
 
             if (hasHeading) {
                 val bearingToCam = AheadFilter.bearingDegrees(carPt, camPt)
                 val angleDiff = angularDifferenceDeg(carHeading, bearingToCam)
                 if (angleDiff > ALERT_CONE_HALF_ANGLE_DEG) continue
 
-                val camDir = cam.bearingDeg
+                val camDir = cam.bearingDeg?.takeIf { it.isFinite() }
                 if (camDir != null && angularDifferenceDeg(carHeading, camDir) > CAMERA_HEADING_TOLERANCE_DEG) {
                     continue
                 }

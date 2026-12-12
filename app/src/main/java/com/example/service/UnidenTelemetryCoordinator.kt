@@ -118,7 +118,8 @@ class UnidenTelemetryCoordinator(
     private val tripTracker: TripSessionTracker,
     val sessionManager: SessionManager = SessionManager(),
     private val onActiveRadarVisualChanged: () -> Unit = {},
-    private val sendActiveAdapterCommand: (DetectorCommand) -> Boolean = { bleManager.sendDetectorCommand(it) }
+    private val sendActiveAdapterCommand: (DetectorCommand) -> Boolean = { bleManager.sendDetectorCommand(it) },
+    private val onEvaluateLiveMrcdCameraConfirmation: ((UnidenAlert, Location, Double) -> GeoLockoutRule?)? = null
 ) {
     companion object {
         /** Independent active-bogey staleness TTL (separate from 5s BLE connection keepalive watchdog). */
@@ -632,9 +633,19 @@ class UnidenTelemetryCoordinator(
             } else {
                 null
             }
-            if (matchedZone != null || matchedRule != null) {
+            val cameraConfirmedRule = if (loc != null && LockoutEngine.isMrcdOrGatsoBand(effectiveAlert.band)) {
+                onEvaluateLiveMrcdCameraConfirmation?.invoke(effectiveAlert, loc, speedMph)
+            } else {
+                null
+            }
+            val effectiveMatchedRule = matchedRule ?: cameraConfirmedRule
+            if (matchedZone != null || effectiveMatchedRule != null) {
                 encounterTracker.markActiveSessionAsBsm(effectiveAlert.band)
                 val omniFallback = !capabilities.supportsArrows || effectiveAlert.direction == RadarDirection.UNKNOWN
+                val isMrcdCameraConfirmed = cameraConfirmedRule?.mrcdConfirmed == true ||
+                    matchedZone?.mrcdConfirmed == true ||
+                    effectiveMatchedRule?.mrcdConfirmed == true
+                val mrcdNote = if (isMrcdCameraConfirmed) " • MRCD Confirmed" else ""
                 val lockoutReason = when {
                     matchedZone != null -> {
                         val dirNote = when {
@@ -642,16 +653,16 @@ class UnidenTelemetryCoordinator(
                             matchedZone.matchHeading && matchedZone.bearingDeg != null -> " • Directional"
                             else -> ""
                         }
-                        "GPS Lockout (${matchedZone.roadName.ifBlank { effectiveAlert.band.displayName }}$dirNote)"
+                        "GPS Lockout (${matchedZone.roadName.ifBlank { effectiveAlert.band.displayName }}$dirNote$mrcdNote)"
                     }
                     else -> {
-                        val rule = matchedRule!!
+                        val rule = effectiveMatchedRule!!
                         val dirNote = when {
                             omniFallback -> " • 360° Omni"
                             rule.bearingDeg != null -> " • Directional"
                             else -> ""
                         }
-                        "GPS Lockout (${rule.roadName.ifBlank { effectiveAlert.band.displayName }}$dirNote)"
+                        "GPS Lockout (${rule.roadName.ifBlank { effectiveAlert.band.displayName }}$dirNote$mrcdNote)"
                     }
                 }
                 val lockoutFreqMhz = effectiveAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(effectiveAlert.frequencyGhz)
@@ -1161,8 +1172,25 @@ class UnidenTelemetryCoordinator(
         val detectorHardwareMuted = activeAlert.isMuted || RadarAppState.r8Muted.value
 
         val nextReason = when {
-            matchedZone != null -> "GPS Lockout (${matchedZone.roadName.ifBlank { activeAlert.band.displayName }})"
-            suppression.matchedLockout != null -> suppression.reason ?: "GPS Lockout"
+            matchedZone != null -> {
+                val omniFallback = !capabilities.supportsArrows || activeAlert.direction == RadarDirection.UNKNOWN
+                val dirNote = when {
+                    omniFallback -> " • 360° Omni"
+                    matchedZone.matchHeading && matchedZone.bearingDeg != null -> " • Directional"
+                    else -> ""
+                }
+                val mrcdNote = if (matchedZone.mrcdConfirmed) " • MRCD Confirmed" else ""
+                "GPS Lockout (${matchedZone.roadName.ifBlank { activeAlert.band.displayName }}$dirNote$mrcdNote)"
+            }
+            suppression.matchedLockout != null -> {
+                val base = suppression.reason ?: "GPS Lockout"
+                if (suppression.matchedLockout.mrcdConfirmed && !base.contains("MRCD Confirmed", ignoreCase = true)) {
+                    if (base.endsWith(")")) base.dropLast(1) + " • MRCD Confirmed)"
+                    else "$base • MRCD Confirmed"
+                } else {
+                    base
+                }
+            }
             tapMuted -> {
                 val rem = RadarAppState.remainingAlertMuteSeconds(activeAlert.id, nowMs)
                 if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"

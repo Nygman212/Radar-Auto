@@ -339,6 +339,32 @@ class AlertDatabaseRepository(
         }
     }
 
+    suspend fun markAutoMuteZoneMrcdConfirmed(
+        zoneId: String,
+        linkedCameraId: String?,
+        matchedAtMs: Long = clock()
+    ) {
+        if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
+        withContext(Dispatchers.IO) {
+            zoneDao.markZoneMrcdConfirmed(zoneId, linkedCameraId, matchedAtMs)
+            cachedAutoMuteZones = zoneDao.getAllZones()
+        }
+    }
+
+    suspend fun updateAutoMuteZoneSuppressCameraCallout(
+        zoneId: String,
+        suppressCameraCallout: Boolean
+    ) {
+        withContext(Dispatchers.IO) {
+            zoneDao.updateZoneSuppressCameraCallout(zoneId, suppressCameraCallout)
+            cachedAutoMuteZones = zoneDao.getAllZones()
+        }
+    }
+
     suspend fun deleteAutoMuteZone(zoneId: String) {
         withContext(Dispatchers.IO) {
             zoneDao.deleteZone(zoneId)

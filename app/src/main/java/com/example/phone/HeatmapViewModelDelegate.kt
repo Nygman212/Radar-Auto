@@ -227,13 +227,15 @@ internal class HeatmapViewModelDelegate(
             alertEncounters,
             autoMuteZones,
             rejectedSuggestions,
-            settings.map { it.heatmapWeakSignalThresholdTen }.distinctUntilChanged()
-        ) { allRadar, zones, rejected, weakThreshold ->
+            settings.map { it.heatmapWeakSignalThresholdTen }.distinctUntilChanged(),
+            RadarAppState.trafficCameras
+        ) { allRadar, zones, rejected, weakThreshold, cameras ->
             AutoMuteIntelligenceEngine.generateStaticLowValueSuggestions(
                 radarEncounters = allRadar,
                 activeZones = zones,
                 rejectedSuggestions = rejected,
-                weakSignalThresholdTen = weakThreshold
+                weakSignalThresholdTen = weakThreshold,
+                cachedCameras = cameras
             )
         }
             .distinctUntilChanged()
@@ -353,6 +355,8 @@ internal class HeatmapViewModelDelegate(
 
     fun acceptAutoMuteSuggestion(suggestion: AutoMuteSuggestion): AutoMuteZoneEntity {
         val zone = AutoMuteIntelligenceEngine.createZoneFromSuggestion(suggestion)
+        RadarAppState.removePendingMrcdCameraSuggestion(suggestion.id)
+        RadarAppState.removePendingMrcdCameraSuggestion(suggestion.fingerprintKey)
         scope.launch {
             alertDbRepository.saveAutoMuteZone(zone)
             RadarAppState.appendLog(
@@ -365,6 +369,8 @@ internal class HeatmapViewModelDelegate(
 
     fun rejectAutoMuteSuggestion(suggestion: AutoMuteSuggestion) {
         val rejected = AutoMuteIntelligenceEngine.createRejectedFromSuggestion(suggestion)
+        RadarAppState.removePendingMrcdCameraSuggestion(suggestion.id)
+        RadarAppState.removePendingMrcdCameraSuggestion(suggestion.fingerprintKey)
         scope.launch {
             alertDbRepository.rejectSuggestion(rejected)
             RadarAppState.appendLog("AUTO-MUTE", "Rejected auto-mute suggestion at ${suggestion.roadName}")

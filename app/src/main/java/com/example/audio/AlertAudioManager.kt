@@ -1,6 +1,7 @@
 package com.example.audio
 
 import android.content.Context
+import android.location.Location
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -10,7 +11,9 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.service.TrafficCameraAlertEngine
 import com.example.service.VoiceAlertPolicy
+import com.example.state.GeoLockoutRule
 import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
@@ -19,6 +22,8 @@ import com.example.state.RadarHudSettings
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
 import com.example.state.ThreatDistanceFormatter
+import com.example.state.TrafficCamera
+import com.example.state.TrafficCameraType
 import com.example.state.UnidenAlert
 import com.example.theme.ResolvedRuntimeTheme
 import com.example.theme.RuntimeThemeResolver
@@ -405,6 +410,44 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
             settings: RadarHudSettings,
             isThreatAlertSpeech: Boolean
         ): Boolean = settings.audioDuckingEnabled && isThreatAlertSpeech
+
+        /**
+         * Determines whether audio/TTS for an approaching SC or RLC [TrafficCamera] should be
+         * suppressed due to a matching enabled geofence lockout (`suppressCameraCallout == true`),
+         * manual/instant mute, speed-limit mute, or low-speed voice suppression policy.
+         */
+        fun shouldSuppressCameraCallout(
+            camera: TrafficCamera,
+            lockouts: List<GeoLockoutRule>,
+            location: Location?,
+            speedMph: Double,
+            speedLimitMph: Int?,
+            settings: RadarHudSettings,
+            lastValidHeadingDeg: Double? = null,
+            isManuallyOrInstantlyMuted: Boolean = false
+        ): Boolean {
+            if (isManuallyOrInstantlyMuted) return true
+            val safeSpeedMph = if (speedMph.isFinite()) speedMph else 0.0
+            val vehicleHeading = location?.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble()
+            if (settings.autoLockoutsEnabled &&
+                TrafficCameraAlertEngine.isCameraSuppressedByLockout(
+                    camera = camera,
+                    lockouts = lockouts,
+                    vehicleHeadingDeg = vehicleHeading,
+                    speedMph = safeSpeedMph,
+                    lastValidHeadingDeg = lastValidHeadingDeg
+                )
+            ) {
+                return true
+            }
+            if (shouldMuteAllAudioForSpeedLimit(settings, safeSpeedMph, speedLimitMph)) {
+                return true
+            }
+            if (VoiceAlertPolicy.shouldSuppressVoiceForSpeed(safeSpeedMph, speedLimitMph, settings)) {
+                return true
+            }
+            return false
+        }
     }
 
     private data class PendingSpeech(
@@ -1245,6 +1288,43 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         }
         if (activeCueLeases.isNotEmpty()) return true
         return synchronized(pendingQueue) { pendingQueue.isNotEmpty() }
+    }
+
+    /**
+     * Announces an approaching SC/RLC [TrafficCamera] via TTS unless suppressed by an active
+     * camera-suppressing [GeoLockoutRule] (honoring `< 5 mph` [lastValidHeadingDeg]), manual/instant
+     * mute, or speed-limit quiet policy. Returns `true` when speech was queued, `false` if suppressed.
+     */
+    fun announceTrafficCamera(
+        camera: TrafficCamera,
+        lockouts: List<GeoLockoutRule>,
+        location: Location?,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        settings: RadarHudSettings,
+        lastValidHeadingDeg: Double? = null,
+        isManuallyOrInstantlyMuted: Boolean = false
+    ): Boolean {
+        if (shouldSuppressCameraCallout(
+                camera = camera,
+                lockouts = lockouts,
+                location = location,
+                speedMph = speedMph,
+                speedLimitMph = speedLimitMph,
+                settings = settings,
+                lastValidHeadingDeg = lastValidHeadingDeg,
+                isManuallyOrInstantlyMuted = isManuallyOrInstantlyMuted
+            )
+        ) {
+            return false
+        }
+        val spoken = formatCameraSpeech(
+            label = camera.type.label,
+            isRedLightCamera = camera.type == TrafficCameraType.RED_LIGHT_CAMERA,
+            speedLimitMph = camera.speedLimitMph
+        )
+        speak(spoken, queueFlush = false, isThreatAlert = true)
+        return true
     }
 
     fun speak(

@@ -19,7 +19,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LearnedRoadControlEntity::class,
         ImportedTrafficCameraEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class RadarAlertDatabase : RoomDatabase() {
@@ -229,6 +229,31 @@ abstract class RadarAlertDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `auto_mute_zones` " +
+                        "ADD COLUMN `suppressCameraCallout` INTEGER NOT NULL DEFAULT 1"
+                )
+                db.execSQL(
+                    "ALTER TABLE `auto_mute_zones` " +
+                        "ADD COLUMN `linkedCameraId` TEXT DEFAULT NULL"
+                )
+                db.execSQL(
+                    "ALTER TABLE `auto_mute_zones` " +
+                        "ADD COLUMN `mrcdConfirmed` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `alert_history` " +
+                        "ADD COLUMN `linkedCameraId` TEXT DEFAULT NULL"
+                )
+                db.execSQL(
+                    "ALTER TABLE `alert_history` " +
+                        "ADD COLUMN `mrcdConfirmed` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
         @Volatile
         private var instance: RadarAlertDatabase? = null
 
@@ -239,7 +264,7 @@ abstract class RadarAlertDatabase : RoomDatabase() {
                     RadarAlertDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { instance = it }
             }
