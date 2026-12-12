@@ -480,6 +480,8 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                     activeProfile
                 } else {
                     RadarAppState.vehicleProfiles.value[VehicleProfile.DEFAULT_STANDALONE_ID]
+                        ?: RadarAppState.vehicleProfiles.value[VehicleProfile.PRESET_MACH_E_ID]
+                        ?: RadarAppState.vehicleProfiles.value.values.firstOrNull()
                 }
                 val merged = if (effectiveProfile != null) {
                     val appearance = effectiveProfile.toAvatarAppearance()
@@ -655,6 +657,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { settingsStore.getHasCompletedFirstInstallSetup() }
+            runCatching { settingsStore.ensureGarageInitializedOnce() }
             val persistedStatus = runCatching { settingsStore.getTrafficCameraDbStatus() }.getOrNull()
             runCatching {
                 if (!RadarAppState.serviceRunning.value) {
@@ -2053,6 +2056,33 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
+     * Adds one of the built-in featured vehicle preset templates (Mustang Mach-E, Ford Mustang,
+     * 2018 Ford Flex, BMW E93, Lucid Air) on demand from the Garage "Add Vehicle" picker
+     * without affecting other saved vehicles, and returns its ID.
+     */
+    fun addPresetGarageVehicle(presetId: String): String {
+        val currentMap = RadarAppState.vehicleProfiles.value
+        val template = VehicleProfile.createPresetById(presetId) ?: return addCustomGarageVehicle()
+        val nextOrder = com.example.state.VehicleProfileClassifier.nextSortOrderForSection(
+            profiles = currentMap.values,
+            isGuestSection = false
+        )
+        val assignedId = if (currentMap.containsKey(template.id)) {
+            "${template.id}_${System.currentTimeMillis()}"
+        } else {
+            template.id
+        }
+        val created = template.copy(
+            id = assignedId,
+            isBuiltInPreset = assignedId == template.id,
+            isRentalGuest = false,
+            sortOrder = nextOrder
+        )
+        saveVehicleProfile(created)
+        return assignedId
+    }
+
+    /**
      * Forgets any non-active vehicle profile (including built-in presets).
      * Active vehicle is always protected from deletion.
      */
@@ -2067,11 +2097,6 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         val updatedMap = LinkedHashMap(currentMap).apply {
             remove(profileId)
         }
-        val forgottenUpdate = if (profileId in VehicleProfile.BUILT_IN_PRESET_IDS) {
-            setOf(profileId)
-        } else {
-            emptySet()
-        }
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.deleteVehicleProfile(profileId, activeProfileId = activeId)
             if (deletedProfile.isRentalGuest) {
@@ -2079,9 +2104,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
             }
         }
         // Optimistically update in-memory state immediately for crisp UI response
-        if (forgottenUpdate.isEmpty()) {
-            RadarAppState.updateVehicleProfiles(updatedMap)
-        }
+        RadarAppState.updateVehicleProfiles(
+            profiles = updatedMap,
+            isGarageInitialized = true
+        )
     }
 
     /**

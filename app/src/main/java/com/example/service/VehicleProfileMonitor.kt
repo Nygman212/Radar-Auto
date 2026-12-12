@@ -139,6 +139,7 @@ class VehicleProfileMonitor(
 
         scope.launch(Dispatchers.IO) {
             runCatching {
+                settingsStore.ensureGarageInitializedOnce()
                 val (_, removedGuestIds) = settingsStore.pruneExpiredGuestProfilesWithRemovedIds(
                     activeProfileId = RadarAppState.activeVehicleProfile.value.id
                 )
@@ -376,16 +377,18 @@ class VehicleProfileMonitor(
             if (lastAutoActivatedProfileId != null && previousProfile.id == lastAutoActivatedProfileId) {
                 lastAutoActivatedProfileId = null
                 val standalone = currentProfiles[VehicleProfile.DEFAULT_STANDALONE_ID]
+                    ?: currentProfiles[VehicleProfile.PRESET_MACH_E_ID]
                     ?: currentProfiles.values.firstOrNull()
-                    ?: VehicleProfile.defaultStandalone()
+                    ?: VehicleProfile.presetMachE()
                 if (previousProfile != standalone) {
                     RadarAppState.applyActiveVehicleProfile(standalone)
                 }
             } else {
                 val refreshed = currentProfiles[previousProfile.id]
+                    ?: currentProfiles[VehicleProfile.PRESET_MACH_E_ID]
                     ?: currentProfiles[VehicleProfile.DEFAULT_STANDALONE_ID]
                     ?: currentProfiles.values.firstOrNull()
-                    ?: VehicleProfile.defaultStandalone()
+                    ?: VehicleProfile.presetMachE()
                 if (refreshed != previousProfile) {
                     RadarAppState.applyActiveVehicleProfile(refreshed)
                 }

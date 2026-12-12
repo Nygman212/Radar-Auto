@@ -367,6 +367,17 @@ data class VehicleProfile(
         )
     }
 
+    /**
+     * Selectable preset vehicle template offered in the Garage "Add Vehicle" picker
+     * without pre-populating the fresh-install Garage.
+     */
+    data class PresetTemplate(
+        val presetId: String,
+        val title: String,
+        val subtitle: String,
+        val factory: () -> VehicleProfile
+    )
+
     companion object {
         const val DEFAULT_STANDALONE_ID = "default_standalone"
         const val DEFAULT_STANDALONE_LABEL = "Default / Standalone"
@@ -515,21 +526,23 @@ data class VehicleProfile(
         )
 
         fun presetMachE(
-            paintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
-            stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE
+            paintColor: VehiclePaintColor = VehiclePaintColor.VAPOR_BLUE,
+            stripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
+            paintFinish: PaintFinish = PaintFinish.METALLIC
         ): VehicleProfile = VehicleProfile(
             id = PRESET_MACH_E_ID,
             displayName = "Mustang Mach-E",
             avatarModel = VehicleAvatarModel.MACH_E,
             paintColor = paintColor,
             stripeStyle = VehicleStripeStyle.normalizeForModel(VehicleAvatarModel.MACH_E, stripeStyle),
+            paintFinish = paintFinish,
             clusterTelemetryMode = ClusterTelemetryMode.CONTINUOUS_FULL_TRIP,
             carMake = "Ford",
             carModel = "Mustang Mach-E",
             isBuiltInPreset = true,
             hasCustomName = false,
             mapIconScale = MAP_ICON_SCALE_LARGE,
-            sortOrder = 1
+            sortOrder = 0
         )
 
         fun presetMustang(
@@ -602,6 +615,42 @@ data class VehicleProfile(
             mapIconScale = MAP_ICON_SCALE_STANDARD,
             sortOrder = 5
         )
+
+        val ADD_VEHICLE_PRESET_TEMPLATES: List<PresetTemplate> = listOf(
+            PresetTemplate(
+                presetId = PRESET_MACH_E_ID,
+                title = "Mustang Mach-E",
+                subtitle = "Vapor Blue • 1.5x Map Scale",
+                factory = { presetMachE() }
+            ),
+            PresetTemplate(
+                presetId = PRESET_MUSTANG_ID,
+                title = "Ford Mustang",
+                subtitle = "Velocity Blue • Fastback / Convertible",
+                factory = { presetMustang() }
+            ),
+            PresetTemplate(
+                presetId = PRESET_FORD_FLEX_ID,
+                title = "2018 Ford Flex",
+                subtitle = "Carbonized Gray • Vista Roof",
+                factory = { presetFordFlex() }
+            ),
+            PresetTemplate(
+                presetId = PRESET_BMW_E93_ID,
+                title = "BMW E93",
+                subtitle = "Titanium Silver • Hardtop Convertible",
+                factory = { presetBmwE93() }
+            ),
+            PresetTemplate(
+                presetId = PRESET_LUCID_AIR_ID,
+                title = "Lucid Air",
+                subtitle = "Stellar White • Glass Canopy",
+                factory = { presetLucidAir() }
+            )
+        )
+
+        fun createPresetById(presetId: String): VehicleProfile? =
+            ADD_VEHICLE_PRESET_TEMPLATES.firstOrNull { it.presetId == presetId }?.factory?.invoke()
     }
 }
 
@@ -1183,37 +1232,53 @@ object VehicleProfileClassifier {
         return out
     }
 
+    /**
+     * Builds the single-vehicle fresh-install default Garage seed:
+     * Mustang Mach-E in Vapor Blue Metallic (active by default on brand-new installs).
+     */
+    fun freshInstallSeedProfiles(
+        legacyModel: VehicleAvatarModel? = null,
+        legacyColor: VehiclePaintColor? = null,
+        legacyStripe: VehicleStripeStyle? = null
+    ): Map<String, VehicleProfile> {
+        val useLegacyForMachE = legacyModel == null || legacyModel == VehicleAvatarModel.MACH_E
+        val resolvedColor = if (useLegacyForMachE) {
+            legacyColor ?: VehiclePaintColor.VAPOR_BLUE
+        } else {
+            VehiclePaintColor.VAPOR_BLUE
+        }
+        val resolvedStripe = if (useLegacyForMachE) {
+            legacyStripe ?: VehicleStripeStyle.NONE
+        } else {
+            VehicleStripeStyle.NONE
+        }
+        val resolvedFinish = if (resolvedColor == VehiclePaintColor.VAPOR_BLUE && legacyColor == null) {
+            PaintFinish.METALLIC
+        } else {
+            PaintFinish.GLOSS
+        }
+        val machE = VehicleProfile.presetMachE(
+            paintColor = resolvedColor,
+            stripeStyle = resolvedStripe,
+            paintFinish = resolvedFinish
+        ).copy(sortOrder = 0)
+        return linkedMapOf(machE.id to machE)
+    }
+
     fun ensureBaseProfiles(
         stored: Map<String, VehicleProfile>,
         legacyModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
-        legacyColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
+        legacyColor: VehiclePaintColor? = null,
         legacyStripe: VehicleStripeStyle = VehicleStripeStyle.NONE,
         forgottenPresetIds: Set<String> = emptySet(),
         nowMs: Long = System.currentTimeMillis(),
-        activeProfileId: String? = null
+        activeProfileId: String? = null,
+        isGarageInitialized: Boolean = stored.isNotEmpty() || forgottenPresetIds.isNotEmpty()
     ): Map<String, VehicleProfile> {
         val combined = LinkedHashMap<String, VehicleProfile>()
-        val presets: List<Pair<String, () -> VehicleProfile>> = listOf(
-            VehicleProfile.DEFAULT_STANDALONE_ID to {
-                VehicleProfile.defaultStandalone(
-                    avatarModel = legacyModel,
-                    paintColor = legacyColor,
-                    stripeStyle = legacyStripe
-                )
-            },
-            VehicleProfile.PRESET_MACH_E_ID to {
-                VehicleProfile.presetMachE(
-                    paintColor = if (legacyModel == VehicleAvatarModel.MACH_E) legacyColor else VehiclePaintColor.VELOCITY_BLUE,
-                    stripeStyle = if (legacyModel == VehicleAvatarModel.MACH_E) legacyStripe else VehicleStripeStyle.NONE
-                )
-            },
-            VehicleProfile.PRESET_MUSTANG_ID to { VehicleProfile.presetMustang() },
-            VehicleProfile.PRESET_FORD_FLEX_ID to { VehicleProfile.presetFordFlex() },
-            VehicleProfile.PRESET_BMW_E93_ID to { VehicleProfile.presetBmwE93() },
-            VehicleProfile.PRESET_LUCID_AIR_ID to { VehicleProfile.presetLucidAir() }
-        )
 
-        // Preserve stored order first, stripping any watch entries and expired Guest profiles
+        // Preserve stored order first, stripping any watch entries and expired Guest profiles.
+        // Existing non-empty garages are never wiped, overwritten, or backfilled with extra presets.
         stored.forEach { (id, profile) ->
             if (!isWatchVehicleProfile(profile) && (profile.id == activeProfileId || !profile.isGuestExpired(nowMs))) {
                 combined[id] = profile.copy(
@@ -1222,19 +1287,31 @@ object VehicleProfileClassifier {
                 )
             }
         }
-        presets.forEach { (presetId, factory) ->
-            if (!combined.containsKey(presetId) && presetId !in forgottenPresetIds) {
-                val seeded = factory()
-                val nextOrder = nextSortOrderForSection(combined.values, isGuestSection = seeded.isRentalGuest)
-                combined[presetId] = seeded.copy(sortOrder = nextOrder)
+
+        // Seed ONLY the single Vapor Blue Mustang Mach-E when the persisted garage is
+        // genuinely uninitialized and empty on a brand-new install.
+        if (!isGarageInitialized && combined.isEmpty()) {
+            val seeded = freshInstallSeedProfiles(
+                legacyModel = legacyModel,
+                legacyColor = legacyColor,
+                legacyStripe = legacyStripe
+            )
+            seeded.forEach { (id, profile) ->
+                if (id !in forgottenPresetIds) {
+                    combined[id] = profile
+                }
             }
         }
+
+        // Last-resort safety net so the app always has at least one active vehicle profile
+        // even if storage was externally corrupted or cleared to zero profiles.
         if (combined.isEmpty()) {
-            combined[VehicleProfile.DEFAULT_STANDALONE_ID] = VehicleProfile.defaultStandalone(
-                avatarModel = legacyModel,
-                paintColor = legacyColor,
-                stripeStyle = legacyStripe
-            )
+            val fallback = VehicleProfile.presetMachE(
+                paintColor = legacyColor ?: VehiclePaintColor.VAPOR_BLUE,
+                stripeStyle = if (legacyModel == VehicleAvatarModel.MACH_E) legacyStripe else VehicleStripeStyle.NONE,
+                paintFinish = if (legacyColor == null) PaintFinish.METALLIC else PaintFinish.GLOSS
+            ).copy(sortOrder = 0)
+            combined[fallback.id] = fallback
         }
         val garage = orderedSectionProfiles(combined.values, isGuestSection = false)
         val guests = orderedSectionProfiles(combined.values, isGuestSection = true)

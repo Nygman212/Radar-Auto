@@ -116,6 +116,7 @@ fun GarageVehiclesScreen(
 
     var expandedVehicleId by rememberSaveable { mutableStateOf<String?>(null) }
     var showBluetoothLinkSheet by rememberSaveable { mutableStateOf(false) }
+    var showAddVehicleSheet by rememberSaveable { mutableStateOf(false) }
     var showPassengerPromptDialog by rememberSaveable { mutableStateOf(false) }
 
     val context = LocalContext.current
@@ -217,6 +218,7 @@ fun GarageVehiclesScreen(
                 expandedVehicleId = null
             }
             showBluetoothLinkSheet = false
+            showAddVehicleSheet = false
         }
     }
 
@@ -341,8 +343,7 @@ fun GarageVehiclesScreen(
                     if (areSetupEditsLocked) {
                         showPassengerPromptDialog = true
                     } else {
-                        val newId = viewModel.addCustomGarageVehicle()
-                        expandedVehicleId = newId
+                        showAddVehicleSheet = true
                     }
                 },
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -774,6 +775,23 @@ fun GarageVehiclesScreen(
                 }
             },
             onDismiss = { showBluetoothLinkSheet = false }
+        )
+    }
+
+    if (showAddVehicleSheet && !areSetupEditsLocked) {
+        GarageAddVehicleSheet(
+            existingProfiles = vehicleProfilesMap,
+            onAddCustomVehicle = {
+                val newId = viewModel.addCustomGarageVehicle()
+                showAddVehicleSheet = false
+                expandedVehicleId = newId
+            },
+            onAddPresetVehicle = { presetId ->
+                val newId = viewModel.addPresetGarageVehicle(presetId)
+                showAddVehicleSheet = false
+                expandedVehicleId = newId
+            },
+            onDismiss = { showAddVehicleSheet = false }
         )
     }
 

@@ -75,11 +75,11 @@ object RadarAppState {
     val v1AnalyzerMode: StateFlow<V1AnalyzerModeOption> = _v1AnalyzerMode.asStateFlow()
 
     private val _vehicleProfiles = MutableStateFlow(
-        VehicleProfileClassifier.ensureBaseProfiles(emptyMap())
+        VehicleProfileClassifier.freshInstallSeedProfiles()
     )
     val vehicleProfiles: StateFlow<Map<String, VehicleProfile>> = _vehicleProfiles.asStateFlow()
 
-    private val _activeVehicleProfile = MutableStateFlow(VehicleProfile.defaultStandalone())
+    private val _activeVehicleProfile = MutableStateFlow(VehicleProfile.presetMachE())
     val activeVehicleProfile: StateFlow<VehicleProfile> = _activeVehicleProfile.asStateFlow()
 
     private val _connectedVehicleIdentity = MutableStateFlow<VehicleIdentity?>(null)
@@ -1210,24 +1210,36 @@ object RadarAppState {
     @Volatile
     private var forgottenVehiclePresetIds: Set<String> = emptySet()
 
+    @Volatile
+    private var garageInitialized: Boolean = false
+
     fun updateVehicleProfiles(
         profiles: Map<String, VehicleProfile>,
-        forgottenPresets: Set<String>? = null
+        forgottenPresets: Set<String>? = null,
+        isGarageInitialized: Boolean? = null
     ) {
         if (forgottenPresets != null) {
             forgottenVehiclePresetIds = forgottenPresets
+        }
+        if (isGarageInitialized != null) {
+            garageInitialized = isGarageInitialized
+        } else if (profiles.isNotEmpty()) {
+            garageInitialized = true
         }
         val activeId = _activeVehicleProfile.value.id
         val ensured = VehicleProfileClassifier.ensureBaseProfiles(
             stored = profiles,
             forgottenPresetIds = forgottenVehiclePresetIds,
-            activeProfileId = activeId
+            activeProfileId = activeId,
+            isGarageInitialized = garageInitialized
         )
         _vehicleProfiles.value = ensured
-        ensured[activeId]?.let { refreshed ->
-            if (refreshed != _activeVehicleProfile.value) {
-                applyActiveVehicleProfile(refreshed)
-            }
+        val nextActive = ensured[activeId]
+            ?: ensured[VehicleProfile.PRESET_MACH_E_ID]
+            ?: ensured[VehicleProfile.DEFAULT_STANDALONE_ID]
+            ?: ensured.values.firstOrNull()
+        if (nextActive != null && nextActive != _activeVehicleProfile.value) {
+            applyActiveVehicleProfile(nextActive)
         }
     }
 

@@ -889,7 +889,7 @@ data class RadarHudSettings(
     val lastValidGpsLat: Double? = null,
     val lastValidGpsLng: Double? = null,
     val vehicleAvatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
-    val vehiclePaintColor: VehiclePaintColor = VehiclePaintColor.VELOCITY_BLUE,
+    val vehiclePaintColor: VehiclePaintColor = VehiclePaintColor.VAPOR_BLUE,
     val vehicleStripeStyle: VehicleStripeStyle = VehicleStripeStyle.NONE,
     val mustangBodyStyle: MustangBodyStyle = MustangBodyStyle.FASTBACK,
     val convertibleSoftTopColor: ConvertibleSoftTopColor = ConvertibleSoftTopColor.BLACK,
@@ -912,7 +912,7 @@ data class RadarHudSettings(
     val riderHelmetColor: RiderHelmetColor = RiderHelmetColor.MATCHING_ACCENT,
     val customBodyColorHex: String? = null,
     val customStripeColorHex: String? = null,
-    val paintFinish: PaintFinish = PaintFinish.GLOSS,
+    val paintFinish: PaintFinish = PaintFinish.METALLIC,
     val reactiveBrakeLightsEnabled: Boolean = VehicleAvatarAppearance.DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED,
     val reactiveAlertHaloMode: ReactiveAlertHaloMode = ReactiveAlertHaloMode.OFF,
     val reactiveSlipstreamEnabled: Boolean = VehicleAvatarAppearance.DEFAULT_REACTIVE_SLIPSTREAM_ENABLED,
@@ -1492,6 +1492,13 @@ enum class VehiclePaintColor(
         highlightArgb = 0xFF38BDF8.toInt(),
         midtoneArgb = 0xFF0EA5E9.toInt(),
         shadowArgb = 0xFF075985.toInt()
+    ),
+    VAPOR_BLUE(
+        displayName = "Vapor Blue",
+        baseArgb = 0xFF5D768E.toInt(),
+        highlightArgb = 0xFF8FAAC2.toInt(),
+        midtoneArgb = 0xFF6F89A2.toInt(),
+        shadowArgb = 0xFF2D3E50.toInt()
     ),
     CUSTOM(
         displayName = "Custom Paint",

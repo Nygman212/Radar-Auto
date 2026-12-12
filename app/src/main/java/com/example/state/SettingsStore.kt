@@ -112,6 +112,7 @@ class SettingsStore(private val context: Context) {
         val REACTIVE_SLIPSTREAM_MIN_MPH = intPreferencesKey("reactive_slipstream_min_mph")
         val VEHICLE_PROFILES_JSON = stringPreferencesKey("vehicle_profiles_json")
         val FORGOTTEN_VEHICLE_PRESET_IDS = stringPreferencesKey("forgotten_vehicle_preset_ids")
+        val GARAGE_INITIALIZED = booleanPreferencesKey("garage_initialized")
         val USE_METRIC_UNITS = booleanPreferencesKey("use_metric_units")
         val TELEMETRY_SLOT_MODE = stringPreferencesKey("telemetry_slot_mode")
         val ACTIVE_TELEMETRY_GAUGE = stringPreferencesKey("active_telemetry_gauge")
@@ -199,24 +200,37 @@ class SettingsStore(private val context: Context) {
     private fun encodeForgottenPresetIds(ids: Set<String>): String =
         ids.filter { it.isNotBlank() }.sorted().joinToString(",")
 
+    internal fun isGarageAlreadyInitialized(prefs: Preferences): Boolean {
+        if (prefs[Keys.GARAGE_INITIALIZED] == true) return true
+        if (!prefs[Keys.VEHICLE_PROFILES_JSON].isNullOrBlank()) return true
+        if (!prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS].isNullOrBlank()) return true
+        return false
+    }
+
     val vehicleProfilesFlow: Flow<Map<String, VehicleProfile>> = context.radarSettingsDataStore.data.map { prefs ->
         val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
-        val legacyColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR])
+        val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
         val legacyStripe = VehicleStripeStyle.normalizeForModel(
             model = legacyModel,
             stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
         )
         val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
         val forgotten = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+        val alreadyInitialized = isGarageAlreadyInitialized(prefs)
         val ensured = VehicleProfileClassifier.ensureBaseProfiles(
             stored = decoded,
             legacyModel = legacyModel,
             legacyColor = legacyColor,
             legacyStripe = legacyStripe,
             forgottenPresetIds = forgotten,
-            activeProfileId = RadarAppState.activeVehicleProfile.value.id
+            activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+            isGarageInitialized = alreadyInitialized
         )
-        RadarAppState.updateVehicleProfiles(ensured, forgotten)
+        RadarAppState.updateVehicleProfiles(
+            profiles = ensured,
+            forgottenPresets = forgotten,
+            isGarageInitialized = alreadyInitialized
+        )
         ensured
     }
 
@@ -313,7 +327,8 @@ class SettingsStore(private val context: Context) {
             lastValidGpsLat = prefs[Keys.LAST_VALID_GPS_LAT],
             lastValidGpsLng = prefs[Keys.LAST_VALID_GPS_LNG],
             vehicleAvatarModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
-            vehiclePaintColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR]),
+            vehiclePaintColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
+                ?: VehiclePaintColor.VAPOR_BLUE,
             vehicleStripeStyle = VehicleStripeStyle.normalizeForModel(
                 model = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL]),
                 stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
@@ -347,7 +362,8 @@ class SettingsStore(private val context: Context) {
             riderHelmetColor = RiderHelmetColor.fromStorageName(prefs[Keys.RIDER_HELMET_COLOR]),
             customBodyColorHex = CustomColorHexUtils.normalizeHex(prefs[Keys.CUSTOM_BODY_COLOR_HEX]),
             customStripeColorHex = CustomColorHexUtils.normalizeHex(prefs[Keys.CUSTOM_STRIPE_COLOR_HEX]),
-            paintFinish = PaintFinish.fromStorageName(prefs[Keys.PAINT_FINISH]),
+            paintFinish = prefs[Keys.PAINT_FINISH]?.let { PaintFinish.fromStorageName(it) }
+                ?: if (prefs[Keys.VEHICLE_PAINT_COLOR] == null) PaintFinish.METALLIC else PaintFinish.GLOSS,
             reactiveBrakeLightsEnabled = prefs[Keys.REACTIVE_BRAKE_LIGHTS_ENABLED]
                 ?: VehicleAvatarAppearance.DEFAULT_REACTIVE_BRAKE_LIGHTS_ENABLED,
             reactiveAlertHaloMode = ReactiveAlertHaloMode.fromStorageName(prefs[Keys.REACTIVE_ALERT_HALO_MODE]),
@@ -972,6 +988,90 @@ class SettingsStore(private val context: Context) {
         return vehicleProfilesFlow.first()
     }
 
+    /**
+     * One-time fresh-install Garage initializer:
+     * - If the persisted Garage store already contains vehicle data, forgotten preset IDs,
+     *   or `GARAGE_INITIALIZED == true`, existing user vehicles are preserved untouched
+     *   (never wiped, overwritten, or backfilled) and `GARAGE_INITIALIZED = true` is ensured.
+     * - Only on a genuinely uninitialized brand-new install, seeds the single default
+     *   Mustang Mach-E (Vapor Blue) profile, persists it, and sets `GARAGE_INITIALIZED = true`
+     *   so future edits or deletions never re-trigger multi-car seeding.
+     */
+    suspend fun ensureGarageInitializedOnce(): Map<String, VehicleProfile> {
+        val currentPrefs = context.radarSettingsDataStore.data.first()
+        val hadOtherUserData = if (
+            currentPrefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] == null &&
+            currentPrefs.asMap().isEmpty()
+        ) {
+            hasExistingPersistedUserData()
+        } else {
+            true
+        }
+
+        var resultProfiles: Map<String, VehicleProfile> = emptyMap()
+        var forgottenIds: Set<String> = emptySet()
+        var didSeedFreshInstall = false
+
+        context.radarSettingsDataStore.edit { prefs ->
+            val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
+            val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
+            val legacyStripe = VehicleStripeStyle.normalizeForModel(
+                model = legacyModel,
+                stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
+            )
+            forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
+            val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
+            val alreadyInitialized = isGarageAlreadyInitialized(prefs)
+
+            if (alreadyInitialized) {
+                if (prefs[Keys.GARAGE_INITIALIZED] != true) {
+                    prefs[Keys.GARAGE_INITIALIZED] = true
+                }
+                resultProfiles = VehicleProfileClassifier.ensureBaseProfiles(
+                    stored = decoded,
+                    legacyModel = legacyModel,
+                    legacyColor = legacyColor,
+                    legacyStripe = legacyStripe,
+                    forgottenPresetIds = forgottenIds,
+                    activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                    isGarageInitialized = true
+                )
+            } else {
+                // Preserve first-install wizard detection when seeding on a brand-new empty store
+                if (prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] == null &&
+                    prefs.asMap().isEmpty() &&
+                    !hadOtherUserData
+                ) {
+                    prefs[Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP] = false
+                }
+                resultProfiles = VehicleProfileClassifier.ensureBaseProfiles(
+                    stored = emptyMap(),
+                    legacyModel = legacyModel,
+                    legacyColor = legacyColor,
+                    legacyStripe = legacyStripe,
+                    forgottenPresetIds = forgottenIds,
+                    activeProfileId = VehicleProfile.PRESET_MACH_E_ID,
+                    isGarageInitialized = false
+                )
+                prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(resultProfiles)
+                prefs[Keys.GARAGE_INITIALIZED] = true
+                didSeedFreshInstall = true
+            }
+        }
+
+        RadarAppState.updateVehicleProfiles(
+            profiles = resultProfiles,
+            forgottenPresets = forgottenIds,
+            isGarageInitialized = true
+        )
+        if (didSeedFreshInstall) {
+            resultProfiles[VehicleProfile.PRESET_MACH_E_ID]?.let { seededMachE ->
+                RadarAppState.applyActiveVehicleProfile(seededMachE)
+            }
+        }
+        return resultProfiles
+    }
+
     suspend fun saveVehicleProfile(profile: VehicleProfile): Map<String, VehicleProfile> {
         val normalized = profile
             .withAvatarAppearance(profile.toAvatarAppearance())
@@ -983,11 +1083,12 @@ class SettingsStore(private val context: Context) {
         var forgottenIds: Set<String> = emptySet()
         context.radarSettingsDataStore.edit { prefs ->
             val legacyModel = VehicleAvatarModel.fromStorageName(prefs[Keys.VEHICLE_AVATAR_MODEL])
-            val legacyColor = VehiclePaintColor.fromStorageName(prefs[Keys.VEHICLE_PAINT_COLOR])
+            val legacyColor = prefs[Keys.VEHICLE_PAINT_COLOR]?.let { VehiclePaintColor.fromStorageName(it) }
             val legacyStripe = VehicleStripeStyle.normalizeForModel(
                 model = legacyModel,
                 stripe = VehicleStripeStyle.fromStorageName(prefs[Keys.VEHICLE_STRIPE_STYLE])
             )
+            val alreadyInitialized = isGarageAlreadyInitialized(prefs)
             forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS]) - normalized.id
             val existing = VehicleProfileClassifier.ensureBaseProfiles(
                 stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
@@ -995,7 +1096,8 @@ class SettingsStore(private val context: Context) {
                 legacyColor = legacyColor,
                 legacyStripe = legacyStripe,
                 forgottenPresetIds = forgottenIds,
-                activeProfileId = RadarAppState.activeVehicleProfile.value.id
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                isGarageInitialized = alreadyInitialized
             )
             val mutable = LinkedHashMap(existing)
             mutable[normalized.id] = normalized
@@ -1005,10 +1107,12 @@ class SettingsStore(private val context: Context) {
                 legacyColor = legacyColor,
                 legacyStripe = legacyStripe,
                 forgottenPresetIds = forgottenIds,
-                activeProfileId = RadarAppState.activeVehicleProfile.value.id
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                isGarageInitialized = true
             )
             prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
             prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS] = encodeForgottenPresetIds(forgottenIds)
+            prefs[Keys.GARAGE_INITIALIZED] = true
             if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
                 prefs[Keys.VEHICLE_AVATAR_MODEL] = normalized.avatarModel.name
                 prefs[Keys.VEHICLE_PAINT_COLOR] = normalized.effectivePaintColor.name
@@ -1052,7 +1156,11 @@ class SettingsStore(private val context: Context) {
                     VehicleAvatarAppearance.normalizeSlipstreamMinMph(normalized.reactiveSlipstreamMinMph)
             }
         }
-        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
+        RadarAppState.updateVehicleProfiles(
+            profiles = updatedMap,
+            forgottenPresets = forgottenIds,
+            isGarageInitialized = true
+        )
         if (RadarAppState.activeVehicleProfile.value.id == normalized.id) {
             RadarAppState.applyActiveVehicleProfile(updatedMap[normalized.id] ?: normalized)
         }
@@ -1067,11 +1175,17 @@ class SettingsStore(private val context: Context) {
             updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
                 stored = profiles,
                 forgottenPresetIds = forgottenIds,
-                activeProfileId = RadarAppState.activeVehicleProfile.value.id
+                activeProfileId = RadarAppState.activeVehicleProfile.value.id,
+                isGarageInitialized = true
             )
             prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
+            prefs[Keys.GARAGE_INITIALIZED] = true
         }
-        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
+        RadarAppState.updateVehicleProfiles(
+            profiles = updatedMap,
+            forgottenPresets = forgottenIds,
+            isGarageInitialized = true
+        )
         return updatedMap
     }
 
@@ -1088,9 +1202,11 @@ class SettingsStore(private val context: Context) {
         var updatedMap: Map<String, VehicleProfile> = emptyMap()
         var forgottenIds: Set<String> = emptySet()
         var removedGuestIds: Set<String> = emptySet()
+        var initialized = false
         context.radarSettingsDataStore.edit { prefs ->
             forgottenIds = decodeForgottenPresetIds(prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS])
             val decoded = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON])
+            initialized = isGarageAlreadyInitialized(prefs)
             val pruned = VehicleProfileClassifier.pruneExpiredGuestProfiles(
                 profiles = decoded,
                 nowMs = nowMs,
@@ -1104,13 +1220,20 @@ class SettingsStore(private val context: Context) {
                 stored = pruned,
                 forgottenPresetIds = forgottenIds,
                 nowMs = nowMs,
-                activeProfileId = activeProfileId
+                activeProfileId = activeProfileId,
+                isGarageInitialized = initialized
             )
             if (pruned.size != decoded.size) {
                 prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
+                prefs[Keys.GARAGE_INITIALIZED] = true
+                initialized = true
             }
         }
-        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
+        RadarAppState.updateVehicleProfiles(
+            profiles = updatedMap,
+            forgottenPresets = forgottenIds,
+            isGarageInitialized = initialized
+        )
         return updatedMap to removedGuestIds
     }
 
@@ -1130,22 +1253,30 @@ class SettingsStore(private val context: Context) {
             } else {
                 currentForgotten
             }
+            val alreadyInitialized = isGarageAlreadyInitialized(prefs)
             val existing = VehicleProfileClassifier.ensureBaseProfiles(
                 stored = VehicleProfileJsonCodec.decode(prefs[Keys.VEHICLE_PROFILES_JSON]),
                 forgottenPresetIds = currentForgotten,
-                activeProfileId = activeProfileId
+                activeProfileId = activeProfileId,
+                isGarageInitialized = alreadyInitialized
             )
             val mutable = LinkedHashMap(existing)
             mutable.remove(profileId)
             updatedMap = VehicleProfileClassifier.ensureBaseProfiles(
                 stored = mutable,
                 forgottenPresetIds = forgottenIds,
-                activeProfileId = activeProfileId
+                activeProfileId = activeProfileId,
+                isGarageInitialized = true
             )
             prefs[Keys.VEHICLE_PROFILES_JSON] = VehicleProfileJsonCodec.encode(updatedMap)
             prefs[Keys.FORGOTTEN_VEHICLE_PRESET_IDS] = encodeForgottenPresetIds(forgottenIds)
+            prefs[Keys.GARAGE_INITIALIZED] = true
         }
-        RadarAppState.updateVehicleProfiles(updatedMap, forgottenIds)
+        RadarAppState.updateVehicleProfiles(
+            profiles = updatedMap,
+            forgottenPresets = forgottenIds,
+            isGarageInitialized = true
+        )
         return updatedMap
     }
 
@@ -1894,7 +2025,9 @@ class SettingsStore(private val context: Context) {
         }
         // Any previously saved key in radar_hud_settings (including Garage vehicle profiles,
         // driver mode, preferences, or GPS fixes) indicates an existing/upgrading install.
-        val priorKeys = prefs.asMap().keys.filterNot { it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP }
+        val priorKeys = prefs.asMap().keys.filterNot {
+            it == Keys.HAS_COMPLETED_FIRST_INSTALL_SETUP || it == Keys.GARAGE_INITIALIZED
+        }
         return priorKeys.isNotEmpty()
     }
 

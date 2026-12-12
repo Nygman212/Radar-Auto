@@ -457,6 +457,7 @@ object ModelPaintCatalog {
             VehiclePaintColor.RAPID_RED -> "Crimson Red"
             VehiclePaintColor.VELOCITY_BLUE -> "Royal Blue"
             VehiclePaintColor.GRABBER_BLUE -> "Cobalt Blue"
+            VehiclePaintColor.VAPOR_BLUE -> "Slate Blue"
             VehiclePaintColor.GRABBER_YELLOW -> "Sunburst Yellow"
             VehiclePaintColor.CYBER_ORANGE -> "Tangerine Orange"
             VehiclePaintColor.ERUPTION_GREEN -> "Racing Green"

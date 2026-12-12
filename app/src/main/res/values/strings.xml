@@ -256,6 +256,15 @@
     <string name="garage_back_cd">Back to previous screen</string>
     <string name="garage_add_vehicle_label">Add Car</string>
     <string name="garage_add_vehicle_cd">Add a new vehicle to Garage</string>
+    <string name="garage_add_sheet_title">Add Vehicle</string>
+    <string name="garage_add_sheet_subtitle">Create a custom car or pick a featured preset</string>
+    <string name="garage_add_sheet_close_cd">Close Add Vehicle sheet</string>
+    <string name="garage_add_custom_vehicle_title">Custom Vehicle</string>
+    <string name="garage_add_custom_vehicle_subtitle">Pick from 10 body styles, custom paint &amp; stripes</string>
+    <string name="garage_add_custom_vehicle_cd">Create a new custom vehicle</string>
+    <string name="garage_add_presets_section_title">Featured Vehicle Presets</string>
+    <string name="garage_add_preset_row_cd">Add %1$s preset to Garage</string>
+    <string name="garage_add_preset_in_garage_badge">In Garage</string>
     <string name="garage_section_title">Garage</string>
     <string name="garage_section_subtitle">Pinned permanently • First-come order with step arrows</string>
     <string name="garage_guest_section_title">Guest</string>
