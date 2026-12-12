@@ -51,8 +51,11 @@ object OsmCameraSyncLogger {
     const val LOG_MIME_TYPE: String = "text/plain"
 
     private const val REDACTED_TOKEN: String = "[REDACTED]"
+    private const val URL_USERINFO_SENTINEL: String = "RADARHUD_REDACTED_USERINFO"
     private val URL_USERINFO_REGEX = Regex("""(https?://)([^/@\s]+)@""", RegexOption.IGNORE_CASE)
     private val EXTRA_BEARER_REGEX = Regex("""(?i)(Bearer\s+)[^\s,;\]"]+""")
+    private val EXTRA_QUERY_SECRET_REGEX =
+        Regex("""(?i)([?&](?:api_?key|key|token|access_token|secret|password|auth)=)[^&\s"'<>]+""")
     private val LINE_BREAK_REGEX = Regex("""[\r\n]+""")
 
     private val ioLock = Any()
@@ -86,10 +89,11 @@ object OsmCameraSyncLogger {
         val parsed = trimmed.toHttpUrlOrNull()
         val credentialScrubbed = if (parsed != null && (parsed.username.isNotEmpty() || parsed.password.isNotEmpty())) {
             parsed.newBuilder()
-                .username(REDACTED_TOKEN)
+                .username(URL_USERINFO_SENTINEL)
                 .password("")
                 .build()
                 .toString()
+                .replace("$URL_USERINFO_SENTINEL@", "$REDACTED_TOKEN@")
         } else {
             URL_USERINFO_REGEX.replace(trimmed, "$1$REDACTED_TOKEN@")
         }
@@ -99,8 +103,10 @@ object OsmCameraSyncLogger {
     internal fun sanitizeSingleLine(raw: String): String {
         if (raw.isEmpty()) return ""
         val collapsed = LINE_BREAK_REGEX.replace(raw, " ").trim()
-        val vaultRedacted = ApiKeyVault.redactSecrets(collapsed)
-        return EXTRA_BEARER_REGEX.replace(vaultRedacted, "$1$REDACTED_TOKEN")
+        val userinfoRedacted = URL_USERINFO_REGEX.replace(collapsed, "$1$REDACTED_TOKEN@")
+        val vaultRedacted = ApiKeyVault.redactSecrets(userinfoRedacted)
+        val bearerRedacted = EXTRA_BEARER_REGEX.replace(vaultRedacted, "$1$REDACTED_TOKEN")
+        return EXTRA_QUERY_SECRET_REGEX.replace(bearerRedacted, "$1$REDACTED_TOKEN")
     }
 
     fun logSyncStart(
