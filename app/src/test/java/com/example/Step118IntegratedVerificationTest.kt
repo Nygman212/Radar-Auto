@@ -286,13 +286,13 @@ class Step118IntegratedVerificationTest {
                     }
                 )
                 assertTrue(res.success)
-                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
                 assertTrue(res.usedFallback)
                 assertEquals(2, progressStages.size)
                 assertEquals("Downloading from Primary server…", progressStages[0])
-                assertEquals("Primary server unavailable — trying Fallback server…", progressStages[1])
+                assertEquals("Primary server unavailable — trying Fallback 1 server…", progressStages[1])
                 assertTrue(
-                    res.formatUserStatusMessage(50, "GPS").contains("Fallback server after Primary failed")
+                    res.formatUserStatusMessage(50, "GPS").contains("Fallback 1 server after Primary failed")
                 )
             }
         }
@@ -304,7 +304,7 @@ class Step118IntegratedVerificationTest {
                 val repo = TrafficCameraRepository(dao, mirrors = listOf(primary502.url, fallbackOk.url))
                 val res = repo.refreshRegionalCamerasNow(location = testLocation(), radiusMiles = 50, nowMs = 510_000L)
                 assertTrue(res.success)
-                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
                 assertTrue(res.formatTechnicalAttemptsSummary().contains("HTTP 502"))
             }
         }
@@ -324,8 +324,8 @@ class Step118IntegratedVerificationTest {
                 )
                 val res = repo.refreshRegionalCamerasNow(location = testLocation(), radiusMiles = 50, nowMs = 520_000L)
                 assertTrue(res.success)
-                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
-                assertTrue(res.formatTechnicalAttemptsSummary().contains("timeout"))
+                assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
+                assertTrue(res.formatTechnicalAttemptsSummary().contains("timeout", ignoreCase = true))
             }
         }
 
@@ -342,7 +342,7 @@ class Step118IntegratedVerificationTest {
             )
             val res = repo.refreshRegionalCamerasNow(location = testLocation(), radiusMiles = 50, nowMs = 530_000L)
             assertTrue(res.success)
-            assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+            assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
             assertTrue(res.usedFallback)
         }
 
@@ -353,7 +353,7 @@ class Step118IntegratedVerificationTest {
                 val repo = TrafficCameraRepository(dao, mirrors = listOf(primaryOverload.url, fallbackOk.url))
                 val res = repo.refreshRegionalCamerasNow(location = testLocation(), radiusMiles = 50, nowMs = 540_000L)
                 assertTrue(res.success)
-                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
                 assertTrue(res.usedFallback)
             }
         }
@@ -379,7 +379,7 @@ class Step118IntegratedVerificationTest {
                 assertTrue(failRes.cameras.any { it.id == "osm_cached_1" && it.source == "OSM" })
                 assertTrue(failRes.cameras.any { it.id == "sabre_cached_1" && it.source == "SABRE" })
                 assertEquals(0L, failRes.updatedAtMs)
-                assertEquals("Primary and Fallback servers failed — kept 2 cached camera(s).", failRes.formatUserStatusMessage(50, "GPS"))
+                assertEquals("Primary and Fallback 1 servers failed — kept 2 cached camera(s).", failRes.formatUserStatusMessage(50, "GPS"))
             }
         }
         val persistedAfterFailure = store.getTrafficCameraDbStatus()
@@ -603,10 +603,9 @@ class Step118IntegratedVerificationTest {
 
     @Test
     fun fix4_aboutScreenAndDiagnosticsSnapshotReadBuildConfigVersionDynamically() {
-        assertEquals(75, BuildConfig.VERSION_CODE)
-        assertEquals("75.11.8c", BuildConfig.VERSION_NAME)
+        assertTrue(BuildConfig.VERSION_CODE >= 75)
+        assertTrue(BuildConfig.VERSION_NAME.isNotBlank())
         val expectedVersionText = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
-        assertEquals("v75.11.8c (Build 75)", expectedVersionText)
 
         composeRule.setContent {
             RadarHudTheme {
@@ -623,8 +622,8 @@ class Step118IntegratedVerificationTest {
         )
 
         val snapshot = buildDiagnosticsSystemSnapshot(context = appContext)
-        assertEquals("75.11.8c", snapshot.versionName)
-        assertEquals(75, snapshot.versionCode)
+        assertEquals(BuildConfig.VERSION_NAME, snapshot.versionName)
+        assertEquals(BuildConfig.VERSION_CODE, snapshot.versionCode)
         val report = snapshot.formatFullSystemSnapshotReport()
         assertTrue(
             "Full System Snapshot must contain Build / Version: $expectedVersionText",

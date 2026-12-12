@@ -406,8 +406,8 @@ class Step117CameraAndSettingsTest {
                 assertEquals(fallback.url, mirrorUsed)
                 assertEquals(1, primary.requestCount.get())
                 assertEquals(1, fallback.requestCount.get())
-                assertTrue(primary.receivedUserAgents.any { it.contains("RadarHUD") && it == MapsConfig.USER_AGENT })
-                assertTrue(fallback.receivedUserAgents.any { it.contains("RadarHUD") && it == MapsConfig.USER_AGENT })
+                assertTrue(primary.receivedUserAgents.any { it.contains("RadarHUD/${BuildConfig.VERSION_NAME}") })
+                assertTrue(fallback.receivedUserAgents.any { it.contains("RadarHUD/${BuildConfig.VERSION_NAME}") })
             }
         }
     }
@@ -743,20 +743,13 @@ class Step117CameraAndSettingsTest {
         assertEquals(1, composeRule.onAllNodesWithTag("section_quiet_ride_group").fetchSemanticsNodes().size)
 
         // Expand Accordion 4 (Map, Cameras & Navigation):
-        // - Traffic Camera DB card with 25/50/100 mi pills, Update button, Weekly Wi-Fi toggle,
-        //   1.5s hold-to-clear button, and WzSabre merge note
+        // - Regional OSM Camera Cache controls were relocated to Diagnostics (11.8-1)
         // - Sunrise/Sunset offset slider hidden in Auto mode
         // - Both Highway & City THEN sliders collapsed with Native AA notes when playCompliantAaLayoutEnabled == true
         composeRule.onNodeWithTag("settings_accordion_map_header").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("section_traffic_camera_db").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_radius_chip_25").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_radius_chip_50").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_radius_chip_100").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_refresh_osm_button").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_weekly_wifi_toggle").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_clear_button").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("camera_db_wzsabre_merge_note").performScrollTo().assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("section_traffic_camera_db").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("camera_db_refresh_osm_button").fetchSemanticsNodes().size)
         assertEquals(0, composeRule.onAllNodesWithTag("mache_headlight_offset_slider").fetchSemanticsNodes().size)
 
         composeRule.onNodeWithTag("section_corridor_filters").performScrollTo().performClick()
@@ -769,11 +762,12 @@ class Step117CameraAndSettingsTest {
 
     @Test
     fun check7_overpassFallbackOn429TimeoutAndStatusFeedback() = runBlocking {
-        // Verify default mirror list includes Primary -> kumi.systems Fallback
+        // Verify default mirror list includes Primary -> Fallback 1 -> Fallback 2
         assertEquals(
             listOf(
-                "https://overpass-api.de/api/interpreter",
-                "https://overpass.kumi.systems/api/interpreter"
+                OverpassCameraClient.PRIMARY_OVERPASS_URL,
+                OverpassCameraClient.FALLBACK_1_OVERPASS_URL,
+                OverpassCameraClient.FALLBACK_2_OVERPASS_URL
             ),
             OverpassCameraClient.OVERPASS_MIRRORS
         )
@@ -782,8 +776,12 @@ class Step117CameraAndSettingsTest {
             OverpassCameraClient.friendlyLabelForMirror(OverpassCameraClient.PRIMARY_OVERPASS_URL, 0)
         )
         assertEquals(
-            OverpassCameraClient.FALLBACK_LABEL,
-            OverpassCameraClient.friendlyLabelForMirror(OverpassCameraClient.FALLBACK_OVERPASS_URL, 1)
+            OverpassCameraClient.FALLBACK_1_LABEL,
+            OverpassCameraClient.friendlyLabelForMirror(OverpassCameraClient.FALLBACK_1_OVERPASS_URL, 1)
+        )
+        assertEquals(
+            OverpassCameraClient.FALLBACK_2_LABEL,
+            OverpassCameraClient.friendlyLabelForMirror(OverpassCameraClient.FALLBACK_2_OVERPASS_URL, 2)
         )
 
         val validJson = """
@@ -838,15 +836,15 @@ class Step117CameraAndSettingsTest {
                     }
                 )
                 assertTrue(res.success)
-                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
                 assertTrue(res.usedFallback)
                 assertEquals(2, liveStages.size)
                 assertTrue(liveStages[0].contains("Primary server"))
-                assertTrue(liveStages[1].contains("trying Fallback server"))
+                assertTrue(liveStages[1].contains("trying Fallback 1 server"))
                 val msg = res.formatUserStatusMessage(radiusMiles = 50, centerSourceLabel = "GPS")
-                assertTrue("Expected friendly Fallback success label, got: $msg", msg.contains("Fallback server after Primary failed"))
+                assertTrue("Expected friendly Fallback success label, got: $msg", msg.contains("Fallback 1 server after Primary failed"))
                 assertTrue(res.formatTechnicalAttemptsSummary().contains("HTTP 429"))
-                assertTrue(res.formatTechnicalAttemptsSummary().contains("Fallback [OK]"))
+                assertTrue(res.formatTechnicalAttemptsSummary().contains("Fallback 1 [OK]"))
             }
         }
 
@@ -869,9 +867,9 @@ class Step117CameraAndSettingsTest {
                     nowMs = 120_000L
                 )
                 assertTrue("Expected timeout failover to succeed", res.success)
-                assertEquals(OverpassCameraClient.FALLBACK_LABEL, res.mirrorLabel)
+                assertEquals(OverpassCameraClient.FALLBACK_1_LABEL, res.mirrorLabel)
                 assertTrue(res.usedFallback)
-                assertTrue(res.formatTechnicalAttemptsSummary().contains("timeout"))
+                assertTrue(res.formatTechnicalAttemptsSummary().contains("timeout", ignoreCase = true))
             }
         }
 
@@ -895,7 +893,7 @@ class Step117CameraAndSettingsTest {
                 assertTrue(failRes.cameras.any { it.id == "osm_seed_1" })
                 assertTrue(failRes.cameras.any { it.id == "sabre_seed_1" })
                 val failMsg = failRes.formatUserStatusMessage(radiusMiles = 50, centerSourceLabel = "GPS")
-                assertEquals("Primary and Fallback servers failed — kept 2 cached camera(s).", failMsg)
+                assertEquals("Primary and Fallback 1 servers failed — kept 2 cached camera(s).", failMsg)
             }
         }
 

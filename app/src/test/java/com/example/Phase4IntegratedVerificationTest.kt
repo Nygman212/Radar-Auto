@@ -66,13 +66,22 @@ class Phase4IntegratedVerificationTest {
     @Test
     fun item2_garageReorderingMapIconScaleAnd45DayGuestPrune() {
         val t0 = 1_750_000_000_000L
-        val profiles = VehicleProfileClassifier.ensureBaseProfiles(
+        val seededSingle = VehicleProfileClassifier.ensureBaseProfiles(
             stored = emptyMap(),
+            nowMs = t0
+        )
+        assertEquals(1, seededSingle.size)
+        assertEquals(VehicleProfile.PRESET_MACH_E_ID, seededSingle.values.single().id)
+
+        val flex = VehicleProfile.presetFordFlex().copy(sortOrder = 1)
+        val mustang = VehicleProfile.presetMustang().copy(sortOrder = 2)
+        val profiles = VehicleProfileClassifier.ensureBaseProfiles(
+            stored = seededSingle + mapOf(flex.id to flex, mustang.id to mustang),
             nowMs = t0
         )
 
         val initialGarage = VehicleProfileClassifier.orderedSectionProfiles(profiles.values, isGuestSection = false)
-        assertTrue("Expected built-in garage presets", initialGarage.size >= 4)
+        assertEquals(3, initialGarage.size)
         val secondId = initialGarage[1].id
         val firstId = initialGarage[0].id
 
@@ -140,7 +149,16 @@ class Phase4IntegratedVerificationTest {
         assertTrue(VehicleProfileClassifier.isWearableDevice(null, "Pixel Watch 3"))
         assertFalse(VehicleProfileClassifier.isWearableDevice(0x0400, "Ford SYNC 3"))
 
-        val base = VehicleProfileClassifier.ensureBaseProfiles(emptyMap(), nowMs = 10_000L)
+        val flexPreset = VehicleProfile.presetFordFlex()
+        val standalone = VehicleProfile.defaultStandalone()
+        val base = VehicleProfileClassifier.ensureBaseProfiles(
+            stored = linkedMapOf(
+                standalone.id to standalone,
+                VehicleProfile.PRESET_MACH_E_ID to VehicleProfile.presetMachE(),
+                flexPreset.id to flexPreset
+            ),
+            nowMs = 10_000L
+        )
 
         // Unwhitelisted Bluetooth device (or watch) never auto-creates or auto-activates a vehicle
         val watchIdentity = VehicleIdentity(bluetoothAddress = "11:22:33:44:55:66", bluetoothName = "Galaxy Watch 6")
