@@ -2942,7 +2942,8 @@ data class TrafficCameraDbStatus(
     val isRefreshing: Boolean = false,
     val lastRefreshMessage: String? = null,
     val lastRefreshWasError: Boolean = false,
-    val lastMirrorLabel: String? = null
+    val lastMirrorLabel: String? = null,
+    val lastFailureSummary: String? = null
 ) {
     /** Total speed-enforcing cameras (Speed-only + Combined). */
     val effectiveSpeedCameraCount: Int get() = speedCameraCount + combinedCameraCount

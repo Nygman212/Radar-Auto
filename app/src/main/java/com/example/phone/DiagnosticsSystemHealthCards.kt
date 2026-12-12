@@ -662,6 +662,9 @@ fun buildDiagnosticsSystemSnapshot(
         ?.takeIf { it.isNotBlank() }
         ?.let { " • Source: $it" }
         .orEmpty()
+    val cameraFailureSummary = trafficCameraDbStatus.lastFailureSummary
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
     val cameraSyncStateSuffix = when {
         trafficCameraDbStatus.isRefreshing ->
             trafficCameraDbStatus.lastRefreshMessage
@@ -669,7 +672,11 @@ fun buildDiagnosticsSystemSnapshot(
                 ?.let { " • $it" }
                 .orEmpty()
         trafficCameraDbStatus.lastRefreshWasError ->
-            " • Last sync failed (cache kept)"
+            if (cameraFailureSummary != null) {
+                " • Last sync failed ($cameraFailureSummary; cache kept)"
+            } else {
+                " • Last sync failed (cache kept)"
+            }
         else -> ""
     }
     val trafficCameraCacheItem = DiagnosticsHealthItem(
@@ -681,9 +688,8 @@ fun buildDiagnosticsSystemSnapshot(
             trafficCameraDbStatus.lastRefreshWasError -> "[WARN]"
             cameraLastUpdatedMs <= 0L -> "[IDLE]"
             cameraCacheStale -> "[STALE]"
-            trafficCameraDbStatus.lastMirrorLabel.equals(
-                com.example.service.OverpassCameraClient.FALLBACK_LABEL,
-                ignoreCase = true
+            com.example.service.OverpassCameraClient.isFallbackLabel(
+                trafficCameraDbStatus.lastMirrorLabel
             ) -> "[FALLBACK]"
             else -> "[OK]"
         }

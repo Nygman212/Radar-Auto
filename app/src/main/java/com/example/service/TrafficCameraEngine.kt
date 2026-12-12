@@ -5,6 +5,7 @@ import android.location.Location
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import com.example.BuildConfig
 import com.example.db.RadarAlertDatabase
 import com.example.db.TrafficCameraDao
 import com.example.db.TrafficCameraEntity
@@ -14,6 +15,7 @@ import com.example.state.FavoriteDestination
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteSlotType
 import com.example.state.LatLngPoint
+import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RoadAlert
 import com.example.state.SabreAlertType
@@ -103,7 +105,13 @@ data class RegionalCameraRefreshResult(
             .filterNot { it.succeeded }
             .map { it.label }
             .distinct()
-            .ifEmpty { listOf(OverpassCameraClient.PRIMARY_LABEL, OverpassCameraClient.FALLBACK_LABEL) }
+            .ifEmpty {
+                listOf(
+                    OverpassCameraClient.PRIMARY_LABEL,
+                    OverpassCameraClient.FALLBACK_1_LABEL,
+                    OverpassCameraClient.FALLBACK_2_LABEL
+                )
+            }
 
         val failureLead = when (failedLabels.size) {
             1 -> "${failedLabels[0]} server failed"
@@ -114,7 +122,24 @@ data class RegionalCameraRefreshResult(
     }
 
     /**
-     * Compact technical attempt trace for Diagnostics event logs (e.g., `Primary [HTTP 429] -> Fallback [OK]`).
+     * Concise comma-separated per-attempt failure summary for Diagnostics
+     * (e.g., `Primary: HTTP 504, Fallback 1: HTTP 406, Fallback 2: Timeout`).
+     */
+    fun formatPerAttemptFailureSummary(): String? {
+        val failedAttempts = attempts.filterNot { it.succeeded }
+        if (failedAttempts.isNotEmpty()) {
+            return failedAttempts.joinToString(", ") { attempt ->
+                val detail = attempt.failureReason?.takeIf { it.isNotBlank() }
+                    ?: attempt.httpStatusCode?.let { "HTTP $it" }
+                    ?: "Failed"
+                "${attempt.label}: $detail"
+            }
+        }
+        return errorMessage?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Compact technical attempt trace for Diagnostics event logs (e.g., `Primary [HTTP 429] -> Fallback 1 [OK]`).
      */
     fun formatTechnicalAttemptsSummary(): String {
         if (attempts.isEmpty()) {
@@ -235,36 +260,58 @@ object OverpassCameraClient {
     private const val TAG = "OverpassCameraClient"
     const val PRIMARY_LABEL = "Primary"
     const val FALLBACK_LABEL = "Fallback"
+    const val FALLBACK_1_LABEL = "Fallback 1"
+    const val FALLBACK_2_LABEL = "Fallback 2"
     const val PRIMARY_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-    const val FALLBACK_OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
+    const val FALLBACK_1_OVERPASS_URL = "https://overpass.private.coffee/api/interpreter"
+    const val FALLBACK_2_OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
+    const val FALLBACK_OVERPASS_URL = FALLBACK_2_OVERPASS_URL
     val OVERPASS_MIRRORS: List<String> = listOf(
         PRIMARY_OVERPASS_URL,
-        FALLBACK_OVERPASS_URL
+        FALLBACK_1_OVERPASS_URL,
+        FALLBACK_2_OVERPASS_URL
     )
 
     private const val KPH_TO_MPH = 0.62137119
     private const val MILES_TO_KM = 1.609344
     private const val MILES_TO_METERS = 1609.344
     private const val OVERPASS_QUERY_TIMEOUT_SEC = 25
+    private const val OVERPASS_READ_TIMEOUT_SEC = 35L
+    private val BROWSER_COMPATIBLE_USER_AGENT: String =
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/124.0.0.0 Mobile Safari/537.36 RadarHUD/${BuildConfig.VERSION_NAME}"
 
     internal val defaultHttpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
         connectTimeoutSec = 10L,
-        readTimeoutSec = 30L
+        readTimeoutSec = OVERPASS_READ_TIMEOUT_SEC
     )
 
     fun friendlyLabelForMirror(mirrorUrl: String, index: Int = 0): String {
         return when {
             mirrorUrl.equals(PRIMARY_OVERPASS_URL, ignoreCase = true) -> PRIMARY_LABEL
-            mirrorUrl.equals(FALLBACK_OVERPASS_URL, ignoreCase = true) -> FALLBACK_LABEL
+            mirrorUrl.equals(FALLBACK_1_OVERPASS_URL, ignoreCase = true) -> FALLBACK_1_LABEL
+            mirrorUrl.equals(FALLBACK_2_OVERPASS_URL, ignoreCase = true) -> FALLBACK_2_LABEL
             index == 0 -> PRIMARY_LABEL
-            index == 1 -> FALLBACK_LABEL
-            else -> "$FALLBACK_LABEL #$index"
+            index == 1 -> FALLBACK_1_LABEL
+            index == 2 -> FALLBACK_2_LABEL
+            else -> "$FALLBACK_LABEL $index"
         }
+    }
+
+    fun isFallbackLabel(label: String?): Boolean {
+        val trimmed = label?.trim().orEmpty()
+        return trimmed.isNotEmpty() && trimmed.startsWith(FALLBACK_LABEL, ignoreCase = true)
     }
 
     fun formatLiveProgressMessage(label: String, isFallback: Boolean): String {
         return if (isFallback) {
-            "Primary server unavailable — trying $label server…"
+            if (label.equals(FALLBACK_1_LABEL, ignoreCase = true) ||
+                label.equals(FALLBACK_LABEL, ignoreCase = true)
+            ) {
+                "Primary server unavailable — trying $label server…"
+            } else {
+                "Previous server unavailable — trying $label server…"
+            }
         } else {
             "Downloading from $label server…"
         }
@@ -333,8 +380,9 @@ object OverpassCameraClient {
                     .build()
                 val request = Request.Builder()
                     .url(mirrorUrl)
-                    .header("User-Agent", MapsConfig.USER_AGENT)
+                    .header("User-Agent", BROWSER_COMPATIBLE_USER_AGENT)
                     .header("Accept", "application/json")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
                     .post(formBody)
                     .build()
                 client.newCall(request).execute().use { resp ->
@@ -378,8 +426,12 @@ object OverpassCameraClient {
             val httpCode = (err as? OverpassHttpException)?.statusCode
             val reason = when {
                 httpCode != null -> "HTTP $httpCode"
-                err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException -> "timeout"
-                else -> err?.localizedMessage?.takeIf { it.isNotBlank() } ?: "request failed"
+                err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException -> "Timeout"
+                err is java.net.UnknownHostException -> "DNS Error"
+                err is java.net.ConnectException -> "Connect Failed"
+                err is javax.net.ssl.SSLException -> "TLS Error"
+                err?.localizedMessage?.startsWith("Overpass remark error:", ignoreCase = true) == true -> "Overpass Overload"
+                else -> err?.localizedMessage?.trim()?.takeIf { it.isNotBlank() }?.take(48) ?: "Request Failed"
             }
             lastErrorMessage = err?.localizedMessage ?: reason
             attempts.add(
@@ -394,7 +446,8 @@ object OverpassCameraClient {
             Log.w(TAG, "Overpass $label mirror failed ($mirrorUrl): $reason")
         }
 
-        val combinedError = attempts.joinToString("; ") { "${it.label}: ${it.failureReason ?: "failed"}" }
+        val combinedError = attempts
+            .joinToString(", ") { "${it.label}: ${it.failureReason ?: "Failed"}" }
             .ifBlank { lastErrorMessage }
         OverpassFetchOutcome(
             success = false,
@@ -960,7 +1013,14 @@ class TrafficCameraRepository(
             )
             dao.replaceOsmCameras(dedupedOsm.map { TrafficCameraEntity.fromModel(it) })
             val merged = loadMergedDeduplicatedCameras()
-            val counts = TrafficCameraDbStatus.countsFromCameras(merged)
+            val counts = TrafficCameraDbStatus.countsFromCameras(merged).copy(
+                lastFailureSummary = null
+            )
+            runCatching {
+                RadarAppState.updateTrafficCameraDbStatus(
+                    RadarAppState.trafficCameraDbStatus.value.copy(lastFailureSummary = null)
+                )
+            }
             RegionalCameraRefreshResult(
                 success = true,
                 cameras = merged,
@@ -973,15 +1033,31 @@ class TrafficCameraRepository(
                 attempts = outcome.attempts
             )
         } else {
+            val failureSummary = outcome.attempts
+                .filterNot { it.succeeded }
+                .joinToString(", ") { attempt ->
+                    val detail = attempt.failureReason?.takeIf { it.isNotBlank() }
+                        ?: attempt.httpStatusCode?.let { "HTTP $it" }
+                        ?: "Failed"
+                    "${attempt.label}: $detail"
+                }
+                .ifBlank { outcome.errorMessage?.takeIf { it.isNotBlank() } ?: "Overpass unavailable" }
             val existing = loadMergedDeduplicatedCameras()
-            val counts = TrafficCameraDbStatus.countsFromCameras(existing)
+            val counts = TrafficCameraDbStatus.countsFromCameras(existing).copy(
+                lastFailureSummary = failureSummary
+            )
+            runCatching {
+                RadarAppState.updateTrafficCameraDbStatus(
+                    RadarAppState.trafficCameraDbStatus.value.copy(lastFailureSummary = failureSummary)
+                )
+            }
             RegionalCameraRefreshResult(
                 success = false,
                 cameras = existing,
                 counts = counts,
                 updatedAtMs = 0L,
                 mirrorUsed = null,
-                errorMessage = outcome.errorMessage ?: "Overpass unavailable",
+                errorMessage = failureSummary,
                 mirrorLabel = null,
                 usedFallback = false,
                 attempts = outcome.attempts
