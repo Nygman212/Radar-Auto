@@ -62,6 +62,9 @@ import com.example.state.UnidenSensitivityMode
 import com.example.state.VehicleProfile
 import com.example.state.VehicleStripeStyle
 import com.example.trip.TripSummaryStore
+import com.example.auto.CarHardwareChannel
+import com.example.auto.CarHardwareChannelSnapshot
+import com.example.auto.CarHardwareSnoopLogger
 import com.example.uniden.BlePacketLogger
 import com.example.uniden.UnidenR8BleManager
 import com.example.voice.VoiceCommandCoordinator
@@ -293,6 +296,10 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val bleHexPaused = BlePacketLogger.isPaused
     val bleTotalPacketsCaptured = BlePacketLogger.totalPacketsCaptured
     val bleVerboseRawDebug = BlePacketLogger.verboseRawBleDebugLogging
+    val carHardwareSnoopEnabled: StateFlow<Boolean> = CarHardwareSnoopLogger.enabled
+    val carHardwareSnoopBufferUsedBytes: StateFlow<Long> = CarHardwareSnoopLogger.bufferUsedBytes
+    val carHardwareSnoopChannelStates: StateFlow<Map<CarHardwareChannel, CarHardwareChannelSnapshot>> =
+        CarHardwareSnoopLogger.channelStates
     val apiKeyVaultState: StateFlow<com.example.service.ApiKeyVaultState> = com.example.service.ApiKeyVault.state
 
     private val _pendingExpandApiKeysSection = MutableStateFlow(false)
@@ -2885,6 +2892,74 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setCarHardwareSnoopEnabled(enabled: Boolean) {
+        val appCtx = getApplication<Application>()
+        if (enabled) {
+            CarHardwareSnoopLogger.setEnabled(true)
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { CarHardwareSnoopLogger.init(appCtx) }
+            }
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    CarHardwareSnoopLogger.init(appCtx)
+                    CarHardwareSnoopLogger.setEnabled(false)
+                }
+            }
+        }
+    }
+
+    fun toggleCarHardwareSnoopEnabled() {
+        setCarHardwareSnoopEnabled(!CarHardwareSnoopLogger.isEnabled())
+    }
+
+    fun clearCarHardwareSnoopLog(
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    CarHardwareSnoopLogger.clearLog(
+                        context = appCtx,
+                        resetChannelAvailability = true
+                    )
+                    val summary = "Cleared CarHardware snoop log (0.0 MB / 10.0 MB)"
+                    RadarAppState.appendLog("EXPORT", summary)
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun shareCarHardwareSnoopLog(
+        activityContext: android.content.Context,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    val appCtx = getApplication<Application>()
+                    CarHardwareSnoopLogger.init(appCtx)
+                    val file = CarHardwareSnoopLogger.streamExportToFile(context = appCtx)
+                    val shareIntent = CarHardwareSnoopLogger.buildShareExportIntent(
+                        context = appCtx,
+                        file = file
+                    )
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        activityContext.startActivity(shareIntent)
+                    }
+                    val sizeLabel = CarHardwareSnoopLogger.formatUsedSpace(file.length())
+                    val summary = "Exported CarHardware Snoop Log ($sizeLabel, ${file.name})"
+                    RadarAppState.appendLog("EXPORT", summary)
+                    summary
+                }
+            }
+            onResult(result)
+        }
+    }
+
     fun refreshTelemetryLogStorageStats() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
@@ -2900,13 +2975,17 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
      * One-shot refresh for DiagnosticsScreen entry or manual refresh tap (zero background polling).
      */
     fun refreshDiagnosticsSnapshot() {
-        BlePacketLogger.init(getApplication<Application>())
+        val appCtx = getApplication<Application>()
+        BlePacketLogger.init(appCtx)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { CarHardwareSnoopLogger.init(appCtx) }
+        }
         refreshPermissions()
         refreshTelemetryLogStorageStats()
         refreshSessionExportStorageStats()
         refreshOsmCameraSyncLogStats()
         runCatching {
-            com.example.service.MapTileCacheManager.refreshStatsAsync(getApplication<Application>())
+            com.example.service.MapTileCacheManager.refreshStatsAsync(appCtx)
         }
     }
 

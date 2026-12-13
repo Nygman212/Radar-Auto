@@ -2,13 +2,16 @@ package com.example.phone
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -19,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -30,6 +34,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -46,6 +51,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -78,6 +84,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auto.CarHardwareChannel
+import com.example.auto.CarHardwareChannelSnapshot
+import com.example.auto.CarHardwareChannelStatus
+import com.example.auto.CarHardwareSnoopLogger
 import com.example.service.ClusterPacketMirrorBus
 import com.example.service.ClusterPacketMirrorSnapshot
 import com.example.service.CrashRingBuffer
@@ -180,12 +190,18 @@ fun DiagnosticsScreen(
     val trafficCameraDbStatus by viewModel.trafficCameraDbStatus.collectAsStateWithLifecycle()
     val trafficCameras by viewModel.trafficCameras.collectAsStateWithLifecycle()
     val osmSyncLogStats by viewModel.osmCameraSyncLogStats.collectAsStateWithLifecycle()
+    val carHardwareSnoopEnabled by viewModel.carHardwareSnoopEnabled.collectAsStateWithLifecycle()
+    val carHardwareSnoopBufferUsedBytes by viewModel.carHardwareSnoopBufferUsedBytes.collectAsStateWithLifecycle()
+    val carHardwareSnoopChannelStates by viewModel.carHardwareSnoopChannelStates.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
     var bleExportStatusMessage by remember { mutableStateOf<String?>(null) }
     var osmSyncLogFeedback by remember { mutableStateOf<String?>(null) }
     var osmSyncLogFeedbackIsError by remember { mutableStateOf(false) }
+    var carHardwareSnoopFeedback by remember { mutableStateOf<String?>(null) }
+    var carHardwareSnoopFeedbackIsError by remember { mutableStateOf(false) }
+    var isSharingCarHardwareSnoop by remember { mutableStateOf(false) }
     var manualRefreshTick by remember { mutableIntStateOf(0) }
 
     // One-shot refresh on screen entry (zero background polling loops)
@@ -437,6 +453,53 @@ fun DiagnosticsScreen(
                     }
                 )
             }
+        },
+        carHardwareSnoopEnabled = carHardwareSnoopEnabled,
+        carHardwareSnoopBufferUsedBytes = carHardwareSnoopBufferUsedBytes,
+        carHardwareSnoopChannelStates = carHardwareSnoopChannelStates,
+        carHardwareSnoopFeedback = carHardwareSnoopFeedback,
+        carHardwareSnoopFeedbackIsError = carHardwareSnoopFeedbackIsError,
+        isSharingCarHardwareSnoop = isSharingCarHardwareSnoop,
+        onToggleCarHardwareSnoop = { enabled ->
+            carHardwareSnoopFeedback = null
+            carHardwareSnoopFeedbackIsError = false
+            viewModel.setCarHardwareSnoopEnabled(enabled)
+        },
+        onShareCarHardwareSnoopLog = {
+            if (!isSharingCarHardwareSnoop) {
+                isSharingCarHardwareSnoop = true
+                carHardwareSnoopFeedbackIsError = false
+                carHardwareSnoopFeedback = "Streaming CarHardware snoop log..."
+                viewModel.shareCarHardwareSnoopLog(context) { result ->
+                    isSharingCarHardwareSnoop = false
+                    result.fold(
+                        onSuccess = { msg ->
+                            carHardwareSnoopFeedbackIsError = false
+                            carHardwareSnoopFeedback = msg
+                        },
+                        onFailure = { err ->
+                            carHardwareSnoopFeedbackIsError = true
+                            carHardwareSnoopFeedback =
+                                "Snoop export failed: ${err.localizedMessage ?: "unknown error"}"
+                        }
+                    )
+                }
+            }
+        },
+        onClearCarHardwareSnoopLog = {
+            viewModel.clearCarHardwareSnoopLog { result ->
+                result.fold(
+                    onSuccess = { msg ->
+                        carHardwareSnoopFeedbackIsError = false
+                        carHardwareSnoopFeedback = msg
+                    },
+                    onFailure = { err ->
+                        carHardwareSnoopFeedbackIsError = true
+                        carHardwareSnoopFeedback =
+                            "Clear snoop log failed: ${err.localizedMessage ?: "unknown error"}"
+                    }
+                )
+            }
         }
     )
 }
@@ -535,7 +598,16 @@ fun DiagnosticsContent(
     osmSyncLogFeedback: String? = null,
     osmSyncLogFeedbackIsError: Boolean = false,
     onExportOsmSyncLog: () -> Unit = {},
-    onDeleteOsmSyncLog: () -> Unit = {}
+    onDeleteOsmSyncLog: () -> Unit = {},
+    carHardwareSnoopEnabled: Boolean = false,
+    carHardwareSnoopBufferUsedBytes: Long = 0L,
+    carHardwareSnoopChannelStates: Map<CarHardwareChannel, CarHardwareChannelSnapshot> = emptyMap(),
+    carHardwareSnoopFeedback: String? = null,
+    carHardwareSnoopFeedbackIsError: Boolean = false,
+    isSharingCarHardwareSnoop: Boolean = false,
+    onToggleCarHardwareSnoop: (Boolean) -> Unit = {},
+    onShareCarHardwareSnoopLog: () -> Unit = {},
+    onClearCarHardwareSnoopLog: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFilter by rememberSaveable { mutableStateOf(DiagnosticsPacketFilter.ALL) }
@@ -912,6 +984,21 @@ fun DiagnosticsContent(
             DiagnosticsAutoClusterCard(
                 snapshot = effectiveSnapshot,
                 banditModeEnabled = banditPreferences.banditModeEnabled
+            )
+        }
+
+        // Phase 11 Step 11.12c: Android Auto CarHardware Snoop Log Card (Passive Telemetry Export)
+        item(key = "diag_car_hardware_snoop_card") {
+            DiagnosticsCarHardwareSnoopCard(
+                snoopEnabled = carHardwareSnoopEnabled,
+                bufferUsedBytes = carHardwareSnoopBufferUsedBytes,
+                channelStates = carHardwareSnoopChannelStates,
+                statusFeedback = carHardwareSnoopFeedback,
+                statusFeedbackIsError = carHardwareSnoopFeedbackIsError,
+                isSharing = isSharingCarHardwareSnoop,
+                onToggleEnabled = onToggleCarHardwareSnoop,
+                onShareLog = onShareCarHardwareSnoopLog,
+                onClearLog = onClearCarHardwareSnoopLog
             )
         }
 
@@ -2075,6 +2162,416 @@ private fun DiagnosticsHexPacketRow(
                 fontFamily = MonoFontFamily,
                 fontSize = 11.sp,
                 color = if (!entry.isParserMatch) colors.warningAccent else colors.textSecondary
+            )
+        }
+    }
+}
+
+private val CAR_HARDWARE_SNOOP_BADGE_SPECS: List<Pair<CarHardwareChannel, String>> = listOf(
+    CarHardwareChannel.MODEL to "Model",
+    CarHardwareChannel.ENERGY_PROFILE to "EnergyProfile",
+    CarHardwareChannel.ENERGY_LEVEL to "EnergyLevel",
+    CarHardwareChannel.SPEED to "Speed",
+    CarHardwareChannel.MILEAGE to "Mileage",
+    CarHardwareChannel.TOLL_CARD to "TollCard",
+    CarHardwareChannel.CAR_HARDWARE_LOCATION to "Location",
+    CarHardwareChannel.ACCELEROMETER to "Accel",
+    CarHardwareChannel.GYROSCOPE to "Gyro",
+    CarHardwareChannel.COMPASS to "Compass"
+)
+
+@Composable
+private fun DiagnosticsCarHardwareSnoopCard(
+    snoopEnabled: Boolean,
+    bufferUsedBytes: Long,
+    channelStates: Map<CarHardwareChannel, CarHardwareChannelSnapshot>,
+    statusFeedback: String?,
+    statusFeedbackIsError: Boolean,
+    isSharing: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onShareLog: () -> Unit,
+    onClearLog: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val maxBytes = CarHardwareSnoopLogger.MAX_TOTAL_BYTES.coerceAtLeast(1L)
+    val clampedBytes = bufferUsedBytes.coerceIn(0L, maxBytes)
+    val usedMb = clampedBytes / 1_048_576.0
+    val maxMb = maxBytes / 1_048_576.0
+    val usageFraction = (clampedBytes.toDouble() / maxBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+    val usageReadout = remember(clampedBytes) {
+        String.format(Locale.US, "%.1f MB / %.1f MB", usedMb, maxMb)
+    }
+    val liveChannelCount = remember(channelStates) {
+        CAR_HARDWARE_SNOOP_BADGE_SPECS.count { (channel, _) ->
+            channelStates[channel]?.status == CarHardwareChannelStatus.SUCCESS
+        }
+    }
+    val hasAnyChannelActivity = remember(channelStates) {
+        channelStates.values.any {
+            it.status != CarHardwareChannelStatus.UNKNOWN || it.sampleCount > 0L
+        }
+    }
+    val barColor = when {
+        usageFraction >= 0.95f -> LaserCrimson
+        usageFraction >= 0.75f -> RadarAmber
+        snoopEnabled -> SignalEmerald
+        else -> colors.accent
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(
+            colors.cardBorderWidth,
+            if (snoopEnabled) SignalEmerald.copy(alpha = 0.65f) else colors.outline
+        ),
+        shape = RoundedCornerShape(colors.cardCornerRadius),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("diagnostics_car_hw_snoop_card")
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp)
+        ) {
+            val isUnfolded = maxWidth >= 600.dp
+            val badgeColumns = if (isUnfolded) 5 else 2
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Header row with title, live status, and enable/disable switch
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .toggleable(
+                            value = snoopEnabled,
+                            role = Role.Switch,
+                            onValueChange = onToggleEnabled
+                        )
+                        .heightIn(min = 48.dp)
+                        .testTag("diagnostics_car_hw_snoop_toggle_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DirectionsCar,
+                            contentDescription = null,
+                            tint = if (snoopEnabled) SignalEmerald else colors.headerText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Android Auto CarHardware Snoop Log",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (snoopEnabled) {
+                                    "Recording CarInfo & CarSensors • $liveChannelCount/10 live"
+                                } else {
+                                    "Standby • $liveChannelCount/10 live • Dual-segment FIFO"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (snoopEnabled) SignalEmerald else colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isUnfolded) {
+                            Text(
+                                text = usageReadout,
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                modifier = Modifier.testTag("diagnostics_car_hw_snoop_usage")
+                            )
+                        }
+                        Switch(
+                            checked = snoopEnabled,
+                            onCheckedChange = null,
+                            modifier = Modifier.testTag("diagnostics_car_hw_snoop_switch")
+                        )
+                    }
+                }
+
+                // FIFO usage bar + readout
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (!isUnfolded) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "FIFO RING BUFFER",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                            Text(
+                                text = usageReadout,
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                modifier = Modifier.testTag("diagnostics_car_hw_snoop_usage")
+                            )
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { usageFraction },
+                        color = barColor,
+                        trackColor = colors.cardElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                    )
+                }
+
+                // Live 10-channel sensor availability badge grid (2 cols folded, 5 cols unfolded)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_car_hw_snoop_badges_grid"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CAR_HARDWARE_SNOOP_BADGE_SPECS.chunked(badgeColumns).forEach { rowSpecs ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowSpecs.forEach { (channel, badgeLabel) ->
+                                val snap = channelStates[channel]
+                                CarHardwareChannelBadge(
+                                    channel = channel,
+                                    label = badgeLabel,
+                                    status = snap?.status ?: CarHardwareChannelStatus.UNKNOWN,
+                                    sampleCount = snap?.sampleCount ?: 0L,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            repeat(badgeColumns - rowSpecs.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+
+                // Share Log (.txt) + Clear Log action buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onShareLog,
+                        enabled = !isSharing,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_car_hw_snoop_share_button")
+                    ) {
+                        if (isSharing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Streaming...",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = "Share CarHardware snoop log",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Share Log (.txt)",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onClearLog,
+                        enabled = !isSharing && (clampedBytes > 0L || hasAnyChannelActivity),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("diagnostics_car_hw_snoop_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = "Clear CarHardware snoop log",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Clear Log",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
+                if (!statusFeedback.isNullOrBlank()) {
+                    Text(
+                        text = statusFeedback,
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = when {
+                            statusFeedbackIsError -> LaserCrimson
+                            statusFeedback.startsWith("Exported") || statusFeedback.startsWith("Cleared") -> SignalEmerald
+                            else -> RadarAmber
+                        },
+                        modifier = Modifier.testTag("diagnostics_car_hw_snoop_status")
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CarHardwareChannelBadge(
+    channel: CarHardwareChannel,
+    label: String,
+    status: CarHardwareChannelStatus,
+    sampleCount: Long,
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val dotColor: Color
+    val bgColor: Color
+    val borderColor: Color
+    val statusTextColor: Color
+    val statusCode: String
+
+    when (status) {
+        CarHardwareChannelStatus.SUCCESS -> {
+            dotColor = SignalEmerald
+            bgColor = SignalEmerald.copy(alpha = 0.14f)
+            borderColor = SignalEmerald.copy(alpha = 0.55f)
+            statusTextColor = SignalEmerald
+            statusCode = if (sampleCount > 0L) "LIVE" else "OK"
+        }
+        CarHardwareChannelStatus.UNAVAILABLE -> {
+            dotColor = RadarAmber
+            bgColor = RadarAmberDim.copy(alpha = 0.2f)
+            borderColor = RadarAmber.copy(alpha = 0.55f)
+            statusTextColor = RadarAmber
+            statusCode = "UNAV"
+        }
+        CarHardwareChannelStatus.DENIED -> {
+            dotColor = LaserCrimson
+            bgColor = LaserCrimsonDim.copy(alpha = 0.22f)
+            borderColor = LaserCrimson.copy(alpha = 0.6f)
+            statusTextColor = LaserCrimson
+            statusCode = "DENY"
+        }
+        CarHardwareChannelStatus.ERROR -> {
+            dotColor = LaserCrimson
+            bgColor = LaserCrimsonDim.copy(alpha = 0.22f)
+            borderColor = LaserCrimson.copy(alpha = 0.6f)
+            statusTextColor = LaserCrimson
+            statusCode = "ERR"
+        }
+        CarHardwareChannelStatus.UNIMPLEMENTED -> {
+            dotColor = colors.textMuted
+            bgColor = colors.cardElevated
+            borderColor = colors.outline.copy(alpha = 0.7f)
+            statusTextColor = colors.textMuted
+            statusCode = "N/A"
+        }
+        CarHardwareChannelStatus.UNKNOWN -> {
+            dotColor = colors.textMuted.copy(alpha = 0.6f)
+            bgColor = colors.cardElevated.copy(alpha = 0.75f)
+            borderColor = colors.outline.copy(alpha = 0.55f)
+            statusTextColor = colors.textSecondary
+            statusCode = "--"
+        }
+    }
+
+    Surface(
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier.testTag("diagnostics_car_hw_badge_${channel.name.lowercase(Locale.US)}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = statusCode,
+                fontFamily = MonoFontFamily,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = statusTextColor,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(start = 4.dp)
             )
         }
     }
