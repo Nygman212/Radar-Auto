@@ -58,7 +58,10 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Shortest-arc bearing smoother for Heading-Up map rotation and vehicle icon orientation with:
@@ -159,6 +162,9 @@ internal class RadarNavSurfaceController(
     private var lastVehicleAvatarKey: VehicleAvatarRenderKey? = null
     private var detectorGpsPoisObserverJob: Job? = null
     private val circleDrawableCache = mutableMapOf<String, Drawable>()
+    private var panScrollResidualX: Float = 0f
+    private var panScrollResidualY: Float = 0f
+    private var lastPanOrientationDeg: Float = Float.NaN
 
     internal fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
         val surface = surfaceContainer.surface ?: return
@@ -364,7 +370,7 @@ internal class RadarNavSurfaceController(
             if (screen.hudBinder.hitTestViewBounds(screen.turnManeuverView, x, y, padDp = 0f)) return false
             if (screen.hudBinder.hitTestViewBounds(screen.secondaryTurnPreviewView, x, y, padDp = 0f)) return false
             if (screen.hudBinder.hitTestViewBounds(screen.thenTurnPreviewView, x, y, padDp = 0f)) return false
-            if (screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 12f)) return false
+            if (screen.hudBinder.hitTestViewBounds(screen.topLeftWazeHazardView, x, y, padDp = 0f)) return false
         }
         if (screen.fasterRoutePromptView?.visibility == View.VISIBLE &&
             (screen.fasterRoutePromptView?.hitTest(x, y) == true ||
@@ -407,7 +413,7 @@ internal class RadarNavSurfaceController(
                 screen.hudBinder.hitTestViewBounds(screen.rightActionRailView, x, y, padDp = 4f))
         ) return false
         if (screen.hudBinder.hitTestViewBounds(screen.topRightAlertView, x, y, padDp = 0f)) return false
-        if (screen.hudBinder.hitTestViewBounds(screen.playCompliantWazeAlertView, x, y, padDp = 12f)) return false
+        if (screen.hudBinder.hitTestViewBounds(screen.playCompliantWazeAlertView, x, y, padDp = 0f)) return false
         if (screen.hudBinder.hitTestViewBounds(screen.hotspotCountdownAlertView, x, y, padDp = 0f)) return false
         return true
     }
@@ -416,12 +422,52 @@ internal class RadarNavSurfaceController(
         screen.wakeNavigationControls()
     }
 
+    /**
+     * Converts Android Auto `SurfaceCallback.onScroll(distanceX, distanceY)` screen-space deltas
+     * (`distanceX < 0` when dragging finger right, `distanceY < 0` when dragging finger down) into
+     * unrotated OSMDroid `MapView.scrollBy` canvas deltas by inverse-rotating by `-mapOrientationDeg`.
+     * Preserves natural grab-and-drag panning in both North-Up (`0f`) and rotated Heading-Up modes.
+     */
+    internal fun computeRotatedPanScrollDelta(
+        distanceX: Float,
+        distanceY: Float,
+        mapOrientationDeg: Float
+    ): Pair<Float, Float> {
+        if (!distanceX.isFinite() || !distanceY.isFinite()) return 0f to 0f
+        val orientationDeg = if (mapOrientationDeg.isFinite()) mapOrientationDeg else 0f
+        if (abs(orientationDeg) <= 0.05f) {
+            return distanceX to distanceY
+        }
+        val rad = Math.toRadians(orientationDeg.toDouble())
+        val cosTheta = cos(rad)
+        val sinTheta = sin(rad)
+        val rotatedDx = (distanceX * cosTheta + distanceY * sinTheta).toFloat()
+        val rotatedDy = (-distanceX * sinTheta + distanceY * cosTheta).toFloat()
+        return rotatedDx to rotatedDy
+    }
+
     internal fun handlePanScroll(distanceX: Float, distanceY: Float) {
+        if (!distanceX.isFinite() || !distanceY.isFinite()) return
         screen.isMapPanned = true
         screen.speedAutoZoomController.pauseForManualZoom()
         screen.osmMapView?.let { map ->
-            map.scrollBy(distanceX.toInt(), distanceY.toInt())
-            map.invalidate()
+            val orientationDeg = if (map.mapOrientation.isFinite()) map.mapOrientation else 0f
+            if (!lastPanOrientationDeg.isFinite() || abs(orientationDeg - lastPanOrientationDeg) > 1f) {
+                panScrollResidualX = 0f
+                panScrollResidualY = 0f
+                lastPanOrientationDeg = orientationDeg
+            }
+            val (rotDx, rotDy) = computeRotatedPanScrollDelta(distanceX, distanceY, orientationDeg)
+            val totalX = panScrollResidualX + rotDx
+            val totalY = panScrollResidualY + rotDy
+            val stepX = totalX.roundToInt()
+            val stepY = totalY.roundToInt()
+            panScrollResidualX = totalX - stepX
+            panScrollResidualY = totalY - stepY
+            if (stepX != 0 || stepY != 0) {
+                map.scrollBy(stepX, stepY)
+                map.invalidate()
+            }
         }
         screen.hudBinder.updateHudOverlay()
     }
@@ -475,6 +521,9 @@ internal class RadarNavSurfaceController(
 
     internal fun handleRecenter() {
         screen.isMapPanned = false
+        panScrollResidualX = 0f
+        panScrollResidualY = 0f
+        lastPanOrientationDeg = Float.NaN
         if (screen.completedTripSummary != null) {
             screen.lastFramedArrivalKey = null
             frameArrivalFullRouteCamera(animate = true)

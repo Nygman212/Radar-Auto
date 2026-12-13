@@ -115,12 +115,15 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         metrics: AutoViewportMetrics,
         actionRailLeftPx: Int = 0,
         actionRailWidthPx: Int = 0,
-        isRailVisible: Boolean = true
+        isRailVisible: Boolean = true,
+        containerWidthPx: Int = 0
     ) {
         val nextMaxW = metrics.computeRightAlertMaxWidthPx(
             actionRailLeftPx = actionRailLeftPx,
             actionRailWidthPx = actionRailWidthPx,
-            isRailVisible = isRailVisible
+            isRailVisible = isRailVisible,
+            viewDensity = density,
+            containerWidthPx = containerWidthPx
         )
         if (viewportMaxWidthOverridePx != nextMaxW) {
             viewportMaxWidthOverridePx = nextMaxW
@@ -164,6 +167,8 @@ class HotspotCountdownAlertView(context: Context) : LinearLayout(context) {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
         elevation = dp(7f).toFloat()
+        clipChildren = true
+        clipToPadding = true
         background = cardDrawable
 
         textCol = LinearLayout(context).apply {

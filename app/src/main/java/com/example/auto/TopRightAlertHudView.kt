@@ -270,7 +270,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 / Step 9.8.3a verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
     val currentTopHudFontScale: Float get() = topHudFontScaleValue
-    private var viewportMaxWidthOverridePx: Int = 0
+    protected var viewportMaxWidthOverridePx: Int = 0
     open val maxCardWidthPx: Int
         get() {
             val baseDp = if (compactLowDpiEnabled) COMPACT_MAX_CARD_WIDTH_DP else MAX_CARD_WIDTH_DP
@@ -283,12 +283,15 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         metrics: AutoViewportMetrics,
         actionRailLeftPx: Int = 0,
         actionRailWidthPx: Int = 0,
-        isRailVisible: Boolean = true
+        isRailVisible: Boolean = true,
+        containerWidthPx: Int = 0
     ) {
         val nextMaxW = metrics.computeRightAlertMaxWidthPx(
             actionRailLeftPx = actionRailLeftPx,
             actionRailWidthPx = actionRailWidthPx,
-            isRailVisible = isRailVisible
+            isRailVisible = isRailVisible,
+            viewDensity = density,
+            containerWidthPx = containerWidthPx
         )
         if (viewportMaxWidthOverridePx != nextMaxW) {
             viewportMaxWidthOverridePx = nextMaxW
@@ -331,7 +334,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         orientation = VERTICAL
         setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
         elevation = dp(8f).toFloat()
-        clipToPadding = false
+        clipChildren = true
+        clipToPadding = true
         background = cardBackgroundDrawable
 
         radarRootRow = LinearLayout(context).apply {
@@ -596,6 +600,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val fontScale = topHudFontScaleValue
         AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        muteHintView.maxWidth = Int.MAX_VALUE
 
         val badges = listOf(ioHitBadgeView, confirmedThreatBadgeView, muteHintView, moreBadgeView)
             .filter { it.visibility == View.VISIBLE && it.text.isNotEmpty() }
@@ -619,7 +624,24 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val ratio = (availWidthPx.toFloat() / needed).coerceIn(0.72f, 0.98f)
         primaryTitleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, primaryTitleView.textSize * ratio)
         if (muteHintView.visibility == View.VISIBLE) {
-            muteHintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, muteHintView.textSize * ratio.coerceAtLeast(0.82f))
+            muteHintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, muteHintView.textSize * ratio.coerceAtLeast(0.80f))
+            val remainingAfterShrink = measureRowNeededPx()
+            if (remainingAfterShrink > availWidthPx) {
+                val titleW = primaryTitleView.paint.measureText(primaryTitleView.text.toString()) +
+                    primaryTitleView.paddingLeft + primaryTitleView.paddingRight
+                var otherBadgesW = 0f
+                for (b in badges) {
+                    if (b === muteHintView) continue
+                    val lp = b.layoutParams as? LayoutParams
+                    otherBadgesW += b.paint.measureText(b.text.toString()) + b.paddingLeft + b.paddingRight +
+                        (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
+                }
+                val muteMargins = (muteHintView.layoutParams as? LayoutParams)?.let { it.marginStart + it.marginEnd } ?: 0
+                val maxMuteW = (availWidthPx - titleW - otherBadgesW - muteMargins - dp(2f))
+                    .roundToInt()
+                    .coerceAtLeast(dp(44f))
+                muteHintView.maxWidth = maxMuteW
+            }
         }
     }
 
@@ -1504,7 +1526,12 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
                 AutoViewportMetrics.STANDARD_LEFT_TURN_MAX_WIDTH_DP
             }
             val mult = AutoHudTextFit.resolveTopBoxWidthMultiplier(topHudFontScaleValue)
-            return dp(baseDp * mult)
+            val desiredPx = dp(baseDp * mult)
+            return if (useRightSlotWidth && viewportMaxWidthOverridePx > 0) {
+                minOf(desiredPx, viewportMaxWidthOverridePx)
+            } else {
+                desiredPx
+            }
         }
     val isSubtitleVisible: Boolean get() = wazeSubtitleView.visibility == View.VISIBLE
 

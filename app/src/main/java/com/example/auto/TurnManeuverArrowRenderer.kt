@@ -230,11 +230,11 @@ internal object TurnManeuverArrowRenderer {
                 height = host.dp(3.5f)
                 topMargin = 0
                 marginStart = host.dp(3f)
-                marginEnd = host.dp(3f)
+                marginEnd = 0
             }
             (host.footerRow.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(3f)
             (host.footerLeftColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
-                host.dp(if (lowDpi) 5f else 7f)
+                host.dp(TurnManeuverHudView.END_TRIP_PROGRESS_CLEARANCE_DP)
             (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin = host.dp(2f)
             host.currentRoadNameView.setPadding(host.dp(7f), host.dp(2f), host.dp(7f), host.dp(2f))
             AutoHudTextFit.applyScaledSingleLineText(host.currentRoadNameView, 15.5f, lowDpi, topHudFontScale = fontScale)
@@ -322,12 +322,12 @@ internal object TurnManeuverArrowRenderer {
                 height = host.dp(4f)
                 topMargin = 0
                 marginStart = host.dp(4f)
-                marginEnd = host.dp(4f)
+                marginEnd = 0
             }
             (host.footerRow.layoutParams as? LinearLayout.LayoutParams)?.topMargin =
                 host.dp(if (lowDpi) 4f else 6f)
             (host.footerLeftColumn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd =
-                host.dp(if (lowDpi) 6f else 10f)
+                host.dp(if (lowDpi) TurnManeuverHudView.END_TRIP_PROGRESS_CLEARANCE_DP else 10f)
             (host.currentRoadNameView.layoutParams as? LinearLayout.LayoutParams)?.topMargin =
                 host.dp(if (lowDpi) 3f else 5f)
             host.currentRoadNameView.setPadding(host.dp(7f), host.dp(2f), host.dp(7f), host.dp(2f))

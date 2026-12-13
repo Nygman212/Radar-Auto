@@ -579,8 +579,8 @@ internal class RadarNavHudBinder(
         val rightAlertStack = LinearLayout(carContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
             addView(
                 radarAlertCard,
                 LinearLayout.LayoutParams(
@@ -1105,28 +1105,43 @@ internal class RadarNavHudBinder(
             }
         }
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
-        val isRailVisible = !playCompliant && screen.rightActionRailView?.visibility == View.VISIBLE
+        val railView = screen.rightActionRailView
+        val isRailVisible = !playCompliant && railView?.visibility == View.VISIBLE
         val activeRailLeft = if (isRailVisible) {
-            screen.rightActionRailView?.left ?: 0
+            railView?.left?.takeIf { it > 0 } ?: 0
         } else {
             0
         }
         val activeRailWidth = if (isRailVisible) {
-            screen.rightActionRailView?.width ?: 0
+            railView?.width?.takeIf { it > 0 }
+                ?: railView?.measuredWidth?.takeIf { it > 0 }
+                ?: 0
         } else {
             0
         }
+        val containerWidthPx = screen.persistentHudLayer?.width?.takeIf { it > 0 }
+            ?: metrics.surfaceWidthPx
+        val viewDensity = screen.carContext.resources.displayMetrics.density
         screen.topRightAlertView?.applyViewportRightClearance(
             metrics = metrics,
             actionRailLeftPx = activeRailLeft,
             actionRailWidthPx = activeRailWidth,
-            isRailVisible = isRailVisible
+            isRailVisible = isRailVisible,
+            containerWidthPx = containerWidthPx
+        )
+        screen.playCompliantWazeAlertView?.applyViewportRightClearance(
+            metrics = metrics,
+            actionRailLeftPx = activeRailLeft,
+            actionRailWidthPx = activeRailWidth,
+            isRailVisible = isRailVisible,
+            containerWidthPx = containerWidthPx
         )
         screen.hotspotCountdownAlertView?.applyViewportRightClearance(
             metrics = metrics,
             actionRailLeftPx = activeRailLeft,
             actionRailWidthPx = activeRailWidth,
-            isRailVisible = isRailVisible
+            isRailVisible = isRailVisible,
+            containerWidthPx = containerWidthPx
         )
         screen.rightAlertStackContainer?.let { stack ->
             val lp = stack.layoutParams as? FrameLayout.LayoutParams ?: return@let
@@ -1138,12 +1153,16 @@ internal class RadarNavHudBinder(
             val desiredRight = metrics.computeRightAlertRightMarginPx(
                 actionRailLeftPx = activeRailLeft,
                 actionRailWidthPx = activeRailWidth,
-                isRailVisible = isRailVisible
+                isRailVisible = isRailVisible,
+                viewDensity = viewDensity,
+                containerWidthPx = containerWidthPx
             )
             val desiredWidth = metrics.computeRightAlertMaxWidthPx(
                 actionRailLeftPx = activeRailLeft,
                 actionRailWidthPx = activeRailWidth,
-                isRailVisible = isRailVisible
+                isRailVisible = isRailVisible,
+                viewDensity = viewDensity,
+                containerWidthPx = containerWidthPx
             )
             if (lp.topMargin != desiredTop || lp.rightMargin != desiredRight || lp.width != desiredWidth) {
                 lp.topMargin = desiredTop
@@ -1157,7 +1176,9 @@ internal class RadarNavHudBinder(
             val lp = row.layoutParams as? LinearLayout.LayoutParams ?: return@let
             val desiredMarginEnd = metrics.computeSessionEndMarginFromRailPx(
                 actionRailLeftPx = activeRailLeft,
-                actionRailWidthPx = activeRailWidth
+                actionRailWidthPx = activeRailWidth,
+                viewDensity = viewDensity,
+                containerWidthPx = containerWidthPx
             )
             if (lp.marginEnd != desiredMarginEnd) {
                 lp.marginEnd = desiredMarginEnd
@@ -1886,7 +1907,7 @@ internal class RadarNavHudBinder(
         val rightWazeCard = screen.playCompliantWazeAlertView
         if (rightWazeCard != null &&
             rightWazeCard.visibility == View.VISIBLE &&
-            hitTestViewBounds(rightWazeCard, x, y, padDp = 12f)
+            hitTestViewBounds(rightWazeCard, x, y, padDp = 0f)
         ) {
             handleAlertBannerTap()
             return
@@ -1895,7 +1916,7 @@ internal class RadarNavHudBinder(
         if (!playCompliant &&
             wazeCard != null &&
             wazeCard.visibility == View.VISIBLE &&
-            hitTestViewBounds(wazeCard, x, y, padDp = 12f)
+            hitTestViewBounds(wazeCard, x, y, padDp = 0f)
         ) {
             handleAlertBannerTap()
         }
@@ -2024,16 +2045,23 @@ internal class RadarNavHudBinder(
     internal fun buildTopMergedRowLayoutParams(): LinearLayout.LayoutParams {
         val metrics = screen.viewportMetrics
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
-        val activeRailLeft = if (!playCompliant && screen.rightActionRailView?.visibility == View.VISIBLE) {
-            screen.rightActionRailView?.left ?: 0
+        val railView = screen.rightActionRailView
+        val isRailVisible = !playCompliant && railView?.visibility == View.VISIBLE
+        val activeRailLeft = if (isRailVisible) {
+            railView?.left?.takeIf { it > 0 } ?: 0
         } else {
             0
         }
-        val activeRailWidth = if (!playCompliant && screen.rightActionRailView?.visibility == View.VISIBLE) {
-            screen.rightActionRailView?.width ?: 0
+        val activeRailWidth = if (isRailVisible) {
+            railView?.width?.takeIf { it > 0 }
+                ?: railView?.measuredWidth?.takeIf { it > 0 }
+                ?: 0
         } else {
             0
         }
+        val containerWidthPx = screen.persistentHudLayer?.width?.takeIf { it > 0 }
+            ?: metrics.surfaceWidthPx
+        val viewDensity = screen.carContext.resources.displayMetrics.density
         return LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2041,7 +2069,9 @@ internal class RadarNavHudBinder(
             gravity = Gravity.START or Gravity.TOP
             marginEnd = metrics.computeSessionEndMarginFromRailPx(
                 actionRailLeftPx = activeRailLeft,
-                actionRailWidthPx = activeRailWidth
+                actionRailWidthPx = activeRailWidth,
+                viewDensity = viewDensity,
+                containerWidthPx = containerWidthPx
             )
         }
     }
@@ -2107,22 +2137,30 @@ internal class RadarNavHudBinder(
     internal fun buildRightAlertStackLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
         val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
-        val isRailVisible = !playCompliant && screen.rightActionRailView?.visibility == View.VISIBLE
+        val railView = screen.rightActionRailView
+        val isRailVisible = !playCompliant && railView?.visibility == View.VISIBLE
         val activeRailLeft = if (isRailVisible) {
-            screen.rightActionRailView?.left ?: 0
+            railView?.left?.takeIf { it > 0 } ?: 0
         } else {
             0
         }
         val activeRailWidth = if (isRailVisible) {
-            screen.rightActionRailView?.width ?: 0
+            railView?.width?.takeIf { it > 0 }
+                ?: railView?.measuredWidth?.takeIf { it > 0 }
+                ?: 0
         } else {
             0
         }
+        val containerWidthPx = screen.persistentHudLayer?.width?.takeIf { it > 0 }
+            ?: metrics.surfaceWidthPx
+        val viewDensity = screen.carContext.resources.displayMetrics.density
         return FrameLayout.LayoutParams(
             metrics.computeRightAlertMaxWidthPx(
                 actionRailLeftPx = activeRailLeft,
                 actionRailWidthPx = activeRailWidth,
-                isRailVisible = isRailVisible
+                isRailVisible = isRailVisible,
+                viewDensity = viewDensity,
+                containerWidthPx = containerWidthPx
             ),
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
@@ -2137,7 +2175,9 @@ internal class RadarNavHudBinder(
                 metrics.computeRightAlertRightMarginPx(
                     actionRailLeftPx = activeRailLeft,
                     actionRailWidthPx = activeRailWidth,
-                    isRailVisible = isRailVisible
+                    isRailVisible = isRailVisible,
+                    viewDensity = viewDensity,
+                    containerWidthPx = containerWidthPx
                 ),
                 0
             )
@@ -2967,6 +3007,7 @@ internal class RadarNavHudBinder(
             }
         }
 
+        syncDynamicTopClearance()
         screen.topRightContainer?.post {
             syncDynamicTopClearance()
             syncHudSafeZones()

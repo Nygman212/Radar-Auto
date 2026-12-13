@@ -62,10 +62,34 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         const val SURFACE_LANE_GUIDANCE_MAX_METERS: Int = 229 // 750 ft
         const val LANE_GUIDANCE_MAX_METERS: Int = SURFACE_LANE_GUIDANCE_MAX_METERS
         const val HDOP_ALTITUDE_GATE_MAX_ACCURACY_METERS: Float = 15.0f
+        const val END_TRIP_PROGRESS_CLEARANCE_DP: Float = 8f
+        const val ARRIVAL_BADGE_THRESHOLD_FEET: Int = 150
         val NORMAL_TURN_CYAN_ARGB: Int = Color.rgb(0, 229, 255)      // #00E5FF
         val CLOSE_APPROACH_AMBER_ARGB: Int = Color.rgb(245, 158, 11) // #F59E0B
         private const val METERS_PER_MILE = 1609.344
         private const val FEET_PER_METER = 3.2808399
+
+        /**
+         * Returns true when the active turn card represents an arrival state (`ARRIVE` within
+         * `<= 150 ft` or explicit `"You have arrived"` instruction/road label) so the right-hand
+         * estimate badge renders `"Arrived"` / `"0 min"` cleanly instead of `"1 min • 150 ft"`.
+         */
+        fun isArrivalBadgeState(step: NavStepPreview): Boolean {
+            if (step.isRecalculating) return false
+            val explicitArrivedLabel = step.instruction.contains("you have arrived", ignoreCase = true) ||
+                step.roadName.contains("you have arrived", ignoreCase = true) ||
+                step.instruction.trim().equals("Arrived", ignoreCase = true) ||
+                step.roadName.trim().equals("Arrived", ignoreCase = true)
+            if (explicitArrivedLabel) return true
+            if (step.maneuverDirection != ManeuverDirection.ARRIVE) return false
+            val effectiveMeters = if (step.remainingMeters > 0) {
+                minOf(step.distanceMeters.coerceAtLeast(0), step.remainingMeters)
+            } else {
+                step.distanceMeters.coerceAtLeast(0)
+            }
+            val effectiveFeet = (effectiveMeters * FEET_PER_METER).roundToInt()
+            return effectiveFeet <= ARRIVAL_BADGE_THRESHOLD_FEET
+        }
 
         fun shouldShowForStep(step: NavStepPreview?): Boolean {
             if (step == null) return false
@@ -341,12 +365,14 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
 
     /**
      * Verifies after measure/layout that the horizontal maneuver progress bar terminates strictly
-     * to the left of the END TRIP button without clipping or overlapping behind it.
+     * to the left of the END TRIP button with at least 8dp horizontal clearance without drawing
+     * behind it.
      */
     fun isProgressBarLeftOfEndTrip(): Boolean {
         if (directionProgressBar.width <= 0 || endTripButtonView.width <= 0) return false
         val progressRightInFooter = footerLeftColumn.left + directionProgressBar.right
-        return progressRightInFooter <= endTripButtonView.left
+        val minClearancePx = dp(END_TRIP_PROGRESS_CLEARANCE_DP)
+        return progressRightInFooter <= endTripButtonView.left - minClearancePx
     }
 
     val etaText: String get() = etaView.text.toString()
@@ -548,13 +574,34 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 dp(4f)
             ).apply {
                 marginStart = dp(4f)
-                marginEnd = dp(4f)
+                marginEnd = 0
             }
         }
 
-        footerRow = LinearLayout(context).apply {
+        footerRow = object : LinearLayout(context) {
+            override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                super.onLayout(changed, l, t, r, b)
+                if (endTripButtonView.visibility == View.VISIBLE && endTripButtonView.width > 0) {
+                    val clearancePx = dp(END_TRIP_PROGRESS_CLEARANCE_DP)
+                    val maxRightInFooter = (endTripButtonView.left - clearancePx).coerceAtLeast(0)
+                    val progressLeftInFooter = footerLeftColumn.left + directionProgressBar.left
+                    val maxBarWidth = (maxRightInFooter - progressLeftInFooter).coerceAtLeast(0)
+                    if (directionProgressBar.width > maxBarWidth) {
+                        val clampedLocalRight = directionProgressBar.left + maxBarWidth
+                        directionProgressBar.layout(
+                            directionProgressBar.left,
+                            directionProgressBar.top,
+                            clampedLocalRight,
+                            directionProgressBar.bottom
+                        )
+                    }
+                }
+            }
+        }.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = true
+            clipToPadding = true
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -566,8 +613,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         footerLeftColumn = LinearLayout(context).apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = true
+            clipToPadding = true
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(10f)
+                marginEnd = dp(END_TRIP_PROGRESS_CLEARANCE_DP)
             }
         }
 
@@ -1009,32 +1058,37 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         actionView.ellipsize = null
         if (roadView.text != nextRoad) roadView.text = nextRoad
 
+        val isArrivedBadgeState = isArrivalBadgeState(step)
         val hasRemainingTrip = !step.isRecalculating && (step.remainingMeters > 0 || step.remainingSeconds > 0)
-        val nextArrivalClock = if (hasRemainingTrip) {
-            EtaStabilizer.formatArrivalClockTime(
+        val nextArrivalClock = when {
+            isArrivedBadgeState -> "Arrived"
+            hasRemainingTrip -> EtaStabilizer.formatArrivalClockTime(
                 remainingSeconds = step.remainingSeconds,
                 remainingMeters = step.remainingMeters,
                 is24Hour = android.text.format.DateFormat.is24HourFormat(context)
             )
-        } else {
-            ""
+            else -> ""
         }
-        val nextRemainingDuration = if (hasRemainingTrip) {
-            EtaStabilizer.formatRemainingMinutes(
+        val nextRemainingDuration = when {
+            isArrivedBadgeState -> "0 min"
+            hasRemainingTrip -> EtaStabilizer.formatRemainingMinutes(
                 remainingSeconds = step.remainingSeconds,
                 remainingMeters = step.remainingMeters
             )
-        } else {
-            ""
+            else -> ""
         }
-        val nextRemainingDist = if (!step.isRecalculating && step.remainingMeters > 0) {
+        val nextRemainingDist = if (!isArrivedBadgeState && !step.isRecalculating && step.remainingMeters > 0) {
             formatRemainingTripDistance(step.remainingMeters, useMetricUnits)
         } else {
             ""
         }
-        val nextRemainingSummary = listOf(nextRemainingDuration, nextRemainingDist)
-            .filter { it.isNotBlank() }
-            .joinToString(" • ")
+        val nextRemainingSummary = if (isArrivedBadgeState) {
+            "0 min"
+        } else {
+            listOf(nextRemainingDuration, nextRemainingDist)
+                .filter { it.isNotBlank() }
+                .joinToString(" • ")
+        }
 
         if (nextArrivalClock.isNotBlank()) {
             if (etaView.text != nextArrivalClock) etaView.text = nextArrivalClock
@@ -1099,10 +1153,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
-        val nextProgress = if (step.isRecalculating) {
-            0.25f
-        } else {
-            computeRemainingLegProgress(
+        val nextProgress = when {
+            step.isRecalculating -> 0.25f
+            isArrivedBadgeState -> 0f
+            else -> computeRemainingLegProgress(
                 remainingMeters = step.distanceMeters,
                 initialStepMeters = step.stepInitialDistanceMeters
             )
