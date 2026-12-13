@@ -176,37 +176,26 @@ class RadarHeatmapTileProvider(
         }
 
         /**
-         * Smooth zoom-normalized density gain preventing urban cluster bloom/oversaturation at
-         * street level (`z17..z18`) while keeping highway (`z13..z15`) single-hit hotspots readable.
+         * Zoom-normalized density gain maintaining full street-level legibility across `z16..z22`
+         * with zero high-zoom density drop-off while keeping highway (`z13..z15`) hotspots crisp.
          */
         internal fun resolveZoomDensityScale(zoom: Int): Float = when {
-            zoom <= 10 -> 0.88f
+            zoom <= 10 -> 0.92f
             zoom == 11 -> 0.96f
             zoom == 12 -> 1.02f
             zoom == 13 -> 1.08f
-            zoom == 14 -> 1.05f
-            zoom == 15 -> 1.02f
-            zoom == 16 -> 0.94f
-            zoom == 17 -> 0.85f
-            zoom == 18 -> 0.78f
-            else -> 0.74f
+            else -> 1.05f
         }
 
         /**
-         * Smooth zoom-normalized opacity multiplier keeping peak alpha capped at street zooms
-         * (`z17..z18`) so street names and route geometry stay legible underneath heat clouds.
+         * Persistent opacity multiplier with zero high-zoom fade-out so thermal hotspot zones
+         * remain clearly visible at tight street-level zoom (`z16..z22`) whether stopped or moving.
          */
         internal fun resolveZoomAlphaScale(zoom: Int): Float = when {
-            zoom <= 10 -> 0.88f
-            zoom == 11 -> 0.92f
-            zoom == 12 -> 0.96f
-            zoom == 13 -> 1.00f
-            zoom == 14 -> 0.98f
-            zoom == 15 -> 0.95f
-            zoom == 16 -> 0.89f
-            zoom == 17 -> 0.82f
-            zoom == 18 -> 0.75f
-            else -> 0.72f
+            zoom <= 10 -> 0.90f
+            zoom == 11 -> 0.94f
+            zoom == 12 -> 0.98f
+            else -> 1.00f
         }
 
         /**
@@ -1173,7 +1162,7 @@ class HeatmapOsmdroidOverlay(
         latS: Double,
         n: Int
     ) {
-        for (delta in 1..2) {
+        for (delta in 1..5) {
             val parentZoom = zoom - delta
             if (parentZoom < 0) break
             val ptx = tx shr delta

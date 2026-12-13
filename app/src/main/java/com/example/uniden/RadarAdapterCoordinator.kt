@@ -5,6 +5,7 @@ import android.content.Context
 import android.location.Location
 import com.example.audio.AlertAudioManager
 import com.example.db.AutoMuteZoneEntity
+import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.SpeedSourceArbitrator
 import com.example.service.UnidenTelemetryCoordinator
@@ -17,15 +18,18 @@ import com.example.state.DetectorSessionMode
 import com.example.state.GeoLockoutRule
 import com.example.state.RadarAppState
 import com.example.state.RadarAppState.R8CommandFeedback
+import com.example.state.RadarBand
 import com.example.state.RadarCommand
 import com.example.state.SettingsStore
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.state.UnidenSensitivityMode
+import com.example.state.isValidFrequencyGhzForBand
 import com.example.trip.TripSessionTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -53,6 +57,7 @@ class RadarAdapterCoordinator(
 ) {
     companion object {
         private const val UNMUTE_HARDWARE_GRACE_MS = 3_000L
+        private const val MUTE_HARDWARE_SETTLE_MS = 1_500L
 
         @Volatile
         private var manualMuteLatched: Boolean = false
@@ -67,6 +72,26 @@ class RadarAdapterCoordinator(
         private var unmuteGraceUntilMs: Long = 0L
 
         fun isManualMuteLatched(): Boolean = manualMuteLatched
+
+        /**
+         * Returns true when the connected detector is already reporting hardware-muted
+         * (via `5987B4EF` `RDrptMUTE:1=...`, `6EB675AB` `field[7] == 2`, or active alert `isMuted`),
+         * used to prevent duplicate outbound `BTreqMUTE:1` BLE writes.
+         */
+        fun isHardwareDetectorMuted(): Boolean {
+            if (lastHardwareMuteFlag) return true
+            val activeAlert = RadarAppState.activeRadarAlert.value
+            if (activeAlert != null && !activeAlert.isGhostTail && activeAlert.isMuted) return true
+            return false
+        }
+
+        /**
+         * Resets transient per-alert hardware mute state when the detector clears all bogeys
+         * (`0&0&0&0`), while preserving any explicit persistent manual HUD mute latch.
+         */
+        fun clearTransientHardwareMuteState() {
+            lastHardwareMuteFlag = false
+        }
 
         fun resetMuteLatchForTest() {
             manualMuteLatched = false
@@ -90,11 +115,13 @@ class RadarAdapterCoordinator(
             unmuteGraceUntilMs = nowMs + UNMUTE_HARDWARE_GRACE_MS
         }
 
+        fun isUnmuteGraceWindowActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+            nowMs < unmuteGraceUntilMs
+
         /**
-         * Reconciles incoming hardware mute bit from detector telemetry frames with the user's
-         * manual mute latch and recent explicit unmute grace window so stale in-flight R8w
-         * telemetry (`isMuted=true` right after user tapped Unmute, or `isMuted=false` right
-         * after user tapped Mute) cannot fight the driver's explicit mute toggle.
+         * Reconciles incoming hardware mute bit from detector telemetry frames (`6EB675AB` `field[7]`
+         * and `5987B4EF` `RDrptMUTE`) with the user's manual mute latch and recent explicit unmute
+         * grace window without ever echoing an outbound `BTreqMUTE` command back to the detector.
          */
         fun syncHardwareMuteState(hardwareMuted: Boolean, nowMs: Long = System.currentTimeMillis()) {
             val prevHw = lastHardwareMuteFlag
@@ -102,6 +129,7 @@ class RadarAdapterCoordinator(
 
             if (hardwareMuted) {
                 if (nowMs < unmuteGraceUntilMs) {
+                    lastHardwareMuteFlag = false
                     return
                 }
                 if (!RadarAppState.r8Muted.value) {
@@ -109,16 +137,26 @@ class RadarAdapterCoordinator(
                     RadarAppState.dispatch(RadarCommand.SilenceAudio)
                 }
                 RadarAppState.syncConnectedMuteFlag(true)
+                RadarAppState.syncActiveAlertMuteFlag(true)
                 return
             }
 
-            // Hardware reports unmuted: only clear r8Muted if hardware actually transitioned true -> false
-            // after our manual mute settled (>3s), OR if the user has not manually latched mute.
-            val hardwareExplicitlyUnmuted = prevHw && (nowMs - manualMuteTimestampMs) > 3_000L
+            // Hardware reports unmuted (`field[7] == 1` or `RDrptMUTE:0=...`):
+            // Clear mute cleanly whenever no manual HUD latch is held, OR when hardware genuinely
+            // transitioned true -> false after the brief app-side mute settle window.
+            val hardwareExplicitlyUnmuted = prevHw && (nowMs - manualMuteTimestampMs) > MUTE_HARDWARE_SETTLE_MS
             if (!manualMuteLatched || hardwareExplicitlyUnmuted) {
                 manualMuteLatched = false
+                if (hardwareExplicitlyUnmuted) {
+                    RadarAppState.setManualMuteDeadline(null)
+                    RadarAppState.cancelInstantMute()
+                    RadarAppState.clearAutoMuteHold()
+                    RadarAppState.clearMutedAlertDeadlines()
+                    RadarAppState.clearManualAlertSuppressionReason()
+                }
                 RadarAppState.updateR8MutedValue(false)
                 RadarAppState.syncConnectedMuteFlag(false)
+                RadarAppState.syncActiveAlertMuteFlag(false)
             }
         }
 
@@ -127,6 +165,7 @@ class RadarAdapterCoordinator(
             if (!nextMuted) {
                 return unmuteAllAndSyncHardware(nowMs)
             }
+            val alreadyHwMuted = isHardwareDetectorMuted()
             unmuteGraceUntilMs = 0L
             RadarAppState.updateR8MutedValue(true)
             manualMuteLatched = true
@@ -134,8 +173,11 @@ class RadarAdapterCoordinator(
             RadarAppState.setManualMuteDeadline(nowMs + RadarAppState.MAX_MUTE_DURATION_MS)
             RadarAppState.dispatch(RadarCommand.SilenceAudio)
             RadarAppState.syncConnectedMuteFlag(true)
+            RadarAppState.syncActiveAlertMuteFlag(true)
 
-            RadarAppState.dispatch(RadarCommand.MuteR8(targetMuted = true))
+            if (!alreadyHwMuted) {
+                RadarAppState.dispatch(RadarCommand.MuteR8(targetMuted = true))
+            }
             val conn = RadarAppState.unidenConnectionState.value
             val isConnected = conn is UnidenConnectionState.Connected
             val shortLabel = if (isConnected) {
@@ -186,6 +228,7 @@ class RadarAdapterCoordinator(
             RadarAppState.clearAutoMuteHold()
             RadarAppState.clearMutedAlertDeadlines()
             RadarAppState.clearManualAlertSuppressionReason()
+            RadarAppState.syncActiveAlertMuteFlag(false)
             RadarAppState.setR8Muted(muted = false, dispatchHardwareCommand = false)
 
             val conn = RadarAppState.unidenConnectionState.value
@@ -331,7 +374,7 @@ class RadarAdapterCoordinator(
             }
         },
         onMuteStateUpdated = { muted ->
-            syncHardwareMuteState(muted)
+            handleIncomingHardwareMute(muted)
         },
         onR8SpeedTelemetry = { r8Speed, r8Limit ->
             onR8SpeedTelemetry(r8Speed, r8Limit)
@@ -360,7 +403,7 @@ class RadarAdapterCoordinator(
         },
         onMuteStateUpdated = { muted ->
             if (activeAdapter === v1Gen2Adapter) {
-                syncHardwareMuteState(muted)
+                handleIncomingHardwareMute(muted)
             }
         },
         onAnalyzerModeUpdated = { mode ->
@@ -669,7 +712,41 @@ class RadarAdapterCoordinator(
         )
     }
 
-    fun sendMuteCommand(): Boolean = sendCommandToActiveAdapter(DetectorCommand.Mute)
+    private fun handleIncomingHardwareMute(muted: Boolean) {
+        syncHardwareMuteState(muted)
+        telemetryCoordinator.handleHardwareMuteTransition(muted)
+    }
+
+    fun sendMuteCommand(): Boolean {
+        if (isHardwareDetectorMuted()) {
+            telemetryCoordinator.sessionManager.updateActiveSessionMuteState(true)
+            return true
+        }
+        return sendCommandToActiveAdapter(DetectorCommand.Mute)
+    }
+
+    /**
+     * Dispatches hardware GPS Mute Memory (`BTreqMMEM:1,<freqMHz>`) for a newly created manual or
+     * auto-learned lockout, strictly gated to non-protected bands (`K`, `X`, `MRCD`, `GATSO`) and
+     * valid non-zero frequencies. Never dispatches for `Ka`, `Laser`, or `POP`.
+     */
+    fun dispatchHardwareMuteMemoryIfEligible(
+        band: RadarBand,
+        frequencyGhz: Double?,
+        sourceLabel: String
+    ): Boolean {
+        if (AutoMuteIntelligenceEngine.isRadarBandProtected(band)) return false
+        if (!AutoMuteIntelligenceEngine.isRadarBandEligibleForGeofenceMute(band)) return false
+        if (frequencyGhz == null || !isValidFrequencyGhzForBand(band, frequencyGhz)) return false
+        if (!activeAdapter.capabilities.supportsRemoteMute) return false
+        val sent = sendCommandToActiveAdapter(DetectorCommand.AddMuteMemory(frequencyGhz))
+        val freqText = String.format(Locale.US, "%.3f GHz", frequencyGhz)
+        RadarAppState.appendLog(
+            "LOCKOUT MMEM",
+            "Dispatched BTreqMMEM for ${band.displayName} $freqText ($sourceLabel, BLE TX=${if (sent) "OK" else "queued"})"
+        )
+        return sent
+    }
 
     /**
      * Handles all detector-specific [RadarCommand]s (`MuteR8`, `UserMarkR8`, `AutoConnectR8`,
@@ -693,7 +770,11 @@ class RadarAdapterCoordinator(
                 val sent = if (!caps.supportsRemoteMute) {
                     false
                 } else if (targetMuted) {
-                    sendCommandToActiveAdapter(DetectorCommand.Mute)
+                    if (isHardwareDetectorMuted()) {
+                        true
+                    } else {
+                        sendCommandToActiveAdapter(DetectorCommand.Mute)
+                    }
                 } else {
                     sendCommandToActiveAdapter(DetectorCommand.Unmute)
                 }
@@ -835,10 +916,24 @@ class RadarAdapterCoordinator(
                     when (cmd) {
                         DetectorCommand.Mute -> {
                             telemetryCoordinator.sessionManager.updateActiveSessionMuteState(true)
+                            if (isHardwareDetectorMuted()) {
+                                return true
+                            }
                         }
                         DetectorCommand.Unmute -> {
                             openUnmuteHardwareGraceWindow()
                             telemetryCoordinator.sessionManager.updateActiveSessionMuteState(false)
+                        }
+                        is DetectorCommand.AddMuteMemory -> {
+                            val activeBand = RadarAppState.activeRadarAlert.value?.band
+                            val isProtectedActive = activeBand != null &&
+                                AutoMuteIntelligenceEngine.isRadarBandProtected(activeBand)
+                            val validNonProtectedFreq =
+                                isValidFrequencyGhzForBand(RadarBand.K, cmd.frequencyGhz) ||
+                                    isValidFrequencyGhzForBand(RadarBand.X, cmd.frequencyGhz)
+                            if (isProtectedActive || !validNonProtectedFreq) {
+                                return true
+                            }
                         }
                         else -> Unit
                     }

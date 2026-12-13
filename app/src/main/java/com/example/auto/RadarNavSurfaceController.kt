@@ -56,6 +56,8 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -155,6 +157,7 @@ internal class RadarNavSurfaceController(
     )
 
     private var lastVehicleAvatarKey: VehicleAvatarRenderKey? = null
+    private var detectorGpsPoisObserverJob: Job? = null
     private val circleDrawableCache = mutableMapOf<String, Drawable>()
 
     internal fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
@@ -293,6 +296,14 @@ internal class RadarNavSurfaceController(
             show()
             window?.setLayout(surfaceContainer.width, surfaceContainer.height)
             screen.hudBinder.syncInitialOverlaysAfterShow(root)
+            detectorGpsPoisObserverJob?.cancel()
+            detectorGpsPoisObserverJob = screen.screenScope.launch {
+                RadarAppState.detectorGpsPois.collect {
+                    if (screen.osmMapView != null) {
+                        renderTrafficCameras()
+                    }
+                }
+            }
         }
     }
 
@@ -893,8 +904,8 @@ internal class RadarNavSurfaceController(
             screen.lastLiveTrailAnchorPoint = null
             screen.overlayRenderer.clearLiveTailHistory()
         } else {
+            val prevTrailAnchor = screen.lastLiveTrailAnchorPoint
             if (effectiveMph >= com.example.service.RouteBreadcrumbRepository.MIN_RECORD_SPEED_MPH) {
-                val prevTrailAnchor = screen.lastLiveTrailAnchorPoint
                 val anchorDist = if (prevTrailAnchor != null) {
                     AheadFilter.haversineMeters(prevTrailAnchor, smoothPoint)
                 } else {
@@ -902,7 +913,7 @@ internal class RadarNavSurfaceController(
                 }
                 val anchorHeadingDelta = if (
                     prevTrailAnchor != null &&
-                    anchorDist >= 3.0 &&
+                    anchorDist >= 12.0 &&
                     liveTailHeadingDeg != null &&
                     liveTailHeadingDeg.isFinite()
                 ) {
@@ -912,14 +923,16 @@ internal class RadarNavSurfaceController(
                     0f
                 }
                 if (prevTrailAnchor == null ||
-                    anchorDist > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS ||
-                    anchorHeadingDelta > CarMapOverlayRenderer.CHAIN_MAX_HEADING_DELTA_DEG
+                    anchorDist > CarMapOverlayRenderer.LIVE_TAIL_MAX_AVATAR_GAP_METERS ||
+                    anchorHeadingDelta > CarMapOverlayRenderer.LIVE_TAIL_MAX_TURN_DELTA_DEG
                 ) {
-                    if (prevTrailAnchor != null && anchorDist > CarMapOverlayRenderer.CHAIN_CONNECT_MAX_METERS) {
+                    if (prevTrailAnchor != null && anchorDist > CarMapOverlayRenderer.LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
                         screen.overlayRenderer.clearLiveTailHistory()
                     }
                     screen.lastLiveTrailAnchorPoint = smoothPoint
                 }
+            } else if (prevTrailAnchor == null) {
+                screen.lastLiveTrailAnchorPoint = smoothPoint
             }
             screen.overlayRenderer.recordLiveTailSample(
                 lat = smoothPoint.lat,
@@ -1531,6 +1544,8 @@ internal class RadarNavSurfaceController(
     }
 
     internal fun releaseSurfaceResources() {
+        detectorGpsPoisObserverJob?.cancel()
+        detectorGpsPoisObserverJob = null
         val map = screen.osmMapView
         if (map != null) {
             runCatching { screen.weatherTileOverlay?.onDetach(map) }
@@ -1603,7 +1618,12 @@ internal class RadarNavSurfaceController(
         val showBreadcrumbs = screen.completedTripSummary == null && currentSettings.showBreadcrumbs7Day
         val isSatelliteOrHybrid = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val density = screen.carContext.resources.displayMetrics.density
-        val activeRouteMask = if (RadarAppState.activeDestination.value != null && screen.routePoints.size >= 2) {
+        val activeRouteMask = if (
+            RadarAppState.activeDestination.value != null &&
+            !screen.isRouteOverviewMode &&
+            screen.completedTripSummary == null &&
+            screen.routePoints.size >= 2
+        ) {
             screen.routePoints
         } else {
             emptyList()
@@ -1627,7 +1647,12 @@ internal class RadarNavSurfaceController(
         val showBreadcrumbs = screen.completedTripSummary == null && currentSettings.showBreadcrumbs7Day
         val isSatelliteOrHybrid = currentSettings.mapViewTheme == MapViewTheme.SATELLITE
         val density = screen.carContext.resources.displayMetrics.density
-        val activeRouteMask = if (RadarAppState.activeDestination.value != null && screen.routePoints.size >= 2) {
+        val activeRouteMask = if (
+            RadarAppState.activeDestination.value != null &&
+            !screen.isRouteOverviewMode &&
+            screen.completedTripSummary == null &&
+            screen.routePoints.size >= 2
+        ) {
             screen.routePoints
         } else {
             emptyList()
@@ -1663,27 +1688,42 @@ internal class RadarNavSurfaceController(
         val map = screen.osmMapView ?: return
         val currentSettings = RadarAppState.settings.value
         val activeCameras = if (screen.completedTripSummary != null) emptyList() else screen.trafficCameras
+        val activeDetectorPois = if (screen.completedTripSummary != null) {
+            emptyList()
+        } else {
+            RadarAppState.detectorGpsPois.value
+        }
         val carLoc = RadarAppState.currentLocation.value
         val carPt = carLoc?.let { LatLngPoint(it.latitude, it.longitude) }
         val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val hazardScale = RadarAppState.activeVehicleProfile.value.effectiveHazardIconScale()
         val density = screen.carContext.resources.displayMetrics.density.coerceAtLeast(1f)
-        if (screen.overlayRenderer.renderTrafficCameras(
-                map = map,
-                cameras = activeCameras,
-                speedCamEnabled = currentSettings.speedCameraAlertsEnabled,
-                redLightCamEnabled = currentSettings.redLightCameraAlertsEnabled,
-                hazardIconScale = hazardScale,
-                density = density,
-                carPoint = carPt,
-                carHeadingDeg = carHeadingDeg,
-                activeRoutePoints = screen.routePoints,
-                circleIconFactory = { fillArgb, strokeArgb, sizePx ->
-                    createCircleDrawable(fillArgb, strokeArgb, sizePx)
-                }
-            )
-        ) {
+        val camerasChanged = screen.overlayRenderer.renderTrafficCameras(
+            map = map,
+            cameras = activeCameras,
+            speedCamEnabled = currentSettings.speedCameraAlertsEnabled,
+            redLightCamEnabled = currentSettings.redLightCameraAlertsEnabled,
+            hazardIconScale = hazardScale,
+            density = density,
+            carPoint = carPt,
+            carHeadingDeg = carHeadingDeg,
+            activeRoutePoints = screen.routePoints,
+            detectorGpsPois = activeDetectorPois,
+            sabreAlerts = screen.rawAlerts,
+            mapOrientationDeg = map.mapOrientation,
+            circleIconFactory = { fillArgb, strokeArgb, sizePx ->
+                createCircleDrawable(fillArgb, strokeArgb, sizePx)
+            }
+        )
+        val userMarksChanged = screen.overlayRenderer.renderDetectorUserMarks(
+            map = map,
+            detectorGpsPois = activeDetectorPois,
+            hazardIconScale = hazardScale,
+            density = density,
+            carPoint = carPt
+        )
+        if (camerasChanged || userMarksChanged) {
             screen.bringVehicleToFront(map)
             map.invalidate()
         }

@@ -328,6 +328,7 @@ class UnidenR8BleManager(
     private var lastRssiLoggedAtMs: Long = 0L
     @Volatile
     private var lastDisconnectReason: String = "none"
+    private val r8wGpsColdLockFilter = UnidenPacketParser.R8wGpsColdLockFilter()
 
     init {
         BlePacketLogger.init(context)
@@ -783,6 +784,10 @@ class UnidenR8BleManager(
         RadarAppState.updateScanningBle(false)
         RadarAppState.updateDetectorSessionMode(DetectorSessionMode.STANDALONE_GPS)
         RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Disconnected)
+        r8wGpsColdLockFilter.reset()
+        RadarAppState.updateDetectorGpsPois(emptyList())
+        RadarAppState.updateDetectorGpsLocked(null)
+        RadarAppState.updateDetectorHardwareMuteReason(null)
         RadarAppState.appendLog("R8 BLE", logReason)
     }
 
@@ -1198,6 +1203,12 @@ class UnidenR8BleManager(
     }
 
     @SuppressLint("MissingPermission")
+    fun sendAddMuteMemoryCommand(frequencyGhz: Double): Boolean {
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.AddMuteMemory(frequencyGhz))
+    }
+
+    @SuppressLint("MissingPermission")
     fun sendUserMarkCommand(): Boolean {
         unidenAdapter.setGattProfileLabel(activeProfileLabel)
         return unidenAdapter.sendCommand(com.example.state.DetectorCommand.UserMark)
@@ -1521,6 +1532,10 @@ class UnidenR8BleManager(
         commandCharacteristic = null
         allWritableVendorCharacteristics = emptyList()
         notifyCharacteristic = null
+        r8wGpsColdLockFilter.reset()
+        RadarAppState.updateDetectorGpsPois(emptyList())
+        RadarAppState.updateDetectorGpsLocked(null)
+        RadarAppState.updateDetectorHardwareMuteReason(null)
     }
 
     internal fun markSessionConnectedForTest(connected: Boolean) {
@@ -1739,6 +1754,10 @@ class UnidenR8BleManager(
                 commandCharacteristic = null
                 allWritableVendorCharacteristics = emptyList()
                 notifyCharacteristic = null
+                r8wGpsColdLockFilter.reset()
+                RadarAppState.updateDetectorGpsPois(emptyList())
+                RadarAppState.updateDetectorGpsLocked(null)
+                RadarAppState.updateDetectorHardwareMuteReason(null)
                 unidenAdapter.onGattDisconnected(
                     unexpected = effectiveWasConnected && !manualDisconnect
                 )
@@ -2088,30 +2107,39 @@ class UnidenR8BleManager(
             runCatching { g.readRemoteRssi() }
         }
 
-        // 1. R8w Command Response notify channel (5987B4EF): RDrespACK / RDrespNAK -> structured CMD_RESP
+        // 1. R8w Command Response notify channel (5987B4EF): RDrespACK / RDrespNAK / RDrptMUTE / RDrptMMEM -> structured CMD_RESP
         if (UnidenPacketParser.isR8wCommandRespCharacteristic(characteristic.uuid)) {
+            packetCounter++
+            unidenAdapter.onExternalValidHeartbeat(nowMs)
             val resp = UnidenPacketParser.parseCommandResponse(value)
             BlePacketLogger.logPacket(
                 direction = BlePacketDirection.RX_NOTIFY,
                 characteristicUuid = characteristic.uuid,
                 bytes = value,
                 parseSummary = "CMD_RESP [${resp.statusLabel}]: ${resp.rawText}",
-                isParserMatch = true
+                isParserMatch = resp.isRecognized
             )
             RadarAppState.appendLog(
                 "R8 CMD_RESP",
                 "${resp.rawText} (${resp.statusLabel})",
                 isWarning = resp.isNak
             )
+            if (resp.isMuteReport && resp.reportedMuted != null) {
+                unidenAdapter.onHardwareMuteReport(resp.reportedMuted)
+            }
+            RadarAppState.recordTelemetryPacket(isAlert = false)
             return
         }
 
-        // 2. R8w ASCII Telemetry Heartbeat channel (6C290D2E): battery, mute, compass, speed, altitude, mode
+        // 2. R8w ASCII Telemetry Heartbeat channel (6C290D2E): battery, mute, compass, speed, altitude, GPS lock (C/D)
         if (UnidenPacketParser.isR8wTelemetryCharacteristic(characteristic.uuid)) {
             packetCounter++
             unidenAdapter.onExternalValidHeartbeat(nowMs)
-            val telem = UnidenPacketParser.parseR8wTelemetryHeartbeat(value)
-            if (telem != null) {
+            val rawTelem = UnidenPacketParser.parseR8wTelemetryHeartbeat(value)
+            if (rawTelem != null) {
+                val filtered = r8wGpsColdLockFilter.filter(rawTelem, nowMs)
+                val telem = filtered.heartbeat
+                RadarAppState.updateDetectorGpsLocked(telem.isGpsLocked)
                 onMuteStateUpdated(telem.isMuted)
                 if (telem.speedMph != null) {
                     onR8SpeedTelemetry(telem.speedMph, null)
@@ -2125,11 +2153,15 @@ class UnidenR8BleManager(
                         RadarAppState.unidenAutomation.value.copy(activeMode = reportedMode)
                     )
                 }
+                val clampNote = buildList {
+                    if (filtered.speedClamped) add("spd-clamped")
+                    if (filtered.altitudeClamped) add("alt-clamped")
+                }.joinToString(",").takeIf { it.isNotEmpty() }?.let { " [$it]" }.orEmpty()
                 BlePacketLogger.logPacket(
                     direction = BlePacketDirection.RX_NOTIFY,
                     characteristicUuid = characteristic.uuid,
                     bytes = value,
-                    parseSummary = "R8w Telemetry: ${telem.summary}",
+                    parseSummary = "R8w Telemetry: ${telem.summary}$clampNote",
                     isParserMatch = true
                 )
             } else {
@@ -2145,13 +2177,26 @@ class UnidenR8BleManager(
             return
         }
 
-        // Companion R8w POI / status notification (15005991) — track cleanly and extract R8 speed/limit telemetry
+        // Companion R8w POI / status notification (15005991) — decode binary TLV POI records (0x01/0x02/0x03)
+        // and emit directly into RadarAppState (0x03 User Marks are strictly plot-only).
         if (UnidenPacketParser.isR8wPoiStatusCharacteristic(characteristic.uuid)) {
             packetCounter++
-            val speedTelemetry = UnidenPacketParser.parseSpeedAndLimitTelemetry(value)
+            unidenAdapter.onExternalValidHeartbeat(nowMs)
+            val decodedPois = UnidenPacketParser.parseDetectorGpsPois(value)
+            RadarAppState.updateDetectorGpsPois(decodedPois)
+            val speedTelemetry = if (decodedPois.isEmpty()) {
+                UnidenPacketParser.parseSpeedAndLimitTelemetry(value)
+            } else {
+                null
+            }
             if (speedTelemetry != null) {
                 onR8SpeedTelemetry(speedTelemetry.speedMph, speedTelemetry.speedLimitMph)
                 speedTelemetry.altitudeMeters?.let { onR8AltitudeTelemetry(it) }
+            }
+            val poiNote = when {
+                decodedPois.isNotEmpty() -> " • ${decodedPois.size} POI(${decodedPois.joinToString(",") { it.type.name }})"
+                value.size <= 2 || (value[0] == 0x00.toByte() && value[1] == 0x00.toByte()) -> " • POI Clear"
+                else -> ""
             }
             val telemNote = speedTelemetry?.let {
                 val sp = it.speedMph?.let { s -> "${s.toInt()}mph" } ?: "--"
@@ -2162,7 +2207,7 @@ class UnidenR8BleManager(
                 direction = BlePacketDirection.RX_NOTIFY,
                 characteristicUuid = characteristic.uuid,
                 bytes = value,
-                parseSummary = "R8w POI/Status (${value.size}B$telemNote): ${BlePacketLogger.formatHex(value)}",
+                parseSummary = "R8w POI/Status (${value.size}B$poiNote$telemNote): ${BlePacketLogger.formatHex(value)}",
                 isParserMatch = true
             )
             RadarAppState.recordTelemetryPacket(isAlert = false)

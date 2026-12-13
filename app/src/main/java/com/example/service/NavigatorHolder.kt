@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.example.sabre.AheadFilter
 import com.example.state.ActiveNavigationState
@@ -67,16 +70,32 @@ object NavigatorHolder {
     internal const val OFF_ROUTE_IMMEDIATE_METERS = 95.0
     private const val OFF_ROUTE_RECOVER_METERS = 45.0
     private const val REROUTE_COOLDOWN_MS = 8_000L
+    internal const val DIVERGING_REROUTE_COOLDOWN_MS = 5_000L
+    internal const val FAST_OFF_ROUTE_REQUIRED_CONSECUTIVE_TICKS = 2
+    internal const val FAST_OFF_ROUTE_CROSS_TRACK_METERS = 45.0
+    internal const val FAST_OFF_ROUTE_CROSS_TRACK_MIN_SPEED_MPH = 5.0
+    internal const val FAST_OFF_ROUTE_HEADING_DIVERGENCE_DEG = 50.0
+    internal const val FAST_OFF_ROUTE_HEADING_MIN_SPEED_MPH = 10.0
+    internal const val FAST_OFF_ROUTE_HEADING_CROSS_TRACK_METERS = 25.0
+    internal const val DESTINATION_ENTRANCE_GUARD_RADIUS_METERS = 60.0
+    internal const val DESTINATION_ENTRANCE_EXIT_RADIUS_METERS = 120.0
+    internal const val DESTINATION_ENTRANCE_EXIT_HOLD_MS = 15_000L
     internal const val ROUTE_REQUEST_TIMEOUT_MS = TomTomRoutingClient.ROUTE_REQUEST_TIMEOUT_MS
     internal const val DEAD_ZONE_MAX_ACCURACY_METERS = TunnelDeadReckoningEngine.MAX_VALID_ACCURACY_METERS
     internal const val DEAD_ZONE_STALE_FIX_MS = 5_000L
-    internal const val HEADING_MIN_SPEED_MPH = 18.0
-    internal const val LOCAL_STREET_HEADING_MIN_SPEED_MPH = 18.0
-    internal const val HEADING_VARIANCE_OMIT_THRESHOLD_DEG = 30.0
-    private const val HEADING_VARIANCE_WINDOW_MS = 6_000L
+    internal const val STRICT_LIVE_ORIGIN_MAX_ACCURACY_METERS = 100.0f
+    internal const val STRICT_SNAPPED_FALLBACK_MAX_RAW_DRIFT_METERS = 150.0
+    internal const val DETACHED_POLYLINE_MAX_DISTANCE_METERS = 100.0
+    internal const val HEADING_MIN_SPEED_MPH = 10.0
+    internal const val LOCAL_STREET_HEADING_MIN_SPEED_MPH = 10.0
+    internal const val HEADING_MAX_ACCURACY_METERS = 40.0f
+    internal const val HEADING_CONSECUTIVE_AGREEMENT_MAX_DEG = 25.0
+    internal const val HEADING_VARIANCE_OMIT_THRESHOLD_DEG = 25.0
+    private const val HEADING_VARIANCE_WINDOW_MS = 10_000L
     private const val HEADING_VARIANCE_MAX_SAMPLES = 6
+    private const val DEAD_RECKONING_ORIGIN_MAX_AGE_MS = 15_000L
     internal const val STATIONARY_REROUTE_MIN_SPEED_MPH = 3.0
-    private const val OFF_ROUTE_LIVE_MAX_ACCURACY_METERS = 60.0f
+    private const val OFF_ROUTE_LIVE_MAX_ACCURACY_METERS = 100.0f
     internal const val MULTIPATH_JUMP_METERS = 25.0
     internal const val MULTIPATH_JUMP_COOLDOWN_MS = 5_000L
 
@@ -142,7 +161,8 @@ object NavigatorHolder {
 
     private data class HeadingSample(
         val timestampMs: Long,
-        val bearingDeg: Double
+        val bearingDeg: Double,
+        val locationTimeMs: Long = 0L
     )
 
     private val recentHeadingSamples = ArrayDeque<HeadingSample>()
@@ -151,10 +171,22 @@ object NavigatorHolder {
     private var offRouteStrikeCount: Int = 0
 
     @Volatile
+    private var fastOffCourseConsecutiveTicks: Int = 0
+
+    @Volatile
+    private var previousAutoRerouteCrossTrackMeters: Double? = null
+
+    @Volatile
+    private var destinationEntranceGuardLatched: Boolean = false
+
+    @Volatile
+    private var destinationEntranceExitStartedMs: Long? = null
+
+    @Volatile
     private var lastRerouteAtMs: Long = 0L
 
     @Volatile
-    private var isRecalculatingRoute: Boolean = false
+    private var rerouteInFlight: Boolean = false
 
     @Volatile
     private var lastTrafficReevalAtMs: Long = 0L
@@ -163,7 +195,7 @@ object NavigatorHolder {
     private var isTrafficReevaluating: Boolean = false
 
     @Volatile
-    private var routeFetchJob: Job? = null
+    private var routeCalculationJob: Job? = null
 
     @Volatile
     private var trafficReevalJob: Job? = null
@@ -196,6 +228,12 @@ object NavigatorHolder {
     private var lastObservedRawFixTimeMs: Long = 0L
 
     @Volatile
+    private var lastDeadReckonedPoint: LatLngPoint? = null
+
+    @Volatile
+    private var lastDeadReckonedTimeMs: Long = 0L
+
+    @Volatile
     private var lastObservedLateralMeters: Double? = null
 
     @Volatile
@@ -213,6 +251,97 @@ object NavigatorHolder {
     internal fun isPendingFirstFixReroute(): Boolean = pendingFirstFixReroute
 
     internal fun isPendingTimeoutRetryReroute(): Boolean = pendingTimeoutRetryReroute
+
+    internal fun isRerouteInFlight(): Boolean = rerouteInFlight
+
+    internal fun isDestinationEntranceGuardActive(): Boolean = destinationEntranceGuardLatched
+
+    internal fun resetDestinationEntranceGuard() {
+        destinationEntranceGuardLatched = false
+        destinationEntranceExitStartedMs = null
+    }
+
+    /**
+     * Evaluates whether a single location fix qualifies for 2-tick fast off-course detection:
+     * - (a) Cross-track distance to the active route polyline `> 45.0` m at speed `>= 5.0` mph, OR
+     * - (b) Vehicle heading diverges `>= 50.0°` from the active route segment bearing at speed
+     *   `>= 10.0` mph with cross-track distance `> 25.0` m.
+     */
+    internal fun isFastOffCourseFix(
+        crossTrackMeters: Double,
+        speedMph: Double,
+        vehicleBearingDeg: Double?,
+        activeSegmentBearingDeg: Double?
+    ): Boolean {
+        if (!crossTrackMeters.isFinite() || !speedMph.isFinite()) return false
+        if (crossTrackMeters > FAST_OFF_ROUTE_CROSS_TRACK_METERS &&
+            speedMph >= FAST_OFF_ROUTE_CROSS_TRACK_MIN_SPEED_MPH
+        ) {
+            return true
+        }
+        if (crossTrackMeters > FAST_OFF_ROUTE_HEADING_CROSS_TRACK_METERS &&
+            speedMph >= FAST_OFF_ROUTE_HEADING_MIN_SPEED_MPH &&
+            vehicleBearingDeg != null && vehicleBearingDeg.isFinite() &&
+            activeSegmentBearingDeg != null && activeSegmentBearingDeg.isFinite()
+        ) {
+            val headingDiff = AheadFilter.shortestCircularAngleDiffDeg(vehicleBearingDeg, activeSegmentBearingDeg)
+            if (headingDiff >= FAST_OFF_ROUTE_HEADING_DIVERGENCE_DEG) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns the minimum auto-reroute cooldown: `5_000L` ms whenever cross-track distance is
+     * increasing (actively diverging from the route), otherwise [REROUTE_COOLDOWN_MS] (`8_000L` ms).
+     */
+    internal fun resolveAutoRerouteCooldownMs(
+        currentCrossTrackMeters: Double,
+        previousCrossTrackMeters: Double?
+    ): Long {
+        val isIncreasing = previousCrossTrackMeters != null &&
+            previousCrossTrackMeters.isFinite() &&
+            currentCrossTrackMeters.isFinite() &&
+            currentCrossTrackMeters > previousCrossTrackMeters
+        return if (isIncreasing) DIVERGING_REROUTE_COOLDOWN_MS else REROUTE_COOLDOWN_MS
+    }
+
+    /**
+     * Destination-Entrance Guard: returns `true` (suppress automatic off-route reroutes) once the
+     * vehicle enters within `60.0` m (`~200 ft`) of the active destination coordinate, remaining
+     * suppressed until the vehicle moves `> 120.0` m away continuously for `> 15` seconds.
+     */
+    internal fun evaluateDestinationEntranceGuard(
+        distToDestMeters: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!distToDestMeters.isFinite()) return destinationEntranceGuardLatched
+        if (distToDestMeters <= DESTINATION_ENTRANCE_GUARD_RADIUS_METERS) {
+            destinationEntranceGuardLatched = true
+            destinationEntranceExitStartedMs = null
+            return true
+        }
+        if (!destinationEntranceGuardLatched) {
+            return false
+        }
+        if (distToDestMeters > DESTINATION_ENTRANCE_EXIT_RADIUS_METERS) {
+            val exitStart = destinationEntranceExitStartedMs
+            if (exitStart == null) {
+                destinationEntranceExitStartedMs = nowMs
+                return true
+            }
+            if ((nowMs - exitStart) > DESTINATION_ENTRANCE_EXIT_HOLD_MS) {
+                destinationEntranceGuardLatched = false
+                destinationEntranceExitStartedMs = null
+                return false
+            }
+            return true
+        }
+        // Still maneuvering between 60m and 120m of the destination entrance; reset exit timer
+        destinationEntranceExitStartedMs = null
+        return true
+    }
 
     internal data class ResolvedRoutingOrigin(
         val point: LatLngPoint,
@@ -313,7 +442,11 @@ object NavigatorHolder {
         return false
     }
 
-    private fun recordHeadingSample(bearingDeg: Double, nowMs: Long) {
+    private fun recordHeadingSample(
+        bearingDeg: Double,
+        nowMs: Long,
+        locationTimeMs: Long = 0L
+    ) {
         if (!bearingDeg.isFinite()) return
         val normalized = ((bearingDeg % 360.0) + 360.0) % 360.0
         synchronized(recentHeadingSamples) {
@@ -322,7 +455,13 @@ object NavigatorHolder {
             ) {
                 recentHeadingSamples.removeFirst()
             }
-            recentHeadingSamples.addLast(HeadingSample(nowMs, normalized))
+            recentHeadingSamples.addLast(
+                HeadingSample(
+                    timestampMs = nowMs,
+                    bearingDeg = normalized,
+                    locationTimeMs = locationTimeMs
+                )
+            )
             while (recentHeadingSamples.size > HEADING_VARIANCE_MAX_SAMPLES) {
                 recentHeadingSamples.removeFirst()
             }
@@ -365,10 +504,50 @@ object NavigatorHolder {
     }
 
     /**
+     * Returns true ONLY when at least two consecutive recent GPS bearings exist and agree within
+     * [HEADING_CONSECUTIVE_AGREEMENT_MAX_DEG] (`<= 25°`).
+     */
+    internal fun hasStableConsecutiveBearings(
+        currentBearingDeg: Double,
+        currentLocationTimeMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!currentBearingDeg.isFinite()) return false
+        val normalizedCurrent = ((currentBearingDeg % 360.0) + 360.0) % 360.0
+        val snapshot = synchronized(recentHeadingSamples) {
+            while (recentHeadingSamples.isNotEmpty() &&
+                (nowMs - recentHeadingSamples.first().timestampMs) > HEADING_VARIANCE_WINDOW_MS
+            ) {
+                recentHeadingSamples.removeFirst()
+            }
+            recentHeadingSamples.toList()
+        }
+        if (snapshot.isEmpty()) return false
+        if (snapshot.size == 1) {
+            val only = snapshot.first()
+            // If the single recorded sample is this exact same fix, we do not yet have two consecutive bearings.
+            if (currentLocationTimeMs > 0L && only.locationTimeMs > 0L && only.locationTimeMs == currentLocationTimeMs) {
+                return false
+            }
+            return circularHeadingDeltaDeg(only.bearingDeg, normalizedCurrent) <= HEADING_CONSECUTIVE_AGREEMENT_MAX_DEG
+        }
+        val latest = snapshot.last()
+        val previous = snapshot[snapshot.lastIndex - 1]
+        val isSameAsLatest = currentLocationTimeMs > 0L &&
+            latest.locationTimeMs > 0L &&
+            latest.locationTimeMs == currentLocationTimeMs
+        return if (isSameAsLatest) {
+            circularHeadingDeltaDeg(previous.bearingDeg, latest.bearingDeg) <= HEADING_CONSECUTIVE_AGREEMENT_MAX_DEG
+        } else {
+            circularHeadingDeltaDeg(latest.bearingDeg, normalizedCurrent) <= HEADING_CONSECUTIVE_AGREEMENT_MAX_DEG
+        }
+    }
+
+    /**
      * Returns a sanitized integer heading (`0..359`) for TomTom `vehicleHeading`, or `null` (omit)
-     * whenever speed `< 18 mph` (local-street turn guard), recent heading variance `> 30°`,
-     * GNSS `accuracy > 35m`, GPS is stale (`> 5s`) / dead-reckoning / lost, or a recent lateral
-     * snap / multipath jump (`> 25m` single-tick jump) occurred.
+     * whenever speed `< 10.0 mph`, GNSS `accuracy > 40m`, the last two consecutive GPS bearings
+     * diverge by `> 25°`, GPS is stale (`> 5s`) / dead-reckoning / lost, or a recent multipath
+     * jump occurred.
      */
     internal fun resolveSanitizedVehicleHeadingDeg(
         location: Location? = RadarAppState.currentLocation.value,
@@ -380,7 +559,18 @@ object NavigatorHolder {
     ): Int? {
         if (location == null) return null
         if (isDeadReckoningActive || isGpsLost || recentMultipathJump) return null
-        if (!isLiveLocationFreshAndAccurate(location, nowMs, isDeadReckoningActive, isGpsLost)) return null
+        if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return null
+        if (!isValidCoordinate(location.latitude, location.longitude)) return null
+        if (location.hasAccuracy()) {
+            val acc = location.accuracy
+            if (!acc.isFinite() || acc <= 0f || acc > HEADING_MAX_ACCURACY_METERS) {
+                return null
+            }
+        }
+        val fixTimeMs = location.time
+        if (fixTimeMs > 0L && (nowMs - fixTimeMs) > DEAD_ZONE_STALE_FIX_MS) {
+            return null
+        }
         if (!location.hasBearing()) return null
         val rawBearing = location.bearing.toDouble()
         if (!rawBearing.isFinite()) return null
@@ -389,45 +579,301 @@ object NavigatorHolder {
         } else {
             RadarAppState.currentSpeedMph.value
         }
-        if (!resolvedSpeedMph.isFinite() || resolvedSpeedMph < LOCAL_STREET_HEADING_MIN_SPEED_MPH) return null
-        if (computeRecentHeadingVarianceDeg(nowMs) > HEADING_VARIANCE_OMIT_THRESHOLD_DEG) return null
+        if (!resolvedSpeedMph.isFinite() || resolvedSpeedMph < HEADING_MIN_SPEED_MPH) return null
+        if (!hasStableConsecutiveBearings(rawBearing, fixTimeMs, nowMs)) return null
         return ((rawBearing.roundToInt() % 360) + 360) % 360
     }
 
     /**
-     * Strict live-GPS origin resolver for automatic off-route recalculations.
-     * NEVER falls back to `lastValidRoadSnappedPoint`, `settings.lastValidGpsLat/Lng`, or any
-     * cached trip-start/home coordinate so a mid-trip detour can never anchor back to Home.
+     * Single Strict Live-Origin Resolver used by BOTH manual reroutes (`reroute()` /
+     * `recalculateRoute()` / `requestDetourRoute()`) and automatic off-route recalculations
+     * (`triggerOffRouteRecalculation(...)`) whenever an active destination is set:
+     *
+     * - Priority 1: `RadarAppState.currentLocation.value` if finite and non-zero (accepting up to
+     *   `100m` accuracy so a live intersection fix is never replaced by a stale start/home point).
+     * - Priority 2: Active dead-reckoned / interpolated vehicle coordinate if GNSS briefly drops.
+     * - Priority 3: `lastValidRoadSnappedPoint` ONLY if within `150m` of the latest raw GNSS coordinate.
+     *
+     * NEVER falls back to `tripStartOrigin`, saved Home, or `settings.lastValidGpsLat/Lng`.
      */
-    internal fun resolveLiveOriginForOffRouteRecalculation(
+    internal fun resolveStrictLiveOrigin(
         preferredOrigin: LatLngPoint? = null,
         nowMs: Long = System.currentTimeMillis()
     ): LatLngPoint? {
-        if (RadarAppState.deadReckoningState.value.isActive || RadarAppState.gpsLossMuteState.value.isGpsLost) {
-            return null
-        }
         val liveLoc = RadarAppState.currentLocation.value
+        val isDrActive = RadarAppState.deadReckoningState.value.isActive
+        val isGpsLost = RadarAppState.gpsLossMuteState.value.isGpsLost
+
+        // Priority 1: Live GNSS fix from RadarAppState.currentLocation.value (up to 100m accuracy)
         if (liveLoc != null &&
+            !isDrActive &&
+            !isGpsLost &&
             liveLoc.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
             isValidCoordinate(liveLoc.latitude, liveLoc.longitude)
         ) {
             val accOk = !liveLoc.hasAccuracy() ||
-                (liveLoc.accuracy.isFinite() && liveLoc.accuracy > 0f && liveLoc.accuracy <= OFF_ROUTE_LIVE_MAX_ACCURACY_METERS)
-            val ageOk = liveLoc.time <= 0L || (nowMs - liveLoc.time) <= DEAD_ZONE_STALE_FIX_MS
-            if (accOk && ageOk) {
+                (liveLoc.accuracy.isFinite() && liveLoc.accuracy > 0f && liveLoc.accuracy <= STRICT_LIVE_ORIGIN_MAX_ACCURACY_METERS)
+            if (accOk) {
                 return LatLngPoint(liveLoc.latitude, liveLoc.longitude)
             }
         }
-        val rawTickPt = lastObservedRawFixPoint
+
+        // Priority 2: Active dead-reckoned / interpolated vehicle coordinate if GNSS briefly drops
+        if (isDrActive || liveLoc?.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+            if (liveLoc != null && isValidCoordinate(liveLoc.latitude, liveLoc.longitude)) {
+                return LatLngPoint(liveLoc.latitude, liveLoc.longitude)
+            }
+            lastDeadReckonedPoint?.takeIf { pt ->
+                isValidCoordinate(pt.lat, pt.lng) && (nowMs - lastDeadReckonedTimeMs) in 0L..DEAD_RECKONING_ORIGIN_MAX_AGE_MS
+            }?.let { return it }
+            RadarAppState.deadReckoningPreviewPath.value.firstOrNull()?.takeIf {
+                isValidCoordinate(it.lat, it.lng)
+            }?.let { return it }
+        } else if (isGpsLost) {
+            lastDeadReckonedPoint?.takeIf { pt ->
+                isValidCoordinate(pt.lat, pt.lng) && (nowMs - lastDeadReckonedTimeMs) in 0L..DEAD_RECKONING_ORIGIN_MAX_AGE_MS
+            }?.let { return it }
+            RadarAppState.deadReckoningPreviewPath.value.firstOrNull()?.takeIf {
+                isValidCoordinate(it.lat, it.lng)
+            }?.let { return it }
+        }
+
+        val latestRawGnss = lastObservedRawFixPoint?.takeIf { isValidCoordinate(it.lat, it.lng) }
+            ?: liveLoc?.takeIf {
+                it.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+                    isValidCoordinate(it.latitude, it.longitude)
+            }?.let { LatLngPoint(it.latitude, it.longitude) }
+
+        // Priority 3: lastValidRoadSnappedPoint ONLY if within 150m of the latest raw GNSS coordinate
+        val snapped = lastValidRoadSnappedPoint?.takeIf { isValidCoordinate(it.lat, it.lng) }
+        if (snapped != null &&
+            latestRawGnss != null &&
+            AheadFilter.haversineMeters(snapped, latestRawGnss) <= STRICT_SNAPPED_FALLBACK_MAX_RAW_DRIFT_METERS
+        ) {
+            return snapped
+        }
+
+        // Allow caller-supplied live tick origin ONLY if verified against the fresh raw GNSS tick
         if (preferredOrigin != null &&
             isValidCoordinate(preferredOrigin.lat, preferredOrigin.lng) &&
-            rawTickPt != null &&
+            latestRawGnss != null &&
             (nowMs - lastObservedRawFixTimeMs) in 0L..DEAD_ZONE_STALE_FIX_MS &&
-            AheadFilter.haversineMeters(preferredOrigin, rawTickPt) <= 5.0
+            AheadFilter.haversineMeters(preferredOrigin, latestRawGnss) <= 5.0
         ) {
             return preferredOrigin
         }
+
         return null
+    }
+
+    /**
+     * Delegates to [resolveStrictLiveOrigin] so automatic off-route recalculations never fall back
+     * to `tripStartOrigin`, saved Home, or `settings.lastValidGpsLat/Lng`.
+     */
+    internal fun resolveLiveOriginForOffRouteRecalculation(
+        preferredOrigin: LatLngPoint? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): LatLngPoint? = resolveStrictLiveOrigin(preferredOrigin = preferredOrigin, nowMs = nowMs)
+
+    private fun isNetworkConnected(): Boolean {
+        val ctx = appContext ?: return true
+        return runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching true
+            val network = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
+    private fun isValidLiveLocationForRetry(
+        location: Location?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (location == null) return false
+        if (RadarAppState.deadReckoningState.value.isActive || RadarAppState.gpsLossMuteState.value.isGpsLost) {
+            return false
+        }
+        if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
+        if (!isValidCoordinate(location.latitude, location.longitude)) return false
+        if (location.hasAccuracy()) {
+            val acc = location.accuracy
+            if (!acc.isFinite() || acc <= 0f || acc > STRICT_LIVE_ORIGIN_MAX_ACCURACY_METERS) {
+                return false
+            }
+        }
+        val fixTimeMs = location.time
+        if (fixTimeMs > 0L && (nowMs - fixTimeMs) > DEAD_ZONE_STALE_FIX_MS) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Detached-polyline guard: returns `true` when [plan] has an empty polyline or its start point
+     * / closest polyline segment is `> 100m` from the live [origin] coordinate.
+     */
+    internal fun isRouteDetachedFromOrigin(
+        plan: OpenRoutePlan,
+        origin: LatLngPoint,
+        maxDistanceMeters: Double = DETACHED_POLYLINE_MAX_DISTANCE_METERS
+    ): Boolean {
+        if (plan.points.isEmpty()) return true
+        val startPoint = plan.points.firstOrNull() ?: return true
+        val startDistMeters = AheadFilter.haversineMeters(origin, startPoint)
+        if (!startDistMeters.isFinite() || startDistMeters > maxDistanceMeters) {
+            return true
+        }
+        val polylineDistMeters = computeDistanceToPolylineMeters(origin, plan.points)
+        return !polylineDistMeters.isFinite() || polylineDistMeters > maxDistanceMeters
+    }
+
+    internal fun filterAttachedRoutes(
+        routes: List<OpenRoutePlan>,
+        origin: LatLngPoint,
+        maxDistanceMeters: Double = DETACHED_POLYLINE_MAX_DISTANCE_METERS
+    ): List<OpenRoutePlan> = routes.filterNot { isRouteDetachedFromOrigin(it, origin, maxDistanceMeters) }
+
+    private data class ValidatedRouteFetchResult(
+        val routes: List<OpenRoutePlan>,
+        val timedOut: Boolean,
+        val networkError: Boolean,
+        val rejectedDetached: Boolean = false
+    )
+
+    private suspend fun fetchRoutesWithHardTimeout(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint? = null,
+        avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
+        avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
+        vehicleHeadingDeg: Int? = null,
+        maxAlternatives: Int = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
+        timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
+    ): TomTomRoutingClient.RouteFetchOutcome {
+        if (!isNetworkConnected()) {
+            return TomTomRoutingClient.RouteFetchOutcome(
+                routes = emptyList(),
+                timedOut = false,
+                networkError = true
+            )
+        }
+        val boundedTimeoutMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
+        val outcome = withTimeoutOrNull(boundedTimeoutMs) {
+            MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                origin = origin,
+                destination = destination,
+                waypoint = waypoint,
+                avoidTolls = avoidTolls,
+                avoidHighways = avoidHighways,
+                vehicleHeadingDeg = vehicleHeadingDeg,
+                maxAlternatives = maxAlternatives,
+                timeoutMs = boundedTimeoutMs
+            )
+        }
+        if (outcome != null) return outcome
+        TomTomRoutingClient.cancelInFlightCalls()
+        return TomTomRoutingClient.RouteFetchOutcome(
+            routes = emptyList(),
+            timedOut = true,
+            networkError = true
+        )
+    }
+
+    /**
+     * Fetches routes under a hard `10_000L` ms timeout, rejects any returned route whose start or
+     * polyline is `> 100m` from [origin], and retries once cleanly with `vehicleHeadingDeg = null`
+     * when all initial routes are detached.
+     */
+    private suspend fun fetchValidatedRoutesWithDetachedRetry(
+        origin: LatLngPoint,
+        destination: RouteDestination,
+        waypoint: LatLngPoint? = null,
+        avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
+        avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
+        vehicleHeadingDeg: Int? = null,
+        maxAlternatives: Int = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
+        timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
+    ): ValidatedRouteFetchResult {
+        val hardBudgetMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
+        val startElapsedMs = SystemClock.elapsedRealtime()
+
+        val initialOutcome = fetchRoutesWithHardTimeout(
+            origin = origin,
+            destination = destination,
+            waypoint = waypoint,
+            avoidTolls = avoidTolls,
+            avoidHighways = avoidHighways,
+            vehicleHeadingDeg = vehicleHeadingDeg,
+            maxAlternatives = maxAlternatives,
+            timeoutMs = hardBudgetMs
+        )
+        if (initialOutcome.routes.isEmpty()) {
+            return ValidatedRouteFetchResult(
+                routes = emptyList(),
+                timedOut = initialOutcome.timedOut,
+                networkError = initialOutcome.networkError
+            )
+        }
+
+        val attachedInitial = TomTomRoutingClient.rankRoutesAntiDetour(
+            filterAttachedRoutes(initialOutcome.routes, origin)
+        )
+        if (attachedInitial.isNotEmpty()) {
+            return ValidatedRouteFetchResult(
+                routes = attachedInitial,
+                timedOut = false,
+                networkError = false
+            )
+        }
+
+        val startDistMeters = initialOutcome.routes.firstOrNull()?.points?.firstOrNull()?.let {
+            AheadFilter.haversineMeters(origin, it).roundToInt()
+        } ?: -1
+        RadarAppState.appendLog(
+            "REROUTE",
+            "Rejected detached polyline (${startDistMeters}m > ${DETACHED_POLYLINE_MAX_DISTANCE_METERS.roundToInt()}m from live origin) — retrying once with vehicleHeading=null",
+            isWarning = true
+        )
+
+        val remainingBudgetMs = hardBudgetMs - (SystemClock.elapsedRealtime() - startElapsedMs)
+        if (remainingBudgetMs < 500L) {
+            return ValidatedRouteFetchResult(
+                routes = emptyList(),
+                timedOut = true,
+                networkError = false,
+                rejectedDetached = true
+            )
+        }
+
+        val retryOutcome = fetchRoutesWithHardTimeout(
+            origin = origin,
+            destination = destination,
+            waypoint = waypoint,
+            avoidTolls = avoidTolls,
+            avoidHighways = avoidHighways,
+            vehicleHeadingDeg = null,
+            maxAlternatives = maxAlternatives,
+            timeoutMs = remainingBudgetMs.coerceAtMost(hardBudgetMs)
+        )
+        if (retryOutcome.routes.isEmpty()) {
+            return ValidatedRouteFetchResult(
+                routes = emptyList(),
+                timedOut = retryOutcome.timedOut,
+                networkError = retryOutcome.networkError,
+                rejectedDetached = true
+            )
+        }
+
+        val attachedRetry = TomTomRoutingClient.rankRoutesAntiDetour(
+            filterAttachedRoutes(retryOutcome.routes, origin)
+        )
+        return ValidatedRouteFetchResult(
+            routes = attachedRetry,
+            timedOut = false,
+            networkError = false,
+            rejectedDetached = attachedRetry.isEmpty()
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -592,14 +1038,18 @@ object NavigatorHolder {
         if (isSimulationActive()) return
         val effectiveDestination = resolveDestinationWithFavoriteEntrancePin(destination)
         val usedEntrancePinOverride = effectiveDestination !== destination
-        routeFetchJob?.cancel()
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
         simulationJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         offRouteStrikeCount = 0
-        isRecalculatingRoute = false
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        resetDestinationEntranceGuard()
+        rerouteInFlight = false
         isTrafficReevaluating = false
         pendingTimeoutRetryReroute = false
         lastTrafficReevalAtMs = System.currentTimeMillis()
@@ -610,18 +1060,24 @@ object NavigatorHolder {
         RadarAppState.updateTrafficSavingsNotice(null)
         RadarAppState.updateFasterRouteOffer(null)
 
-        val resolvedOriginInfo = resolveOriginForRouting()
+        val nowMs = System.currentTimeMillis()
+        val strictOrigin = resolveStrictLiveOrigin(nowMs = nowMs)
+        val resolvedOriginInfo = if (strictOrigin != null) {
+            ResolvedRoutingOrigin(point = strictOrigin, usedDeadZoneFallback = false)
+        } else {
+            resolveOriginForRouting(nowMs = nowMs)
+        }
         val liveLoc = RadarAppState.currentLocation.value
         val usedFallbackOrigin = resolvedOriginInfo == null || resolvedOriginInfo.usedDeadZoneFallback
         pendingFirstFixReroute = usedFallbackOrigin
-        if (liveLoc != null && isLiveLocationFreshAndAccurate(liveLoc)) {
+        if (liveLoc != null && isLiveLocationFreshAndAccurate(liveLoc, nowMs)) {
             lastKnownLocation = Location(liveLoc)
             lastValidLiveLocation = Location(liveLoc)
         }
 
         val initialOrigin = resolvedOriginInfo?.point
             ?: LatLngPoint(effectiveDestination.lat - 0.04, effectiveDestination.lng - 0.04)
-        val sanitizedHeading = if (usedFallbackOrigin) null else resolveSanitizedVehicleHeadingDeg(liveLoc)
+        val sanitizedHeading = if (usedFallbackOrigin) null else resolveSanitizedVehicleHeadingDeg(liveLoc, nowMs = nowMs)
 
         val directPreview = buildDirectCorridorPreview(initialOrigin, effectiveDestination)
         applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
@@ -644,8 +1100,8 @@ object NavigatorHolder {
             RadarAppState.appendLog("NAV", "Computing fastest $providerLabel route -> ${effectiveDestination.name}")
         }
 
-        isRecalculatingRoute = true
-        routeFetchJob = scope.launch {
+        rerouteInFlight = true
+        routeCalculationJob = scope.launch {
             try {
                 val resolvedOrigin = if (resolvedOriginInfo == null) {
                     val fusedLast = resolveFusedLastLocation()
@@ -658,7 +1114,7 @@ object NavigatorHolder {
                 } else {
                     initialOrigin
                 }
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = resolvedOrigin,
                     destination = effectiveDestination,
                     vehicleHeadingDeg = sanitizedHeading,
@@ -670,7 +1126,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val rankedPlans = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val rankedPlans = result.routes
                 if (rankedPlans.isNotEmpty()) {
                     pendingTimeoutRetryReroute = false
                     val primary = rankedPlans.first()
@@ -690,17 +1146,17 @@ object NavigatorHolder {
                     }
                 } else {
                     pendingTimeoutRetryReroute = true
-                    val statusMsg = if (outcome.timedOut) {
-                        "Route timed out (12s) — retrying on next fix"
-                    } else {
-                        "Routing offline — retrying on next fix"
+                    val statusMsg = when {
+                        result.timedOut -> "Route timed out (10s) — retrying on next fix"
+                        result.rejectedDetached -> "Route detached from GPS — retrying on next fix"
+                        else -> "Routing offline — retrying on next fix"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
                     RadarAppState.appendLog("NAV", "$statusMsg -> ${effectiveDestination.name}", isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     clearRecalculatingUiFlags(effectiveDestination.placeId)
                 }
             }
@@ -713,18 +1169,29 @@ object NavigatorHolder {
     fun recalculateForRoutePreferences() {
         if (isSimulationActive()) return
         val currentDest = RadarAppState.activeDestination.value ?: return
-        val resolvedOrigin = resolveOriginForRouting() ?: return
-        val origin = resolvedOrigin.point
-        val sanitizedHeading = if (resolvedOrigin.usedDeadZoneFallback) null else resolveSanitizedVehicleHeadingDeg()
+        val nowMs = System.currentTimeMillis()
+        val origin = resolveStrictLiveOrigin(nowMs = nowMs) ?: run {
+            pendingTimeoutRetryReroute = true
+            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Waiting for live GPS fix — retrying automatically")
+            RadarAppState.appendLog(
+                "NAV",
+                "Route preference update deferred — no live GPS/DR origin (never falling back to Home/trip-start)",
+                isWarning = true
+            )
+            return
+        }
+        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
         val activeStop = RadarAppState.activePitStop.value
 
-        routeFetchJob?.cancel()
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         isTrafficReevaluating = false
         val previousStep = RadarAppState.navStepPreview.value
-        isRecalculatingRoute = true
+        rerouteInFlight = true
+        lastRerouteAtMs = nowMs
         val settings = RadarAppState.settings.value
         val prefTags = buildList {
             if (settings.avoidTolls) add("No Tolls")
@@ -732,11 +1199,11 @@ object NavigatorHolder {
         }.joinToString(" • ").ifBlank { "Fastest" }
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Updating route ($prefTags)...")
 
-        routeFetchJob = scope.launch {
+        routeCalculationJob = scope.launch {
             var applied = false
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = origin,
                     destination = currentDest,
                     waypoint = waypoint,
@@ -751,7 +1218,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val plans = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val plans = result.routes
                 val chosen = plans.firstOrNull()
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
@@ -762,17 +1229,17 @@ object NavigatorHolder {
                     RadarAppState.appendLog("NAV", "Recalculated ${chosen.routingProvider} route with preferences: $prefTags")
                 } else {
                     pendingTimeoutRetryReroute = true
-                    val msg = if (outcome.timedOut) {
-                        "Route update timed out (12s) — keeping guidance"
-                    } else {
-                        "Route update offline — keeping guidance"
+                    val msg = when {
+                        result.timedOut -> "Route update timed out (10s) — retrying on next fix"
+                        result.rejectedDetached -> "Route update detached — retrying on next fix"
+                        else -> "Route update offline — retrying on next fix"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
                     RadarAppState.appendLog("NAV", msg, isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     if (!applied) {
                         restorePreviewAfterRecalcFailure(previousStep, currentDest.placeId)
                     } else {
@@ -794,27 +1261,38 @@ object NavigatorHolder {
             RadarAppState.startNavigation(poi.toRouteDestination())
             return
         }
-        val resolvedOrigin = resolveOriginForRouting() ?: return
-        val origin = resolvedOrigin.point
-        val sanitizedHeading = if (resolvedOrigin.usedDeadZoneFallback) null else resolveSanitizedVehicleHeadingDeg()
-
+        val nowMs = System.currentTimeMillis()
         RadarAppState.updateActivePitStop(poi)
         RadarAppState.updateTrafficSavingsNotice(null)
-        routeFetchJob?.cancel()
+        val origin = resolveStrictLiveOrigin(nowMs = nowMs) ?: run {
+            pendingTimeoutRetryReroute = true
+            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Pit-stop saved — waiting for live GPS fix")
+            RadarAppState.appendLog(
+                "PIT-STOP",
+                "Pit-stop route deferred — no live GPS/DR origin (never falling back to Home/trip-start)",
+                isWarning = true
+            )
+            return
+        }
+        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
+
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
         isTrafficReevaluating = false
         val previousStep = RadarAppState.navStepPreview.value
-        isRecalculatingRoute = true
+        rerouteInFlight = true
+        lastRerouteAtMs = nowMs
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Adding pit-stop: ${poi.name}...")
         RadarAppState.appendLog("PIT-STOP", "Routing via ${poi.name} (${poi.category.shortLabel}) -> ${currentDest.name}")
 
-        routeFetchJob = scope.launch {
+        routeCalculationJob = scope.launch {
             var applied = false
             try {
                 val waypointPt = LatLngPoint(poi.lat, poi.lng)
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = origin,
                     destination = currentDest,
                     waypoint = waypointPt,
@@ -827,7 +1305,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val plans = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val plans = result.routes
                 val chosen = plans.firstOrNull()
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
@@ -841,17 +1319,17 @@ object NavigatorHolder {
                     RadarAppState.appendLog("PIT-STOP", "Pit-stop active: ${poi.name}")
                 } else {
                     pendingTimeoutRetryReroute = true
-                    val statusMsg = if (outcome.timedOut) {
-                        "Pit-stop timed out (12s) — retrying on next fix"
-                    } else {
-                        "Pit-stop saved (routing offline)"
+                    val statusMsg = when {
+                        result.timedOut -> "Pit-stop timed out (10s) — retrying on next fix"
+                        result.rejectedDetached -> "Pit-stop route detached — retrying on next fix"
+                        else -> "Pit-stop saved (routing offline — retrying on next fix)"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
                     RadarAppState.appendLog("PIT-STOP", "Could not fetch waypoint route; keeping current path", isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     if (!applied) {
                         restorePreviewAfterRecalcFailure(previousStep, currentDest.placeId)
                     } else {
@@ -871,18 +1349,24 @@ object NavigatorHolder {
         RadarAppState.updateActivePitStop(null)
         RadarAppState.appendLog("PIT-STOP", "$reason: ${previousStop.name}")
         val currentDest = RadarAppState.activeDestination.value ?: return
-        val resolvedOrigin = resolveOriginForRouting() ?: return
-        val origin = resolvedOrigin.point
-        val sanitizedHeading = if (resolvedOrigin.usedDeadZoneFallback) null else resolveSanitizedVehicleHeadingDeg()
+        val nowMs = System.currentTimeMillis()
+        val origin = resolveStrictLiveOrigin(nowMs = nowMs) ?: run {
+            pendingTimeoutRetryReroute = true
+            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Waiting for live GPS fix — retrying automatically")
+            return
+        }
+        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
 
-        routeFetchJob?.cancel()
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         val requestToken = routeRequestSeq.incrementAndGet()
         val previousStep = RadarAppState.navStepPreview.value
-        isRecalculatingRoute = true
-        routeFetchJob = scope.launch {
+        rerouteInFlight = true
+        lastRerouteAtMs = nowMs
+        routeCalculationJob = scope.launch {
             var applied = false
             try {
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = origin,
                     destination = currentDest,
                     vehicleHeadingDeg = sanitizedHeading,
@@ -894,7 +1378,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val plans = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val plans = result.routes
                 val chosen = plans.firstOrNull()
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
@@ -904,17 +1388,17 @@ object NavigatorHolder {
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Direct route -> ${currentDest.name}")
                 } else {
                     pendingTimeoutRetryReroute = true
-                    val msg = if (outcome.timedOut) {
-                        "Direct route timed out (12s) — keeping guidance"
-                    } else {
-                        "Direct route offline — keeping guidance"
+                    val msg = when {
+                        result.timedOut -> "Direct route timed out (10s) — retrying on next fix"
+                        result.rejectedDetached -> "Direct route detached — retrying on next fix"
+                        else -> "Direct route offline — retrying on next fix"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
                     RadarAppState.appendLog("PIT-STOP", msg, isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     if (!applied) {
                         restorePreviewAfterRecalcFailure(previousStep, currentDest.placeId)
                     } else {
@@ -926,67 +1410,87 @@ object NavigatorHolder {
     }
 
     /**
-     * Switches to the next fastest TomTom alternative route (1-tap Detour from Android Auto).
+     * Manual live-origin reroute:
+     * - Immediately cancels any in-flight [routeCalculationJob] and OkHttp calls
+     * - Resets [passedPolylineIndex] to `0`
+     * - Resolves origin strictly via [resolveStrictLiveOrigin] (never Home / trip-start / cached alternatives)
+     * - Enforces a hard `10_000L` ms timeout + detached-polyline retry (`vehicleHeading = null`)
+     * - Always clears [rerouteInFlight] and UI loading flags in a `try/finally` block
      */
-    fun requestDetourRoute() {
+    fun reroute(bypassDetour: Boolean = false) {
         if (isSimulationActive()) return
+        val logTag = if (bypassDetour) "DETOUR" else "REROUTE"
         val currentDest = RadarAppState.activeDestination.value ?: run {
-            RadarAppState.appendLog("DETOUR", "No active destination for detour", isWarning = true)
-            return
-        }
-        val currentPlan = activePlan
-        val currentAlternatives = alternativePlans
-        if (currentAlternatives.size > 1) {
-            val prevDuration = currentPlan?.totalDurationSeconds ?: 0
-            val nextIdx = (activeAlternativeIndex + 1) % currentAlternatives.size
-            val nextPlan = currentAlternatives.getOrNull(nextIdx) ?: return
-            applyPlan(nextPlan, alternatives = currentAlternatives, selectedIndex = nextIdx)
-            val deltaMin = ((nextPlan.totalDurationSeconds - prevDuration) / 60.0).roundToInt()
-            val deltaText = when {
-                deltaMin > 0 -> "+${deltaMin} min"
-                deltaMin < 0 -> "${deltaMin} min faster"
-                else -> "similar ETA"
-            }
-            val viaText = nextPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
-            val msg = "Detour active ($deltaText)$viaText"
-            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
-            RadarAppState.appendLog("DETOUR", msg)
-            if (!RadarAppState.r8Muted.value && !RadarAppState.clusterHandedOffToExternalNav.value) {
-                RadarAppState.requestSpeakTts("Detour active$viaText", true)
-            }
+            RadarAppState.appendLog(logTag, "No active destination for manual reroute", isWarning = true)
             return
         }
 
-        val resolvedOrigin = resolveOriginForRouting() ?: return
-        val origin = resolvedOrigin.point
-        val sanitizedHeading = if (resolvedOrigin.usedDeadZoneFallback) null else resolveSanitizedVehicleHeadingDeg()
-        val destPt = LatLngPoint(currentDest.lat, currentDest.lng)
-        val side = detourSideSign
-        detourSideSign = -detourSideSign
-        val bypass = computeDetourBypassWaypoint(origin, destPt, sideSign = side)
-
-        routeFetchJob?.cancel()
+        // Immediately cancel any in-flight route job & OkHttp socket and reset polyline progress
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
+        trafficReevalJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
-        val previousStep = RadarAppState.navStepPreview.value
-        isRecalculatingRoute = true
-        publishRecalculatingPreview(currentDest)
-        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Calculating detour...")
-        RadarAppState.appendLog(
-            "DETOUR",
-            if (resolvedOrigin.usedDeadZoneFallback) {
-                "Requesting alternate corridor using dead-zone fallback (${resolvedOrigin.fallbackReason})"
-            } else {
-                "Requesting alternate corridor via bypass waypoint"
+        trafficReevalSeq.incrementAndGet()
+        isTrafficReevaluating = false
+        offRouteStrikeCount = 0
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        resetDestinationEntranceGuard()
+        passedPolylineIndex = 0
+        lastMatchedRoutePointIndex = 0
+        RadarAppState.updatePassedPolylineIndex(0)
+
+        val nowMs = System.currentTimeMillis()
+        val origin = resolveStrictLiveOrigin(nowMs = nowMs)
+        if (origin == null) {
+            rerouteInFlight = false
+            pendingTimeoutRetryReroute = true
+            clearRecalculatingUiFlags(currentDest.placeId)
+            val msg = "Waiting for live GPS fix — retrying automatically"
+            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
+            RadarAppState.appendLog(
+                logTag,
+                "Manual reroute deferred — no live GPS/DR origin (never using Home/trip-start or cached alternatives)",
+                isWarning = true
+            )
+            return
+        }
+
+        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
+        val activeStop = RadarAppState.activePitStop.value
+        val waypoint = when {
+            activeStop != null -> LatLngPoint(activeStop.lat, activeStop.lng)
+            bypassDetour -> {
+                val side = detourSideSign
+                detourSideSign = -detourSideSign
+                computeDetourBypassWaypoint(origin, LatLngPoint(currentDest.lat, currentDest.lng), sideSign = side)
             }
+            else -> null
+        }
+
+        val previousStep = RadarAppState.navStepPreview.value
+        rerouteInFlight = true
+        lastRerouteAtMs = nowMs
+        publishRecalculatingPreview(currentDest)
+        RadarAppState.updateNavSdkStatus(
+            NavSdkStatus.NAVIGATING,
+            if (bypassDetour) "Calculating detour..." else "Recalculating route..."
+        )
+        RadarAppState.appendLog(
+            logTag,
+            "Manual ${if (bypassDetour) "detour" else "reroute"} from live origin (" +
+                "${String.format(java.util.Locale.US, "%.5f,%.5f", origin.lat, origin.lng)}" +
+                (sanitizedHeading?.let { ", hdg=$it°" } ?: ", hdg=omitted") +
+                ") -> ${currentDest.name}"
         )
 
-        routeFetchJob = scope.launch {
+        routeCalculationJob = scope.launch {
             var applied = false
             try {
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = origin,
                     destination = currentDest,
-                    waypoint = bypass,
+                    waypoint = waypoint,
                     vehicleHeadingDeg = sanitizedHeading,
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
@@ -996,42 +1500,33 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val detourPlans = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
-                val chosen = detourPlans.firstOrNull()
+                val plans = result.routes
+                val chosen = plans.firstOrNull()
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
                     applied = true
-                    val combined = buildList {
-                        if (currentPlan != null) add(currentPlan)
-                        addAll(detourPlans)
-                    }.distinctBy { "${it.totalDistanceMeters}_${it.totalDurationSeconds}" }
-                    val newIdx = combined.indexOfFirst { it === chosen }.coerceAtLeast(0)
-                    applyPlan(chosen, alternatives = combined, selectedIndex = newIdx)
+                    applyPlan(chosen, alternatives = plans, selectedIndex = 0)
+                    lastTrafficReevalAtMs = System.currentTimeMillis()
                     val viaText = chosen.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
-                    val msg = "Detour active$viaText"
+                    val msg = if (bypassDetour) "Detour active$viaText" else "Route updated$viaText"
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
-                    RadarAppState.appendLog("DETOUR", msg)
-                    if (!RadarAppState.r8Muted.value && !RadarAppState.clusterHandedOffToExternalNav.value) {
+                    RadarAppState.appendLog(logTag, msg)
+                    if (bypassDetour && !RadarAppState.r8Muted.value && !RadarAppState.clusterHandedOffToExternalNav.value) {
                         RadarAppState.requestSpeakTts(msg, true)
                     }
                 } else {
-                    if (outcome.timedOut || outcome.networkError) {
-                        pendingTimeoutRetryReroute = true
-                    }
-                    val statusMsg = if (outcome.timedOut) {
-                        "Detour timed out (12s) — keeping route"
-                    } else {
-                        "Already on fastest route"
+                    pendingTimeoutRetryReroute = true
+                    val statusMsg = when {
+                        result.timedOut -> "Reroute timed out (10s) — retrying on next fix"
+                        result.rejectedDetached -> "Route detached from GPS — retrying on next fix"
+                        else -> "Routing offline — retrying on next fix"
                     }
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, statusMsg)
-                    RadarAppState.appendLog("DETOUR", statusMsg, isWarning = outcome.timedOut)
-                    if (!outcome.timedOut && !RadarAppState.r8Muted.value && !RadarAppState.clusterHandedOffToExternalNav.value) {
-                        RadarAppState.requestSpeakTts("Already on fastest route", true)
-                    }
+                    RadarAppState.appendLog(logTag, statusMsg, isWarning = true)
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     if (!applied) {
                         restorePreviewAfterRecalcFailure(previousStep, currentDest.placeId)
                     } else {
@@ -1041,6 +1536,17 @@ object NavigatorHolder {
             }
         }
     }
+
+    /**
+     * Manual route recalculation entry point delegating to [reroute].
+     */
+    fun recalculateRoute() = reroute(bypassDetour = false)
+
+    /**
+     * Requests a fresh alternate corridor from the strict live vehicle origin (1-tap Detour from
+     * Android Auto). Never promotes cached trip-start alternatives.
+     */
+    fun requestDetourRoute() = reroute(bypassDetour = true)
 
     /**
      * Immediately promotes the alternative route at [index] to the active primary route,
@@ -1087,10 +1593,16 @@ object NavigatorHolder {
         } else {
             plan.copy(steps = normalizedSteps)
         }
+        val destinationChanged = activePlan?.destination?.placeId != plan.destination.placeId
         activePlan = cleanedPlan
         alternativePlans = alternatives
         activeAlternativeIndex = selectedIndex.coerceIn(0, (alternatives.size - 1).coerceAtLeast(0))
         offRouteStrikeCount = 0
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        if (destinationChanged) {
+            resetDestinationEntranceGuard()
+        }
         lastMatchedRoutePointIndex = 0
         passedPolylineIndex = 0
         lastValidRoadSnappedPoint = null
@@ -1298,9 +1810,9 @@ object NavigatorHolder {
         destination: RouteDestination,
         forceImmediate: Boolean = false
     ) {
-        if (isRecalculatingRoute && !forceImmediate) return
+        if (rerouteInFlight && !forceImmediate) return
         val nowMs = System.currentTimeMillis()
-        val effectiveOrigin = resolveLiveOriginForOffRouteRecalculation(
+        val effectiveOrigin = resolveStrictLiveOrigin(
             preferredOrigin = origin,
             nowMs = nowMs
         )
@@ -1308,17 +1820,20 @@ object NavigatorHolder {
             pendingTimeoutRetryReroute = true
             RadarAppState.appendLog(
                 "REROUTE",
-                "Off-route reroute deferred — waiting for fresh live GPS fix (never reusing cached trip-start origin)",
+                "Off-route reroute deferred — waiting for fresh live GPS/DR origin (never reusing cached trip-start/Home origin)",
                 isWarning = true
             )
             return
         }
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
 
-        routeFetchJob?.cancel()
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         val requestToken = routeRequestSeq.incrementAndGet()
-        isRecalculatingRoute = true
+        rerouteInFlight = true
         offRouteStrikeCount = 0
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
         lastRerouteAtMs = nowMs
         val activeStop = RadarAppState.activePitStop.value
 
@@ -1333,15 +1848,15 @@ object NavigatorHolder {
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Updating route silently...")
         RadarAppState.appendLog(
             "REROUTE",
-            "Off-route detected from live GPS (${String.format(java.util.Locale.US, "%.5f,%.5f", effectiveOrigin.lat, effectiveOrigin.lng)}" +
+            "Off-route detected from live origin (${String.format(java.util.Locale.US, "%.5f,%.5f", effectiveOrigin.lat, effectiveOrigin.lng)}" +
                 (sanitizedHeading?.let { ", hdg=$it°" } ?: ", hdg=omitted") +
                 ") — silently updating route toward ${destination.name}"
         )
 
-        routeFetchJob = scope.launch {
+        routeCalculationJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = effectiveOrigin,
                     destination = destination,
                     waypoint = waypoint,
@@ -1354,7 +1869,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val resolved = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val resolved = result.routes
                 val primary = resolved.firstOrNull()
                 if (primary != null) {
                     pendingTimeoutRetryReroute = false
@@ -1364,8 +1879,12 @@ object NavigatorHolder {
                     RadarAppState.appendLog("REROUTE", "New ${primary.routingProvider} route active toward ${destination.name}")
                 } else {
                     pendingTimeoutRetryReroute = true
-                    val reason = if (outcome.timedOut) "timed out (12s)" else "offline"
-                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Continuing guidance -> ${destination.name}")
+                    val reason = when {
+                        result.timedOut -> "timed out (10s)"
+                        result.rejectedDetached -> "detached from live origin"
+                        else -> "offline"
+                    }
+                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Reroute $reason — retrying on next fix")
                     RadarAppState.appendLog(
                         "REROUTE",
                         "Silent reroute $reason; keeping live guidance & retrying on next valid fix",
@@ -1374,7 +1893,7 @@ object NavigatorHolder {
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     clearRecalculatingUiFlags(destination.placeId)
                 }
             }
@@ -1382,14 +1901,19 @@ object NavigatorHolder {
     }
 
     private fun triggerFirstFixRecalculation(origin: LatLngPoint, destination: RouteDestination) {
+        val nowMs = System.currentTimeMillis()
+        val effectiveOrigin = resolveStrictLiveOrigin(preferredOrigin = origin, nowMs = nowMs) ?: origin
         pendingFirstFixReroute = false
         offRouteStrikeCount = 0
-        lastRerouteAtMs = System.currentTimeMillis()
-        routeFetchJob?.cancel()
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        lastRerouteAtMs = nowMs
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         val requestToken = routeRequestSeq.incrementAndGet()
-        isRecalculatingRoute = true
+        rerouteInFlight = true
         val activeStop = RadarAppState.activePitStop.value
-        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg()
+        val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
 
         val providerLabel = MapProviderRegistry.activeRoutingProviderLabel()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Locking route to live GPS...")
@@ -1398,11 +1922,11 @@ object NavigatorHolder {
             "First live GNSS fix acquired — recalculating $providerLabel route from true position -> ${destination.name}"
         )
 
-        routeFetchJob = scope.launch {
+        routeCalculationJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
-                    origin = origin,
+                val result = fetchValidatedRoutesWithDetachedRetry(
+                    origin = effectiveOrigin,
                     destination = destination,
                     waypoint = waypoint,
                     vehicleHeadingDeg = sanitizedHeading,
@@ -1414,7 +1938,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val resolved = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val resolved = result.routes
                 val primary = resolved.firstOrNull()
                 if (primary != null) {
                     pendingTimeoutRetryReroute = false
@@ -1428,7 +1952,12 @@ object NavigatorHolder {
                     RadarAppState.appendLog("NAV", "First-fix route active -> ${destination.name}")
                 } else {
                     pendingTimeoutRetryReroute = true
-                    val reason = if (outcome.timedOut) "timed out (12s)" else "offline"
+                    val reason = when {
+                        result.timedOut -> "timed out (10s)"
+                        result.rejectedDetached -> "detached from live origin"
+                        else -> "offline"
+                    }
+                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route $reason — retrying on next fix")
                     RadarAppState.appendLog(
                         "NAV",
                         "First-fix route $reason; keeping guidance & retrying on next valid fix",
@@ -1437,7 +1966,7 @@ object NavigatorHolder {
                 }
             } finally {
                 if (routeRequestSeq.get() == requestToken) {
-                    isRecalculatingRoute = false
+                    rerouteInFlight = false
                     clearRecalculatingUiFlags(destination.placeId)
                 }
             }
@@ -1488,13 +2017,13 @@ object NavigatorHolder {
         remainingMeters: Double
     ) {
         if (!MapsConfig.canAttemptTomTomNetwork(TomTomEndpointFamily.ROUTING)) return
-        if (isRecalculatingRoute || isTrafficReevaluating) return
+        if (rerouteInFlight || isTrafficReevaluating) return
         if (remainingMeters < MIN_REMAINING_METERS_FOR_REEVAL) return
 
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastTrafficReevalAtMs < TRAFFIC_REEVAL_INTERVAL_MS) return
 
-        val liveOrigin = resolveLiveOriginForOffRouteRecalculation(preferredOrigin = carPt, nowMs = nowMs) ?: return
+        val liveOrigin = resolveStrictLiveOrigin(preferredOrigin = carPt, nowMs = nowMs) ?: return
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
 
         trafficReevalJob?.cancel()
@@ -1507,7 +2036,7 @@ object NavigatorHolder {
         trafficReevalJob = scope.launch {
             try {
                 val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
-                val outcome = MapProviderRegistry.routingProvider.fetchRoutesSuspend(
+                val result = fetchValidatedRoutesWithDetachedRetry(
                     origin = liveOrigin,
                     destination = destination,
                     waypoint = waypoint,
@@ -1520,7 +2049,7 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val candidates = TomTomRoutingClient.rankRoutesAntiDetour(outcome.routes)
+                val candidates = result.routes
                 val fastest = candidates.firstOrNull() ?: return@launch
                 val latestRemaining = RadarAppState.navStepPreview.value?.remainingSeconds ?: currentRemainingSeconds
                 val savedSeconds = latestRemaining - fastest.totalDurationSeconds
@@ -1626,15 +2155,20 @@ object NavigatorHolder {
             lastMultipathJumpAtMs = nowMs
         }
         if (validCoord) {
-            lastObservedRawFixPoint = carPt
-            lastObservedRawFixTimeMs = nowMs
-            if (location.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+            if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
+                lastDeadReckonedPoint = carPt
+                lastDeadReckonedTimeMs = nowMs
+            } else {
+                lastObservedRawFixPoint = carPt
+                lastObservedRawFixTimeMs = nowMs
                 lastKnownLocation = Location(location)
                 if (liveFixFreshAndAccurate && !rawMultipathJump) {
                     lastValidLiveLocation = Location(location)
-                    if (location.hasBearing() && speedMph.isFinite() && speedMph >= STATIONARY_REROUTE_MIN_SPEED_MPH) {
-                        recordHeadingSample(location.bearing.toDouble(), nowMs)
-                    }
+                }
+                val headingAccOk = !location.hasAccuracy() ||
+                    (location.accuracy.isFinite() && location.accuracy > 0f && location.accuracy <= HEADING_MAX_ACCURACY_METERS)
+                if (!rawMultipathJump && headingAccOk && location.hasBearing() && location.bearing.isFinite()) {
+                    recordHeadingSample(location.bearing.toDouble(), nowMs, location.time)
                 }
             }
         }
@@ -1647,18 +2181,19 @@ object NavigatorHolder {
             return
         }
 
-        // If a previous routing/reroute call timed out in a garage/underpass dead zone, auto-retry
-        // cleanly once a fresh, accurate live GNSS fix returns.
+        // If a previous routing/reroute call timed out or failed offline, auto-retry cleanly
+        // on the next valid location update once connectivity returns.
         if (pendingTimeoutRetryReroute &&
-            !isRecalculatingRoute &&
-            liveFixFreshAndAccurate &&
+            !rerouteInFlight &&
+            isValidLiveLocationForRetry(location, nowMs) &&
             !rawMultipathJump &&
+            isNetworkConnected() &&
             (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS
         ) {
             pendingTimeoutRetryReroute = false
             RadarAppState.appendLog(
                 "REROUTE",
-                "Valid GNSS fix restored after dead-zone timeout — auto-retrying TomTom route -> ${activeDest.name}"
+                "Connectivity & valid GPS fix available — auto-retrying TomTom route -> ${activeDest.name}"
             )
             triggerOffRouteRecalculation(carPt, activeDest, forceImmediate = true)
             return
@@ -1753,12 +2288,25 @@ object NavigatorHolder {
         // while stopped or crawling at a red light (prevents GPS bearing jitter route flips).
         val isMovingForAutoReroute = speedMph.isFinite() && speedMph >= STATIONARY_REROUTE_MIN_SPEED_MPH
 
-        if (plan.points.size >= 4 && !isRecalculatingRoute) {
-            if (!isMovingForAutoReroute) {
+        // Destination-Entrance Guard: suppress automatic off-route triggers within 60m (~200 ft)
+        // of the destination unless the vehicle leaves > 120m away for > 15s.
+        val suppressAutoRerouteNearDestination = evaluateDestinationEntranceGuard(
+            distToDestMeters = distToDestMeters,
+            nowMs = nowMs
+        )
+        val crossTrackMeters = guardedProjection?.lateralMeters ?: computeDistanceToPolylineMeters(carPt, plan.points)
+        val effectiveAutoRerouteCooldownMs = resolveAutoRerouteCooldownMs(
+            currentCrossTrackMeters = crossTrackMeters,
+            previousCrossTrackMeters = previousAutoRerouteCrossTrackMeters
+        )
+        previousAutoRerouteCrossTrackMeters = crossTrackMeters.takeIf { it.isFinite() }
+
+        if (plan.points.size >= 4 && !rerouteInFlight) {
+            if (suppressAutoRerouteNearDestination || !isMovingForAutoReroute) {
                 offRouteStrikeCount = 0
+                fastOffCourseConsecutiveTicks = 0
             } else {
-                val crossTrackMeters = guardedProjection?.lateralMeters ?: computeDistanceToPolylineMeters(carPt, plan.points)
-                val cooldownElapsed = (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS
+                val cooldownElapsed = (nowMs - lastRerouteAtMs) >= effectiveAutoRerouteCooldownMs
                 val safeStepIdxForHysteresis = if (plan.steps.isNotEmpty()) {
                     activeStepIndex.coerceIn(0, plan.steps.lastIndex)
                 } else {
@@ -1778,7 +2326,20 @@ object NavigatorHolder {
                 } else {
                     null
                 }
-                val shouldTriggerOffRoute = stepWatchdog.evaluateOffRouteHysteresis(
+                val isFastOffCourseNow = isFastOffCourseFix(
+                    crossTrackMeters = crossTrackMeters,
+                    speedMph = speedMph,
+                    vehicleBearingDeg = vehicleBearingDeg,
+                    activeSegmentBearingDeg = currentLegBearing
+                )
+                fastOffCourseConsecutiveTicks = if (isFastOffCourseNow) {
+                    fastOffCourseConsecutiveTicks + 1
+                } else {
+                    0
+                }
+                val fastOffCourseTriggered =
+                    fastOffCourseConsecutiveTicks >= FAST_OFF_ROUTE_REQUIRED_CONSECUTIVE_TICKS
+                val watchdogOffRoute = stepWatchdog.evaluateOffRouteHysteresis(
                     crossTrackMeters = crossTrackMeters,
                     vehicleBearingDeg = vehicleBearingDeg,
                     currentLegBearingDeg = currentLegBearing,
@@ -1786,8 +2347,11 @@ object NavigatorHolder {
                     distanceToCurrentStepVertexMeters = distToActiveTurnVertex ?: Double.MAX_VALUE,
                     distanceToNextStepVertexMeters = distToNextTurnVertex
                 )
-                offRouteStrikeCount = stepWatchdog.consecutiveOffRouteTickCount()
-                if (shouldTriggerOffRoute && cooldownElapsed) {
+                offRouteStrikeCount = maxOf(
+                    fastOffCourseConsecutiveTicks,
+                    stepWatchdog.consecutiveOffRouteTickCount()
+                )
+                if ((fastOffCourseTriggered || watchdogOffRoute) && cooldownElapsed) {
                     triggerOffRouteRecalculation(carPt, plan.destination)
                 }
             }
@@ -1830,7 +2394,7 @@ object NavigatorHolder {
                 remainingMeters = distToDestMeters.roundToInt(),
                 remainingSeconds = etaSec,
                 maneuverDirection = ManeuverDirection.STRAIGHT,
-                isRecalculating = isRecalculatingRoute,
+                isRecalculating = rerouteInFlight,
                 trafficDelaySeconds = delaySec,
                 historicDurationSeconds = scaledHistoricSec,
                 noTrafficDurationSeconds = freeFlowSec,
@@ -1853,7 +2417,7 @@ object NavigatorHolder {
                     historicDurationSeconds = scaledHistoricSec,
                     noTrafficDurationSeconds = freeFlowSec,
                     currentRoad = RadarAppState.currentRoadName.value,
-                    isRerouting = isRecalculatingRoute,
+                    isRerouting = rerouteInFlight,
                     activeStepPreview = emptyStepsPreview,
                     nowEpochMs = nowMs
                 )
@@ -1982,9 +2546,10 @@ object NavigatorHolder {
                         stepWatchdog.resetStepProgress(idx)
                         RadarAppState.appendLog("TBT-WATCHDOG", "Local route re-snap -> step #${idx + 1}: ${action.reason}")
                     } else if (
+                        !suppressAutoRerouteNearDestination &&
                         isMovingForAutoReroute &&
-                        !isRecalculatingRoute &&
-                        (nowMs - lastRerouteAtMs) >= REROUTE_COOLDOWN_MS &&
+                        !rerouteInFlight &&
+                        (nowMs - lastRerouteAtMs) >= effectiveAutoRerouteCooldownMs &&
                         stepWatchdog.consecutiveOffRouteTickCount() >= TbtStepWatchdog.OFF_ROUTE_HYSTERESIS_REQUIRED_TICKS
                     ) {
                         RadarAppState.appendLog("TBT-WATCHDOG", "Re-snap off-corridor; triggering silent reroute: ${action.reason}")
@@ -2149,7 +2714,7 @@ object NavigatorHolder {
                 remainingMeters = totalRemainingMeters,
                 remainingSeconds = etaSec,
                 maneuverDirection = resolvedDirection,
-                isRecalculating = isRecalculatingRoute,
+                isRecalculating = rerouteInFlight,
                 trafficDelaySeconds = remainingDelaySec,
                 historicDurationSeconds = scaledHistoricSec,
                 noTrafficDurationSeconds = freeFlowRemainingSec,
@@ -2174,7 +2739,7 @@ object NavigatorHolder {
                     historicDurationSeconds = scaledHistoricSec,
                     noTrafficDurationSeconds = freeFlowRemainingSec,
                     currentRoad = RadarAppState.currentRoadName.value ?: currentStep.roadName,
-                    isRerouting = isRecalculatingRoute,
+                    isRerouting = rerouteInFlight,
                     activeStepPreview = stepPreview,
                     nowEpochMs = nowMs
                 )
@@ -2198,7 +2763,8 @@ object NavigatorHolder {
     fun stopGuidance() {
         if (isSimulationActive()) return
         routeRequestSeq.incrementAndGet()
-        routeFetchJob?.cancel()
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         simulationJob?.cancel()
         clearActivePlanState()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.READY, "Cruise Mode (No active route)")
@@ -2243,21 +2809,29 @@ object NavigatorHolder {
     fun cleanup() {
         routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
-        routeFetchJob?.cancel()
+        routeCalculationJob?.cancel()
+        TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
         simulationJob?.cancel()
         activePlan = null
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
-        isRecalculatingRoute = false
+        rerouteInFlight = false
+        offRouteStrikeCount = 0
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        resetDestinationEntranceGuard()
         isTrafficReevaluating = false
         pendingFirstFixReroute = false
         pendingTimeoutRetryReroute = false
         lastMonotonicRemainingMeters = null
         lastValidRoadSnappedPoint = null
+        lastDeadReckonedPoint = null
+        lastDeadReckonedTimeMs = 0L
         lastObservedLateralMeters = null
         lastMultipathJumpAtMs = 0L
+        clearHeadingSamples()
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.clearActiveNavigationState()
@@ -2281,11 +2855,16 @@ object NavigatorHolder {
         etaStabilizer.reset()
         stepWatchdog.reset()
         offRouteStrikeCount = 0
-        isRecalculatingRoute = false
+        fastOffCourseConsecutiveTicks = 0
+        previousAutoRerouteCrossTrackMeters = null
+        resetDestinationEntranceGuard()
+        rerouteInFlight = false
         isTrafficReevaluating = false
         pendingFirstFixReroute = false
         pendingTimeoutRetryReroute = false
         lastValidRoadSnappedPoint = null
+        lastDeadReckonedPoint = null
+        lastDeadReckonedTimeMs = 0L
         lastObservedLateralMeters = null
         lastMultipathJumpAtMs = 0L
         RadarAppState.updatePassedPolylineIndex(0)

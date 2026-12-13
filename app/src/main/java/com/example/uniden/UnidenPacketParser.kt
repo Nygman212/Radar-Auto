@@ -3,8 +3,11 @@ package com.example.uniden
 import android.bluetooth.BluetoothGattCharacteristic
 import com.example.state.Bogey
 import com.example.state.DetectorCapabilities
+import com.example.state.DetectorGpsPoi
+import com.example.state.DetectorGpsPoiType
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
+import com.example.state.RadarMuteReason
 import com.example.state.UnidenAlert
 import com.example.state.UnidenSensitivityMode
 import com.example.state.isValidFrequencyForBand
@@ -12,6 +15,7 @@ import com.example.state.sanitizeFrequencyMhzForBand
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -45,12 +49,16 @@ object UnidenPacketParser {
     const val R8W_RAW_STATUS_DUMP_FRAME_BYTES: Int = 79
 
     /**
-     * Keeps legacy `2C86686A` fallback TX payloads (`MUTE\r\n`, `UNMUTE\r\n`, `MARK\r\n`,
-     * `HWY/AUTO/CITY\r\n`, and `AA 55` binary frames) active for native Uniden R8w sessions
-     * (staggered by `120ms` in [UnidenR8BleManager]) until verified R/TACH `RDrespACK` binary
-     * opcodes are captured and swapped in.
+     * Enables outbound R8w `2C86686A` TX writes for HCI-verified UTF-8 commands
+     * (`BTreqMUTE:1`, `BTreqMUTE:0`, `BTreqMMEM:1,<freqMHz>`). Unverified legacy
+     * `SetSensitivityMode` and `UserMark` writes remain suppressed on native R8w
+     * sessions to avoid `RDrespNAK`.
      */
     const val UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED: Boolean = true
+
+    const val R8W_CMD_MUTE: String = "BTreqMUTE:1"
+    const val R8W_CMD_UNMUTE: String = "BTreqMUTE:0"
+    const val R8W_CMD_MMEM_PREFIX: String = "BTreqMMEM:1,"
 
     fun isR8wNativeProfile(profileLabel: String): Boolean {
         val lower = profileLabel.lowercase(Locale.US)
@@ -189,7 +197,7 @@ object UnidenPacketParser {
     fun preferredWriteType(properties: Int, characteristicUuid: UUID? = null): Int {
         val supportsDefault = (properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
         val supportsNoResponse = (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        if (isR8wCommandWriteCharacteristic(characteristicUuid) && supportsNoResponse) {
+        if (isR8wCommandWriteCharacteristic(characteristicUuid)) {
             return BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
         return when {
@@ -337,9 +345,33 @@ object UnidenPacketParser {
     }
 
     /**
+     * Builds the verified Uniden R8w UTF-8 command frame for `2C86686A` (`WRITE_TYPE_NO_RESPONSE`,
+     * no `\r\n`): `"BTreqMUTE:1"` (`42 54 72 65 71 4D 55 54 45 3A 31`).
+     */
+    fun buildR8wMuteCommand(): ByteArray =
+        R8W_CMD_MUTE.toByteArray(StandardCharsets.UTF_8)
+
+    /**
+     * Builds the verified Uniden R8w UTF-8 command frame for `2C86686A` (`WRITE_TYPE_NO_RESPONSE`,
+     * no `\r\n`): `"BTreqMUTE:0"` (`42 54 72 65 71 4D 55 54 45 3A 30`).
+     */
+    fun buildR8wUnmuteCommand(): ByteArray =
+        R8W_CMD_UNMUTE.toByteArray(StandardCharsets.UTF_8)
+
+    /**
+     * Builds the verified Uniden R8w UTF-8 Mute Memory command frame for `2C86686A`
+     * (`WRITE_TYPE_NO_RESPONSE`, no `\r\n`): `"BTreqMMEM:1,<freqMHz>"` (e.g., `24.1150` -> `"BTreqMMEM:1,24115"`).
+     */
+    fun buildR8wAddMuteMemoryCommand(frequencyGhz: Double): ByteArray? {
+        if (!frequencyGhz.isFinite() || frequencyGhz <= 0.0) return null
+        val freqMhz = (frequencyGhz * 1_000.0).roundToInt()
+        if (freqMhz <= 0) return null
+        return "$R8W_CMD_MMEM_PREFIX$freqMhz".toByteArray(StandardCharsets.UTF_8)
+    }
+
+    /**
      * Builds protocol-matched MUTE command payloads for the connected GATT profile.
-     * - Native Uniden R8w / R4w (`6EB675AB`): sends ASCII `MUTE\r\n` plus the checksummed
-     *   binary `0xAA 0x55 0x10` frame for firmware compatibility.
+     * - Native Uniden R8w / R4w (`6EB675AB` / `2C86686A`): sends the verified UTF-8 `"BTreqMUTE:1"` frame (no `\r\n`).
      * - Nordic UART / Vendor UART bridges: sends binary frame + ASCII `MUTE\r\n`.
      * - Uniden B6xx: sends the standard binary `0xAA 0x55 0x10` frame.
      */
@@ -348,8 +380,7 @@ object UnidenPacketParser {
         val asciiMute = "MUTE\r\n".toByteArray(StandardCharsets.US_ASCII)
         val binaryMute = buildMuteCommand()
         return when {
-            isR8wNativeProfile(profileLabel) ->
-                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiMute, binaryMute) else emptyList()
+            isR8wNativeProfile(profileLabel) -> listOf(buildR8wMuteCommand())
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryMute, asciiMute)
             else -> listOf(binaryMute)
         }
@@ -357,21 +388,32 @@ object UnidenPacketParser {
 
     /**
      * Builds protocol-matched UNMUTE command payloads for the connected GATT profile.
+     * - Native Uniden R8w / R4w (`6EB675AB` / `2C86686A`): sends the verified UTF-8 `"BTreqMUTE:0"` frame (no `\r\n`).
      */
     fun buildUnmuteCommandsForProfile(profileLabel: String): List<ByteArray> {
         val lower = profileLabel.lowercase(Locale.US)
         val asciiUnmute = "UNMUTE\r\n".toByteArray(StandardCharsets.US_ASCII)
         val binaryUnmute = buildUnmuteCommand()
         return when {
-            isR8wNativeProfile(profileLabel) ->
-                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiUnmute, binaryUnmute) else emptyList()
+            isR8wNativeProfile(profileLabel) -> listOf(buildR8wUnmuteCommand())
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryUnmute, asciiUnmute)
             else -> listOf(binaryUnmute)
         }
     }
 
     /**
-     * Builds the command frame to drop a User Mark on the Uniden R8/R8w.
+     * Builds protocol-matched Mute Memory (`BTreqMMEM:1,<freqMHz>`) payloads for native R8w profiles.
+     */
+    fun buildAddMuteMemoryCommandsForProfile(
+        profileLabel: String,
+        frequencyGhz: Double
+    ): List<ByteArray> {
+        if (!isR8wNativeProfile(profileLabel)) return emptyList()
+        return buildR8wAddMuteMemoryCommand(frequencyGhz)?.let { listOf(it) } ?: emptyList()
+    }
+
+    /**
+     * Builds the command frame to drop a User Mark on the Uniden R8/R8w (legacy B6xx binary).
      */
     fun buildUserMarkCommand(): ByteArray {
         val payload = byteArrayOf(FRAME_HEADER_0, FRAME_HEADER_1, CMD_USER_MARK, 0x01, 0x00)
@@ -381,14 +423,14 @@ object UnidenPacketParser {
 
     /**
      * Builds protocol-matched USER MARK command payloads for the connected GATT profile.
+     * Suppressed on native R8w (`2C86686A`) until verified via HCI snoop to prevent `RDrespNAK`.
      */
     fun buildUserMarkCommandsForProfile(profileLabel: String): List<ByteArray> {
         val lower = profileLabel.lowercase(Locale.US)
         val asciiMark = "MARK\r\n".toByteArray(StandardCharsets.US_ASCII)
         val binaryMark = buildUserMarkCommand()
         return when {
-            isR8wNativeProfile(profileLabel) ->
-                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiMark, binaryMark) else emptyList()
+            isR8wNativeProfile(profileLabel) -> emptyList()
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryMark, asciiMark)
             else -> listOf(binaryMark)
         }
@@ -400,13 +442,17 @@ object UnidenPacketParser {
         return payload + checksum
     }
 
+    /**
+     * Builds protocol-matched sensitivity mode payloads for the connected GATT profile.
+     * Legacy `CITY\r\n`/`HWY\r\n`/`AA 55 12` writes are suppressed on native R8w (`2C86686A`)
+     * until verified via HCI snoop so invalid frames stop triggering `RDrespNAK`.
+     */
     fun buildModeCommandsForProfile(profileLabel: String, mode: UnidenSensitivityMode): List<ByteArray> {
         val lower = profileLabel.lowercase(Locale.US)
         val asciiCmd = mode.asciiCommand.toByteArray(StandardCharsets.US_ASCII)
         val binaryCmd = buildModeCommand(mode)
         return when {
-            isR8wNativeProfile(profileLabel) ->
-                if (UNIDEN_R8W_EXPERIMENTAL_TX_ENABLED) listOf(asciiCmd, binaryCmd) else emptyList()
+            isR8wNativeProfile(profileLabel) -> emptyList()
             lower.contains("uart") || lower.contains("nus") -> listOf(binaryCmd, asciiCmd)
             else -> listOf(binaryCmd)
         }
@@ -520,7 +566,7 @@ object UnidenPacketParser {
             if (expectedCs != xorCs && expectedCs != sumCs) return false
         }
 
-        if (isR8wAlertClearFrame(raw)) {
+        if (isR8wAlertClearFrame(raw) || isR8wCommandResponseFrame(raw)) {
             return true
         }
 
@@ -677,8 +723,29 @@ object UnidenPacketParser {
         val rawStrength: Int? = null,
         val frequencyMhz: Int? = null,
         val isMuted: Boolean = false,
+        val hardwareMuteReason: RadarMuteReason? = null,
+        val isDecayingZeroBar: Boolean = false,
         val heartbeatSummary: String? = null
     )
+
+    /**
+     * Decodes Uniden R8w `6EB675AB` `field[7]` hardware mute/status codes (`1..6`):
+     * - `1` -> unmuted (active)
+     * - `2` -> Manual / Detector Mute (`DETECTOR_MUTED`)
+     * - `3` -> Saved Mute Memory (`LOCKOUT`)
+     * - `4` -> Learned Auto-Mute Memory (`AUTO_MUTE`)
+     * - `5` -> Blocked Mute (`LOCKOUT`)
+     * - `6` -> Quiet Ride (`LOW_SPEED`)
+     */
+    fun decodeR8wField7MuteState(field7Code: Int?): Pair<Boolean, RadarMuteReason?> = when (field7Code) {
+        1 -> false to null
+        2 -> true to RadarMuteReason.DETECTOR_MUTED
+        3 -> true to RadarMuteReason.LOCKOUT
+        4 -> true to RadarMuteReason.AUTO_MUTE
+        5 -> true to RadarMuteReason.LOCKOUT
+        6 -> true to RadarMuteReason.LOW_SPEED
+        else -> false to null
+    }
 
     internal fun parseAsciiCsvAlertPacket(raw: ByteArray): ParsedR8Packet {
         val rawText = String(raw, StandardCharsets.US_ASCII)
@@ -705,6 +772,7 @@ object UnidenPacketParser {
         val seenIds = HashSet<String>(4)
         var primaryFreqMhz: Int? = null
         var anyMuted = false
+        var sawDecayingZeroBar = false
         var firstHeartbeatSummary: String? = null
 
         for ((slotIdx, slotText) in rawSlots.withIndex()) {
@@ -715,6 +783,13 @@ object UnidenPacketParser {
                 slotIndex = slotIdx,
                 seenIds = seenIds
             )
+            if (slotResult.isDecayingZeroBar) {
+                sawDecayingZeroBar = true
+                if (firstHeartbeatSummary == null && !slotResult.heartbeatSummary.isNullOrBlank()) {
+                    firstHeartbeatSummary = slotResult.heartbeatSummary
+                }
+                continue
+            }
             if (slotResult.isMuted) anyMuted = true
             if (slotResult.alert != null) {
                 if (parsedAlerts.isEmpty()) {
@@ -730,7 +805,9 @@ object UnidenPacketParser {
         if (parsedAlerts.isEmpty()) {
             return ParsedR8Packet.Heartbeat(
                 isMuted = anyMuted,
-                rawSummary = firstHeartbeatSummary ?: unstarred
+                rawSummary = firstHeartbeatSummary ?: unstarred,
+                isAlertClear = false,
+                isDecayingZeroBar = sawDecayingZeroBar
             )
         }
 
@@ -740,7 +817,8 @@ object UnidenPacketParser {
             rawStrength = parsedRawStrengths.firstOrNull(),
             frequencyMhz = primaryFreqMhz ?: primaryAlert.frequencyMhz,
             allAlerts = parsedAlerts,
-            allRawStrengths = parsedRawStrengths
+            allRawStrengths = parsedRawStrengths,
+            hardwareMuteReason = primaryAlert.hardwareMuteReason
         )
     }
 
@@ -832,6 +910,15 @@ object UnidenPacketParser {
             // Field 6 [5]: frequency GHz (e.g. 24.1840 or 34.7190)
             // Field 7 [6]: optional arrow/direction (F/S/R or numeric code)
             val field4Bars = tokens.getOrNull(3)?.toIntOrNull()
+            if (parsedBand != RadarBand.LASER && field4Bars == 0) {
+                // Ignore 0-bar decaying bogey entries (e.g., `1,00,K,0,42,24.1980,R,1`) so fading
+                // slots never trigger new chimes, encounters, or mute resets right before clearing.
+                return ParsedAsciiSlotResult(
+                    isMuted = false,
+                    isDecayingZeroBar = true,
+                    heartbeatSummary = "Decaying 0-bar slot ignored ($slotText)"
+                )
+            }
             if (parsedBand != RadarBand.LASER && (field4Bars == null || field4Bars !in 1..8)) {
                 return ParsedAsciiSlotResult(
                     isMuted = hasMuteFlag,
@@ -860,6 +947,13 @@ object UnidenPacketParser {
             if (direction == null && numericAfterBand.size >= 2) {
                 val firstVal = numericAfterBand[0].second
                 val secondVal = numericAfterBand[1].second
+                if (firstVal == 0 && parsedBand != RadarBand.LASER) {
+                    return ParsedAsciiSlotResult(
+                        isMuted = false,
+                        isDecayingZeroBar = true,
+                        heartbeatSummary = "Decaying 0-bar slot ignored ($slotText)"
+                    )
+                }
                 if (firstVal in 1..8) {
                     rawStrength = secondVal
                     bars = if (parsedBand == RadarBand.LASER) 8 else firstVal.coerceIn(1, 8)
@@ -879,6 +973,23 @@ object UnidenPacketParser {
             }
         }
 
+        val field8StateCode = if (isStandardR8wLayout) tokens.getOrNull(7)?.toIntOrNull() else null
+        // R8w 6EB675AB field[7] live hardware mute/status state (codes 1..6):
+        // `1` -> unmuted (active),
+        // `2` -> Manual/Detector Mute (`DETECTOR_MUTED`),
+        // `3` -> Saved Mute Memory (`LOCKOUT`),
+        // `4` -> Learned Auto-Mute Memory (`AUTO_MUTE`),
+        // `5` -> Blocked Mute (`LOCKOUT`),
+        // `6` -> Quiet Ride (`LOW_SPEED`).
+        val (resolvedMuted, resolvedHardwareMuteReason) = when (field8StateCode) {
+            in 1..6 -> decodeR8wField7MuteState(field8StateCode)
+            else -> if (hasMuteFlag) {
+                true to RadarMuteReason.DETECTOR_MUTED
+            } else {
+                false to null
+            }
+        }
+
         val resolvedDirection = direction ?: RadarDirection.FRONT
         val freqMhz = sanitizeFrequencyMhzForBand(parsedBand, Bogey.normalizeGhzToMhz(freqGhz))
         val validFreqGhz = freqMhz?.let { it / 1_000.0 }
@@ -893,12 +1004,14 @@ object UnidenPacketParser {
                 signalBars = bars,
                 maxBars = 8,
                 direction = resolvedDirection,
-                isMuted = hasMuteFlag,
-                frequencyMhz = freqMhz
+                isMuted = resolvedMuted,
+                frequencyMhz = freqMhz,
+                hardwareMuteReason = resolvedHardwareMuteReason
             ),
             rawStrength = rawStrength,
             frequencyMhz = freqMhz,
-            isMuted = hasMuteFlag
+            isMuted = resolvedMuted,
+            hardwareMuteReason = resolvedHardwareMuteReason
         )
     }
 
@@ -1024,39 +1137,86 @@ object UnidenPacketParser {
             val rawStrength: Int? = null,
             val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(alert.frequencyGhz),
             val allAlerts: List<UnidenAlert> = listOf(alert),
-            val allRawStrengths: List<Int?> = listOf(rawStrength)
+            val allRawStrengths: List<Int?> = listOf(rawStrength),
+            val hardwareMuteReason: RadarMuteReason? = alert.hardwareMuteReason
         ) : ParsedR8Packet
 
         data class Heartbeat(
             val isMuted: Boolean,
             val rawSummary: String? = null,
-            val isAlertClear: Boolean = false
+            val isAlertClear: Boolean = false,
+            val isDecayingZeroBar: Boolean = false
         ) : ParsedR8Packet
     }
 
     /**
-     * Structured command response decoded from R8w notify characteristic `5987B4EF`
-     * (e.g., `RDrespACK` / `RDrespNAK`).
+     * Structured command response or confirmation report decoded from R8w notify characteristic
+     * `5987B4EF` (`RDrespACK`, `RDrespNAK`, `RDrptMUTE:1=1`, `RDrptMUTE:0=1`, `RDrptMMEM:1=0,24115`).
      */
     data class R8wCommandResponse(
         val rawText: String,
         val isAck: Boolean,
         val isNak: Boolean,
-        val statusLabel: String
+        val statusLabel: String,
+        val isMuteReport: Boolean = false,
+        val isMmemReport: Boolean = false,
+        val reportedMuted: Boolean? = null,
+        val reportedMmemFreqMhz: Int? = null,
+        val isRecognized: Boolean = isAck || isNak || isMuteReport || isMmemReport
     )
 
-    fun parseCommandResponse(raw: ByteArray): R8wCommandResponse {
-        val cleaned = String(raw, StandardCharsets.US_ASCII)
+    fun isR8wCommandResponseFrame(raw: ByteArray): Boolean {
+        if (raw.isEmpty()) return false
+        val cleaned = String(raw, StandardCharsets.UTF_8)
             .replace("\u0000", "")
             .replace("\r", "")
             .replace("\n", "")
             .trim()
         val upper = cleaned.uppercase(Locale.US)
-        val isNak = upper.contains("NAK") || upper.contains("ERR")
-        val isAck = !isNak && (upper.contains("ACK") || upper == "OK")
+        return upper.startsWith("RDRESPACK") ||
+            upper.startsWith("RDRESPNAK") ||
+            upper.startsWith("RDRPTMUTE:") ||
+            upper.startsWith("RDRPTMMEM:")
+    }
+
+    fun parseCommandResponse(raw: ByteArray): R8wCommandResponse {
+        val cleaned = String(raw, StandardCharsets.UTF_8)
+            .replace("\u0000", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+        val upper = cleaned.uppercase(Locale.US)
+        val isMuteReport = upper.startsWith("RDRPTMUTE:")
+        val isMmemReport = upper.startsWith("RDRPTMMEM:")
+        val isNak = !isMuteReport && !isMmemReport && (upper.startsWith("RDRESPNAK") || upper.contains("NAK") || upper.contains("ERR"))
+        val isAck = !isNak && !isMuteReport && !isMmemReport && (upper.startsWith("RDRESPACK") || upper.contains("ACK") || upper == "OK")
+        val reportedMuted: Boolean? = if (isMuteReport) {
+            val payload = cleaned.substringAfter(':', "").trim()
+            val targetState = payload.substringBefore('=').trim()
+            when (targetState) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            }
+        } else {
+            null
+        }
+        val reportedMmemFreqMhz: Int? = if (isMmemReport) {
+            val payload = cleaned.substringAfter(':', "").trim()
+            payload.substringAfter(',', "").trim().toIntOrNull()
+        } else {
+            null
+        }
+        val isRecognized = isAck || isNak || isMuteReport || isMmemReport
         val statusLabel = when {
             isAck -> "ACK"
             isNak -> "NAK"
+            isMuteReport -> when (reportedMuted) {
+                true -> "RPT_MUTE_ON"
+                false -> "RPT_MUTE_OFF"
+                null -> "RPT_MUTE"
+            }
+            isMmemReport -> if (reportedMmemFreqMhz != null) "RPT_MMEM($reportedMmemFreqMhz)" else "RPT_MMEM"
             cleaned.isNotEmpty() -> cleaned
             else -> "EMPTY"
         }
@@ -1064,13 +1224,20 @@ object UnidenPacketParser {
             rawText = cleaned.ifBlank { BlePacketLogger.formatHex(raw) },
             isAck = isAck,
             isNak = isNak,
-            statusLabel = statusLabel
+            statusLabel = statusLabel,
+            isMuteReport = isMuteReport,
+            isMmemReport = isMmemReport,
+            reportedMuted = reportedMuted,
+            reportedMmemFreqMhz = reportedMmemFreqMhz,
+            isRecognized = isRecognized
         )
     }
 
     /**
      * Defensive telemetry heartbeat decoded from R8w characteristic `6C290D2E`
      * (e.g., `12.7&0&SE,67,124,C&0&4&N&D` or `12.7&0&0,0,0,D&0&1&N&D`).
+     * The 4th comma field of the nav block (`C` / `D`) reports R8w internal GPS lock status
+     * (`C` = GPS locked, `D` = GPS lost).
      */
     data class R8wTelemetryHeartbeat(
         val batteryVolts: Double? = null,
@@ -1082,22 +1249,163 @@ object UnidenPacketParser {
         val modeCode: String? = null,
         val modeLabel: String? = null,
         val sensitivityMode: UnidenSensitivityMode? = null,
+        val isGpsLocked: Boolean? = null,
+        val gpsLockCode: String? = null,
         val rawText: String = ""
     ) {
         val summary: String
             get() = buildList {
                 batteryVolts?.let { add(String.format(Locale.US, "%.1fV", it)) }
                 if (isMuted) add("MUTED")
+                when (isGpsLocked) {
+                    true -> add("GPS:LOCK")
+                    false -> add("GPS:LOST")
+                    null -> modeLabel?.let { add(it) }
+                }
                 compass?.let { add(it) }
                 speedMph?.let { add("${it.toInt()}mph") }
                 altitudeFeet?.let { add("${it.toInt()}ft") }
-                modeLabel?.let { add(it) }
             }.joinToString(" • ").ifBlank { rawText.ifBlank { "Heartbeat" } }
     }
 
     /**
+     * Stateful `6C290D2E` GPS cold-lock spike filter.
+     * Tracks `D -> C` GPS re-lock transitions and clamps implausible single-frame speed
+     * (`> 120 mph` jump in `<= 2s`) or altitude (`< -300 ft` or `> 500 ft` single-second jump)
+     * spikes during the first [COLD_LOCK_CLAMP_WINDOW_MS] (`2_000L` ms) after re-lock.
+     */
+    class R8wGpsColdLockFilter {
+        companion object {
+            const val COLD_LOCK_CLAMP_WINDOW_MS: Long = 2_000L
+            const val MAX_COLD_LOCK_SPEED_JUMP_MPH: Double = 120.0
+            const val MIN_COLD_LOCK_ALTITUDE_FEET: Double = -300.0
+            const val MAX_COLD_LOCK_ALTITUDE_JUMP_FEET_PER_SEC: Double = 500.0
+        }
+
+        data class FilterResult(
+            val heartbeat: R8wTelemetryHeartbeat,
+            val speedClamped: Boolean = false,
+            val altitudeClamped: Boolean = false,
+            val relockTransitionDetected: Boolean = false
+        )
+
+        private var lastGpsLocked: Boolean? = null
+        private var coldLockWindowUntilMs: Long = 0L
+        private var lastAcceptedSpeedMph: Double? = null
+        private var lastAcceptedSpeedAtMs: Long = 0L
+        private var lastAcceptedAltitudeFeet: Double? = null
+        private var lastAcceptedAltitudeAtMs: Long = 0L
+
+        @Synchronized
+        fun reset() {
+            lastGpsLocked = null
+            coldLockWindowUntilMs = 0L
+            lastAcceptedSpeedMph = null
+            lastAcceptedSpeedAtMs = 0L
+            lastAcceptedAltitudeFeet = null
+            lastAcceptedAltitudeAtMs = 0L
+        }
+
+        @Synchronized
+        fun filter(
+            heartbeat: R8wTelemetryHeartbeat,
+            nowMs: Long = System.currentTimeMillis()
+        ): FilterResult {
+            val prevLocked = lastGpsLocked
+            val currLocked = heartbeat.isGpsLocked
+            val relockDetected = prevLocked == false && currLocked == true
+            if (relockDetected) {
+                coldLockWindowUntilMs = nowMs + COLD_LOCK_CLAMP_WINDOW_MS
+            }
+            if (currLocked != null) {
+                lastGpsLocked = currLocked
+            }
+
+            // While R8w internal GPS reports `D` (lost), do not emit detector speed/altitude spikes
+            if (currLocked == false) {
+                return FilterResult(
+                    heartbeat = heartbeat.copy(
+                        speedMph = null,
+                        altitudeFeet = null,
+                        altitudeMeters = null
+                    )
+                )
+            }
+
+            val inColdLockWindow = coldLockWindowUntilMs > 0L && nowMs <= coldLockWindowUntilMs
+            var outSpeed = heartbeat.speedMph
+            var speedClamped = false
+            if (outSpeed != null) {
+                if (inColdLockWindow) {
+                    val baselineSpeed = if (
+                        lastAcceptedSpeedMph != null &&
+                        (nowMs - lastAcceptedSpeedAtMs) in 0L..COLD_LOCK_CLAMP_WINDOW_MS
+                    ) {
+                        lastAcceptedSpeedMph!!
+                    } else {
+                        0.0
+                    }
+                    if (abs(outSpeed - baselineSpeed) > MAX_COLD_LOCK_SPEED_JUMP_MPH) {
+                        outSpeed = null
+                        speedClamped = true
+                    }
+                }
+                if (outSpeed != null) {
+                    lastAcceptedSpeedMph = outSpeed
+                    lastAcceptedSpeedAtMs = nowMs
+                }
+            }
+
+            var outAltFeet = heartbeat.altitudeFeet
+            var outAltMeters = heartbeat.altitudeMeters
+            var altitudeClamped = false
+            if (outAltFeet != null) {
+                if (inColdLockWindow) {
+                    val belowFloor = outAltFeet < MIN_COLD_LOCK_ALTITUDE_FEET
+                    val prevAlt = lastAcceptedAltitudeFeet
+                    val singleSecondSpike = if (prevAlt != null && lastAcceptedAltitudeAtMs > 0L) {
+                        val dtMs = (nowMs - lastAcceptedAltitudeAtMs).coerceAtLeast(1L)
+                        val deltaFt = abs(outAltFeet - prevAlt)
+                        (dtMs <= 1_500L && deltaFt > MAX_COLD_LOCK_ALTITUDE_JUMP_FEET_PER_SEC) ||
+                            (dtMs <= COLD_LOCK_CLAMP_WINDOW_MS &&
+                                (deltaFt * 1_000.0 / dtMs.toDouble()) > MAX_COLD_LOCK_ALTITUDE_JUMP_FEET_PER_SEC)
+                    } else {
+                        false
+                    }
+                    if (belowFloor || singleSecondSpike) {
+                        outAltFeet = null
+                        outAltMeters = null
+                        altitudeClamped = true
+                    }
+                }
+                if (outAltFeet != null) {
+                    lastAcceptedAltitudeFeet = outAltFeet
+                    lastAcceptedAltitudeAtMs = nowMs
+                }
+            }
+
+            val adjusted = if (speedClamped || altitudeClamped) {
+                heartbeat.copy(
+                    speedMph = outSpeed,
+                    altitudeFeet = outAltFeet,
+                    altitudeMeters = outAltMeters
+                )
+            } else {
+                heartbeat
+            }
+            return FilterResult(
+                heartbeat = adjusted,
+                speedClamped = speedClamped,
+                altitudeClamped = altitudeClamped,
+                relockTransitionDetected = relockDetected
+            )
+        }
+    }
+
+    /**
      * Defensively parses R8w `6C290D2E` `&`-delimited ASCII telemetry heartbeats without crashing
-     * on variable field lengths.
+     * on variable field lengths. Parses the 4th comma field of the nav block (`C` = GPS locked,
+     * `D` = GPS lost) strictly as GPS lock status rather than sensitivity mode.
      */
     fun parseR8wTelemetryHeartbeat(raw: ByteArray): R8wTelemetryHeartbeat? {
         if (raw.isEmpty()) return null
@@ -1121,6 +1429,8 @@ object UnidenPacketParser {
         var modeCode: String? = null
         var modeLabel: String? = null
         var sensitivityMode: UnidenSensitivityMode? = null
+        var isGpsLocked: Boolean? = null
+        var gpsLockCode: String? = null
 
         val navBlock = parts.getOrNull(2).orEmpty()
         if (navBlock.isNotEmpty()) {
@@ -1129,26 +1439,21 @@ object UnidenPacketParser {
             if (rawCompass in setOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")) {
                 compass = rawCompass
             }
-            val rawSpeed = sub.getOrNull(1)?.toDoubleOrNull()
-            if (rawSpeed != null && rawSpeed.isFinite() && rawSpeed in 0.0..240.0) {
-                if (compass != null || rawSpeed > 0.0) {
-                    speedMph = rawSpeed
-                }
-            }
-            val rawAlt = sub.getOrNull(2)?.toDoubleOrNull()
-            if (rawAlt != null && rawAlt.isFinite() && rawAlt in -1_500.0..30_000.0) {
-                if (compass != null || rawAlt != 0.0) {
-                    altitudeFeet = rawAlt
-                    altitudeMeters = rawAlt * FEET_TO_METERS
-                }
-            }
-            val rawMode = sub.getOrNull(3)?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
-            if (rawMode != null) {
-                modeCode = rawMode
-                when (rawMode) {
+            val rawGpsOrMode = sub.getOrNull(3)?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            if (rawGpsOrMode != null) {
+                modeCode = rawGpsOrMode
+                when (rawGpsOrMode) {
                     "C" -> {
-                        modeLabel = "City"
-                        sensitivityMode = UnidenSensitivityMode.CITY
+                        isGpsLocked = true
+                        gpsLockCode = "C"
+                        modeLabel = "GPS Lock"
+                        sensitivityMode = null
+                    }
+                    "D" -> {
+                        isGpsLocked = false
+                        gpsLockCode = "D"
+                        modeLabel = "GPS Lost"
+                        sensitivityMode = null
                     }
                     "H" -> {
                         modeLabel = "Highway"
@@ -1158,13 +1463,24 @@ object UnidenPacketParser {
                         modeLabel = "Auto"
                         sensitivityMode = UnidenSensitivityMode.AUTO
                     }
-                    "D" -> {
-                        modeLabel = "Dark/Standby"
+                    else -> {
+                        modeLabel = rawGpsOrMode
                         sensitivityMode = null
                     }
-                    else -> {
-                        modeLabel = rawMode
-                        sensitivityMode = null
+                }
+            }
+            if (isGpsLocked != false) {
+                val rawSpeed = sub.getOrNull(1)?.toDoubleOrNull()
+                if (rawSpeed != null && rawSpeed.isFinite() && rawSpeed in 0.0..240.0) {
+                    if (compass != null || rawSpeed > 0.0 || isGpsLocked == true) {
+                        speedMph = rawSpeed
+                    }
+                }
+                val rawAlt = sub.getOrNull(2)?.toDoubleOrNull()
+                if (rawAlt != null && rawAlt.isFinite() && rawAlt in -1_500.0..30_000.0) {
+                    if (compass != null || rawAlt != 0.0 || isGpsLocked == true) {
+                        altitudeFeet = rawAlt
+                        altitudeMeters = rawAlt * FEET_TO_METERS
                     }
                 }
             }
@@ -1183,8 +1499,108 @@ object UnidenPacketParser {
             modeCode = modeCode,
             modeLabel = modeLabel,
             sensitivityMode = sensitivityMode,
+            isGpsLocked = isGpsLocked,
+            gpsLockCode = gpsLockCode,
             rawText = text
         )
+    }
+
+    /**
+     * Decodes Uniden R8w `15005991` binary TLV GPS POI notifications (`00 00` or `<= 2B` -> empty list):
+     * - `type == 0x01 && len == 0x0B` (13B): float32 BE lat, float32 BE lon, uint16 BE headingDeg (`0..359`), uint8 speedLimit (`0 -> null`) -> [DetectorGpsPoiType.SPEED_CAMERA]
+     * - `type == 0x02 && len == 0x0A` (12B): float32 BE lat, float32 BE lon, uint16 BE headingDeg (`0..359`) -> [DetectorGpsPoiType.RED_LIGHT_CAMERA]
+     * - `type == 0x03 && len == 0x08` (10B): float32 BE lat, float32 BE lon, `headingDeg = null` -> [DetectorGpsPoiType.USER_MARK] (plot-only)
+     *
+     * Drops any record with non-finite, zero, or out-of-range coordinates (`lat !in -90.0..90.0 || lon !in -180.0..180.0`).
+     */
+    fun parseDetectorGpsPois(bytes: ByteArray): List<DetectorGpsPoi> {
+        if (bytes.size <= 2) return emptyList()
+        if (bytes[0] == 0x00.toByte() && bytes[1] == 0x00.toByte()) return emptyList()
+
+        val result = ArrayList<DetectorGpsPoi>()
+        var pos = 0
+        while (pos + 2 <= bytes.size) {
+            val type = bytes[pos].toInt() and 0xFF
+            val len = bytes[pos + 1].toInt() and 0xFF
+            if (type == 0x00 && len == 0x00) break
+            if (len <= 0 || pos + 2 + len > bytes.size) break
+
+            when {
+                type == 0x01 && len == 0x0B -> {
+                    val lat = readFloat32Be(bytes, pos + 2).toDouble()
+                    val lon = readFloat32Be(bytes, pos + 6).toDouble()
+                    if (isValidDetectorPoiCoordinate(lat, lon)) {
+                        val rawHeading = readUint16Be(bytes, pos + 10)
+                        val headingDeg = rawHeading.takeIf { it in 0..359 }
+                        val rawSpeedLimit = bytes[pos + 12].toInt() and 0xFF
+                        val speedLimit = rawSpeedLimit.takeIf { it > 0 }
+                        result.add(
+                            DetectorGpsPoi(
+                                type = DetectorGpsPoiType.SPEED_CAMERA,
+                                latitude = lat,
+                                longitude = lon,
+                                headingDeg = headingDeg,
+                                speedLimit = speedLimit
+                            )
+                        )
+                    }
+                }
+                type == 0x02 && len == 0x0A -> {
+                    val lat = readFloat32Be(bytes, pos + 2).toDouble()
+                    val lon = readFloat32Be(bytes, pos + 6).toDouble()
+                    if (isValidDetectorPoiCoordinate(lat, lon)) {
+                        val rawHeading = readUint16Be(bytes, pos + 10)
+                        val headingDeg = rawHeading.takeIf { it in 0..359 }
+                        result.add(
+                            DetectorGpsPoi(
+                                type = DetectorGpsPoiType.RED_LIGHT_CAMERA,
+                                latitude = lat,
+                                longitude = lon,
+                                headingDeg = headingDeg,
+                                speedLimit = null
+                            )
+                        )
+                    }
+                }
+                type == 0x03 && len == 0x08 -> {
+                    val lat = readFloat32Be(bytes, pos + 2).toDouble()
+                    val lon = readFloat32Be(bytes, pos + 6).toDouble()
+                    if (isValidDetectorPoiCoordinate(lat, lon)) {
+                        result.add(
+                            DetectorGpsPoi(
+                                type = DetectorGpsPoiType.USER_MARK,
+                                latitude = lat,
+                                longitude = lon,
+                                headingDeg = null,
+                                speedLimit = null
+                            )
+                        )
+                    }
+                }
+            }
+            pos += 2 + len
+        }
+        return result
+    }
+
+    private fun isValidDetectorPoiCoordinate(lat: Double, lon: Double): Boolean {
+        if (!lat.isFinite() || !lon.isFinite()) return false
+        if (lat == 0.0 || lon == 0.0) return false
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return false
+        return true
+    }
+
+    private fun readFloat32Be(bytes: ByteArray, offset: Int): Float {
+        val bits = ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+        return Float.fromBits(bits)
+    }
+
+    private fun readUint16Be(bytes: ByteArray, offset: Int): Int {
+        return ((bytes[offset].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 1].toInt() and 0xFF)
     }
 
     /**

@@ -40,7 +40,8 @@ data class UnidenAlert(
     val isGhostTail: Boolean = false,
     val ghostTailRemainingSec: Int = 0,
     val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
-    val isJunked: Boolean = false
+    val isJunked: Boolean = false,
+    val hardwareMuteReason: RadarMuteReason? = null
 ) {
     fun formattedFrequency(): String {
         return when {
@@ -53,6 +54,25 @@ data class UnidenAlert(
         }
     }
 }
+
+enum class DetectorGpsPoiType {
+    SPEED_CAMERA,
+    RED_LIGHT_CAMERA,
+    USER_MARK
+}
+
+/**
+ * Decoded binary GPS POI record broadcast by the Uniden R8w on BLE characteristic `15005991`.
+ * Note: [DetectorGpsPoiType.USER_MARK] (`0x03`) records are strictly plot-only and must never
+ * be written into `LockoutEngine`.
+ */
+data class DetectorGpsPoi(
+    val type: DetectorGpsPoiType,
+    val latitude: Double,
+    val longitude: Double,
+    val headingDeg: Int?,
+    val speedLimit: Int? = null
+)
 
 sealed interface UnidenConnectionState {
     data object Disconnected : UnidenConnectionState

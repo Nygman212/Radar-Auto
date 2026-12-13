@@ -1,5 +1,7 @@
 package com.example.auto
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -8,6 +10,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import com.example.heatmap.HeatmapOsmdroidOverlay
 import com.example.overlays.ProximityRingStyle
@@ -16,11 +19,16 @@ import com.example.overlays.WzSabreMarkerDrawables
 import com.example.sabre.AheadFilter
 import com.example.service.RouteBreadcrumbRepository
 import com.example.service.TomTomRoadSnapper
+import com.example.service.TrafficCameraRepository
 import com.example.state.AircraftTarget
+import com.example.state.DetectorGpsPoi
+import com.example.state.DetectorGpsPoiType
 import com.example.state.LatLngPoint
 import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RiskTier
+import com.example.state.RoadAlert
 import com.example.state.RoadControlSource
+import com.example.state.SabreAlertType
 import com.example.state.ThreatRouteSegment
 import com.example.state.TrafficCamera
 import com.example.state.TrafficCameraType
@@ -68,12 +76,14 @@ class CarMapOverlayRenderer {
     private val readOnlyRouteOverlays: List<Overlay> = Collections.unmodifiableList(routePolylines)
     private val breadcrumbOverlayScratch = ArrayList<Overlay>(32)
     private val cameraMarkers = mutableListOf<Marker>()
+    private val userMarkMarkers = mutableListOf<Marker>()
     private val aircraftMarkers = mutableListOf<Marker>()
     private val roadControlMarkers = mutableListOf<Marker>()
     private var lastBreadcrumbSig: Int? = null
     private var lastDeadReckoningSig: Int? = null
     private var lastRouteSig: Int? = null
     private var lastCameraSig: Int? = null
+    private var lastUserMarkSig: Int? = null
     private var lastAircraftSig: Int? = null
     private var lastRoadControlSig: Int? = null
 
@@ -122,8 +132,14 @@ class CarMapOverlayRenderer {
     private val visibleCameraAlphasScratch = FloatArray(60)
     private var lastCameraMapRef: WeakReference<MapView>? = null
     private val cameraMarkerPool = HashMap<String, Marker>(64)
+    private val cameraDirectionalBitmapCache = HashMap<String, Bitmap>(64)
     private var lastCameraIconScale: Float = Float.NaN
     private var lastCameraIconDensity: Float = Float.NaN
+
+    private val visibleUserMarksScratch = ArrayList<DetectorGpsPoi>(48)
+    private var lastUserMarkMapRef: WeakReference<MapView>? = null
+    private val userMarkMarkerPool = HashMap<String, Marker>(48)
+    private val userMarkBitmapCache = HashMap<Int, Bitmap>(8)
 
     private var lastAircraftMapRef: WeakReference<MapView>? = null
     private val aircraftMarkerPool = HashMap<String, Marker>(32)
@@ -170,7 +186,7 @@ class CarMapOverlayRenderer {
         val prevLat = liveTailHistoryLats[lastIdx]
         val prevLng = liveTailHistoryLngs[lastIdx]
         val movedMeters = haversineMeters(prevLat, prevLng, lat, lng)
-        if (!movedMeters.isFinite() || movedMeters > CHAIN_CONNECT_MAX_METERS) {
+        if (!movedMeters.isFinite() || movedMeters > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
             liveTailHistoryLats[0] = lat
             liveTailHistoryLngs[0] = lng
             liveTailHistoryHeadings[0] = cleanHeading
@@ -190,14 +206,13 @@ class CarMapOverlayRenderer {
         } else {
             Float.NaN
         }
-        // Anti-crisscross guard: if the vehicle suddenly reverses or jumps across opposing lanes
-        // (> 45° heading delta across a >= 12m gap, or > 90° reversal), reset the live tail buffer
-        // so the live tail never draws a diagonal spiderweb across opposing lanes.
+        // Anti-crisscross guard: only reset on extreme U-turn / opposing-lane teleports (> 135°),
+        // preserving smooth live corner vertices through normal 45°-110° street turns.
         val headingDiscontinuity = (!prevHeading.isNaN() && !effectiveHeading.isNaN() &&
-            ((movedMeters >= 12.0 && kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, effectiveHeading)) > CHAIN_MAX_HEADING_DELTA_DEG) ||
-                kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, effectiveHeading)) > 110f)) ||
-            (!prevHeading.isNaN() && !stepBearing.isNaN() && movedMeters >= 8.0 &&
-                kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, stepBearing)) > CHAIN_MAX_HEADING_DELTA_DEG)
+            movedMeters >= 12.0 &&
+            kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, effectiveHeading)) > LIVE_TAIL_MAX_TURN_DELTA_DEG) ||
+            (!prevHeading.isNaN() && !stepBearing.isNaN() && movedMeters >= 12.0 &&
+                kotlin.math.abs(shortestHeadingDeltaDeg(prevHeading, stepBearing)) > LIVE_TAIL_MAX_TURN_DELTA_DEG)
         if (headingDiscontinuity) {
             liveTailHistoryLats[0] = lat
             liveTailHistoryLngs[0] = lng
@@ -242,7 +257,8 @@ class CarMapOverlayRenderer {
         rawLats: DoubleArray,
         rawLngs: DoubleArray,
         rawCount: Int,
-        passes: Int = CHAIKIN_SMOOTHING_PASSES
+        passes: Int = CHAIKIN_SMOOTHING_PASSES,
+        maxBridgeMeters: Double = CHAIN_CONNECT_MAX_METERS
     ): Int {
         val clampedCount = rawCount.coerceIn(0, MAX_CHAIKIN_SCRATCH_VERTICES)
         if (clampedCount < 3 || passes <= 0) {
@@ -257,7 +273,8 @@ class CarMapOverlayRenderer {
             inLngs = rawLngs,
             inCount = clampedCount,
             outLats = chaikinPass1LatsScratch,
-            outLngs = chaikinPass1LngsScratch
+            outLngs = chaikinPass1LngsScratch,
+            maxBridgeMeters = maxBridgeMeters
         )
         if (passes == 1 || pass1Count < 3) {
             System.arraycopy(chaikinPass1LatsScratch, 0, chaikinPass2LatsScratch, 0, pass1Count)
@@ -269,7 +286,8 @@ class CarMapOverlayRenderer {
             inLngs = chaikinPass1LngsScratch,
             inCount = pass1Count,
             outLats = chaikinPass2LatsScratch,
-            outLngs = chaikinPass2LngsScratch
+            outLngs = chaikinPass2LngsScratch,
+            maxBridgeMeters = maxBridgeMeters
         )
     }
 
@@ -339,10 +357,14 @@ class CarMapOverlayRenderer {
             val minInsertIndex = (map.overlays.indexOfLast {
                 it is TomTomVectorLabelOverlay || it is TilesOverlay || it is HeatmapOsmdroidOverlay
             } + 1).coerceIn(0, map.overlays.size)
-            val beforeGeofencesOrRoutes = map.overlays.indexOfFirst { ov ->
-                ov is Polygon || ov in routePolylines
+            val beforeTailOrGeofencesOrRoutes = map.overlays.indexOfFirst { ov ->
+                ov === liveBreadcrumbTailCasingPolyline ||
+                    ov === liveBreadcrumbTailPolyline ||
+                    ov === deadReckoningPreviewPolyline ||
+                    ov is Polygon ||
+                    ov in routePolylines
             }.takeIf { it >= minInsertIndex }
-            val insertIndex = beforeGeofencesOrRoutes ?: map.overlays.size.coerceAtLeast(minInsertIndex)
+            val insertIndex = beforeTailOrGeofencesOrRoutes ?: map.overlays.size.coerceAtLeast(minInsertIndex)
             val casingColorArgb = breadcrumbCasingColor(isSatelliteOrHybrid)
             val chainGeoLists = ArrayList<ArrayList<GeoPoint>>(chains.size)
             for (cIdx in 0 until chains.size) {
@@ -641,16 +663,16 @@ class CarMapOverlayRenderer {
             val vLat = liveTailHistoryLats[i]
             val vLng = liveTailHistoryLngs[i]
             val distFromPrev = haversineMeters(lastEmittedLat, lastEmittedLng, vLat, vLng)
-            if (!distFromPrev.isFinite() || distFromPrev < 1.5 || distFromPrev > CHAIN_CONNECT_MAX_METERS) {
+            if (!distFromPrev.isFinite() || distFromPrev < 1.5 || distFromPrev > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
                 continue
             }
             val distToAvatar = haversineMeters(vLat, vLng, avatarLat, avatarLng)
-            if (!distToAvatar.isFinite() || distToAvatar < 1.5 || distToAvatar > CHAIN_CONNECT_MAX_METERS) {
+            if (!distToAvatar.isFinite() || distToAvatar < 1.5 || distToAvatar > LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
                 continue
             }
             val legBearing = bearingDegrees(lastEmittedLat, lastEmittedLng, vLat, vLng).toFloat()
             if (!prevBearingDeg.isNaN() &&
-                kotlin.math.abs(shortestHeadingDeltaDeg(prevBearingDeg, legBearing)) > CHAIN_MAX_HEADING_DELTA_DEG
+                kotlin.math.abs(shortestHeadingDeltaDeg(prevBearingDeg, legBearing)) > LIVE_TAIL_MAX_TURN_DELTA_DEG
             ) {
                 continue
             }
@@ -660,15 +682,11 @@ class CarMapOverlayRenderer {
             lastEmittedLng = vLng
         }
 
+        // Continuously append the vehicle avatar's live interpolated coordinate as the dynamic
+        // leading vertex on every render tick whenever within 150.0 m so there is zero gap.
         val finalGap = haversineMeters(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng)
-        if (finalGap.isFinite() && finalGap in 0.5..CHAIN_CONNECT_MAX_METERS) {
-            val finalBearing = bearingDegrees(lastEmittedLat, lastEmittedLng, avatarLat, avatarLng).toFloat()
-            if (prevBearingDeg.isNaN() ||
-                finalGap <= CHAIN_SNAP_DEDUPE_METERS ||
-                kotlin.math.abs(shortestHeadingDeltaDeg(prevBearingDeg, finalBearing)) <= CHAIN_MAX_HEADING_DELTA_DEG
-            ) {
-                appendRawVertex(avatarLat, avatarLng)
-            }
+        if (finalGap.isFinite() && finalGap <= LIVE_TAIL_MAX_AVATAR_GAP_METERS && (finalGap >= 0.05 || rawCount >= 2)) {
+            appendRawVertex(avatarLat, avatarLng)
         }
         if (rawCount < 2) return 0
 
@@ -676,7 +694,8 @@ class CarMapOverlayRenderer {
             rawLats = liveTailRawLatsScratch,
             rawLngs = liveTailRawLngsScratch,
             rawCount = rawCount,
-            passes = CHAIKIN_SMOOTHING_PASSES
+            passes = CHAIKIN_SMOOTHING_PASSES,
+            maxBridgeMeters = LIVE_TAIL_MAX_AVATAR_GAP_METERS
         )
         for (i in 0 until smoothedCount) {
             if (i >= liveTailGeoPool.size) {
@@ -726,7 +745,7 @@ class CarMapOverlayRenderer {
         var bestAnchorLat = 0.0
         var bestAnchorLng = 0.0
         var bestTier = 1
-        var bestDistMeters = CHAIN_CONNECT_MAX_METERS
+        var bestDistMeters = LIVE_TAIL_MAX_AVATAR_GAP_METERS
         var bestRecordedAtMs = Long.MIN_VALUE
 
         for (i in 0 until segments.size) {
@@ -745,29 +764,24 @@ class CarMapOverlayRenderer {
             } else {
                 Float.NaN
             }
-            if (!currentTravelHeadingDeg.isNaN() && !segBearingDeg.isNaN()) {
-                val headingDelta = kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, currentTravelHeadingDeg))
-                if (headingDelta > CHAIN_MAX_HEADING_DELTA_DEG) continue
-            }
 
             // Connect from the segment's forward exit endpoint (seg.end) so the live tail never
             // snaps backward to an opposing lane's entry point.
             val dEnd = haversineMeters(avatarLat, avatarLng, seg.endLat, seg.endLng)
             val dStart = haversineMeters(avatarLat, avatarLng, seg.startLat, seg.startLng)
-            val useEnd = dEnd <= CHAIN_CONNECT_MAX_METERS && (dEnd <= dStart + 6.0 || !segBearingDeg.isNaN())
+            val useEnd = dEnd <= LIVE_TAIL_MAX_AVATAR_GAP_METERS && (dEnd <= dStart + 6.0 || !segBearingDeg.isNaN())
             val candLat = if (useEnd) seg.endLat else seg.startLat
             val candLng = if (useEnd) seg.endLng else seg.startLng
             val candDist = if (useEnd) dEnd else dStart
-            if (candDist > CHAIN_CONNECT_MAX_METERS) continue
+            if (!candDist.isFinite() || candDist > LIVE_TAIL_MAX_AVATAR_GAP_METERS) continue
 
-            if (candDist > CHAIN_SNAP_DEDUPE_METERS && !segBearingDeg.isNaN()) {
+            // Guard only against distant opposite-direction parallel road snaps (> 135° at > 20 m
+            // when no live turn history exists), so normal 45°-115° intersection turns always stay connected.
+            if (liveTailHistoryCount == 0 && candDist > 20.0 && !currentTravelHeadingDeg.isNaN() && !segBearingDeg.isNaN()) {
+                val headingDelta = kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, currentTravelHeadingDeg))
+                if (headingDelta > LIVE_TAIL_MAX_TURN_DELTA_DEG) continue
                 val bridgeBearingDeg = bearingDegrees(candLat, candLng, avatarLat, avatarLng).toFloat()
-                if (kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, bridgeBearingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG) {
-                    continue
-                }
-                if (!currentTravelHeadingDeg.isNaN() &&
-                    kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearingDeg, currentTravelHeadingDeg)) > CHAIN_MAX_HEADING_DELTA_DEG
-                ) {
+                if (kotlin.math.abs(shortestHeadingDeltaDeg(segBearingDeg, bridgeBearingDeg)) > LIVE_TAIL_MAX_TURN_DELTA_DEG) {
                     continue
                 }
             }
@@ -785,7 +799,7 @@ class CarMapOverlayRenderer {
             }
         }
 
-        if (foundBestAnchor && bestDistMeters >= 0.5) {
+        if (foundBestAnchor && (bestDistMeters >= 0.05 || liveTailHistoryCount > 0)) {
             scratchLiveTailAnchorLat = bestAnchorLat
             scratchLiveTailAnchorLng = bestAnchorLng
             scratchLiveTailTier = bestTier
@@ -800,25 +814,14 @@ class CarMapOverlayRenderer {
                 return false
             }
             val sessionDist = haversineMeters(avatarLat, avatarLng, sessionAnchorPoint.lat, sessionAnchorPoint.lng)
-            if (sessionDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
-                val sessionBridgeValid = if (!currentTravelHeadingDeg.isNaN() && sessionDist > CHAIN_SNAP_DEDUPE_METERS) {
-                    val bridgeBearing = bearingDegrees(
-                        sessionAnchorPoint.lat,
-                        sessionAnchorPoint.lng,
-                        avatarLat,
-                        avatarLng
-                    ).toFloat()
-                    kotlin.math.abs(shortestHeadingDeltaDeg(bridgeBearing, currentTravelHeadingDeg)) <= CHAIN_MAX_HEADING_DELTA_DEG
-                } else {
-                    true
-                }
-                if (sessionBridgeValid) {
-                    scratchLiveTailAnchorLat = sessionAnchorPoint.lat
-                    scratchLiveTailAnchorLng = sessionAnchorPoint.lng
-                    scratchLiveTailTier = 1
-                    scratchLiveTailAnchorFromSegment = false
-                    return true
-                }
+            if (sessionDist.isFinite() && sessionDist <= LIVE_TAIL_MAX_AVATAR_GAP_METERS &&
+                (sessionDist >= 0.05 || liveTailHistoryCount > 0)
+            ) {
+                scratchLiveTailAnchorLat = sessionAnchorPoint.lat
+                scratchLiveTailAnchorLng = sessionAnchorPoint.lng
+                scratchLiveTailTier = 1
+                scratchLiveTailAnchorFromSegment = false
+                return true
             }
         }
 
@@ -826,7 +829,7 @@ class CarMapOverlayRenderer {
             val oldestLat = liveTailHistoryLats[0]
             val oldestLng = liveTailHistoryLngs[0]
             val oldestDist = haversineMeters(avatarLat, avatarLng, oldestLat, oldestLng)
-            if (oldestDist in 1.5..CHAIN_CONNECT_MAX_METERS) {
+            if (oldestDist.isFinite() && oldestDist in 0.05..LIVE_TAIL_MAX_AVATAR_GAP_METERS) {
                 scratchLiveTailAnchorLat = oldestLat
                 scratchLiveTailAnchorLng = oldestLng
                 scratchLiveTailTier = 1
@@ -1120,19 +1123,37 @@ class CarMapOverlayRenderer {
         density: Float = map.context?.resources?.displayMetrics?.density?.coerceAtLeast(1f) ?: 1.5f,
         carPoint: LatLngPoint? = null,
         carHeadingDeg: Double? = null,
-        activeRoutePoints: List<LatLngPoint> = emptyList()
+        activeRoutePoints: List<LatLngPoint> = emptyList(),
+        detectorGpsPois: List<DetectorGpsPoi> = emptyList(),
+        sabreAlerts: List<RoadAlert> = emptyList(),
+        mapOrientationDeg: Float = map.mapOrientation
     ): Boolean {
         val normalizedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale)
+        val mergedCameras = if (detectorGpsPois.any {
+                it.type == DetectorGpsPoiType.SPEED_CAMERA || it.type == DetectorGpsPoiType.RED_LIGHT_CAMERA
+            }
+        ) {
+            TrafficCameraRepository.mergeDetectorGpsCameras(
+                baseCameras = cameras,
+                detectorGpsPois = detectorGpsPois,
+                radiusMeters = TrafficCameraRepository.DETECTOR_GPS_DEDUP_RADIUS_METERS
+            )
+        } else {
+            cameras
+        }
         visibleCamerasScratch.clear()
-        var fadeHash = 1
-        for (i in 0 until cameras.size) {
-            val cam = cameras[i]
+        val eligibleCameras = ArrayList<TrafficCamera>(mergedCameras.size)
+        for (i in 0 until mergedCameras.size) {
+            val cam = mergedCameras[i]
             val enabledForType = when (cam.type) {
                 TrafficCameraType.SPEED_CAMERA -> speedCamEnabled
                 TrafficCameraType.RED_LIGHT_CAMERA -> redLightCamEnabled
                 TrafficCameraType.COMBINED -> speedCamEnabled || redLightCamEnabled
             }
             if (!enabledForType) continue
+            if (isDetectorGpsCameraSource(cam.source) && isNearSabreCameraAlert(cam, sabreAlerts)) {
+                continue
+            }
             if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
                     eventLat = cam.lat,
                     eventLng = cam.lng,
@@ -1143,6 +1164,26 @@ class CarMapOverlayRenderer {
             ) {
                 continue
             }
+            eligibleCameras.add(cam)
+        }
+        if (eligibleCameras.size > 60 && carPoint != null) {
+            eligibleCameras.sortWith { a, b ->
+                val aDet = isDetectorGpsCameraSource(a.source)
+                val bDet = isDetectorGpsCameraSource(b.source)
+                if (aDet != bDet) {
+                    if (aDet) -1 else 1
+                } else {
+                    val da = haversineMeters(carPoint.lat, carPoint.lng, a.lat, a.lng)
+                    val db = haversineMeters(carPoint.lat, carPoint.lng, b.lat, b.lng)
+                    da.compareTo(db)
+                }
+            }
+        }
+        val cleanOrientationDeg = if (mapOrientationDeg.isFinite()) mapOrientationDeg else 0f
+        var fadeHash = 1
+        val limit = minOf(eligibleCameras.size, 60)
+        for (i in 0 until limit) {
+            val cam = eligibleCameras[i]
             val idx = visibleCamerasScratch.size
             val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                 eventLat = cam.lat,
@@ -1154,14 +1195,14 @@ class CarMapOverlayRenderer {
             visibleCamerasScratch.add(cam)
             visibleCameraAlphasScratch[idx] = fadeAlpha
             fadeHash = 31 * fadeHash + (fadeAlpha * 20f).roundToInt()
-            if (visibleCamerasScratch.size >= 60) break
         }
+        val orientationBucket = quantizeDirectionBucket(cleanOrientationDeg)
         val nextSig = computeCameraSignature(
             speedCamEnabled = speedCamEnabled,
             redLightCamEnabled = redLightCamEnabled,
             cameras = visibleCamerasScratch,
             hazardIconScale = normalizedScale,
-            fadeSignature = fadeHash
+            fadeSignature = fadeHash * 31 + orientationBucket
         )
         if (lastCameraSig == nextSig) return false
         lastCameraSig = nextSig
@@ -1227,7 +1268,11 @@ class CarMapOverlayRenderer {
                 }
             }
             marker.alpha = fadeAlpha
-            if (existingMarker == null || marker.relatedObject !== cam.type || iconStyleChanged) {
+            val dirBucket = cam.bearingDeg?.takeIf { it.isFinite() }?.let { bearing ->
+                quantizeDirectionBucket((bearing.toFloat() + cleanOrientationDeg))
+            } ?: -1
+            val styleTag = "${cam.type.ordinal}|$dirBucket"
+            if (existingMarker == null || marker.relatedObject != styleTag || iconStyleChanged) {
                 val fill = when (cam.type) {
                     TrafficCameraType.SPEED_CAMERA -> Color.rgb(168, 85, 247) // Vivid Violet
                     TrafficCameraType.RED_LIGHT_CAMERA -> Color.rgb(239, 68, 68) // Crimson Red
@@ -1235,19 +1280,31 @@ class CarMapOverlayRenderer {
                 }
                 val limitPart = cam.speedLimitMph?.let { " • Limit $it mph" }.orEmpty()
                 val roadPart = cam.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                val headingPart = cam.bearingDeg?.takeIf { it.isFinite() }?.let { " • ${it.roundToInt()}°" }.orEmpty()
                 marker.title = cam.type.label
-                marker.snippet = "${cam.source}$limitPart$roadPart"
+                marker.snippet = "${cam.source}$limitPart$headingPart$roadPart"
                 marker.icon = if (ctx != null) {
-                    WzSabreMarkerDrawables.createCameraMarkerDrawable(
+                    val baseDrawable = WzSabreMarkerDrawables.createCameraMarkerDrawable(
                         context = ctx,
                         cameraType = cam.type,
                         sizeDp = sizeDp,
                         hazardIconScale = normalizedScale
                     )
+                    if (dirBucket >= 0) {
+                        createDirectionalCameraDrawable(
+                            context = ctx,
+                            baseDrawable = baseDrawable,
+                            cameraType = cam.type,
+                            sizePx = sizePx,
+                            screenAngleBucketDeg = dirBucket * DIRECTION_TICK_STEP_DEG
+                        )
+                    } else {
+                        baseDrawable
+                    }
                 } else {
                     circleIconFactory(fill, WzSabreMarkerDrawables.OUTER_CONTRAST_HALO_COLOR_ARGB, sizePx)
                 }
-                marker.relatedObject = cam.type
+                marker.relatedObject = styleTag
             }
             if (!canUpdateInPlace) {
                 cameraMarkers.add(marker)
@@ -1266,6 +1323,230 @@ class CarMapOverlayRenderer {
             }
         }
         return true
+    }
+
+    /**
+     * Renders live Uniden R8w `15005991` [DetectorGpsPoiType.USER_MARK] (`0x03`) bookmark pins
+     * as compact, low-clutter viewport-upright markers strictly below active threat markers and
+     * the vehicle avatar (clearly distinct from lockout/mute icons).
+     */
+    fun renderDetectorUserMarks(
+        map: MapView,
+        detectorGpsPois: List<DetectorGpsPoi>,
+        hazardIconScale: Float = VehicleProfile.DEFAULT_HAZARD_ICON_SCALE,
+        density: Float = map.context?.resources?.displayMetrics?.density?.coerceAtLeast(1f) ?: 1.5f,
+        carPoint: LatLngPoint? = null
+    ): Boolean {
+        visibleUserMarksScratch.clear()
+        val allUserMarks = ArrayList<DetectorGpsPoi>(detectorGpsPois.size)
+        for (i in 0 until detectorGpsPois.size) {
+            val poi = detectorGpsPois[i]
+            if (poi.type != DetectorGpsPoiType.USER_MARK) continue
+            if (!poi.latitude.isFinite() || !poi.longitude.isFinite() ||
+                poi.latitude !in -90.0..90.0 || poi.longitude !in -180.0..180.0
+            ) {
+                continue
+            }
+            allUserMarks.add(poi)
+        }
+        if (allUserMarks.size > 48 && carPoint != null) {
+            allUserMarks.sortWith { a, b ->
+                val da = haversineMeters(carPoint.lat, carPoint.lng, a.latitude, a.longitude)
+                val db = haversineMeters(carPoint.lat, carPoint.lng, b.latitude, b.longitude)
+                da.compareTo(db)
+            }
+        }
+        val limit = minOf(allUserMarks.size, 48)
+        for (i in 0 until limit) {
+            visibleUserMarksScratch.add(allUserMarks[i])
+        }
+
+        val clampedScale = VehicleProfile.normalizeHazardIconScale(hazardIconScale).coerceIn(1.0f, 2.5f)
+        val sizeDp = (18f * (0.72f + 0.28f * clampedScale)).coerceIn(18f, 26f)
+        val sizePx = (sizeDp * density.coerceAtLeast(1f)).roundToInt().coerceIn(18, 128)
+        var nextSig = visibleUserMarksScratch.size
+        nextSig = 31 * nextSig + sizePx
+        for (i in 0 until visibleUserMarksScratch.size) {
+            val p = visibleUserMarksScratch[i]
+            nextSig = 31 * nextSig + (p.latitude * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + (p.longitude * 100_000.0).roundToInt()
+        }
+        if (lastUserMarkSig == nextSig) return false
+        lastUserMarkSig = nextSig
+
+        if (lastUserMarkMapRef?.get() !== map) {
+            userMarkMarkerPool.clear()
+            lastUserMarkMapRef = WeakReference(map)
+        }
+        if (userMarkMarkers.isNotEmpty()) {
+            map.overlays.removeAll(userMarkMarkers)
+            userMarkMarkers.clear()
+        }
+        if (visibleUserMarksScratch.isEmpty()) return true
+
+        val ctx = map.context ?: return true
+        val iconBmp = createUserMarkBookmarkBitmap(sizePx)
+        for (i in 0 until visibleUserMarksScratch.size) {
+            val poi = visibleUserMarksScratch[i]
+            val key = "${(poi.latitude * 100_000.0).roundToInt()}_${(poi.longitude * 100_000.0).roundToInt()}"
+            val existing = userMarkMarkerPool[key]
+            val marker = existing ?: Marker(map).also { created ->
+                created.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                created.isFlat = false
+                created.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+                created.subDescription = USER_MARK_MARKER_TAG
+                userMarkMarkerPool[key] = created
+            }
+            marker.isFlat = false
+            marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+            marker.subDescription = USER_MARK_MARKER_TAG
+            val pos = marker.position
+            if (pos == null) {
+                marker.position = GeoPoint(poi.latitude, poi.longitude)
+            } else if (pos.latitude != poi.latitude || pos.longitude != poi.longitude) {
+                pos.setCoords(poi.latitude, poi.longitude)
+            }
+            marker.alpha = 0.92f
+            if (existing == null || (marker.relatedObject as? Int) != sizePx) {
+                marker.title = "User Mark"
+                marker.snippet = "Uniden R8w GPS Mark"
+                marker.icon = BitmapDrawable(ctx.resources, iconBmp)
+                marker.relatedObject = sizePx
+            }
+            userMarkMarkers.add(marker)
+            map.overlays.add(marker)
+        }
+        if (userMarkMarkerPool.size > 96) {
+            userMarkMarkerPool.clear()
+            for (i in 0 until minOf(visibleUserMarksScratch.size, userMarkMarkers.size)) {
+                val p = visibleUserMarksScratch[i]
+                val key = "${(p.latitude * 100_000.0).roundToInt()}_${(p.longitude * 100_000.0).roundToInt()}"
+                userMarkMarkerPool[key] = userMarkMarkers[i]
+            }
+        }
+        return true
+    }
+
+    private fun createDirectionalCameraDrawable(
+        context: android.content.Context,
+        baseDrawable: Drawable,
+        cameraType: TrafficCameraType,
+        sizePx: Int,
+        screenAngleBucketDeg: Float
+    ): Drawable {
+        val safeSize = sizePx.coerceIn(18, 360)
+        val cacheKey = "${cameraType.ordinal}|$safeSize|${screenAngleBucketDeg.roundToInt()}"
+        val cached = cameraDirectionalBitmapCache[cacheKey]
+        if (cached != null && !cached.isRecycled) {
+            return BitmapDrawable(context.resources, cached)
+        }
+        val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        baseDrawable.setBounds(0, 0, safeSize, safeSize)
+        baseDrawable.draw(canvas)
+
+        val s = safeSize.toFloat()
+        val cx = s * 0.5f
+        val cy = s * 0.5f
+        val rad = Math.toRadians((screenAngleBucketDeg - 90f).toDouble())
+        val tipR = s * 0.495f
+        val baseR = s * 0.375f
+        val halfSpreadRad = 0.24
+
+        val tipX = cx + (tipR * cos(rad)).toFloat()
+        val tipY = cy + (tipR * sin(rad)).toFloat()
+        val leftX = cx + (baseR * cos(rad - halfSpreadRad)).toFloat()
+        val leftY = cy + (baseR * sin(rad - halfSpreadRad)).toFloat()
+        val rightX = cx + (baseR * cos(rad + halfSpreadRad)).toFloat()
+        val rightY = cy + (baseR * sin(rad + halfSpreadRad)).toFloat()
+
+        scratchPath.rewind()
+        scratchPath.moveTo(tipX, tipY)
+        scratchPath.lineTo(leftX, leftY)
+        scratchPath.lineTo(rightX, rightY)
+        scratchPath.close()
+
+        scratchPaint.reset()
+        scratchPaint.isAntiAlias = true
+        scratchPaint.style = Paint.Style.STROKE
+        scratchPaint.strokeJoin = Paint.Join.ROUND
+        scratchPaint.strokeWidth = (s * 0.065f).coerceAtLeast(1.8f)
+        scratchPaint.color = Color.argb(245, 2, 6, 23) // #020617 dark contrast casing
+        canvas.drawPath(scratchPath, scratchPaint)
+
+        scratchPaint.style = Paint.Style.FILL
+        scratchPaint.color = Color.argb(252, 248, 250, 252) // crisp white directional tick
+        canvas.drawPath(scratchPath, scratchPaint)
+
+        if (cameraDirectionalBitmapCache.size >= 160) {
+            cameraDirectionalBitmapCache.clear()
+        }
+        cameraDirectionalBitmapCache[cacheKey] = bmp
+        return BitmapDrawable(context.resources, bmp)
+    }
+
+    private fun createUserMarkBookmarkBitmap(sizePx: Int): Bitmap {
+        val safeSize = sizePx.coerceIn(18, 128)
+        userMarkBitmapCache[safeSize]?.takeIf { !it.isRecycled }?.let { return it }
+
+        val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val s = safeSize.toFloat()
+        val cx = s * 0.5f
+        val cy = s * 0.5f
+
+        // Dark #020617 outer contrast halo
+        scratchPaint.reset()
+        scratchPaint.isAntiAlias = true
+        scratchPaint.style = Paint.Style.FILL
+        scratchPaint.color = Color.argb(244, 2, 6, 23)
+        canvas.drawRoundRect(
+            RectF(s * 0.14f, s * 0.08f, s * 0.86f, s * 0.92f),
+            s * 0.22f,
+            s * 0.22f,
+            scratchPaint
+        )
+
+        // Crisp white inner rim
+        scratchPaint.style = Paint.Style.STROKE
+        scratchPaint.strokeWidth = (s * 0.06f).coerceAtLeast(1.4f)
+        scratchPaint.color = Color.argb(242, 248, 250, 252)
+        canvas.drawRoundRect(
+            RectF(s * 0.19f, s * 0.13f, s * 0.81f, s * 0.87f),
+            s * 0.18f,
+            s * 0.18f,
+            scratchPaint
+        )
+
+        // Obsidian inner badge
+        scratchPaint.style = Paint.Style.FILL
+        scratchPaint.color = Color.rgb(15, 23, 42)
+        canvas.drawRoundRect(
+            RectF(s * 0.22f, s * 0.16f, s * 0.78f, s * 0.84f),
+            s * 0.15f,
+            s * 0.15f,
+            scratchPaint
+        )
+
+        // Distinct notched Emerald-Teal (#10B981) bookmark ribbon glyph
+        scratchPath.rewind()
+        scratchPath.moveTo(s * 0.34f, s * 0.27f)
+        scratchPath.lineTo(s * 0.66f, s * 0.27f)
+        scratchPath.lineTo(s * 0.66f, s * 0.74f)
+        scratchPath.lineTo(cx, s * 0.59f)
+        scratchPath.lineTo(s * 0.34f, s * 0.74f)
+        scratchPath.close()
+
+        scratchPaint.color = Color.rgb(16, 185, 129) // #10B981 distinct from lockout/mute/camera/threat
+        canvas.drawPath(scratchPath, scratchPaint)
+
+        scratchPaint.style = Paint.Style.STROKE
+        scratchPaint.strokeWidth = (s * 0.038f).coerceAtLeast(1.0f)
+        scratchPaint.color = Color.argb(220, 209, 250, 229)
+        canvas.drawPath(scratchPath, scratchPaint)
+
+        userMarkBitmapCache[safeSize] = bmp
+        return bmp
     }
 
     fun renderAircraftMarkers(
@@ -1447,12 +1728,17 @@ class CarMapOverlayRenderer {
         routePolylines.clear()
         breadcrumbOverlayScratch.clear()
         cameraMarkers.clear()
+        userMarkMarkers.clear()
         aircraftMarkers.clear()
         roadControlMarkers.clear()
         cameraMarkerPool.clear()
+        cameraDirectionalBitmapCache.clear()
+        userMarkMarkerPool.clear()
+        userMarkBitmapCache.clear()
         aircraftMarkerPool.clear()
         roadControlMarkerPool.clear()
         lastCameraMapRef = null
+        lastUserMarkMapRef = null
         lastAircraftMapRef = null
         lastRoadControlMapRef = null
         lastCameraIconScale = Float.NaN
@@ -1462,6 +1748,7 @@ class CarMapOverlayRenderer {
         cachedDeadReckoningDashEffect = null
         cachedDeadReckoningDashDensity = Float.NaN
         visibleCamerasScratch.clear()
+        visibleUserMarksScratch.clear()
         liveTailHistoryCount = 0
         liveTailPointsScratch.clear()
         lastLiveTailHash = Int.MIN_VALUE
@@ -1473,6 +1760,7 @@ class CarMapOverlayRenderer {
         lastDeadReckoningSig = null
         lastRouteSig = null
         lastCameraSig = null
+        lastUserMarkSig = null
         lastAircraftSig = null
         lastRoadControlSig = null
         scratchPaint.reset()
@@ -1496,9 +1784,11 @@ class CarMapOverlayRenderer {
             RouteBreadcrumbRepository.ACTIVE_ROUTE_MASK_RADIUS_METERS // 20.0 m
         private const val ROUTE_MASK_CELL_DEG = 0.00018 // ~20m quantization cell
         const val CHAIN_CONNECT_MAX_METERS: Double = 40.0
+        const val LIVE_TAIL_MAX_AVATAR_GAP_METERS: Double = 150.0
         private const val CHAIN_SNAP_DEDUPE_METERS: Double = 3.0
         private const val CHAIN_GRID_CELL_DEG = 0.00045 // ~50m latitude bucket for <=40m bridging
         const val CHAIN_MAX_HEADING_DELTA_DEG: Float = 45.0f
+        const val LIVE_TAIL_MAX_TURN_DELTA_DEG: Float = 135.0f
         const val CHAIN_MAX_TIME_GAP_MS: Long = 30_000L
 
         const val MAX_CHAIKIN_SCRATCH_VERTICES: Int = 2048
@@ -1510,6 +1800,9 @@ class CarMapOverlayRenderer {
         const val LIVE_TAIL_TURN_HEADING_DELTA_DEG: Float = 15.0f
         private const val LIVE_TAIL_TRIM_SNAP_METERS: Double = 30.0
         const val ROAD_CONTROL_MARKER_TAG: String = "ROAD_CONTROL_MARKER"
+        const val USER_MARK_MARKER_TAG: String = "USER_MARK_MARKER"
+        private const val DIRECTION_TICK_STEP_DEG: Float = 15f
+        private const val DETECTOR_GPS_LEARNED_SOURCE: String = "DETECTOR_GPS_LEARNED"
 
         /**
          * Canonical vehicle avatar target canvas pixel size shared across Android Auto and Phone Map,
@@ -1540,7 +1833,8 @@ class CarMapOverlayRenderer {
             inLngs: DoubleArray,
             inCount: Int,
             outLats: DoubleArray,
-            outLngs: DoubleArray
+            outLngs: DoubleArray,
+            maxBridgeMeters: Double = CHAIN_CONNECT_MAX_METERS
         ): Int {
             val maxOut = minOf(outLats.size, outLngs.size)
             if (inCount <= 0 || maxOut <= 0) return 0
@@ -1561,7 +1855,7 @@ class CarMapOverlayRenderer {
                 val p1Lat = inLats[i + 1]
                 val p1Lng = inLngs[i + 1]
                 val segDist = haversineMeters(p0Lat, p0Lng, p1Lat, p1Lng)
-                if (!segDist.isFinite() || segDist < 1.5 || segDist > CHAIN_CONNECT_MAX_METERS) {
+                if (!segDist.isFinite() || segDist < 1.5 || segDist > maxBridgeMeters) {
                     if (i < inCount - 2 && writeIdx < maxOut - 1) {
                         outLats[writeIdx] = p1Lat
                         outLngs[writeIdx] = p1Lng
@@ -1598,12 +1892,12 @@ class CarMapOverlayRenderer {
             return writeIdx
         }
 
-        /** Dark outer contrast casing behind 7-day breadcrumbs: subtle on standard tiles, crisp on Satellite/Hybrid. */
-        val BREADCRUMB_STANDARD_CASING_COLOR_ARGB: Int = Color.argb(115, 15, 23, 42)   // #0F172A @ ~45%
-        val BREADCRUMB_SATELLITE_CASING_COLOR_ARGB: Int = Color.argb(192, 15, 23, 42)  // #0F172A @ ~75%
-        const val BREADCRUMB_STANDARD_CASING_EXTRA_DP: Float = 1.5f
+        /** High-contrast dark outer casing (#020617) behind breadcrumb trails for crisp tile separation. */
+        val BREADCRUMB_STANDARD_CASING_COLOR_ARGB: Int = Color.argb(216, 2, 6, 23)   // #020617 @ ~85%
+        val BREADCRUMB_SATELLITE_CASING_COLOR_ARGB: Int = Color.argb(235, 2, 6, 23)  // #020617 @ ~92%
+        const val BREADCRUMB_STANDARD_CASING_EXTRA_DP: Float = 1.8f
         const val BREADCRUMB_SATELLITE_CASING_EXTRA_DP: Float = 2.2f
-        const val BREADCRUMB_SATELLITE_WIDTH_BOOST_DP: Float = 0.7f
+        const val BREADCRUMB_SATELLITE_WIDTH_BOOST_DP: Float = 0.0f
 
         /** Hollow 1dp, ~25% alpha (64/255) dashed neutral slate geofence / proximity ring styling (zero fill). */
         const val GEOFENCE_RING_STROKE_WIDTH_DP: Float = ProximityRingStyle.RING_STROKE_WIDTH_DP // 1f
@@ -1836,9 +2130,9 @@ class CarMapOverlayRenderer {
         val DEAD_RECKONING_PREVIEW_COLOR_ARGB: Int = Color.argb(175, 125, 211, 252)
         const val DEAD_RECKONING_PREVIEW_WIDTH_DP: Float = 2.6f
 
-        /** Heatmap opacity tiers: lowered during active navigation so cyan/magenta blobs never wash out street turns. */
+        /** Heatmap opacity tiers: vivid in Free Drive and clearly visible at street zoom during active navigation. */
         const val HEATMAP_FREE_DRIVE_ALPHA: Int = 245
-        const val HEATMAP_ACTIVE_NAV_ALPHA: Int = 152
+        const val HEATMAP_ACTIVE_NAV_ALPHA: Int = 168
 
         fun applyActiveNavigationHeatmapAlpha(
             rfHeatmapOverlay: HeatmapOsmdroidOverlay?,
@@ -1874,6 +2168,7 @@ class CarMapOverlayRenderer {
             val tier6TrafficPolylines = ArrayList<Overlay>(16)
             val tier7ActiveRoutes = ArrayList<Overlay>(8)
             val tier75RoadControls = ArrayList<Overlay>(32)
+            val tier76UserMarks = ArrayList<Overlay>(48)
             val tier8MarkersAndHazards = ArrayList<Overlay>(64)
             val tier9ZoneBadges = ArrayList<Overlay>(1)
             val tier10Vehicle = ArrayList<Overlay>(1)
@@ -1896,6 +2191,7 @@ class CarMapOverlayRenderer {
                 tier6TrafficPolylines.clear()
                 tier7ActiveRoutes.clear()
                 tier75RoadControls.clear()
+                tier76UserMarks.clear()
                 tier8MarkersAndHazards.clear()
                 tier9ZoneBadges.clear()
                 tier10Vehicle.clear()
@@ -2017,17 +2313,17 @@ class CarMapOverlayRenderer {
             isSatelliteOrHybrid: Boolean = false
         ): Int = if (isSatelliteOrHybrid) {
             when {
-                tripCount >= 4 -> Color.argb(235, 214, 162, 86)  // ~92% warm amber
-                tripCount == 3 -> Color.argb(224, 122, 190, 194) // ~88% seafoam-slate
-                tripCount == 2 -> Color.argb(214, 108, 172, 210) // ~84% slate-teal
-                else -> Color.argb(204, 100, 149, 188)           // ~80% slate-blue (#6495BC)
+                tripCount >= 4 -> Color.argb(242, 245, 158, 11)  // ~95% warm amber (#F59E0B)
+                tripCount == 3 -> Color.argb(232, 250, 204, 21)  // ~91% bright gold (#FACC15)
+                tripCount == 2 -> Color.argb(222, 45, 212, 191)  // ~87% vivid teal (#2DD4BF)
+                else -> Color.argb(209, 34, 211, 238)            // ~82% Electric Cyan/Teal (#22D3EE)
             }
         } else {
             when {
-                tripCount >= 4 -> Color.argb(164, 198, 148, 76)
-                tripCount == 3 -> Color.argb(148, 110, 174, 178)
-                tripCount == 2 -> Color.argb(132, 96, 158, 194)
-                else -> Color.argb(115, 100, 149, 188)
+                tripCount >= 4 -> Color.argb(238, 245, 158, 11)  // ~93% warm amber (#F59E0B)
+                tripCount == 3 -> Color.argb(228, 250, 204, 21)  // ~89% bright gold (#FACC15)
+                tripCount == 2 -> Color.argb(218, 45, 212, 191)  // ~85% vivid teal (#2DD4BF)
+                else -> Color.argb(209, 34, 211, 238)            // ~82% Electric Cyan/Teal (#22D3EE)
             }
         }
 
@@ -2036,10 +2332,10 @@ class CarMapOverlayRenderer {
             isSatelliteOrHybrid: Boolean = false
         ): Float {
             val baseDp = when {
-                tripCount >= 4 -> 4.1f
-                tripCount == 3 -> 3.3f
-                tripCount == 2 -> 2.6f
-                else -> 1.9f
+                tripCount >= 4 -> 4.5f
+                tripCount == 3 -> 4.0f
+                tripCount == 2 -> 3.5f
+                else -> 3.0f
             }
             return if (isSatelliteOrHybrid) baseDp + BREADCRUMB_SATELLITE_WIDTH_BOOST_DP else baseDp
         }
@@ -2721,6 +3017,34 @@ class CarMapOverlayRenderer {
             return hash
         }
 
+        private fun isDetectorGpsCameraSource(source: String): Boolean =
+            source.equals(TrafficCameraRepository.DETECTOR_GPS_SOURCE, ignoreCase = true) ||
+                source.equals(DETECTOR_GPS_LEARNED_SOURCE, ignoreCase = true)
+
+        private fun isNearSabreCameraAlert(
+            cam: TrafficCamera,
+            sabreAlerts: List<RoadAlert>,
+            radiusMeters: Double = TrafficCameraRepository.DETECTOR_GPS_DEDUP_RADIUS_METERS
+        ): Boolean {
+            if (sabreAlerts.isEmpty()) return false
+            for (i in 0 until sabreAlerts.size) {
+                val alert = sabreAlerts[i]
+                if (!alert.lat.isFinite() || !alert.lng.isFinite()) continue
+                val isCameraAlert = alert.type == SabreAlertType.CAMERA ||
+                    alert.rawSubtype.contains("CAMERA", ignoreCase = true) ||
+                    alert.label.contains("Camera", ignoreCase = true)
+                if (!isCameraAlert) continue
+                val d = haversineMeters(cam.lat, cam.lng, alert.lat, alert.lng)
+                if (d.isFinite() && d <= radiusMeters) return true
+            }
+            return false
+        }
+
+        private fun quantizeDirectionBucket(deg: Float): Int {
+            val norm = ((deg % 360f) + 360f) % 360f
+            return ((norm / DIRECTION_TICK_STEP_DEG).roundToInt()) % (360 / DIRECTION_TICK_STEP_DEG.toInt())
+        }
+
         fun computeCameraSignature(
             speedCamEnabled: Boolean,
             redLightCamEnabled: Boolean,
@@ -2736,6 +3060,7 @@ class CarMapOverlayRenderer {
                 val cam = cameras[i]
                 hash = 31 * hash + cam.id.hashCode()
                 hash = 31 * hash + cam.type.ordinal
+                hash = 31 * hash + (cam.bearingDeg?.roundToInt() ?: -1)
             }
             return hash
         }
@@ -2863,6 +3188,7 @@ class CarMapOverlayRenderer {
                 val tier6TrafficPolylines = scratch.tier6TrafficPolylines
                 val tier7ActiveRoutes = scratch.tier7ActiveRoutes
                 val tier75RoadControls = scratch.tier75RoadControls
+                val tier76UserMarks = scratch.tier76UserMarks
                 val tier8MarkersAndHazards = scratch.tier8MarkersAndHazards
                 val tier9ZoneBadges = scratch.tier9ZoneBadges
                 val tier10Vehicle = scratch.tier10Vehicle
@@ -2889,6 +3215,7 @@ class CarMapOverlayRenderer {
                         }
                         ov in breadcrumbSet || ov is Polyline -> tier4Breadcrumbs.add(ov)
                         ov is Marker && ov.subDescription == ROAD_CONTROL_MARKER_TAG -> tier75RoadControls.add(ov)
+                        ov is Marker && ov.subDescription == USER_MARK_MARKER_TAG -> tier76UserMarks.add(ov)
                         else -> tier8MarkersAndHazards.add(ov)
                     }
                 }
@@ -2931,6 +3258,7 @@ class CarMapOverlayRenderer {
                 ordered.addAll(tier6TrafficPolylines)
                 ordered.addAll(tier7ActiveRoutes)
                 ordered.addAll(tier75RoadControls)
+                ordered.addAll(tier76UserMarks)
                 ordered.addAll(tier9ZoneBadges)
                 ordered.addAll(tier8MarkersAndHazards)
                 ordered.addAll(tier10Vehicle)

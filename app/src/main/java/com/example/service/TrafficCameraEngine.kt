@@ -12,6 +12,8 @@ import com.example.db.TrafficCameraEntity
 import com.example.lockout.LockoutEngine
 import com.example.sabre.AheadFilter
 import com.example.state.ActiveCameraAlert
+import com.example.state.DetectorGpsPoi
+import com.example.state.DetectorGpsPoiType
 import com.example.state.FavoriteDestination
 import com.example.state.FavoriteDestinationsStore
 import com.example.state.FavoriteSlotType
@@ -268,8 +270,8 @@ object OverpassCameraClient {
     const val FALLBACK_1_LABEL = "Fallback 1"
     const val FALLBACK_2_LABEL = "Fallback 2"
     const val CUSTOM_LABEL = "Custom"
-    const val PRIMARY_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-    const val FALLBACK_1_OVERPASS_URL = "https://overpass.private.coffee/api/interpreter"
+    const val PRIMARY_OVERPASS_URL = "https://overpass.private.coffee/api/interpreter"
+    const val FALLBACK_1_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
     const val FALLBACK_2_OVERPASS_URL = "https://overpass.kumi.systems/api/interpreter"
     const val FALLBACK_OVERPASS_URL = FALLBACK_2_OVERPASS_URL
     val OVERPASS_MIRRORS: List<String> = listOf(
@@ -425,8 +427,8 @@ object OverpassCameraClient {
     }
 
     /**
-     * Fetches regional enforcement cameras from Overpass mirrors (`overpass-api.de` ->
-     * `overpass.kumi.systems`) with per-endpoint attempt tracking and live failover callbacks.
+     * Fetches regional enforcement cameras from Overpass mirrors (`overpass.private.coffee` ->
+     * `overpass-api.de` -> `overpass.kumi.systems`) with per-endpoint attempt tracking and live failover callbacks.
      * Automatically fails over on HTTP 429, HTTP 5xx, any non-2xx HTTP status, timeouts,
      * network/IO errors, or Overpass overload/timeout JSON remarks.
      */
@@ -595,8 +597,8 @@ object OverpassCameraClient {
     }
 
     /**
-     * Fetches regional enforcement cameras from Overpass mirrors (`overpass-api.de` ->
-     * `overpass.kumi.systems`). Returns `(cameras, mirrorUrl)` wrapped in [Result].
+     * Fetches regional enforcement cameras from Overpass mirrors (`overpass.private.coffee` ->
+     * `overpass-api.de` -> `overpass.kumi.systems`). Returns `(cameras, mirrorUrl)` wrapped in [Result].
      */
     suspend fun fetchRegionalCameras(
         lat: Double,
@@ -985,6 +987,8 @@ class TrafficCameraRepository(
         const val WEEKLY_REFRESH_INTERVAL_MS: Long = 7L * 24L * 60L * 60L * 1_000L
         const val AUTO_REFRESH_RETRY_COOLDOWN_MS: Long = 15L * 60L * 1_000L
         const val DEDUP_RADIUS_METERS: Double = 35.0
+        const val DETECTOR_GPS_DEDUP_RADIUS_METERS: Double = 40.0
+        const val DETECTOR_GPS_SOURCE: String = "DETECTOR_GPS"
         private const val GRID_CELL_DEG: Double = 0.0004 // ~44 m lat cell
 
         fun shouldRunWeeklyAutoRefresh(
@@ -1098,28 +1102,154 @@ class TrafficCameraRepository(
         }
 
         /**
-         * Merges cached OSM/SABRE cameras with any live WzSabre [RoadAlert] camera reports
-         * using the standard 35 m deduplication pass so corroboration and co-location checks
-         * always reflect both cached and live cameras.
+         * Converts an active Uniden R8w internal GPS POI (`0x01` speed camera or `0x02` red-light
+         * camera) into a [TrafficCamera] with `source = DETECTOR_GPS`.
+         *
+         * `0x03` ([DetectorGpsPoiType.USER_MARK]) records are strictly plot-only and always
+         * return `null` so they are never merged into camera alerts or lockouts.
+         */
+        fun classifyDetectorGpsPoi(
+            poi: DetectorGpsPoi,
+            nowMs: Long = System.currentTimeMillis()
+        ): TrafficCamera? {
+            if (!CameraLocationResolver.isValidLatLng(poi.latitude, poi.longitude)) return null
+            val cameraType = when (poi.type) {
+                DetectorGpsPoiType.SPEED_CAMERA -> TrafficCameraType.SPEED_CAMERA
+                DetectorGpsPoiType.RED_LIGHT_CAMERA -> TrafficCameraType.RED_LIGHT_CAMERA
+                DetectorGpsPoiType.USER_MARK -> return null
+            }
+            val typeTag = if (cameraType == TrafficCameraType.SPEED_CAMERA) "sc" else "rlc"
+            val latE5 = (poi.latitude * 100_000.0).roundToInt()
+            val lngE5 = (poi.longitude * 100_000.0).roundToInt()
+            val bearingDeg = poi.headingDeg?.takeIf { it in 0..359 }?.toDouble()
+            val speedLimitMph = if (cameraType == TrafficCameraType.SPEED_CAMERA) {
+                poi.speedLimit?.takeIf { it > 0 }
+            } else {
+                null
+            }
+            return TrafficCamera(
+                id = "r8_gps_${typeTag}_${latE5}_${lngE5}",
+                type = cameraType,
+                lat = poi.latitude,
+                lng = poi.longitude,
+                bearingDeg = bearingDeg,
+                speedLimitMph = speedLimitMph,
+                roadName = "",
+                source = DETECTOR_GPS_SOURCE,
+                updatedAtMs = nowMs
+            )
+        }
+
+        /**
+         * Merges active Uniden R8w `0x01` Speed Camera and `0x02` Red-Light Camera POIs into the
+         * OSM/WzSabre camera list with [radiusMeters] (default `40.0 m`) deduplication.
+         *
+         * - Matching an existing OSM/WzSabre camera within [radiusMeters] preserves that camera's
+         *   existing subtype and source (never downgrading or overwriting known Speed vs. Red-Light
+         *   classifications), only backfilling missing heading or speed limit metadata.
+         * - Unmatched `0x01` / `0x02` POIs append with `source = DETECTOR_GPS`, preserving
+         *   `headingDeg` and `speedLimit`.
+         * - `0x03` User Marks are strictly excluded.
+         */
+        fun mergeDetectorGpsCameras(
+            baseCameras: List<TrafficCamera>,
+            detectorGpsPois: List<DetectorGpsPoi>,
+            radiusMeters: Double = DETECTOR_GPS_DEDUP_RADIUS_METERS,
+            nowMs: Long = System.currentTimeMillis()
+        ): List<TrafficCamera> {
+            val detectorCameras = detectorGpsPois.mapNotNull { classifyDetectorGpsPoi(it, nowMs) }
+            if (detectorCameras.isEmpty()) return baseCameras
+
+            val safeRadius = if (radiusMeters.isFinite() && radiusMeters > 0.0) {
+                radiusMeters
+            } else {
+                DETECTOR_GPS_DEDUP_RADIUS_METERS
+            }
+            val result = ArrayList<TrafficCamera>(baseCameras.size + detectorCameras.size).apply {
+                addAll(baseCameras)
+            }
+            val baseCount = baseCameras.size
+
+            for (detCam in detectorCameras) {
+                val detPt = LatLngPoint(detCam.lat, detCam.lng)
+                var bestBaseIdx = -1
+                var bestBaseDist = Double.POSITIVE_INFINITY
+                for (i in 0 until baseCount) {
+                    val existing = result[i]
+                    if (!existing.lat.isFinite() || !existing.lng.isFinite()) continue
+                    val dist = AheadFilter.haversineMeters(detPt, LatLngPoint(existing.lat, existing.lng))
+                    if (dist.isFinite() && dist <= safeRadius && dist < bestBaseDist) {
+                        bestBaseDist = dist
+                        bestBaseIdx = i
+                    }
+                }
+                if (bestBaseIdx >= 0) {
+                    val existing = result[bestBaseIdx]
+                    result[bestBaseIdx] = existing.copy(
+                        bearingDeg = existing.bearingDeg ?: detCam.bearingDeg,
+                        speedLimitMph = existing.speedLimitMph ?: detCam.speedLimitMph
+                    )
+                    continue
+                }
+
+                var matchedDetectorIdx = -1
+                var bestDetDist = Double.POSITIVE_INFINITY
+                for (i in baseCount until result.size) {
+                    val existingDet = result[i]
+                    val dist = AheadFilter.haversineMeters(detPt, LatLngPoint(existingDet.lat, existingDet.lng))
+                    if (dist.isFinite() && dist <= safeRadius && dist < bestDetDist) {
+                        bestDetDist = dist
+                        matchedDetectorIdx = i
+                    }
+                }
+                if (matchedDetectorIdx >= 0) {
+                    val existingDet = result[matchedDetectorIdx]
+                    result[matchedDetectorIdx] = existingDet.copy(
+                        bearingDeg = existingDet.bearingDeg ?: detCam.bearingDeg,
+                        speedLimitMph = existingDet.speedLimitMph ?: detCam.speedLimitMph
+                    )
+                } else {
+                    result.add(detCam)
+                }
+            }
+            return result
+        }
+
+        /**
+         * Merges cached OSM/SABRE cameras with live WzSabre [RoadAlert] camera reports (35 m dedup)
+         * and active Uniden R8w `0x01`/`0x02` detector GPS camera POIs (40 m subtype-preserving
+         * dedup, excluding `0x03` User Marks) so directional lookahead, map plotting, and 75 m
+         * RLC-to-Traffic-Light corroboration always reflect all active sources.
          */
         fun mergedCachedAndLiveCameras(
             cachedCameras: List<TrafficCamera>,
             liveSabreAlerts: List<RoadAlert> = emptyList(),
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            detectorGpsPois: List<DetectorGpsPoi> = RadarAppState.detectorGpsPois.value
         ): List<TrafficCamera> {
+            val persistentCached = cachedCameras.filterNot {
+                it.source.equals(DETECTOR_GPS_SOURCE, ignoreCase = true)
+            }
             val liveCameras = liveSabreAlerts.mapNotNull { classifySabreCamera(it, nowMs) }
-            if (liveCameras.isEmpty()) return cachedCameras
-            if (cachedCameras.isEmpty()) {
-                return deduplicateCameras(
+            val osmAndSabre = when {
+                liveCameras.isEmpty() -> persistentCached
+                persistentCached.isEmpty() -> deduplicateCameras(
                     overpassCameras = emptyList(),
                     sabreCameras = liveCameras,
                     radiusMeters = DEDUP_RADIUS_METERS
                 )
+                else -> deduplicateCameras(
+                    overpassCameras = persistentCached,
+                    sabreCameras = liveCameras,
+                    radiusMeters = DEDUP_RADIUS_METERS
+                )
             }
-            return deduplicateCameras(
-                overpassCameras = cachedCameras,
-                sabreCameras = liveCameras,
-                radiusMeters = DEDUP_RADIUS_METERS
+            if (detectorGpsPois.isEmpty()) return osmAndSabre
+            return mergeDetectorGpsCameras(
+                baseCameras = osmAndSabre,
+                detectorGpsPois = detectorGpsPois,
+                radiusMeters = DETECTOR_GPS_DEDUP_RADIUS_METERS,
+                nowMs = nowMs
             )
         }
     }
@@ -1475,6 +1605,18 @@ object TrafficCameraAlertEngine {
         }
         return best
     }
+
+    /**
+     * Suppresses phone-speaker TTS callouts for detector-only (`DETECTOR_GPS`) camera alerts while
+     * the Uniden R8 BLE link is actively connected so the R8w handles audio without double-speaking.
+     * Visual HUD/map proximity alerts and linked lockout suppression (`suppressCameraCallout`)
+     * remain unaffected.
+     */
+    fun shouldSuppressCameraAudioForDetectorLink(
+        camera: TrafficCamera,
+        isR8BleConnected: Boolean
+    ): Boolean = isR8BleConnected &&
+        camera.source.equals(TrafficCameraRepository.DETECTOR_GPS_SOURCE, ignoreCase = true)
 
     private fun angularDifferenceDeg(a: Double, b: Double): Double {
         val diff = abs((a - b + 540.0) % 360.0 - 180.0)

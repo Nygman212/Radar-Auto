@@ -285,6 +285,7 @@ enum class V1AnalyzerModeOption(val label: String) {
 sealed interface DetectorCommand {
     data object Mute : DetectorCommand
     data object Unmute : DetectorCommand
+    data class AddMuteMemory(val frequencyGhz: Double) : DetectorCommand
     data object UserMark : DetectorCommand
     data class SetSensitivityMode(val mode: UnidenSensitivityMode) : DetectorCommand
     data class V1AnalyzerMode(val mode: V1AnalyzerModeOption) : DetectorCommand

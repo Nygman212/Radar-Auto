@@ -10,6 +10,7 @@ import com.example.heatmap.AutoMuteSuggestion
 import com.example.service.DrivingEnvironmentMode
 import com.example.service.RadarForegroundService
 import com.example.service.TomTomRoadSnapper
+import com.example.service.TrafficCameraRepository
 import com.example.service.VoiceAlertPolicy
 import com.example.trip.AverageSpeedZoneTracker
 import com.example.uniden.RadarAdapterCoordinator
@@ -102,6 +103,23 @@ object RadarAppState {
 
     private val _r8Muted = MutableStateFlow(false)
     val r8Muted: StateFlow<Boolean> = _r8Muted.asStateFlow()
+
+    private val _detectorHardwareMuteReason = MutableStateFlow<RadarMuteReason?>(null)
+    val detectorHardwareMuteReason: StateFlow<RadarMuteReason?> = _detectorHardwareMuteReason.asStateFlow()
+
+    private val _detectorGpsLocked = MutableStateFlow<Boolean?>(null)
+    val detectorGpsLocked: StateFlow<Boolean?> = _detectorGpsLocked.asStateFlow()
+
+    private val _detectorGpsPois = MutableStateFlow<List<DetectorGpsPoi>>(emptyList())
+    val detectorGpsPois: StateFlow<List<DetectorGpsPoi>> = _detectorGpsPois.asStateFlow()
+    private val _detectorGpsPoisLiveData = MutableLiveData<List<DetectorGpsPoi>>(emptyList())
+    val detectorGpsPoisLiveData: LiveData<List<DetectorGpsPoi>> = _detectorGpsPoisLiveData
+
+    @Volatile
+    private var lastLivePhoneGnssFixAtMs: Long = 0L
+
+    @Volatile
+    private var lastLivePhoneGnssAccuracyMeters: Float = Float.MAX_VALUE
 
     private val _pairedDevices = MutableStateFlow<List<PairedBtDevice>>(emptyList())
     val pairedDevices: StateFlow<List<PairedBtDevice>> = _pairedDevices.asStateFlow()
@@ -552,6 +570,8 @@ object RadarAppState {
     private val _canonicalAltitudeMslFeet = MutableStateFlow<Int?>(null)
     val canonicalAltitudeMslFeet: StateFlow<Int?> = _canonicalAltitudeMslFeet.asStateFlow()
 
+    @Volatile
+    private var _baseTrafficCameras: List<TrafficCamera> = emptyList()
     private val _trafficCameras = MutableStateFlow<List<TrafficCamera>>(emptyList())
     val trafficCameras: StateFlow<List<TrafficCamera>> = _trafficCameras.asStateFlow()
 
@@ -1339,9 +1359,22 @@ object RadarAppState {
             updateBandDashboardForAlert(alert)
         } else {
             _activeAlertSuppressionReason.value = null
+            _detectorHardwareMuteReason.value = null
             _activeInstantOn.value = false
             clearActiveBandDashboardSignals()
         }
+    }
+
+    /**
+     * Synchronizes the `isMuted` bit on the currently displayed non-ghost radar alert without
+     * re-entering [syncHardwareMuteState] or emitting outbound BLE commands.
+     */
+    internal fun syncActiveAlertMuteFlag(muted: Boolean) {
+        val current = _activeRadarAlert.value ?: return
+        if (current.isGhostTail || current.isMuted == muted) return
+        val updated = current.copy(isMuted = muted)
+        _activeRadarAlert.value = updated
+        _activeRadarAlertLiveData.setOrPost(updated)
     }
 
     private fun updateBandDashboardForAlert(alert: UnidenAlert, nowMs: Long = alert.timestampMs) {
@@ -1416,10 +1449,85 @@ object RadarAppState {
         _bandDashboardStateLiveData.setOrPost(reset)
     }
 
+    fun updateDetectorGpsPois(pois: List<DetectorGpsPoi>) {
+        if (_detectorGpsPois.value == pois) return
+        _detectorGpsPois.value = pois
+        _detectorGpsPoisLiveData.setOrPost(pois)
+        publishMergedTrafficCameras()
+    }
+
+    fun updateDetectorHardwareMuteReason(reason: RadarMuteReason?) {
+        if (_detectorHardwareMuteReason.value == reason) return
+        _detectorHardwareMuteReason.value = reason
+        val currentReason = _activeAlertSuppressionReason.value
+        if (reason != null &&
+            (_r8Muted.value || _activeRadarAlert.value?.isMuted == true) &&
+            (currentReason.isNullOrBlank() || currentReason.equals("Detector Muted", ignoreCase = true))
+        ) {
+            _activeAlertSuppressionReason.value = formatDetectorHardwareMuteLabel(reason)
+        }
+    }
+
+    fun updateDetectorGpsLocked(locked: Boolean?) {
+        if (_detectorGpsLocked.value == locked) return
+        _detectorGpsLocked.value = locked
+    }
+
+    private fun formatDetectorHardwareMuteLabel(reason: RadarMuteReason): String = when (reason) {
+        RadarMuteReason.LOCKOUT -> "Detector Lockout"
+        RadarMuteReason.AUTO_MUTE -> "Detector Auto-Mute"
+        RadarMuteReason.LOW_SPEED -> "Detector Low Speed (Quiet Ride)"
+        RadarMuteReason.DETECTOR_MUTED -> "Detector Muted"
+        else -> reason.badgeLabel
+    }
+
+    fun recordLivePhoneGnssFix(
+        location: Location,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (location.provider == com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING ||
+            location.provider == com.example.service.SelfModeDriveReplayEngine.PROVIDER_SIMULATION_REPLAY
+        ) {
+            return
+        }
+        val accuracy = if (location.hasAccuracy()) location.accuracy else 12f
+        if (accuracy.isFinite() &&
+            accuracy > 0f &&
+            accuracy <= com.example.service.GpsSignalLossMonitor.DEGRADED_ACCURACY_METERS
+        ) {
+            lastLivePhoneGnssFixAtMs = nowMs
+            lastLivePhoneGnssAccuracyMeters = accuracy
+        }
+    }
+
+    fun hasLivePhoneGnssFix(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = com.example.service.GpsSignalLossMonitor.GPS_LOSS_TIMEOUT_MS,
+        maxAccuracyMeters: Float = com.example.service.GpsSignalLossMonitor.DEGRADED_ACCURACY_METERS
+    ): Boolean {
+        val fixAt = lastLivePhoneGnssFixAtMs
+        val acc = lastLivePhoneGnssAccuracyMeters
+        return fixAt > 0L &&
+            (nowMs - fixAt) in 0L until maxAgeMs &&
+            acc.isFinite() &&
+            acc > 0f &&
+            acc <= maxAccuracyMeters
+    }
+
     fun updateRfIntelligence(bogeys: Int, instantOn: Boolean, suppressionReason: String?) {
         _activeBogeyCount.value = bogeys
         _activeInstantOn.value = instantOn
-        _activeAlertSuppressionReason.value = suppressionReason
+        val hwReason = _detectorHardwareMuteReason.value
+        val effectiveSuppressionReason = if (
+            hwReason != null &&
+            (_r8Muted.value || _activeRadarAlert.value?.isMuted == true) &&
+            (suppressionReason == null || suppressionReason.equals("Detector Muted", ignoreCase = true))
+        ) {
+            formatDetectorHardwareMuteLabel(hwReason)
+        } else {
+            suppressionReason
+        }
+        _activeAlertSuppressionReason.value = effectiveSuppressionReason
         if (bogeys != _bandDashboardState.value.bogeyCount) {
             val updated = _bandDashboardState.value.copy(bogeyCount = bogeys)
             _bandDashboardState.value = updated
@@ -1496,10 +1604,10 @@ object RadarAppState {
         dispatch(RadarCommand.SilenceAudio)
         val connState = _unidenConnectionState.value
         val caps = _activeDetectorCapabilities.value
-        val activeUnmutedAlert = _activeRadarAlert.value?.let { !it.isGhostTail && !it.isMuted } == true
+        val alreadyHardwareMuted = RadarAdapterCoordinator.isHardwareDetectorMuted()
         if (connState is UnidenConnectionState.Connected &&
             caps.supportsRemoteMute &&
-            (activeUnmutedAlert || (!connState.isMuted && !_r8Muted.value))
+            !alreadyHardwareMuted
         ) {
             dispatch(RadarCommand.MuteR8(targetMuted = true))
         }
@@ -1511,7 +1619,8 @@ object RadarAppState {
      * Quick hands-free bogey/alert mute hook (Voice / App Shortcut / Volume-key quick mute).
      * Immediately engages the 30s timed mute deadline (causing TopRightAlertHudView to render
      * "MUTED 30s"), silences active app alert audio, and dispatches BLE [DetectorCommand.Mute]
-     * whenever a detector supporting remote mute is connected with an active alert/bogey.
+     * whenever a detector supporting remote mute is connected with an active alert/bogey and is
+     * not already hardware-muted.
      */
     fun activateQuickBogeyMute(
         durationMs: Long = MAX_MUTE_DURATION_MS,
@@ -1529,9 +1638,7 @@ object RadarAppState {
         val hasActiveSignal = activeAlert != null ||
             _activeTrackedBogeys.value.isNotEmpty() ||
             _activeNormalizedBogeys.value.isNotEmpty()
-        val activeUnmutedAlert = activeAlert?.let { !it.isGhostTail && !it.isMuted } == true
-        val alreadyHardwareMuted = !activeUnmutedAlert &&
-            ((connState is UnidenConnectionState.Connected && connState.isMuted) || _r8Muted.value)
+        val alreadyHardwareMuted = RadarAdapterCoordinator.isHardwareDetectorMuted()
         if (connState is UnidenConnectionState.Connected &&
             caps.supportsRemoteMute &&
             hasActiveSignal &&
@@ -1641,8 +1748,11 @@ object RadarAppState {
     fun clearAlertScopedMuteAndSuppressionStates(nowMs: Long = System.currentTimeMillis()) {
         _autoMuteHoldUntilMs.value = null
         _activeAlertSuppressionReason.value = null
+        _detectorHardwareMuteReason.value = null
         _activeBogeyCount.value = 0
         _activeInstantOn.value = false
+        clearMutedAlertDeadlines()
+        RadarAdapterCoordinator.clearTransientHardwareMuteState()
         if (_activeTrackedBogeys.value.isNotEmpty()) {
             _activeTrackedBogeys.value = emptyList()
         }
@@ -2412,6 +2522,9 @@ object RadarAppState {
         if (isSimActive && location.provider != com.example.service.SelfModeDriveReplayEngine.PROVIDER_SIMULATION_REPLAY) {
             return
         }
+        if (!isSimActive) {
+            recordLivePhoneGnssFix(location)
+        }
         _currentLocation.value = location
         val resolvedSpeedMph = if (location.hasSpeed()) {
             val mph = location.speed * 2.23693629
@@ -2422,8 +2535,15 @@ object RadarAppState {
             _currentSpeedMph.value
         }
         val currentLoss = _gpsLossMuteState.value
+        val isLivePhoneRecoveryFix = !isSimActive &&
+            location.provider != com.example.service.TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+            (!location.hasAccuracy() ||
+                (location.accuracy.isFinite() &&
+                    location.accuracy > 0f &&
+                    location.accuracy <= com.example.service.GpsSignalLossMonitor.RECOVERY_ACCURACY_METERS))
         if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
-            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(location, resolvedSpeedMph)
+            (isLivePhoneRecoveryFix ||
+                com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(location, resolvedSpeedMph))
         ) {
             updateGpsLossMuteState(GpsLossMuteState())
         }
@@ -3070,11 +3190,28 @@ object RadarAppState {
     }
 
     fun setR8Muted(muted: Boolean, dispatchHardwareCommand: Boolean = true) {
+        val nowMs = System.currentTimeMillis()
         if (!muted) {
-            _manualMuteUntilMs.value = null
-            RadarAdapterCoordinator.clearManualMuteLatch()
             val conn = _unidenConnectionState.value
-            val wasMuted = _r8Muted.value || (conn is UnidenConnectionState.Connected && conn.isMuted)
+            val wasMuted = _r8Muted.value ||
+                RadarAdapterCoordinator.isManualMuteLatched() ||
+                RadarAdapterCoordinator.isHardwareDetectorMuted() ||
+                isInstantMuteActive(nowMs) ||
+                isAutoMuteHoldActive(nowMs) ||
+                _mutedAlertDeadlines.value.values.any { it > nowMs } ||
+                (conn is UnidenConnectionState.Connected && conn.isMuted)
+            _manualMuteUntilMs.value = null
+            cancelInstantMute()
+            clearAutoMuteHold()
+            clearMutedAlertDeadlines()
+            clearManualAlertSuppressionReason()
+            _detectorHardwareMuteReason.value = null
+            syncActiveAlertMuteFlag(false)
+            if (dispatchHardwareCommand) {
+                RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
+            } else {
+                RadarAdapterCoordinator.clearManualMuteLatch()
+            }
             updateR8MutedValue(false)
             syncConnectedMuteFlag(false)
             if (dispatchHardwareCommand && wasMuted) {
@@ -3084,7 +3221,13 @@ object RadarAppState {
                 }
             }
         } else if (!_r8Muted.value) {
-            sendR8Mute()
+            if (dispatchHardwareCommand) {
+                sendR8Mute(nowMs)
+            } else {
+                updateR8MutedValue(true)
+                syncConnectedMuteFlag(true)
+                syncActiveAlertMuteFlag(true)
+            }
         }
     }
 
@@ -3575,6 +3718,9 @@ object RadarAppState {
         _breadcrumbSegmentCount.value = 0
         _freeDriveLocationInfo.value = FreeDriveLocationInfo()
         _freeDriveLocationInfoLiveData.setOrPost(FreeDriveLocationInfo())
+        _baseTrafficCameras = emptyList()
+        _detectorGpsPois.value = emptyList()
+        _detectorGpsPoisLiveData.setOrPost(emptyList())
         _trafficCameras.value = emptyList()
         _trafficCamerasLiveData.setOrPost(emptyList())
         _activeCameraAlert.value = null
@@ -3638,10 +3784,25 @@ object RadarAppState {
         _freeDriveLocationInfoLiveData.setOrPost(info)
     }
 
+    private fun publishMergedTrafficCameras() {
+        val merged = TrafficCameraRepository.mergedCachedAndLiveCameras(
+            cachedCameras = _baseTrafficCameras,
+            liveSabreAlerts = emptyList(),
+            detectorGpsPois = _detectorGpsPois.value
+        )
+        _trafficCameras.value = merged
+        _trafficCamerasLiveData.setOrPost(merged)
+    }
+
+    fun cachedTrafficCameraCount(): Int = _baseTrafficCameras.size
+
     fun updateTrafficCameras(cameras: List<TrafficCamera>) {
-        _trafficCameras.value = cameras
-        _trafficCamerasLiveData.setOrPost(cameras)
-        val counts = TrafficCameraDbStatus.countsFromCameras(cameras)
+        val persistent = cameras.filterNot {
+            it.source.equals(TrafficCameraRepository.DETECTOR_GPS_SOURCE, ignoreCase = true)
+        }
+        _baseTrafficCameras = persistent
+        publishMergedTrafficCameras()
+        val counts = TrafficCameraDbStatus.countsFromCameras(persistent)
         _trafficCameraDbStatus.update { current ->
             current.copy(
                 speedCameraCount = counts.speedCameraCount,
@@ -3669,7 +3830,7 @@ object RadarAppState {
     }
 
     fun updateTrafficCameraDbStatus(status: TrafficCameraDbStatus) {
-        val liveCameras = _trafficCameras.value
+        val liveCameras = _baseTrafficCameras
         val current = _trafficCameraDbStatus.value
         val liveCounts = if (liveCameras.isNotEmpty()) {
             TrafficCameraDbStatus.countsFromCameras(liveCameras)
@@ -3855,9 +4016,21 @@ object RadarAppState {
     }
 
     fun updateGpsLossMuteState(state: GpsLossMuteState) {
-        if (_gpsLossMuteState.value == state) return
-        _gpsLossMuteState.value = state
-        _gpsLossMuteStateLiveData.setOrPost(state)
+        val isSimActive = _isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        val gatedState = if (
+            !isSimActive &&
+            (state.shouldPromptSaveZone || (state.isGpsLost && !state.isMutedForGpsLoss)) &&
+            hasLivePhoneGnssFix()
+        ) {
+            GpsLossMuteState()
+        } else {
+            state
+        }
+        if (_gpsLossMuteState.value == gatedState) return
+        _gpsLossMuteState.value = gatedState
+        _gpsLossMuteStateLiveData.setOrPost(gatedState)
     }
 
     fun updateActiveStandaloneLockoutCue(cue: StandaloneLockoutCue?) {

@@ -364,6 +364,7 @@ class V1Gen2Adapter(
                     "REQ_CHANGE_MODE_${cmd.mode.name}"
                 )
             }
+            is DetectorCommand.AddMuteMemory,
             DetectorCommand.UserMark,
             is DetectorCommand.SetSensitivityMode -> false
         }

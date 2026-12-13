@@ -29,14 +29,14 @@ import kotlin.math.roundToInt
  * TomTom Extended Routing API v1 client providing real-time + historic traffic routing
  * (`computeTravelTimeFor=all`), traffic delay calculation (`trafficDelayInSeconds`),
  * Avoid Tolls / Avoid Highways preferences, sanitized `vehicleHeading`, anti-detour alternative
- * ranking, and strict 12-second bounded turn-by-turn guidance requests.
+ * ranking, and strict 10-second bounded turn-by-turn guidance requests.
  */
 object TomTomRoutingClient {
 
     private const val TAG = "TomTomRoutingClient"
     const val PROVIDER_LABEL = "TomTom Traffic"
     const val OSRM_FALLBACK_PROVIDER_LABEL = "OSRM Fallback"
-    const val ROUTE_REQUEST_TIMEOUT_MS: Long = 12_000L
+    const val ROUTE_REQUEST_TIMEOUT_MS: Long = 10_000L
     const val DEFAULT_MAX_ALTERNATIVES: Int = 2
     const val ANTI_DETOUR_MIN_DISTANCE_RATIO: Double = 1.25
     const val ANTI_DETOUR_MAX_ETA_PENALTY_SECONDS: Int = 120
@@ -47,15 +47,26 @@ object TomTomRoutingClient {
         val networkError: Boolean = false
     )
 
+    private val activeCalls: MutableSet<Call> = java.util.Collections.synchronizedSet(mutableSetOf())
+
     private val httpClient: OkHttpClient = SharedHttpClient.clientWithTimeouts(
-        connectTimeoutSec = 7L,
-        readTimeoutSec = 10L
+        connectTimeoutSec = 5L,
+        readTimeoutSec = 8L
     ).newBuilder()
         .callTimeout(ROUTE_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .build()
 
     /**
-     * Suspends until TomTom routing completes or the strict [timeoutMs] (`12,000 ms`) ceiling
+     * Immediately cancels all in-flight TomTom / OSRM routing OkHttp calls so manual reroutes
+     * or timeouts never hang behind a stalled socket.
+     */
+    fun cancelInFlightCalls() {
+        val snapshot = synchronized(activeCalls) { activeCalls.toList() }
+        snapshot.forEach { call -> runCatching { call.cancel() } }
+    }
+
+    /**
+     * Suspends until TomTom routing completes or the strict [timeoutMs] (`10,000 ms`) ceiling
      * expires. Cancelling the parent coroutine or hitting [timeoutMs] immediately cancels the
      * underlying OkHttp [Call] so cellular dead zones in garages/underpasses never wedge rerouting.
      */
@@ -95,17 +106,22 @@ object TomTomRoutingClient {
             .header("Accept", "application/json")
             .build()
 
-        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1_000L)
+        val effectiveTimeoutMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
         val startMs = SystemClock.elapsedRealtime()
         var hitUnauthorized = false
+        var activeCall: Call? = null
         val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
             suspendCancellableCoroutine<RouteFetchOutcome> { cont ->
                 val call = httpClient.newCall(req)
+                activeCall = call
+                activeCalls.add(call)
                 cont.invokeOnCancellation {
+                    activeCalls.remove(call)
                     runCatching { call.cancel() }
                 }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
+                        activeCalls.remove(call)
                         if (!cont.isActive) return
                         val elapsedMs = SystemClock.elapsedRealtime() - startMs
                         val isCallTimeout = e is java.io.InterruptedIOException ||
@@ -126,6 +142,7 @@ object TomTomRoutingClient {
                     }
 
                     override fun onResponse(call: Call, response: Response) {
+                        activeCalls.remove(call)
                         val elapsedMs = SystemClock.elapsedRealtime() - startMs
                         val result = runCatching {
                             response.use { resp ->
@@ -170,13 +187,20 @@ object TomTomRoutingClient {
                 })
             }
         }
+        if (outcome == null) {
+            activeCall?.let { call ->
+                activeCalls.remove(call)
+                runCatching { call.cancel() }
+            }
+        }
         if (hitUnauthorized) {
+            val remainingTimeoutMs = (effectiveTimeoutMs - (SystemClock.elapsedRealtime() - startMs)).coerceAtLeast(1_000L)
             return fetchOsrmFallbackRoutesSuspend(
                 origin = origin,
                 destination = destination,
                 waypoint = waypoint,
                 maxAlternatives = maxAlternatives,
-                timeoutMs = effectiveTimeoutMs
+                timeoutMs = remainingTimeoutMs
             )
         }
         if (outcome != null) return outcome
@@ -228,38 +252,44 @@ object TomTomRoutingClient {
 
         val startMs = SystemClock.elapsedRealtime()
         var hitUnauthorized = false
-        val routes = runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                val elapsedMs = SystemClock.elapsedRealtime() - startMs
-                if (!resp.isSuccessful) {
-                    if (resp.code == 401 || resp.code == 403) {
-                        MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
-                        hitUnauthorized = true
+        val call = httpClient.newCall(req)
+        activeCalls.add(call)
+        val routes = try {
+            runCatching {
+                call.execute().use { resp ->
+                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 401 || resp.code == 403) {
+                            MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
+                            hitUnauthorized = true
+                        }
+                        RadarAppState.recordTomTomApiResult(
+                            httpCode = resp.code,
+                            latencyMs = elapsedMs,
+                            endpoint = "Routing"
+                        )
+                        Log.w(TAG, "TomTom routing HTTP ${resp.code}")
+                        return@runCatching emptyList()
                     }
                     RadarAppState.recordTomTomApiResult(
                         httpCode = resp.code,
                         latencyMs = elapsedMs,
                         endpoint = "Routing"
                     )
-                    Log.w(TAG, "TomTom routing HTTP ${resp.code}")
-                    return@runCatching emptyList()
+                    val body = resp.body?.string().orEmpty()
+                    parseTomTomRoutesJson(body, destination, origin)
                 }
+            }.onFailure {
                 RadarAppState.recordTomTomApiResult(
-                    httpCode = resp.code,
-                    latencyMs = elapsedMs,
+                    latencyMs = SystemClock.elapsedRealtime() - startMs,
+                    networkError = true,
                     endpoint = "Routing"
                 )
-                val body = resp.body?.string().orEmpty()
-                parseTomTomRoutesJson(body, destination, origin)
-            }
-        }.onFailure {
-            RadarAppState.recordTomTomApiResult(
-                latencyMs = SystemClock.elapsedRealtime() - startMs,
-                networkError = true,
-                endpoint = "Routing"
-            )
-            Log.w(TAG, "TomTom routing request failed")
-        }.getOrDefault(emptyList())
+                Log.w(TAG, "TomTom routing request failed")
+            }.getOrDefault(emptyList())
+        } finally {
+            activeCalls.remove(call)
+        }
 
         if (hitUnauthorized) {
             return fetchOsrmFallbackRoutes(
@@ -316,13 +346,20 @@ object TomTomRoutingClient {
             .header("User-Agent", MapsConfig.USER_AGENT)
             .header("Accept", "application/json")
             .build()
-        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1_000L)
+        val effectiveTimeoutMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
+        var activeCall: Call? = null
         val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
             suspendCancellableCoroutine<RouteFetchOutcome> { cont ->
                 val call = httpClient.newCall(req)
-                cont.invokeOnCancellation { runCatching { call.cancel() } }
+                activeCall = call
+                activeCalls.add(call)
+                cont.invokeOnCancellation {
+                    activeCalls.remove(call)
+                    runCatching { call.cancel() }
+                }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
+                        activeCalls.remove(call)
                         if (!cont.isActive) return
                         val isCallTimeout = e is java.io.InterruptedIOException ||
                             e.message?.contains("timeout", ignoreCase = true) == true
@@ -330,6 +367,7 @@ object TomTomRoutingClient {
                     }
 
                     override fun onResponse(call: Call, response: Response) {
+                        activeCalls.remove(call)
                         val result = runCatching {
                             response.use { resp ->
                                 if (!resp.isSuccessful) {
@@ -348,6 +386,12 @@ object TomTomRoutingClient {
                 })
             }
         }
+        if (outcome == null) {
+            activeCall?.let { call ->
+                activeCalls.remove(call)
+                runCatching { call.cancel() }
+            }
+        }
         return outcome ?: RouteFetchOutcome(emptyList(), timedOut = true, networkError = true)
     }
 
@@ -363,12 +407,18 @@ object TomTomRoutingClient {
             .header("User-Agent", MapsConfig.USER_AGENT)
             .header("Accept", "application/json")
             .build()
-        return runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching emptyList()
-                parseOsrmRoutesJson(resp.body?.string().orEmpty(), destination, origin)
-            }
-        }.getOrDefault(emptyList())
+        val call = httpClient.newCall(req)
+        activeCalls.add(call)
+        return try {
+            runCatching {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching emptyList()
+                    parseOsrmRoutesJson(resp.body?.string().orEmpty(), destination, origin)
+                }
+            }.getOrDefault(emptyList())
+        } finally {
+            activeCalls.remove(call)
+        }
     }
 
     internal fun parseOsrmRoutesJson(

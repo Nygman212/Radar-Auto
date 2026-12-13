@@ -31,17 +31,19 @@ class RouteBreadcrumbRepository(
         const val CURVE_MIN_SEGMENT_METERS: Double = 10.0
         const val CURVE_HEADING_DELTA_DEG: Double = 12.0
         const val MIN_CRAWL_DISPLACEMENT_METERS: Double = 10.0
-        const val MAX_GAP_DURATION_MS: Long = 30_000L // 30-second time gap split threshold
-        const val MAX_CHAIN_DISTANCE_METERS: Double = 40.0 // Strict < 40m chaining threshold
-        const val MAX_CHAIN_HEADING_DELTA_DEG: Double = 45.0 // Strict < 45 deg heading chaining threshold
+        const val MAX_GAP_DURATION_MS: Long = 120_000L // 120-second time gap split threshold
+        const val MAX_CHAIN_DISTANCE_METERS: Double = 40.0 // Road-snap anchor stitch threshold
+        const val MAX_CHAIN_HEADING_DELTA_DEG: Double = 45.0 // Road-snap anchor stitch heading threshold
         const val MIN_CHAIN_POINTS: Int = 3 // Discard orphan stub chains with < 3 points
-        const val MAX_GAP_DISTANCE_METERS: Double = 150.0 // 150-meter distance jump split threshold
-        const val MAX_VALID_ACCURACY_METERS: Float = 35f // 35-meter horizontal GNSS accuracy threshold
+        const val MAX_GAP_DISTANCE_METERS: Double = 250.0 // > 250.0-meter spatial teleport jump split threshold
+        const val MAX_VALID_ACCURACY_METERS: Float = 45.0f // 45.0-meter horizontal GNSS accuracy threshold
         const val MAX_SEGMENT_METERS: Double = MAX_GAP_DISTANCE_METERS
         const val SUBDIVIDE_STEP_METERS: Double = 75.0
         const val MAX_STITCH_GAP_METERS: Double = MAX_CHAIN_DISTANCE_METERS
         const val MIN_RECORD_SPEED_MPH: Double = 2.5
         const val STRAIGHT_SPEED_THRESHOLD_MPH: Double = 5.0
+        const val ARRIVAL_STATIONARY_SPEED_MPH: Double = 2.0
+        const val ARRIVAL_STATIONARY_DURATION_MS: Long = 15_000L
         const val DEFAULT_SIMPLIFY_TOLERANCE_METERS: Double = 5.5
         const val ARCHIVED_SESSION_CUTOFF_AGE_MS: Long = 20L * 60L * 1_000L
         const val ACTIVE_ROUTE_MASK_RADIUS_METERS: Double = 20.0
@@ -88,9 +90,11 @@ class RouteBreadcrumbRepository(
         }
 
         /**
-         * Strict chaining predicate used across recording and export:
-         * two segments may chain only when they belong to the same active trip, distance between
-         * endpoints is `< 40 m`, time delta is `< 30 s`, and heading delta is `< 45°`.
+         * Segment continuity predicate used across recording and GPX 1.1 `<trkseg>` export:
+         * keeps active driving breadcrumbs continuous across traffic-light stops, turns, and brief
+         * GPS gaps under 120 seconds, splitting only on a genuine trip session restart, time gap
+         * `>= 120` seconds ([MAX_GAP_DURATION_MS]), or spatial teleport jump `> 250.0` meters
+         * ([MAX_GAP_DISTANCE_METERS]).
          */
         fun canChainSegments(
             previousTripSessionId: String?,
@@ -108,24 +112,18 @@ class RouteBreadcrumbRepository(
                 return false
             }
             if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
-            if (!distanceMeters.isFinite() || distanceMeters >= MAX_CHAIN_DISTANCE_METERS) return false
-            if (previousHeadingDeg != null && previousHeadingDeg.isFinite() &&
-                currentHeadingDeg != null && currentHeadingDeg.isFinite()
-            ) {
-                val headingDiff = AheadFilter.shortestCircularAngleDiffDeg(previousHeadingDeg, currentHeadingDeg)
-                if (headingDiff >= MAX_CHAIN_HEADING_DELTA_DEG) return false
-            }
+            if (!distanceMeters.isFinite() || distanceMeters > MAX_GAP_DISTANCE_METERS) return false
             return true
         }
 
         /**
          * Determines whether two consecutive points within a trip should be connected
-         * continuously ("connect the dots") or broken into a discrete polyline segment.
-         * Splits whenever:
-         * - Trip session ID changes
-         * - Consecutive points exceed a 30-second time gap ([MAX_GAP_DURATION_MS])
-         * - Consecutive points exceed a 150-meter distance jump ([MAX_GAP_DISTANCE_METERS])
-         * - GNSS horizontal accuracy is worse than 35 meters ([MAX_VALID_ACCURACY_METERS])
+         * continuously ("connect the dots") or broken into a new track segment.
+         * Splits only when:
+         * - Trip session ID changes (genuine session restart)
+         * - Consecutive points reach a `>= 120`-second time gap ([MAX_GAP_DURATION_MS])
+         * - Consecutive points exceed a `> 250.0`-meter spatial teleport jump ([MAX_GAP_DISTANCE_METERS])
+         * - GNSS horizontal accuracy is worse than `45.0` meters ([MAX_VALID_ACCURACY_METERS])
          */
         fun shouldConnectGap(
             previousTripSessionId: String?,
@@ -149,14 +147,7 @@ class RouteBreadcrumbRepository(
                 return false
             }
             if (elapsedMs < 0L || elapsedMs >= MAX_GAP_DURATION_MS) return false
-            if (!distanceMeters.isFinite() || distanceMeters >= MAX_GAP_DISTANCE_METERS) return false
-            // Never bridge opposing passes across a road centerline
-            if (previousHeadingDeg != null && previousHeadingDeg.isFinite() &&
-                currentHeadingDeg != null && currentHeadingDeg.isFinite()
-            ) {
-                val headingDiff = AheadFilter.shortestCircularAngleDiffDeg(previousHeadingDeg, currentHeadingDeg)
-                if (headingDiff >= 115.0) return false
-            }
+            if (!distanceMeters.isFinite() || distanceMeters > MAX_GAP_DISTANCE_METERS) return false
             return true
         }
 
@@ -348,6 +339,69 @@ class RouteBreadcrumbRepository(
     private var lastPrunedAtMs: Long = 0L
     private val freeDriveSnapWindow = ArrayDeque<TomTomRoadSnapper.RawGpsFix>()
     private var lastFreeDriveSnapMs: Long = 0L
+    private val arrivalStateLock = Any()
+    @Volatile private var arrivalApproachActive: Boolean = false
+    @Volatile private var arrivalStationarySinceMs: Long? = null
+
+    /**
+     * Marks that the vehicle has approached a destination so breadcrumb recording stays open
+     * while rolling (e.g. 8–9 mph into a driveway or garage) until either explicitly ended via
+     * [markTripExplicitlyEnded] or stationary (`< 2.0 mph`) for 15 continuous seconds.
+     */
+    fun markDestinationApproached(nowMs: Long = System.currentTimeMillis()) {
+        synchronized(arrivalStateLock) {
+            arrivalApproachActive = true
+            arrivalStationarySinceMs = null
+        }
+    }
+
+    fun isAwaitingArrivalCutoff(): Boolean = arrivalApproachActive
+
+    /**
+     * Immediately ends post-arrival continuation and resets the polyline anchor for an explicit
+     * trip stop, new navigation session, or service teardown.
+     */
+    fun markTripExplicitlyEnded() {
+        synchronized(arrivalStateLock) {
+            arrivalApproachActive = false
+            arrivalStationarySinceMs = null
+        }
+        resetAnchor()
+    }
+
+    /**
+     * Evaluates whether post-arrival recording should finalize. Returns `true` only once the
+     * vehicle has remained continuously below [ARRIVAL_STATIONARY_SPEED_MPH] (`2.0 mph`) for at
+     * least [ARRIVAL_STATIONARY_DURATION_MS] (`15 s`) after approaching a destination.
+     */
+    fun evaluateArrivalCutoff(
+        speedMph: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val shouldFinalize = synchronized(arrivalStateLock) {
+            if (!arrivalApproachActive) return@synchronized false
+            if (speedMph.isFinite() && speedMph >= ARRIVAL_STATIONARY_SPEED_MPH) {
+                arrivalStationarySinceMs = null
+                return@synchronized false
+            }
+            val stationarySince = arrivalStationarySinceMs
+            if (stationarySince == null) {
+                arrivalStationarySinceMs = nowMs
+                return@synchronized false
+            }
+            if ((nowMs - stationarySince) >= ARRIVAL_STATIONARY_DURATION_MS) {
+                arrivalApproachActive = false
+                arrivalStationarySinceMs = null
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldFinalize) {
+            resetAnchor()
+        }
+        return shouldFinalize
+    }
 
     fun resetAnchor() {
         lastAnchor = null
@@ -435,21 +489,26 @@ class RouteBreadcrumbRepository(
         if (com.example.state.RadarAppState.isSimulationLoopActive.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
         ) {
-            resetAnchor()
+            markTripExplicitlyEnded()
             return@withContext false
         }
         // Keep tunnel dead-reckoning strictly ephemeral: never persist dead-reckoned coordinates
-        // to the 7-day Room store, and break the anchor so recovery starts a fresh segment.
+        // to the 7-day Room store, without resetting the anchor so brief <120s / <=250m dropouts
+        // do not split active <trkseg> continuity on GNSS recovery.
         if (isDeadReckoned || location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
-            resetAnchor()
+            return@withContext false
+        }
+        // Evaluate post-arrival stationary cutoff before speed-gating so rolling into a driveway
+        // or garage continues appending until < 2.0 mph holds for 15 continuous seconds.
+        if (evaluateArrivalCutoff(speedMph, nowMs)) {
             return@withContext false
         }
         val accuracyMeters = if (location.hasAccuracy()) location.accuracy else null
         if (accuracyMeters != null && (!accuracyMeters.isFinite() || accuracyMeters > MAX_VALID_ACCURACY_METERS)) {
-            resetAnchor()
+            // Skip momentary noisy fixes (> 45m) without resetting anchor so brief GPS blips <120s do not split <trkseg>
             return@withContext false
         }
-        // Lowered from 5.0 to 2.5 mph for stop-and-go crawl continuity (0 mph parked jitter stays quiet)
+        // Crawl recording threshold at 2.5 mph (parked 0 mph GNSS jitter stays quiet without breaking anchor)
         if (speedMph < MIN_RECORD_SPEED_MPH) return@withContext false
 
         val rawCurrent = LatLngPoint(location.latitude, location.longitude)
@@ -463,6 +522,7 @@ class RouteBreadcrumbRepository(
             lastAnchorTimestampMs = nowMs
             lastAnchorTripSessionId = tripSessionId
             lastAnchorHeadingDeg = currentHeading
+            lastSmoothedGnss = rawCurrent
             pendingStubSegment = null
             activeChainHasPersistedSegment = false
             freeDriveSnapWindow.clear()
@@ -479,7 +539,7 @@ class RouteBreadcrumbRepository(
             prevHeading
         }
 
-        // Start a fresh polyline anchor across separate trips, opposing passes, or gaps >= 30s / >= 150m / accuracy > 35m
+        // Start a fresh track segment only on genuine session restart, time gap >= 120s, or teleport jump > 250m
         if (!shouldConnectGap(
                 previousTripSessionId = lastAnchorTripSessionId,
                 currentTripSessionId = tripSessionId,
@@ -494,6 +554,7 @@ class RouteBreadcrumbRepository(
             lastAnchorTimestampMs = nowMs
             lastAnchorTripSessionId = tripSessionId
             lastAnchorHeadingDeg = effectiveHeading
+            lastSmoothedGnss = rawCurrent
             pendingStubSegment = null
             activeChainHasPersistedSegment = false
             freeDriveSnapWindow.clear()
@@ -539,7 +600,10 @@ class RouteBreadcrumbRepository(
             null
         }
 
-        // Tier 2: Free-Driving — snap sliding GPS window via TomTom Snap to Roads v1
+        // Tier 2: Free-Driving — opportunistic road-snap via TomTom Snap to Roads v1.
+        // The 5s throttle only rate-limits external snap API queries and NEVER blocks point commits:
+        // when throttled, offline, or rejected by spike filtering, we immediately commit the
+        // smoothed live GNSS point (accuracy <= 45m) and advance the snap window tail.
         val snappedPath: List<LatLngPoint>? = if (routeSnappedPath != null) {
             freeDriveSnapWindow.clear()
             routeSnappedPath
@@ -597,7 +661,8 @@ class RouteBreadcrumbRepository(
             persistedAny = insertPolylineSegments(continuousPath, prevTs, nowMs, tripSessionId)
             lastAnchor = continuousPath.last()
         } else {
-            // Fall back to smoothed GNSS coordinate when no spike-free road snap is available
+            // Immediately commit the smoothed live GNSS segment when Free-Drive road-snapping is
+            // throttled, offline, disabled, or spike-filtered so no segment is ever dropped.
             val targetEnd = smoothedCurrent
             val safeDistMeters = AheadFilter.haversineMeters(prev, targetEnd)
             val rawHops = kotlin.math.ceil(safeDistMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
@@ -642,6 +707,12 @@ class RouteBreadcrumbRepository(
             }
             persistedAny = wrote
             lastAnchor = targetEnd
+            // Advance snap window tail to the committed point so subsequent unthrottled snaps
+            // never backtrack over or duplicate already-committed smoothed GNSS segments.
+            freeDriveSnapWindow.clear()
+            freeDriveSnapWindow.addLast(
+                TomTomRoadSnapper.RawGpsFix(targetEnd.lat, targetEnd.lng, effectiveHeading, nowMs)
+            )
         }
 
         lastAnchorTimestampMs = nowMs
