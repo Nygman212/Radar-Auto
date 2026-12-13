@@ -21,7 +21,7 @@ enum class GeospatialExportFormat(
     val mimeType: String,
     val label: String
 ) {
-    GPX(extension = "gpx", mimeType = "application/gpx+xml", label = "GPX 1.1"),
+    GPX(extension = "txt", mimeType = "text/plain", label = "GPX 1.1"),
     GEOJSON(extension = "geojson", mimeType = "application/geo+json", label = "GeoJSON")
 }
 
@@ -581,12 +581,14 @@ object SessionGeospatialExporter {
     private fun isSessionGeospatialExportFile(file: File): Boolean {
         if (!file.isFile) return false
         val lower = file.name.lowercase(Locale.US)
-        return lower.endsWith(".gpx") || lower.endsWith(".geojson")
+        return lower.endsWith(".gpx") ||
+            lower.endsWith(".geojson") ||
+            (lower.startsWith("radarhud_session_") && lower.endsWith(".txt"))
     }
 
     /**
-     * Enforces oldest-first FIFO eviction on cached `.gpx` / `.geojson` session export files
-     * so total retained bytes never exceed [maxBytes] (default 20 MB).
+     * Enforces oldest-first FIFO eviction on cached GPX (`.txt` / legacy `.gpx`) and `.geojson`
+     * session export files so total retained bytes never exceed [maxBytes] (default 20 MB).
      */
     fun enforceExportFilesFifoCap(
         dir: File,
@@ -669,7 +671,11 @@ object SessionGeospatialExporter {
             dir.mkdirs()
         }
         val stamp = FILE_TS_FORMATTER.format(Instant.ofEpochMilli(nowMs))
-        val file = File(dir, "radarhud_session_${stamp}.${format.extension}")
+        val fileName = when (format) {
+            GeospatialExportFormat.GPX -> "radarhud_session_${stamp}_gpx.${format.extension}"
+            GeospatialExportFormat.GEOJSON -> "radarhud_session_${stamp}.${format.extension}"
+        }
+        val file = File(dir, fileName)
         file.writeText(content, Charsets.UTF_8)
         enforceExportFilesFifoCap(dir, MAX_STORAGE_BYTES)
         return file

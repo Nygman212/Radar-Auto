@@ -76,6 +76,7 @@ import com.example.state.RadarHudSettings
 import com.example.state.TrackedBogey
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
 import com.example.state.UnidenSensitivityMode
 import com.example.state.V1AnalyzerModeOption
 import com.example.ui.theme.LaserCrimson
@@ -116,12 +117,19 @@ internal fun ActiveBandBogeyTelemetryCard(
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
+    val connectedDeviceName = (connectionState as? UnidenConnectionState.Connected)?.deviceName
     val supportsArrows = detectorCapabilities.supportsArrows
-    val modelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+    val modelName = UnidenDetectorModel.displayModelName(
+        detectorCapabilities.modelName.ifBlank { "Radar Detector" },
+        connectedDeviceName
+    )
     val shortName = if (detectorCapabilities.adapterType == AdapterType.V1_GEN2) {
         "V1 Gen2"
     } else {
-        detectorCapabilities.shortName.ifBlank { "DET" }
+        UnidenDetectorModel.displayShortCode(
+            detectorCapabilities.shortName.ifBlank { "DET" },
+            connectedDeviceName
+        )
     }
 
     val prioritySortedBogeys = remember(trackedBogeys, normalizedBogeys, supportsArrows) {

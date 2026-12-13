@@ -60,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -86,6 +87,7 @@ import com.example.state.UnidenDetectorModel
 import com.example.state.V1AnalyzerModeOption
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+import com.example.uniden.RadarAdapterCoordinator
 
 @Composable
 fun DevicesScreen(
@@ -109,6 +111,10 @@ fun DevicesScreen(
     val sabreDiagnostic by viewModel.sabreDiagnostic.collectAsStateWithLifecycle()
     val sabreIpc by viewModel.sabreIpcDiagnostics.collectAsStateWithLifecycle()
     val r8Muted by viewModel.r8Muted.collectAsStateWithLifecycle()
+    val activeRadarAlert by viewModel.activeRadarAlert.collectAsStateWithLifecycle()
+    val instantMuteUntilMs by viewModel.instantMuteUntilMs.collectAsStateWithLifecycle()
+    val instantMuteRemainingSec by viewModel.instantMuteRemainingSec.collectAsStateWithLifecycle()
+    val manualMuteUntilMs by RadarAppState.manualMuteUntilMs.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val diagnosticsUnlocked = settings.diagnosticsUnlocked
     val isMotionLocked = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH && !passengerOverrideConfirmed
@@ -178,6 +184,21 @@ fun DevicesScreen(
     }
     LaunchedEffect(Unit) {
         viewModel.refreshSabrePluginState()
+    }
+    var muteTimerTransitionTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(manualMuteUntilMs, instantMuteUntilMs) {
+        val now = System.currentTimeMillis()
+        val nextDeadline = listOfNotNull(manualMuteUntilMs, instantMuteUntilMs)
+            .filter { it > now }
+            .minOrNull()
+        if (nextDeadline != null) {
+            kotlinx.coroutines.delay((nextDeadline - now + 25L).coerceAtLeast(25L))
+            RadarAppState.enforceMuteExpirations()
+            muteTimerTransitionTick++
+        } else if (manualMuteUntilMs != null || instantMuteUntilMs != null) {
+            RadarAppState.enforceMuteExpirations()
+            muteTimerTransitionTick++
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -293,20 +314,16 @@ fun DevicesScreen(
             // Live BLE Scanner, Uniden Model Selector & Telemetry Stream Status Card
             item(key = "r8_scanner_card", contentType = "scanner") {
                 val isConnected = unidenState is UnidenConnectionState.Connected
+                val connectedDeviceName = (unidenState as? UnidenConnectionState.Connected)?.deviceName
                 val rawModelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
-                val connectedNameUpper = (unidenState as? UnidenConnectionState.Connected)?.deviceName?.uppercase().orEmpty()
-                val activeModelName = if (
-                    Regex("""\b(R4|R8|R9)W\b|^R(4|8|9)W[@_\-\s]|UNIDEN\s*R(4|8|9)W""").containsMatchIn(connectedNameUpper) &&
-                    !rawModelName.endsWith("W")
-                ) {
-                    "${rawModelName}W"
-                } else {
-                    rawModelName
-                }
+                val activeModelName = UnidenDetectorModel.displayModelName(rawModelName, connectedDeviceName)
                 val activeShortName = if (detectorCapabilities.adapterType == AdapterType.V1_GEN2) {
                     "V1 Gen2"
                 } else {
-                    detectorCapabilities.shortName.ifBlank { "DET" }
+                    UnidenDetectorModel.displayShortCode(
+                        detectorCapabilities.shortName.ifBlank { "DET" },
+                        connectedDeviceName
+                    )
                 }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.card),
@@ -386,6 +403,7 @@ fun DevicesScreen(
                         // Hardware Family Selector (Auto-Detect, Uniden, V1 Gen2) + R4/R8/R9 sub-row + V1 Analyzer Mode
                         UnidenModelSelectorSection(
                             isConnected = isConnected,
+                            connectedDisplayModelName = activeModelName,
                             selectedAdapterType = settings.adapterType,
                             selectedModel = settings.unidenDetectorModel,
                             activeCapabilities = detectorCapabilities,
@@ -404,19 +422,48 @@ fun DevicesScreen(
                             isConnected = isConnected
                         )
 
+                        val isDevicesMuteActive = remember(
+                            r8Muted,
+                            activeRadarAlert,
+                            instantMuteUntilMs,
+                            instantMuteRemainingSec,
+                            manualMuteUntilMs,
+                            muteTimerTransitionTick
+                        ) {
+                            val nowMs = System.currentTimeMillis()
+                            val explicitSessionMute = RadarAdapterCoordinator.isManualMuteLatched() ||
+                                RadarAppState.isManualMuteActive(nowMs) ||
+                                RadarAppState.isInstantMuteActive(nowMs)
+                            if (explicitSessionMute) {
+                                true
+                            } else {
+                                val liveAlert = activeRadarAlert?.takeIf { !it.isGhostTail }
+                                liveAlert?.isMuted ?: r8Muted
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             OutlinedButton(
-                                onClick = { viewModel.toggleMuteR8() },
+                                onClick = {
+                                    if (isDevicesMuteActive) {
+                                        RadarAdapterCoordinator.unmuteAllAndSyncHardware()
+                                    } else {
+                                        if (r8Muted) {
+                                            RadarAppState.setR8Muted(muted = false, dispatchHardwareCommand = false)
+                                        }
+                                        viewModel.toggleMuteR8()
+                                    }
+                                },
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag("r8_devices_mute_button")
                             ) {
                                 Icon(
-                                    imageVector = if (r8Muted) {
+                                    imageVector = if (isDevicesMuteActive) {
                                         Icons.AutoMirrored.Filled.VolumeOff
                                     } else {
                                         Icons.AutoMirrored.Filled.VolumeUp
@@ -426,7 +473,7 @@ fun DevicesScreen(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 val muteBtnTarget = if (isConnected) activeShortName else "Radar"
-                                Text(if (r8Muted) "Unmute $muteBtnTarget" else "Mute $muteBtnTarget")
+                                Text(if (isDevicesMuteActive) "Unmute $muteBtnTarget" else "Mute $muteBtnTarget")
                             }
                             if (detectorCapabilities.supportsUserMark) {
                                 OutlinedButton(
@@ -513,7 +560,11 @@ fun DevicesScreen(
                                     )
                                     Text(
                                         text = if (allBluetoothDevices.isEmpty()) {
-                                            "Pair detector in Android Bluetooth first (1 BLE slot)"
+                                            if (settings.adapterType == AdapterType.V1_GEN2) {
+                                                "Tap Scan BLE to discover V1 Gen2 (no OS pairing needed)"
+                                            } else {
+                                                "Tap Scan BLE for V1 Gen2 or pair Uniden in Bluetooth"
+                                            }
                                         } else {
                                             "${allBluetoothDevices.size} paired / discovered device${if (allBluetoothDevices.size == 1) "" else "s"}"
                                         },
@@ -603,10 +654,14 @@ fun DevicesScreen(
                                                     val detectedBadge = if (isV1Badge) {
                                                         "V1 Gen2"
                                                     } else {
-                                                        UnidenDetectorModel.detectFromAdvertisedName(
+                                                        val detectedModel = UnidenDetectorModel.detectFromAdvertisedName(
                                                             selectedDevice.name,
                                                             settings.unidenDetectorModel
-                                                        ).shortCode
+                                                        )
+                                                        UnidenDetectorModel.displayShortCode(
+                                                            detectedModel.shortCode,
+                                                            selectedDevice.name
+                                                        )
                                                     }
                                                     Surface(
                                                         shape = RoundedCornerShape(6.dp),
@@ -712,10 +767,14 @@ fun DevicesScreen(
                                                             val detectedBadge = if (isV1Badge) {
                                                                 "V1 Gen2"
                                                             } else {
-                                                                UnidenDetectorModel.detectFromAdvertisedName(
+                                                                val detectedModel = UnidenDetectorModel.detectFromAdvertisedName(
                                                                     device.name,
                                                                     settings.unidenDetectorModel
-                                                                ).shortCode
+                                                                )
+                                                                UnidenDetectorModel.displayShortCode(
+                                                                    detectedModel.shortCode,
+                                                                    device.name
+                                                                )
                                                             }
                                                             Surface(
                                                                 shape = RoundedCornerShape(5.dp),
@@ -1307,10 +1366,10 @@ private fun BleRawPacketConsoleSlot(viewModel: RadarHudViewModel) {
     val bleVerboseRawDebug by viewModel.bleVerboseRawDebug.collectAsStateWithLifecycle()
     val unidenState by viewModel.unidenConnectionState.collectAsStateWithLifecycle()
     val detectorCapabilities by viewModel.activeDetectorCapabilities.collectAsStateWithLifecycle()
-    val connectedModelName = if (unidenState is UnidenConnectionState.Connected) {
-        detectorCapabilities.modelName.takeIf { it.isNotBlank() }
-    } else {
-        null
+    val connectedModelName = (unidenState as? UnidenConnectionState.Connected)?.let { connected ->
+        detectorCapabilities.modelName.takeIf { it.isNotBlank() }?.let { baseName ->
+            UnidenDetectorModel.displayModelName(baseName, connected.deviceName)
+        }
     }
 
     BleRawPacketConsoleCard(
@@ -1358,6 +1417,7 @@ private fun RssiBarsIndicator(rssiDbm: Int) {
 @Composable
 private fun UnidenModelSelectorSection(
     isConnected: Boolean,
+    connectedDisplayModelName: String,
     selectedAdapterType: AdapterType,
     selectedModel: UnidenDetectorModel,
     activeCapabilities: com.example.state.DetectorCapabilities,
@@ -1370,7 +1430,7 @@ private fun UnidenModelSelectorSection(
 ) {
     val colors = RadarTheme.colors
     val profileDisplayName = when {
-        isConnected -> activeCapabilities.modelName.ifBlank { "Radar" }
+        isConnected -> connectedDisplayModelName.ifBlank { activeCapabilities.modelName.ifBlank { "Radar" } }
         selectedAdapterType == AdapterType.AUTO -> "Auto-Detect"
         selectedAdapterType == AdapterType.V1_GEN2 -> "Valentine One V1 Gen2"
         else -> selectedModel.displayName

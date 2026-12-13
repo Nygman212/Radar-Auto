@@ -232,6 +232,7 @@ class TripSessionTracker {
         if (!active) {
             startSession(nowMs, destinationName)
         }
+        val effectiveBand = com.example.state.resolveBandForFrequencyMhz(band, frequencyMhz)
         val effectiveSpeedMph = speedMph?.takeIf { it.isFinite() } ?: lastKnownSpeedMph
         val isStationary = effectiveSpeedMph != null && effectiveSpeedMph < STATIONARY_SPEED_THRESHOLD_MPH
         val pinLat = lat?.takeIf { it.isFinite() } ?: lastLocation?.latitude
@@ -242,14 +243,14 @@ class TripSessionTracker {
         val keyDuplicate = lastSeenByKey != null && (nowMs - lastSeenByKey) < cooldownMs
 
         val roundedTenMhz = frequencyMhz?.takeIf { it > 0 }?.let { ((it + 5) / 10) * 10 }
-        val stationaryBucketKey = "stationary_${band.name}_${roundedTenMhz ?: "any"}"
+        val stationaryBucketKey = "stationary_${effectiveBand.name}_${roundedTenMhz ?: "any"}"
 
         var stationaryDuplicate = false
         if (isStationary) {
             stationaryRadarRecords.removeAll { (nowMs - it.lastSeenMs) >= STATIONARY_RADAR_COOLDOWN_MS }
             val lastSeenByBucket = lastRadarTimes[stationaryBucketKey]
             val matchingRecord = stationaryRadarRecords.firstOrNull { rec ->
-                if (rec.band != band) return@firstOrNull false
+                if (rec.band != effectiveBand) return@firstOrNull false
                 if ((nowMs - rec.lastSeenMs) >= STATIONARY_RADAR_COOLDOWN_MS) return@firstOrNull false
                 val freqClose = rec.frequencyMhz == null ||
                     frequencyMhz == null ||
@@ -278,7 +279,7 @@ class TripSessionTracker {
 
         if (!keyDuplicate && !stationaryDuplicate) {
             radarAlertCount++
-            bandAlertCounts[band] = (bandAlertCounts[band] ?: 0) + 1
+            bandAlertCounts[effectiveBand] = (bandAlertCounts[effectiveBand] ?: 0) + 1
             if (pinLat != null && pinLng != null && encounterPinsById.size < MAX_TRIP_ENCOUNTER_PINS) {
                 val pinId = "radar_${alertKey}_$radarAlertCount"
                 encounterPinsById[pinId] = TripEncounterPin(
@@ -286,13 +287,13 @@ class TripSessionTracker {
                     kind = TripEncounterKind.RADAR_HIT,
                     lat = pinLat,
                     lng = pinLng,
-                    label = label?.takeIf { it.isNotBlank() } ?: band.displayName
+                    label = label?.takeIf { it.isNotBlank() } ?: effectiveBand.displayName
                 )
             }
             if (isStationary) {
                 stationaryRadarRecords.add(
                     StationaryRadarRecord(
-                        band = band,
+                        band = effectiveBand,
                         frequencyMhz = frequencyMhz?.takeIf { it > 0 },
                         bucketKey = stationaryBucketKey,
                         lastSeenMs = nowMs,

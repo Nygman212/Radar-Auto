@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -38,7 +39,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Responsibilities:
  * 1. Connects to the Valentine ESP BLE GATT service (`92A0AFF4-9E05-11E2-AA59-F23C91AEC05E`)
  *    supporting both short and long Client-to-V1 write (`92A0B6D4` / `92A0B8D2`) and V1-to-Client
- *    notify (`92A0B2D4` / `92A0B4E0`) characteristics.
+ *    notify (`92A0B2CE` / `92A0B4E0`) characteristics.
  * 2. Gates all outbound ESP frames behind a post-MTU / post-CCCD serialized FIFO TX queue,
  *    automatically enqueuing `reqVersion` (`0x01`) and `reqStartAlertData` (`0x41`) upon
  *    handshake completion.
@@ -77,7 +78,7 @@ class V1Gen2Adapter(
         val ESP_SERVICE_UUID: UUID = UUID.fromString("92A0AFF4-9E05-11E2-AA59-F23C91AEC05E")
 
         // V1-to-Client Notify Characteristics (native V1 Gen2 & V1connection LE)
-        val V1_TO_CLIENT_SHORT_NOTIFY_UUID: UUID = UUID.fromString("92A0B2D4-9E05-11E2-AA59-F23C91AEC05E")
+        val V1_TO_CLIENT_SHORT_NOTIFY_UUID: UUID = UUID.fromString("92A0B2CE-9E05-11E2-AA59-F23C91AEC05E")
         val V1_TO_CLIENT_LONG_NOTIFY_UUID: UUID = UUID.fromString("92A0B4E0-9E05-11E2-AA59-F23C91AEC05E")
 
         // Client-to-V1 Write Characteristics (native V1 Gen2 & V1connection LE)
@@ -85,6 +86,9 @@ class V1Gen2Adapter(
         val CLIENT_TO_V1_LONG_WRITE_UUID: UUID = UUID.fromString("92A0B8D2-9E05-11E2-AA59-F23C91AEC05E")
 
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        val CCCD_ENABLE_NOTIFICATION_VALUE: ByteArray = byteArrayOf(0x01, 0x00)
+
+        private val V1G2_ADVERT_NAME_REGEX = Regex("""^V1G2[A-Z0-9_\-\s]*$""", RegexOption.IGNORE_CASE)
 
         val V1_GEN2_CAPABILITIES: DetectorCapabilities = DetectorCapabilities(
             modelName = "Valentine One V1 Gen2",
@@ -98,19 +102,59 @@ class V1Gen2Adapter(
         )
 
         /**
-         * Reusable advertisement matcher for Step 10.1b `DetectorBleUuidRegistry` registration.
+         * Reusable advertisement matcher for `DetectorBleUuidRegistry` registration.
+         * Matches connectable V1 Gen2 adverts (`V1G2xxxx` / ESP service
+         * `92a0aff4-9e05-11e2-aa59-f23c91aec05e`) without requiring OS Bluetooth bonding first.
          */
         val V1_SCAN_MATCHER: BleDetectorServiceMatcher = BleDetectorServiceMatcher { deviceName, serviceUuids ->
             val clean = deviceName?.trim().orEmpty()
-            val nameMatch = clean.contains("V1connection", ignoreCase = true) ||
+            val nameMatch = V1G2_ADVERT_NAME_REGEX.matches(clean) ||
+                clean.contains("V1G2", ignoreCase = true) ||
+                clean.contains("V1connection", ignoreCase = true) ||
                 clean.contains("V1C", ignoreCase = true) ||
                 clean.contains("Valentine", ignoreCase = true) ||
                 clean.startsWith("V1 ", ignoreCase = true) ||
                 clean.equals("V1", ignoreCase = true) ||
-                clean.contains("V1G2", ignoreCase = true) ||
-                clean.contains("V1 Gen2", ignoreCase = true)
+                clean.contains("V1 Gen2", ignoreCase = true) ||
+                clean.contains("V1Gen2", ignoreCase = true)
             val uuidMatch = serviceUuids.any { it == ESP_SERVICE_UUID }
             nameMatch || uuidMatch
+        }
+
+        /**
+         * Returns true when a connectable BLE advertisement matches a V1 Gen2 peripheral
+         * (`V1G2xxxx` or ESP service UUID `92a0aff4-9e05-11e2-aa59-f23c91aec05e`) without
+         * requiring OS bonding.
+         */
+        fun matchesConnectableAdvertisement(
+            deviceName: String?,
+            serviceUuids: List<UUID>,
+            isConnectable: Boolean = true
+        ): Boolean {
+            if (!isConnectable) return false
+            return V1_SCAN_MATCHER.matchesScanRecord(deviceName, serviceUuids)
+        }
+
+        /**
+         * Evaluates an Android BLE [ScanResult] for connectable V1 Gen2 discovery without
+         * checking or requiring `BluetoothDevice.BOND_BONDED`.
+         */
+        @SuppressLint("MissingPermission")
+        fun matchesConnectableScanResult(result: ScanResult): Boolean {
+            val connectable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                result.isConnectable
+            } else {
+                true
+            }
+            if (!connectable) return false
+            val recordName = result.scanRecord?.deviceName?.trim()?.takeIf { it.isNotBlank() }
+            val resolvedName = recordName ?: runCatching { result.device?.name }.getOrNull()
+            val serviceUuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
+            return matchesConnectableAdvertisement(
+                deviceName = resolvedName,
+                serviceUuids = serviceUuids,
+                isConnectable = true
+            )
         }
 
         private const val PREFERRED_ATT_MTU: Int = 247
@@ -161,6 +205,10 @@ class V1Gen2Adapter(
 
     @Volatile
     private var txInFlight: Boolean = false
+
+    private var cccdWriteInFlight: Boolean = false
+    private var cccdSequenceId: Long = 0L
+    private var activeCccdCharUuid: UUID? = null
 
     @Volatile
     private var servicesDiscoveryRequested: Boolean = false
@@ -849,57 +897,104 @@ class V1Gen2Adapter(
 
     @SuppressLint("MissingPermission")
     private fun enableNextNotifyCccd(gatt: BluetoothGatt) {
-        val nextChar = synchronized(txLock) { pendingCccdChars.removeFirstOrNull() }
-        if (nextChar == null) {
-            onGattHandshakeComplete()
-            return
-        }
-
-        val notifEnabled = runCatching { gatt.setCharacteristicNotification(nextChar, true) }.getOrDefault(false)
-        val cccd = nextChar.getDescriptor(CCCD_UUID)
-        if (!notifEnabled || cccd == null) {
-            BlePacketLogger.logDiagnosticEvent(
-                eventType = "V1_CCCD_SKIPPED",
-                detail = "Notify char ${BlePacketLogger.shortUuid(nextChar.uuid)} enabled=$notifEnabled cccdPresent=${cccd != null}",
-                characteristicLabel = "V1GATT"
-            )
-            enableNextNotifyCccd(gatt)
-            return
-        }
-
-        val writeStarted = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                    BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                gatt.writeDescriptor(cccd)
+        while (true) {
+            var queueDrained = false
+            var mySeq = 0L
+            val nextChar = synchronized(txLock) {
+                if (handshakeComplete || bluetoothGatt !== gatt || cccdWriteInFlight) {
+                    return
+                }
+                val ch = pendingCccdChars.removeFirstOrNull()
+                if (ch == null) {
+                    queueDrained = true
+                    null
+                } else {
+                    cccdWriteInFlight = true
+                    cccdSequenceId++
+                    mySeq = cccdSequenceId
+                    activeCccdCharUuid = ch.uuid
+                    ch
+                }
             }
-        }.getOrDefault(false)
+            if (queueDrained || nextChar == null) {
+                onGattHandshakeComplete()
+                return
+            }
 
-        BlePacketLogger.logEvent(
-            summary = "V1 CCCD enable ${BlePacketLogger.shortUuid(nextChar.uuid)} started=$writeStarted",
-            characteristicLabel = "V1GATT"
-        )
-
-        if (!writeStarted) {
-            enableNextNotifyCccd(gatt)
-            return
-        }
-
-        cccdSafetyJob?.cancel()
-        cccdSafetyJob = scope?.launch {
-            delay(CCCD_SAFETY_TIMEOUT_MS)
-            if (!handshakeComplete && bluetoothGatt === gatt) {
+            val notifEnabled = runCatching { gatt.setCharacteristicNotification(nextChar, true) }.getOrDefault(false)
+            val cccd = nextChar.getDescriptor(CCCD_UUID)
+            if (!notifEnabled || cccd == null) {
                 BlePacketLogger.logDiagnosticEvent(
-                    eventType = "V1_CCCD_SAFETY_FALLBACK",
-                    detail = "CCCD write callback delayed >${CCCD_SAFETY_TIMEOUT_MS}ms — advancing V1 handshake",
+                    eventType = "V1_CCCD_SKIPPED",
+                    detail = "Notify char ${BlePacketLogger.shortUuid(nextChar.uuid)} enabled=$notifEnabled cccdPresent=${cccd != null}",
                     characteristicLabel = "V1GATT"
                 )
-                enableNextNotifyCccd(gatt)
+                synchronized(txLock) {
+                    if (cccdSequenceId == mySeq) {
+                        cccdWriteInFlight = false
+                        activeCccdCharUuid = null
+                    }
+                }
+                continue
             }
+
+            val cccdEnablePayload = CCCD_ENABLE_NOTIFICATION_VALUE.copyOf()
+            val writeStarted = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeDescriptor(cccd, cccdEnablePayload) ==
+                        BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    cccd.value = cccdEnablePayload
+                    @Suppress("DEPRECATION")
+                    gatt.writeDescriptor(cccd)
+                }
+            }.getOrDefault(false)
+
+            BlePacketLogger.logEvent(
+                summary = "V1 CCCD enable (0x01,0x00) ${BlePacketLogger.shortUuid(nextChar.uuid)} started=$writeStarted",
+                characteristicLabel = "V1GATT"
+            )
+
+            if (!writeStarted) {
+                synchronized(txLock) {
+                    if (cccdSequenceId == mySeq) {
+                        cccdWriteInFlight = false
+                        activeCccdCharUuid = null
+                    }
+                }
+                continue
+            }
+
+            val targetCharUuid = nextChar.uuid
+            cccdSafetyJob?.cancel()
+            cccdSafetyJob = scope?.launch {
+                delay(CCCD_SAFETY_TIMEOUT_MS)
+                val stalled = synchronized(txLock) {
+                    if (!handshakeComplete &&
+                        bluetoothGatt === gatt &&
+                        cccdWriteInFlight &&
+                        cccdSequenceId == mySeq &&
+                        activeCccdCharUuid == targetCharUuid
+                    ) {
+                        cccdWriteInFlight = false
+                        activeCccdCharUuid = null
+                        cccdSequenceId++
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (stalled) {
+                    BlePacketLogger.logDiagnosticEvent(
+                        eventType = "V1_CCCD_SAFETY_FALLBACK",
+                        detail = "CCCD write callback delayed >${CCCD_SAFETY_TIMEOUT_MS}ms for ${BlePacketLogger.shortUuid(targetCharUuid)} (seq=$mySeq) — advancing V1 handshake",
+                        characteristicLabel = "V1GATT"
+                    )
+                    enableNextNotifyCccd(gatt)
+                }
+            }
+            return
         }
     }
 
@@ -924,6 +1019,9 @@ class V1Gen2Adapter(
         synchronized(txLock) {
             handshakeComplete = false
             txInFlight = false
+            cccdWriteInFlight = false
+            activeCccdCharUuid = null
+            cccdSequenceId++
             pendingCccdChars.clear()
             if (resetBuffers) {
                 txQueue.clear()
@@ -1109,6 +1207,9 @@ class V1Gen2Adapter(
 
             synchronized(txLock) {
                 pendingCccdChars.clear()
+                cccdWriteInFlight = false
+                activeCccdCharUuid = null
+                cccdSequenceId++
                 shortNotifyChar?.let { pendingCccdChars.addLast(it) }
                 longNotifyChar?.let { pendingCccdChars.addLast(it) }
             }
@@ -1121,10 +1222,39 @@ class V1Gen2Adapter(
             status: Int
         ) {
             if (bluetoothGatt !== gatt) return
+            val charUuid = descriptor.characteristic?.uuid
+            var activeSnapshot: UUID? = null
+            var inFlightSnapshot = false
+            val matchedInFlight = synchronized(txLock) {
+                activeSnapshot = activeCccdCharUuid
+                inFlightSnapshot = cccdWriteInFlight
+                if (cccdWriteInFlight &&
+                    descriptor.uuid == CCCD_UUID &&
+                    charUuid != null &&
+                    activeCccdCharUuid == charUuid
+                ) {
+                    cccdWriteInFlight = false
+                    activeCccdCharUuid = null
+                    cccdSequenceId++
+                    true
+                } else {
+                    false
+                }
+            }
+            val charLabel = charUuid?.let { BlePacketLogger.shortUuid(it) } ?: "unknown"
+            if (!matchedInFlight) {
+                val activeLabel = activeSnapshot?.let { BlePacketLogger.shortUuid(it) } ?: "none"
+                BlePacketLogger.logDiagnosticEvent(
+                    eventType = "V1_CCCD_STALE_CALLBACK",
+                    detail = "Ignored late/unexpected CCCD callback for $charLabel (status=$status, active=$activeLabel, inFlight=$inFlightSnapshot)",
+                    characteristicLabel = "V1GATT"
+                )
+                return
+            }
             cccdSafetyJob?.cancel()
             cccdSafetyJob = null
             BlePacketLogger.logEvent(
-                summary = "V1 CCCD write complete for ${BlePacketLogger.shortUuid(descriptor.characteristic.uuid)} (status=$status)",
+                summary = "V1 CCCD write complete for $charLabel (status=$status)",
                 characteristicLabel = "V1GATT"
             )
             enableNextNotifyCccd(gatt)

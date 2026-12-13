@@ -124,11 +124,15 @@ class TunnelDeadReckoningEngine(
     }
 
     /**
-     * Returns true when an incoming GNSS fix has degraded accuracy (> 35m) and a valid, non-stale
-     * prior anchor already exists, signaling the caller to hold the marker frozen instead of jumping.
+     * Returns true when an incoming GNSS fix has degraded accuracy (`> 35m`) and a valid, fresh
+     * `<= 35m` prior anchor already exists, signaling the caller to hold briefly instead of jumping.
      *
-     * Never blocks recovery from a noisy cold-start garage fix (> 35m) or a stale stationary
-     * garage anchor when a strictly better accuracy fix or fresh vehicle movement arrives.
+     * Pocket GNSS continuity (`36m..85m`, [POCKET_GNSS_MAX_ACCURACY_METERS]):
+     * - When no fresher `<= 35m` fix is available (anchor older than [STALE_FIX_TRIGGER_MS]),
+     *   or when the vehicle has fresh movement, or when recovering from a previous degraded/cold-start
+     *   fix, allows `36m..85m` fixes through so live HUD and navigation continuity are never starved
+     *   (while persistent breadcrumbs remain strictly gated to `<= 35m`).
+     * - Severe fixes (`> 85m`) remain blocked when a valid prior anchor exists.
      */
     @Synchronized
     fun isDegradedAccuracyFix(
@@ -140,7 +144,11 @@ class TunnelDeadReckoningEngine(
             return false
         }
 
-        // If the previous accepted anchor was itself > 35m, never lock out better/fresher/moving fixes
+        val isPocketGnssBand = location.accuracy.isFinite() &&
+            location.accuracy > MAX_VALID_ACCURACY_METERS &&
+            location.accuracy <= POCKET_GNSS_MAX_ACCURACY_METERS
+
+        // If the previous accepted anchor was itself > 35m, never lock out pocket/fresher/moving fixes
         val prevWasDegraded = prev.hasAccuracy() && prev.accuracy > MAX_VALID_ACCURACY_METERS
         val anchorAgeMs = (nowMs - lastLiveGnssMs).coerceAtLeast(0L)
         val incomingSpeedMps = if (location.hasSpeed() && location.speed.isFinite()) {
@@ -164,6 +172,12 @@ class TunnelDeadReckoningEngine(
             prevAccuracyRef > MAX_VALID_ACCURACY_METERS &&
             location.accuracy < (prevAccuracyRef - 1.0f)
 
+        // Allow 36m..85m pocket GNSS continuity whenever no fresher <= 35m fix is available
+        // or the vehicle is actively moving, preventing HUD/nav starvation.
+        if (isPocketGnssBand && (prevWasDegraded || anchorAgeMs > STALE_FIX_TRIGGER_MS || hasFreshMovement || strictlyBetterAccuracy)) {
+            return false
+        }
+
         if (prevWasDegraded) {
             return !(strictlyBetterAccuracy || anchorAgeMs > STALE_FIX_TRIGGER_MS || hasFreshMovement)
         }
@@ -182,8 +196,12 @@ class TunnelDeadReckoningEngine(
     fun onLiveGnssFix(location: Location, nowMs: Long = System.currentTimeMillis()): DeadReckoningState {
         val isIncomingAboveAccuracyThreshold = location.hasAccuracy() &&
             location.accuracy > MAX_VALID_ACCURACY_METERS
+        val isPocketGnssContinuityFix = isIncomingAboveAccuracyThreshold &&
+            location.accuracy.isFinite() &&
+            location.accuracy <= POCKET_GNSS_MAX_ACCURACY_METERS
 
-        // Degraded fix (accuracy > 35m) triggers GPS signal loss hold instead of overwriting a valid anchor
+        // Degraded fix (accuracy > 35m) triggers hold only when a fresher <= 35m anchor is active
+        // or accuracy exceeds the 85m pocket GNSS continuity ceiling.
         if (isDegradedAccuracyFix(location, nowMs)) {
             lastDegradedFixAccuracyMeters = location.accuracy
             if (degradedLossStartedMs == null) {
@@ -199,12 +217,23 @@ class TunnelDeadReckoningEngine(
         val hadExtrapolatedDisplacement = wasDrActive && drImputedMeters > 0.5
         val prevLive = lastLiveLocation
 
-        // Cold-start or garage-exit noisy fix (> 35m): let it pass through to update UI/speed
-        // without anchoring lastLiveLocation to a degraded indoor fix.
+        // Pocket GNSS continuity (36m..85m) or cold-start/garage-exit noisy fix: let it pass through
+        // to keep live HUD/nav moving without stalling in dead-reckoning hold.
         if (isIncomingAboveAccuracyThreshold) {
             lastDegradedFixAccuracyMeters = copy.accuracy
             if (copy.hasBearing()) {
                 lastKnownBearingDeg = normalizeBearing(copy.bearing.toDouble())
+            } else if (prevLive != null) {
+                val moved = AheadFilter.haversineMeters(
+                    LatLngPoint(prevLive.latitude, prevLive.longitude),
+                    LatLngPoint(copy.latitude, copy.longitude)
+                )
+                if (moved >= 3.0) {
+                    lastKnownBearingDeg = AheadFilter.bearingDegrees(
+                        LatLngPoint(prevLive.latitude, prevLive.longitude),
+                        LatLngPoint(copy.latitude, copy.longitude)
+                    )
+                }
             }
             if (copy.hasSpeed() && copy.speed.isFinite() && copy.speed >= 0f) {
                 if (copy.speed >= MIN_STEADY_SPEED_MPS) {
@@ -213,9 +242,28 @@ class TunnelDeadReckoningEngine(
                     lastSteadySpeedMps = 0.0
                 }
             }
-            // Release any stale stationary garage hold so the dead-reckoning loop doesn't
-            // snap the marker back to the old parked garage coordinate while exiting.
-            if (prevLive != null && !drActive) {
+            if (isPocketGnssContinuityFix) {
+                // Keep pocket GNSS continuity alive so tick() does not re-enter stale DR while moving
+                lastLiveLocation = copy
+                lastLiveGnssMs = nowMs
+                degradedLossStartedMs = null
+                drActive = false
+                drStartedMs = 0L
+                drLastTickMs = 0L
+                drImputedMeters = 0.0
+                drCapped = false
+                drRouteCursor = null
+                holdAnchorLat = null
+                holdAnchorLng = null
+                holdAnchorRouteSnapped = false
+                reconcileToLocation = null
+                ephemeralPreviewPath.clear()
+                lastIsImuStopped = false
+                lastSpeedSource = "GNSS"
+                imuTracker.onDropoutStateChanged(inDropout = false, seedSpeedMps = lastSteadySpeedMps, nowMs = nowMs)
+            } else if (prevLive != null && !drActive) {
+                // Release any stale stationary garage hold so the dead-reckoning loop doesn't
+                // snap the marker back to the old parked garage coordinate while exiting.
                 lastLiveLocation = null
                 lastLiveGnssMs = 0L
                 degradedLossStartedMs = null
@@ -888,6 +936,7 @@ class TunnelDeadReckoningEngine(
     companion object {
         const val PROVIDER_DEAD_RECKONING: String = "dead_reckoning"
         const val MAX_VALID_ACCURACY_METERS: Float = 35f
+        const val POCKET_GNSS_MAX_ACCURACY_METERS: Float = 85f
         const val STALE_FIX_TRIGGER_MS: Long = 1_500L
         const val HOLD_GRACE_PERIOD_MS: Long = 4_000L
         const val STOP_SPEED_MPS: Double = ImuMotionTracker.STOP_SPEED_MPS // 2.0 mph (0.89408 m/s)

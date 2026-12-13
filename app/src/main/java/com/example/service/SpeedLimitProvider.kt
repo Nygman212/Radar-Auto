@@ -131,7 +131,8 @@ class SpeedLimitProvider(
         val isHighwayContext = effectiveSpeedMph > HIGHWAY_PARALLEL_SNAP_GUARD_SPEED_MPH ||
             RadarAppState.drivingEnvironmentMode.value == DrivingEnvironmentMode.HIGHWAY
 
-        val url = buildReverseGeocodeUrl(location.latitude, location.longitude, apiKey)
+        val headingDeg = location.takeIf { it.hasBearing() && it.bearing.isFinite() }?.bearing?.toDouble()
+        val url = buildReverseGeocodeUrl(location.latitude, location.longitude, apiKey, headingDeg)
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", MapsConfig.USER_AGENT)
@@ -291,8 +292,13 @@ class SpeedLimitProvider(
         return candidate
     }
 
-    internal fun buildReverseGeocodeUrl(lat: Double, lng: Double, apiKey: String): String {
-        return String.format(
+    internal fun buildReverseGeocodeUrl(
+        lat: Double,
+        lng: Double,
+        apiKey: String,
+        headingDeg: Double? = null
+    ): String {
+        val baseUrl = String.format(
             Locale.US,
             "%s/reverseGeocode/%.6f,%.6f.json?key=%s&returnSpeedLimit=true&returnRoadUse=true&radius=%d",
             MapsConfig.TOMTOM_SEARCH_BASE_URL,
@@ -301,6 +307,12 @@ class SpeedLimitProvider(
             apiKey,
             SEARCH_RADIUS_METERS
         )
+        return if (headingDeg != null && headingDeg.isFinite()) {
+            val normalizedHeading = (((headingDeg % 360.0) + 360.0) % 360.0).roundToInt() % 360
+            "$baseUrl&heading=$normalizedHeading"
+        } else {
+            baseUrl
+        }
     }
 
     internal fun parseTomTomReverseGeocodeJson(

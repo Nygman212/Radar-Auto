@@ -34,6 +34,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -50,11 +51,7 @@ object DetectorBleUuidRegistry {
     private val matchers = CopyOnWriteArrayList<Pair<AdapterType, BleDetectorServiceMatcher>>().apply {
         add(
             AdapterType.UNIDEN to BleDetectorServiceMatcher { deviceName, serviceUuids ->
-                val cleanName = deviceName?.trim().orEmpty()
-                val nameMatch = cleanName.contains("R8", ignoreCase = true) ||
-                    cleanName.contains("R4", ignoreCase = true) ||
-                    cleanName.contains("R9", ignoreCase = true) ||
-                    cleanName.contains("Uniden", ignoreCase = true)
+                val nameMatch = UnidenR8BleManager.isLikelyUnidenName(deviceName)
                 val uuidMatch = serviceUuids.any { UnidenPacketParser.isKnownUnidenServiceUuid(it) }
                 nameMatch || uuidMatch
             }
@@ -194,6 +191,31 @@ class UnidenR8BleManager(
             return filters
         }
 
+        /**
+         * Selects BLE scan filters based on discovery mode and screen interactivity.
+         *
+         * Manual scans and screen-on passive discovery run unfiltered (empty list -> `null` passed
+         * to `startScan`) with software matching so unbonded Uniden pairing-mode adverts with
+         * suffixed names (e.g. `R8W@71`, `R8@38`, `R4@58`, `R9@*`, with or without `Uniden `
+         * prefix) are discovered even when advertising packets omit the Uniden service UUID.
+         * Screen-off passive discovery retains [buildHardwareScanFilters] for Android 8.1+
+         * hardware-offloaded background scanning.
+         */
+        internal fun resolveScanFiltersForMode(
+            isPassive: Boolean,
+            isScreenInteractive: Boolean,
+            preferredAddress: String = "",
+            bondedDetectorAddresses: Set<String> = emptySet()
+        ): List<ScanFilter> {
+            if (!isPassive || isScreenInteractive) {
+                return emptyList()
+            }
+            return buildHardwareScanFilters(
+                preferredAddress = preferredAddress,
+                bondedDetectorAddresses = bondedDetectorAddresses
+            )
+        }
+
         internal fun computeReconnectDelayMs(attempt: Int): Long {
             val clamped = attempt.coerceIn(0, 4)
             return (RECONNECT_BASE_DELAY_MS shl clamped).coerceAtMost(RECONNECT_MAX_DELAY_MS)
@@ -213,11 +235,15 @@ class UnidenR8BleManager(
             }
         }
 
-        private fun isLikelyUnidenName(name: String): Boolean {
-            return name.contains("R8", ignoreCase = true) ||
-                name.contains("R4", ignoreCase = true) ||
-                name.contains("R9", ignoreCase = true) ||
-                name.contains("Uniden", ignoreCase = true)
+        private val UNIDEN_BRAND_REGEX = Regex("""\bUNIDEN""")
+        private val UNIDEN_MODEL_NAME_REGEX = Regex("""^(?:UNIDEN[\s_\-]*)?R[489]W?(?:@.*|[\s_\-].*)?$""")
+
+        internal fun isLikelyUnidenName(name: String?): Boolean {
+            val clean = name?.trim().orEmpty()
+            if (clean.isEmpty()) return false
+            val upper = clean.uppercase(Locale.US)
+            return UNIDEN_BRAND_REGEX.containsMatchIn(upper) ||
+                UNIDEN_MODEL_NAME_REGEX.matches(upper)
         }
 
         internal fun isLikelyDetectorName(name: String): Boolean {
@@ -671,7 +697,9 @@ class UnidenR8BleManager(
             }
             .mapNotNull { it.address }
             .toSet()
-        val filters = buildHardwareScanFilters(
+        val filters = resolveScanFiltersForMode(
+            isPassive = true,
+            isScreenInteractive = isScreenInteractive(),
             preferredAddress = effectivePreferred,
             bondedDetectorAddresses = bondedUnidenAddresses
         )
@@ -680,13 +708,19 @@ class UnidenR8BleManager(
             .build()
 
         runCatching {
-            scanner.startScan(filters, settings, leScanCallback)
+            val activeFilters: List<ScanFilter>? = filters.ifEmpty { null }
+            scanner.startScan(activeFilters, settings, leScanCallback)
             isScanning = true
             RadarAppState.updateScanningBle(true)
             RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Scanning)
+            val filterSummary = if (filters.isEmpty()) {
+                "unfiltered pairing-mode"
+            } else {
+                "${filters.size} HW filters"
+            }
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Passive detector discovery started (${durationMs / 1000}s window, ${filters.size} HW filters)"
+                "Passive detector discovery started (${durationMs / 1000}s window, $filterSummary)"
             )
             armSessionDiscoveryDeadline(durationMs)
         }.onFailure { err ->
@@ -834,7 +868,9 @@ class UnidenR8BleManager(
             }
             .mapNotNull { it.address }
             .toSet()
-        val filters = buildHardwareScanFilters(
+        val filters = resolveScanFiltersForMode(
+            isPassive = false,
+            isScreenInteractive = isScreenInteractive(),
             preferredAddress = preferred,
             bondedDetectorAddresses = bondedUnidenAddresses
         )
@@ -843,7 +879,8 @@ class UnidenR8BleManager(
             .build()
 
         runCatching {
-            scanner.startScan(filters, settings, leScanCallback)
+            val activeFilters: List<ScanFilter>? = filters.ifEmpty { null }
+            scanner.startScan(activeFilters, settings, leScanCallback)
             isScanning = true
             RadarAppState.updateScanningBle(true)
             if (RadarAppState.unidenConnectionState.value is UnidenConnectionState.Disconnected ||
@@ -851,9 +888,14 @@ class UnidenR8BleManager(
             ) {
                 RadarAppState.updateUnidenConnectionState(UnidenConnectionState.Scanning)
             }
+            val filterSummary = if (filters.isEmpty()) {
+                "unfiltered pairing-mode"
+            } else {
+                "${filters.size} HW filters"
+            }
             RadarAppState.appendLog(
                 "R8 BLE",
-                "Started BLE scan for radar detector (${durationMs / 1000}s, ${filters.size} HW filters)"
+                "Started BLE scan for radar detector (${durationMs / 1000}s, $filterSummary)"
             )
 
             scanTimeoutJob?.cancel()
@@ -924,22 +966,62 @@ class UnidenR8BleManager(
     private fun processScanResult(result: ScanResult) {
         val device = result.device ?: return
         val address = device.address ?: return
-        val recordName = result.scanRecord?.deviceName
-        val deviceName = recordName?.takeIf { it.isNotBlank() }
-            ?: runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: ""
-
-        val serviceUuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
-        if (serviceUuids.isNotEmpty()) {
-            discoveredServiceUuids[address] = serviceUuids
+        val recordName = result.scanRecord?.deviceName?.trim()?.takeIf { it.isNotBlank() }
+        val cachedDeviceName = runCatching { device.name }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }
+        val previousEntryName = scannedEntries[address]?.name?.trim()?.takeIf {
+            it.isNotBlank() && it != "Radar Detector" && it != "Valentine One V1 Gen2"
         }
-        val likelyKnownDetector = isLikelyDetectorName(deviceName) ||
-            DetectorBleUuidRegistry.matchesAnyRegisteredDetector(deviceName, serviceUuids)
+        val deviceName = recordName ?: cachedDeviceName ?: previousEntryName ?: ""
 
-        if (deviceName.isBlank() && !likelyKnownDetector) return
+        val packetUuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
+        val candidateServiceUuids = if (packetUuids.isNotEmpty()) {
+            (discoveredServiceUuids[address].orEmpty() + packetUuids).distinct()
+        } else {
+            discoveredServiceUuids[address].orEmpty()
+        }
+        val isConnectable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            result.isConnectable
+        } else {
+            true
+        }
+        val matchesUniden = isLikelyUnidenName(deviceName) ||
+            (cachedDeviceName != null && cachedDeviceName != deviceName && isLikelyUnidenName(cachedDeviceName)) ||
+            DetectorBleUuidRegistry.matchesAdapterType(AdapterType.UNIDEN, deviceName, candidateServiceUuids)
+        val looksLikeV1Advert = DetectorBleUuidRegistry.matchesAdapterType(
+            AdapterType.V1_GEN2,
+            deviceName,
+            candidateServiceUuids
+        ) || (
+            cachedDeviceName != null && cachedDeviceName != deviceName &&
+                DetectorBleUuidRegistry.matchesAdapterType(AdapterType.V1_GEN2, cachedDeviceName, candidateServiceUuids)
+            )
+        val matchesConnectableV1 = V1Gen2Adapter.matchesConnectableScanResult(result) ||
+            (
+                looksLikeV1Advert && V1Gen2Adapter.matchesConnectableAdvertisement(
+                    deviceName = deviceName,
+                    serviceUuids = candidateServiceUuids,
+                    isConnectable = isConnectable
+                )
+                )
+
+        // Filter out non-connectable V1G2/ESP adverts before caching UUIDs, displaying, or auto-attaching.
+        if (!matchesUniden && looksLikeV1Advert && !matchesConnectableV1) {
+            return
+        }
+
+        if (packetUuids.isNotEmpty()) {
+            discoveredServiceUuids[address] = candidateServiceUuids
+        }
+        val likelyKnownDetector = matchesUniden || matchesConnectableV1
+
+        val preferred = RadarAppState.settings.value.preferredR8Address.trim()
+        val matchesPreferred = preferred.isNotBlank() && address.equals(preferred, ignoreCase = true)
+
+        if (isPassiveSessionDiscovery && !likelyKnownDetector && !matchesPreferred) return
+        if (deviceName.isBlank() && !likelyKnownDetector && !matchesPreferred) return
 
         val displayName = deviceName.ifBlank {
-            if (DetectorBleUuidRegistry.matchesAdapterType(AdapterType.V1_GEN2, deviceName, serviceUuids)) {
+            if (matchesConnectableV1) {
                 "Valentine One V1 Gen2"
             } else {
                 "Radar Detector"
@@ -965,8 +1047,6 @@ class UnidenR8BleManager(
 
         // If user has no linked detector yet and this scan discovered a known radar detector, auto-attach if idle/scanning
         val currentConn = RadarAppState.unidenConnectionState.value
-        val preferred = RadarAppState.settings.value.preferredR8Address
-        val matchesPreferred = preferred.isNotBlank() && address.equals(preferred, ignoreCase = true)
         if (!manualDisconnect &&
             (currentConn is UnidenConnectionState.Scanning || currentConn is UnidenConnectionState.PairingRequired) &&
             (matchesPreferred || likelyKnownDetector)
@@ -1888,8 +1968,10 @@ class UnidenR8BleManager(
             }
 
             runCatching { g.readRemoteRssi() }
-            val deviceName = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Radar Detector"
             val addr = g.device?.address ?: ""
+            val deviceName = runCatching { g.device?.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: scannedEntries[addr]?.name?.takeIf { it.isNotBlank() }
+                ?: "Radar Detector"
             isPassiveSessionDiscovery = false
             sessionDiscoveryDeadlineJob?.cancel()
             sessionDiscoveryDeadlineJob = null

@@ -840,7 +840,24 @@ class RadarForegroundService : Service() {
                         speedLimitMph = resolved.speedLimitMph,
                         snapshot = resolved.snapshot
                     )
+                    unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+                        speedMph = resolved.speedMph,
+                        speedLimitMph = resolved.speedLimitMph,
+                        cachedAutoMuteZones = cachedAutoMuteZones,
+                        cachedLockoutRules = cachedLockoutRules,
+                        nowMs = nowMs
+                    )
                     val hwSpeedMph = sample.speedMph
+                    if (hwSpeedMph >= GpsSignalLossMonitor.MOVING_FALSE_GARAGE_GUARD_MPH) {
+                        val clearedLossState = gpsSignalLossMonitor.clearFalseGarageIfMoving(
+                            liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs),
+                            carHardwareSpeedMph = hwSpeedMph,
+                            inExplicitTunnel = isInExplicitSavedTunnel(nowMs)
+                        )
+                        if (clearedLossState != RadarAppState.gpsLossMuteState.value) {
+                            handleGpsLossStateTransition(clearedLossState, null, nowMs)
+                        }
+                    }
                     if (hwSpeedMph >= LocationTrackingController.STATIONARY_THRESHOLD_MPH) {
                         locationController.wakeFromExternalSpeed(
                             speedMph = hwSpeedMph,
@@ -849,6 +866,21 @@ class RadarForegroundService : Service() {
                         )
                     }
                 }
+            }
+        }
+        serviceScope.launch {
+            var lastEvaluatedLimit: Int? = RadarAppState.speedLimitMph.value
+            RadarAppState.speedLimitMph.collect { nextLimit ->
+                if (nextLimit == lastEvaluatedLimit) return@collect
+                lastEvaluatedLimit = nextLimit
+                if (isSimulationIsolationActive()) return@collect
+                unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+                    speedMph = RadarAppState.currentSpeedMph.value,
+                    speedLimitMph = nextLimit,
+                    cachedAutoMuteZones = cachedAutoMuteZones,
+                    cachedLockoutRules = cachedLockoutRules,
+                    nowMs = System.currentTimeMillis()
+                )
             }
         }
         adapterCoordinator.startStateCollectors()
@@ -957,11 +989,11 @@ class RadarForegroundService : Service() {
     }
 
     private fun drainPendingStartupNavigationCommands() {
-        val pending = RadarAppState.drainPendingNavigationCommands()
+        val pending = RadarAppState.drainPendingColdStartCommands()
         if (pending.isNotEmpty()) {
             RadarAppState.appendLog(
-                "NAV",
-                "Draining ${pending.size} queued cold-start navigation command(s)"
+                "SERVICE",
+                "Draining ${pending.size} queued cold-start command(s)"
             )
             pending.forEach { command ->
                 handleRadarCommand(command)
@@ -1126,7 +1158,7 @@ class RadarForegroundService : Service() {
                 RadarAppState.updateGpsLossMuteState(nextState)
                 if (savedZone != null) {
                     lastGpsLossMuteAnnouncedZoneId = savedZone.id
-                    bleManager.sendMuteCommand()
+                    adapterCoordinator.sendMuteCommand()
                     RadarAppState.updateActiveRadarAlert(null)
                     if (!RadarAppState.isSimulationLoopActive.value &&
                         !SelfModeDriveReplayEngine.isSyntheticReplayActive()
@@ -1507,6 +1539,13 @@ class RadarForegroundService : Service() {
                 speedLimitMph = arbitratedNow.speedLimitMph,
                 snapshot = arbitratedNow.snapshot
             )
+            unidenCoordinator.reevaluateActiveAlertForSpeedOrLimitChange(
+                speedMph = arbitratedNow.speedMph,
+                speedLimitMph = arbitratedNow.speedLimitMph,
+                cachedAutoMuteZones = cachedAutoMuteZones,
+                cachedLockoutRules = cachedLockoutRules,
+                nowMs = nowMs
+            )
             // Keep phone GNSS health monitor updated on live 35m..85m fixes so exiting a garage
             // with active phone GNSS never starves the 6.5s watchdog into a false GPS LOST banner.
             val activeRoadForMonitor = RadarAppState.currentRoadName.value
@@ -1517,7 +1556,8 @@ class RadarForegroundService : Service() {
                 roadName = activeRoadForMonitor,
                 savedZones = cachedGpsLossZones,
                 nowMs = nowMs,
-                speedMph = arbitratedNow.speedMph
+                speedMph = arbitratedNow.speedMph,
+                carHardwareSpeedMph = resolveCarHardwareSpeedMph(nowMs)
             )
             handleGpsLossStateTransition(degradedLossState, degradedMatchedZone, nowMs)
             val externalWakeMph = maxOf(carHwMph, arbitratedNow.speedMph)
@@ -1528,9 +1568,9 @@ class RadarForegroundService : Service() {
                     nowMs = nowMs
                 )
             }
-            // Forward live urban GNSS fixes up to 85m accuracy to NavigatorHolder (and RadarAppState
+            // Forward live urban/pocket GNSS fixes up to 85m accuracy to NavigatorHolder (and RadarAppState
             // when dead-reckoning is not actively projecting) so turns under tree cover or buildings
-            // never starve off-route detection, while allowing <= 45m fixes to continue breadcrumbs.
+            // never starve off-route detection, while strictly gating persistent breadcrumbs to <= 35m.
             if (shouldForwardUrbanGnssToNavigator(enrichedLocation)) {
                 if (!drState.isActive && !drState.isReconciling) {
                     RadarAppState.updateLocation(enrichedLocation)
@@ -1676,7 +1716,8 @@ class RadarForegroundService : Service() {
             roadName = activeRoadName,
             savedZones = cachedGpsLossZones,
             nowMs = nowMs,
-            speedMph = speedMph
+            speedMph = speedMph,
+            carHardwareSpeedMph = resolveCarHardwareSpeedMph(nowMs)
         )
         handleGpsLossStateTransition(gpsLossState, matchedLossZone, nowMs)
         evaluateAndPublishStandaloneLockoutCue(enrichedLocation)
@@ -1830,7 +1871,10 @@ class RadarForegroundService : Service() {
                 val nowMs = System.currentTimeMillis()
                 val (nextState, matchedZone) = gpsSignalLossMonitor.onWatchdogTick(
                     savedZones = cachedGpsLossZones,
-                    nowMs = nowMs
+                    nowMs = nowMs,
+                    liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs),
+                    carHardwareSpeedMph = resolveCarHardwareSpeedMph(nowMs),
+                    inExplicitTunnel = isInExplicitSavedTunnel(nowMs)
                 )
                 handleGpsLossStateTransition(nextState, matchedZone, nowMs)
             }
@@ -1926,16 +1970,49 @@ class RadarForegroundService : Service() {
         }
     }
 
+    private fun resolveCarHardwareSpeedMph(nowMs: Long = System.currentTimeMillis()): Double? {
+        val sample = RadarAppState.carHardwareSpeedSample.value ?: return null
+        val ageMs = (nowMs - sample.updatedAtMs).coerceAtLeast(0L)
+        if (ageMs > TunnelDeadReckoningEngine.CAR_SPEED_STALE_MS) return null
+        return sample.speedMph.takeIf { it.isFinite() && it >= 0.0 }
+    }
+
+    private fun resolveLiveGnssLockSpeedMph(nowMs: Long = System.currentTimeMillis()): Double? {
+        if (!RadarAppState.hasLivePhoneGnssFix(nowMs)) return null
+        val loc = RadarAppState.currentLocation.value ?: return null
+        if (loc.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING ||
+            loc.provider == SelfModeDriveReplayEngine.PROVIDER_SIMULATION_REPLAY
+        ) {
+            return null
+        }
+        if (!loc.hasSpeed() || !loc.speed.isFinite() || loc.speed < 0f) return null
+        return loc.speed * SpeedSourceArbitrator.MPS_TO_MPH
+    }
+
+    private fun isInExplicitSavedTunnel(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val loc = RadarAppState.currentLocation.value ?: return false
+        return TunnelDeadReckoningEngine.isPointInTomTomTunnel(
+            point = LatLngPoint(loc.latitude, loc.longitude),
+            routePoints = RadarAppState.routePoints.value,
+            tunnelPointRanges = RadarAppState.routeTunnelPointRanges.value
+        )
+    }
+
     private fun handleGpsLossStateTransition(
         nextState: com.example.state.GpsLossMuteState,
         matchedZone: GpsLossZone?,
         nowMs: Long
     ) {
         val prevState = RadarAppState.gpsLossMuteState.value
+        val movingFalseGarageGuarded = !isInExplicitSavedTunnel(nowMs) &&
+            GpsSignalLossMonitor.isMovingFalseGarageGuarded(
+                liveGnssSpeedMph = resolveLiveGnssLockSpeedMph(nowMs),
+                carHardwareSpeedMph = resolveCarHardwareSpeedMph(nowMs)
+            )
         val effectiveState = if (
             !isSimulationIsolationActive() &&
             (nextState.shouldPromptSaveZone || (nextState.isGpsLost && !nextState.isMutedForGpsLoss)) &&
-            RadarAppState.hasLivePhoneGnssFix(nowMs)
+            (RadarAppState.hasLivePhoneGnssFix(nowMs) || movingFalseGarageGuarded)
         ) {
             com.example.state.GpsLossMuteState()
         } else {
@@ -1944,7 +2021,7 @@ class RadarForegroundService : Service() {
         RadarAppState.updateGpsLossMuteState(effectiveState)
 
         if (effectiveState.isMutedForGpsLoss && !prevState.isMutedForGpsLoss) {
-            bleManager.sendMuteCommand()
+            adapterCoordinator.sendMuteCommand()
             RadarAppState.updateActiveRadarAlert(null)
             val zoneLabel = matchedZone?.label ?: effectiveState.matchedZoneLabel ?: "Saved Dead Zone"
             if (matchedZone != null && matchedZone.id != lastGpsLossMuteAnnouncedZoneId) {
@@ -2054,8 +2131,17 @@ class RadarForegroundService : Service() {
             cachedLockoutRules = cachedLockoutRules,
             nowMs = nowMs
         )
-        val preferredStreet = resolved.formattedAddress?.takeIf { it.isNotBlank() }
-            ?: resolved.roadName?.takeIf { it.isNotBlank() }
+        val isExplicitHighway = LocationDrivingModeClassifier.isExplicitHighwayMetadata(
+            roadName = resolved.roadName,
+            roadUseTags = resolved.roadUseTags
+        )
+        val preferredStreet = if (isExplicitHighway) {
+            resolved.roadName?.takeIf { it.isNotBlank() }
+                ?: resolved.formattedAddress?.takeIf { it.isNotBlank() }
+        } else {
+            resolved.formattedAddress?.takeIf { it.isNotBlank() }
+                ?: resolved.roadName?.takeIf { it.isNotBlank() }
+        }
         if (!preferredStreet.isNullOrBlank()) lastKnownStreet = preferredStreet
         if (!resolved.city.isNullOrBlank()) lastKnownCity = resolved.city
         if (!resolved.state.isNullOrBlank()) lastKnownState = resolved.state
@@ -2175,7 +2261,7 @@ class RadarForegroundService : Service() {
             clearPendingBreadcrumbQueue()
             return
         }
-        // Gate persistent 7-day live GNSS breadcrumb recording to <= 45.0m accuracy
+        // Gate persistent 7-day live GNSS breadcrumb recording strictly to <= 35.0m accuracy
         if (!isDeadReckoned && !isAccurateEnoughForBreadcrumbRecording(location)) {
             return
         }
@@ -3519,10 +3605,15 @@ class RadarForegroundService : Service() {
             (RadarAppState.tripCompleted.value || RadarAppState.completedTripSummary.value != null)
         explicitTripEndPending = false
         if (isDestinationArrivalRollover) {
-            // Keep appending live breadcrumb points after approaching a destination until the trip
-            // is explicitly ended or the vehicle stays stationary (< 2.0 mph) for 15 continuous seconds.
+            // Roll over breadcrumbTripSessionId cleanly on destination arrival so post-arrival
+            // fixes never bleed into the completed trip's breadcrumb session, while preserving
+            // the stationary cutoff tracker for post-arrival idle shutdown.
+            arrivalBreadcrumbCutoffJob?.cancel()
+            arrivalBreadcrumbCutoffJob = null
+            clearPendingBreadcrumbQueue()
             val nowMs = System.currentTimeMillis()
             breadcrumbRepository.markDestinationApproached(nowMs)
+            breadcrumbTripSessionId = currentTripSessionId
             evaluatePostArrivalBreadcrumbCutoff(RadarAppState.currentSpeedMph.value, nowMs)
             if (breadcrumbRepository.isAwaitingArrivalCutoff()) {
                 startArrivalBreadcrumbCutoffWatcher()

@@ -60,68 +60,96 @@ class CarHardwareTelemetryBridge(
     private var gyroscopeRegistered: Boolean = false
     private var compassRegistered: Boolean = false
 
+    private var carSensorsFallbackLogged: Boolean = false
     private val skippedChannels = mutableSetOf<CarHardwareChannel>()
 
+    /**
+     * True when all `CarSensors` channels are unavailable/skipped and telemetry has fallen back
+     * cleanly to `CarInfo` + phone GNSS/IMU sensors.
+     */
+    val isCarSensorsFallbackActive: Boolean
+        get() = CAR_SENSOR_CHANNELS.all { it in skippedChannels }
+
     private val modelListener = OnCarDataAvailableListener<Model> { model ->
-        CarHardwareSnoopLogger.logModel(model)
-        val make = model.manufacturer.value
-        val modelName = model.name.value
-        val year = model.year.value
-        RadarAppState.updateCarHardwareModelInfo(
-            make = make,
-            model = modelName,
-            year = year
-        )
+        runIsolatedCallback(CarHardwareChannel.MODEL, "onModelAvailable") {
+            CarHardwareSnoopLogger.logModel(model)
+            val make = model.manufacturer.value
+            val modelName = model.name.value
+            val year = model.year.value
+            RadarAppState.updateCarHardwareModelInfo(
+                make = make,
+                model = modelName,
+                year = year
+            )
+        }
     }
 
     private val energyProfileListener = OnCarDataAvailableListener<EnergyProfile> { profile ->
-        CarHardwareSnoopLogger.logEnergyProfile(profile)
+        runIsolatedCallback(CarHardwareChannel.ENERGY_PROFILE, "onEnergyProfileAvailable") {
+            CarHardwareSnoopLogger.logEnergyProfile(profile)
+        }
     }
 
     private val energyLevelListener = OnCarDataAvailableListener<EnergyLevel> { level ->
-        CarHardwareSnoopLogger.logEnergyLevel(level)
+        runIsolatedCallback(CarHardwareChannel.ENERGY_LEVEL, "onEnergyLevelAvailable") {
+            CarHardwareSnoopLogger.logEnergyLevel(level)
+        }
     }
 
     private val speedListener = OnCarDataAvailableListener<Speed> { speed ->
-        val nowMs = System.currentTimeMillis()
-        CarHardwareSnoopLogger.logSpeed(speed, nowMs = nowMs)
+        runIsolatedCallback(CarHardwareChannel.SPEED, "onSpeedAvailable") {
+            val nowMs = System.currentTimeMillis()
+            CarHardwareSnoopLogger.logSpeed(speed, nowMs = nowMs)
 
-        if (RadarAppState.isSimulationLoopActive.value ||
-            SelfModeDriveReplayEngine.isRunning.value ||
-            SelfModeDriveReplayEngine.isSyntheticReplayActive()
-        ) {
-            return@OnCarDataAvailableListener
-        }
-        // Prefer head-unit displaySpeedMetersPerSecond (matches cluster/dash readout), falling back to rawSpeedMetersPerSecond.
-        val vehicleSpeedMps = speed.displaySpeedMetersPerSecond.value?.toDouble()
-            ?: speed.rawSpeedMetersPerSecond.value?.toDouble()
-        if (vehicleSpeedMps != null && vehicleSpeedMps.isFinite() && vehicleSpeedMps >= 0.0) {
-            RadarAppState.updateCarHardwareSpeedMps(vehicleSpeedMps, updatedAtMs = nowMs)
+            if (RadarAppState.isSimulationLoopActive.value ||
+                SelfModeDriveReplayEngine.isRunning.value ||
+                SelfModeDriveReplayEngine.isSyntheticReplayActive()
+            ) {
+                return@runIsolatedCallback
+            }
+            // Prefer head-unit displaySpeedMetersPerSecond (matches cluster/dash readout), falling back to rawSpeedMetersPerSecond.
+            val vehicleSpeedMps = speed.displaySpeedMetersPerSecond.value?.toDouble()
+                ?: speed.rawSpeedMetersPerSecond.value?.toDouble()
+            if (vehicleSpeedMps != null && vehicleSpeedMps.isFinite() && vehicleSpeedMps >= 0.0) {
+                RadarAppState.updateCarHardwareSpeedMps(vehicleSpeedMps, updatedAtMs = nowMs)
+            }
         }
     }
 
     private val mileageListener = OnCarDataAvailableListener<Mileage> { mileage ->
-        CarHardwareSnoopLogger.logMileage(mileage)
+        runIsolatedCallback(CarHardwareChannel.MILEAGE, "onMileageAvailable") {
+            CarHardwareSnoopLogger.logMileage(mileage)
+        }
     }
 
     private val tollListener = OnCarDataAvailableListener<TollCard> { tollCard ->
-        CarHardwareSnoopLogger.logTollCard(tollCard)
+        runIsolatedCallback(CarHardwareChannel.TOLL_CARD, "onTollCardAvailable") {
+            CarHardwareSnoopLogger.logTollCard(tollCard)
+        }
     }
 
     private val carLocationListener = OnCarDataAvailableListener<CarHardwareLocation> { carLocation ->
-        CarHardwareSnoopLogger.logCarHardwareLocation(carLocation)
+        runIsolatedCallback(CarHardwareChannel.CAR_HARDWARE_LOCATION, "onCarHardwareLocationAvailable") {
+            CarHardwareSnoopLogger.logCarHardwareLocation(carLocation)
+        }
     }
 
     private val accelerometerListener = OnCarDataAvailableListener<Accelerometer> { accelerometer ->
-        CarHardwareSnoopLogger.logAccelerometer(accelerometer)
+        runIsolatedCallback(CarHardwareChannel.ACCELEROMETER, "onAccelerometerAvailable") {
+            CarHardwareSnoopLogger.logAccelerometer(accelerometer)
+        }
     }
 
     private val gyroscopeListener = OnCarDataAvailableListener<Gyroscope> { gyroscope ->
-        CarHardwareSnoopLogger.logGyroscope(gyroscope)
+        runIsolatedCallback(CarHardwareChannel.GYROSCOPE, "onGyroscopeAvailable") {
+            CarHardwareSnoopLogger.logGyroscope(gyroscope)
+        }
     }
 
     private val compassListener = OnCarDataAvailableListener<Compass> { compass ->
-        CarHardwareSnoopLogger.logCompass(compass)
+        runIsolatedCallback(CarHardwareChannel.COMPASS, "onCompassAvailable") {
+            CarHardwareSnoopLogger.logCompass(compass)
+        }
     }
 
     /**
@@ -232,6 +260,7 @@ class CarHardwareTelemetryBridge(
         compassRegistered = false
         permissionsRequested = false
         lowApiLogged = false
+        carSensorsFallbackLogged = false
         skippedChannels.clear()
 
         RadarAppState.updateCarHardwareSpeedMps(null)
@@ -335,7 +364,10 @@ class CarHardwareTelemetryBridge(
             return
         }
 
-        val executor = ContextCompat.getMainExecutor(carContext)
+        val executor = runCatching { ContextCompat.getMainExecutor(carContext) }.getOrElse { err ->
+            logManagerFailure(err, "getMainExecutor")
+            return
+        }
 
         val carInfo = runCatching { hardwareManager.carInfo }.getOrElse { err ->
             logCarInfoGroupFailure(err)
@@ -351,6 +383,11 @@ class CarHardwareTelemetryBridge(
         }
         if (carSensors != null) {
             registerCarSensorChannels(carSensors, executor)
+            if (isCarSensorsFallbackActive) {
+                logCarSensorsFallbackOnce("all sensor channels unavailable/skipped")
+            }
+        } else {
+            logCarSensorsFallbackOnce("CarSensors binding unavailable")
         }
     }
 
@@ -565,29 +602,59 @@ class CarHardwareTelemetryBridge(
         }
     }
 
+    private inline fun runIsolatedCallback(
+        channel: CarHardwareChannel,
+        operation: String,
+        block: () -> Unit
+    ) {
+        runCatching {
+            block()
+        }.onFailure { err ->
+            CarHardwareSnoopLogger.logChannelException(
+                channel = channel,
+                throwable = err,
+                detail = "$operation callback failed"
+            )
+            if (channel in CAR_SENSOR_CHANNELS) {
+                logCarSensorsFallbackOnce("$operation threw ${err.javaClass.simpleName}")
+            }
+        }
+    }
+
     private fun logCarSensorsGroupFailure(err: Throwable) {
-        val sensorChannels = listOf(
-            CarHardwareChannel.CAR_HARDWARE_LOCATION,
-            CarHardwareChannel.ACCELEROMETER,
-            CarHardwareChannel.GYROSCOPE,
-            CarHardwareChannel.COMPASS
-        )
-        for (channel in sensorChannels) {
+        for (channel in CAR_SENSOR_CHANNELS) {
             if (channel !in skippedChannels) {
                 CarHardwareSnoopLogger.logChannelException(
                     channel = channel,
                     throwable = err,
                     detail = "carSensors"
                 )
-                if (err is SecurityException || err is UnsupportedOperationException) {
+                if (err is SecurityException || err is UnsupportedOperationException || err !is IllegalStateException) {
                     skippedChannels.add(channel)
                 }
             }
         }
+        logCarSensorsFallbackOnce("carSensors threw ${err.javaClass.simpleName}")
+    }
+
+    private fun logCarSensorsFallbackOnce(reason: String) {
+        if (carSensorsFallbackLogged) return
+        carSensorsFallbackLogged = true
+        RadarAppState.appendLog(
+            "AUTO-HW",
+            "CarSensors fallback active ($reason); continuing with CarInfo + phone GNSS/IMU"
+        )
     }
 
     companion object {
         private const val MIN_CAR_HARDWARE_API_LEVEL: Int = 3
+
+        private val CAR_SENSOR_CHANNELS: List<CarHardwareChannel> = listOf(
+            CarHardwareChannel.CAR_HARDWARE_LOCATION,
+            CarHardwareChannel.ACCELEROMETER,
+            CarHardwareChannel.GYROSCOPE,
+            CarHardwareChannel.COMPASS
+        )
 
         private val REQUESTED_PERMISSIONS: List<String> = listOf(
             CarHardwareSnoopLogger.PERMISSION_CAR_SPEED,

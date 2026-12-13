@@ -915,7 +915,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         setFreeDriveLayoutVisible(true)
 
         val normalizedStreet = deduplicateRoadDisplay(
-            AddressDisplayFormatter.stripHouseNumber(streetName)
+            AddressDisplayFormatter.formatFreeDriveStreetDisplay(
+                streetRaw = streetName,
+                bearingDeg = bearingDeg
+            )
         ).ifBlank { "Free Drive" }
         if (freeDriveStreetView.text != normalizedStreet) {
             freeDriveStreetView.text = normalizedStreet

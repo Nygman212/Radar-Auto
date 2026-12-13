@@ -108,6 +108,7 @@ import com.example.state.RadarAppState
 import com.example.state.TelemetryStats
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
 import com.example.ui.theme.CockpitCardElevated
 import com.example.ui.theme.CockpitDivider
 import com.example.ui.theme.CockpitObsidian
@@ -278,15 +279,15 @@ fun DiagnosticsScreen(
         totalCaptured = totalCaptured,
         isPaused = isPaused,
         unidenState = unidenState,
-        connectedModelName = if (unidenState is UnidenConnectionState.Connected) {
-            detectorCapabilities.modelName.takeIf { it.isNotBlank() }
-        } else {
-            null
+        connectedModelName = (unidenState as? UnidenConnectionState.Connected)?.let { connected ->
+            detectorCapabilities.modelName.takeIf { it.isNotBlank() }?.let { base ->
+                UnidenDetectorModel.displayModelName(base, connected.deviceName)
+            }
         },
-        connectedShortName = if (unidenState is UnidenConnectionState.Connected) {
-            detectorCapabilities.shortName.takeIf { it.isNotBlank() }
-        } else {
-            null
+        connectedShortName = (unidenState as? UnidenConnectionState.Connected)?.let { connected ->
+            detectorCapabilities.shortName.takeIf { it.isNotBlank() }?.let { base ->
+                UnidenDetectorModel.displayShortCode(base, connected.deviceName)
+            }
         },
         telemetryStats = telemetryStats,
         isScanningBle = isScanningBle,
@@ -1315,7 +1316,7 @@ fun DiagnosticsContent(
                     },
                     text = {
                         Text(
-                            text = "This permanently deletes cached .gpx and .geojson export files and clears stored route breadcrumb history (${sessionExportStorageStats.formatCompactSummary()}). Radar alerts and vehicle profiles are preserved.",
+                            text = "This permanently deletes cached GPX (.txt) and .geojson export files and clears stored route breadcrumb history (${sessionExportStorageStats.formatCompactSummary()}). Radar alerts and vehicle profiles are preserved.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     },

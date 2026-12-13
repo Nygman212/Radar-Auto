@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.service.AddressDisplayFormatter
 import com.example.service.DirectionProgressFormatter
 import com.example.service.DrivingEnvironmentMode
 import com.example.state.ActiveTripTelemetry
@@ -1129,9 +1130,12 @@ class DrivingSessionPanelView(context: Context) : LinearLayout(context) {
         // Populate Free-Drive text fields for internal inspection, but keep freeDriveLocationBox hidden
         // (View.GONE) so redundant street/city/altitude header lines never appear in the top-right SESSION card
         // (that location header lives exclusively in the top-left Free-Drive Status Card).
-        val streetDisplay = freeDriveLocation.streetName.ifBlank {
-            currentRoadName?.takeIf { it.isNotBlank() } ?: "Free Drive"
-        }
+        val streetDisplay = AddressDisplayFormatter.formatFreeDriveStreetDisplay(
+            streetRaw = freeDriveLocation.streetName.ifBlank {
+                currentRoadName?.takeIf { it.isNotBlank() }
+            },
+            bearingDeg = bearingDeg
+        ).ifBlank { "Free Drive" }
         val cityStateDisplay = listOf(freeDriveLocation.city, freeDriveLocation.state)
             .filter { it.isNotBlank() }
             .joinToString(", ")

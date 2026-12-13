@@ -90,6 +90,7 @@ import com.example.state.SabreStatus
 import com.example.state.UnidenAlert
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
 import com.example.state.UnidenSensitivityMode
 import com.example.ui.theme.CockpitCard
 import com.example.ui.theme.CockpitCardElevated
@@ -277,11 +278,15 @@ internal fun HeroTelemetryBanner(
                     detectorSessionMode == DetectorSessionMode.R8_ACTIVE
                 val isScanningDetector = unidenState is UnidenConnectionState.Scanning ||
                     detectorSessionMode == DetectorSessionMode.SCANNING
+                val connectedDeviceName = (unidenState as? UnidenConnectionState.Connected)?.deviceName
                 val detectorPillLabel = when {
                     isDetectorActive -> if (detectorCapabilities.adapterType == com.example.state.AdapterType.V1_GEN2) {
                         "V1 Gen2"
                     } else {
-                        detectorCapabilities.shortName.ifBlank { "DET" }
+                        UnidenDetectorModel.displayShortCode(
+                            detectorCapabilities.shortName.ifBlank { "DET" },
+                            connectedDeviceName
+                        )
                     }
                     isScanningDetector -> stringResource(R.string.detector_scanning_pill)
                     else -> stringResource(R.string.detector_standalone_gps_pill)
@@ -807,7 +812,11 @@ internal fun UnidenTelemetryCard(
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
-    val modelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+    val connectedDeviceName = (connectionState as? UnidenConnectionState.Connected)?.deviceName
+    val modelName = UnidenDetectorModel.displayModelName(
+        detectorCapabilities.modelName.ifBlank { "Radar Detector" },
+        connectedDeviceName
+    )
     val supportsArrows = detectorCapabilities.supportsArrows
     val targetAccent = when {
         activeAlert?.band == RadarBand.LASER -> tc.dangerAccent

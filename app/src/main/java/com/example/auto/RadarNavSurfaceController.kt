@@ -12,6 +12,8 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.hardware.display.DisplayManager
 import android.location.Location
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -159,12 +161,47 @@ internal class RadarNavSurfaceController(
             )
     )
 
+    private companion object {
+        private const val HEATMAP_ZOOM_SETTLE_DELAY_MS = 450L
+    }
+
+    private val surfaceHandler = Handler(Looper.getMainLooper())
     private var lastVehicleAvatarKey: VehicleAvatarRenderKey? = null
     private var detectorGpsPoisObserverJob: Job? = null
     private val circleDrawableCache = mutableMapOf<String, Drawable>()
     private var panScrollResidualX: Float = 0f
     private var panScrollResidualY: Float = 0f
     private var lastPanOrientationDeg: Float = Float.NaN
+    private var lastRouteCorridorWasActive: Boolean = false
+
+    private val heatmapSettleFlushRunnable = Runnable {
+        val map = screen.osmMapView ?: return@Runnable
+        if (screen.completedTripSummary != null) return@Runnable
+        flushHeatmapTileCaches(flushRadar = true, flushSabre = true)
+        ensurePersistentHeatmapLayersAttached(mapOverride = map, notifyViewportMoved = true)
+        screen.enforceOverlayLayerStack(map, screen.vehicleMarker)
+        map.postInvalidate()
+    }
+
+    /**
+     * Synchronizes and flushes RF + SABRE heatmap overlay tile state across destination-zoom,
+     * route-overview framing, and recenter transitions, including a guarded post-animation flush
+     * once camera zoom framing settles while preserving persistent overlay z-ordering.
+     */
+    internal fun scheduleHeatmapTransitionFlush(
+        immediateFlush: Boolean = true,
+        delayMs: Long = HEATMAP_ZOOM_SETTLE_DELAY_MS
+    ) {
+        val map = screen.osmMapView ?: return
+        if (screen.completedTripSummary != null) return
+        surfaceHandler.removeCallbacks(heatmapSettleFlushRunnable)
+        if (immediateFlush) {
+            flushHeatmapTileCaches(flushRadar = true, flushSabre = true)
+            ensurePersistentHeatmapLayersAttached(mapOverride = map, notifyViewportMoved = true)
+            screen.enforceOverlayLayerStack(map, screen.vehicleMarker)
+        }
+        surfaceHandler.postDelayed(heatmapSettleFlushRunnable, delayMs.coerceAtLeast(150L))
+    }
 
     internal fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
         val surface = surfaceContainer.surface ?: return
@@ -551,7 +588,10 @@ internal class RadarNavSurfaceController(
         if (map != null && loc != null) {
             map.controller.animateTo(GeoPoint(loc.latitude, loc.longitude))
             applyMapOrientationForCurrentMode()
+            scheduleHeatmapTransitionFlush(immediateFlush = true)
             map.invalidate()
+        } else if (map != null) {
+            scheduleHeatmapTransitionFlush(immediateFlush = true)
         }
         screen.hudBinder.updateHudOverlay()
     }
@@ -1110,12 +1150,10 @@ internal class RadarNavSurfaceController(
     ) {
         val map = screen.osmMapView
         if (flushRadar) {
-            screen.heatmapTileProvider.bumpCacheGeneration()
-            screen.heatmapOverlay.invalidateTiles(map)
+            screen.heatmapOverlay.invalidateForViewportTransition(map)
         }
         if (flushSabre) {
-            screen.sabreHeatmapTileProvider.bumpCacheGeneration()
-            screen.sabreHeatmapOverlay.invalidateTiles(map)
+            screen.sabreHeatmapOverlay.invalidateForViewportTransition(map)
         }
     }
 
@@ -1484,6 +1522,7 @@ internal class RadarNavSurfaceController(
                 runCatching {
                     map.zoomToBoundingBox(bbox, false, padPx)
                 }
+                scheduleHeatmapTransitionFlush(immediateFlush = true)
             }
         }
         map.invalidate()
@@ -1593,6 +1632,8 @@ internal class RadarNavSurfaceController(
     }
 
     internal fun releaseSurfaceResources() {
+        surfaceHandler.removeCallbacks(heatmapSettleFlushRunnable)
+        lastRouteCorridorWasActive = false
         detectorGpsPoisObserverJob?.cancel()
         detectorGpsPoisObserverJob = null
         val map = screen.osmMapView
@@ -1807,6 +1848,9 @@ internal class RadarNavSurfaceController(
             ?: carLoc?.let { LatLngPoint(it.latitude, it.longitude) }
         val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val isActiveRoute = screen.routePoints.size >= 2
+        val routeJustStarted = isActiveRoute && !lastRouteCorridorWasActive
+        lastRouteCorridorWasActive = isActiveRoute
         if (screen.overlayRenderer.renderRouteCorridor(
                 map = map,
                 routePoints = screen.routePoints,
@@ -1816,7 +1860,12 @@ internal class RadarNavSurfaceController(
             )
         ) {
             screen.bringVehicleToFront(map)
+            if (routeJustStarted) {
+                scheduleHeatmapTransitionFlush(immediateFlush = false)
+            }
             map.invalidate()
+        } else if (routeJustStarted) {
+            scheduleHeatmapTransitionFlush(immediateFlush = false)
         }
     }
 

@@ -153,7 +153,7 @@
     <string name="overview_routes_count_format">%1$d routes</string>
     <string name="diagnostics_session_export_title">SESSION EXPORT (LAST 24H)</string>
     <string name="diagnostics_session_export_subtitle">Export 24-hour route breadcrumbs, radar detector encounters, and active WzSabre alerts via Android Share.</string>
-    <string name="diagnostics_export_gpx">Export GPX</string>
+    <string name="diagnostics_export_gpx">Export GPX (.txt)</string>
     <string name="diagnostics_export_geojson">Export GeoJSON</string>
     <string name="sabre_wake_alt_startup_button">Wake WZSabre (Alt Startup)</string>
     <string name="sabre_handshake_ok_fetch_timeout_note">HANDSHAKE succeeded, but FETCH timed out (%1$d consecutive) with 0 replies. Tap Wake WZSabre (Alt Startup) to wake its receiver.</string>

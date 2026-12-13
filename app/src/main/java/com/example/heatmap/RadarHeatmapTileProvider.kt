@@ -901,6 +901,8 @@ class HeatmapOsmdroidOverlay(
         const val LAYER_ID_SABRE_TRAP = "sabre_trap_heatmap_layer"
         const val MAX_TILES_PER_FRAME = 96
         const val VIEWPORT_REFRESH_THROTTLE_MS = 350L
+        private const val MAX_PARENT_FALLBACK_ZOOM_DELTA = 3
+        private const val TRANSITION_ZOOM_JUMP_THRESHOLD = 2
 
         internal data class TileGridBounds(
             val zoom: Int,
@@ -983,6 +985,8 @@ class HeatmapOsmdroidOverlay(
     private val gridBoundsScratch = MutableTileGridBounds()
     @Volatile
     private var lastThrottleRefreshAtMs: Long = Long.MIN_VALUE
+    @Volatile
+    private var lastDrawnZoom: Int = -1
 
     private fun packTileKey(gen: Int, providerGen: Int, zoom: Int, tx: Int, ty: Int): Long {
         val genBits = (((gen.toLong() and 0x7FL) shl 8) or (providerGen.toLong() and 0xFFL)) shl 49
@@ -1061,7 +1065,18 @@ class HeatmapOsmdroidOverlay(
         emptyKeys.clear()
         inFlightKeys.clear()
         lastThrottleRefreshAtMs = Long.MIN_VALUE
+        lastDrawnZoom = -1
         mapView?.postInvalidate()
+    }
+
+    /**
+     * Bumps the underlying provider cache generation and flushes all visible and neighboring
+     * cached tiles so abrupt destination-zoom and recenter camera transitions re-rasterize
+     * seamlessly with full `2.0x` kernel neighbor margin padding.
+     */
+    fun invalidateForViewportTransition(mapView: MapView?) {
+        tileProvider.bumpCacheGeneration()
+        invalidateTiles(mapView)
     }
 
     /**
@@ -1091,6 +1106,7 @@ class HeatmapOsmdroidOverlay(
         bitmapCache.evictAll()
         emptyKeys.clear()
         inFlightKeys.clear()
+        lastDrawnZoom = -1
         synchronized(scopeLock) {
             renderScope.cancel()
         }
@@ -1104,6 +1120,14 @@ class HeatmapOsmdroidOverlay(
         val bbox = mapView.boundingBox ?: return
         resolveEffectiveTileGridInto(mapView.zoomLevelDouble, bbox, gridBoundsScratch)
         val zoom = gridBoundsScratch.zoom
+        val prevZoom = lastDrawnZoom
+        if (prevZoom >= 0 && kotlin.math.abs(zoom - prevZoom) >= TRANSITION_ZOOM_JUMP_THRESHOLD) {
+            // Abrupt multi-level zoom jump (e.g., Route Overview -> active street zoom): bump
+            // generation and clear stale zoomed-out tiles immediately to prevent color-block seams.
+            tileProvider.bumpCacheGeneration()
+            invalidateTiles(mapView)
+        }
+        lastDrawnZoom = zoom
         val minTx = gridBoundsScratch.minTx
         val maxTx = gridBoundsScratch.maxTx
         val minTy = gridBoundsScratch.minTy
@@ -1122,11 +1146,14 @@ class HeatmapOsmdroidOverlay(
                 val cached = bitmapCache.get(key)
                 if (cached != null && !cached.isRecycled) {
                     drawTileBitmap(canvas, projection, cached, null, latN, latS, tx, n)
-                } else {
-                    // Draw scaled parent tile from the SAME generation while exact zoom tile rasterizes
-                    drawParentFallbackIfCached(canvas, projection, gen, providerGen, zoom, tx, ty, latN, latS, n)
+                } else if (!emptyKeys.contains(key)) {
+                    // Draw scaled parent tile from the SAME generation ONLY while exact zoom tile
+                    // is still pending (never over a tile already confirmed empty at this zoom).
+                    val drewParentFallback = drawParentFallbackIfCached(
+                        canvas, projection, gen, providerGen, zoom, tx, ty, latN, latS, n
+                    )
 
-                    if (!emptyKeys.contains(key) && inFlightKeys.add(key)) {
+                    if (inFlightKeys.add(key)) {
                         activeScope.launch {
                             try {
                                 val bmp = tileProvider.getTileBitmap(tx, ty, zoom)
@@ -1136,6 +1163,9 @@ class HeatmapOsmdroidOverlay(
                                 }
                                 if (bmp == null) {
                                     emptyKeys.add(key)
+                                    if (drewParentFallback) {
+                                        mapView.postInvalidate()
+                                    }
                                 } else {
                                     bitmapCache.put(key, bmp)
                                     mapView.postInvalidate()
@@ -1161,8 +1191,8 @@ class HeatmapOsmdroidOverlay(
         latN: Double,
         latS: Double,
         n: Int
-    ) {
-        for (delta in 1..5) {
+    ): Boolean {
+        for (delta in 1..MAX_PARENT_FALLBACK_ZOOM_DELTA) {
             val parentZoom = zoom - delta
             if (parentZoom < 0) break
             val ptx = tx shr delta
@@ -1172,12 +1202,14 @@ class HeatmapOsmdroidOverlay(
             val subDiv = 1 shl delta
             val subW = parentBmp.width / subDiv
             val subH = parentBmp.height / subDiv
+            if (subW <= 0 || subH <= 0) continue
             val subX = (tx and (subDiv - 1)) * subW
             val subY = (ty and (subDiv - 1)) * subH
             srcRect.set(subX, subY, subX + subW, subY + subH)
             drawTileBitmap(canvas, projection, parentBmp, srcRect, latN, latS, tx, n)
-            return
+            return true
         }
+        return false
     }
 
     private fun drawTileBitmap(

@@ -30,6 +30,7 @@ import com.example.state.ThreatBanner
 import com.example.state.ThreatDistanceFormatter
 import com.example.state.TrackedBogey
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -58,6 +59,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         const val MAX_CARD_HEIGHT_DP: Float = 84f
         const val MAX_SECONDARY_BOGEY_ROWS: Int = 2
         const val DEFAULT_DETECTOR_SHORT_NAME: String = "R8"
+        const val CONFIRMED_BADGE_FULL_LABEL: String = "CONFIRMED"
+        const val CONFIRMED_BADGE_COMPACT_LABEL: String = "CONF"
+        const val CONFIRMED_BADGE_ICON_LABEL: String = "✓"
 
         /**
          * Resolves default directional-arrow support from a detector short code:
@@ -219,6 +223,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private val primarySignalMeterView: SegmentedRadarMeterView
     private val secondaryDividerView: View
     private val secondaryBogeyRowViews: List<SecondaryBogeyRowView>
+    private val headerMeasurePaint = Paint()
 
     protected val cardBackgroundDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -431,6 +436,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
             background = ioHitBadgeDrawable
             maxLines = 1
+            isSingleLine = true
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -441,7 +447,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         confirmedThreatBadgeView = TextView(context).apply {
-            text = "CONFIRMED"
+            text = CONFIRMED_BADGE_FULL_LABEL
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             includeFontPadding = false
@@ -449,6 +455,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
             background = confirmedThreatDrawable
             maxLines = 1
+            isSingleLine = true
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -486,6 +493,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
             background = moreBadgeDrawable
             maxLines = 1
+            isSingleLine = true
             visibility = View.GONE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -593,56 +601,205 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
     /**
      * Ensures the primary band + frequency numerals (`primaryTitleView`) and any active mute/status
-     * chips fit within [availWidthPx] without ever truncating frequency digits (`MRCD 24.119`).
+     * chips fit within [availWidthPx] without ever truncating frequency digits (`MRCD 24.119`) or
+     * clipping `CONFIRMED` mid-word (`CONFIRME`) on compact ~200 px 720p Android Auto cards.
+     *
+     * Progression when crowded:
+     * 1. Flexible primary frequency & companion badge font scaling while keeping full `CONFIRMED`.
+     * 2. Compact `CONF` label fallback with tighter pill padding.
+     * 3. Compact checkmark (`✓`) icon-badge fallback under extreme multi-bogey chip load.
+     * 4. `muteHintView` ellipsized maxWidth clamp + final primary title fit guard.
      */
     private fun fitPrimaryHeaderRowToWidth(availWidthPx: Int) {
         val enabled = compactLowDpiEnabled
         val fontScale = topHudFontScaleValue
-        AutoHudTextFit.applyScaledSingleLineText(primaryTitleView, 15.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
-        AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
-        muteHintView.maxWidth = Int.MAX_VALUE
+        val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+            topHudFontScale = fontScale,
+            isCompactLowDpi = enabled
+        )
+        fun spToPx(baseSp: Float): Float = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            baseSp * effectiveScale,
+            resources.displayMetrics
+        )
 
-        val badges = listOf(ioHitBadgeView, confirmedThreatBadgeView, muteHintView, moreBadgeView)
-            .filter { it.visibility == View.VISIBLE && it.text.isNotEmpty() }
-        if (badges.isEmpty()) return
+        val baseTitlePx = spToPx(15.5f)
+        val baseIoPx = spToPx(9.5f)
+        val baseConfirmedPx = spToPx(9.5f)
+        val baseMutePx = spToPx(9f)
+        val baseMorePx = spToPx(9.5f)
+        val defaultConfirmedHPad = dp(4.5f)
+        val compactConfirmedHPad = dp(3.5f)
+        val iconConfirmedHPad = dp(4f)
+        val badgeVPad = dp(1.5f)
+
+        val showIo = ioHitBadgeView.visibility == View.VISIBLE && ioHitBadgeView.text.isNotEmpty()
+        val showConfirmed = confirmedThreatBadgeView.visibility == View.VISIBLE
+        val showMute = muteHintView.visibility == View.VISIBLE && muteHintView.text.isNotEmpty()
+        val showMore = moreBadgeView.visibility == View.VISIBLE && moreBadgeView.text.isNotEmpty()
+
+        fun measureTextWidth(view: TextView, text: String, textSizePx: Float): Float {
+            if (text.isEmpty()) return 0f
+            headerMeasurePaint.set(view.paint)
+            headerMeasurePaint.textSize = textSizePx
+            return ceil(headerMeasurePaint.measureText(text))
+        }
+
+        fun viewMarginsPx(view: View): Int {
+            val lp = view.layoutParams as? LayoutParams ?: return 0
+            return lp.marginStart + lp.marginEnd
+        }
+
+        val titleText = primaryTitleView.text.toString()
+        val ioText = ioHitBadgeView.text.toString()
+        val muteText = muteHintView.text.toString()
+        val moreText = moreBadgeView.text.toString()
+
+        var targetTitlePx = baseTitlePx
+        var targetIoPx = baseIoPx
+        var targetConfirmedPx = baseConfirmedPx
+        var targetMutePx = baseMutePx
+        var targetMorePx = baseMorePx
+        var targetConfirmedLabel = CONFIRMED_BADGE_FULL_LABEL
+        var targetConfirmedHPad = defaultConfirmedHPad
+        var targetMuteMaxW = Int.MAX_VALUE
 
         fun measureRowNeededPx(): Float {
-            val titleW = primaryTitleView.paint.measureText(primaryTitleView.text.toString()) +
+            var total = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
                 primaryTitleView.paddingLeft + primaryTitleView.paddingRight
-            var badgesW = 0f
-            for (b in badges) {
-                val lp = b.layoutParams as? LayoutParams
-                val margins = (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
-                badgesW += b.paint.measureText(b.text.toString()) + b.paddingLeft + b.paddingRight + margins
+            if (showIo) {
+                total += measureTextWidth(ioHitBadgeView, ioText, targetIoPx) +
+                    ioHitBadgeView.paddingLeft + ioHitBadgeView.paddingRight +
+                    viewMarginsPx(ioHitBadgeView) + 1f
             }
-            return titleW + badgesW + dp(2f)
+            if (showConfirmed) {
+                total += measureTextWidth(confirmedThreatBadgeView, targetConfirmedLabel, targetConfirmedPx) +
+                    (targetConfirmedHPad * 2) +
+                    viewMarginsPx(confirmedThreatBadgeView) + 1f
+            }
+            if (showMute) {
+                val rawMuteW = measureTextWidth(muteHintView, muteText, targetMutePx) +
+                    muteHintView.paddingLeft + muteHintView.paddingRight
+                val clampedMuteW = if (targetMuteMaxW < Int.MAX_VALUE) {
+                    minOf(rawMuteW, targetMuteMaxW.toFloat())
+                } else {
+                    rawMuteW
+                }
+                total += clampedMuteW + viewMarginsPx(muteHintView) + 1f
+            }
+            if (showMore) {
+                total += measureTextWidth(moreBadgeView, moreText, targetMorePx) +
+                    moreBadgeView.paddingLeft + moreBadgeView.paddingRight +
+                    viewMarginsPx(moreBadgeView) + 1f
+            }
+            return total + dp(2f)
         }
 
-        val needed = measureRowNeededPx()
-        if (needed <= availWidthPx) return
+        val hasAnyBadge = showIo || showConfirmed || showMute || showMore
+        var needed = measureRowNeededPx()
 
-        val ratio = (availWidthPx.toFloat() / needed).coerceIn(0.72f, 0.98f)
-        primaryTitleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, primaryTitleView.textSize * ratio)
-        if (muteHintView.visibility == View.VISIBLE) {
-            muteHintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, muteHintView.textSize * ratio.coerceAtLeast(0.80f))
-            val remainingAfterShrink = measureRowNeededPx()
-            if (remainingAfterShrink > availWidthPx) {
-                val titleW = primaryTitleView.paint.measureText(primaryTitleView.text.toString()) +
+        if (!hasAnyBadge) {
+            if (needed > availWidthPx && needed > 0f) {
+                val ratio = (availWidthPx.toFloat() / needed).coerceIn(0.68f, 0.98f)
+                targetTitlePx = baseTitlePx * ratio
+            }
+        } else if (needed > availWidthPx) {
+            // Step 1: Flex primary frequency & companion chips gently while preserving full `CONFIRMED`
+            val firstRatio = (availWidthPx.toFloat() / needed).coerceIn(0.68f, 0.98f)
+            targetTitlePx = baseTitlePx * firstRatio.coerceAtLeast(0.70f)
+            val badgeRatio = firstRatio.coerceIn(0.82f, 0.98f)
+            if (showIo) targetIoPx = baseIoPx * badgeRatio
+            if (showConfirmed) targetConfirmedPx = baseConfirmedPx * badgeRatio
+            if (showMute) targetMutePx = baseMutePx * badgeRatio
+            if (showMore) targetMorePx = baseMorePx * badgeRatio
+            needed = measureRowNeededPx()
+
+            // Step 2: Compact `CONF` label fallback before clipping can ever occur
+            if (showConfirmed && needed > availWidthPx) {
+                targetConfirmedLabel = CONFIRMED_BADGE_COMPACT_LABEL
+                targetConfirmedHPad = compactConfirmedHPad
+                needed = measureRowNeededPx()
+                if (needed > availWidthPx) {
+                    val extraScale = (availWidthPx.toFloat() / needed).coerceIn(0.84f, 0.99f)
+                    targetTitlePx = maxOf(baseTitlePx * 0.65f, targetTitlePx * extraScale)
+                    needed = measureRowNeededPx()
+                }
+            }
+
+            // Step 3: Compact checkmark icon-badge fallback under heavy multi-bogey chip load
+            if (showConfirmed && needed > availWidthPx) {
+                targetConfirmedLabel = CONFIRMED_BADGE_ICON_LABEL
+                targetConfirmedPx = baseConfirmedPx
+                targetConfirmedHPad = iconConfirmedHPad
+                needed = measureRowNeededPx()
+            }
+
+            // Step 4: Ellipsize mute pill cleanly if still crowded
+            if (showMute && needed > availWidthPx) {
+                val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
                     primaryTitleView.paddingLeft + primaryTitleView.paddingRight
                 var otherBadgesW = 0f
-                for (b in badges) {
-                    if (b === muteHintView) continue
-                    val lp = b.layoutParams as? LayoutParams
-                    otherBadgesW += b.paint.measureText(b.text.toString()) + b.paddingLeft + b.paddingRight +
-                        (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
+                if (showIo) {
+                    otherBadgesW += measureTextWidth(ioHitBadgeView, ioText, targetIoPx) +
+                        ioHitBadgeView.paddingLeft + ioHitBadgeView.paddingRight +
+                        viewMarginsPx(ioHitBadgeView) + 1f
                 }
-                val muteMargins = (muteHintView.layoutParams as? LayoutParams)?.let { it.marginStart + it.marginEnd } ?: 0
-                val maxMuteW = (availWidthPx - titleW - otherBadgesW - muteMargins - dp(2f))
+                if (showConfirmed) {
+                    otherBadgesW += measureTextWidth(confirmedThreatBadgeView, targetConfirmedLabel, targetConfirmedPx) +
+                        (targetConfirmedHPad * 2) +
+                        viewMarginsPx(confirmedThreatBadgeView) + 1f
+                }
+                if (showMore) {
+                    otherBadgesW += measureTextWidth(moreBadgeView, moreText, targetMorePx) +
+                        moreBadgeView.paddingLeft + moreBadgeView.paddingRight +
+                        viewMarginsPx(moreBadgeView) + 1f
+                }
+                val muteMargins = viewMarginsPx(muteHintView)
+                targetMuteMaxW = (availWidthPx - titleW - otherBadgesW - muteMargins - dp(2f))
                     .roundToInt()
-                    .coerceAtLeast(dp(44f))
-                muteHintView.maxWidth = maxMuteW
+                    .coerceAtLeast(dp(36f))
+                needed = measureRowNeededPx()
+            }
+
+            // Step 5: Final primary frequency flex guard so right-side chips never clip at card edge
+            if (needed > availWidthPx && needed > 0f) {
+                val titleW = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
+                    primaryTitleView.paddingLeft + primaryTitleView.paddingRight
+                val nonTitleW = (needed - titleW).coerceAtLeast(0f)
+                val availForTitle = (availWidthPx - nonTitleW).coerceAtLeast(dp(48f).toFloat())
+                if (titleW > 0f && availForTitle < titleW) {
+                    val shrink = (availForTitle / titleW).coerceIn(0.62f, 0.99f)
+                    targetTitlePx = maxOf(baseTitlePx * 0.62f, targetTitlePx * shrink)
+                }
             }
         }
+
+        fun applyTextSizeIfChanged(view: TextView, px: Float) {
+            if (kotlin.math.abs(view.textSize - px) > 0.25f) {
+                view.setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
+            }
+        }
+
+        applyTextSizeIfChanged(primaryTitleView, targetTitlePx)
+        if (showIo) applyTextSizeIfChanged(ioHitBadgeView, targetIoPx)
+        if (showConfirmed) {
+            applyTextSizeIfChanged(confirmedThreatBadgeView, targetConfirmedPx)
+            if (confirmedThreatBadgeView.paddingLeft != targetConfirmedHPad ||
+                confirmedThreatBadgeView.paddingRight != targetConfirmedHPad
+            ) {
+                confirmedThreatBadgeView.setPadding(targetConfirmedHPad, badgeVPad, targetConfirmedHPad, badgeVPad)
+            }
+            if (confirmedThreatBadgeView.text != targetConfirmedLabel) {
+                confirmedThreatBadgeView.text = targetConfirmedLabel
+            }
+        }
+        if (showMute) {
+            applyTextSizeIfChanged(muteHintView, targetMutePx)
+        }
+        if (muteHintView.maxWidth != targetMuteMaxW) {
+            muteHintView.maxWidth = targetMuteMaxW
+        }
+        if (showMore) applyTextSizeIfChanged(moreBadgeView, targetMorePx)
     }
 
     /**
@@ -684,12 +841,29 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val resolvedBogeys: List<TrackedBogey> = when {
             cleanActive.isNotEmpty() && cleanNormalized.isNotEmpty() -> {
                 val byId = cleanNormalized.associateBy { it.id }
-                cleanActive.mapIndexed { idx, tb ->
-                    val matched = byId[tb.key] ?: byId[tb.alertId] ?: cleanNormalized.getOrNull(idx)
-                    val normalizedGhz = if (!supportsFrequency || tb.band == RadarBand.LASER) {
+                cleanActive.map { tb ->
+                    val tbBand = com.example.state.resolveBandForFrequencyGhz(tb.band, tb.frequencyGhz)
+                    val tbMhz = Bogey.normalizeGhzToMhz(tb.frequencyGhz)
+                    val idMatched = (byId[tb.key] ?: byId[tb.alertId])?.takeIf { norm ->
+                        com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz) == tbBand
+                    }
+                    val sameBandNormalized = cleanNormalized.filter { norm ->
+                        com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz) == tbBand
+                    }
+                    val matched = idMatched ?: when {
+                        tbMhz != null -> sameBandNormalized.firstOrNull { norm ->
+                            norm.frequencyMhz != null && kotlin.math.abs(norm.frequencyMhz - tbMhz) <= 10
+                        }
+                        sameBandNormalized.size == 1 -> sameBandNormalized.first()
+                        else -> null
+                    }
+                    val candidateGhz = Bogey.mhzToGhz(matched?.frequencyMhz) ?: tb.frequencyGhz
+                    val resolvedBand = com.example.state.resolveBandForFrequencyGhz(tbBand, candidateGhz)
+                    val normalizedGhz = if (!supportsFrequency || resolvedBand == RadarBand.LASER) {
                         null
                     } else {
-                        Bogey.mhzToGhz(matched?.frequencyMhz) ?: tb.frequencyGhz
+                        com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, candidateGhz)
+                            ?: com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, tb.frequencyGhz)
                     }
                     val normalizedDir = if (effectiveSupportsArrows) {
                         matched?.direction?.takeIf { it != RadarDirection.UNKNOWN } ?: tb.direction
@@ -702,6 +876,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                         tb.status
                     }
                     tb.copy(
+                        band = resolvedBand,
                         frequencyGhz = normalizedGhz,
                         direction = normalizedDir,
                         status = mergedStatus,
@@ -711,19 +886,30 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
             cleanActive.isNotEmpty() -> {
                 cleanActive.map { tb ->
+                    val resolvedBand = com.example.state.resolveBandForFrequencyGhz(tb.band, tb.frequencyGhz)
                     tb.copy(
-                        frequencyGhz = if (supportsFrequency && tb.band != RadarBand.LASER) tb.frequencyGhz else null,
+                        band = resolvedBand,
+                        frequencyGhz = if (supportsFrequency && resolvedBand != RadarBand.LASER) {
+                            com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, tb.frequencyGhz)
+                        } else {
+                            null
+                        },
                         direction = if (effectiveSupportsArrows) tb.direction else RadarDirection.UNKNOWN
                     )
                 }
             }
             cleanNormalized.isNotEmpty() -> {
                 cleanNormalized.map { b ->
+                    val resolvedBand = com.example.state.resolveBandForFrequencyMhz(b.band, b.frequencyMhz)
                     TrackedBogey(
                         key = b.id,
                         alertId = b.id,
-                        band = b.band,
-                        frequencyGhz = if (supportsFrequency && b.band != RadarBand.LASER) Bogey.mhzToGhz(b.frequencyMhz) else null,
+                        band = resolvedBand,
+                        frequencyGhz = if (supportsFrequency && resolvedBand != RadarBand.LASER) {
+                            com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, Bogey.mhzToGhz(b.frequencyMhz))
+                        } else {
+                            null
+                        },
                         direction = if (effectiveSupportsArrows) b.direction else RadarDirection.UNKNOWN,
                         signalBars = b.signalStrength.coerceIn(1, 8),
                         maxBars = 8,
@@ -868,7 +1054,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             ioHitBadgeView.visibility = View.GONE
         }
 
-        confirmedThreatBadgeView.visibility = if (primary.isCorrelatedThreat) View.VISIBLE else View.GONE
+        if (primary.isCorrelatedThreat) {
+            if (confirmedThreatBadgeView.text != CONFIRMED_BADGE_FULL_LABEL) {
+                confirmedThreatBadgeView.text = CONFIRMED_BADGE_FULL_LABEL
+            }
+            confirmedThreatBadgeView.visibility = View.VISIBLE
+        } else {
+            confirmedThreatBadgeView.visibility = View.GONE
+        }
 
         if (lastIsSilent) {
             val mutedStr = resolveExplicitMuteBadgeLabel(
@@ -924,6 +1117,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 append(", ")
                 append(primary.direction.name.lowercase(Locale.US))
             }
+            if (primary.isCorrelatedThreat) {
+                append(", confirmed")
+            }
             if (lastIsSilent && muteHintView.visibility == View.VISIBLE) {
                 append(", ")
                 append(muteHintView.text)
@@ -968,10 +1164,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             return
         }
         val synthesized = (if (radarThreats.isNotEmpty()) radarThreats else listOf(primary)).map { item ->
+            val resolvedItemBand = com.example.state.resolveBandForFrequencyGhz(
+                item.radarBand ?: RadarBand.UNKNOWN,
+                item.radarFrequencyGhz
+            ).takeIf { it != RadarBand.UNKNOWN } ?: RadarBand.KA
             TrackedBogey(
                 key = item.id,
                 alertId = item.id,
-                band = item.radarBand ?: RadarBand.KA,
+                band = resolvedItemBand,
                 frequencyGhz = item.radarFrequencyGhz,
                 direction = item.radarDirection ?: RadarDirection.FRONT,
                 signalBars = item.radarSignalBars.coerceAtLeast(1),
@@ -1012,10 +1212,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             )
             return
         }
+        val resolvedBannerBand = com.example.state.resolveBandForFrequencyGhz(
+            banner.radarBand ?: RadarBand.UNKNOWN,
+            banner.radarFrequencyGhz
+        ).takeIf { it != RadarBand.UNKNOWN } ?: RadarBand.KA
         val synth = TrackedBogey(
             key = banner.id,
             alertId = banner.id,
-            band = banner.radarBand ?: RadarBand.KA,
+            band = resolvedBannerBand,
             frequencyGhz = banner.radarFrequencyGhz,
             direction = banner.radarDirection ?: RadarDirection.FRONT,
             signalBars = banner.radarSignalBars.coerceAtLeast(1),

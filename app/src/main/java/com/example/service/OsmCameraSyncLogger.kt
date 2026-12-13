@@ -3,6 +3,7 @@ package com.example.service
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.state.RadarAppState
@@ -50,6 +51,7 @@ object OsmCameraSyncLogger {
     const val EXPORTS_SUBDIR: String = "exports"
     const val LOG_MIME_TYPE: String = "text/plain"
 
+    private const val LOG_TAG: String = "OsmCameraSyncLogger"
     private const val REDACTED_TOKEN: String = "[REDACTED]"
     private const val URL_USERINFO_SENTINEL: String = "RADARHUD_REDACTED_USERINFO"
     private val URL_USERINFO_REGEX = Regex("""(https?://)([^/@\s]+)@""", RegexOption.IGNORE_CASE)
@@ -62,6 +64,20 @@ object OsmCameraSyncLogger {
 
     private val _stats = MutableStateFlow(OsmCameraSyncLogStats())
     val stats: StateFlow<OsmCameraSyncLogStats> = _stats.asStateFlow()
+
+    private fun logStorageFailure(operation: String, err: Throwable) {
+        val detail = sanitizeSingleLine(err.message.orEmpty()).ifBlank { "I/O error" }
+        runCatching {
+            Log.w(LOG_TAG, "OSM camera sync log $operation failed (${err.javaClass.simpleName}): $detail", err)
+        }
+        runCatching {
+            RadarAppState.appendLog(
+                "CAM-LOG",
+                "OSM sync log $operation failed (${err.javaClass.simpleName}): $detail",
+                isWarning = true
+            )
+        }
+    }
 
     fun getLogFile(context: Context): File {
         val dir = File(context.applicationContext.filesDir, LOG_SUBDIR)
@@ -230,6 +246,8 @@ object OsmCameraSyncLogger {
                 }
                 enforceFifoCapLocked(file)
                 _stats.value = computeStatsLocked(file)
+            }.onFailure { err ->
+                logStorageFailure("append", err)
             }
         }
     }
@@ -240,6 +258,8 @@ object OsmCameraSyncLogger {
             if (!file.exists() || !file.isFile) return ""
             return runCatching {
                 ApiKeyVault.redactSecrets(file.readText(Charsets.UTF_8))
+            }.onFailure { err ->
+                logStorageFailure("read", err)
             }.getOrDefault("")
         }
     }
@@ -263,7 +283,9 @@ object OsmCameraSyncLogger {
             logStats = computeStatsLocked(file)
             _stats.value = logStats
             rawBody = if (file.exists() && file.isFile) {
-                runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+                runCatching { file.readText(Charsets.UTF_8) }
+                    .onFailure { err -> logStorageFailure("exportRead", err) }
+                    .getOrDefault("")
             } else {
                 ""
             }
@@ -340,9 +362,11 @@ object OsmCameraSyncLogger {
         synchronized(ioLock) {
             val file = getLogFile(context)
             runCatching {
-                if (file.exists()) {
-                    file.delete()
+                if (file.exists() && !file.delete()) {
+                    logStorageFailure("clear", IllegalStateException("File.delete() returned false"))
                 }
+            }.onFailure { err ->
+                logStorageFailure("clear", err)
             }
             val cleared = OsmCameraSyncLogStats(entryCount = 0, sizeBytes = 0L, exists = false)
             _stats.value = cleared
@@ -352,7 +376,9 @@ object OsmCameraSyncLogger {
 
     private fun enforceFifoCapLocked(file: File) {
         if (!file.exists() || file.length() <= MAX_LOG_BYTES) return
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
+        val bytes = runCatching { file.readBytes() }
+            .onFailure { err -> logStorageFailure("fifoRead", err) }
+            .getOrNull() ?: return
         if (bytes.size <= MAX_LOG_BYTES) return
         val excess = bytes.size - MAX_LOG_BYTES.toInt()
         var cutIndex = excess
@@ -372,9 +398,14 @@ object OsmCameraSyncLogger {
                 file.writeBytes(remaining)
                 tempFile.delete()
             }
-        }.onFailure {
-            runCatching { tempFile.delete() }
-            runCatching { file.writeBytes(remaining) }
+        }.onFailure { err ->
+            logStorageFailure("fifoTruncate", err)
+            runCatching { tempFile.delete() }.onFailure { delErr ->
+                logStorageFailure("fifoTempCleanup", delErr)
+            }
+            runCatching { file.writeBytes(remaining) }.onFailure { fallbackErr ->
+                logStorageFailure("fifoFallbackWrite", fallbackErr)
+            }
         }
     }
 
@@ -390,6 +421,8 @@ object OsmCameraSyncLogger {
             file.bufferedReader(Charsets.UTF_8).useLines { seq ->
                 seq.count { it.isNotBlank() }
             }
+        }.onFailure { err ->
+            logStorageFailure("computeStats", err)
         }.getOrDefault(0)
         return OsmCameraSyncLogStats(
             entryCount = lineCount,

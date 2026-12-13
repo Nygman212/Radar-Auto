@@ -66,6 +66,9 @@ class RadarAdapterCoordinator(
         private var lastHardwareMuteFlag: Boolean = false
 
         @Volatile
+        private var suppressPostGraceHardwareRelatch: Boolean = false
+
+        @Volatile
         private var manualMuteTimestampMs: Long = 0L
 
         @Volatile
@@ -91,11 +94,13 @@ class RadarAdapterCoordinator(
          */
         fun clearTransientHardwareMuteState() {
             lastHardwareMuteFlag = false
+            suppressPostGraceHardwareRelatch = false
         }
 
         fun resetMuteLatchForTest() {
             manualMuteLatched = false
             lastHardwareMuteFlag = false
+            suppressPostGraceHardwareRelatch = false
             manualMuteTimestampMs = 0L
             unmuteGraceUntilMs = 0L
         }
@@ -111,12 +116,83 @@ class RadarAdapterCoordinator(
         fun openUnmuteHardwareGraceWindow(nowMs: Long = System.currentTimeMillis()) {
             manualMuteLatched = false
             lastHardwareMuteFlag = false
+            suppressPostGraceHardwareRelatch = true
             manualMuteTimestampMs = nowMs
             unmuteGraceUntilMs = nowMs + UNMUTE_HARDWARE_GRACE_MS
         }
 
         fun isUnmuteGraceWindowActive(nowMs: Long = System.currentTimeMillis()): Boolean =
             nowMs < unmuteGraceUntilMs
+
+        internal fun bandMutePriorityRank(band: RadarBand): Int = when (band) {
+            RadarBand.LASER -> 6
+            RadarBand.POP -> 5
+            RadarBand.KA -> 4
+            RadarBand.MRCD, RadarBand.GATSO -> 3
+            RadarBand.K -> 2
+            RadarBand.X -> 1
+            RadarBand.UNKNOWN -> 0
+        }
+
+        internal fun selectHighestPriorityBogey(bogeys: List<Bogey>): Bogey? {
+            val valid = bogeys.filterNot { it.isJunked }
+            if (valid.isEmpty()) return null
+            if (valid.size == 1) return valid.first()
+            return valid.withIndex().maxWithOrNull(
+                compareBy<IndexedValue<Bogey>> { bandMutePriorityRank(it.value.band) }
+                    .thenBy { !it.value.isMuted }
+                    .thenBy { it.value.signalStrength }
+                    .thenBy { -it.index }
+            )?.value
+        }
+
+        /**
+         * Promotes the highest-priority unmuted threat (e.g. `Ka`, `Laser`, or `POP`) over a
+         * slot-0 muted lower-priority bogey (e.g. muted `K`) BEFORE alert promotion or hardware
+         * mute synchronization runs.
+         */
+        internal fun reconcileMixedMutePriorityOrder(bogeys: List<Bogey>): List<Bogey> {
+            val valid = bogeys.filterNot { it.isJunked }
+            if (valid.size < 2) return bogeys
+            val flagged = valid.firstOrNull { it.isPriority } ?: valid.first()
+            if (!flagged.isMuted) return bogeys
+            val bestUnmuted = valid.withIndex()
+                .filter { !it.value.isMuted }
+                .maxWithOrNull(
+                    compareBy<IndexedValue<Bogey>> { bandMutePriorityRank(it.value.band) }
+                        .thenBy { it.value.signalStrength }
+                        .thenBy { -it.index }
+                )?.value ?: return bogeys
+            if (bandMutePriorityRank(bestUnmuted.band) < bandMutePriorityRank(flagged.band)) {
+                return bogeys
+            }
+            return bogeys.map { bogey ->
+                val shouldBePriority = bogey === bestUnmuted
+                if (bogey.isPriority == shouldBePriority) bogey else bogey.copy(isPriority = shouldBePriority)
+            }
+        }
+
+        internal fun hasConflictingUnmutedPriorityBogey(bogeys: List<Bogey>): Boolean {
+            val valid = bogeys.filterNot { it.isJunked }
+            if (valid.size < 2) return false
+            val hasMuted = valid.any { it.isMuted }
+            val hasUnmuted = valid.any { !it.isMuted }
+            if (!hasMuted || !hasUnmuted) return false
+            val highestPriority = selectHighestPriorityBogey(valid) ?: return false
+            if (!highestPriority.isMuted) return true
+            val livePriorityAlert = RadarAppState.activeRadarAlert.value?.takeIf { !it.isGhostTail }
+            return livePriorityAlert != null &&
+                !livePriorityAlert.isMuted &&
+                bandMutePriorityRank(livePriorityAlert.band) >= bandMutePriorityRank(highestPriority.band)
+        }
+
+        internal fun isExplicitUserMuteActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (manualMuteLatched) return true
+            if (RadarAppState.isInstantMuteActive(nowMs)) return true
+            val deadline = RadarAppState.manualMuteUntilMs.value
+            if (deadline != null && RadarAppState.r8Muted.value && nowMs < deadline) return true
+            return false
+        }
 
         /**
          * Reconciles incoming hardware mute bit from detector telemetry frames (`6EB675AB` `field[7]`
@@ -128,7 +204,13 @@ class RadarAdapterCoordinator(
             lastHardwareMuteFlag = hardwareMuted
 
             if (hardwareMuted) {
-                if (nowMs < unmuteGraceUntilMs) {
+                if (nowMs < unmuteGraceUntilMs || suppressPostGraceHardwareRelatch) {
+                    lastHardwareMuteFlag = false
+                    return
+                }
+                if (!isExplicitUserMuteActive(nowMs) &&
+                    hasConflictingUnmutedPriorityBogey(RadarAppState.activeNormalizedBogeys.value)
+                ) {
                     lastHardwareMuteFlag = false
                     return
                 }
@@ -142,9 +224,12 @@ class RadarAdapterCoordinator(
             }
 
             // Hardware reports unmuted (`field[7] == 1` or `RDrptMUTE:0=...`):
-            // Clear mute cleanly whenever no manual HUD latch is held, OR when hardware genuinely
-            // transitioned true -> false after the brief app-side mute settle window.
-            val hardwareExplicitlyUnmuted = prevHw && (nowMs - manualMuteTimestampMs) > MUTE_HARDWARE_SETTLE_MS
+            // Re-arm hardware mute sync once hardware confirms unmuted, and clear mute cleanly
+            // whenever no manual HUD latch is held OR after the brief app-side mute settle window
+            // (even when `prevHw` was not previously true).
+            suppressPostGraceHardwareRelatch = false
+            val pastSettleWindow = (nowMs - manualMuteTimestampMs) > MUTE_HARDWARE_SETTLE_MS
+            val hardwareExplicitlyUnmuted = (manualMuteLatched || prevHw) && pastSettleWindow
             if (!manualMuteLatched || hardwareExplicitlyUnmuted) {
                 manualMuteLatched = false
                 if (hardwareExplicitlyUnmuted) {
@@ -167,6 +252,7 @@ class RadarAdapterCoordinator(
             }
             val alreadyHwMuted = isHardwareDetectorMuted()
             unmuteGraceUntilMs = 0L
+            suppressPostGraceHardwareRelatch = false
             RadarAppState.updateR8MutedValue(true)
             manualMuteLatched = true
             manualMuteTimestampMs = nowMs
@@ -221,6 +307,7 @@ class RadarAdapterCoordinator(
         fun unmuteAllAndSyncHardware(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback {
             manualMuteLatched = false
             lastHardwareMuteFlag = false
+            suppressPostGraceHardwareRelatch = true
             manualMuteTimestampMs = nowMs
             unmuteGraceUntilMs = nowMs + UNMUTE_HARDWARE_GRACE_MS
             RadarAppState.setManualMuteDeadline(null)
@@ -364,13 +451,16 @@ class RadarAdapterCoordinator(
         },
         onBogeyFrameReceived = { bogeys ->
             if (activeAdapter === bleManager.unidenAdapter) {
+                val reconciledBogeys = reconcileMixedMutePriorityOrder(bogeys)
+                reconcileMixedBogeyPriorityMuteState(reconciledBogeys, preHandleFrame = true)
                 telemetryCoordinator.handleBogeyFrame(
-                    bogeys = bogeys,
+                    bogeys = reconciledBogeys,
                     cachedAutoMuteZones = cachedAutoMuteZonesProvider(),
                     cachedLockoutRules = cachedLockoutRulesProvider(),
                     capabilities = bleManager.unidenAdapter.capabilities,
                     onCompletedEncounter = onCompletedEncounter
                 )
+                reconcileMixedBogeyPriorityMuteState(reconciledBogeys, preHandleFrame = false)
             }
         },
         onMuteStateUpdated = { muted ->
@@ -399,7 +489,15 @@ class RadarAdapterCoordinator(
         context = context,
         scope = scope,
         targetDeviceAddressProvider = {
-            RadarAppState.settings.value.preferredR8Address.trim().ifBlank { null }
+            resolveSavedV1Address()
+        },
+        onConnectRequested = {
+            if (activeAdapter === v1Gen2Adapter &&
+                v1Gen2Adapter.getActiveDeviceAddress().isNullOrBlank() &&
+                resolveSavedV1Address().isNullOrBlank()
+            ) {
+                bleManager.startBleScan()
+            }
         },
         onMuteStateUpdated = { muted ->
             if (activeAdapter === v1Gen2Adapter) {
@@ -712,7 +810,70 @@ class RadarAdapterCoordinator(
         )
     }
 
+    private fun resolveSavedV1Address(): String? {
+        val settings = RadarAppState.settings.value
+        val savedUuid = settings.lastPairedBleUuid
+            .ifBlank { DetectorAdapterPrefs.getLastPairedBleUuid(context) }
+        if (!savedUuid.equals(V1Gen2Adapter.ESP_SERVICE_UUID.toString(), ignoreCase = true)) {
+            return null
+        }
+        return settings.preferredR8Address.trim()
+            .ifBlank { DetectorAdapterPrefs.getLastPairedBleMac(context).trim() }
+            .ifBlank { null }
+    }
+
+    /**
+     * Keeps session `r8Muted` aligned with the promoted priority alert when a multi-bogey frame
+     * mixes a muted non-priority slot (e.g. rear K) with an unmuted higher-priority threat (e.g. Ka),
+     * preventing mute state/button labels from flipping erratically without an explicit manual latch.
+     */
+    private fun reconcileMixedBogeyPriorityMuteState(
+        bogeys: List<Bogey>,
+        preHandleFrame: Boolean = false
+    ) {
+        if (bogeys.size < 2) return
+        if (isExplicitUserMuteActive()) {
+            return
+        }
+        val hasMuted = bogeys.any { it.isMuted }
+        val hasUnmuted = bogeys.any { !it.isMuted }
+        if (!hasMuted || !hasUnmuted) return
+
+        val priorityAlert = RadarAppState.activeRadarAlert.value?.takeIf { !it.isGhostTail }
+        val highestPriorityBogey = selectHighestPriorityBogey(bogeys)
+        val unmutedPriorityThreat = hasConflictingUnmutedPriorityBogey(bogeys) ||
+            (highestPriorityBogey != null && !highestPriorityBogey.isMuted) ||
+            (!preHandleFrame && priorityAlert != null && !priorityAlert.isMuted)
+        if (unmutedPriorityThreat) {
+            val wasMuted = lastHardwareMuteFlag || RadarAppState.r8Muted.value
+            lastHardwareMuteFlag = false
+            RadarAppState.updateDetectorHardwareMuteReason(null)
+            if (RadarAppState.r8Muted.value) {
+                RadarAppState.updateR8MutedValue(false)
+                RadarAppState.syncConnectedMuteFlag(false)
+                RadarAppState.syncActiveAlertMuteFlag(false)
+            }
+            if (wasMuted || !preHandleFrame) {
+                telemetryCoordinator.handleHardwareMuteTransition(false)
+            }
+        } else if (!preHandleFrame &&
+            priorityAlert != null &&
+            priorityAlert.isMuted &&
+            !isUnmuteGraceWindowActive() &&
+            !suppressPostGraceHardwareRelatch
+        ) {
+            syncHardwareMuteState(true)
+            telemetryCoordinator.handleHardwareMuteTransition(true)
+        }
+    }
+
     private fun handleIncomingHardwareMute(muted: Boolean) {
+        if (muted &&
+            !isExplicitUserMuteActive() &&
+            hasConflictingUnmutedPriorityBogey(RadarAppState.activeNormalizedBogeys.value)
+        ) {
+            return
+        }
         syncHardwareMuteState(muted)
         telemetryCoordinator.handleHardwareMuteTransition(muted)
     }
@@ -825,15 +986,29 @@ class RadarAdapterCoordinator(
                 true
             }
             RadarCommand.AutoConnectR8 -> {
-                bleManager.autoConnectPreferredOrR8(
-                    RadarAppState.settings.value.preferredR8Address,
-                    scanIfUnpaired = true
-                )
+                if (selectedAdapterType == AdapterType.V1_GEN2) {
+                    val savedV1Mac = resolveSavedV1Address()
+                    if (!savedV1Mac.isNullOrBlank()) {
+                        v1Gen2Adapter.connectByAddress(savedV1Mac)
+                    } else {
+                        bleManager.startBleScan()
+                    }
+                } else {
+                    bleManager.autoConnectPreferredOrR8(
+                        RadarAppState.settings.value.preferredR8Address,
+                        scanIfUnpaired = true
+                    )
+                }
                 true
             }
             RadarCommand.StartSessionDetectorScan -> {
+                val preferredForScan = if (selectedAdapterType == AdapterType.V1_GEN2) {
+                    resolveSavedV1Address().orEmpty()
+                } else {
+                    RadarAppState.settings.value.preferredR8Address
+                }
                 bleManager.startSessionDiscoveryScan(
-                    preferredAddress = RadarAppState.settings.value.preferredR8Address,
+                    preferredAddress = preferredForScan,
                     resetSessionConnectedFlag = false
                 )
                 true
@@ -949,6 +1124,7 @@ class RadarAdapterCoordinator(
      * Cleanly disconnects the active BLE detector and resets adapter listeners & heartbeat watchdogs.
      */
     fun disconnectDetector(teardownListeners: Boolean = false) {
+        clearTransientHardwareMuteState()
         bleManager.stopBleScan()
         v1Gen2Adapter.clearListeners()
         v1Gen2Adapter.disconnect()

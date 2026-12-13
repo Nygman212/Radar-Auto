@@ -47,6 +47,34 @@ fun sanitizeFrequencyGhzForBand(band: RadarBand, freqGhz: Double?): Double? {
 }
 
 /**
+ * Reconciles a bogey's reported [RadarBand] against its non-overlapping physical RF frequency
+ * window (`X: 10.45-10.60 GHz`, `K: 23.80-24.35 GHz`, `Ka: 33.35-36.10 GHz`) so a K-band signal
+ * such as `24.151` / `24.153 GHz` can never inherit `Ka` from a priority alert or stale state.
+ * Preserves `LASER`, `MRCD`, `GATSO`, and `POP` classifications as-is.
+ */
+fun resolveBandForFrequencyMhz(reportedBand: RadarBand, freqMhz: Int?): RadarBand {
+    if (reportedBand == RadarBand.LASER ||
+        reportedBand == RadarBand.MRCD ||
+        reportedBand == RadarBand.GATSO ||
+        reportedBand == RadarBand.POP
+    ) {
+        return reportedBand
+    }
+    if (freqMhz == null || freqMhz <= 0) return reportedBand
+    return when (freqMhz) {
+        in K_BAND_MIN_MHZ..K_BAND_MAX_MHZ -> RadarBand.K
+        in KA_BAND_MIN_MHZ..KA_BAND_MAX_MHZ -> RadarBand.KA
+        in X_BAND_MIN_MHZ..X_BAND_MAX_MHZ -> RadarBand.X
+        else -> reportedBand
+    }
+}
+
+fun resolveBandForFrequencyGhz(reportedBand: RadarBand, freqGhz: Double?): RadarBand {
+    if (freqGhz == null || !freqGhz.isFinite() || freqGhz <= 0.0) return reportedBand
+    return resolveBandForFrequencyMhz(reportedBand, (freqGhz * 1_000.0).roundToInt())
+}
+
+/**
  * Hardware-agnostic normalized radar bogey emitted at the [com.example.uniden.RadarDetectorAdapter]
  * boundary.
  *
@@ -353,10 +381,13 @@ enum class UnidenDetectorModel(
             }
         }
 
+        private val WIRELESS_MODEL_NAME_REGEX =
+            Regex("""\bR[489]W\b|^R[489]W[@_\-\s]|UNIDEN[\s_\-]*R[489]W""")
+
         /**
          * Auto-detects the connected Uniden model from a BLE advertised peripheral name
-         * (e.g. `R4@0123`, `Uniden R4w`, `R8@9A1F`, `R8w`, `R9@0042`, `R9w`), falling back
-         * to [persistedModel] when the BLE name is blank or generic.
+         * (e.g. `R4@0123`, `Uniden R4w`, `R8@9A1F`, `R8w`, `R8W@71`, `R9@0042`, `R9w`), falling
+         * back to [persistedModel] when the BLE name is blank or generic.
          */
         fun detectFromAdvertisedName(
             advertisedName: String?,
@@ -366,10 +397,49 @@ enum class UnidenDetectorModel(
             if (clean.isEmpty()) return persistedModel
             val upper = clean.uppercase(Locale.US)
             return when {
-                Regex("""\bR4W?\b|^R4[@_\-\s]|UNIDEN\s*R4""").containsMatchIn(upper) -> R4
-                Regex("""\bR9W?\b|^R9[@_\-\s]|UNIDEN\s*R9""").containsMatchIn(upper) -> R9
-                Regex("""\bR8W?\b|^R8[@_\-\s]|UNIDEN\s*R8""").containsMatchIn(upper) -> R8
+                Regex("""\bR4W?\b|^R4W?[@_\-\s]|UNIDEN\s*R4W?""").containsMatchIn(upper) -> R4
+                Regex("""\bR9W?\b|^R9W?[@_\-\s]|UNIDEN\s*R9W?""").containsMatchIn(upper) -> R9
+                Regex("""\bR8W?\b|^R8W?[@_\-\s]|UNIDEN\s*R8W?""").containsMatchIn(upper) -> R8
                 else -> persistedModel
+            }
+        }
+
+        /**
+         * Returns true when an advertised or connected Uniden name carries the wireless `W` model
+         * designation (`R4W`, `R8W`, `R9W`). Strictly visual-only: does not change persisted
+         * preference/IPC keys or hardware capabilities.
+         */
+        fun hasWirelessSuffix(advertisedName: String?): Boolean {
+            val clean = advertisedName?.trim().orEmpty()
+            if (clean.isEmpty()) return false
+            return WIRELESS_MODEL_NAME_REGEX.containsMatchIn(clean.uppercase(Locale.US))
+        }
+
+        /**
+         * Preserves the visual-only `W` suffix (`Uniden R4W`, `Uniden R8W`, `Uniden R9W`) on a
+         * base model name when [advertisedName] identifies a `W` model.
+         */
+        fun displayModelName(baseModelName: String, advertisedName: String?): String {
+            val trimmed = baseModelName.trim()
+            if (trimmed.isEmpty() || !hasWirelessSuffix(advertisedName)) return trimmed
+            return if (Regex("""R[489]$""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
+                "${trimmed}W"
+            } else {
+                trimmed
+            }
+        }
+
+        /**
+         * Preserves the visual-only `W` suffix (`R4W`, `R8W`, `R9W`) on short badges and mute
+         * button labels when [advertisedName] identifies a `W` model.
+         */
+        fun displayShortCode(baseShortCode: String, advertisedName: String?): String {
+            val trimmed = baseShortCode.trim()
+            if (trimmed.isEmpty() || !hasWirelessSuffix(advertisedName)) return trimmed
+            return if (Regex("""^R[489]$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
+                "${trimmed.uppercase(Locale.US)}W"
+            } else {
+                trimmed
             }
         }
     }

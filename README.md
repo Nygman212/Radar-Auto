@@ -16,7 +16,7 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
     - **TomTom API Key (`TOMTOM_API_KEY`):** Unlocks `Satellite` and `Hybrid` map views, TomTom turn-by-turn routing, and live traffic flow/incident overlays with automatic per-endpoint quota cooldown fallback to OSM/OSRM.
     - **Google Gemini API Key (`GEMINI_API_KEY`):** Unlocks AI Copilot threat briefings and natural-language voice report tagging via direct Gemini REST (`generativelanguage.googleapis.com`).
 - **Multi-Detector Bluetooth Low Energy (BLE) Telemetry:**
-  - Native GATT adapters for **Uniden R4 / R8 / R9** and **Valentine One Gen2** (`V1Gen2Adapter`), plus **Auto-Detect** mode.
+  - Native GATT adapters for **Uniden R4 / R8 / R9** (displaying visual-only `R4W` / `R8W` / `R9W` labels for wireless units) and **Valentine One Gen2** (`V1Gen2Adapter` with direct bond-free connectable discovery), plus **Auto-Detect** mode.
   - Live band (`Ka`, `K`, `X`, `Laser`, `MRCD`), GHz frequency readout, signal strength bars, front/side/rear directional arrows, remote mute, and GPS stationary false-alert auto-lockout learning.
 - **Optional WzSabre Companion Integration:**
   - Receives local broadcast IPC alerts for police, hazards, accidents, and road closures when the optional WzSabre companion plugin is installed.
@@ -32,17 +32,15 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 
 ## Gradle Build
 
-RadarHUD compiles from a single unified `src/main/` source tree across two product flavors in the `distribution` dimension:
+RadarHUD compiles from a single unified `src/main/` source tree with no `productFlavors`, controlled via `BuildConfig.IS_PLAY_STORE` inside `defaultConfig`:
 
-1. **`enthusiast` (Default Flavor — GitHub / XDA / Google AI Studio):**
-   - `BuildConfig.IS_PLAY_STORE = false`
+1. **Default Build (`BuildConfig.IS_PLAY_STORE = false` — GitHub / XDA / Google AI Studio):**
    - Full custom edge-to-edge Android Auto HUD overlay renderer alongside an optional Play-Compliant Android Auto layout preview toggle.
-   - Build tasks: `./gradlew :app:assembleDebug` or `./gradlew :app:testEnthusiastDebugUnitTest`
-2. **`playStore` (Google Play Store Distribution Flavor):**
-   - `BuildConfig.IS_PLAY_STORE = true`
-   - Locks Android Auto to the Google Play-compliant `NavigationTemplate` layout (`playCompliantAaLayoutEnabled = true`) and strips internal replay/injection test harnesses.
-   - Supports an optional custom application ID override via `-PplayStoreApplicationId=com.yourorg.radarhud` or the `PLAY_STORE_APPLICATION_ID` environment variable without altering `defaultConfig`.
-   - Build tasks: `./gradlew :app:assembleDebug` or `./gradlew :app:testPlayStoreDebugUnitTest`
+   - Build & test tasks: `./gradlew :app:assembleDebug` or `./gradlew :app:testDebugUnitTest`
+2. **Play Store Compliance Build (`BuildConfig.IS_PLAY_STORE = true`):**
+   - Activated via `-PisPlayStore=true` or the `IS_PLAY_STORE=true` environment variable while keeping `defaultConfig` (`applicationId`, `namespace`, and `signingConfigs`) intact.
+   - Locks Android Auto to the Google Play-compliant `NavigationTemplate` layout (`playCompliantAaLayoutEnabled = true`) and disables internal replay/injection test harnesses.
+   - Build & test tasks: `./gradlew :app:assembleDebug -PisPlayStore=true` or `./gradlew :app:testDebugUnitTest -PisPlayStore=true`
 
 ---
 
@@ -82,7 +80,7 @@ Because Android Auto restricts projection apps to packages installed through Goo
 
 ## Privacy & License
 
-- **Privacy Policy & Data Safety:** See [`PRIVACY.md`](PRIVACY.md) for details on local-only Room/DataStore/EncryptedSharedPreferences storage, bounded FIFO logs (25 MB telemetry / 20 MB exports / 5 MB BLE ring buffer), and Google Play `ACCESS_FINE_LOCATION` foreground service compliance.
+- **Privacy Policy & Data Safety:** See [`PRIVACY.md`](PRIVACY.md) for details on local-only Room/DataStore/EncryptedSharedPreferences storage, bounded FIFO logs (25 MB telemetry / 20 MB session GeoJSON & GPX `.txt` exports / 5 MB BLE ring buffer), and Google Play `ACCESS_FINE_LOCATION` foreground service compliance.
 - **License:** Released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
 
 

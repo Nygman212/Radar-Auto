@@ -28,6 +28,7 @@ import com.example.state.ActiveTelemetryGauge
 import com.example.state.ActiveThreatCategory
 import com.example.state.ActiveThreatItem
 import com.example.state.AverageSpeedZoneState
+import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
@@ -46,6 +47,7 @@ import com.example.state.TrackedBogey
 import com.example.state.TrafficIncident
 import com.example.state.UnidenConnectionState
 import com.example.state.UpcomingHotspotAlert
+import com.example.state.resolveBandForFrequencyMhz
 import com.example.voice.VoiceListeningState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -68,6 +70,8 @@ internal class RadarNavHudBinder(
     companion object {
         private val STALE_RADAR_TAG_REGEX = Regex("\\bR\\d{1,3}\\b")
         private const val TOP_LEFT_INSET_SLIDE_DURATION_MS = 180L
+        internal const val POST_SURFACE_REANCHOR_DELAY_MS = 400L
+        private const val MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP = 32f
 
         internal fun formatAvgZoneTopLeftText(
             avgZone: AverageSpeedZoneState,
@@ -274,6 +278,35 @@ internal class RadarNavHudBinder(
             return Rect(bezelPad, bezelPad, bezelPad, bezelPad)
         }
 
+        /**
+         * Resolves a single clean top margin for the top HUD container:
+         * - In Play-Compliant mode (`playCompliantModeEnabled == true`), preserves the top-right
+         *   ActionStrip clearance computed in [AutoViewportMetrics.topContainerTopMarginPx].
+         * - In custom full-screen canvas mode (`!playCompliantModeEnabled`), filters out transient
+         *   pre-settle Coolwalk / NavigationTemplate top header insets (~68dp / 80-100px) so top HUD
+         *   cards anchor immediately to `cleanTopSafeInset + 8.dp` without dropping vertically on launch.
+         */
+        internal fun resolveTopHudTopMarginPx(
+            metrics: AutoViewportMetrics,
+            playCompliantModeEnabled: Boolean
+        ): Int {
+            if (playCompliantModeEnabled) {
+                return metrics.topContainerTopMarginPx.coerceAtLeast(0)
+            }
+            val density = metrics.surfaceDensity.coerceAtLeast(1f)
+            val bezelPad = computeLockedTopHudMarginsPx(density).top
+            val visTop = metrics.visibleTopInsetPx.coerceAtLeast(0)
+            val stableTop = metrics.stableRect.top.coerceAtLeast(0)
+            val rawTopInset = when {
+                visTop > 0 && stableTop > 0 -> minOf(visTop, stableTop)
+                visTop > 0 -> visTop
+                else -> 0
+            }
+            val maxSystemTopBarPx = (MAX_CUSTOM_FULLSCREEN_TOP_SYSTEM_BAR_DP * density).roundToInt()
+            val cleanTopSafeInset = if (rawTopInset in 1..maxSystemTopBarPx) rawTopInset else 0
+            return cleanTopSafeInset + bezelPad
+        }
+
         internal fun computeTopHudActionStripClearancePx(density: Float): Int {
             return (68f * density).toInt()
         }
@@ -357,6 +390,59 @@ internal class RadarNavHudBinder(
     private var isSyncingBottomHudLayout: Boolean = false
     private var isHudSafeZoneSyncPending: Boolean = false
     private var isBottomHudLayoutSyncPending: Boolean = false
+    private var hasExecutedPostSurfaceReanchor: Boolean = false
+    private var isPostSurfaceReanchorPending: Boolean = false
+
+    private val postSurfaceReanchorRunnable: Runnable = object : Runnable {
+        override fun run() {
+            isPostSurfaceReanchorPending = false
+            if (hasExecutedPostSurfaceReanchor) return
+            val map = screen.osmMapView ?: return
+            val topStack = screen.topRightContainer ?: return
+            if (screen.persistentHudLayer == null) return
+            if (isSyncingHudSafeZones || isSyncingBottomHudLayout || isHudHierarchyInLayout()) {
+                isPostSurfaceReanchorPending = true
+                mainHandler.post(this)
+                return
+            }
+            hasExecutedPostSurfaceReanchor = true
+            isSyncingHudSafeZones = true
+            try {
+                recomputeViewportMetrics()
+                if (topStack.paddingTop != 0) {
+                    topStack.setPadding(topStack.paddingLeft, 0, topStack.paddingRight, topStack.paddingBottom)
+                }
+                if (topStack.translationY != 0f) {
+                    topStack.translationY = 0f
+                }
+                val curLp = topStack.layoutParams as? FrameLayout.LayoutParams
+                val desiredLp = buildTopRightStackLayoutParams()
+                if (curLp == null ||
+                    curLp.leftMargin != desiredLp.leftMargin ||
+                    curLp.topMargin != desiredLp.topMargin ||
+                    curLp.rightMargin != desiredLp.rightMargin ||
+                    curLp.bottomMargin != desiredLp.bottomMargin
+                ) {
+                    topStack.layoutParams = desiredLp
+                    topStack.requestLayout()
+                }
+                syncDynamicTopClearance()
+                syncCompactBottomTickerVisibility()
+                if (map.width > 0 && map.height > 0) {
+                    syncHudSafeZonesInternal(allowDeferBottomLayout = true)
+                }
+            } finally {
+                isSyncingHudSafeZones = false
+            }
+        }
+    }
+
+    internal fun scheduleOneShotPostSurfaceReanchor(delayMs: Long = POST_SURFACE_REANCHOR_DELAY_MS) {
+        mainHandler.removeCallbacks(postSurfaceReanchorRunnable)
+        hasExecutedPostSurfaceReanchor = false
+        isPostSurfaceReanchorPending = true
+        mainHandler.postDelayed(postSurfaceReanchorRunnable, delayMs.coerceIn(300L, 500L))
+    }
 
     private val deferredHudSafeZoneSyncRunnable = Runnable {
         isHudSafeZoneSyncPending = false
@@ -441,6 +527,7 @@ internal class RadarNavHudBinder(
 
         // ── Layer 1: Persistent HUD Layer strictly pinned to stableArea edges ──
         val persistentLayer = FrameLayout(carContext).apply {
+            setPadding(0, 0, 0, 0)
             clipToPadding = false
             clipChildren = false
         }
@@ -457,6 +544,7 @@ internal class RadarNavHudBinder(
         // Decouples alert banners, faster-route notices, route overview, report picker,
         // and trip debrief from persistent HUD layout containers so zero reflow occurs.
         val transientLayer = FrameLayout(carContext).apply {
+            setPadding(0, 0, 0, 0)
             clipToPadding = false
             clipChildren = false
         }
@@ -478,10 +566,12 @@ internal class RadarNavHudBinder(
         val topBarStack = LinearLayout(carContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.START
+            setPadding(0, 0, 0, 0)
         }
         val topMergedRow = LinearLayout(carContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
+            setPadding(0, 0, 0, 0)
             layoutParams = buildTopMergedRowLayoutParams()
         }
         screen.topMergedRowView = topMergedRow
@@ -832,6 +922,7 @@ internal class RadarNavHudBinder(
                 screen.surfaceController.frameArrivalFullRouteCamera(animate = true)
             }
         }
+        scheduleOneShotPostSurfaceReanchor()
     }
 
     internal fun recomputeViewportMetrics(): AutoViewportMetrics {
@@ -914,6 +1005,12 @@ internal class RadarNavHudBinder(
         applyCompactLowDpiToHudViews()
         screen.bottomHudBarRow?.requestLayout()
         screen.topRightContainer?.let { topStack ->
+            if (topStack.paddingTop != 0) {
+                topStack.setPadding(topStack.paddingLeft, 0, topStack.paddingRight, topStack.paddingBottom)
+            }
+            if (topStack.translationY != 0f) {
+                topStack.translationY = 0f
+            }
             val oldLeftMargin = (topStack.layoutParams as? FrameLayout.LayoutParams)?.leftMargin
             val newLp = buildTopRightStackLayoutParams()
             val newLeftMargin = newLp.leftMargin
@@ -975,12 +1072,22 @@ internal class RadarNavHudBinder(
         }
     }
 
+    private fun resolveBaselineBelowTopHudPx(metrics: AutoViewportMetrics, rawBaselinePx: Int): Int {
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val resolvedTop = resolveTopHudTopMarginPx(metrics, playCompliant)
+        val topDelta = (metrics.topContainerTopMarginPx - resolvedTop).coerceAtLeast(0)
+        return (rawBaselinePx - topDelta).coerceAtLeast(resolvedTop)
+    }
+
     internal fun computeDynamicTopClearancePx(
         metrics: AutoViewportMetrics,
         baselineTopPx: Int,
         forRightRailOnly: Boolean = false
     ): Int {
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        val resolvedTopMarginPx = resolveTopHudTopMarginPx(metrics, playCompliant)
+        val adjustedBaselinePx = resolveBaselineBelowTopHudPx(metrics, baselineTopPx)
         val topBar = screen.topRightContainer
         val sessionPanel = screen.drivingSessionPanelView
         val measuredBottom = if (forRightRailOnly &&
@@ -990,23 +1097,23 @@ internal class RadarNavHudBinder(
             sessionPanel.visibility == View.VISIBLE &&
             sessionPanel.height > 0
         ) {
-            metrics.topContainerTopMarginPx + sessionPanel.height
+            resolvedTopMarginPx + sessionPanel.height
         } else {
             when {
-                topBar != null && topBar.visibility == View.VISIBLE && topBar.bottom > 0 -> topBar.bottom
                 topBar != null && topBar.visibility == View.VISIBLE && topBar.height > 0 ->
-                    metrics.topContainerTopMarginPx + topBar.height
+                    resolvedTopMarginPx + topBar.height
+                topBar != null && topBar.visibility == View.VISIBLE && topBar.bottom > 0 -> topBar.bottom
                 else -> 0
             }
         }
         val gapPx = (8f * density).roundToInt()
         val desiredTop = if (measuredBottom > 0) {
-            maxOf(baselineTopPx, measuredBottom + gapPx)
+            maxOf(adjustedBaselinePx, measuredBottom + gapPx)
         } else {
-            baselineTopPx
+            adjustedBaselinePx
         }
         val maxSafeTop = if (screen.surfaceHeight > 0) {
-            (screen.surfaceHeight - (140f * density).roundToInt()).coerceAtLeast(baselineTopPx)
+            (screen.surfaceHeight - (140f * density).roundToInt()).coerceAtLeast(adjustedBaselinePx)
         } else {
             desiredTop
         }
@@ -1092,6 +1199,19 @@ internal class RadarNavHudBinder(
 
     internal fun syncDynamicTopClearance() {
         val metrics = screen.viewportMetrics
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
+        screen.topRightContainer?.let { topBar ->
+            if (topBar.paddingTop != 0) {
+                topBar.setPadding(topBar.paddingLeft, 0, topBar.paddingRight, topBar.paddingBottom)
+            }
+            val lp = topBar.layoutParams as? FrameLayout.LayoutParams
+            val desiredTopMargin = resolveTopHudTopMarginPx(metrics, playCompliant)
+            if (lp != null && lp.topMargin != desiredTopMargin) {
+                lp.topMargin = desiredTopMargin
+                topBar.layoutParams = lp
+                topBar.requestLayout()
+            }
+        }
         screen.rightActionRailView?.let { rail ->
             val lp = rail.layoutParams as? FrameLayout.LayoutParams ?: return@let
             val desiredTop = computeRightActionRailTopMarginPx(metrics)
@@ -1104,7 +1224,6 @@ internal class RadarNavHudBinder(
                 rail.offsetTopAndBottom(desiredTop - rail.top)
             }
         }
-        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val railView = screen.rightActionRailView
         val isRailVisible = !playCompliant && railView?.visibility == View.VISIBLE
         val activeRailLeft = if (isRailVisible) {
@@ -1709,6 +1828,7 @@ internal class RadarNavHudBinder(
                         runCatching { RadarForegroundService.start(screen.carContext.applicationContext) }
                     }
                     RadarAppState.startNavigation(startupHit.chip.destination)
+                    screen.surfaceController.scheduleHeatmapTransitionFlush(immediateFlush = false)
                     CarToast.makeText(
                         screen.carContext,
                         "Navigating to ${startupHit.chip.label}",
@@ -2025,9 +2145,10 @@ internal class RadarNavHudBinder(
     internal fun buildTopRightStackLayoutParams(): FrameLayout.LayoutParams {
         val metrics = screen.viewportMetrics
         val density = metrics.surfaceDensity.coerceAtLeast(1f)
+        val playCompliant = RadarAppState.playCompliantAaLayoutEnabled.value
         val leftMarginPx = metrics.topContainerLeftMarginPx
-        // Strictly anchored to visibleArea.top + 8.dp (metrics.topContainerTopMarginPx)
-        val topMarginPx = metrics.topContainerTopMarginPx.coerceAtLeast(0)
+        // Single clean top margin (filters pre-settle Coolwalk header drop in custom full-screen mode)
+        val topMarginPx = resolveTopHudTopMarginPx(metrics, playCompliant)
         return FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2459,8 +2580,13 @@ internal class RadarNavHudBinder(
         val bearingDeg = screen.smoothedHeadingDeg?.toDouble()
             ?: loc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
         val effectiveNavState = resolveEffectiveActiveNavigationState()
-        val fallbackRoad = screen.currentRoadName?.takeIf { it.isNotBlank() }
-            ?: screen.freeDriveLocationInfo.streetName
+        val fallbackRoad = if (!effectiveNavState.isActive) {
+            screen.freeDriveLocationInfo.streetName.takeIf { it.isNotBlank() }
+                ?: screen.currentRoadName?.takeIf { it.isNotBlank() }
+        } else {
+            screen.currentRoadName?.takeIf { it.isNotBlank() }
+                ?: screen.freeDriveLocationInfo.streetName
+        }
         val cityStateLabel = screen.freeDriveLocationInfo.formattedCityState()
         val rawAccuracy = loc?.takeIf { it.hasAccuracy() }?.accuracy
         val liveGaugeState = RadarAppState.telemetryGaugeState.value
@@ -2634,7 +2760,12 @@ internal class RadarNavHudBinder(
             bearingDeg = screen.smoothedHeadingDeg?.toDouble(),
             currentRoadName = normalizedRoad,
             gpsLossMuteState = screen.gpsLossMuteState,
-            activeRadarBand = screen.activeRadar?.band,
+            activeRadarBand = screen.activeRadar?.let { active ->
+                resolveBandForFrequencyMhz(
+                    active.band,
+                    active.frequencyMhz ?: Bogey.normalizeGhzToMhz(active.frequencyGhz)
+                )
+            },
             driverMode = screen.driverMode,
             standaloneLockoutCue = screen.activeStandaloneLockoutCue,
             isWazeAlertLive = hasLiveWazeThreat
@@ -2756,12 +2887,21 @@ internal class RadarNavHudBinder(
             cleanTrackedBogeys.isNotEmpty() -> cleanTrackedBogeys
             cleanActiveRadar != null -> {
                 val r = cleanActiveRadar
-                val matchedNorm = cleanNormalizedBogeys.firstOrNull { it.id == r.id || it.band == r.band }
+                val rFreqMhz = r.frequencyMhz ?: Bogey.normalizeGhzToMhz(r.frequencyGhz)
+                val rBand = resolveBandForFrequencyMhz(r.band, rFreqMhz)
+                val matchedNorm = cleanNormalizedBogeys.firstOrNull { norm ->
+                    val normFreqMhz = norm.frequencyMhz ?: Bogey.normalizeGhzToMhz(norm.frequencyGhz)
+                    val normBand = resolveBandForFrequencyMhz(norm.band, normFreqMhz)
+                    normBand == rBand && (
+                        norm.id == r.id ||
+                            (rFreqMhz != null && normFreqMhz != null && kotlin.math.abs(normFreqMhz - rFreqMhz) <= 10)
+                        )
+                }
                 listOf(
                     TrackedBogey(
                         key = r.id,
                         alertId = r.id,
-                        band = r.band,
+                        band = rBand,
                         frequencyGhz = r.frequencyGhz,
                         direction = r.direction,
                         signalBars = r.signalBars.coerceAtLeast(1),
@@ -3951,8 +4091,11 @@ internal class RadarNavHudBinder(
     }
 
     internal fun releaseHudViewReferences() {
+        mainHandler.removeCallbacks(postSurfaceReanchorRunnable)
         mainHandler.removeCallbacks(deferredHudSafeZoneSyncRunnable)
         mainHandler.removeCallbacks(deferredBottomHudLayoutSyncRunnable)
+        isPostSurfaceReanchorPending = false
+        hasExecutedPostSurfaceReanchor = false
         isHudSafeZoneSyncPending = false
         isBottomHudLayoutSyncPending = false
         isSyncingHudSafeZones = false

@@ -425,12 +425,13 @@ object ActiveThreatResolver {
                 (cleanActiveRadar.band == RadarBand.K || cleanActiveRadar.band == RadarBand.X) &&
                 settings.lowSpeedQuietMph > 0 &&
                 speedMph < settings.lowSpeedQuietMph
-            // Drop any stale <= LIMIT suppression string once vehicle exceeds the posted limit
+            // Drop any stale <= LIMIT / Quiet suppression string once vehicle exceeds the posted limit
             val sanitizedRfReason = rfSuppressionReason?.takeIf { raw ->
                 val norm = raw.uppercase(Locale.US)
                 val isStaleSpeedLimitReason = overSpeedLimitNow &&
-                    (norm.contains("<=") || norm.contains("LIMIT") || norm.contains("MARGIN")) &&
-                    !norm.contains("LOCKOUT")
+                    (norm.contains("<=") || norm.contains("LIMIT") || norm.contains("MARGIN") || norm.contains("QUIET")) &&
+                    !norm.contains("LOCKOUT") &&
+                    !norm.contains("MANUAL")
                 !isStaleSpeedLimitReason
             }
             val resolvedMuteReason = RadarMuteReason.resolve(

@@ -328,6 +328,11 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
         internal fun computeLockedTopHudMarginsPx(density: Float): Rect =
             RadarNavHudBinder.computeLockedTopHudMarginsPx(density)
 
+        internal fun resolveTopHudTopMarginPx(
+            metrics: AutoViewportMetrics,
+            playCompliantModeEnabled: Boolean
+        ): Int = RadarNavHudBinder.resolveTopHudTopMarginPx(metrics, playCompliantModeEnabled)
+
         internal fun computeTopHudActionStripClearancePx(density: Float): Int =
             RadarNavHudBinder.computeTopHudActionStripClearancePx(density)
 
@@ -678,6 +683,17 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
+        if (surfaceContainer.width > 0 && surfaceContainer.height > 0 &&
+            (lastVisibleArea.right > surfaceContainer.width ||
+                lastVisibleArea.bottom > surfaceContainer.height ||
+                lastStableArea.right > surfaceContainer.width ||
+                lastStableArea.bottom > surfaceContainer.height ||
+                surfaceWidth != surfaceContainer.width ||
+                surfaceHeight != surfaceContainer.height)
+        ) {
+            lastVisibleArea.setEmpty()
+            lastStableArea.setEmpty()
+        }
         ensureForegroundServiceRunning("SURFACE_ATTACH")
         surfaceController.onSurfaceAvailable(surfaceContainer)
     }
@@ -715,6 +731,8 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
 
     override fun onSurfaceDestroyed(surfaceContainer: SurfaceContainer) {
         surfaceController.onSurfaceDestroyed(surfaceContainer)
+        lastVisibleArea.setEmpty()
+        lastStableArea.setEmpty()
     }
 
     override fun onScroll(distanceX: Float, distanceY: Float) {

@@ -98,6 +98,9 @@ class ArchitectureHardeningV21Test {
             legacyCallbackFields.isEmpty()
         )
 
+        RadarAppState.setServiceRunning(true)
+        RadarAppState.setCommandCollectorAttached(true)
+
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val received = mutableListOf<RadarCommand>()
         val job = scope.launch {
@@ -313,16 +316,31 @@ class ArchitectureHardeningV21Test {
         assertTrue("Weak 1-bar Ka hit within 0.5mi & +-30 deg must correlate", kaMatch.isCorrelated)
         assertEquals("sabre_pol_1", kaMatch.matchedAlert?.id)
 
-        val kNonBsmMatch = RadarSignalIntelligence.correlateWithSabrePolice(
+        val weakKRejected = RadarSignalIntelligence.correlateWithSabrePolice(
             alert = weakK,
             isLikelyBsm = false,
             carLocation = carLoc,
             aheadSabreAlerts = listOf(aheadPolice)
         )
-        assertTrue("Non-BSM 1-bar K hit within 0.5mi & +-30 deg must correlate", kNonBsmMatch.isCorrelated)
+        assertFalse(
+            "Weak 1-bar K hit must NOT correlate (< MIN_K_BAND_CORROBORATION_BARS)",
+            weakKRejected.isCorrelated
+        )
+
+        val strongK = weakK.copy(
+            id = "r8_strong_k",
+            signalBars = RadarSignalIntelligence.MIN_K_BAND_CORROBORATION_BARS
+        )
+        val kNonBsmMatch = RadarSignalIntelligence.correlateWithSabrePolice(
+            alert = strongK,
+            isLikelyBsm = false,
+            carLocation = carLoc,
+            aheadSabreAlerts = listOf(aheadPolice)
+        )
+        assertTrue("Non-BSM >=3-bar K hit within 0.5mi & +-30 deg must correlate", kNonBsmMatch.isCorrelated)
 
         val kBsmRejected = RadarSignalIntelligence.correlateWithSabrePolice(
-            alert = weakK,
+            alert = strongK,
             isLikelyBsm = true,
             carLocation = carLoc,
             aheadSabreAlerts = listOf(aheadPolice)
@@ -412,7 +430,7 @@ class ArchitectureHardeningV21Test {
             val hudView = TopRightAlertHudView(context)
             hudView.updateBanner(banner, isNight = true)
             assertTrue(hudView.isShowingConfirmedThreat)
-            assertEquals("CONFIRMED THREAT", hudView.confirmedThreatBadgeText)
+            assertEquals("CONFIRMED", hudView.confirmedThreatBadgeText)
 
             val normalBanner = banner.copy(isCorrelatedThreat = false)
             hudView.updateBanner(normalBanner, isNight = true)
@@ -567,7 +585,7 @@ class ArchitectureHardeningV21Test {
         val gpxFile = SessionGeospatialExporter.writeExportFile(context, GeospatialExportFormat.GPX, gpx, nowMs = nowMs)
         assertTrue(gpxFile.exists())
         assertTrue(gpxFile.absolutePath.contains("/exports/"))
-        assertTrue(gpxFile.name.endsWith(".gpx"))
+        assertTrue(gpxFile.name.endsWith("_gpx.txt"))
 
         val shareIntent = SessionGeospatialExporter.buildShareIntent(context, gpxFile, GeospatialExportFormat.GPX)
         assertEquals(Intent.ACTION_CHOOSER, shareIntent.action)
@@ -576,7 +594,7 @@ class ArchitectureHardeningV21Test {
         val targetIntent = shareIntent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
         assertNotNull(targetIntent)
         assertEquals(Intent.ACTION_SEND, targetIntent!!.action)
-        assertEquals("application/gpx+xml", targetIntent.type)
+        assertEquals("text/plain", targetIntent.type)
         gpxFile.delete()
     }
 }

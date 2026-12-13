@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.state.UnidenConnectionState
+import com.example.state.UnidenDetectorModel
 import com.example.ui.theme.RadarTheme
 import kotlin.math.roundToInt
 
@@ -77,19 +78,27 @@ fun CopilotScreen(
     var promptText by remember { mutableStateOf("") }
 
     val isDetectorConnected = unidenState is UnidenConnectionState.Connected
-    val activeDetectorName = remember(isDetectorConnected, detectorCapabilities.modelName) {
+    val connectedDeviceName = (unidenState as? UnidenConnectionState.Connected)?.deviceName
+    val activeDetectorName = remember(isDetectorConnected, detectorCapabilities.modelName, connectedDeviceName) {
         if (isDetectorConnected) {
-            detectorCapabilities.modelName.takeIf { it.isNotBlank() } ?: "Radar Detector"
+            val baseName = detectorCapabilities.modelName.takeIf { it.isNotBlank() } ?: "Radar Detector"
+            UnidenDetectorModel.displayModelName(baseName, connectedDeviceName)
         } else {
             "radar detector"
         }
     }
-    val activeDetectorShortCode = remember(isDetectorConnected, detectorCapabilities.adapterType, detectorCapabilities.shortName) {
+    val activeDetectorShortCode = remember(
+        isDetectorConnected,
+        detectorCapabilities.adapterType,
+        detectorCapabilities.shortName,
+        connectedDeviceName
+    ) {
         if (isDetectorConnected) {
             if (detectorCapabilities.adapterType == com.example.state.AdapterType.V1_GEN2) {
                 "V1 Gen2"
             } else {
-                detectorCapabilities.shortName.takeIf { it.isNotBlank() }?.uppercase() ?: "DET"
+                val baseShort = detectorCapabilities.shortName.takeIf { it.isNotBlank() }?.uppercase() ?: "DET"
+                UnidenDetectorModel.displayShortCode(baseShort, connectedDeviceName)
             }
         } else {
             "DET"

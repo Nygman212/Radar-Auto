@@ -527,6 +527,93 @@ object AddressDisplayFormatter {
         return formattedSegments.joinToString(" • ")
     }
 
+    private val FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX = Regex(
+        """(^|\b)(I-\d+|INTERSTATE|FREEWAY|FWY|EXPRESSWAY|EXPY|TURNPIKE|TPKE|BELTWAY|PARKWAY|PKWY|BRP|THRUWAY|MOTORWAY|TOLLWAY)(\b|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TRAILING_SHORT_CARDINAL_REGEX = Regex("""^(.+?)\s+([NSEW])$""")
+
+    private fun alignTrailingCardinalWithBearing(label: String, bearingDeg: Double?): String {
+        if (bearingDeg == null || !bearingDeg.isFinite()) return label
+        if (LEADING_HOUSE_NUMBER_REGEX.matches(label)) return label
+        val match = TRAILING_SHORT_CARDINAL_REGEX.matchEntire(label) ?: return label
+        val base = match.groupValues[1].trim()
+        val dir = match.groupValues[2].uppercase()
+        val labelDeg = when (dir) {
+            "N" -> 0.0
+            "E" -> 90.0
+            "S" -> 180.0
+            "W" -> 270.0
+            else -> return label
+        }
+        val normBearing = ((bearingDeg % 360.0) + 360.0) % 360.0
+        val rawDiff = kotlin.math.abs(normBearing - labelDeg)
+        val angularDiff = if (rawDiff > 180.0) 360.0 - rawDiff else rawDiff
+        if (angularDiff < 135.0) return label
+        val flipped = when (dir) {
+            "N" -> "S"
+            "S" -> "N"
+            "E" -> "W"
+            "W" -> "E"
+            else -> dir
+        }
+        return "$base $flipped"
+    }
+
+    /**
+     * Formats [streetRaw] for Free-Drive display with direction-aware `Number + Street Name`
+     * preservation:
+     * - Preserves leading `[Number] [Street Name]` (and normalizes trailing house numbers like
+     *   `"Vermont Avenue 18"` -> `"18 Vermont Ave"`) while keeping Tri-State abbreviations intact.
+     * - For compound `•`-separated labels on surface roads (e.g., `"County Hwy 153 • 306 Bryant Ave"`),
+     *   surfaces the clean `Number + Street Name` segment (`"306 Bryant Ave"`) so the single-line
+     *   Free-Drive HUD card never clips or grows.
+     * - For controlled-access highways/parkways (e.g., `"I-95 S • 1240 Mamaroneck Ave"` or
+     *   `"Bronx River Pkwy S"`), keeps the highway designation and corrects opposite-carriageway
+     *   directional suffixes (`N`/`S`/`E`/`W`) against live [bearingDeg].
+     */
+    fun formatFreeDriveStreetDisplay(
+        streetRaw: String?,
+        bearingDeg: Double? = null
+    ): String {
+        val cleaned = normalizeWhitespace(streetRaw)
+        if (cleaned.isEmpty()) return ""
+        val segments = cleaned.split('•').map { normalizeWhitespace(it) }.filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return ""
+
+        val seenKeys = LinkedHashSet<String>(segments.size)
+        val formattedSegments = ArrayList<String>(segments.size)
+        for (seg in segments) {
+            val formatted = formatStreetSegmentPreservingHouseNumber(seg)
+            if (formatted.isEmpty()) continue
+            val aligned = alignTrailingCardinalWithBearing(formatted, bearingDeg)
+            val key = aligned.lowercase()
+            if (seenKeys.add(key)) {
+                formattedSegments.add(aligned)
+            }
+        }
+        if (formattedSegments.isEmpty()) return ""
+        if (formattedSegments.size == 1) return formattedSegments[0]
+
+        val highwaySegment = formattedSegments.firstOrNull { seg ->
+            !LEADING_HOUSE_NUMBER_REGEX.matches(seg) &&
+                FREE_DRIVE_CONTROLLED_HIGHWAY_REGEX.containsMatchIn(seg)
+        }
+        if (highwaySegment != null) {
+            return highwaySegment
+        }
+
+        val numberedStreetSegment = formattedSegments.firstOrNull { seg ->
+            LEADING_HOUSE_NUMBER_REGEX.matches(seg)
+        }
+        if (numberedStreetSegment != null) {
+            return numberedStreetSegment
+        }
+
+        return formattedSegments.joinToString(" • ")
+    }
+
     private fun buildLocalityTail(addr: JSONObject): String {
         val city = normalizeWhitespace(
             addr.optString("municipality", "")

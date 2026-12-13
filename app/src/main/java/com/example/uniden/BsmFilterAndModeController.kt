@@ -329,12 +329,12 @@ class BsmFilterAndModeController {
         val cityMax = DriverModeSilo.effectiveCityMaxMph(driverMode, settings).toDouble()
         val highwayMin = DriverModeSilo.effectiveHighwayMinMph(driverMode, settings).toDouble()
         val target = when {
-            speedMph != null && speedMph.isFinite() && speedMph <= cityMax ->
-                UnidenSensitivityMode.CITY
-            speedMph != null && speedMph.isFinite() && speedMph >= highwayMin ->
-                UnidenSensitivityMode.HIGHWAY
             environmentMode == DrivingEnvironmentMode.HIGHWAY ->
                 UnidenSensitivityMode.HIGHWAY
+            speedMph != null && speedMph.isFinite() && speedMph >= highwayMin ->
+                UnidenSensitivityMode.HIGHWAY
+            speedMph != null && speedMph.isFinite() && speedMph <= cityMax ->
+                UnidenSensitivityMode.CITY
             else ->
                 UnidenSensitivityMode.CITY
         }

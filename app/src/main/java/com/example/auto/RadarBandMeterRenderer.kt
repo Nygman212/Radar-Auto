@@ -493,21 +493,24 @@ object RadarBandMeterRenderer {
         band: RadarBand,
         frequencyGhz: Double?,
         isPrimaryHeader: Boolean = false
-    ): String = when {
-        band == RadarBand.LASER -> if (isPrimaryHeader) "LASER DETECTED" else "LASER 904 nm"
-        frequencyGhz != null && frequencyGhz > 0.0 -> {
-            val prefix = when (band) {
-                RadarBand.KA -> "Ka"
-                RadarBand.K -> "K"
-                RadarBand.X -> "X"
-                RadarBand.MRCD -> "MRCD"
-                RadarBand.GATSO -> "GATSO"
-                RadarBand.POP -> "POP"
-                else -> bandBadgeLabel(band)
+    ): String {
+        val effectiveBand = com.example.state.resolveBandForFrequencyGhz(band, frequencyGhz)
+        return when {
+            effectiveBand == RadarBand.LASER -> if (isPrimaryHeader) "LASER DETECTED" else "LASER 904 nm"
+            frequencyGhz != null && frequencyGhz > 0.0 -> {
+                val prefix = when (effectiveBand) {
+                    RadarBand.KA -> "Ka"
+                    RadarBand.K -> "K"
+                    RadarBand.X -> "X"
+                    RadarBand.MRCD -> "MRCD"
+                    RadarBand.GATSO -> "GATSO"
+                    RadarBand.POP -> "POP"
+                    else -> bandBadgeLabel(effectiveBand)
+                }
+                "$prefix ${String.format(Locale.US, "%.3f GHz", frequencyGhz)}"
             }
-            "$prefix ${String.format(Locale.US, "%.3f GHz", frequencyGhz)}"
+            else -> "${bandBadgeLabel(effectiveBand)} BAND"
         }
-        else -> "${bandBadgeLabel(band)} BAND"
     }
 
     /**

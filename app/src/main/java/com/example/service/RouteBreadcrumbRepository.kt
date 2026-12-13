@@ -36,7 +36,7 @@ class RouteBreadcrumbRepository(
         const val MAX_CHAIN_HEADING_DELTA_DEG: Double = 45.0 // Road-snap anchor stitch heading threshold
         const val MIN_CHAIN_POINTS: Int = 3 // Discard orphan stub chains with < 3 points
         const val MAX_GAP_DISTANCE_METERS: Double = 250.0 // > 250.0-meter spatial teleport jump split threshold
-        const val MAX_VALID_ACCURACY_METERS: Float = 45.0f // 45.0-meter horizontal GNSS accuracy threshold
+        const val MAX_VALID_ACCURACY_METERS: Float = 35.0f // 35.0-meter horizontal GNSS accuracy threshold for persistent breadcrumbs
         const val MAX_SEGMENT_METERS: Double = MAX_GAP_DISTANCE_METERS
         const val SUBDIVIDE_STEP_METERS: Double = 75.0
         const val MAX_STITCH_GAP_METERS: Double = MAX_CHAIN_DISTANCE_METERS
@@ -123,7 +123,7 @@ class RouteBreadcrumbRepository(
          * - Trip session ID changes (genuine session restart)
          * - Consecutive points reach a `>= 120`-second time gap ([MAX_GAP_DURATION_MS])
          * - Consecutive points exceed a `> 250.0`-meter spatial teleport jump ([MAX_GAP_DISTANCE_METERS])
-         * - GNSS horizontal accuracy is worse than `45.0` meters ([MAX_VALID_ACCURACY_METERS])
+         * - GNSS horizontal accuracy is worse than `35.0` meters ([MAX_VALID_ACCURACY_METERS])
          */
         fun shouldConnectGap(
             previousTripSessionId: String?,

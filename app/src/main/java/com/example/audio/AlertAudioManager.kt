@@ -605,6 +605,16 @@ class AlertAudioManager(context: Context) : TextToSpeech.OnInitListener {
         announcedRadarKeys[key] = nowMs
     }
 
+    /**
+     * Clears the announcement cooldown for [alert] when transitioning out of speed-limit mute
+     * (`MUTED · <= LIMIT`) back to an active over-threshold threat so audible warnings resume immediately.
+     */
+    fun clearRadarAnnouncementCooldown(alert: UnidenAlert) {
+        val freqMhz = alert.frequencyMhz ?: com.example.state.Bogey.normalizeGhzToMhz(alert.frequencyGhz)
+        val key = RadarSignalIntelligence.frequencyKeyMhz(alert.band, freqMhz)
+        announcedRadarKeys.remove(key)
+    }
+
     fun shouldAnnounceSabre(alert: RoadAlert, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (LowLevelAlertPolicy.isTrafficJamAlert(alert)) return false
         if (isGlobalAudioMuted(nowMs) ||

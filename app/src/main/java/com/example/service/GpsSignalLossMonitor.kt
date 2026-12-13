@@ -24,22 +24,46 @@ class GpsSignalLossMonitor {
         const val RECOVERY_ACCURACY_METERS: Float = 38f
         const val AUTO_DISMISS_ACCURACY_METERS: Float = 20f
         const val AUTO_DISMISS_MIN_SPEED_MPH: Double = 3.0
+        const val MOVING_FALSE_GARAGE_GUARD_MPH: Double = 5.0
         const val DEFAULT_ZONE_RADIUS_METERS: Double = 150.0
         private const val MPS_TO_MPH: Double = 2.23693629
 
         /**
+         * Returns true when either live GNSS lock speed or fresh CarHardware wheel speed is at or
+         * above [MOVING_FALSE_GARAGE_GUARD_MPH] (`5.0 mph`), guarding against false parking-garage
+         * triggers during active driving or pocket GNSS (`36m–85m`) operation.
+         */
+        fun isMovingFalseGarageGuarded(
+            liveGnssSpeedMph: Double? = null,
+            carHardwareSpeedMph: Double? = null
+        ): Boolean {
+            val gnssMoving = liveGnssSpeedMph != null &&
+                liveGnssSpeedMph.isFinite() &&
+                liveGnssSpeedMph >= MOVING_FALSE_GARAGE_GUARD_MPH
+            val wheelMoving = carHardwareSpeedMph != null &&
+                carHardwareSpeedMph.isFinite() &&
+                carHardwareSpeedMph >= MOVING_FALSE_GARAGE_GUARD_MPH
+            return gnssMoving || wheelMoving
+        }
+
+        /**
          * Returns true the moment a live (non-dead-reckoned) GNSS fix has valid horizontal
-         * accuracy `< 20m` and vehicle movement `> 3 mph`, signaling immediate auto-dismiss
-         * of any active `GPS SIGNAL LOST` state and HUD banner.
+         * accuracy `< 20m` and vehicle movement `> 3 mph`, OR when active driving (`>= 5 mph`
+         * via live GNSS lock `<= 85m` or CarHardware wheel speed) guards against a false garage
+         * banner, signaling immediate auto-dismiss of any active `GPS SIGNAL LOST` state.
          */
         fun shouldAutoDismissGpsLoss(
             location: Location?,
-            speedMph: Double? = null
+            speedMph: Double? = null,
+            carHardwareSpeedMph: Double? = null
         ): Boolean {
+            if (isMovingFalseGarageGuarded(carHardwareSpeedMph = carHardwareSpeedMph)) {
+                return true
+            }
             if (location == null) return false
             if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) return false
             val accuracy = if (location.hasAccuracy()) location.accuracy else 12f
-            if (!accuracy.isFinite() || accuracy <= 0f || accuracy >= AUTO_DISMISS_ACCURACY_METERS) {
+            if (!accuracy.isFinite() || accuracy <= 0f) {
                 return false
             }
             val resolvedSpeedMph = when {
@@ -47,7 +71,12 @@ class GpsSignalLossMonitor {
                 location.hasSpeed() && location.speed.isFinite() -> location.speed * MPS_TO_MPH
                 else -> 0.0
             }
-            return resolvedSpeedMph > AUTO_DISMISS_MIN_SPEED_MPH
+            if (accuracy < AUTO_DISMISS_ACCURACY_METERS && resolvedSpeedMph > AUTO_DISMISS_MIN_SPEED_MPH) {
+                return true
+            }
+            // Pocket GNSS (36m..85m) moving continuity guard: active >= 5 mph GPS:LOCK clears false garage
+            return accuracy <= DEGRADED_ACCURACY_METERS &&
+                isMovingFalseGarageGuarded(liveGnssSpeedMph = resolvedSpeedMph)
         }
     }
 
@@ -64,19 +93,31 @@ class GpsSignalLossMonitor {
         roadName: String,
         savedZones: List<GpsLossZone>,
         nowMs: Long = System.currentTimeMillis(),
-        speedMph: Double? = null
+        speedMph: Double? = null,
+        carHardwareSpeedMph: Double? = null
     ): Pair<GpsLossMuteState, GpsLossZone?> {
         if (location.provider == TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING) {
             return state to null
         }
         val accuracy = if (location.hasAccuracy()) location.accuracy else 12f
         val isDegraded = !accuracy.isFinite() || accuracy > DEGRADED_ACCURACY_METERS
+        val resolvedGnssSpeedMph = when {
+            !isDegraded && location.hasSpeed() && location.speed.isFinite() -> location.speed * MPS_TO_MPH
+            !isDegraded && speedMph != null && speedMph.isFinite() -> speedMph
+            else -> null
+        }
+        val movingGuardActive = isMovingFalseGarageGuarded(
+            liveGnssSpeedMph = resolvedGnssSpeedMph,
+            carHardwareSpeedMph = carHardwareSpeedMph
+        )
 
-        // Immediate auto-dismiss the moment valid GNSS lock (accuracy < 20m) and movement (> 3 mph) resume
-        if (shouldAutoDismissGpsLoss(location, speedMph)) {
-            lastGoodLocation = Location(location)
-            if (roadName.isNotBlank()) lastGoodRoadName = roadName
-            lastGoodFixAtMs = nowMs
+        // Immediate auto-dismiss on crisp GNSS lock (< 20m, > 3 mph) or moving false-garage guard (>= 5 mph)
+        if (shouldAutoDismissGpsLoss(location, speedMph, carHardwareSpeedMph)) {
+            if (!isDegraded) {
+                lastGoodLocation = Location(location)
+                if (roadName.isNotBlank()) lastGoodRoadName = roadName
+                lastGoodFixAtMs = nowMs
+            }
             if (state.isGpsLost || state.shouldPromptSaveZone || state.isMutedForGpsLoss) {
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
@@ -89,8 +130,17 @@ class GpsSignalLossMonitor {
             if (roadName.isNotBlank()) lastGoodRoadName = roadName
             lastGoodFixAtMs = nowMs
 
-            // GPS lock recovered — release any active GPS-loss mute cleanly
-            if (state.isGpsLost && accuracy <= RECOVERY_ACCURACY_METERS) {
+            // GPS lock recovered (or moving pocket GNSS continuity) — release any active GPS-loss mute cleanly
+            if (state.isGpsLost && (accuracy <= RECOVERY_ACCURACY_METERS || movingGuardActive)) {
+                dismissedPromptForCurrentOutage = false
+                state = GpsLossMuteState()
+            }
+            return state to null
+        }
+
+        // Moving false-garage guard: when wheel speed >= 5 mph, suppress unconfirmed parking-garage prompts
+        if (movingGuardActive) {
+            if (state.isGpsLost && !state.isMutedForGpsLoss) {
                 dismissedPromptForCurrentOutage = false
                 state = GpsLossMuteState()
             }
@@ -103,12 +153,37 @@ class GpsSignalLossMonitor {
 
     fun onWatchdogTick(
         savedZones: List<GpsLossZone>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        liveGnssSpeedMph: Double? = null,
+        carHardwareSpeedMph: Double? = null,
+        inExplicitTunnel: Boolean = false
     ): Pair<GpsLossMuteState, GpsLossZone?> {
+        if (!inExplicitTunnel && isMovingFalseGarageGuarded(liveGnssSpeedMph, carHardwareSpeedMph)) {
+            if (state.isGpsLost && !state.isMutedForGpsLoss) {
+                dismissedPromptForCurrentOutage = false
+                state = GpsLossMuteState()
+            }
+            return state to null
+        }
         if (lastGoodFixAtMs <= 0L) return state to null
         val elapsed = nowMs - lastGoodFixAtMs
         if (elapsed < GPS_LOSS_TIMEOUT_MS) return state to null
         return evaluateSignalLoss(savedZones, nowMs)
+    }
+
+    fun clearFalseGarageIfMoving(
+        liveGnssSpeedMph: Double? = null,
+        carHardwareSpeedMph: Double? = null,
+        inExplicitTunnel: Boolean = false
+    ): GpsLossMuteState {
+        if (!inExplicitTunnel &&
+            isMovingFalseGarageGuarded(liveGnssSpeedMph, carHardwareSpeedMph) &&
+            (state.shouldPromptSaveZone || (state.isGpsLost && !state.isMutedForGpsLoss))
+        ) {
+            dismissedPromptForCurrentOutage = false
+            state = GpsLossMuteState()
+        }
+        return state
     }
 
     private fun evaluateSignalLoss(

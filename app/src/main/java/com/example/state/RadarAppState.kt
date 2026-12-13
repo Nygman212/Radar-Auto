@@ -836,11 +836,11 @@ object RadarAppState {
     private val _commands = MutableSharedFlow<RadarCommand>(extraBufferCapacity = 32)
     val commands: SharedFlow<RadarCommand> = _commands.asSharedFlow()
 
+    private const val MAX_COLD_START_COMMANDS: Int = 32
     private val pendingNavCommandLock = Any()
     @Volatile
     private var commandCollectorAttached: Boolean = false
-    private var pendingSaveDestination: RouteDestination? = null
-    private var pendingNavigateDestination: RouteDestination? = null
+    private val pendingColdStartCommands = ArrayDeque<RadarCommand>()
 
     fun setCommandCollectorAttached(attached: Boolean) {
         synchronized(pendingNavCommandLock) {
@@ -848,60 +848,80 @@ object RadarAppState {
         }
     }
 
-    fun drainPendingNavigationCommands(): List<RadarCommand> {
+    fun drainPendingColdStartCommands(): List<RadarCommand> {
         return synchronized(pendingNavCommandLock) {
-            val drained = buildList {
-                pendingSaveDestination?.let { add(RadarCommand.SaveSelectedDestination(it)) }
-                pendingNavigateDestination?.let { add(RadarCommand.NavigateToDestination(it)) }
+            if (pendingColdStartCommands.isEmpty()) {
+                emptyList()
+            } else {
+                val drained = pendingColdStartCommands.toList()
+                pendingColdStartCommands.clear()
+                drained
             }
-            pendingSaveDestination = null
-            pendingNavigateDestination = null
-            drained
         }
     }
 
+    fun drainPendingNavigationCommands(): List<RadarCommand> = drainPendingColdStartCommands()
+
     internal fun clearPendingNavigationDestination() {
         synchronized(pendingNavCommandLock) {
-            pendingNavigateDestination = null
+            pendingColdStartCommands.removeAll { it is RadarCommand.NavigateToDestination }
         }
     }
 
     fun dispatch(command: RadarCommand): Boolean {
-        when (command) {
-            is RadarCommand.SaveSelectedDestination -> {
-                val queued = synchronized(pendingNavCommandLock) {
-                    if (!_serviceRunning.value || !commandCollectorAttached) {
-                        pendingSaveDestination = command.destination
-                        true
-                    } else {
-                        false
+        val queuedColdStart = synchronized(pendingNavCommandLock) {
+            if (!_serviceRunning.value || !commandCollectorAttached) {
+                when (command) {
+                    is RadarCommand.SaveSelectedDestination -> {
+                        pendingColdStartCommands.removeAll { it is RadarCommand.SaveSelectedDestination }
+                        enqueueColdStartCommandLocked(command)
+                    }
+                    is RadarCommand.NavigateToDestination -> {
+                        pendingColdStartCommands.removeAll { it is RadarCommand.NavigateToDestination }
+                        enqueueColdStartCommandLocked(command)
+                    }
+                    RadarCommand.StopGuidance -> {
+                        pendingColdStartCommands.removeAll { it is RadarCommand.NavigateToDestination }
+                        if (pendingColdStartCommands.none { it === RadarCommand.StopGuidance }) {
+                            enqueueColdStartCommandLocked(command)
+                        }
+                    }
+                    else -> {
+                        enqueueColdStartCommandLocked(command)
                     }
                 }
-                if (queued) return true
-            }
-            is RadarCommand.NavigateToDestination -> {
-                val queued = synchronized(pendingNavCommandLock) {
-                    if (!_serviceRunning.value || !commandCollectorAttached) {
-                        pendingNavigateDestination = command.destination
-                        true
-                    } else {
-                        false
-                    }
+                true
+            } else {
+                if (command === RadarCommand.StopGuidance) {
+                    pendingColdStartCommands.removeAll { it is RadarCommand.NavigateToDestination }
                 }
-                if (queued) {
-                    appendLog(
-                        "NAV",
-                        "Queued cold-start destination '${command.destination.name}' until service collector attaches"
-                    )
-                    return true
-                }
+                false
             }
-            RadarCommand.StopGuidance -> {
-                clearPendingNavigationDestination()
+        }
+        if (queuedColdStart) {
+            if (command is RadarCommand.NavigateToDestination) {
+                appendLog(
+                    "NAV",
+                    "Queued cold-start destination '${command.destination.name}' until service collector attaches"
+                )
             }
-            else -> Unit
+            return true
         }
         return _commands.tryEmit(command)
+    }
+
+    private fun enqueueColdStartCommandLocked(command: RadarCommand) {
+        if (pendingColdStartCommands.size >= MAX_COLD_START_COMMANDS) {
+            val evictIndex = pendingColdStartCommands.indexOfFirst {
+                it !is RadarCommand.NavigateToDestination && it !is RadarCommand.SaveSelectedDestination
+            }
+            if (evictIndex >= 0) {
+                pendingColdStartCommands.removeAt(evictIndex)
+            } else {
+                pendingColdStartCommands.removeFirst()
+            }
+        }
+        pendingColdStartCommands.addLast(command)
     }
 
     fun requestSpeakTts(
@@ -1542,20 +1562,58 @@ object RadarAppState {
         ttlMs: Long = 6_000L
     ) {
         val cutoff = nowMs - ttlMs
+        val resolvedBand = resolveBandForFrequencyGhz(bogey.band, bogey.frequencyGhz)
+        val normalizedBogey = if (resolvedBand != bogey.band) {
+            bogey.copy(band = resolvedBand, lastSeenMs = nowMs)
+        } else {
+            bogey.copy(lastSeenMs = nowMs)
+        }
         val byKey = LinkedHashMap<String, TrackedBogey>()
         for (existing in _activeTrackedBogeys.value) {
             if (existing.lastSeenMs >= cutoff) {
-                byKey[existing.key] = existing
+                val updatedExisting = if (normalizedBogey.isPriority && existing.key != normalizedBogey.key && existing.isPriority) {
+                    existing.copy(isPriority = false)
+                } else {
+                    existing
+                }
+                byKey[updatedExisting.key] = updatedExisting
             }
         }
-        byKey[bogey.key] = bogey.copy(lastSeenMs = nowMs)
+        byKey[normalizedBogey.key] = normalizedBogey
         _activeTrackedBogeys.value = byKey.values
             .sortedWith(
                 compareBy<TrackedBogey> { it.status.sortPriority }
+                    .thenByDescending { it.isPriority }
+                    .thenByDescending { trackedBogeyBandPriority(it.band) }
                     .thenByDescending { it.signalBars }
                     .thenByDescending { it.lastSeenMs }
             )
             .take(8)
+    }
+
+    private fun trackedBogeyBandPriority(band: RadarBand): Int = when (band) {
+        RadarBand.LASER -> 6
+        RadarBand.KA -> 5
+        RadarBand.POP -> 4
+        RadarBand.MRCD, RadarBand.GATSO -> 3
+        RadarBand.K -> 2
+        RadarBand.X -> 1
+        RadarBand.UNKNOWN -> 0
+    }
+
+    @Synchronized
+    fun reconcileTrackedBogeysForCompleteFrame(
+        presentKeys: Set<String>,
+        preserveGhostTailKey: String? = null
+    ) {
+        val current = _activeTrackedBogeys.value
+        if (current.isEmpty()) return
+        val remaining = current.filter { bogey ->
+            bogey.key in presentKeys || (preserveGhostTailKey != null && bogey.key == preserveGhostTailKey)
+        }
+        if (remaining.size != current.size) {
+            _activeTrackedBogeys.value = remaining
+        }
     }
 
     @Synchronized
@@ -2541,9 +2599,14 @@ object RadarAppState {
                 (location.accuracy.isFinite() &&
                     location.accuracy > 0f &&
                     location.accuracy <= com.example.service.GpsSignalLossMonitor.RECOVERY_ACCURACY_METERS))
+        val freshWheelMph = freshCarHardwareSpeedMph()
         if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
             (isLivePhoneRecoveryFix ||
-                com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(location, resolvedSpeedMph))
+                com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
+                    location = location,
+                    speedMph = resolvedSpeedMph,
+                    carHardwareSpeedMph = freshWheelMph
+                ))
         ) {
             updateGpsLossMuteState(GpsLossMuteState())
         }
@@ -3754,6 +3817,9 @@ object RadarAppState {
         _isSimulationLoopActiveLiveData.setOrPost(false)
         _ephemeralSimulationEncounters.value = emptyList()
         _ephemeralSimulationEncountersLiveData.setOrPost(emptyList())
+        synchronized(pendingNavCommandLock) {
+            pendingColdStartCommands.clear()
+        }
         updateActiveRouteStepState(null, 0)
         resetBandDashboardState()
     }
@@ -4117,11 +4183,23 @@ object RadarAppState {
         }
         updateSpeedSourceSnapshot(snapshot)
         val currentLoss = _gpsLossMuteState.value
+        val freshWheelMph = freshCarHardwareSpeedMph()
         if ((currentLoss.isGpsLost || currentLoss.shouldPromptSaveZone || currentLoss.isMutedForGpsLoss) &&
-            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(_currentLocation.value, speedMph)
+            com.example.service.GpsSignalLossMonitor.shouldAutoDismissGpsLoss(
+                location = _currentLocation.value,
+                speedMph = speedMph,
+                carHardwareSpeedMph = freshWheelMph
+            )
         ) {
             updateGpsLossMuteState(GpsLossMuteState())
         }
+    }
+
+    private fun freshCarHardwareSpeedMph(nowMs: Long = System.currentTimeMillis()): Double? {
+        val sample = _carHardwareSpeedSample.value ?: return null
+        val ageMs = (nowMs - sample.updatedAtMs).coerceAtLeast(0L)
+        if (ageMs > com.example.service.TunnelDeadReckoningEngine.CAR_SPEED_STALE_MS) return null
+        return sample.speedMph.takeIf { it.isFinite() && it >= 0.0 }
     }
 
     fun triggerSabrePollNow() {

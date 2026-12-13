@@ -467,7 +467,9 @@ class UnidenAdapter(
             val telem = filtered.heartbeat
             isDetectorGpsLocked = telem.isGpsLocked
             RadarAppState.updateDetectorGpsLocked(telem.isGpsLocked)
-            onHardwareMuteReport(telem.isMuted)
+            if (!telem.isMuted || !hasConflictingUnmutedPriorityThreat(activeBogeys)) {
+                onHardwareMuteReport(telem.isMuted)
+            }
             if (capabilities.supportsDetectorGps) {
                 if (telem.speedMph != null) {
                     lastDetectorGpsSpeedMph = telem.speedMph
@@ -583,8 +585,8 @@ class UnidenAdapter(
                 val protoTag = if (isAsciiCsv) "${caps.shortName} CSV" else "${caps.shortName} Bin"
                 val seenIds = HashSet<String>(rawAlerts.size)
                 val normalizedBogeys = ArrayList<Bogey>(rawAlerts.size)
+                val adjustedAlerts = ArrayList<UnidenAlert>(rawAlerts.size)
                 val normalizedRawStrengths = ArrayList<Int?>(rawAlerts.size)
-                var primaryAdjustedAlert: UnidenAlert? = null
 
                 rawAlerts.forEachIndexed { idx, slotAlert ->
                     if (slotAlert.band == RadarBand.UNKNOWN) return@forEachIndexed
@@ -613,22 +615,28 @@ class UnidenAdapter(
                         frequencyMhz = normalizedFreqMhz,
                         signalStrength = normalizedStrength,
                         direction = normalizedDirection,
-                        isPriority = normalizedBogeys.isEmpty(),
+                        isPriority = false,
                         isMuted = slotAlert.isMuted,
                         isJunked = false
                     )
                     normalizedBogeys.add(normalizedBogey)
                     normalizedRawStrengths.add(parsed.allRawStrengths.getOrNull(idx))
-                    if (primaryAdjustedAlert == null) {
-                        primaryAdjustedAlert = slotAlert.copy(
+                    adjustedAlerts.add(
+                        slotAlert.copy(
                             frequencyGhz = normalizedBogey.frequencyGhz,
                             signalBars = normalizedStrength,
                             maxBars = 8,
                             direction = normalizedDirection,
                             frequencyMhz = normalizedFreqMhz
                         )
-                    }
+                    )
                 }
+
+                val priorityIndex = selectPriorityBogeyIndex(normalizedBogeys)
+                if (priorityIndex in normalizedBogeys.indices) {
+                    normalizedBogeys[priorityIndex] = normalizedBogeys[priorityIndex].copy(isPriority = true)
+                }
+                val primaryAdjustedAlert: UnidenAlert? = adjustedAlerts.getOrNull(priorityIndex)
 
                 val unknownBand = normalizedBogeys.isEmpty()
                 val summary = if (unknownBand) {
@@ -649,18 +657,38 @@ class UnidenAdapter(
                     isParserMatch = !unknownBand
                 )
                 RadarAppState.recordTelemetryPacket(isAlert = !unknownBand)
-                val resolvedPrimaryMuted = primaryAdjustedAlert?.isMuted ?: rawAlert.isMuted
-                val resolvedMuteReason = if (resolvedPrimaryMuted) {
-                    primaryAdjustedAlert?.hardwareMuteReason
-                        ?: parsed.hardwareMuteReason
-                        ?: RadarMuteReason.DETECTOR_MUTED
+                val hasMixedMuteStates = normalizedBogeys.size > 1 &&
+                    normalizedBogeys.any { it.isMuted } &&
+                    normalizedBogeys.any { !it.isMuted }
+                if (hasMixedMuteStates) {
+                    val highestPriorityBogey = normalizedBogeys.getOrNull(priorityIndex)
+                    val priorityMuted = highestPriorityBogey?.isMuted ?: false
+                    val resolvedMuteReason = if (priorityMuted) {
+                        primaryAdjustedAlert?.hardwareMuteReason
+                            ?: parsed.hardwareMuteReason
+                            ?: RadarMuteReason.DETECTOR_MUTED
+                    } else {
+                        null
+                    }
+                    lastHardwareMuteReason = resolvedMuteReason
+                    RadarAppState.updateDetectorHardwareMuteReason(resolvedMuteReason)
+                    isMuted = priorityMuted
+                    // Defer session r8Muted synchronization on mixed-mute multi-bogey frames until
+                    // RadarAdapterCoordinator reconciles against the promoted priority alert.
                 } else {
-                    null
+                    val resolvedPrimaryMuted = primaryAdjustedAlert?.isMuted ?: rawAlert.isMuted
+                    val resolvedMuteReason = if (resolvedPrimaryMuted) {
+                        primaryAdjustedAlert?.hardwareMuteReason
+                            ?: parsed.hardwareMuteReason
+                            ?: RadarMuteReason.DETECTOR_MUTED
+                    } else {
+                        null
+                    }
+                    lastHardwareMuteReason = resolvedMuteReason
+                    RadarAppState.updateDetectorHardwareMuteReason(resolvedMuteReason)
+                    isMuted = resolvedPrimaryMuted
+                    onMuteStateUpdated(resolvedPrimaryMuted)
                 }
-                lastHardwareMuteReason = resolvedMuteReason
-                RadarAppState.updateDetectorHardwareMuteReason(resolvedMuteReason)
-                isMuted = resolvedPrimaryMuted
-                onMuteStateUpdated(resolvedPrimaryMuted)
                 if (unknownBand) {
                     onLegacyAlertReceived(null)
                     emptyList()
@@ -734,5 +762,33 @@ class UnidenAdapter(
             lastDetectorAltitudeMeters = telemetry.altitudeMeters
             onR8AltitudeTelemetry(telemetry.altitudeMeters)
         }
+    }
+
+    private fun selectPriorityBogeyIndex(bogeys: List<Bogey>): Int {
+        if (bogeys.size <= 1) return bogeys.indices.firstOrNull() ?: -1
+        return bogeys.withIndex().maxWithOrNull(
+            compareBy<IndexedValue<Bogey>> { bandMutePriorityRank(it.value.band) }
+                .thenBy { !it.value.isMuted }
+                .thenBy { it.value.signalStrength }
+                .thenBy { -it.index }
+        )?.index ?: 0
+    }
+
+    private fun hasConflictingUnmutedPriorityThreat(bogeys: List<Bogey>): Boolean {
+        val valid = bogeys.filterNot { it.isJunked }
+        if (valid.size < 2) return false
+        if (!valid.any { it.isMuted } || !valid.any { !it.isMuted }) return false
+        val priorityIndex = selectPriorityBogeyIndex(valid)
+        return valid.getOrNull(priorityIndex)?.isMuted == false
+    }
+
+    private fun bandMutePriorityRank(band: RadarBand): Int = when (band) {
+        RadarBand.LASER -> 6
+        RadarBand.POP -> 5
+        RadarBand.KA -> 4
+        RadarBand.MRCD, RadarBand.GATSO -> 3
+        RadarBand.K -> 2
+        RadarBand.X -> 1
+        RadarBand.UNKNOWN -> 0
     }
 }
