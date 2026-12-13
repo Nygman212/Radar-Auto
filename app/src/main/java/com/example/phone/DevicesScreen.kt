@@ -293,7 +293,16 @@ fun DevicesScreen(
             // Live BLE Scanner, Uniden Model Selector & Telemetry Stream Status Card
             item(key = "r8_scanner_card", contentType = "scanner") {
                 val isConnected = unidenState is UnidenConnectionState.Connected
-                val activeModelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+                val rawModelName = detectorCapabilities.modelName.ifBlank { "Radar Detector" }
+                val connectedNameUpper = (unidenState as? UnidenConnectionState.Connected)?.deviceName?.uppercase().orEmpty()
+                val activeModelName = if (
+                    Regex("""\b(R4|R8|R9)W\b|^R(4|8|9)W[@_\-\s]|UNIDEN\s*R(4|8|9)W""").containsMatchIn(connectedNameUpper) &&
+                    !rawModelName.endsWith("W")
+                ) {
+                    "${rawModelName}W"
+                } else {
+                    rawModelName
+                }
                 val activeShortName = if (detectorCapabilities.adapterType == AdapterType.V1_GEN2) {
                     "V1 Gen2"
                 } else {

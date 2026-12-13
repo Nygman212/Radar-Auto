@@ -106,7 +106,7 @@ internal class ServiceNotificationHelper(
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openAppIntent)
-            .addAction(0, "Mute R8", muteIntent)
+            .addAction(0, "Mute Radar", muteIntent)
             .addAction(0, "Stop", stopIntent)
 
         if (isNavigating) {
