@@ -37,12 +37,12 @@ RadarHUD compiles from a single unified `src/main/` source tree across two produ
 1. **`enthusiast` (Default Flavor — GitHub / XDA / Google AI Studio):**
    - `BuildConfig.IS_PLAY_STORE = false`
    - Full custom edge-to-edge Android Auto HUD overlay renderer alongside an optional Play-Compliant Android Auto layout preview toggle.
-   - Build tasks: `./gradlew :app:assembleEnthusiastDebug` or `./gradlew :app:testEnthusiastDebugUnitTest`
+   - Build tasks: `./gradlew :app:assembleDebug` or `./gradlew :app:testEnthusiastDebugUnitTest`
 2. **`playStore` (Google Play Store Distribution Flavor):**
    - `BuildConfig.IS_PLAY_STORE = true`
    - Locks Android Auto to the Google Play-compliant `NavigationTemplate` layout (`playCompliantAaLayoutEnabled = true`) and strips internal replay/injection test harnesses.
    - Supports an optional custom application ID override via `-PplayStoreApplicationId=com.yourorg.radarhud` or the `PLAY_STORE_APPLICATION_ID` environment variable without altering `defaultConfig`.
-   - Build tasks: `./gradlew :app:assemblePlayStoreDebug` or `./gradlew :app:testPlayStoreDebugUnitTest`
+   - Build tasks: `./gradlew :app:assembleDebug` or `./gradlew :app:testPlayStoreDebugUnitTest`
 
 ---
 
@@ -73,7 +73,7 @@ Because Android Auto restricts projection apps to packages installed through Goo
 1. Clone the repository. No API keys or `google-services.json` file are required to build or run:
    ```bash
    cp .env.example .env
-   ./gradlew :app:assembleEnthusiastDebug
+   ./gradlew :app:assembleDebug
    ```
 2. *(Optional)* Add your personal `TOMTOM_API_KEY` or `GEMINI_API_KEY` to `.env`, or enter them at runtime inside **Settings → API Keys & Services**.
 3. *(Optional)* See [`app/google-services.json.example`](app/google-services.json.example) if configuring an optional private Firebase project; the build ignores missing `google-services.json` automatically.
@@ -84,3 +84,8 @@ Because Android Auto restricts projection apps to packages installed through Goo
 
 - **Privacy Policy & Data Safety:** See [`PRIVACY.md`](PRIVACY.md) for details on local-only Room/DataStore/EncryptedSharedPreferences storage, bounded FIFO logs (25 MB telemetry / 20 MB exports / 5 MB BLE ring buffer), and Google Play `ACCESS_FINE_LOCATION` foreground service compliance.
 - **License:** Released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
+
+
+## Building from Source
+- Build the debug APK/bundle with `./gradlew :app:assembleDebug`.
+- If building outside a fresh Android Studio setup, ensure a `debug.keystore` is present.
