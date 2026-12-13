@@ -30,7 +30,7 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 
 ---
 
-## Two-Flavor Gradle Build (`enthusiast` & `playStore`)
+## Gradle Build
 
 RadarHUD compiles from a single unified `src/main/` source tree across two product flavors in the `distribution` dimension:
 
