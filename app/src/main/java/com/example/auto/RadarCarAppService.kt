@@ -47,11 +47,16 @@ class RadarCarAppService : CarAppService() {
 
         private var sessionScope: CoroutineScope? = null
         private var commandJob: Job? = null
+        private var carHardwareBridge: CarHardwareTelemetryBridge? = null
 
         init {
             lifecycle.addObserver(object : DefaultLifecycleObserver {
                 override fun onCreate(owner: LifecycleOwner) {
                     RadarAppState.onCarConnected()
+                    val bridge = carHardwareBridge ?: CarHardwareTelemetryBridge(carContext).also {
+                        carHardwareBridge = it
+                    }
+                    bridge.attach()
                     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
                     sessionScope = scope
                     commandJob = scope.launch {
@@ -65,6 +70,10 @@ class RadarCarAppService : CarAppService() {
                 }
 
                 override fun onStart(owner: LifecycleOwner) {
+                    val bridge = carHardwareBridge ?: CarHardwareTelemetryBridge(carContext).also {
+                        carHardwareBridge = it
+                    }
+                    bridge.attach()
                     if (!RadarAppState.serviceRunning.value && !RadarAppState.userStoppedService.value) {
                         runCatching { RadarForegroundService.start(carContext.applicationContext) }
                     }
@@ -77,6 +86,8 @@ class RadarCarAppService : CarAppService() {
                 }
 
                 override fun onDestroy(owner: LifecycleOwner) {
+                    carHardwareBridge?.detach()
+                    carHardwareBridge = null
                     commandJob?.cancel()
                     commandJob = null
                     sessionScope?.cancel()
@@ -108,6 +119,7 @@ class RadarCarAppService : CarAppService() {
             super.onCarConfigurationChanged(newConfiguration)
             val isDark = carContext.isDarkMode
             RadarAppState.updateCarDarkMode(isDark)
+            carHardwareBridge?.onDarkModeChanged(isDark)
             RadarAppState.appendLog(
                 "AUTO THEME",
                 "Vehicle dark/headlight state changed: ${if (isDark) "NIGHT" else "DAY"}"

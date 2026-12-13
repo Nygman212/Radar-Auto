@@ -2,10 +2,6 @@ package com.example.auto
 
 import android.view.View
 import androidx.car.app.CarToast
-import androidx.car.app.hardware.CarHardwareManager
-import androidx.car.app.hardware.common.OnCarDataAvailableListener
-import androidx.car.app.hardware.info.Speed
-import androidx.core.content.ContextCompat
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.HeatmapClusterEngine
 import com.example.overlays.MachEHeadlightController
@@ -54,28 +50,6 @@ internal class RadarNavStateObserver(
     private var lastVoiceToastState: VoiceListeningState? = null
     private var lastThreatSummaryToastAtMs: Long = 0L
     private var lastTrafficNoticeShown: String? = null
-    private var carSpeedListenerRegistered: Boolean = false
-
-    private val carHardwareSpeedListener = OnCarDataAvailableListener<Speed> { speed ->
-        if (RadarAppState.isSimulationLoopActive.value ||
-            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
-            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
-        ) {
-            return@OnCarDataAvailableListener
-        }
-        // Prefer head-unit displaySpeedMetersPerSecond (matches cluster/dash readout), falling back to rawSpeedMetersPerSecond.
-        val vehicleSpeedMps = speed.displaySpeedMetersPerSecond.value?.toDouble()
-            ?: speed.rawSpeedMetersPerSecond.value?.toDouble()
-        if (vehicleSpeedMps != null && vehicleSpeedMps.isFinite() && vehicleSpeedMps >= 0.0) {
-            val nowMs = System.currentTimeMillis()
-            RadarAppState.updateCarHardwareSpeedMps(vehicleSpeedMps, updatedAtMs = nowMs)
-            if (RadarAppState.playCompliantAaLayoutEnabled.value) {
-                screen.hudBinder.syncAutoTelemetrySlotLayout()
-                screen.hudBinder.updateTopRightAlertOverlay(syncBottomTicker = false)
-                screen.invalidateTemplateIfChanged()
-            }
-        }
-    }
 
     private data class FilteredEncounterEmission(
         val filtered: List<com.example.state.AlertEncounter>,
@@ -88,8 +62,6 @@ internal class RadarNavStateObserver(
     private var hadNonEmptyRadarEncounters: Boolean = false
 
     internal fun startObserving() {
-        registerCarHardwareSpeedListener()
-
         screen.screenScope.launch {
             combine(
                 screen.alertDbRepository.rollingRadarEncountersFlow,
@@ -911,72 +883,6 @@ internal class RadarNavStateObserver(
                 screen.hudBinder.updateTurnManeuverOverlay()
             }
         }
-    }
-
-    internal fun registerCarHardwareSpeedListener() {
-        if (carSpeedListenerRegistered) return
-        try {
-            val hardwareManager = screen.carContext.getCarService(CarHardwareManager::class.java)
-            val mainExecutor = ContextCompat.getMainExecutor(screen.carContext)
-            hardwareManager.carInfo.addSpeedListener(
-                mainExecutor,
-                carHardwareSpeedListener
-            )
-            carSpeedListenerRegistered = true
-            if (screen.carContext.carAppApiLevel >= 3) {
-                try {
-                    hardwareManager.carInfo.fetchModel(mainExecutor) { model ->
-                        val make = model.manufacturer.value
-                        val modelName = model.name.value
-                        val year = model.year.value
-                        RadarAppState.updateCarHardwareModelInfo(
-                            make = make,
-                            model = modelName,
-                            year = year
-                        )
-                    }
-                } catch (e: SecurityException) {
-                    RadarAppState.appendLog("AUTO-SPEED", "Car model info unavailable (permission): ${e.message}")
-                } catch (e: IllegalStateException) {
-                    RadarAppState.appendLog("AUTO-SPEED", "Car model info unavailable (state): ${e.message}")
-                } catch (e: UnsupportedOperationException) {
-                    RadarAppState.appendLog("AUTO-SPEED", "Car model info unsupported on head unit")
-                } catch (_: Throwable) {
-                    // Best-effort vehicle model lookup only
-                }
-            }
-        } catch (e: SecurityException) {
-            carSpeedListenerRegistered = false
-            RadarAppState.appendLog("AUTO-SPEED", "CAR_SPEED denied by head unit; wheel-speed fallback disabled")
-        } catch (e: IllegalStateException) {
-            carSpeedListenerRegistered = false
-            RadarAppState.appendLog("AUTO-SPEED", "CarHardwareManager unavailable in current state: ${e.message}")
-        } catch (e: UnsupportedOperationException) {
-            carSpeedListenerRegistered = false
-            RadarAppState.appendLog("AUTO-SPEED", "CarHardware speed telemetry unsupported on head unit")
-        } catch (t: Throwable) {
-            carSpeedListenerRegistered = false
-            RadarAppState.appendLog("AUTO-SPEED", "CarHardware speed listener skipped: ${t.javaClass.simpleName}")
-        }
-    }
-
-    internal fun unregisterCarHardwareSpeedListener() {
-        if (!carSpeedListenerRegistered) return
-        carSpeedListenerRegistered = false
-        try {
-            val hardwareManager = screen.carContext.getCarService(CarHardwareManager::class.java)
-            hardwareManager.carInfo.removeSpeedListener(carHardwareSpeedListener)
-        } catch (_: SecurityException) {
-            // Defensive no-op on tear-down
-        } catch (_: IllegalStateException) {
-            // Defensive no-op when CarContext is already destroyed
-        } catch (_: UnsupportedOperationException) {
-            // Defensive no-op on unsupported head units
-        } catch (_: Throwable) {
-            // Defensive no-op
-        }
-        RadarAppState.updateCarHardwareSpeedMps(null)
-        RadarAppState.updateCarHardwareModelInfo(make = null, model = null, year = null)
     }
 
     internal fun syncClusterNavigation(

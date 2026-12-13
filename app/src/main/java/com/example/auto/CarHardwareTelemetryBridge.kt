@@ -1,0 +1,599 @@
+package com.example.auto
+
+import android.Manifest
+import androidx.car.app.CarContext
+import androidx.car.app.OnRequestPermissionsListener
+import androidx.car.app.hardware.CarHardwareManager
+import androidx.car.app.hardware.common.OnCarDataAvailableListener
+import androidx.car.app.hardware.info.Accelerometer
+import androidx.car.app.hardware.info.CarHardwareLocation
+import androidx.car.app.hardware.info.CarInfo
+import androidx.car.app.hardware.info.CarSensors
+import androidx.car.app.hardware.info.Compass
+import androidx.car.app.hardware.info.EnergyLevel
+import androidx.car.app.hardware.info.EnergyProfile
+import androidx.car.app.hardware.info.Gyroscope
+import androidx.car.app.hardware.info.Mileage
+import androidx.car.app.hardware.info.Model
+import androidx.car.app.hardware.info.Speed
+import androidx.car.app.hardware.info.TollCard
+import androidx.core.content.ContextCompat
+import com.example.service.SelfModeDriveReplayEngine
+import com.example.state.RadarAppState
+
+/**
+ * Session-scoped Android Auto `CarHardwareManager` telemetry multiplexer (`CarInfo` + `CarSensors`).
+ *
+ * Owned by [RadarCarAppService]'s `Session.lifecycle` (`ON_CREATE`/`ON_START` -> [attach],
+ * `ON_DESTROY` -> [detach]) so listeners survive screen transitions without leaking [CarContext].
+ *
+ * Isolation guarantees:
+ * - Guards all hardware registrations on `carContext.carAppApiLevel >= 3`.
+ * - Checks `CAR_SPEED`, `CAR_FUEL`, `CAR_MILEAGE`, and `ACCESS_FINE_LOCATION` grant states and
+ *   safely invokes `carContext.requestPermissions(...)` inside `runCatching` so Android 15 / Pixel
+ *   permission restrictions never crash the session.
+ * - Registers and unregisters every one of the 10 `CarInfo` / `CarSensors` channels inside its own
+ *   independent `runCatching` block so a `SecurityException`, `IllegalStateException`, or
+ *   `UnsupportedOperationException` on one channel logs to [CarHardwareSnoopLogger] without
+ *   aborting any sibling channel.
+ * - Preserves live speed and vehicle model forwarding to [RadarAppState.updateCarHardwareSpeedMps]
+ *   and [RadarAppState.updateCarHardwareModelInfo] for `SpeedSourceArbitrator` and
+ *   `TunnelDeadReckoningEngine`.
+ */
+class CarHardwareTelemetryBridge(
+    private val carContext: CarContext
+) {
+    private var isAttached: Boolean = false
+    private var sessionStarted: Boolean = false
+    private var permissionsRequested: Boolean = false
+    private var lowApiLogged: Boolean = false
+    private var lastDarkMode: Boolean? = null
+
+    private var modelFetched: Boolean = false
+    private var energyProfileFetched: Boolean = false
+    private var energyLevelRegistered: Boolean = false
+    private var speedRegistered: Boolean = false
+    private var mileageRegistered: Boolean = false
+    private var tollRegistered: Boolean = false
+    private var locationRegistered: Boolean = false
+    private var accelerometerRegistered: Boolean = false
+    private var gyroscopeRegistered: Boolean = false
+    private var compassRegistered: Boolean = false
+
+    private val skippedChannels = mutableSetOf<CarHardwareChannel>()
+
+    private val modelListener = OnCarDataAvailableListener<Model> { model ->
+        CarHardwareSnoopLogger.logModel(model)
+        val make = model.manufacturer.value
+        val modelName = model.name.value
+        val year = model.year.value
+        RadarAppState.updateCarHardwareModelInfo(
+            make = make,
+            model = modelName,
+            year = year
+        )
+    }
+
+    private val energyProfileListener = OnCarDataAvailableListener<EnergyProfile> { profile ->
+        CarHardwareSnoopLogger.logEnergyProfile(profile)
+    }
+
+    private val energyLevelListener = OnCarDataAvailableListener<EnergyLevel> { level ->
+        CarHardwareSnoopLogger.logEnergyLevel(level)
+    }
+
+    private val speedListener = OnCarDataAvailableListener<Speed> { speed ->
+        val nowMs = System.currentTimeMillis()
+        CarHardwareSnoopLogger.logSpeed(speed, nowMs = nowMs)
+
+        if (RadarAppState.isSimulationLoopActive.value ||
+            SelfModeDriveReplayEngine.isRunning.value ||
+            SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return@OnCarDataAvailableListener
+        }
+        // Prefer head-unit displaySpeedMetersPerSecond (matches cluster/dash readout), falling back to rawSpeedMetersPerSecond.
+        val vehicleSpeedMps = speed.displaySpeedMetersPerSecond.value?.toDouble()
+            ?: speed.rawSpeedMetersPerSecond.value?.toDouble()
+        if (vehicleSpeedMps != null && vehicleSpeedMps.isFinite() && vehicleSpeedMps >= 0.0) {
+            RadarAppState.updateCarHardwareSpeedMps(vehicleSpeedMps, updatedAtMs = nowMs)
+        }
+    }
+
+    private val mileageListener = OnCarDataAvailableListener<Mileage> { mileage ->
+        CarHardwareSnoopLogger.logMileage(mileage)
+    }
+
+    private val tollListener = OnCarDataAvailableListener<TollCard> { tollCard ->
+        CarHardwareSnoopLogger.logTollCard(tollCard)
+    }
+
+    private val carLocationListener = OnCarDataAvailableListener<CarHardwareLocation> { carLocation ->
+        CarHardwareSnoopLogger.logCarHardwareLocation(carLocation)
+    }
+
+    private val accelerometerListener = OnCarDataAvailableListener<Accelerometer> { accelerometer ->
+        CarHardwareSnoopLogger.logAccelerometer(accelerometer)
+    }
+
+    private val gyroscopeListener = OnCarDataAvailableListener<Gyroscope> { gyroscope ->
+        CarHardwareSnoopLogger.logGyroscope(gyroscope)
+    }
+
+    private val compassListener = OnCarDataAvailableListener<Compass> { compass ->
+        CarHardwareSnoopLogger.logCompass(compass)
+    }
+
+    /**
+     * Attaches the bridge to the active Android Auto session. Safe to invoke on both `ON_CREATE`
+     * and `ON_START`: opens the snoop session once, checks/requests missing CarHardware
+     * permissions defensively, and registers any unattached `CarInfo` / `CarSensors` channels.
+     */
+    fun attach() {
+        isAttached = true
+
+        val currentDarkMode = runCatching { carContext.isDarkMode }.getOrDefault(false)
+        if (!sessionStarted) {
+            sessionStarted = true
+            lastDarkMode = currentDarkMode
+            CarHardwareSnoopLogger.startSession(carContext)
+        } else if (lastDarkMode != currentDarkMode) {
+            onDarkModeChanged(currentDarkMode)
+        }
+
+        val apiLevel = runCatching { carContext.carAppApiLevel }.getOrDefault(0)
+        if (apiLevel < MIN_CAR_HARDWARE_API_LEVEL) {
+            if (!lowApiLogged) {
+                lowApiLogged = true
+                for (channel in CarHardwareChannel.entries) {
+                    CarHardwareSnoopLogger.logChannelStatus(
+                        channel = channel,
+                        status = CarHardwareChannelStatus.UNIMPLEMENTED,
+                        detail = "carAppApiLevel=$apiLevel (< $MIN_CAR_HARDWARE_API_LEVEL)"
+                    )
+                }
+                RadarAppState.appendLog(
+                    "AUTO-HW",
+                    "CarHardware telemetry skipped: carAppApiLevel=$apiLevel (< $MIN_CAR_HARDWARE_API_LEVEL)"
+                )
+            }
+            return
+        }
+
+        checkAndRequestMissingPermissions()
+        registerAllPendingChannels()
+    }
+
+    /**
+     * Records a `CarContext.isDarkMode` / headlight transition inside the active snoop session.
+     */
+    fun onDarkModeChanged(isDarkMode: Boolean) {
+        if (lastDarkMode == isDarkMode) return
+        lastDarkMode = isDarkMode
+        CarHardwareSnoopLogger.logDarkModeChanged(isDarkMode)
+    }
+
+    /**
+     * Tears down all active `CarInfo` and `CarSensors` listeners, clears live `RadarAppState`
+     * CarHardware speed/model caches, and writes the structured session footer to disk.
+     */
+    fun detach() {
+        if (!isAttached && !sessionStarted) return
+        isAttached = false
+
+        val hardwareManager = runCatching {
+            carContext.getCarService(CarHardwareManager::class.java)
+        }.getOrNull()
+
+        if (hardwareManager != null) {
+            val carInfo = runCatching { hardwareManager.carInfo }.getOrNull()
+            val carSensors = runCatching { hardwareManager.carSensors }.getOrNull()
+
+            if (carInfo != null) {
+                if (energyLevelRegistered) {
+                    runCatching { carInfo.removeEnergyLevelListener(energyLevelListener) }
+                }
+                if (speedRegistered) {
+                    runCatching { carInfo.removeSpeedListener(speedListener) }
+                }
+                if (mileageRegistered) {
+                    runCatching { carInfo.removeMileageListener(mileageListener) }
+                }
+                if (tollRegistered) {
+                    runCatching { carInfo.removeTollListener(tollListener) }
+                }
+            }
+
+            if (carSensors != null) {
+                if (locationRegistered) {
+                    runCatching { carSensors.removeCarHardwareLocationListener(carLocationListener) }
+                }
+                if (accelerometerRegistered) {
+                    runCatching { carSensors.removeAccelerometerListener(accelerometerListener) }
+                }
+                if (gyroscopeRegistered) {
+                    runCatching { carSensors.removeGyroscopeListener(gyroscopeListener) }
+                }
+                if (compassRegistered) {
+                    runCatching { carSensors.removeCompassListener(compassListener) }
+                }
+            }
+        }
+
+        modelFetched = false
+        energyProfileFetched = false
+        energyLevelRegistered = false
+        speedRegistered = false
+        mileageRegistered = false
+        tollRegistered = false
+        locationRegistered = false
+        accelerometerRegistered = false
+        gyroscopeRegistered = false
+        compassRegistered = false
+        permissionsRequested = false
+        lowApiLogged = false
+        skippedChannels.clear()
+
+        RadarAppState.updateCarHardwareSpeedMps(null)
+        RadarAppState.updateCarHardwareModelInfo(make = null, model = null, year = null)
+
+        if (sessionStarted) {
+            sessionStarted = false
+            CarHardwareSnoopLogger.endSession(
+                reason = "SESSION_DESTROY",
+                isDarkMode = lastDarkMode
+            )
+        }
+    }
+
+    private fun checkAndRequestMissingPermissions() {
+        val permSnapshot = CarHardwareSnoopLogger.snapshotPermissions(carContext)
+        val missing = REQUESTED_PERMISSIONS.filter { permSnapshot[it] != true }
+        if (missing.isEmpty() || permissionsRequested) return
+
+        permissionsRequested = true
+        runCatching {
+            carContext.requestPermissions(
+                missing,
+                OnRequestPermissionsListener { grantedPermissions, rejectedPermissions ->
+                    if (!isAttached) return@OnRequestPermissionsListener
+                    val grantedSummary = grantedPermissions.joinToString(",") { it.substringAfterLast('.') }
+                        .ifEmpty { "none" }
+                    val rejectedSummary = rejectedPermissions.joinToString(",") { it.substringAfterLast('.') }
+                        .ifEmpty { "none" }
+                    RadarAppState.appendLog(
+                        "AUTO-HW",
+                        "CarHardware permissions callback: granted=[$grantedSummary] rejected=[$rejectedSummary]"
+                    )
+                    logPermissionTransition(grantedPermissions, rejectedPermissions)
+                    if (grantedPermissions.isNotEmpty()) {
+                        // Allow channels previously skipped due to SecurityException to re-register now
+                        skippedChannels.clear()
+                        registerAllPendingChannels()
+                    }
+                }
+            )
+        }.onFailure { err ->
+            val reason = when (err) {
+                is SecurityException -> "SecurityException/DENIED"
+                is IllegalStateException -> "IllegalStateException/UNAVAILABLE"
+                is UnsupportedOperationException -> "UnsupportedOperationException/UNIMPLEMENTED"
+                else -> err.javaClass.simpleName
+            }
+            RadarAppState.appendLog(
+                "AUTO-HW",
+                "carContext.requestPermissions skipped ($reason): ${err.message ?: "no detail"}"
+            )
+        }
+    }
+
+    private fun logPermissionTransition(
+        grantedPermissions: List<String>,
+        rejectedPermissions: List<String>
+    ) {
+        val detail = "granted=[${grantedPermissions.joinToString(",") { it.substringAfterLast('.') }}] " +
+            "rejected=[${rejectedPermissions.joinToString(",") { it.substringAfterLast('.') }}]"
+        for (rejected in rejectedPermissions) {
+            when (rejected) {
+                CarHardwareSnoopLogger.PERMISSION_CAR_SPEED -> {
+                    CarHardwareSnoopLogger.logChannelStatus(
+                        channel = CarHardwareChannel.SPEED,
+                        status = CarHardwareChannelStatus.DENIED,
+                        detail = "CAR_SPEED rejected ($detail)"
+                    )
+                }
+                CarHardwareSnoopLogger.PERMISSION_CAR_FUEL -> {
+                    CarHardwareSnoopLogger.logChannelStatus(
+                        channel = CarHardwareChannel.ENERGY_LEVEL,
+                        status = CarHardwareChannelStatus.DENIED,
+                        detail = "CAR_FUEL rejected ($detail)"
+                    )
+                }
+                CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE -> {
+                    CarHardwareSnoopLogger.logChannelStatus(
+                        channel = CarHardwareChannel.MILEAGE,
+                        status = CarHardwareChannelStatus.DENIED,
+                        detail = "CAR_MILEAGE rejected ($detail)"
+                    )
+                }
+                Manifest.permission.ACCESS_FINE_LOCATION -> {
+                    CarHardwareSnoopLogger.logChannelStatus(
+                        channel = CarHardwareChannel.CAR_HARDWARE_LOCATION,
+                        status = CarHardwareChannelStatus.DENIED,
+                        detail = "ACCESS_FINE_LOCATION rejected ($detail)"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun registerAllPendingChannels() {
+        val hardwareManager = runCatching {
+            carContext.getCarService(CarHardwareManager::class.java)
+        }.getOrElse { err ->
+            logManagerFailure(err, "getCarService(CarHardwareManager)")
+            return
+        }
+
+        val executor = ContextCompat.getMainExecutor(carContext)
+
+        val carInfo = runCatching { hardwareManager.carInfo }.getOrElse { err ->
+            logCarInfoGroupFailure(err)
+            null
+        }
+        if (carInfo != null) {
+            registerCarInfoChannels(carInfo, executor)
+        }
+
+        val carSensors = runCatching { hardwareManager.carSensors }.getOrElse { err ->
+            logCarSensorsGroupFailure(err)
+            null
+        }
+        if (carSensors != null) {
+            registerCarSensorChannels(carSensors, executor)
+        }
+    }
+
+    private fun registerCarInfoChannels(
+        carInfo: CarInfo,
+        executor: java.util.concurrent.Executor
+    ) {
+        // 1. Model (one-shot fetch)
+        if (!modelFetched && CarHardwareChannel.MODEL !in skippedChannels) {
+            runIsolatedChannelRegistration(CarHardwareChannel.MODEL, "fetchModel") {
+                carInfo.fetchModel(executor, modelListener)
+                modelFetched = true
+            }
+        }
+
+        // 2. EnergyProfile (one-shot fetch)
+        if (!energyProfileFetched && CarHardwareChannel.ENERGY_PROFILE !in skippedChannels) {
+            runIsolatedChannelRegistration(CarHardwareChannel.ENERGY_PROFILE, "fetchEnergyProfile") {
+                carInfo.fetchEnergyProfile(executor, energyProfileListener)
+                energyProfileFetched = true
+            }
+        }
+
+        // 3. EnergyLevel (continuous listener)
+        if (!energyLevelRegistered && CarHardwareChannel.ENERGY_LEVEL !in skippedChannels) {
+            runIsolatedChannelRegistration(CarHardwareChannel.ENERGY_LEVEL, "addEnergyLevelListener") {
+                carInfo.addEnergyLevelListener(executor, energyLevelListener)
+                energyLevelRegistered = true
+            }
+        }
+
+        // 4. Speed (continuous listener -> feeds RadarAppState wheel-speed fallback)
+        if (!speedRegistered && CarHardwareChannel.SPEED !in skippedChannels) {
+            runIsolatedChannelRegistration(CarHardwareChannel.SPEED, "addSpeedListener") {
+                carInfo.addSpeedListener(executor, speedListener)
+                speedRegistered = true
+            }
+        }
+
+        // 5. Mileage (continuous listener)
+        if (!mileageRegistered && CarHardwareChannel.MILEAGE !in skippedChannels) {
+            runIsolatedChannelRegistration(CarHardwareChannel.MILEAGE, "addMileageListener") {
+                carInfo.addMileageListener(executor, mileageListener)
+                mileageRegistered = true
+            }
+        }
+
+        // 6. TollCard (continuous listener)
+        if (!tollRegistered && CarHardwareChannel.TOLL_CARD !in skippedChannels) {
+            runIsolatedChannelRegistration(CarHardwareChannel.TOLL_CARD, "addTollListener") {
+                carInfo.addTollListener(executor, tollListener)
+                tollRegistered = true
+            }
+        }
+    }
+
+    private fun registerCarSensorChannels(
+        carSensors: CarSensors,
+        executor: java.util.concurrent.Executor
+    ) {
+        // 7. CarHardwareLocation (continuous listener)
+        if (!locationRegistered && CarHardwareChannel.CAR_HARDWARE_LOCATION !in skippedChannels) {
+            runIsolatedChannelRegistration(
+                CarHardwareChannel.CAR_HARDWARE_LOCATION,
+                "addCarHardwareLocationListener"
+            ) {
+                carSensors.addCarHardwareLocationListener(
+                    CarSensors.UPDATE_RATE_NORMAL,
+                    executor,
+                    carLocationListener
+                )
+                locationRegistered = true
+            }
+        }
+
+        // 8. Accelerometer (continuous listener, rate-throttled inside CarHardwareSnoopLogger)
+        if (!accelerometerRegistered && CarHardwareChannel.ACCELEROMETER !in skippedChannels) {
+            runIsolatedChannelRegistration(
+                CarHardwareChannel.ACCELEROMETER,
+                "addAccelerometerListener"
+            ) {
+                carSensors.addAccelerometerListener(
+                    CarSensors.UPDATE_RATE_NORMAL,
+                    executor,
+                    accelerometerListener
+                )
+                accelerometerRegistered = true
+            }
+        }
+
+        // 9. Gyroscope (continuous listener, rate-throttled inside CarHardwareSnoopLogger)
+        if (!gyroscopeRegistered && CarHardwareChannel.GYROSCOPE !in skippedChannels) {
+            runIsolatedChannelRegistration(
+                CarHardwareChannel.GYROSCOPE,
+                "addGyroscopeListener"
+            ) {
+                carSensors.addGyroscopeListener(
+                    CarSensors.UPDATE_RATE_NORMAL,
+                    executor,
+                    gyroscopeListener
+                )
+                gyroscopeRegistered = true
+            }
+        }
+
+        // 10. Compass (continuous listener, rate-throttled inside CarHardwareSnoopLogger)
+        if (!compassRegistered && CarHardwareChannel.COMPASS !in skippedChannels) {
+            runIsolatedChannelRegistration(
+                CarHardwareChannel.COMPASS,
+                "addCompassListener"
+            ) {
+                carSensors.addCompassListener(
+                    CarSensors.UPDATE_RATE_NORMAL,
+                    executor,
+                    compassListener
+                )
+                compassRegistered = true
+            }
+        }
+    }
+
+    private inline fun runIsolatedChannelRegistration(
+        channel: CarHardwareChannel,
+        operation: String,
+        block: () -> Unit
+    ) {
+        runCatching {
+            block()
+        }.onFailure { err ->
+            when (err) {
+                is SecurityException -> {
+                    skippedChannels.add(channel)
+                    CarHardwareSnoopLogger.logChannelException(
+                        channel = channel,
+                        throwable = err,
+                        detail = "$operation denied"
+                    )
+                    if (channel == CarHardwareChannel.SPEED) {
+                        RadarAppState.appendLog(
+                            "AUTO-SPEED",
+                            "CAR_SPEED denied by head unit; wheel-speed fallback disabled"
+                        )
+                    }
+                }
+                is UnsupportedOperationException -> {
+                    skippedChannels.add(channel)
+                    CarHardwareSnoopLogger.logChannelException(
+                        channel = channel,
+                        throwable = err,
+                        detail = "$operation unsupported"
+                    )
+                }
+                is IllegalStateException -> {
+                    // Transient lifecycle/host state error: log UNAVAILABLE and allow retry on ON_START
+                    CarHardwareSnoopLogger.logChannelException(
+                        channel = channel,
+                        throwable = err,
+                        detail = "$operation unavailable"
+                    )
+                }
+                else -> {
+                    skippedChannels.add(channel)
+                    CarHardwareSnoopLogger.logChannelException(
+                        channel = channel,
+                        throwable = err,
+                        detail = "$operation failed"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun logManagerFailure(err: Throwable, operation: String) {
+        for (channel in CarHardwareChannel.entries) {
+            if (channel !in skippedChannels) {
+                CarHardwareSnoopLogger.logChannelException(
+                    channel = channel,
+                    throwable = err,
+                    detail = operation
+                )
+                if (err is SecurityException || err is UnsupportedOperationException) {
+                    skippedChannels.add(channel)
+                }
+            }
+        }
+        RadarAppState.appendLog(
+            "AUTO-HW",
+            "CarHardwareManager unavailable ($operation): ${err.javaClass.simpleName}"
+        )
+    }
+
+    private fun logCarInfoGroupFailure(err: Throwable) {
+        val infoChannels = listOf(
+            CarHardwareChannel.MODEL,
+            CarHardwareChannel.ENERGY_PROFILE,
+            CarHardwareChannel.ENERGY_LEVEL,
+            CarHardwareChannel.SPEED,
+            CarHardwareChannel.MILEAGE,
+            CarHardwareChannel.TOLL_CARD
+        )
+        for (channel in infoChannels) {
+            if (channel !in skippedChannels) {
+                CarHardwareSnoopLogger.logChannelException(
+                    channel = channel,
+                    throwable = err,
+                    detail = "carInfo"
+                )
+                if (err is SecurityException || err is UnsupportedOperationException) {
+                    skippedChannels.add(channel)
+                }
+            }
+        }
+    }
+
+    private fun logCarSensorsGroupFailure(err: Throwable) {
+        val sensorChannels = listOf(
+            CarHardwareChannel.CAR_HARDWARE_LOCATION,
+            CarHardwareChannel.ACCELEROMETER,
+            CarHardwareChannel.GYROSCOPE,
+            CarHardwareChannel.COMPASS
+        )
+        for (channel in sensorChannels) {
+            if (channel !in skippedChannels) {
+                CarHardwareSnoopLogger.logChannelException(
+                    channel = channel,
+                    throwable = err,
+                    detail = "carSensors"
+                )
+                if (err is SecurityException || err is UnsupportedOperationException) {
+                    skippedChannels.add(channel)
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MIN_CAR_HARDWARE_API_LEVEL: Int = 3
+
+        private val REQUESTED_PERMISSIONS: List<String> = listOf(
+            CarHardwareSnoopLogger.PERMISSION_CAR_SPEED,
+            CarHardwareSnoopLogger.PERMISSION_CAR_FUEL,
+            CarHardwareSnoopLogger.PERMISSION_CAR_MILEAGE,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+    }
+}

@@ -620,7 +620,6 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
                 reportOverlayAutoDismissJob?.cancel()
                 wazeBannerLifecycleTracker.clear()
                 lastRecordedSabreIpcResponseAtMs = null
-                stateObserver.unregisterCarHardwareSpeedListener()
                 screenScope.cancel()
                 clusterNavController.release()
                 runCatching {

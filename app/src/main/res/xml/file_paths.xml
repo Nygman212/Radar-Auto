@@ -3,4 +3,7 @@
     <cache-path
         name="exports"
         path="exports/" />
+    <files-path
+        name="car_hardware_logs"
+        path="car_hardware_logs/" />
 </paths>
