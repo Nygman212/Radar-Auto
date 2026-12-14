@@ -3298,9 +3298,16 @@ class RadarForegroundService : Service() {
         serviceScope.launch(Dispatchers.IO) {
             alertDbRepository.recordRadarEncounter(effectiveEncounter)
             val currentSettings = RadarAppState.settings.value
+            val activeMode = RadarAppState.driverMode.value
             if (currentSettings.autoLockoutsEnabled &&
                 LockoutEngine.isEligibleForAutoLockout(effectiveEncounter.band)
             ) {
+                val effectiveRadiusMeters = DriverModeSilo
+                    .effectiveDefaultLockoutRadiusMeters(activeMode, currentSettings)
+                    .toDouble()
+                val effectiveHeadingConeDeg = DriverModeSilo
+                    .effectiveDefaultLockoutHeadingConeDeg(activeMode, currentSettings)
+                    .toDouble()
                 val learnedRule = synchronized(lockoutCandidates) {
                     LockoutEngine.recordCandidatePass(
                         candidates = lockoutCandidates,
@@ -3316,7 +3323,9 @@ class RadarForegroundService : Service() {
                         sabreCorroborated = effectiveEncounter.sabreCorroborated,
                         existingRules = cachedLockoutRules,
                         requiredPassCount = currentSettings.autoLockoutPassCount,
-                        nowMs = effectiveEncounter.endedAtMs
+                        nowMs = effectiveEncounter.endedAtMs,
+                        defaultRadiusMeters = effectiveRadiusMeters,
+                        headingToleranceDeg = effectiveHeadingConeDeg
                     )
                 }
                 if (learnedRule != null) {
@@ -3423,6 +3432,14 @@ class RadarForegroundService : Service() {
             RadarAppState.appendLog("LOCKOUT", "${alert.band.displayName} ${alert.formattedFrequency()} is already locked out here")
             return
         }
+        val currentSettings = RadarAppState.settings.value
+        val activeMode = RadarAppState.driverMode.value
+        val effectiveRadiusMeters = DriverModeSilo
+            .effectiveDefaultLockoutRadiusMeters(activeMode, currentSettings)
+            .toDouble()
+        val effectiveHeadingConeDeg = DriverModeSilo
+            .effectiveDefaultLockoutHeadingConeDeg(activeMode, currentSettings)
+            .toDouble()
         val useDirectionalHeading = capabilities.supportsArrows && alert.direction != com.example.state.RadarDirection.UNKNOWN
         val bearing = if (useDirectionalHeading) {
             loc.takeIf { it.hasBearing() }?.bearing?.toDouble()
@@ -3434,12 +3451,13 @@ class RadarForegroundService : Service() {
             id = java.util.UUID.randomUUID().toString(),
             lat = loc.latitude,
             lng = loc.longitude,
+            radiusMeters = effectiveRadiusMeters,
             band = alert.band,
             frequencyGhz = alert.frequencyGhz,
             frequencyMhz = alert.frequencyMhz,
             frequencyToleranceGhz = if (isMrcd) AutoMuteIntelligenceEngine.MRCD_FREQ_TOLERANCE_GHZ else LockoutEngine.DEFAULT_FREQ_TOLERANCE_GHZ,
             bearingDeg = bearing,
-            headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+            headingToleranceDeg = effectiveHeadingConeDeg,
             matchHeading = bearing != null,
             roadName = RadarAppState.navStepPreview.value?.roadName.orEmpty(),
             isAutoLearned = false,

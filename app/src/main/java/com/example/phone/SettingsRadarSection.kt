@@ -427,7 +427,91 @@ internal fun SettingsRadarQuietRideContent(
             Text(
                 text = stringResource(R.string.auto_lockout_pass_count_caption),
                 style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
+                color = colors.textSecondary,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            val snappedRadiusMeters = (((settings.defaultLockoutRadiusMeters / 25f).roundToInt()) * 25)
+                .coerceIn(100, 300)
+            SliderSettingRow(
+                title = stringResource(R.string.default_lockout_radius_title),
+                value = snappedRadiusMeters.toFloat(),
+                valueRange = 100f..300f,
+                steps = 7,
+                valueFormatter = { raw ->
+                    val meters = (((raw / 25f).roundToInt()) * 25).coerceIn(100, 300)
+                    if (settings.useMetricUnits) {
+                        "$meters m"
+                    } else {
+                        val feet = (meters * 3.28084).roundToInt()
+                        "~$feet ft"
+                    }
+                },
+                onValueCommitted = { raw ->
+                    val meters = (((raw / 25f).roundToInt()) * 25).coerceIn(100, 300)
+                    viewModel.saveSettings(settings.copy(defaultLockoutRadiusMeters = meters))
+                },
+                testTag = "slider_default_lockout_radius"
+            )
+            Text(
+                text = stringResource(R.string.default_lockout_radius_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("caption_default_lockout_radius")
+            )
+
+            val snappedConeDeg = (((settings.defaultLockoutHeadingConeDeg / 5f).roundToInt()) * 5)
+                .coerceIn(20, 60)
+            SliderSettingRow(
+                title = stringResource(R.string.default_lockout_heading_cone_title),
+                value = snappedConeDeg.toFloat(),
+                valueRange = 20f..60f,
+                steps = 7,
+                valueFormatter = { raw ->
+                    val deg = (((raw / 5f).roundToInt()) * 5).coerceIn(20, 60)
+                    "±${deg}°"
+                },
+                onValueCommitted = { raw ->
+                    val deg = (((raw / 5f).roundToInt()) * 5).coerceIn(20, 60)
+                    viewModel.saveSettings(settings.copy(defaultLockoutHeadingConeDeg = deg))
+                },
+                testTag = "slider_default_lockout_heading_cone"
+            )
+            Text(
+                text = stringResource(R.string.default_lockout_heading_cone_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("caption_default_lockout_heading_cone")
+            )
+
+            val ghostTailOffLabel = stringResource(R.string.io_ka_ghost_tail_off)
+            val clampedGhostTailSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
+            SliderSettingRow(
+                title = stringResource(R.string.io_ka_ghost_tail_duration_title),
+                value = clampedGhostTailSec.toFloat(),
+                valueRange = 0f..10f,
+                steps = 9,
+                valueFormatter = { raw ->
+                    val sec = raw.roundToInt().coerceIn(0, 10)
+                    if (sec == 0) ghostTailOffLabel else "${sec}s"
+                },
+                onValueCommitted = { raw ->
+                    val sec = raw.roundToInt().coerceIn(0, 10)
+                    viewModel.saveSettings(settings.copy(ioKaGhostTailDurationSec = sec))
+                },
+                testTag = "slider_io_ka_ghost_tail_duration"
+            )
+            Text(
+                text = stringResource(R.string.io_ka_ghost_tail_duration_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("caption_io_ka_ghost_tail_duration")
             )
         }
 

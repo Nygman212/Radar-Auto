@@ -26,6 +26,7 @@ import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
+import com.example.state.RoutingFallbackNotice
 import com.example.state.legDistanceMeters
 import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.CoroutineScope
@@ -134,6 +135,9 @@ object NavigatorHolder {
 
     @Volatile
     private var activeAlternativeIndex: Int = 0
+
+    @Volatile
+    private var activeRouteFallbackReason: String? = null
 
     @Volatile
     private var detourSideSign: Int = 1
@@ -738,7 +742,9 @@ object NavigatorHolder {
         val routes: List<OpenRoutePlan>,
         val timedOut: Boolean,
         val networkError: Boolean,
-        val rejectedDetached: Boolean = false
+        val rejectedDetached: Boolean = false,
+        val usedOsrmFallback: Boolean = false,
+        val fallbackReason: String? = null
     )
 
     private suspend fun fetchRoutesWithHardTimeout(
@@ -812,7 +818,9 @@ object NavigatorHolder {
             return ValidatedRouteFetchResult(
                 routes = emptyList(),
                 timedOut = initialOutcome.timedOut,
-                networkError = initialOutcome.networkError
+                networkError = initialOutcome.networkError,
+                usedOsrmFallback = initialOutcome.usedOsrmFallback,
+                fallbackReason = initialOutcome.fallbackReason
             )
         }
 
@@ -823,7 +831,9 @@ object NavigatorHolder {
             return ValidatedRouteFetchResult(
                 routes = attachedInitial,
                 timedOut = false,
-                networkError = false
+                networkError = false,
+                usedOsrmFallback = initialOutcome.usedOsrmFallback,
+                fallbackReason = initialOutcome.fallbackReason
             )
         }
 
@@ -842,7 +852,9 @@ object NavigatorHolder {
                 routes = emptyList(),
                 timedOut = true,
                 networkError = false,
-                rejectedDetached = true
+                rejectedDetached = true,
+                usedOsrmFallback = initialOutcome.usedOsrmFallback,
+                fallbackReason = initialOutcome.fallbackReason
             )
         }
 
@@ -861,7 +873,9 @@ object NavigatorHolder {
                 routes = emptyList(),
                 timedOut = retryOutcome.timedOut,
                 networkError = retryOutcome.networkError,
-                rejectedDetached = true
+                rejectedDetached = true,
+                usedOsrmFallback = retryOutcome.usedOsrmFallback,
+                fallbackReason = retryOutcome.fallbackReason
             )
         }
 
@@ -872,7 +886,9 @@ object NavigatorHolder {
             routes = attachedRetry,
             timedOut = false,
             networkError = false,
-            rejectedDetached = attachedRetry.isEmpty()
+            rejectedDetached = attachedRetry.isEmpty(),
+            usedOsrmFallback = retryOutcome.usedOsrmFallback,
+            fallbackReason = retryOutcome.fallbackReason
         )
     }
 
@@ -1055,10 +1071,12 @@ object NavigatorHolder {
         lastTrafficReevalAtMs = System.currentTimeMillis()
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
+        activeRouteFallbackReason = null
         detourSideSign = 1
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
         RadarAppState.updateFasterRouteOffer(null)
+        RadarAppState.clearRoutingFallbackNotice()
 
         val nowMs = System.currentTimeMillis()
         val strictOrigin = resolveStrictLiveOrigin(nowMs = nowMs)
@@ -1080,7 +1098,12 @@ object NavigatorHolder {
         val sanitizedHeading = if (usedFallbackOrigin) null else resolveSanitizedVehicleHeadingDeg(liveLoc, nowMs = nowMs)
 
         val directPreview = buildDirectCorridorPreview(initialOrigin, effectiveDestination)
-        applyPlan(directPreview, alternatives = listOf(directPreview), selectedIndex = 0)
+        applyPlan(
+            plan = directPreview,
+            alternatives = listOf(directPreview),
+            selectedIndex = 0,
+            updateFallbackNotice = false
+        )
 
         val providerLabel = MapProviderRegistry.activeRoutingProviderLabel()
         RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Routing to ${effectiveDestination.name}...")
@@ -1130,7 +1153,13 @@ object NavigatorHolder {
                 if (rankedPlans.isNotEmpty()) {
                     pendingTimeoutRetryReroute = false
                     val primary = rankedPlans.first()
-                    applyPlan(primary, alternatives = rankedPlans, selectedIndex = 0)
+                    applyPlan(
+                        plan = primary,
+                        alternatives = rankedPlans,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     val altSuffix = if (rankedPlans.size > 1) " (${rankedPlans.size} routes)" else ""
                     val trafficSuffix = if (primary.trafficDelaySeconds >= 60) {
                         " • +${(primary.trafficDelaySeconds / 60.0).roundToInt()}m traffic"
@@ -1172,6 +1201,16 @@ object NavigatorHolder {
         val nowMs = System.currentTimeMillis()
         val origin = resolveStrictLiveOrigin(nowMs = nowMs) ?: run {
             pendingTimeoutRetryReroute = true
+            activePlan?.let { currentPlan ->
+                if (isOsrmFallbackPlan(currentPlan)) {
+                    publishRoutingFallbackNoticeForPlan(
+                        plan = currentPlan,
+                        usedOsrmFallback = true,
+                        fallbackReason = activeRouteFallbackReason,
+                        emitNewEventId = true
+                    )
+                }
+            }
             RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Waiting for live GPS fix — retrying automatically")
             RadarAppState.appendLog(
                 "NAV",
@@ -1223,7 +1262,13 @@ object NavigatorHolder {
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
                     applied = true
-                    applyPlan(chosen, alternatives = plans, selectedIndex = 0)
+                    applyPlan(
+                        plan = chosen,
+                        alternatives = plans,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated ($prefTags)")
                     RadarAppState.appendLog("NAV", "Recalculated ${chosen.routingProvider} route with preferences: $prefTags")
@@ -1310,7 +1355,13 @@ object NavigatorHolder {
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
                     applied = true
-                    applyPlan(chosen, alternatives = plans, selectedIndex = 0)
+                    applyPlan(
+                        plan = chosen,
+                        alternatives = plans,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(
                         NavSdkStatus.NAVIGATING,
@@ -1383,7 +1434,13 @@ object NavigatorHolder {
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
                     applied = true
-                    applyPlan(chosen, alternatives = plans, selectedIndex = 0)
+                    applyPlan(
+                        plan = chosen,
+                        alternatives = plans,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Direct route -> ${currentDest.name}")
                 } else {
@@ -1505,7 +1562,13 @@ object NavigatorHolder {
                 if (chosen != null) {
                     pendingTimeoutRetryReroute = false
                     applied = true
-                    applyPlan(chosen, alternatives = plans, selectedIndex = 0)
+                    applyPlan(
+                        plan = chosen,
+                        alternatives = plans,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     val viaText = chosen.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
                     val msg = if (bypassDetour) "Detour active$viaText" else "Route updated$viaText"
@@ -1559,7 +1622,14 @@ object NavigatorHolder {
         if (index == activeAlternativeIndex && activePlan === selectedPlan) {
             return true
         }
-        applyPlan(selectedPlan, alternatives = currentAlternatives, selectedIndex = index)
+        applyPlan(
+            plan = selectedPlan,
+            alternatives = currentAlternatives,
+            selectedIndex = index,
+            usedOsrmFallback = isOsrmFallbackPlan(selectedPlan),
+            fallbackReason = activeRouteFallbackReason,
+            emitNewFallbackEventId = false
+        )
         lastTrafficReevalAtMs = System.currentTimeMillis()
         val viaText = selectedPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
         val totalMin = ((selectedPlan.totalDurationSeconds + 30) / 60).coerceAtLeast(1)
@@ -1579,10 +1649,53 @@ object NavigatorHolder {
         applyPlan(selected, alternatives = plans, selectedIndex = clamped)
     }
 
+    internal fun isOsrmFallbackPlan(
+        plan: OpenRoutePlan,
+        usedOsrmFallback: Boolean = false
+    ): Boolean = usedOsrmFallback ||
+        plan.routingProvider.equals(TomTomRoutingClient.OSRM_FALLBACK_PROVIDER_LABEL, ignoreCase = true)
+
+    private fun publishRoutingFallbackNoticeForPlan(
+        plan: OpenRoutePlan,
+        usedOsrmFallback: Boolean,
+        fallbackReason: String?,
+        emitNewEventId: Boolean = true
+    ) {
+        if (!isOsrmFallbackPlan(plan, usedOsrmFallback)) {
+            activeRouteFallbackReason = null
+            RadarAppState.clearRoutingFallbackNotice()
+            return
+        }
+        val resolvedReason = fallbackReason
+            ?: activeRouteFallbackReason
+            ?: TomTomRoutingClient.resolvePreFlightFallbackReason()
+            ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+        activeRouteFallbackReason = resolvedReason
+        val settings = RadarAppState.settings.value
+        val currentNotice = RadarAppState.routingFallbackNotice.value
+        val eventId = if (emitNewEventId || !currentNotice.isZeroKeyOsrmFallback || currentNotice.routeEventId <= 0L) {
+            RadarAppState.nextRoutingFallbackEventId()
+        } else {
+            currentNotice.routeEventId
+        }
+        RadarAppState.updateRoutingFallbackNotice(
+            RoutingFallbackNotice.activeOsrmFallback(
+                avoidTolls = settings.avoidTolls,
+                avoidHighways = settings.avoidHighways,
+                fallbackReason = resolvedReason,
+                routeEventId = eventId
+            )
+        )
+    }
+
     private fun applyPlan(
         plan: OpenRoutePlan,
         alternatives: List<OpenRoutePlan> = listOf(plan),
-        selectedIndex: Int = 0
+        selectedIndex: Int = 0,
+        usedOsrmFallback: Boolean = false,
+        fallbackReason: String? = null,
+        updateFallbackNotice: Boolean = true,
+        emitNewFallbackEventId: Boolean = true
     ) {
         val normalizedSteps = ActiveNavigationState.normalizeStepLegDistances(plan.steps)
         val cleanedPlan = if (plan.points.size >= 4) {
@@ -1720,6 +1833,14 @@ object NavigatorHolder {
                 activeStepPreview = initialPreview
             )
         )
+        if (updateFallbackNotice) {
+            publishRoutingFallbackNoticeForPlan(
+                plan = cleanedPlan,
+                usedOsrmFallback = usedOsrmFallback,
+                fallbackReason = fallbackReason,
+                emitNewEventId = emitNewFallbackEventId
+            )
+        }
     }
 
     private fun publishRecalculatingPreview(destination: RouteDestination) {
@@ -1873,7 +1994,13 @@ object NavigatorHolder {
                 val primary = resolved.firstOrNull()
                 if (primary != null) {
                     pendingTimeoutRetryReroute = false
-                    applyPlan(primary, alternatives = resolved, selectedIndex = 0)
+                    applyPlan(
+                        plan = primary,
+                        alternatives = resolved,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, "Route updated -> ${destination.name}")
                     RadarAppState.appendLog("REROUTE", "New ${primary.routingProvider} route active toward ${destination.name}")
@@ -1942,7 +2069,13 @@ object NavigatorHolder {
                 val primary = resolved.firstOrNull()
                 if (primary != null) {
                     pendingTimeoutRetryReroute = false
-                    applyPlan(primary, alternatives = resolved, selectedIndex = 0)
+                    applyPlan(
+                        plan = primary,
+                        alternatives = resolved,
+                        selectedIndex = 0,
+                        usedOsrmFallback = result.usedOsrmFallback,
+                        fallbackReason = result.fallbackReason
+                    )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
                     val altSuffix = if (resolved.size > 1) " (${resolved.size} routes)" else ""
                     RadarAppState.updateNavSdkStatus(
@@ -2817,6 +2950,7 @@ object NavigatorHolder {
         activePlan = null
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
+        activeRouteFallbackReason = null
         rerouteInFlight = false
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
@@ -2835,6 +2969,7 @@ object NavigatorHolder {
         RadarAppState.updateRouteAlternatives(emptyList(), 0)
         RadarAppState.updateActiveRouteStepState(null, 0)
         RadarAppState.clearActiveNavigationState()
+        RadarAppState.clearRoutingFallbackNotice()
     }
 
     private fun clearActivePlanState() {
@@ -2845,6 +2980,7 @@ object NavigatorHolder {
         activePlan = null
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
+        activeRouteFallbackReason = null
         activeStepIndex = 0
         trackedStepIndex = -1
         currentStepInitialDistanceMeters = 0
@@ -2877,6 +3013,7 @@ object NavigatorHolder {
         RadarAppState.updateActivePitStop(null)
         RadarAppState.updateTrafficSavingsNotice(null)
         RadarAppState.updateFasterRouteOffer(null)
+        RadarAppState.clearRoutingFallbackNotice()
     }
 
     /**

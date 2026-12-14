@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -17,6 +18,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.car.app.CarToast
+import com.example.R
 import com.example.phone.RouteOverviewGeometry
 import com.example.sabre.AheadFilter
 import com.example.service.AddressDisplayFormatter
@@ -874,7 +876,26 @@ internal class RadarNavHudBinder(
             applyTheme(initialIsDark)
             visibility = View.GONE
         }
+        val fallbackNoticeView = TextView(carContext).apply {
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            visibility = View.GONE
+            val density = carContext.resources.displayMetrics.density
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (2f * density).roundToInt()
+            }
+        }
+        (overviewOverlay.getChildAt(0) as? LinearLayout)?.let { leftCol ->
+            leftCol.addView(fallbackNoticeView, minOf(2, leftCol.childCount))
+        }
         screen.routeOverviewOverlay = overviewOverlay
+        screen.routeOverviewFallbackNoticeView = fallbackNoticeView
         transientLayer.addView(overviewOverlay, buildRouteOverviewOverlayLayoutParams())
 
         val reportOverlay = AutoIncidentReportOverlayView(carContext).apply {
@@ -989,6 +1010,9 @@ internal class RadarNavHudBinder(
         screen.thenTurnPreviewView?.setTopHudFontScale(topFontScale)
         screen.fasterRoutePromptView?.setCompactLowDpiMode(lowDpi)
         screen.routeOverviewOverlay?.setCompactLowDpiMode(lowDpi)
+        screen.routeOverviewFallbackNoticeView?.let {
+            AutoHudTextFit.applyScaledSingleLineText(it, 12f, isCompactLowDpi = lowDpi)
+        }
         syncAutoTelemetrySlotLayout()
         syncCompactBottomTickerVisibility()
     }
@@ -3511,6 +3535,7 @@ internal class RadarNavHudBinder(
         val dest = screen.routeOverviewPendingDestination
         if (screen.completedTripSummary != null || dest == null) {
             overlay.visibility = View.GONE
+            screen.routeOverviewFallbackNoticeView?.visibility = View.GONE
             if (screen.completedTripSummary == null) {
                 screen.bottomHudBarRow?.visibility = View.VISIBLE
                 screen.hudContainer?.visibility = View.VISIBLE
@@ -3540,6 +3565,7 @@ internal class RadarNavHudBinder(
             isNight = isNight,
             precomputedSnapshot = canonicalSnapshot
         )
+        updateRouteOverviewFallbackNoticeView(isNight = isNight)
         overlay.visibility = View.VISIBLE
         screen.bottomHudBarRow?.visibility = View.GONE
         screen.hudContainer?.visibility = View.GONE
@@ -3558,6 +3584,40 @@ internal class RadarNavHudBinder(
         screen.fasterRoutePromptView?.visibility = View.GONE
         dismissIncidentReportOverlay()
         screen.osmMapView?.post { syncHudSafeZones() }
+    }
+
+    private fun updateRouteOverviewFallbackNoticeView(isNight: Boolean) {
+        val noticeView = screen.routeOverviewFallbackNoticeView ?: return
+        val notice = screen.routingFallbackNotice
+        if (RadarAppState.playCompliantAaLayoutEnabled.value || !notice.isZeroKeyOsrmFallback) {
+            noticeView.visibility = View.GONE
+            return
+        }
+        val resId = when {
+            notice.avoidTollsUnmet && notice.avoidHighwaysUnmet ->
+                R.string.routing_fallback_chip_tolls_and_highways
+            notice.avoidTollsUnmet ->
+                R.string.routing_fallback_chip_tolls
+            notice.avoidHighwaysUnmet ->
+                R.string.routing_fallback_chip_highways
+            else ->
+                R.string.routing_fallback_chip_traffic_only
+        }
+        val label = screen.carContext.getString(resId)
+        noticeView.text = label
+        noticeView.contentDescription = label
+        val textColor = if (notice.hasUnmetAvoidance) {
+            if (isNight) Color.rgb(251, 191, 36) else Color.rgb(180, 83, 9)
+        } else {
+            if (isNight) Color.rgb(148, 163, 184) else Color.rgb(71, 85, 105)
+        }
+        noticeView.setTextColor(textColor)
+        AutoHudTextFit.applyScaledSingleLineText(
+            noticeView,
+            12f,
+            isCompactLowDpi = screen.viewportMetrics.isCompactLowDpi
+        )
+        noticeView.visibility = View.VISIBLE
     }
 
     internal fun startRouteOverviewAutoStartLoop() {
@@ -3580,6 +3640,7 @@ internal class RadarNavHudBinder(
                     break
                 }
                 screen.routeOverviewPendingDestination?.let { dest ->
+                    val tickIsNight = resolveOverlayIsNight()
                     val canonicalSnapshot = RouteOverviewGeometry.computeRouteOverviewSnapshot(
                         alternatives = screen.routeAlternatives,
                         selectedIndex = screen.selectedRouteIndex
@@ -3589,9 +3650,10 @@ internal class RadarNavHudBinder(
                         alternatives = screen.routeAlternatives,
                         selectedIndex = screen.selectedRouteIndex,
                         autoStartSnapshot = snap,
-                        isNight = resolveOverlayIsNight(),
+                        isNight = tickIsNight,
                         precomputedSnapshot = canonicalSnapshot
                     )
+                    updateRouteOverviewFallbackNoticeView(isNight = tickIsNight)
                 }
                 delay(1_000L)
             }
@@ -4154,6 +4216,7 @@ internal class RadarNavHudBinder(
         screen.tripSummaryOverlay?.cancelAutoDismiss()
         screen.tripSummaryOverlay = null
         screen.routeOverviewOverlay = null
+        screen.routeOverviewFallbackNoticeView = null
         stopRouteOverviewAutoStartLoop()
         screen.bottomLeftContainer = null
         screen.fasterRoutePromptView = null

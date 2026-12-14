@@ -53,10 +53,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
+import com.example.R
 import com.example.state.AdapterType
 import com.example.state.DriverMode
 import com.example.ui.theme.RadarTheme
@@ -341,7 +344,38 @@ internal fun FirstInstallSetupWizard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.cardElevated.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wizard_free_support_note_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.first_install_free_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.testTag("wizard_free_note_text")
+                    )
+                    if (!BuildConfig.IS_PLAY_STORE) {
+                        Text(
+                            text = stringResource(R.string.first_install_support_note, SUPPORT_EMAIL),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.testTag("wizard_support_note_text")
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(2.dp))
 
             FilledTonalButton(
                 onClick = commitAndFinish,

@@ -5,14 +5,20 @@ import com.example.db.AlertHistoryEntity
 import com.example.db.AlertSource
 import com.example.db.AutoMuteOrigin
 import com.example.db.AutoMuteZoneEntity
+import com.example.db.GpsLossMuteZoneEntity
+import com.example.db.ImportedTrafficCameraEntity
+import com.example.db.LearnedRoadControlEntity
 import com.example.db.RejectedSuggestionEntity
+import com.example.db.TrafficCameraEntity
 import com.example.sabre.AheadFilter
 import com.example.state.AlertEncounter
 import com.example.state.LatLngPoint
 import com.example.state.RadarBand
+import com.example.state.TrafficCameraType
 import com.example.uniden.RadarSignalIntelligence
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.abs
 
 data class BackupAlertHistoryDto(
@@ -410,15 +416,388 @@ data class BackupRejectedSuggestionDto(
     }
 }
 
+data class BackupGpsLossMuteZoneDto(
+    val id: String,
+    val label: String = "",
+    val entryLat: Double,
+    val entryLng: Double,
+    val radiusMeters: Double = 150.0,
+    val hitCount: Int = 1,
+    val enabled: Boolean = true,
+    val createdAtMs: Long = 0L,
+    val lastTriggeredAtMs: Long? = null
+) {
+    fun toEntity(): GpsLossMuteZoneEntity = GpsLossMuteZoneEntity(
+        id = id,
+        label = label,
+        entryLat = entryLat,
+        entryLng = entryLng,
+        radiusMeters = (if (radiusMeters.isFinite()) radiusMeters else 150.0).coerceIn(30.0, 1_000.0),
+        hitCount = hitCount.coerceAtLeast(1),
+        enabled = enabled,
+        createdAtMs = createdAtMs.coerceAtLeast(0L),
+        lastTriggeredAtMs = lastTriggeredAtMs
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("label", label)
+        put("entryLat", entryLat)
+        put("entryLng", entryLng)
+        put("radiusMeters", radiusMeters)
+        put("hitCount", hitCount)
+        put("enabled", enabled)
+        put("createdAtMs", createdAtMs)
+        lastTriggeredAtMs?.let { put("lastTriggeredAtMs", it) }
+    }
+
+    companion object {
+        fun fromEntity(z: GpsLossMuteZoneEntity): BackupGpsLossMuteZoneDto = BackupGpsLossMuteZoneDto(
+            id = z.id,
+            label = z.label,
+            entryLat = z.entryLat,
+            entryLng = z.entryLng,
+            radiusMeters = z.radiusMeters,
+            hitCount = z.hitCount,
+            enabled = z.enabled,
+            createdAtMs = z.createdAtMs,
+            lastTriggeredAtMs = z.lastTriggeredAtMs
+        )
+
+        fun fromJson(obj: JSONObject): BackupGpsLossMuteZoneDto {
+            val lat = obj.optNullableDouble("entryLat") ?: obj.optDouble("lat", Double.NaN)
+            val lng = obj.optNullableDouble("entryLng") ?: obj.optDouble("lng", Double.NaN)
+            return BackupGpsLossMuteZoneDto(
+                id = obj.optString("id", ""),
+                label = obj.optString("label", ""),
+                entryLat = lat,
+                entryLng = lng,
+                radiusMeters = obj.optDouble("radiusMeters", 150.0).takeIf { it.isFinite() } ?: 150.0,
+                hitCount = obj.optInt("hitCount", 1).coerceAtLeast(1),
+                enabled = obj.optBoolean("enabled", true),
+                createdAtMs = obj.optLong("createdAtMs", 0L),
+                lastTriggeredAtMs = obj.optNullableLong("lastTriggeredAtMs")
+            )
+        }
+    }
+}
+
+data class BackupLearnedRoadControlDto(
+    val id: String,
+    val controlType: String,
+    val latitude: Double,
+    val longitude: Double,
+    val headingDeg: Double? = null,
+    val roadName: String? = null,
+    val stopCount: Int = 1,
+    val passThroughCount: Int = 0,
+    val avgStopDurationMs: Long = 0L,
+    val distinctTripIdsCsv: String = "",
+    val status: String = LearnedRoadControlEntity.STATUS_CANDIDATE,
+    val createdAtMs: Long = 0L,
+    val lastSeenAtMs: Long = 0L,
+    val userLocked: Boolean = false,
+    val userDeleted: Boolean = false,
+    val source: String = if (userLocked) SOURCE_USER_LOCKED else SOURCE_LEARNED
+) {
+    fun normalizedControlTypeOrNull(): String? = when (controlType.trim().uppercase(Locale.US)) {
+        LearnedRoadControlEntity.TYPE_STOP_SIGN -> LearnedRoadControlEntity.TYPE_STOP_SIGN
+        LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT -> LearnedRoadControlEntity.TYPE_TRAFFIC_LIGHT
+        else -> null
+    }
+
+    fun toEntity(): LearnedRoadControlEntity {
+        val resolvedType = normalizedControlTypeOrNull() ?: LearnedRoadControlEntity.TYPE_STOP_SIGN
+        val rawStatus = status.trim().uppercase(Locale.US)
+        val resolvedStatus = when {
+            userDeleted -> LearnedRoadControlEntity.STATUS_DISMISSED
+            userLocked -> LearnedRoadControlEntity.STATUS_CONFIRMED
+            rawStatus == LearnedRoadControlEntity.STATUS_CONFIRMED -> LearnedRoadControlEntity.STATUS_CONFIRMED
+            rawStatus == LearnedRoadControlEntity.STATUS_DISMISSED -> LearnedRoadControlEntity.STATUS_DISMISSED
+            else -> LearnedRoadControlEntity.STATUS_CANDIDATE
+        }
+        val cleanTripIds = if (distinctTripIdsCsv.isBlank()) {
+            ""
+        } else {
+            LearnedRoadControlEntity.encodeTripIds(distinctTripIdsCsv.split(','))
+        }
+        return LearnedRoadControlEntity(
+            id = id,
+            controlType = resolvedType,
+            latitude = latitude,
+            longitude = longitude,
+            headingDeg = headingDeg?.takeIf { it.isFinite() },
+            roadName = roadName?.takeIf { it.isNotBlank() },
+            stopCount = stopCount.coerceAtLeast(0),
+            passThroughCount = passThroughCount.coerceAtLeast(0),
+            avgStopDurationMs = avgStopDurationMs.coerceAtLeast(0L),
+            distinctTripIdsCsv = cleanTripIds,
+            status = resolvedStatus,
+            createdAtMs = createdAtMs.coerceAtLeast(0L),
+            lastSeenAtMs = lastSeenAtMs.coerceAtLeast(0L),
+            userLocked = userLocked,
+            userDeleted = userDeleted
+        )
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("controlType", controlType)
+        put("latitude", latitude)
+        put("longitude", longitude)
+        headingDeg?.takeIf { it.isFinite() }?.let { put("headingDeg", it) }
+        roadName?.takeIf { it.isNotBlank() }?.let { put("roadName", it) }
+        put("stopCount", stopCount)
+        put("passThroughCount", passThroughCount)
+        put("avgStopDurationMs", avgStopDurationMs)
+        put("distinctTripIdsCsv", distinctTripIdsCsv)
+        put("status", status)
+        put("createdAtMs", createdAtMs)
+        put("lastSeenAtMs", lastSeenAtMs)
+        put("userLocked", userLocked)
+        put("userDeleted", userDeleted)
+        put("source", source)
+    }
+
+    companion object {
+        const val SOURCE_USER_LOCKED = "USER_LOCKED"
+        const val SOURCE_LEARNED = "LEARNED"
+
+        fun fromEntity(e: LearnedRoadControlEntity): BackupLearnedRoadControlDto = BackupLearnedRoadControlDto(
+            id = e.id,
+            controlType = e.controlType,
+            latitude = e.latitude,
+            longitude = e.longitude,
+            headingDeg = e.headingDeg,
+            roadName = e.roadName,
+            stopCount = e.stopCount,
+            passThroughCount = e.passThroughCount,
+            avgStopDurationMs = e.avgStopDurationMs,
+            distinctTripIdsCsv = e.distinctTripIdsCsv,
+            status = e.status,
+            createdAtMs = e.createdAtMs,
+            lastSeenAtMs = e.lastSeenAtMs,
+            userLocked = e.userLocked,
+            userDeleted = e.userDeleted,
+            source = if (e.userLocked) SOURCE_USER_LOCKED else SOURCE_LEARNED
+        )
+
+        fun fromJson(obj: JSONObject): BackupLearnedRoadControlDto {
+            val lat = obj.optNullableDouble("latitude") ?: obj.optDouble("lat", Double.NaN)
+            val lng = obj.optNullableDouble("longitude") ?: obj.optDouble("lng", Double.NaN)
+            val rawSource = obj.optNullableString("source")
+            val userLocked = if (obj.has("userLocked") && !obj.isNull("userLocked")) {
+                obj.optBoolean("userLocked", false)
+            } else {
+                rawSource.equals(SOURCE_USER_LOCKED, ignoreCase = true)
+            }
+            val userDeleted = obj.optBoolean("userDeleted", false)
+            val resolvedSource = rawSource ?: if (userLocked) SOURCE_USER_LOCKED else SOURCE_LEARNED
+            val createdAt = obj.optLong("createdAtMs", 0L)
+            val lastSeen = obj.optLong("lastSeenAtMs", createdAt)
+            return BackupLearnedRoadControlDto(
+                id = obj.optString("id", ""),
+                controlType = obj.optString("controlType", ""),
+                latitude = lat,
+                longitude = lng,
+                headingDeg = obj.optNullableDouble("headingDeg"),
+                roadName = obj.optNullableString("roadName"),
+                stopCount = obj.optInt("stopCount", 1).coerceAtLeast(0),
+                passThroughCount = obj.optInt("passThroughCount", 0).coerceAtLeast(0),
+                avgStopDurationMs = obj.optLong("avgStopDurationMs", 0L).coerceAtLeast(0L),
+                distinctTripIdsCsv = obj.optString("distinctTripIdsCsv", ""),
+                status = obj.optString("status", LearnedRoadControlEntity.STATUS_CANDIDATE),
+                createdAtMs = createdAt,
+                lastSeenAtMs = lastSeen,
+                userLocked = userLocked,
+                userDeleted = userDeleted,
+                source = resolvedSource
+            )
+        }
+    }
+}
+
+data class BackupTrafficCameraDto(
+    val id: String,
+    val cameraType: String,
+    val lat: Double,
+    val lng: Double,
+    val bearingDeg: Double? = null,
+    val speedLimitMph: Int? = null,
+    val roadName: String = "",
+    val source: String = "Imported",
+    val timestampMs: Long = 0L,
+    val tableOrigin: String = ORIGIN_TRAFFIC_CAMERAS
+) {
+    fun canonicalCameraType(): String = normalizeCanonicalCameraType(cameraType)
+
+    fun resolvedTableOrigin(): String = when (tableOrigin.trim().lowercase(Locale.US)) {
+        ORIGIN_IMPORTED_TRAFFIC_CAMERAS -> ORIGIN_IMPORTED_TRAFFIC_CAMERAS
+        ORIGIN_TRAFFIC_CAMERAS -> ORIGIN_TRAFFIC_CAMERAS
+        else -> inferTableOriginFromSource(source)
+    }
+
+    fun toTrafficCameraEntity(): TrafficCameraEntity = TrafficCameraEntity(
+        id = id,
+        cameraType = canonicalCameraType(),
+        lat = lat,
+        lng = lng,
+        bearingDeg = bearingDeg?.takeIf { it.isFinite() },
+        speedLimitMph = speedLimitMph?.takeIf { it > 0 },
+        roadName = roadName,
+        source = source.ifBlank { "DRIVER" },
+        updatedAtMs = timestampMs.coerceAtLeast(0L)
+    )
+
+    fun toImportedCameraEntity(): ImportedTrafficCameraEntity {
+        val importedType = when (canonicalCameraType()) {
+            TrafficCameraType.RED_LIGHT_CAMERA.name -> ImportedTrafficCameraEntity.TYPE_RED_LIGHT
+            TrafficCameraType.COMBINED.name -> ImportedTrafficCameraEntity.TYPE_COMBINED
+            else -> ImportedTrafficCameraEntity.TYPE_SPEED
+        }
+        return ImportedTrafficCameraEntity(
+            id = id,
+            cameraType = importedType,
+            latitude = lat,
+            longitude = lng,
+            headingDeg = bearingDeg?.takeIf { it.isFinite() },
+            speedLimitMph = speedLimitMph?.takeIf { it > 0 },
+            roadName = roadName.takeIf { it.isNotBlank() },
+            sourceLabel = source.ifBlank { "Imported" },
+            importedAtMs = timestampMs.coerceAtLeast(0L)
+        )
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("cameraType", cameraType)
+        put("lat", lat)
+        put("lng", lng)
+        bearingDeg?.takeIf { it.isFinite() }?.let { put("bearingDeg", it) }
+        speedLimitMph?.takeIf { it > 0 }?.let { put("speedLimitMph", it) }
+        put("roadName", roadName)
+        put("source", source)
+        put("timestampMs", timestampMs)
+        put("tableOrigin", resolvedTableOrigin())
+    }
+
+    companion object {
+        const val ORIGIN_TRAFFIC_CAMERAS = "traffic_cameras"
+        const val ORIGIN_IMPORTED_TRAFFIC_CAMERAS = "imported_traffic_cameras"
+
+        fun normalizeCanonicalCameraType(rawType: String): String {
+            val upper = rawType.trim().uppercase(Locale.US)
+            return when (upper) {
+                ImportedTrafficCameraEntity.TYPE_RED_LIGHT,
+                TrafficCameraType.RED_LIGHT_CAMERA.name -> TrafficCameraType.RED_LIGHT_CAMERA.name
+                ImportedTrafficCameraEntity.TYPE_COMBINED,
+                TrafficCameraType.COMBINED.name -> TrafficCameraType.COMBINED.name
+                ImportedTrafficCameraEntity.TYPE_SPEED,
+                TrafficCameraType.SPEED_CAMERA.name -> TrafficCameraType.SPEED_CAMERA.name
+                else -> TrafficCameraType.entries.firstOrNull { it.name == upper }?.name
+                    ?: TrafficCameraType.SPEED_CAMERA.name
+            }
+        }
+
+        private fun inferTableOriginFromSource(source: String): String {
+            val upper = source.trim().uppercase(Locale.US)
+            return if (
+                HeatmapBackupCodec.isOsmOverpassSource(upper) ||
+                upper == "SABRE" ||
+                upper == "DETECTOR_GPS" ||
+                upper == "DRIVER"
+            ) {
+                ORIGIN_TRAFFIC_CAMERAS
+            } else {
+                ORIGIN_IMPORTED_TRAFFIC_CAMERAS
+            }
+        }
+
+        fun fromTrafficCameraEntity(e: TrafficCameraEntity): BackupTrafficCameraDto = BackupTrafficCameraDto(
+            id = e.id,
+            cameraType = e.cameraType,
+            lat = e.lat,
+            lng = e.lng,
+            bearingDeg = e.bearingDeg,
+            speedLimitMph = e.speedLimitMph,
+            roadName = e.roadName,
+            source = e.source,
+            timestampMs = e.updatedAtMs,
+            tableOrigin = ORIGIN_TRAFFIC_CAMERAS
+        )
+
+        fun fromImportedCameraEntity(e: ImportedTrafficCameraEntity): BackupTrafficCameraDto = BackupTrafficCameraDto(
+            id = e.id,
+            cameraType = e.cameraType,
+            lat = e.latitude,
+            lng = e.longitude,
+            bearingDeg = e.headingDeg,
+            speedLimitMph = e.speedLimitMph,
+            roadName = e.roadName.orEmpty(),
+            source = e.sourceLabel,
+            timestampMs = e.importedAtMs,
+            tableOrigin = ORIGIN_IMPORTED_TRAFFIC_CAMERAS
+        )
+
+        fun fromJson(obj: JSONObject): BackupTrafficCameraDto {
+            val lat = obj.optNullableDouble("lat") ?: obj.optDouble("latitude", Double.NaN)
+            val lng = obj.optNullableDouble("lng") ?: obj.optDouble("longitude", Double.NaN)
+            val bearing = obj.optNullableDouble("bearingDeg") ?: obj.optNullableDouble("headingDeg")
+            val source = obj.optNullableString("source") ?: obj.optNullableString("sourceLabel") ?: "Imported"
+            val ts = obj.optNullableLong("timestampMs")
+                ?: obj.optNullableLong("updatedAtMs")
+                ?: obj.optNullableLong("importedAtMs")
+                ?: 0L
+            val origin = obj.optNullableString("tableOrigin") ?: inferTableOriginFromSource(source)
+            return BackupTrafficCameraDto(
+                id = obj.optString("id", ""),
+                cameraType = obj.optString("cameraType", TrafficCameraType.SPEED_CAMERA.name),
+                lat = lat,
+                lng = lng,
+                bearingDeg = bearing,
+                speedLimitMph = obj.optNullableInt("speedLimitMph"),
+                roadName = obj.optString("roadName", ""),
+                source = source,
+                timestampMs = ts,
+                tableOrigin = origin
+            )
+        }
+    }
+}
+
+enum class BackupExportMode(val wireValue: String) {
+    CURATED("curated"),
+    FULL("full");
+
+    companion object {
+        fun fromWireValue(raw: String?, includeAutoLearnedAndCachedOsm: Boolean): BackupExportMode {
+            return when (raw?.trim()?.lowercase(Locale.US)) {
+                "full" -> FULL
+                "curated" -> CURATED
+                else -> if (includeAutoLearnedAndCachedOsm) FULL else CURATED
+            }
+        }
+    }
+}
+
 data class HeatmapBackupPayload(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val exportedAtMs: Long = System.currentTimeMillis(),
     val alerts: List<BackupAlertHistoryDto> = emptyList(),
     val autoMuteZones: List<BackupMuteZoneDto> = emptyList(),
-    val rejectedSuggestions: List<BackupRejectedSuggestionDto> = emptyList()
+    val rejectedSuggestions: List<BackupRejectedSuggestionDto> = emptyList(),
+    val gpsLossMuteZones: List<BackupGpsLossMuteZoneDto> = emptyList(),
+    val learnedRoadControls: List<BackupLearnedRoadControlDto> = emptyList(),
+    val trafficCameras: List<BackupTrafficCameraDto> = emptyList(),
+    val includeAutoLearnedAndCachedOsm: Boolean = false,
+    val exportMode: String = if (includeAutoLearnedAndCachedOsm) {
+        BackupExportMode.FULL.wireValue
+    } else {
+        BackupExportMode.CURATED.wireValue
+    }
 ) {
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
     }
 }
 
@@ -428,36 +807,92 @@ data class MergeBackupPlan(
     val newRejected: List<RejectedSuggestionEntity>,
     val skippedAlerts: Int,
     val skippedZones: Int,
-    val skippedRejected: Int
+    val skippedRejected: Int,
+    val newGpsLossZones: List<GpsLossMuteZoneEntity> = emptyList(),
+    val roadControlsToUpsert: List<LearnedRoadControlEntity> = emptyList(),
+    val newTrafficCameras: List<TrafficCameraEntity> = emptyList(),
+    val newImportedTrafficCameras: List<ImportedTrafficCameraEntity> = emptyList(),
+    val skippedGpsLossZones: Int = 0,
+    val skippedRoadControls: Int = 0,
+    val skippedTrafficCameras: Int = 0,
+    val roadControlsAdded: Int = 0,
+    val roadControlsUpdated: Int = 0
 ) {
-    val totalImported: Int get() = newAlerts.size + newZones.size + newRejected.size
-    val totalSkipped: Int get() = skippedAlerts + skippedZones + skippedRejected
+    val gpsLossZonesAdded: Int get() = newGpsLossZones.size
+    val roadControlsMerged: Int get() = roadControlsToUpsert.size
+    val trafficCamerasAdded: Int get() = newTrafficCameras.size + newImportedTrafficCameras.size
+
+    val totalImported: Int
+        get() = newAlerts.size +
+            newZones.size +
+            newRejected.size +
+            gpsLossZonesAdded +
+            roadControlsMerged +
+            trafficCamerasAdded
+
+    val totalSkipped: Int
+        get() = skippedAlerts +
+            skippedZones +
+            skippedRejected +
+            skippedGpsLossZones +
+            skippedRoadControls +
+            skippedTrafficCameras
 
     fun summaryMessage(): String {
-        return "Merged ${newAlerts.size} alerts, ${newZones.size} mute zones" +
-            if (totalSkipped > 0) " ($totalSkipped duplicates skipped)" else ""
+        val parts = buildList {
+            add("${newAlerts.size} alerts")
+            add("${newZones.size} mute zones")
+            if (gpsLossZonesAdded > 0) add("$gpsLossZonesAdded GPS-loss zones")
+            if (roadControlsMerged > 0) add("$roadControlsMerged road controls")
+            if (trafficCamerasAdded > 0) add("$trafficCamerasAdded traffic cameras")
+        }
+        val skippedSuffix = if (totalSkipped > 0) " ($totalSkipped duplicates skipped)" else ""
+        return "Merged ${parts.joinToString(", ")}$skippedSuffix"
     }
 }
 
 /**
- * Versioned JSON serializer and merge-and-deduplicate importer for RadarHUD
- * heatmap encounters, SABRE history, geofenced mute zones, and rejected suggestions.
+ * Versioned JSON serializer and merge-and-deduplicate importer for RadarHUD Room v7 data:
+ * heatmap encounters, SABRE history, geofenced mute zones, rejected suggestions,
+ * GPS-loss mute zones, learned road controls, and persisted traffic cameras.
+ *
+ * Strictly excludes API keys / secrets (`ApiKeyVault`).
  */
 object HeatmapBackupCodec {
 
     private const val ALERT_DEDUPE_DISTANCE_METERS = 15.0
     private const val ALERT_DEDUPE_TIME_WINDOW_MS = 5_000L
     private const val ZONE_DEDUPE_DISTANCE_METERS = 60.0
+    private const val GPS_LOSS_ZONE_DEDUPE_DISTANCE_METERS = 50.0
+    private const val ROAD_CONTROL_DEDUPE_DISTANCE_METERS = 25.0
+    private const val CAMERA_DEDUPE_DISTANCE_METERS = 35.0
+
+    fun isOsmOverpassSource(source: String?): Boolean {
+        val normalized = source?.trim()?.uppercase(Locale.US) ?: return false
+        return normalized == "OSM" || normalized == "OSM_OVERPASS" || normalized == "OVERPASS"
+    }
 
     fun encodeBackup(
         alerts: List<AlertHistoryEntity>,
         zones: List<AutoMuteZoneEntity>,
         rejected: List<RejectedSuggestionEntity>,
-        exportedAtMs: Long = System.currentTimeMillis()
+        exportedAtMs: Long = System.currentTimeMillis(),
+        gpsLossMuteZones: List<GpsLossMuteZoneEntity> = emptyList(),
+        learnedRoadControls: List<LearnedRoadControlEntity> = emptyList(),
+        trafficCameras: List<TrafficCameraEntity> = emptyList(),
+        importedTrafficCameras: List<ImportedTrafficCameraEntity> = emptyList(),
+        includeAutoLearnedAndCachedOsm: Boolean = false
     ): String {
         val root = JSONObject()
+        val exportMode = if (includeAutoLearnedAndCachedOsm) {
+            BackupExportMode.FULL.wireValue
+        } else {
+            BackupExportMode.CURATED.wireValue
+        }
         root.put("schemaVersion", HeatmapBackupPayload.CURRENT_SCHEMA_VERSION)
         root.put("exportedAtMs", exportedAtMs)
+        root.put("includeAutoLearnedAndCachedOsm", includeAutoLearnedAndCachedOsm)
+        root.put("exportMode", exportMode)
 
         val alertsArr = JSONArray()
         alerts.forEach { alertsArr.put(BackupAlertHistoryDto.fromEntity(it).toJson()) }
@@ -471,6 +906,40 @@ object HeatmapBackupCodec {
         rejected.forEach { rejectedArr.put(BackupRejectedSuggestionDto.fromEntity(it).toJson()) }
         root.put("rejectedSuggestions", rejectedArr)
 
+        val gpsLossArr = JSONArray()
+        gpsLossMuteZones.forEach { gpsLossArr.put(BackupGpsLossMuteZoneDto.fromEntity(it).toJson()) }
+        root.put("gpsLossMuteZones", gpsLossArr)
+
+        val filteredRoadControls = if (includeAutoLearnedAndCachedOsm) {
+            learnedRoadControls
+        } else {
+            learnedRoadControls.filter { it.userLocked || it.userDeleted }
+        }
+        val roadControlsArr = JSONArray()
+        filteredRoadControls.forEach {
+            roadControlsArr.put(BackupLearnedRoadControlDto.fromEntity(it).toJson())
+        }
+        root.put("learnedRoadControls", roadControlsArr)
+
+        val filteredTrafficCameras = if (includeAutoLearnedAndCachedOsm) {
+            trafficCameras
+        } else {
+            trafficCameras.filterNot { isOsmOverpassSource(it.source) }
+        }
+        val filteredImportedCameras = if (includeAutoLearnedAndCachedOsm) {
+            importedTrafficCameras
+        } else {
+            importedTrafficCameras.filterNot { isOsmOverpassSource(it.sourceLabel) }
+        }
+        val camerasArr = JSONArray()
+        filteredTrafficCameras.forEach {
+            camerasArr.put(BackupTrafficCameraDto.fromTrafficCameraEntity(it).toJson())
+        }
+        filteredImportedCameras.forEach {
+            camerasArr.put(BackupTrafficCameraDto.fromImportedCameraEntity(it).toJson())
+        }
+        root.put("trafficCameras", camerasArr)
+
         return root.toString(2)
     }
 
@@ -478,34 +947,51 @@ object HeatmapBackupCodec {
         return runCatching {
             require(rawJson.isNotBlank()) { "Backup file is empty" }
             val root = JSONObject(rawJson)
-            val schemaVersion = root.optInt("schemaVersion", HeatmapBackupPayload.CURRENT_SCHEMA_VERSION)
+            val schemaVersion = root.optInt("schemaVersion", 1)
             require(schemaVersion >= 1) { "Unsupported backup schema version: $schemaVersion" }
             val exportedAtMs = root.optLong("exportedAtMs", 0L)
-
-            val alertsArr = root.optJSONArray("alerts")
-            val alerts = buildList {
-                if (alertsArr != null) {
-                    for (i in 0 until alertsArr.length()) {
-                        alertsArr.optJSONObject(i)?.let { add(BackupAlertHistoryDto.fromJson(it)) }
-                    }
-                }
+            val rawExportMode = root.optNullableString("exportMode")
+            val includeFlag = if (root.has("includeAutoLearnedAndCachedOsm") && !root.isNull("includeAutoLearnedAndCachedOsm")) {
+                root.optBoolean("includeAutoLearnedAndCachedOsm", false)
+            } else {
+                rawExportMode.equals(BackupExportMode.FULL.wireValue, ignoreCase = true)
             }
+            val resolvedExportMode = BackupExportMode.fromWireValue(rawExportMode, includeFlag).wireValue
 
-            val zonesArr = root.optJSONArray("autoMuteZones")
-            val zones = buildList {
-                if (zonesArr != null) {
-                    for (i in 0 until zonesArr.length()) {
-                        zonesArr.optJSONObject(i)?.let { add(BackupMuteZoneDto.fromJson(it)) }
-                    }
-                }
+            val alerts = decodeArrayDefensively(root.optJSONArray("alerts")) {
+                BackupAlertHistoryDto.fromJson(it)
             }
-
-            val rejectedArr = root.optJSONArray("rejectedSuggestions")
-            val rejected = buildList {
-                if (rejectedArr != null) {
-                    for (i in 0 until rejectedArr.length()) {
-                        rejectedArr.optJSONObject(i)?.let { add(BackupRejectedSuggestionDto.fromJson(it)) }
+            val zones = decodeArrayDefensively(root.optJSONArray("autoMuteZones")) {
+                BackupMuteZoneDto.fromJson(it)
+            }
+            val rejected = decodeArrayDefensively(root.optJSONArray("rejectedSuggestions")) {
+                BackupRejectedSuggestionDto.fromJson(it)
+            }
+            val gpsLossZones = decodeArrayDefensively(root.optJSONArray("gpsLossMuteZones")) {
+                BackupGpsLossMuteZoneDto.fromJson(it)
+            }
+            val roadControls = decodeArrayDefensively(root.optJSONArray("learnedRoadControls")) {
+                BackupLearnedRoadControlDto.fromJson(it)
+            }
+            val cameras = buildList {
+                addAll(
+                    decodeArrayDefensively(root.optJSONArray("trafficCameras")) {
+                        BackupTrafficCameraDto.fromJson(it)
                     }
+                )
+                // Defensively support legacy/alternate key if present in external backups
+                val legacyImported = root.optJSONArray("importedTrafficCameras")
+                if (legacyImported != null) {
+                    addAll(
+                        decodeArrayDefensively(legacyImported) { obj ->
+                            val parsed = BackupTrafficCameraDto.fromJson(obj)
+                            if (obj.has("tableOrigin") && !obj.isNull("tableOrigin")) {
+                                parsed
+                            } else {
+                                parsed.copy(tableOrigin = BackupTrafficCameraDto.ORIGIN_IMPORTED_TRAFFIC_CAMERAS)
+                            }
+                        }
+                    )
                 }
             }
 
@@ -514,21 +1000,43 @@ object HeatmapBackupCodec {
                 exportedAtMs = exportedAtMs,
                 alerts = alerts,
                 autoMuteZones = zones,
-                rejectedSuggestions = rejected
+                rejectedSuggestions = rejected,
+                gpsLossMuteZones = gpsLossZones,
+                learnedRoadControls = roadControls,
+                trafficCameras = cameras,
+                includeAutoLearnedAndCachedOsm = includeFlag,
+                exportMode = resolvedExportMode
             )
         }
     }
 
+    private inline fun <T> decodeArrayDefensively(
+        array: JSONArray?,
+        crossinline parser: (JSONObject) -> T
+    ): List<T> {
+        if (array == null) return emptyList()
+        return buildList(array.length()) {
+            for (i in 0 until array.length()) {
+                val itemObj = array.optJSONObject(i) ?: continue
+                runCatching { parser(itemObj) }.getOrNull()?.let { add(it) }
+            }
+        }
+    }
+
     /**
-     * Merges incoming backup payload with existing local Room records, deduplicating by
+     * Merges incoming backup payload with existing local Room v7 records, deduplicating by
      * primary key and spatial/RF proximity while enforcing safety invariants (never imports
-     * Ka/Laser/POP mute zones or BSM-flagged alerts).
+     * Ka/Laser/POP mute zones or BSM-flagged alerts) and 3-tier road-control conflict rules.
      */
     fun planMergeAndDeduplicate(
         existingAlerts: List<AlertHistoryEntity>,
         existingZones: List<AutoMuteZoneEntity>,
         existingRejected: List<RejectedSuggestionEntity>,
-        payload: HeatmapBackupPayload
+        payload: HeatmapBackupPayload,
+        existingGpsLossZones: List<GpsLossMuteZoneEntity> = emptyList(),
+        existingRoadControls: List<LearnedRoadControlEntity> = emptyList(),
+        existingTrafficCameras: List<TrafficCameraEntity> = emptyList(),
+        existingImportedTrafficCameras: List<ImportedTrafficCameraEntity> = emptyList()
     ): MergeBackupPlan {
         val seenAlertIds = existingAlerts.mapTo(HashSet(existingAlerts.size)) { it.id }
         val combinedAlerts = ArrayList<AlertHistoryEntity>(existingAlerts)
@@ -627,13 +1135,343 @@ object HeatmapBackupCodec {
             newRejected.add(dto.toEntity())
         }
 
+        val (newGpsLossZones, skippedGpsLossZones) = planGpsLossZonesMerge(
+            existingZones = existingGpsLossZones,
+            incomingDtos = payload.gpsLossMuteZones
+        )
+        val roadControlMerge = planLearnedRoadControlsMerge(
+            existingControls = existingRoadControls,
+            incomingDtos = payload.learnedRoadControls
+        )
+        val cameraMerge = planTrafficCamerasMerge(
+            existingTrafficCameras = existingTrafficCameras,
+            existingImportedTrafficCameras = existingImportedTrafficCameras,
+            incomingDtos = payload.trafficCameras
+        )
+
         return MergeBackupPlan(
             newAlerts = newAlerts,
             newZones = newZones,
             newRejected = newRejected,
             skippedAlerts = skippedAlerts,
             skippedZones = skippedZones,
-            skippedRejected = skippedRejected
+            skippedRejected = skippedRejected,
+            newGpsLossZones = newGpsLossZones,
+            roadControlsToUpsert = roadControlMerge.controlsToUpsert,
+            newTrafficCameras = cameraMerge.newTrafficCameras,
+            newImportedTrafficCameras = cameraMerge.newImportedTrafficCameras,
+            skippedGpsLossZones = skippedGpsLossZones,
+            skippedRoadControls = roadControlMerge.skippedCount,
+            skippedTrafficCameras = cameraMerge.skippedCount,
+            roadControlsAdded = roadControlMerge.addedCount,
+            roadControlsUpdated = roadControlMerge.updatedCount
+        )
+    }
+
+    private fun planGpsLossZonesMerge(
+        existingZones: List<GpsLossMuteZoneEntity>,
+        incomingDtos: List<BackupGpsLossMuteZoneDto>
+    ): Pair<List<GpsLossMuteZoneEntity>, Int> {
+        val seenIds = existingZones.mapTo(HashSet(existingZones.size)) { it.id }
+        val combined = ArrayList<GpsLossMuteZoneEntity>(existingZones)
+        val added = ArrayList<GpsLossMuteZoneEntity>()
+        var skipped = 0
+
+        for (dto in incomingDtos) {
+            if (dto.id.isBlank() || !AlertDatabaseRepository.isValidCoordinate(dto.entryLat, dto.entryLng)) {
+                skipped++
+                continue
+            }
+            if (dto.id in seenIds) {
+                skipped++
+                continue
+            }
+            val entity = dto.toEntity()
+            val incomingPt = LatLngPoint(entity.entryLat, entity.entryLng)
+            val isSpatialDuplicate = combined.any { existing ->
+                val dist = AheadFilter.haversineMeters(
+                    LatLngPoint(existing.entryLat, existing.entryLng),
+                    incomingPt
+                )
+                val minRadius = minOf(existing.radiusMeters, entity.radiusMeters)
+                dist <= GPS_LOSS_ZONE_DEDUPE_DISTANCE_METERS ||
+                    (dist <= minRadius * 0.4 && abs(existing.radiusMeters - entity.radiusMeters) <= 50.0)
+            }
+            if (isSpatialDuplicate) {
+                skipped++
+                continue
+            }
+            seenIds.add(entity.id)
+            combined.add(entity)
+            added.add(entity)
+        }
+        return added to skipped
+    }
+
+    private data class RoadControlMergeResult(
+        val controlsToUpsert: List<LearnedRoadControlEntity>,
+        val addedCount: Int,
+        val updatedCount: Int,
+        val skippedCount: Int
+    )
+
+    /**
+     * Merges `learned_road_controls` with 25 m spatial matching and strict 3-tier conflict precedence:
+     * - Tier 1: Explicit user edits (`userDeleted` or `userLocked`) always beat passive rows.
+     * - Tier 2: Explicit vs. explicit -> newer `lastSeenAtMs` wins; on timestamp tie, `userDeleted`
+     *   beats `userLocked`; if flags and timestamps match, keep the local record for idempotency.
+     * - Tier 3: Passive vs. passive -> merge non-destructively (`CONFIRMED` > `CANDIDATE`, max counts,
+     *   union of trip IDs, newer `lastSeenAtMs`).
+     */
+    private fun planLearnedRoadControlsMerge(
+        existingControls: List<LearnedRoadControlEntity>,
+        incomingDtos: List<BackupLearnedRoadControlDto>
+    ): RoadControlMergeResult {
+        val existingIds = existingControls.mapTo(HashSet(existingControls.size)) { it.id }
+        val working = ArrayList<LearnedRoadControlEntity>(existingControls)
+        val upsertsById = LinkedHashMap<String, LearnedRoadControlEntity>()
+        var skipped = 0
+
+        for (dto in incomingDtos) {
+            if (dto.id.isBlank() ||
+                !AlertDatabaseRepository.isValidCoordinate(dto.latitude, dto.longitude) ||
+                dto.normalizedControlTypeOrNull() == null
+            ) {
+                skipped++
+                continue
+            }
+            val incoming = dto.toEntity()
+            val matchIndex = findMatchingRoadControlIndex(working, incoming)
+            if (matchIndex < 0) {
+                working.add(incoming)
+                upsertsById[incoming.id] = incoming
+                continue
+            }
+
+            val current = working[matchIndex]
+            val resolved = resolveRoadControlConflict(current = current, incoming = incoming)
+            if (resolved == null || resolved == current) {
+                skipped++
+            } else {
+                working[matchIndex] = resolved
+                upsertsById[resolved.id] = resolved
+            }
+        }
+
+        val toUpsert = upsertsById.values.toList()
+        val addedCount = toUpsert.count { it.id !in existingIds }
+        val updatedCount = toUpsert.size - addedCount
+        return RoadControlMergeResult(
+            controlsToUpsert = toUpsert,
+            addedCount = addedCount,
+            updatedCount = updatedCount,
+            skippedCount = skipped
+        )
+    }
+
+    private fun findMatchingRoadControlIndex(
+        working: List<LearnedRoadControlEntity>,
+        incoming: LearnedRoadControlEntity
+    ): Int {
+        val byId = working.indexOfFirst { it.id == incoming.id }
+        if (byId >= 0) return byId
+
+        val incomingPt = LatLngPoint(incoming.latitude, incoming.longitude)
+        var bestIdx = -1
+        var bestDist = Double.MAX_VALUE
+        for (i in working.indices) {
+            val candidate = working[i]
+            val dist = AheadFilter.haversineMeters(
+                LatLngPoint(candidate.latitude, candidate.longitude),
+                incomingPt
+            )
+            if (dist <= ROAD_CONTROL_DEDUPE_DISTANCE_METERS && dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun resolveRoadControlConflict(
+        current: LearnedRoadControlEntity,
+        incoming: LearnedRoadControlEntity
+    ): LearnedRoadControlEntity? {
+        val currentExplicit = current.userDeleted || current.userLocked
+        val incomingExplicit = incoming.userDeleted || incoming.userLocked
+
+        // Tier 1: Explicit user intent (userDeleted or userLocked) beats passive learning
+        if (currentExplicit && !incomingExplicit) {
+            return null
+        }
+        if (!currentExplicit && incomingExplicit) {
+            return incoming.copy(
+                id = current.id,
+                roadName = incoming.roadName?.takeIf { it.isNotBlank() } ?: current.roadName,
+                headingDeg = incoming.headingDeg ?: current.headingDeg,
+                stopCount = maxOf(current.stopCount, incoming.stopCount),
+                passThroughCount = maxOf(current.passThroughCount, incoming.passThroughCount),
+                distinctTripIdsCsv = unionTripIdsCsv(current, incoming),
+                createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs)
+            )
+        }
+
+        // Tier 2: Explicit user edit vs. explicit user edit
+        if (currentExplicit && incomingExplicit) {
+            return when {
+                incoming.lastSeenAtMs > current.lastSeenAtMs -> incoming.copy(
+                    id = current.id,
+                    roadName = incoming.roadName?.takeIf { it.isNotBlank() } ?: current.roadName,
+                    headingDeg = incoming.headingDeg ?: current.headingDeg,
+                    createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs)
+                )
+                current.lastSeenAtMs > incoming.lastSeenAtMs -> null
+                // Timestamp tie: userDeleted = true beats userLocked = true
+                incoming.userDeleted && !current.userDeleted -> incoming.copy(
+                    id = current.id,
+                    status = LearnedRoadControlEntity.STATUS_DISMISSED,
+                    userDeleted = true,
+                    roadName = incoming.roadName?.takeIf { it.isNotBlank() } ?: current.roadName,
+                    headingDeg = incoming.headingDeg ?: current.headingDeg,
+                    createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs)
+                )
+                // Same flags & timestamps (or local already tombstoned): keep local for strict idempotency
+                else -> null
+            }
+        }
+
+        // Tier 3: Passive vs. passive non-destructive merge
+        val currentRank = passiveStatusRank(current.status)
+        val incomingRank = passiveStatusRank(incoming.status)
+        val mergedStatus = if (incomingRank > currentRank) incoming.status else current.status
+        val mergedType = if (incomingRank > currentRank) incoming.controlType else current.controlType
+        val mergedAvgStopDurationMs = when {
+            incoming.lastSeenAtMs > current.lastSeenAtMs && incoming.avgStopDurationMs > 0L ->
+                incoming.avgStopDurationMs
+            current.avgStopDurationMs > 0L -> current.avgStopDurationMs
+            else -> incoming.avgStopDurationMs
+        }
+        return current.copy(
+            controlType = mergedType,
+            headingDeg = current.headingDeg ?: incoming.headingDeg,
+            roadName = current.roadName?.takeIf { it.isNotBlank() } ?: incoming.roadName?.takeIf { it.isNotBlank() },
+            stopCount = maxOf(current.stopCount, incoming.stopCount),
+            passThroughCount = maxOf(current.passThroughCount, incoming.passThroughCount),
+            avgStopDurationMs = mergedAvgStopDurationMs,
+            distinctTripIdsCsv = unionTripIdsCsv(current, incoming),
+            status = mergedStatus,
+            createdAtMs = minPositiveTimestamp(current.createdAtMs, incoming.createdAtMs),
+            lastSeenAtMs = maxOf(current.lastSeenAtMs, incoming.lastSeenAtMs)
+        )
+    }
+
+    private fun passiveStatusRank(status: String): Int = when (status.trim().uppercase(Locale.US)) {
+        LearnedRoadControlEntity.STATUS_CONFIRMED -> 2
+        LearnedRoadControlEntity.STATUS_CANDIDATE -> 1
+        else -> 0
+    }
+
+    private fun unionTripIdsCsv(
+        first: LearnedRoadControlEntity,
+        second: LearnedRoadControlEntity
+    ): String {
+        val merged = LinkedHashSet<String>()
+        merged.addAll(first.distinctTripIds())
+        merged.addAll(second.distinctTripIds())
+        return if (merged.isEmpty()) "" else LearnedRoadControlEntity.encodeTripIds(merged)
+    }
+
+    private fun minPositiveTimestamp(a: Long, b: Long): Long = when {
+        a > 0L && b > 0L -> minOf(a, b)
+        a > 0L -> a
+        b > 0L -> b
+        else -> 0L
+    }
+
+    private data class CanonicalCameraKey(
+        val id: String,
+        val canonicalType: String,
+        val lat: Double,
+        val lng: Double
+    )
+
+    private data class TrafficCameraMergeResult(
+        val newTrafficCameras: List<TrafficCameraEntity>,
+        val newImportedTrafficCameras: List<ImportedTrafficCameraEntity>,
+        val skippedCount: Int
+    )
+
+    private fun planTrafficCamerasMerge(
+        existingTrafficCameras: List<TrafficCameraEntity>,
+        existingImportedTrafficCameras: List<ImportedTrafficCameraEntity>,
+        incomingDtos: List<BackupTrafficCameraDto>
+    ): TrafficCameraMergeResult {
+        val totalExisting = existingTrafficCameras.size + existingImportedTrafficCameras.size
+        val seenIds = HashSet<String>(totalExisting)
+        val combined = ArrayList<CanonicalCameraKey>(totalExisting)
+
+        existingTrafficCameras.forEach { cam ->
+            seenIds.add(cam.id)
+            combined.add(
+                CanonicalCameraKey(
+                    id = cam.id,
+                    canonicalType = BackupTrafficCameraDto.normalizeCanonicalCameraType(cam.cameraType),
+                    lat = cam.lat,
+                    lng = cam.lng
+                )
+            )
+        }
+        existingImportedTrafficCameras.forEach { cam ->
+            seenIds.add(cam.id)
+            combined.add(
+                CanonicalCameraKey(
+                    id = cam.id,
+                    canonicalType = BackupTrafficCameraDto.normalizeCanonicalCameraType(cam.cameraType),
+                    lat = cam.latitude,
+                    lng = cam.longitude
+                )
+            )
+        }
+
+        val newTrafficCameras = ArrayList<TrafficCameraEntity>()
+        val newImportedCameras = ArrayList<ImportedTrafficCameraEntity>()
+        var skipped = 0
+
+        for (dto in incomingDtos) {
+            if (dto.id.isBlank() || !AlertDatabaseRepository.isValidCoordinate(dto.lat, dto.lng)) {
+                skipped++
+                continue
+            }
+            if (dto.id in seenIds) {
+                skipped++
+                continue
+            }
+            val canonicalType = dto.canonicalCameraType()
+            val incomingPt = LatLngPoint(dto.lat, dto.lng)
+            val isNearDuplicate = combined.any { existing ->
+                existing.canonicalType == canonicalType &&
+                    AheadFilter.haversineMeters(
+                        LatLngPoint(existing.lat, existing.lng),
+                        incomingPt
+                    ) <= CAMERA_DEDUPE_DISTANCE_METERS
+            }
+            if (isNearDuplicate) {
+                skipped++
+                continue
+            }
+            seenIds.add(dto.id)
+            combined.add(CanonicalCameraKey(dto.id, canonicalType, dto.lat, dto.lng))
+            if (dto.resolvedTableOrigin() == BackupTrafficCameraDto.ORIGIN_IMPORTED_TRAFFIC_CAMERAS) {
+                newImportedCameras.add(dto.toImportedCameraEntity())
+            } else {
+                newTrafficCameras.add(dto.toTrafficCameraEntity())
+            }
+        }
+
+        return TrafficCameraMergeResult(
+            newTrafficCameras = newTrafficCameras,
+            newImportedTrafficCameras = newImportedCameras,
+            skippedCount = skipped
         )
     }
 }

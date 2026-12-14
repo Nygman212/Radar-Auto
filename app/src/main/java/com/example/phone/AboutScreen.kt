@@ -1,5 +1,11 @@
 package com.example.phone
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -16,25 +22,32 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Garage
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -56,6 +70,10 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
+
+internal const val SUPPORT_EMAIL: String = "radarhud@gmail.com"
+internal const val PAYPAL_DONATE_URL: String =
+    "https://www.paypal.com/donate/?business=radarhud%40gmail.com&currency_code=USD"
 
 /**
  * Deterministic 7-tap version row state machine (Phase 6, Step 2):
@@ -158,7 +176,7 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         bullets = listOf(
             "Live Telemetry & Risk Mute" to "Monitor live radar bands, directional arrows, MHz-normalized frequencies (including K 23.936 GHz), V1 K-Verifier junk filtering, and compact SESSION badges (Ka, K, L, X, M, W). Tap the Enforcement Risk circle for 2-way hardware/app mute & unmute, or watch explicit MUTED status badges.",
             "Map Views & 0.5-Mile Road Controls" to "Switch between Street, Satellite, and Hybrid map views in Settings or on the Phone Map (capability-gated by active provider), and optionally enable 0.5-mile Traffic Light & Stop Sign pins with passive 3-pass stop learning.",
-            "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, inline Waze banner reasons (e.g., 0.9 mi • Turn Closed), live-GPS off-route recalculation, and CarHardware wheel-speed fallback when GPS drops.",
+            "Android Auto NEXT/THEN & Safe Rerouting" to "Follow the always-on Primary Turn Card with theme-aware NEXT/THEN cascading pills, inline Waze banner reasons (e.g., 0.9 mi • Turn Closed), live-GPS off-route recalculation, non-blocking Free OSRM notices when zero-key routing lacks toll/highway avoidance or live traffic, and CarHardware wheel-speed fallback when GPS drops.",
             "Startup Chips, Entrance Pins & Saved Trips" to "Use Smart Home/Work Startup Destination Chips for one-tap routing, customize Favorite Entrance Pins, and review the 30-trip FIFO Saved Trips history (with up to 5 pinned trips) for CSV/JSON export."
         )
     ),
@@ -199,8 +217,8 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_heatmap",
         bullets = listOf(
             "Band & Timeframe Filtering" to "Filter historical radar and road alert clusters across Ka, K, X, MRCD, and Laser bands over 7-day, 30-day, 90-day, or All-Time windows.",
-            "Lockouts & Auto-Mute Suggestions" to "Inspect cluster frequency signatures, review stationary K/X auto-mute suggestions, and manage directional (±45° for R8/R9) or omnidirectional (R4) mute zones while Ka and Laser stay protected.",
-            "Heatmap JSON Backup & Voice Control" to "Export or import encounter history and lockouts via JSON, and use hands-free voice commands (\"mute\", \"unmute\", or \"lockout\" for K/X/MRCD with Ka/Laser safety refusal)."
+            "Lockouts & Auto-Mute Suggestions" to "Inspect cluster frequency signatures, review stationary K/X auto-mute suggestions, and manage directional (default ±45°, configurable 20°–60° for R8/R9) or omnidirectional (R4) mute zones while Ka, Laser, and POP stay protected.",
+            "Heatmap JSON Backup & Voice Control" to "Export or import Curated (or optional Full) Room JSON backups—including encounter history, mute zones, GPS-loss mute zones, curated road controls, and traffic cameras—plus hands-free voice commands (\"mute\", \"unmute\", or \"lockout\" for K/X/MRCD with Ka/Laser safety refusal)."
         )
     ),
     HelpGuideTopic(
@@ -226,8 +244,8 @@ internal val HELP_GUIDE_TOPICS: List<HelpGuideTopic> = listOf(
         testTag = "about_help_card_settings",
         bullets = listOf(
             "Driver Mode (Enthusiast vs. Standard)" to "Switch between Enthusiast mode for full telemetry and granular radar controls or Standard mode for a calmer everyday display with separate saved profile snapshots.",
-            "Direct OpenStreetMap Camera Cache & Road Controls" to "Toggle Speed & Red-Light Camera alerts and 0.5-mi road controls in Settings → Map, Cameras & Navigation. Manage regional OSM camera downloads (25 / 50 / 100 mi radius, Weekly Wi-Fi sync, manual Sync Now, and optional Overpass URL / Keystore-encrypted API key) in Diagnostics → OSM Traffic Camera Cache.",
-            "X-Band Threshold & Waze Alert Filters" to "Tune the per-profile X-Band Alert Threshold slider (2–8 bars, default 4; never affects Ka, Laser, or MRCD) and customize Waze Alert Filters across 7 categories in both Standard and Enthusiast modes (Stopped Car on Shoulder defaults to OFF).",
+            "Direct OpenStreetMap Camera Cache & Road Controls" to "Toggle Speed & Red-Light Camera alerts and 0.5-mi road controls in Settings → Map, Cameras & Navigation. Offline regional OpenStreetMap camera caches refresh automatically in the background (with Weekly Wi-Fi updates) and merge seamlessly with live WzSabre cameras when installed.",
+            "Lockout Sizing, IO Ka Tail & Filters" to "In Enthusiast mode, tune Default Lockout Radius (100–300 m), Default Heading Cone (20°–60°), and IO Ka Ghost Tail Duration (0–10 s, shared across Phone & Android Auto). Adjust the X-Band Alert Threshold slider (2–8 bars) and customize Waze Alert Filters across 7 categories (Stopped Car on Shoulder defaults to OFF).",
             "HUD Scaling, Quiet Ride & BSM Filters" to "Adjust Android Auto Top HUD Text Size (1.0x / 1.15x / 1.30x), grouped Speed-Limit Audio Suppression and Low-Speed Quiet Ride rules, manufacturer-aware K-band BSM suppression & V1 K-Verifier junk filtering, and >5 mph passenger confirmation locks."
         )
     )
@@ -277,6 +295,12 @@ fun AboutScreen(
 
         item(key = "about_header_card", contentType = "about_header") {
             AboutHeaderCard(onVersionTap = handleVersionRowTap)
+        }
+
+        if (!BuildConfig.IS_PLAY_STORE) {
+            item(key = "about_support_project_card", contentType = "support_project") {
+                AboutSupportProjectCard()
+            }
         }
 
         item(key = "about_help_header_left", contentType = "section_header") {
@@ -640,5 +664,203 @@ internal fun HelpGuideTopicCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun AboutSupportProjectCard(
+    modifier: Modifier = Modifier
+) {
+    val colors = RadarTheme.colors
+    val context = LocalContext.current
+    val clipboardLabel = stringResource(R.string.about_support_clipboard_label)
+    val emailCopiedToast = stringResource(R.string.about_support_email_copied_toast, SUPPORT_EMAIL)
+    val zelleCopiedToast = stringResource(R.string.about_support_zelle_copied_toast, SUPPORT_EMAIL)
+    val noBrowserToast = stringResource(R.string.about_support_paypal_no_browser_toast)
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("about_support_project_card"),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(colors.cardBorderWidth, colors.outline),
+        shape = RoundedCornerShape(colors.cardCornerRadius)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.LocalCafe,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.about_support_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.headerText
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.about_support_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary
+            )
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.cardElevated,
+                border = BorderStroke(1.dp, colors.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClick = {
+                            copySupportEmailToClipboard(
+                                context = context,
+                                clipLabel = clipboardLabel,
+                                toastMessage = emailCopiedToast
+                            )
+                        }
+                    )
+                    .testTag("about_support_email_chip")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = SUPPORT_EMAIL,
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.accent,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp)
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.ContentCopy,
+                        contentDescription = stringResource(R.string.about_support_email_cd, SUPPORT_EMAIL),
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            FlowWrapRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("about_support_actions_row"),
+                horizontalSpacing = 10.dp,
+                verticalSpacing = 8.dp
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        openPayPalDonatePage(
+                            context = context,
+                            fallbackToastMessage = noBrowserToast
+                        )
+                    },
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.accentContainer,
+                        contentColor = colors.onAccentContainer
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("about_support_paypal_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.about_support_paypal_button),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        copySupportEmailToClipboard(
+                            context = context,
+                            clipLabel = clipboardLabel,
+                            toastMessage = zelleCopiedToast
+                        )
+                    },
+                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("about_support_zelle_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ContentCopy,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.about_support_zelle_button),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.accent,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun copySupportEmailToClipboard(
+    context: Context,
+    clipLabel: String,
+    toastMessage: String
+) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    clipboard?.setPrimaryClip(ClipData.newPlainText(clipLabel, SUPPORT_EMAIL))
+    Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+}
+
+private fun openPayPalDonatePage(
+    context: Context,
+    fallbackToastMessage: String
+) {
+    val launched = runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PAYPAL_DONATE_URL)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }.isSuccess
+    if (!launched) {
+        Toast.makeText(context, fallbackToastMessage, Toast.LENGTH_SHORT).show()
     }
 }

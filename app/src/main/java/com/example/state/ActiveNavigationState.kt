@@ -18,6 +18,48 @@ data class DestinationTravelEstimateSnapshot(
 )
 
 /**
+ * Immutable warning/capability notice describing whether the active or previewed route
+ * was served by zero-key OSRM fallback rather than TomTom Extended Routing.
+ *
+ * Warning-only metadata: OSRM requests remain unmodified; unmet Toll/Highway avoidance
+ * preferences and absence of live traffic are exposed with a monotonic [routeEventId]
+ * so Android Auto can fire a one-shot toast/pill once per affected route.
+ */
+data class RoutingFallbackNotice(
+    val isZeroKeyOsrmFallback: Boolean = false,
+    val avoidTollsUnmet: Boolean = false,
+    val avoidHighwaysUnmet: Boolean = false,
+    val hasLiveTraffic: Boolean = true,
+    val fallbackReason: String? = null,
+    val routeEventId: Long = 0L
+) {
+    val hasUnmetAvoidance: Boolean
+        get() = avoidTollsUnmet || avoidHighwaysUnmet
+
+    companion object {
+        const val REASON_NO_TOMTOM_KEY: String = "NO_TOMTOM_KEY"
+        const val REASON_TOMTOM_QUOTA_OR_AUTH: String = "TOMTOM_QUOTA_OR_AUTH"
+        const val REASON_TOMTOM_UNAVAILABLE: String = "TOMTOM_UNAVAILABLE"
+
+        val INACTIVE: RoutingFallbackNotice = RoutingFallbackNotice()
+
+        fun activeOsrmFallback(
+            avoidTolls: Boolean,
+            avoidHighways: Boolean,
+            fallbackReason: String?,
+            routeEventId: Long
+        ): RoutingFallbackNotice = RoutingFallbackNotice(
+            isZeroKeyOsrmFallback = true,
+            avoidTollsUnmet = avoidTolls,
+            avoidHighwaysUnmet = avoidHighways,
+            hasLiveTraffic = false,
+            fallbackReason = fallbackReason ?: REASON_TOMTOM_UNAVAILABLE,
+            routeEventId = routeEventId
+        )
+    }
+}
+
+/**
  * Fixed route leg length in meters for this maneuver step, used to display deterministic,
  * jitter-free `NEXT` and `THEN` secondary pill distances.
  */

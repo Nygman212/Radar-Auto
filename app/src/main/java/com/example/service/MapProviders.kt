@@ -11,6 +11,7 @@ import com.example.state.LatLngPoint
 import com.example.state.OpenRoutePlan
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
+import com.example.state.RoutingFallbackNotice
 import com.example.state.TrafficIncident
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -178,7 +179,9 @@ object CompositeMapRoutingProvider : MapRoutingProvider {
         timeoutMs: Long
     ): TomTomRoutingClient.RouteFetchOutcome {
         if (!MapsConfig.canAttemptTomTomNetwork(TomTomEndpointFamily.ROUTING)) {
-            return OsrmRoutingProvider.fetchRoutesSuspend(
+            val preFlightReason = TomTomRoutingClient.resolvePreFlightFallbackReason()
+                ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+            val osrmOutcome = OsrmRoutingProvider.fetchRoutesSuspend(
                 origin = origin,
                 destination = destination,
                 waypoint = waypoint,
@@ -187,6 +190,10 @@ object CompositeMapRoutingProvider : MapRoutingProvider {
                 vehicleHeadingDeg = vehicleHeadingDeg,
                 maxAlternatives = maxAlternatives,
                 timeoutMs = timeoutMs
+            )
+            return osrmOutcome.copy(
+                usedOsrmFallback = osrmOutcome.routes.isNotEmpty(),
+                fallbackReason = preFlightReason
             )
         }
         val tomTomOutcome = TomTomRoutingProvider.fetchRoutesSuspend(
@@ -200,11 +207,30 @@ object CompositeMapRoutingProvider : MapRoutingProvider {
             timeoutMs = timeoutMs
         )
         if (tomTomOutcome.routes.isNotEmpty()) {
-            return tomTomOutcome
+            val servedByOsrm = tomTomOutcome.usedOsrmFallback ||
+                tomTomOutcome.routes.first().routingProvider.equals(
+                    TomTomRoutingClient.OSRM_FALLBACK_PROVIDER_LABEL,
+                    ignoreCase = true
+                )
+            return if (servedByOsrm) {
+                tomTomOutcome.copy(
+                    usedOsrmFallback = true,
+                    fallbackReason = tomTomOutcome.fallbackReason
+                        ?: TomTomRoutingClient.resolvePreFlightFallbackReason()
+                        ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+                )
+            } else {
+                tomTomOutcome.copy(
+                    usedOsrmFallback = false,
+                    fallbackReason = null
+                )
+            }
         }
-        // If TomTom triggered 401/403 inside fetchRoutesSuspend, it already executed OSRM fallback.
-        // For non-401/403 failures (e.g., 429/5xx/empty), fall back once to zero-key OSRM.
+        // If TomTom triggered 401/403/429 inside fetchRoutesSuspend, it already executed OSRM fallback.
+        // For non-auth/quota failures (e.g., 5xx/timeout/empty), fall back once to zero-key OSRM.
         if (!MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROUTING)) {
+            val fallbackReason = tomTomOutcome.fallbackReason
+                ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
             val osrmOutcome = OsrmRoutingProvider.fetchRoutesSuspend(
                 origin = origin,
                 destination = destination,
@@ -216,7 +242,10 @@ object CompositeMapRoutingProvider : MapRoutingProvider {
                 timeoutMs = timeoutMs
             )
             if (osrmOutcome.routes.isNotEmpty()) {
-                return osrmOutcome
+                return osrmOutcome.copy(
+                    usedOsrmFallback = true,
+                    fallbackReason = fallbackReason
+                )
             }
         }
         return tomTomOutcome

@@ -3,6 +3,7 @@ package com.example.phone
 import android.content.Context
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
+import android.graphics.drawable.Drawable
 import android.location.Location
 import android.view.View
 import android.view.ViewGroup
@@ -81,8 +82,12 @@ import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.ReactiveAvatarEffectsState
 import com.example.state.RoadAlert
+import com.example.state.RoadControlSource
+import com.example.state.RoadControlType
 import com.example.state.RouteDestination
+import com.example.state.SabreAlertType
 import com.example.state.TelemetryRenderDataHub
+import com.example.state.UpcomingRoadControl
 import com.example.state.VehicleAvatarModel
 import kotlinx.coroutines.delay
 import com.example.ui.theme.CockpitObsidian
@@ -117,6 +122,17 @@ internal fun shouldPausePhoneMap(
     carSessionActive: Boolean,
     isMapScreenActive: Boolean
 ): Boolean = carSessionActive && !isMapScreenActive
+
+/**
+ * Unified active gate for phone OSMDroid MapViews (Navigate & Heatmap).
+ * Returns true ONLY when the phone lifecycle is at least RESUMED, the map canvas/tab is active,
+ * AND Android Auto is NOT actively projecting (`!RadarAppState.carSessionActive`).
+ */
+internal fun shouldKeepPhoneMapActive(
+    isLifecycleResumed: Boolean,
+    isMapTabActive: Boolean,
+    carSessionActive: Boolean
+): Boolean = isLifecycleResumed && isMapTabActive && !carSessionActive
 
 /**
  * View-local phone NavigateMapCanvas filter that keeps the idle/arrived map clean and strips
@@ -207,6 +223,215 @@ internal object PhoneNavigateMapAlertFilter {
     }
 }
 
+internal const val MAX_ROAD_CONTROL_MARKER_POOL_SIZE = 32
+internal const val MAX_ROAD_CONTROL_DRAWABLE_CACHE_SIZE = 32
+internal const val MAX_SABRE_MARKER_POOL_SIZE = 64
+internal const val MAX_SABRE_DRAWABLE_CACHE_SIZE = 64
+
+internal data class RoadControlDrawableCacheKey(
+    val controlType: RoadControlType,
+    val useDarkMap: Boolean,
+    val isUserLocked: Boolean,
+    val isLearned: Boolean,
+    val sizePx: Int
+)
+
+internal data class SabreDrawableCacheKey(
+    val alertType: SabreAlertType,
+    val subtypeBucket: String,
+    val useDarkMap: Boolean,
+    val dismissed: Boolean,
+    val sizePx: Int
+)
+
+internal class PooledRoadControlLayerState {
+    val pool = ArrayList<Marker>(MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
+    val drawableCache = LinkedHashMap<RoadControlDrawableCacheKey, Drawable>(
+        MAX_ROAD_CONTROL_DRAWABLE_CACHE_SIZE,
+        0.75f,
+        true
+    )
+    val visibleControlsScratch = ArrayList<UpcomingRoadControl>(MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
+    val visibleAlphasScratch = FloatArray(MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
+    var activeCount: Int = 0
+    var lastSignature: Int? = null
+
+    fun acquireMarker(index: Int, mapView: MapView): Marker {
+        if (index < pool.size) return pool[index]
+        val created = Marker(mapView).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            isFlat = false
+            rotation = ProximityRingStyle.ICON_ROTATE_DEG
+        }
+        pool.add(created)
+        return created
+    }
+
+    fun getOrCreateDrawable(
+        key: RoadControlDrawableCacheKey,
+        factory: () -> Drawable
+    ): Drawable {
+        drawableCache[key]?.let { return it }
+        val created = factory()
+        drawableCache[key] = created
+        while (drawableCache.size > MAX_ROAD_CONTROL_DRAWABLE_CACHE_SIZE) {
+            val eldest = drawableCache.keys.firstOrNull() ?: break
+            drawableCache.remove(eldest)
+        }
+        return created
+    }
+
+    fun lastAttachedIndex(overlays: List<Overlay>): Int {
+        var latest = -1
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) break
+            val idx = overlays.indexOf(pool[i])
+            if (idx > latest) {
+                latest = idx
+            }
+        }
+        return latest
+    }
+
+    fun areAllActiveAttached(overlays: List<Overlay>): Boolean {
+        for (i in 0 until activeCount) {
+            if (i >= pool.size || !overlays.contains(pool[i])) return false
+        }
+        return true
+    }
+
+    fun dispose(mapView: MapView) {
+        val overlays = mapView.overlays
+        for (i in 0 until pool.size) {
+            val marker = pool[i]
+            runCatching { marker.closeInfoWindow() }
+            marker.setOnMarkerClickListener(null)
+            marker.setInfoWindow(null)
+            marker.icon = null
+            marker.relatedObject = null
+            overlays.remove(marker)
+        }
+        pool.clear()
+        drawableCache.clear()
+        visibleControlsScratch.clear()
+        activeCount = 0
+        lastSignature = null
+    }
+}
+
+internal class PooledSabreLayerState {
+    val pool = ArrayList<Marker>(MAX_SABRE_MARKER_POOL_SIZE)
+    val drawableCache = LinkedHashMap<SabreDrawableCacheKey, Drawable>(
+        MAX_SABRE_DRAWABLE_CACHE_SIZE,
+        0.75f,
+        true
+    )
+    val visibleAlertsScratch = ArrayList<RoadAlert>(MAX_SABRE_MARKER_POOL_SIZE)
+    val visibleAlphasScratch = FloatArray(MAX_SABRE_MARKER_POOL_SIZE)
+    val visibleDismissedScratch = BooleanArray(MAX_SABRE_MARKER_POOL_SIZE)
+    var activeCount: Int = 0
+    var lastSignature: Int? = null
+
+    fun acquireMarker(index: Int, mapView: MapView): Marker {
+        if (index < pool.size) return pool[index]
+        val created = Marker(mapView).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            isFlat = false
+            rotation = ProximityRingStyle.ICON_ROTATE_DEG
+        }
+        pool.add(created)
+        return created
+    }
+
+    fun getOrCreateDrawable(
+        key: SabreDrawableCacheKey,
+        factory: () -> Drawable
+    ): Drawable {
+        drawableCache[key]?.let { return it }
+        val created = factory()
+        drawableCache[key] = created
+        while (drawableCache.size > MAX_SABRE_DRAWABLE_CACHE_SIZE) {
+            val eldest = drawableCache.keys.firstOrNull() ?: break
+            drawableCache.remove(eldest)
+        }
+        return created
+    }
+
+    fun firstAttachedIndex(overlays: List<Overlay>): Int {
+        var earliest = -1
+        for (i in 0 until activeCount) {
+            if (i >= pool.size) break
+            val idx = overlays.indexOf(pool[i])
+            if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+                earliest = idx
+            }
+        }
+        return earliest
+    }
+
+    fun areAllActiveAttached(overlays: List<Overlay>): Boolean {
+        for (i in 0 until activeCount) {
+            if (i >= pool.size || !overlays.contains(pool[i])) return false
+        }
+        return true
+    }
+
+    fun dispose(mapView: MapView) {
+        val overlays = mapView.overlays
+        for (i in 0 until pool.size) {
+            val marker = pool[i]
+            runCatching { marker.closeInfoWindow() }
+            marker.setOnMarkerClickListener(null)
+            marker.setInfoWindow(null)
+            marker.icon = null
+            marker.relatedObject = null
+            overlays.remove(marker)
+        }
+        pool.clear()
+        drawableCache.clear()
+        visibleAlertsScratch.clear()
+        activeCount = 0
+        lastSignature = null
+    }
+}
+
+private fun findRoadControlInsertCeiling(
+    overlays: List<Overlay>,
+    sabreLayerState: PooledSabreLayerState,
+    routeOverlays: List<Overlay>,
+    carMarker: Marker?
+): Int {
+    var ceiling = overlays.size
+    val sabreIdx = sabreLayerState.firstAttachedIndex(overlays)
+    if (sabreIdx in 0 until ceiling) ceiling = sabreIdx
+    for (i in 0 until routeOverlays.size) {
+        val idx = overlays.indexOf(routeOverlays[i])
+        if (idx in 0 until ceiling) ceiling = idx
+    }
+    if (carMarker != null) {
+        val carIdx = overlays.indexOf(carMarker)
+        if (carIdx in 0 until ceiling) ceiling = carIdx
+    }
+    return ceiling
+}
+
+private fun findSabreInsertCeiling(
+    overlays: List<Overlay>,
+    routeOverlays: List<Overlay>,
+    carMarker: Marker?
+): Int {
+    var ceiling = overlays.size
+    for (i in 0 until routeOverlays.size) {
+        val idx = overlays.indexOf(routeOverlays[i])
+        if (idx in 0 until ceiling) ceiling = idx
+    }
+    if (carMarker != null) {
+        val carIdx = overlays.indexOf(carMarker)
+        if (carIdx in 0 until ceiling) ceiling = carIdx
+    }
+    return ceiling
+}
+
 /**
  * Clean, full-bleed phone route overview map canvas.
  *
@@ -250,12 +475,19 @@ internal fun RouteOverviewMapCanvas(
     }
     val latestOnSelectAlternative by rememberUpdatedState(onSelectAlternativeRoute)
 
+    val appCarSessionActive by RadarAppState.carSessionActive.collectAsStateWithLifecycle()
+    val isAndroidAutoProjecting = carSessionActive || appCarSessionActive
+
     var isLifecycleResumed by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
     }
-    val isMapScreenActive = isLifecycleResumed && isMapTabActive
-    val isMapPaused = !isLifecycleResumed || shouldPausePhoneMap(carSessionActive, isMapScreenActive)
-    val latestIsMapPaused by rememberUpdatedState(isMapPaused)
+    val shouldKeepMapActive = shouldKeepPhoneMapActive(
+        isLifecycleResumed = isLifecycleResumed,
+        isMapTabActive = isMapTabActive,
+        carSessionActive = isAndroidAutoProjecting
+    )
+    val latestShouldKeepMapActive by rememberUpdatedState(shouldKeepMapActive)
+    val latestCurrentLocation by rememberUpdatedState(currentLocation)
 
     val mapView = remember {
         val initialStack = MapThemeResolver.resolveTileStack(
@@ -275,7 +507,7 @@ internal fun RouteOverviewMapCanvas(
             clipChildren = true
             clipToPadding = true
             clipToOutline = true
-            setUseDataConnection(!latestIsMapPaused)
+            setUseDataConnection(latestShouldKeepMapActive)
             isHorizontalMapRepetitionEnabled = true
             isVerticalMapRepetitionEnabled = false
             setMultiTouchControls(true)
@@ -287,18 +519,18 @@ internal fun RouteOverviewMapCanvas(
             val initGeo = currentLocation?.let { GeoPoint(it.latitude, it.longitude) }
                 ?: GeoPoint(34.0522, -118.2437)
             controller.setCenter(initGeo)
-            if (latestIsMapPaused) {
-                onPause()
+            if (latestShouldKeepMapActive) {
+                runCatching { onResume() }
             } else {
-                onResume()
+                runCatching { onPause() }
             }
         }
     }
 
     var labelsTileOverlay by remember { mutableStateOf<Overlay?>(null) }
     val routeOverlays = remember { mutableListOf<Overlay>() }
-    val sabreMarkerOverlays = remember { mutableListOf<Marker>() }
-    val roadControlMarkerOverlays = remember { mutableListOf<Marker>() }
+    val sabrePoolState = remember { PooledSabreLayerState() }
+    val roadControlPoolState = remember { PooledRoadControlLayerState() }
     var carMarker by remember { mutableStateOf<Marker?>(null) }
     var previousLocation by remember { mutableStateOf<Location?>(null) }
     val headingSession = remember { HeadingSmoother.Session() }
@@ -356,33 +588,54 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    // Lifecycle binding for osmdroid MapView with Android Auto background pause gating
+    // Lifecycle binding for osmdroid MapView with unified active gating
     DisposableEffect(lifecycleOwner, mapView) {
+        isLifecycleResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> isLifecycleResumed = true
                 Lifecycle.Event.ON_PAUSE,
-                Lifecycle.Event.ON_STOP -> isLifecycleResumed = false
+                Lifecycle.Event.ON_STOP,
+                Lifecycle.Event.ON_DESTROY -> isLifecycleResumed = false
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            roadControlPoolState.dispose(mapView)
+            sabrePoolState.dispose(mapView)
             runCatching { mapView.setUseDataConnection(false) }
             runCatching { mapView.onPause() }
             runCatching { mapView.onDetach() }
         }
     }
 
-    // Pause/resume osmdroid MapView cleanly whenever Android Auto is active and phone map is inactive/backgrounded
-    LaunchedEffect(mapView, isMapPaused) {
-        if (isMapPaused) {
+    // Pause/resume osmdroid MapView cleanly via the unified shouldKeepMapActive gate
+    LaunchedEffect(mapView, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) {
+            headingSession.reset()
+            previousLocation = null
             runCatching {
                 mapView.setUseDataConnection(false)
                 mapView.onPause()
             }
         } else {
+            val snapLoc = latestCurrentLocation
+            if (snapLoc != null) {
+                val snapGeo = GeoPoint(snapLoc.latitude, snapLoc.longitude)
+                carMarker?.let { marker ->
+                    marker.position = snapGeo
+                    if (snapLoc.hasBearing()) {
+                        marker.rotation = -HeadingSmoother.normalizeDegrees(snapLoc.bearing)
+                    }
+                }
+                if (!hasActiveRoute && !isUserPanned && initialIdleCentered) {
+                    isProgrammaticCameraMove.set(true)
+                    mapView.controller.setCenter(snapGeo)
+                    mapView.post { isProgrammaticCameraMove.set(false) }
+                }
+            }
             runCatching {
                 mapView.setUseDataConnection(true)
                 mapView.onResume()
@@ -392,8 +645,8 @@ internal fun RouteOverviewMapCanvas(
     }
 
     // Apply dark/light base tile stack and refresh live on TomTom key updates (never clearing disk cache)
-    LaunchedEffect(mapView, useDarkMap, viewTheme, isMapPaused, tomTomKeyRevision) {
-        if (isMapPaused) return@LaunchedEffect
+    LaunchedEffect(mapView, useDarkMap, viewTheme, shouldKeepMapActive, tomTomKeyRevision) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
         val nextTheme = useDarkMap to viewTheme
         val themeChanged = lastAppliedTileTheme != nextTheme
         val keyChanged = lastAppliedKeyRevision != tomTomKeyRevision
@@ -457,8 +710,8 @@ internal fun RouteOverviewMapCanvas(
     }
 
     var alertClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(isRouteInProgress, isMapPaused) {
-        if (!isRouteInProgress || isMapPaused) return@LaunchedEffect
+    LaunchedEffect(isRouteInProgress, shouldKeepMapActive) {
+        if (!isRouteInProgress || !shouldKeepMapActive) return@LaunchedEffect
         alertClockEpochMs = System.currentTimeMillis()
         while (true) {
             delay(PhoneNavigateMapAlertFilter.FRESHNESS_TICK_INTERVAL_MS)
@@ -559,9 +812,9 @@ internal fun RouteOverviewMapCanvas(
         banditModeEnabled,
         banditCarAvatarEnabled,
         banditAlertFlashesEnabled,
-        isMapPaused
+        shouldKeepMapActive
     ) {
-        !isMapPaused && (
+        shouldKeepMapActive && (
             BanditAvatarRenderState.needsAlertFlashTicker(
                 banditModeEnabled = banditModeEnabled,
                 banditCarAvatarEnabled = banditCarAvatarEnabled,
@@ -678,9 +931,9 @@ internal fun RouteOverviewMapCanvas(
         isPitWallWetTrack,
         hasPitWallBogeyOrGhostTail,
         alertFlashesAllowed,
-        isMapPaused
+        shouldKeepMapActive
     ) {
-        !isMapPaused && com.example.overlays.PitWallVehicleAvatarRenderer.needsRainLightTicker(
+        shouldKeepMapActive && com.example.overlays.PitWallVehicleAvatarRenderer.needsRainLightTicker(
             runtimeTheme = runtimeTheme,
             isWetTrack = isPitWallWetTrack,
             hasActiveBogeyOrGhostTail = hasPitWallBogeyOrGhostTail,
@@ -728,8 +981,8 @@ internal fun RouteOverviewMapCanvas(
         }
     }
 
-    val needsThemeAlertFlash = remember(runtimeTheme, hasLiveBogeyOrPoliceAlert, alertFlashesAllowed, isMapPaused) {
-        !isMapPaused && com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
+    val needsThemeAlertFlash = remember(runtimeTheme, hasLiveBogeyOrPoliceAlert, alertFlashesAllowed, shouldKeepMapActive) {
+        shouldKeepMapActive && com.example.theme.ThemeVehicleOverlayCompositor.needsAlertFlashTicker(
             runtimeTheme = runtimeTheme,
             hasLiveBogeyOrPoliceAlert = hasLiveBogeyOrPoliceAlert,
             alertFlashesAllowed = alertFlashesAllowed
@@ -767,9 +1020,9 @@ internal fun RouteOverviewMapCanvas(
         pitWallRainLightState,
         ambientWeather,
         hasLiveBogeyOrPoliceAlert,
-        isMapPaused
+        shouldKeepMapActive
     ) {
-        if (isMapPaused) return@LaunchedEffect
+        if (!shouldKeepMapActive) return@LaunchedEffect
         val loc = currentLocation ?: return@LaunchedEffect
         val geo = GeoPoint(loc.latitude, loc.longitude)
         val avatarPoint = LatLngPoint(loc.latitude, loc.longitude)
@@ -870,31 +1123,42 @@ internal fun RouteOverviewMapCanvas(
     }
 
     // Render opt-in 0.5-mile upcoming traffic light & stop sign pins ONLY while a route is actively in progress
+    // using a bounded reusable Marker pool (<= 32) and keyed Drawable cache with signature gating.
     LaunchedEffect(
         mapView,
         isRouteInProgress,
         settings.showRoadControlsEnabled,
         upcomingRoadControls,
         activeHazardIconScale,
+        useDarkMap,
         currentLocation?.latitude,
         currentLocation?.longitude,
         currentLocation?.bearing,
         routePoints,
-        isMapPaused
+        shouldKeepMapActive
     ) {
-        if (isMapPaused) return@LaunchedEffect
-        val hadExistingRoadControls = roadControlMarkerOverlays.isNotEmpty()
-        if (hadExistingRoadControls) {
-            mapView.overlays.removeAll(roadControlMarkerOverlays)
-            roadControlMarkerOverlays.clear()
-        }
+        if (!shouldKeepMapActive) return@LaunchedEffect
+
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val densityBucket = (density * 100f).roundToInt()
+        val normalizedScale = WzSabreMarkerDrawables.normalizeHazardIconScale(activeHazardIconScale)
+        val sizePx = WzSabreMarkerDrawables.recommendedRoadControlSizePx(
+            hazardIconScale = normalizedScale,
+            density = density
+        )
+        val visibleControls = roadControlPoolState.visibleControlsScratch
+        val visibleAlphas = roadControlPoolState.visibleAlphasScratch
+        visibleControls.clear()
+
         if (isRouteInProgress && settings.showRoadControlsEnabled && upcomingRoadControls.isNotEmpty()) {
             val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
             val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
                 ?: headingSession.currentHeadingDeg?.toDouble()
-            upcomingRoadControls.take(32).forEach { rc ->
+            val limit = minOf(upcomingRoadControls.size, MAX_ROAD_CONTROL_MARKER_POOL_SIZE)
+            for (i in 0 until limit) {
+                val rc = upcomingRoadControls[i]
                 if (PhoneNavigateMapAlertFilter.isUnderCar(rc.latitude, rc.longitude, carPoint)) {
-                    return@forEach
+                    continue
                 }
                 if (WzSabreMarkerDrawables.isEventCulledAfterPassing(
                         eventLat = rc.latitude,
@@ -904,7 +1168,7 @@ internal fun RouteOverviewMapCanvas(
                         routePoints = routePoints
                     )
                 ) {
-                    return@forEach
+                    continue
                 }
                 val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
                     eventLat = rc.latitude,
@@ -914,115 +1178,289 @@ internal fun RouteOverviewMapCanvas(
                     routePoints = routePoints,
                     baseAlpha = 0.92f
                 )
-                if (fadeAlpha <= 0.01f) return@forEach
-                val isLearned = rc.source == com.example.state.RoadControlSource.LEARNED ||
-                    rc.source == com.example.state.RoadControlSource.USER_LOCKED
-                val m = Marker(mapView).apply {
-                    position = GeoPoint(rc.latitude, rc.longitude)
-                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    isFlat = false
-                    rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                    alpha = fadeAlpha
-                    title = rc.controlType.label
-                    val roadSuffix = rc.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-                    snippet = "${rc.source.label}$roadSuffix"
-                    icon = WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
+                if (fadeAlpha <= 0.01f) continue
+                val slotIdx = visibleControls.size
+                visibleControls.add(rc)
+                visibleAlphas[slotIdx] = fadeAlpha
+            }
+        }
+
+        var nextSig = if (isRouteInProgress && settings.showRoadControlsEnabled) 1 else 0
+        nextSig = 31 * nextSig + if (useDarkMap) 1 else 0
+        nextSig = 31 * nextSig + densityBucket
+        nextSig = 31 * nextSig + sizePx
+        nextSig = 31 * nextSig + visibleControls.size
+        for (i in 0 until visibleControls.size) {
+            val rc = visibleControls[i]
+            nextSig = 31 * nextSig + rc.id.hashCode()
+            nextSig = 31 * nextSig + rc.controlType.ordinal
+            nextSig = 31 * nextSig + rc.source.ordinal
+            nextSig = 31 * nextSig + rc.roadName.hashCode()
+            nextSig = 31 * nextSig + (rc.latitude * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + (rc.longitude * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + (visibleAlphas[i] * 25f).roundToInt()
+        }
+
+        val overlays = mapView.overlays
+        if (roadControlPoolState.lastSignature == nextSig &&
+            roadControlPoolState.activeCount == visibleControls.size &&
+            roadControlPoolState.areAllActiveAttached(overlays)
+        ) {
+            return@LaunchedEffect
+        }
+        val previousActiveCount = roadControlPoolState.activeCount
+        roadControlPoolState.lastSignature = nextSig
+
+        var overlaysMutated = false
+        for (i in visibleControls.size until roadControlPoolState.pool.size) {
+            val unused = roadControlPoolState.pool[i]
+            if (overlays.remove(unused)) {
+                runCatching { unused.closeInfoWindow() }
+                overlaysMutated = true
+            }
+        }
+
+        var minFloor = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+        var insertCeiling = findRoadControlInsertCeiling(
+            overlays = overlays,
+            sabreLayerState = sabrePoolState,
+            routeOverlays = routeOverlays,
+            carMarker = carMarker
+        ).coerceAtLeast(minFloor)
+
+        for (i in 0 until visibleControls.size) {
+            val rc = visibleControls[i]
+            val fadeAlpha = visibleAlphas[i]
+            val isUserLocked = rc.source == RoadControlSource.USER_LOCKED
+            val isLearned = rc.source == RoadControlSource.LEARNED || isUserLocked
+            val marker = roadControlPoolState.acquireMarker(i, mapView)
+            val existingPos = marker.position
+            if (existingPos == null) {
+                marker.position = GeoPoint(rc.latitude, rc.longitude)
+            } else if (existingPos.latitude != rc.latitude || existingPos.longitude != rc.longitude) {
+                existingPos.setCoords(rc.latitude, rc.longitude)
+            }
+            marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            marker.isFlat = false
+            marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+            marker.alpha = fadeAlpha
+            marker.title = rc.controlType.label
+            val roadSuffix = rc.roadName.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            marker.snippet = "${rc.source.label}$roadSuffix"
+
+            val drawableKey = RoadControlDrawableCacheKey(
+                controlType = rc.controlType,
+                useDarkMap = useDarkMap,
+                isUserLocked = isUserLocked,
+                isLearned = isLearned,
+                sizePx = sizePx
+            )
+            if (marker.relatedObject != drawableKey || marker.icon == null) {
+                marker.icon = roadControlPoolState.getOrCreateDrawable(drawableKey) {
+                    WzSabreMarkerDrawables.createRoadControlMarkerDrawable(
                         context = context,
                         controlType = rc.controlType,
-                        hazardIconScale = activeHazardIconScale,
+                        hazardIconScale = normalizedScale,
                         isLearned = isLearned
                     )
                 }
-                roadControlMarkerOverlays.add(m)
-                val firstThreatIdx = sabreMarkerOverlays.firstOrNull()?.let { mapView.overlays.indexOf(it) } ?: -1
-                if (firstThreatIdx >= 0) {
-                    mapView.overlays.add(firstThreatIdx, m)
-                } else {
-                    mapView.overlays.add(m)
+                marker.relatedObject = drawableKey
+            }
+
+            val currentIdx = overlays.indexOf(marker)
+            if (currentIdx < 0) {
+                overlays.add(insertCeiling.coerceIn(minFloor, overlays.size), marker)
+                insertCeiling++
+            } else if (currentIdx < minFloor || currentIdx >= insertCeiling) {
+                overlays.removeAt(currentIdx)
+                if (currentIdx < minFloor) {
+                    minFloor = (minFloor - 1).coerceAtLeast(0)
                 }
+                val adjustedCeiling = if (currentIdx < insertCeiling) {
+                    (insertCeiling - 1).coerceAtLeast(minFloor)
+                } else {
+                    insertCeiling
+                }
+                overlays.add(adjustedCeiling.coerceIn(minFloor, overlays.size), marker)
+                insertCeiling = adjustedCeiling + 1
             }
-            carMarker?.let { marker ->
-                mapView.overlays.remove(marker)
-                mapView.overlays.add(marker)
-            }
-            mapView.invalidate()
-        } else if (hadExistingRoadControls) {
+            overlaysMutated = true
+        }
+
+        roadControlPoolState.activeCount = visibleControls.size
+        if (overlaysMutated || previousActiveCount != visibleControls.size) {
             mapView.invalidate()
         }
     }
 
     // Render locally filtered WzSabre alert markers ONLY while a route is actively in progress
     // (excludes stale > 30 min, historical/heatmap, under-car <= 35 m, and passed > 150 ft markers)
+    // using a bounded reusable Marker pool and keyed Drawable cache with signature gating.
     LaunchedEffect(
         mapView,
         isRouteInProgress,
         filteredPhoneMapAlerts,
         dismissedSabreAlertIds,
         activeHazardIconScale,
+        useDarkMap,
         currentLocation?.latitude,
         currentLocation?.longitude,
         currentLocation?.bearing,
         routePoints,
-        isMapPaused
+        shouldKeepMapActive
     ) {
-        if (isMapPaused) return@LaunchedEffect
-        val hadExistingMarkers = sabreMarkerOverlays.isNotEmpty()
-        if (!isRouteInProgress || filteredPhoneMapAlerts.isEmpty()) {
-            if (hadExistingMarkers) {
-                mapView.overlays.removeAll(sabreMarkerOverlays)
-                sabreMarkerOverlays.clear()
-                mapView.invalidate()
+        if (!shouldKeepMapActive) return@LaunchedEffect
+
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val densityBucket = (density * 100f).roundToInt()
+        val normalizedScale = WzSabreMarkerDrawables.normalizeHazardIconScale(activeHazardIconScale)
+        val visibleAlerts = sabrePoolState.visibleAlertsScratch
+        val visibleAlphas = sabrePoolState.visibleAlphasScratch
+        val visibleDismissed = sabrePoolState.visibleDismissedScratch
+        visibleAlerts.clear()
+
+        if (isRouteInProgress && filteredPhoneMapAlerts.isNotEmpty()) {
+            val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
+            val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+                ?: headingSession.currentHeadingDeg?.toDouble()
+            val limit = minOf(filteredPhoneMapAlerts.size, MAX_SABRE_MARKER_POOL_SIZE)
+            for (i in 0 until limit) {
+                val alert = filteredPhoneMapAlerts[i]
+                val isDismissed = alert.id in dismissedSabreAlertIds
+                val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
+                val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
+                    eventLat = alert.lat,
+                    eventLng = alert.lng,
+                    carPoint = carPoint,
+                    carHeadingDeg = carHeadingDeg,
+                    routePoints = routePoints,
+                    baseAlpha = baseAlpha
+                )
+                if (fadeAlpha <= 0f) continue
+                val slotIdx = visibleAlerts.size
+                visibleAlerts.add(alert)
+                visibleAlphas[slotIdx] = fadeAlpha
+                visibleDismissed[slotIdx] = isDismissed
             }
+        }
+
+        var nextSig = if (isRouteInProgress) 1 else 0
+        nextSig = 31 * nextSig + if (useDarkMap) 1 else 0
+        nextSig = 31 * nextSig + densityBucket
+        nextSig = 31 * nextSig + (normalizedScale * 100f).roundToInt()
+        nextSig = 31 * nextSig + visibleAlerts.size
+        for (i in 0 until visibleAlerts.size) {
+            val alert = visibleAlerts[i]
+            val distanceFeetBucket =
+                ((alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE * 3.28084).roundToInt()) / 50
+            nextSig = 31 * nextSig + alert.id.hashCode()
+            nextSig = 31 * nextSig + alert.type.ordinal
+            nextSig = 31 * nextSig + alert.rawSubtype.hashCode()
+            nextSig = 31 * nextSig + alert.label.hashCode()
+            nextSig = 31 * nextSig + if (visibleDismissed[i]) 1 else 0
+            nextSig = 31 * nextSig + (alert.lat * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + (alert.lng * 100_000.0).roundToInt()
+            nextSig = 31 * nextSig + (visibleAlphas[i] * 25f).roundToInt()
+            nextSig = 31 * nextSig + distanceFeetBucket
+        }
+
+        val overlays = mapView.overlays
+        if (sabrePoolState.lastSignature == nextSig &&
+            sabrePoolState.activeCount == visibleAlerts.size &&
+            sabrePoolState.areAllActiveAttached(overlays)
+        ) {
             return@LaunchedEffect
         }
-        if (hadExistingMarkers) {
-            mapView.overlays.removeAll(sabreMarkerOverlays)
-            sabreMarkerOverlays.clear()
-        }
-        val carPoint = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
-        val carHeadingDeg = currentLocation?.takeIf { it.hasBearing() }?.bearing?.toDouble()
-            ?: headingSession.currentHeadingDeg?.toDouble()
-        filteredPhoneMapAlerts.forEach { alert ->
-            val isDismissed = alert.id in dismissedSabreAlertIds
-            val baseAlpha = if (isDismissed) WzSabreMarkerDrawables.DISMISSED_MARKER_ALPHA else 1.0f
-            val fadeAlpha = WzSabreMarkerDrawables.computePassedEventOpacity(
-                eventLat = alert.lat,
-                eventLng = alert.lng,
-                carPoint = carPoint,
-                carHeadingDeg = carHeadingDeg,
-                routePoints = routePoints,
-                baseAlpha = baseAlpha
-            )
-            if (fadeAlpha <= 0f) return@forEach
-            val m = Marker(mapView).apply {
-                position = GeoPoint(alert.lat, alert.lng)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                isFlat = false
-                rotation = ProximityRingStyle.ICON_ROTATE_DEG
-                alpha = fadeAlpha
-                title = if (isDismissed) "${alert.label} (Dismissed)" else alert.label
-                snippet = WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
-                icon = WzSabreMarkerDrawables.createMarkerDrawable(
-                    context = context,
-                    alertType = alert.type,
-                    sizeDp = WzSabreMarkerDrawables.recommendedSizeDpFor(
-                        type = alert.type,
-                        offCorridor = false,
-                        hazardIconScale = activeHazardIconScale
-                    ),
-                    dimmed = false,
-                    hazardIconScale = activeHazardIconScale,
-                    dismissed = isDismissed
-                )
+        val previousActiveCount = sabrePoolState.activeCount
+        sabrePoolState.lastSignature = nextSig
+
+        var overlaysMutated = false
+        for (i in visibleAlerts.size until sabrePoolState.pool.size) {
+            val unused = sabrePoolState.pool[i]
+            if (overlays.remove(unused)) {
+                runCatching { unused.closeInfoWindow() }
+                overlaysMutated = true
             }
-            sabreMarkerOverlays.add(m)
-            mapView.overlays.add(m)
         }
-        carMarker?.let { marker ->
-            mapView.overlays.remove(marker)
-            mapView.overlays.add(marker)
+
+        val afterLabelsFloor = labelsTileOverlay?.let { overlays.indexOf(it) + 1 }?.coerceAtLeast(0) ?: 0
+        var afterRoadControlsFloor = (roadControlPoolState.lastAttachedIndex(overlays) + 1)
+            .coerceAtLeast(afterLabelsFloor)
+        var insertCeiling = findSabreInsertCeiling(
+            overlays = overlays,
+            routeOverlays = routeOverlays,
+            carMarker = carMarker
+        ).coerceAtLeast(afterRoadControlsFloor)
+
+        for (i in 0 until visibleAlerts.size) {
+            val alert = visibleAlerts[i]
+            val isDismissed = visibleDismissed[i]
+            val fadeAlpha = visibleAlphas[i]
+            val marker = sabrePoolState.acquireMarker(i, mapView)
+            val existingPos = marker.position
+            if (existingPos == null) {
+                marker.position = GeoPoint(alert.lat, alert.lng)
+            } else if (existingPos.latitude != alert.lat || existingPos.longitude != alert.lng) {
+                existingPos.setCoords(alert.lat, alert.lng)
+            }
+            marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            marker.isFlat = false
+            marker.rotation = ProximityRingStyle.ICON_ROTATE_DEG
+            marker.alpha = fadeAlpha
+            marker.title = if (isDismissed) "${alert.label} (Dismissed)" else alert.label
+            marker.snippet = WzSabreBannerManager.formatDistanceFeet(alert.distanceMiles * WzSabreBannerManager.METERS_PER_MILE)
+
+            val sizeDp = WzSabreMarkerDrawables.recommendedSizeDpFor(
+                type = alert.type,
+                offCorridor = false,
+                hazardIconScale = normalizedScale
+            )
+            val sizePx = (sizeDp * density).roundToInt().coerceIn(18, 360)
+            val drawableKey = SabreDrawableCacheKey(
+                alertType = alert.type,
+                subtypeBucket = alert.rawSubtype.trim().uppercase(Locale.US),
+                useDarkMap = useDarkMap,
+                dismissed = isDismissed,
+                sizePx = sizePx
+            )
+            if (marker.relatedObject != drawableKey || marker.icon == null) {
+                marker.icon = sabrePoolState.getOrCreateDrawable(drawableKey) {
+                    WzSabreMarkerDrawables.createMarkerDrawable(
+                        context = context,
+                        alertType = alert.type,
+                        sizeDp = sizeDp,
+                        dimmed = false,
+                        hazardIconScale = normalizedScale,
+                        dismissed = isDismissed
+                    )
+                }
+                marker.relatedObject = drawableKey
+            }
+
+            val currentIdx = overlays.indexOf(marker)
+            if (currentIdx < 0) {
+                overlays.add(insertCeiling.coerceIn(afterRoadControlsFloor, overlays.size), marker)
+                insertCeiling++
+            } else if (currentIdx < afterRoadControlsFloor || currentIdx >= insertCeiling) {
+                overlays.removeAt(currentIdx)
+                if (currentIdx < afterRoadControlsFloor) {
+                    afterRoadControlsFloor = (afterRoadControlsFloor - 1).coerceAtLeast(0)
+                }
+                val adjustedCeiling = if (currentIdx < insertCeiling) {
+                    (insertCeiling - 1).coerceAtLeast(afterRoadControlsFloor)
+                } else {
+                    insertCeiling
+                }
+                overlays.add(adjustedCeiling.coerceIn(afterRoadControlsFloor, overlays.size), marker)
+                insertCeiling = adjustedCeiling + 1
+            }
+            overlaysMutated = true
         }
-        mapView.invalidate()
+
+        sabrePoolState.activeCount = visibleAlerts.size
+        if (overlaysMutated || previousActiveCount != visibleAlerts.size) {
+            mapView.invalidate()
+        }
     }
 
     // Render layered routes (muted alternatives underneath, bold cyan + traffic active route on top),
@@ -1041,9 +1479,9 @@ internal fun RouteOverviewMapCanvas(
         activeDestination?.placeId,
         useDarkMap,
         activeRouteColorArgb,
-        isMapPaused
+        shouldKeepMapActive
     ) {
-        if (isMapPaused) return@LaunchedEffect
+        if (!shouldKeepMapActive) return@LaunchedEffect
         routeOverlays.forEach { mapView.overlays.remove(it) }
         routeOverlays.clear()
 
@@ -1255,8 +1693,8 @@ internal fun RouteOverviewMapCanvas(
     }
 
     // Auto-fit camera bounds whenever the route set changes or the user taps "Fit Route / Recenter"
-    LaunchedEffect(mapView, routeSetSignature, recenterTrigger, isMapPaused) {
-        if (isMapPaused) return@LaunchedEffect
+    LaunchedEffect(mapView, routeSetSignature, recenterTrigger, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
         val originPt = currentLocation?.let { LatLngPoint(it.latitude, it.longitude) }
         val combinedBounds = RouteOverviewGeometry.computeCombinedBounds(
             routes = routeAlternatives,
@@ -1336,10 +1774,12 @@ internal fun RouteOverviewMapCanvas(
                 .fillMaxSize()
                 .clipToBounds()
                 .onSizeChanged { size ->
-                    if (size.width > 0 && size.height > 0) {
+                    if (size.width > 0 && size.height > 0 && latestShouldKeepMapActive) {
                         mapView.post {
-                            mapView.requestLayout()
-                            mapView.invalidate()
+                            if (latestShouldKeepMapActive) {
+                                mapView.requestLayout()
+                                mapView.invalidate()
+                            }
                         }
                     }
                 }

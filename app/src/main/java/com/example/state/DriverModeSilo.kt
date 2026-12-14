@@ -154,6 +154,11 @@ object DriverModeSilo {
     const val STANDARD_LOCKED_HIGHWAY_COMPOUND_TURN_GAP_MILES: Float = TURN_PREVIEW_ALWAYS
     const val STANDARD_LOCKED_CITY_COMPOUND_TURN_GAP_MILES: Float = TURN_PREVIEW_ALWAYS
 
+    /** Locked `STANDARD` mode runtime defaults for lockout geometry and IO Ka ghost tail duration. */
+    const val STANDARD_DEFAULT_LOCKOUT_RADIUS_METERS: Int = 150
+    const val STANDARD_DEFAULT_LOCKOUT_HEADING_CONE_DEG: Int = 45
+    const val STANDARD_IO_KA_GHOST_TAIL_DURATION_SEC: Int = 6
+
     private val ENTHUSIAST_UI_POLICY = DriverModeUiPolicy(
         mode = DriverMode.ENTHUSIAST,
         showPerformanceTab = true,
@@ -334,6 +339,48 @@ object DriverModeSilo {
         highwayCompoundTurnGapMiles = effectiveHighwayCompoundTurnGapMiles(mode, settings),
         cityCompoundTurnGapMiles = effectiveCityCompoundTurnGapMiles(mode, settings)
     )
+
+    /**
+     * Returns the effective default GPS lockout radius (meters) for [mode] without mutating
+     * stored `enthusiastProfile` preferences:
+     * - [DriverMode.STANDARD]: runtime default `150 m`.
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.defaultLockoutRadiusMeters] clamped to `100..300 m`.
+     */
+    fun effectiveDefaultLockoutRadiusMeters(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Int = when (mode) {
+        DriverMode.STANDARD -> STANDARD_DEFAULT_LOCKOUT_RADIUS_METERS
+        DriverMode.ENTHUSIAST -> settings.defaultLockoutRadiusMeters.coerceIn(100, 300)
+    }
+
+    /**
+     * Returns the effective default GPS lockout heading cone (degrees) for [mode] without mutating
+     * stored `enthusiastProfile` preferences:
+     * - [DriverMode.STANDARD]: runtime default `45°`.
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.defaultLockoutHeadingConeDeg] clamped to `20..60°`.
+     */
+    fun effectiveDefaultLockoutHeadingConeDeg(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Int = when (mode) {
+        DriverMode.STANDARD -> STANDARD_DEFAULT_LOCKOUT_HEADING_CONE_DEG
+        DriverMode.ENTHUSIAST -> settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60)
+    }
+
+    /**
+     * Returns the effective Instant-On Ka ghost tail duration (seconds) for [mode] without mutating
+     * stored `enthusiastProfile` preferences:
+     * - [DriverMode.STANDARD]: runtime default `6 s`.
+     * - [DriverMode.ENTHUSIAST]: custom [RadarHudSettings.ioKaGhostTailDurationSec] clamped to `0..10 s`.
+     */
+    fun effectiveIoKaGhostTailDurationSec(
+        mode: DriverMode,
+        settings: RadarHudSettings
+    ): Int = when (mode) {
+        DriverMode.STANDARD -> STANDARD_IO_KA_GHOST_TAIL_DURATION_SEC
+        DriverMode.ENTHUSIAST -> settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
+    }
 
     /**
      * Formats the calm, muted-contrast `STANDALONE_GPS` lockout HUD pill text for [mode].
@@ -544,6 +591,7 @@ object DriverModeSilo {
             lastValidGpsLat = currentGlobal.lastValidGpsLat,
             lastValidGpsLng = currentGlobal.lastValidGpsLng,
             diagnosticsUnlocked = currentGlobal.diagnosticsUnlocked,
+            hasMarkedSupportGiven = currentGlobal.hasMarkedSupportGiven || profileSnapshot.hasMarkedSupportGiven,
             vehicleAvatarModel = currentGlobal.vehicleAvatarModel,
             vehiclePaintColor = currentGlobal.vehiclePaintColor,
             vehicleStripeStyle = currentGlobal.vehicleStripeStyle,
@@ -677,6 +725,9 @@ object DriverModeSilo {
         json.put("autoAiR8ThreatSummary", settings.autoAiR8ThreatSummary)
         json.put("autoLockoutsEnabled", settings.autoLockoutsEnabled)
         json.put("autoLockoutPassCount", settings.autoLockoutPassCount)
+        json.put("defaultLockoutRadiusMeters", settings.defaultLockoutRadiusMeters.coerceIn(100, 300))
+        json.put("defaultLockoutHeadingConeDeg", settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60))
+        json.put("ioKaGhostTailDurationSec", settings.ioKaGhostTailDurationSec.coerceIn(0, 10))
         json.put("lowSpeedQuietMph", settings.lowSpeedQuietMph)
         json.put("quietBelowSpeedLimit", settings.quietBelowSpeedLimit)
         json.put("showHeatmapLayer", settings.showHeatmapLayer)
@@ -830,6 +881,18 @@ object DriverModeSilo {
                 autoAiR8ThreatSummary = json.optBoolean("autoAiR8ThreatSummary", fallback.autoAiR8ThreatSummary),
                 autoLockoutsEnabled = json.optBoolean("autoLockoutsEnabled", fallback.autoLockoutsEnabled),
                 autoLockoutPassCount = json.optInt("autoLockoutPassCount", fallback.autoLockoutPassCount).coerceIn(2, 8),
+                defaultLockoutRadiusMeters = json.optInt(
+                    "defaultLockoutRadiusMeters",
+                    fallback.defaultLockoutRadiusMeters
+                ).coerceIn(100, 300),
+                defaultLockoutHeadingConeDeg = json.optInt(
+                    "defaultLockoutHeadingConeDeg",
+                    fallback.defaultLockoutHeadingConeDeg
+                ).coerceIn(20, 60),
+                ioKaGhostTailDurationSec = json.optInt(
+                    "ioKaGhostTailDurationSec",
+                    fallback.ioKaGhostTailDurationSec
+                ).coerceIn(0, 10),
                 lowSpeedQuietMph = json.optInt("lowSpeedQuietMph", fallback.lowSpeedQuietMph),
                 quietBelowSpeedLimit = json.optBoolean("quietBelowSpeedLimit", fallback.quietBelowSpeedLimit),
                 showHeatmapLayer = json.optBoolean("showHeatmapLayer", fallback.showHeatmapLayer),

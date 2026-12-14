@@ -1,8 +1,11 @@
 package com.example.db
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.example.heatmap.AlertEncounterStore
 import com.example.heatmap.AutoMuteIntelligenceEngine
+import com.example.heatmap.HeatmapBackupCodec
+import com.example.heatmap.MergeBackupPlan
 import com.example.heatmap.SabreAlertHistoryStore
 import com.example.lockout.LockoutEngine
 import com.example.lockout.LockoutStore
@@ -30,8 +33,24 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /**
+ * Point-in-time snapshot of persistent Room v7 tables eligible for JSON backup/restore.
+ * Strictly excludes API keys / secrets (`ApiKeyVault`).
+ */
+data class RoomBackupSnapshot(
+    val alerts: List<AlertHistoryEntity>,
+    val autoMuteZones: List<AutoMuteZoneEntity>,
+    val rejectedSuggestions: List<RejectedSuggestionEntity>,
+    val gpsLossMuteZones: List<GpsLossMuteZoneEntity>,
+    val learnedRoadControls: List<LearnedRoadControlEntity>,
+    val trafficCameras: List<TrafficCameraEntity>,
+    val importedTrafficCameras: List<ImportedTrafficCameraEntity>,
+    val includeAutoLearnedAndCachedOsm: Boolean
+)
+
+/**
  * Offline-first SQLite (Room) repository for RadarHUD's persistent alert history
- * (Uniden R8 + SABRE), permanent remembered Geofenced Auto-Mute Zones, and rejected suggestions.
+ * (Uniden R8 + SABRE), permanent remembered Geofenced Auto-Mute Zones, rejected suggestions,
+ * GPS-loss mute zones, learned road controls, and persisted traffic cameras.
  *
  * Full history is retained indefinitely so 7d, 30d, 90d, and All-time Heatmap filters
  * operate over complete local history without silent data expiration.
@@ -44,7 +63,9 @@ class AlertDatabaseRepository(
     private val alertDao: AlertHistoryDao = database.alertHistoryDao()
     private val zoneDao: AutoMuteZoneDao = database.autoMuteZoneDao()
     private val rejectedDao: RejectedSuggestionDao = database.rejectedSuggestionDao()
+    private val gpsLossMuteZoneDao: GpsLossMuteZoneDao = database.gpsLossMuteZoneDao()
     private val learnedRoadControlDao: LearnedRoadControlDao = database.learnedRoadControlDao()
+    private val trafficCameraDao: TrafficCameraDao = database.trafficCameraDao()
     private val importedTrafficCameraDao: ImportedTrafficCameraDao = database.importedTrafficCameraDao()
     private val migrationMutex = Mutex()
     @Volatile private var migrationChecked = false
@@ -553,21 +574,176 @@ class AlertDatabaseRepository(
         }
     }
 
+    suspend fun getAllGpsLossMuteZonesSnapshot(): List<GpsLossMuteZoneEntity> {
+        return withContext(Dispatchers.IO) {
+            gpsLossMuteZoneDao.getAllZones()
+        }
+    }
+
+    fun observeGpsLossMuteZones(): Flow<List<GpsLossMuteZoneEntity>> =
+        gpsLossMuteZoneDao.observeAllZones().distinctUntilChanged()
+
+    suspend fun upsertGpsLossMuteZones(zones: List<GpsLossMuteZoneEntity>) {
+        val valid = zones.filter { isValidCoordinate(it.entryLat, it.entryLng) }
+        if (valid.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            valid.chunked(500).forEach { chunk ->
+                gpsLossMuteZoneDao.upsertZones(chunk)
+            }
+        }
+    }
+
+    suspend fun getAllTrafficCamerasSnapshot(): List<TrafficCameraEntity> {
+        return withContext(Dispatchers.IO) {
+            trafficCameraDao.getAllCameras()
+        }
+    }
+
+    suspend fun upsertTrafficCameras(cameras: List<TrafficCameraEntity>) {
+        val valid = cameras.filter { isValidCoordinate(it.lat, it.lng) }
+        if (valid.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            valid.chunked(500).forEach { chunk ->
+                trafficCameraDao.upsertCameras(chunk)
+            }
+        }
+    }
+
+    /**
+     * Fetches Room v7 backup inputs according to [includeAutoLearnedAndCachedOsm]:
+     * - Curated default (`false`): all GPS-loss mute zones, driver-curated road controls
+     *   (`userLocked || userDeleted`), and non-OSM traffic cameras across both camera tables.
+     * - Full backup (`true`): all rows across all backed-up Room v7 tables including passive
+     *   auto-learned road controls and cached regional OSM Overpass cameras.
+     */
+    suspend fun fetchBackupSnapshot(
+        includeAutoLearnedAndCachedOsm: Boolean = false
+    ): RoomBackupSnapshot {
+        return withContext(Dispatchers.IO) {
+            val alerts = alertDao.getAllAlerts()
+            val zones = zoneDao.getAllZones().also { cachedAutoMuteZones = it }
+            val rejected = rejectedDao.getAllRejected()
+            val gpsLossZones = gpsLossMuteZoneDao.getAllZones()
+            val roadControls = if (includeAutoLearnedAndCachedOsm) {
+                learnedRoadControlDao.getAll()
+            } else {
+                learnedRoadControlDao.getCuratedControls()
+            }
+            val trafficCameras = trafficCameraDao.getAllCameras().let { all ->
+                if (includeAutoLearnedAndCachedOsm) {
+                    all
+                } else {
+                    all.filterNot { HeatmapBackupCodec.isOsmOverpassSource(it.source) }
+                }
+            }
+            val importedCameras = importedTrafficCameraDao.getAll().let { all ->
+                if (includeAutoLearnedAndCachedOsm) {
+                    all
+                } else {
+                    all.filterNot { HeatmapBackupCodec.isOsmOverpassSource(it.sourceLabel) }
+                }
+            }
+            RoomBackupSnapshot(
+                alerts = alerts,
+                autoMuteZones = zones,
+                rejectedSuggestions = rejected,
+                gpsLossMuteZones = gpsLossZones,
+                learnedRoadControls = roadControls,
+                trafficCameras = trafficCameras,
+                importedTrafficCameras = importedCameras,
+                includeAutoLearnedAndCachedOsm = includeAutoLearnedAndCachedOsm
+            )
+        }
+    }
+
+    /**
+     * Fetches the complete local Room v7 baseline across all backed-up tables so
+     * [HeatmapBackupCodec.planMergeAndDeduplicate] deduplicates against every persisted local row.
+     */
+    suspend fun fetchFullRestoreBaseline(): RoomBackupSnapshot =
+        fetchBackupSnapshot(includeAutoLearnedAndCachedOsm = true)
+
+    /**
+     * Applies all merged records in [plan] atomically inside a single Room transaction
+     * without wiping any existing local records.
+     */
+    suspend fun applyMergedBackupPlan(plan: MergeBackupPlan) {
+        upsertImportedRecords(
+            alerts = plan.newAlerts,
+            zones = plan.newZones,
+            rejected = plan.newRejected,
+            gpsLossZones = plan.newGpsLossZones,
+            roadControls = plan.roadControlsToUpsert,
+            trafficCameras = plan.newTrafficCameras,
+            importedTrafficCameras = plan.newImportedTrafficCameras
+        )
+    }
+
     suspend fun upsertImportedRecords(
         alerts: List<AlertHistoryEntity>,
         zones: List<AutoMuteZoneEntity>,
-        rejected: List<RejectedSuggestionEntity>
+        rejected: List<RejectedSuggestionEntity>,
+        gpsLossZones: List<GpsLossMuteZoneEntity> = emptyList(),
+        roadControls: List<LearnedRoadControlEntity> = emptyList(),
+        trafficCameras: List<TrafficCameraEntity> = emptyList(),
+        importedTrafficCameras: List<ImportedTrafficCameraEntity> = emptyList()
     ) {
+        val validAlerts = alerts.filter { isValidCoordinate(it.lat, it.lng) }
+        val validZones = zones.filter { isValidCoordinate(it.lat, it.lng) }
+        val validGpsLossZones = gpsLossZones.filter { isValidCoordinate(it.entryLat, it.entryLng) }
+        val validRoadControls = roadControls.filter { isValidCoordinate(it.latitude, it.longitude) }
+        val validTrafficCameras = trafficCameras.filter { isValidCoordinate(it.lat, it.lng) }
+        val validImportedCameras = importedTrafficCameras.filter { isValidCoordinate(it.latitude, it.longitude) }
+
+        if (validAlerts.isEmpty() &&
+            validZones.isEmpty() &&
+            rejected.isEmpty() &&
+            validGpsLossZones.isEmpty() &&
+            validRoadControls.isEmpty() &&
+            validTrafficCameras.isEmpty() &&
+            validImportedCameras.isEmpty()
+        ) {
+            return
+        }
+
         withContext(Dispatchers.IO) {
-            if (alerts.isNotEmpty()) {
-                alertDao.upsertAlerts(alerts.filter { isValidCoordinate(it.lat, it.lng) })
+            database.withTransaction {
+                if (validAlerts.isNotEmpty()) {
+                    validAlerts.chunked(500).forEach { chunk ->
+                        alertDao.upsertAlerts(chunk)
+                    }
+                }
+                if (validZones.isNotEmpty()) {
+                    validZones.chunked(500).forEach { chunk ->
+                        zoneDao.upsertZones(chunk)
+                    }
+                }
+                if (rejected.isNotEmpty()) {
+                    rejected.chunked(500).forEach { chunk ->
+                        rejectedDao.upsertRejectedBatch(chunk)
+                    }
+                }
+                if (validGpsLossZones.isNotEmpty()) {
+                    validGpsLossZones.chunked(500).forEach { chunk ->
+                        gpsLossMuteZoneDao.upsertZones(chunk)
+                    }
+                }
+                if (validRoadControls.isNotEmpty()) {
+                    validRoadControls.chunked(500).forEach { chunk ->
+                        learnedRoadControlDao.upsertAll(chunk)
+                    }
+                }
+                if (validTrafficCameras.isNotEmpty()) {
+                    validTrafficCameras.chunked(500).forEach { chunk ->
+                        trafficCameraDao.upsertCameras(chunk)
+                    }
+                }
+                if (validImportedCameras.isNotEmpty()) {
+                    importedTrafficCameraDao.upsertAll(validImportedCameras)
+                }
             }
-            if (zones.isNotEmpty()) {
-                zoneDao.upsertZones(zones.filter { isValidCoordinate(it.lat, it.lng) })
+            if (validZones.isNotEmpty()) {
                 cachedAutoMuteZones = zoneDao.getAllZones()
-            }
-            if (rejected.isNotEmpty()) {
-                rejectedDao.upsertRejectedBatch(rejected)
             }
         }
     }
@@ -584,10 +760,25 @@ class AlertDatabaseRepository(
             learnedRoadControlDao.getAll()
         }
 
+    suspend fun getCuratedLearnedRoadControlsSnapshot(): List<LearnedRoadControlEntity> =
+        withContext(Dispatchers.IO) {
+            learnedRoadControlDao.getCuratedControls()
+        }
+
     suspend fun upsertLearnedRoadControl(entity: LearnedRoadControlEntity) {
         if (!isValidCoordinate(entity.latitude, entity.longitude)) return
         withContext(Dispatchers.IO) {
             learnedRoadControlDao.upsert(entity)
+        }
+    }
+
+    suspend fun upsertLearnedRoadControls(entities: List<LearnedRoadControlEntity>) {
+        val valid = entities.filter { isValidCoordinate(it.latitude, it.longitude) }
+        if (valid.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            valid.chunked(500).forEach { chunk ->
+                learnedRoadControlDao.upsertAll(chunk)
+            }
         }
     }
 
@@ -758,6 +949,14 @@ class AlertDatabaseRepository(
         val valid = cameras.filter { isValidCoordinate(it.latitude, it.longitude) }
         withContext(Dispatchers.IO) {
             importedTrafficCameraDao.replaceAll(valid)
+        }
+    }
+
+    suspend fun upsertImportedCameras(cameras: List<ImportedTrafficCameraEntity>) {
+        val valid = cameras.filter { isValidCoordinate(it.latitude, it.longitude) }
+        if (valid.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            importedTrafficCameraDao.upsertAll(valid)
         }
     }
 

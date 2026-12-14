@@ -46,7 +46,7 @@ object LockoutEngine {
     const val MRCD_CAMERA_CONFIRM_RADIUS_METERS: Double = 100.0
     const val TRAFFIC_LIGHT_RLC_LINK_RADIUS_METERS: Double = 75.0
     const val CAMERA_DIRECTION_TOLERANCE_DEG: Double = 55.0
-    private const val CANDIDATE_RADIUS_METERS = 120.0
+    const val CANDIDATE_RADIUS_METERS: Double = 120.0
     private const val PASSED_CENTER_DEADZONE_METERS = 35.0
     private const val PASSED_BEARING_CUTOFF_DEG = 110.0
 
@@ -886,7 +886,9 @@ object LockoutEngine {
         existingRules: List<GeoLockoutRule>,
         requiredPassCount: Int = DEFAULT_AUTO_LEARN_PASSES,
         capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        defaultRadiusMeters: Double = CANDIDATE_RADIUS_METERS,
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
     ): GeoLockoutRule? {
         if (bogey.isJunked) return null
         return recordCandidatePass(
@@ -903,7 +905,9 @@ object LockoutEngine {
             nowMs = nowMs,
             frequencyMhz = bogey.frequencyMhz,
             isJunked = bogey.isJunked,
-            capabilities = capabilities
+            capabilities = capabilities,
+            defaultRadiusMeters = defaultRadiusMeters,
+            headingToleranceDeg = headingToleranceDeg
         )
     }
 
@@ -926,9 +930,19 @@ object LockoutEngine {
         nowMs: Long = System.currentTimeMillis(),
         frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
         isJunked: Boolean = false,
-        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value
+        capabilities: DetectorCapabilities = RadarAppState.activeDetectorCapabilities.value,
+        defaultRadiusMeters: Double = CANDIDATE_RADIUS_METERS,
+        headingToleranceDeg: Double = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
     ): GeoLockoutRule? {
         if (isJunked || !isEligibleForAutoLockout(band) || sabreCorroborated) return null
+        val safeRadiusMeters = defaultRadiusMeters
+            .takeIf { it.isFinite() && it > 0.0 }
+            ?.coerceIn(100.0, 300.0)
+            ?: CANDIDATE_RADIUS_METERS
+        val safeHeadingToleranceDeg = headingToleranceDeg
+            .takeIf { it.isFinite() && it > 0.0 }
+            ?.coerceIn(20.0, 60.0)
+            ?: AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG
         val pt = LatLngPoint(lat, lng)
         val omniFallback = !capabilities.supportsArrows
         val effectiveFreqMhz = frequencyMhz ?: Bogey.normalizeGhzToMhz(frequencyGhz)
@@ -950,11 +964,11 @@ object LockoutEngine {
         val match = candidates.firstOrNull { c ->
             val cFreqMhz = c.frequencyMhz ?: Bogey.normalizeGhzToMhz(c.frequencyGhz)
             c.band == band &&
-                AheadFilter.haversineMeters(pt, LatLngPoint(c.lat, c.lng)) <= CANDIDATE_RADIUS_METERS &&
+                AheadFilter.haversineMeters(pt, LatLngPoint(c.lat, c.lng)) <= safeRadiusMeters &&
                 (cFreqMhz == null || effectiveFreqMhz == null ||
                     RadarSignalIntelligence.frequenciesMatchMhz(cFreqMhz, effectiveFreqMhz, DEFAULT_FREQ_TOLERANCE_MHZ)) &&
                 (omniFallback || c.bearingDeg == null || bearingDeg == null ||
-                    AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(c.bearingDeg, bearingDeg) <= AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG)
+                    AutoMuteIntelligenceEngine.circularHeadingDeltaDeg(c.bearingDeg, bearingDeg) <= safeHeadingToleranceDeg)
         }
 
         if (match == null) {
@@ -988,12 +1002,12 @@ object LockoutEngine {
                 id = UUID.randomUUID().toString(),
                 lat = match.lat,
                 lng = match.lng,
-                radiusMeters = CANDIDATE_RADIUS_METERS,
+                radiusMeters = safeRadiusMeters,
                 band = band,
                 frequencyGhz = effectiveFreqGhz,
                 frequencyToleranceGhz = DEFAULT_FREQ_TOLERANCE_GHZ,
                 bearingDeg = resolvedBearing,
-                headingToleranceDeg = AutoMuteIntelligenceEngine.DEFAULT_HEADING_TOLERANCE_DEG,
+                headingToleranceDeg = safeHeadingToleranceDeg,
                 matchHeading = !omniFallback && resolvedBearing != null,
                 roadName = roadName,
                 isAutoLearned = true,

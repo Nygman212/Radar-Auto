@@ -448,6 +448,10 @@ object RadarAppState {
     private val _fasterRouteOffer = MutableStateFlow<FasterRouteOffer?>(null)
     val fasterRouteOffer: StateFlow<FasterRouteOffer?> = _fasterRouteOffer.asStateFlow()
 
+    private val routingFallbackEventSeq = AtomicLong(0L)
+    private val _routingFallbackNotice = MutableStateFlow(RoutingFallbackNotice.INACTIVE)
+    val routingFallbackNotice: StateFlow<RoutingFallbackNotice> = _routingFallbackNotice.asStateFlow()
+
     private val _carSessionActive = MutableStateFlow(false)
     val carSessionActive: StateFlow<Boolean> = _carSessionActive.asStateFlow()
 
@@ -738,6 +742,9 @@ object RadarAppState {
     private val _fasterRouteOfferLiveData = MutableLiveData<FasterRouteOffer?>(null)
     val fasterRouteOfferLiveData: LiveData<FasterRouteOffer?> = _fasterRouteOfferLiveData
 
+    private val _routingFallbackNoticeLiveData = MutableLiveData(RoutingFallbackNotice.INACTIVE)
+    val routingFallbackNoticeLiveData: LiveData<RoutingFallbackNotice> = _routingFallbackNoticeLiveData
+
     private val _activeHotspotAlertLiveData = MutableLiveData<UpcomingHotspotAlert?>(null)
     val activeHotspotAlertLiveData: LiveData<UpcomingHotspotAlert?> = _activeHotspotAlertLiveData
 
@@ -1008,6 +1015,58 @@ object RadarAppState {
         if (_fasterRouteOffer.value != offer) {
             _fasterRouteOffer.value = offer
             _fasterRouteOfferLiveData.setOrPost(offer)
+        }
+    }
+
+    fun nextRoutingFallbackEventId(): Long = routingFallbackEventSeq.incrementAndGet()
+
+    fun updateRoutingFallbackNotice(notice: RoutingFallbackNotice) {
+        val normalized = if (notice.isZeroKeyOsrmFallback) {
+            val resolvedEventId = if (notice.routeEventId > 0L) {
+                notice.routeEventId
+            } else {
+                nextRoutingFallbackEventId()
+            }
+            notice.copy(
+                hasLiveTraffic = false,
+                fallbackReason = notice.fallbackReason ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE,
+                routeEventId = resolvedEventId
+            )
+        } else {
+            RoutingFallbackNotice.INACTIVE
+        }
+        if (_routingFallbackNotice.value != normalized) {
+            _routingFallbackNotice.value = normalized
+            _routingFallbackNoticeLiveData.setOrPost(normalized)
+        }
+    }
+
+    fun updateRoutingFallbackNotice(
+        isZeroKeyOsrmFallback: Boolean,
+        avoidTolls: Boolean = _settings.value.avoidTolls,
+        avoidHighways: Boolean = _settings.value.avoidHighways,
+        fallbackReason: String? = null,
+        routeEventId: Long? = null
+    ) {
+        if (!isZeroKeyOsrmFallback) {
+            clearRoutingFallbackNotice()
+            return
+        }
+        val resolvedEventId = routeEventId?.takeIf { it > 0L } ?: nextRoutingFallbackEventId()
+        updateRoutingFallbackNotice(
+            RoutingFallbackNotice.activeOsrmFallback(
+                avoidTolls = avoidTolls,
+                avoidHighways = avoidHighways,
+                fallbackReason = fallbackReason,
+                routeEventId = resolvedEventId
+            )
+        )
+    }
+
+    fun clearRoutingFallbackNotice() {
+        if (_routingFallbackNotice.value != RoutingFallbackNotice.INACTIVE) {
+            _routingFallbackNotice.value = RoutingFallbackNotice.INACTIVE
+            _routingFallbackNoticeLiveData.setOrPost(RoutingFallbackNotice.INACTIVE)
         }
     }
 
@@ -3403,6 +3462,7 @@ object RadarAppState {
             )
         }
         updateFasterRouteOffer(null)
+        clearRoutingFallbackNotice()
         _shouldExitApp.value = false
         _routeOverviewPendingDestination.value = destination
         _routeOverviewPendingDestinationLiveData.setOrPost(destination)
@@ -3461,6 +3521,7 @@ object RadarAppState {
         _routeOverviewPendingDestination.value = null
         _routeOverviewPendingDestinationLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
+        clearRoutingFallbackNotice()
         _shouldExitApp.value = false
         setClusterHandedOffToExternalNav(false)
         _activeDestination.value = destination
@@ -3484,6 +3545,7 @@ object RadarAppState {
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
+        clearRoutingFallbackNotice()
         _routePoints.value = emptyList()
         _routeTunnelPointRanges.value = emptyList()
         _routeAlternatives.value = emptyList()
@@ -3511,6 +3573,7 @@ object RadarAppState {
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
+        clearRoutingFallbackNotice()
         _routePoints.value = emptyList()
         _routeTunnelPointRanges.value = emptyList()
         _routeAlternatives.value = emptyList()
@@ -3572,6 +3635,7 @@ object RadarAppState {
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
+        clearRoutingFallbackNotice()
         _routePoints.value = emptyList()
         _routeTunnelPointRanges.value = emptyList()
         _routeAlternatives.value = emptyList()
@@ -3646,6 +3710,7 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        clearRoutingFallbackNotice()
         appendLog("TRIP", reason)
         notifyTelemetryTripEnded(
             if (arrivedAtDestination) {
@@ -3670,6 +3735,7 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        clearRoutingFallbackNotice()
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         dispatch(RadarCommand.StopGuidance)
         dispatch(RadarCommand.FinishCarApp)
@@ -3755,6 +3821,8 @@ object RadarAppState {
         _trafficSavingsNotice.value = null
         _trafficSavingsNoticeLiveData.setOrPost(null)
         updateFasterRouteOffer(null)
+        routingFallbackEventSeq.set(0L)
+        clearRoutingFallbackNotice()
         updateActiveHotspotAlert(null)
         _instantMuteUntilMs.value = null
         _instantMuteUntilMsLiveData.setOrPost(null)

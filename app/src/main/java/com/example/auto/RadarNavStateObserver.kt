@@ -2,6 +2,7 @@ package com.example.auto
 
 import android.view.View
 import androidx.car.app.CarToast
+import com.example.R
 import com.example.heatmap.AutoMuteIntelligenceEngine
 import com.example.heatmap.HeatmapClusterEngine
 import com.example.overlays.MachEHeadlightController
@@ -493,6 +494,7 @@ internal class RadarNavStateObserver(
             screen.hudBinder.updateTopRightAlertOverlay()
             screen.hudBinder.updateRightActionRail()
             screen.hudBinder.updateHudOverlay()
+            screen.hudBinder.updateRouteOverviewOverlay()
             screen.hudBinder.syncHudSafeZones()
             screen.invalidateTemplateIfChanged()
             screen.invalidate()
@@ -866,6 +868,35 @@ internal class RadarNavStateObserver(
             if (!notice.isNullOrBlank() && notice != lastTrafficNoticeShown) {
                 lastTrafficNoticeShown = notice
                 CarToast.makeText(screen.carContext, notice, CarToast.LENGTH_LONG).show()
+            }
+        }
+        RadarAppState.routingFallbackNoticeLiveData.observe(screen) { notice ->
+            screen.routingFallbackNotice = notice
+            if (!notice.isZeroKeyOsrmFallback && notice.routeEventId == 0L) {
+                screen.lastShownRoutingFallbackEventId = 0L
+            }
+            if (screen.isRouteOverviewMode) {
+                screen.hudBinder.updateRouteOverviewOverlay()
+            }
+            if (notice.isZeroKeyOsrmFallback &&
+                (notice.avoidTollsUnmet || notice.avoidHighwaysUnmet) &&
+                notice.routeEventId > 0L &&
+                notice.routeEventId != screen.lastShownRoutingFallbackEventId
+            ) {
+                screen.lastShownRoutingFallbackEventId = notice.routeEventId
+                val toastResId = when {
+                    notice.avoidTollsUnmet && notice.avoidHighwaysUnmet ->
+                        R.string.routing_fallback_aa_toast_tolls_and_highways
+                    notice.avoidTollsUnmet ->
+                        R.string.routing_fallback_aa_toast_tolls
+                    else ->
+                        R.string.routing_fallback_aa_toast_highways
+                }
+                CarToast.makeText(
+                    screen.carContext,
+                    screen.carContext.getString(toastResId),
+                    CarToast.LENGTH_LONG
+                ).show()
             }
         }
         RadarAppState.favoriteDestinationsLiveData.observe(screen) {

@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -132,13 +133,26 @@ internal fun GroupedAlertHeatmapCard(
     roadControlPins: List<HeatmapRoadControlPin> = emptyList(),
     selectedRoadControlId: String? = null,
     showRoadControls: Boolean = false,
-    onRoadControlTapped: (HeatmapRoadControlPin) -> Unit = {}
+    onRoadControlTapped: (HeatmapRoadControlPin) -> Unit = {},
+    carSessionActive: Boolean = false,
+    isMapTabActive: Boolean = true
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val colors = RadarTheme.colors
     val tomTomKeyRevision by RadarAppState.tomTomKeyRevision.collectAsStateWithLifecycle()
     val hasTomTomKey = remember(tomTomKeyRevision) { MapsConfig.hasConfiguredTomTomKey() }
+    val appCarSessionActive by RadarAppState.carSessionActive.collectAsStateWithLifecycle()
+    val isAndroidAutoProjecting = carSessionActive || appCarSessionActive
+    var isLifecycleResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    val shouldKeepMapActive = shouldKeepPhoneMapActive(
+        isLifecycleResumed = isLifecycleResumed,
+        isMapTabActive = isMapTabActive,
+        carSessionActive = isAndroidAutoProjecting
+    )
+    val latestShouldKeepMapActive by rememberUpdatedState(shouldKeepMapActive)
     val density = context.resources.displayMetrics.density
     var mapViewportPx by remember { mutableStateOf(IntSize.Zero) }
 
@@ -160,7 +174,7 @@ internal fun GroupedAlertHeatmapCard(
             clipChildren = true
             clipToPadding = true
             clipToOutline = true
-            setUseDataConnection(true)
+            setUseDataConnection(latestShouldKeepMapActive)
             isHorizontalMapRepetitionEnabled = true
             isVerticalMapRepetitionEnabled = false
             setMultiTouchControls(true)
@@ -174,7 +188,11 @@ internal fun GroupedAlertHeatmapCard(
                 ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
                 ?: GeoPoint(34.0522, -118.2437)
             controller.setCenter(initGeo)
-            onResume()
+            if (latestShouldKeepMapActive) {
+                runCatching { onResume() }
+            } else {
+                runCatching { onPause() }
+            }
         }
     }
 
@@ -212,12 +230,14 @@ internal fun GroupedAlertHeatmapCard(
         }
     }
 
-    LaunchedEffect(focusNonce, focusTarget) {
+    LaunchedEffect(focusNonce, focusTarget, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
         val target = focusTarget ?: return@LaunchedEffect
         mapView.controller.animateTo(GeoPoint(target.first, target.second), 14.8, 360L)
     }
 
-    LaunchedEffect(spatialClusters.size, sabreGroups.size, currentLocation) {
+    LaunchedEffect(spatialClusters.size, sabreGroups.size, currentLocation, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) return@LaunchedEffect
         if (!initialAutoCentered) {
             val anchor = spatialClusters.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
                 ?: sabreGroups.firstOrNull()?.let { GeoPoint(it.centerLat, it.centerLng) }
@@ -231,11 +251,13 @@ internal fun GroupedAlertHeatmapCard(
     }
 
     DisposableEffect(lifecycleOwner, mapView) {
+        isLifecycleResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
-                Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
-                Lifecycle.Event.ON_DESTROY -> runCatching { mapView.onDetach() }
+                Lifecycle.Event.ON_RESUME -> isLifecycleResumed = true
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                Lifecycle.Event.ON_DESTROY -> isLifecycleResumed = false
                 else -> Unit
             }
         }
@@ -244,8 +266,24 @@ internal fun GroupedAlertHeatmapCard(
             lifecycleOwner.lifecycle.removeObserver(observer)
             runCatching {
                 labelsTileOverlay?.onDetach(mapView)
+                mapView.setUseDataConnection(false)
                 mapView.onPause()
                 mapView.onDetach()
+            }
+        }
+    }
+
+    LaunchedEffect(mapView, shouldKeepMapActive) {
+        if (!shouldKeepMapActive) {
+            runCatching {
+                mapView.setUseDataConnection(false)
+                mapView.onPause()
+            }
+        } else {
+            runCatching {
+                mapView.setUseDataConnection(true)
+                mapView.onResume()
+                mapView.invalidate()
             }
         }
     }
@@ -274,9 +312,13 @@ internal fun GroupedAlertHeatmapCard(
                             RectF(0f, (h - 56f * density).coerceAtLeast(0f), (210f * density).coerceAtMost(w * 0.65f), h)
                         )
                         zoneBadgeOverlay.updateExclusionRects(exclusionRects)
-                        mapView.post {
-                            mapView.requestLayout()
-                            mapView.invalidate()
+                        if (latestShouldKeepMapActive) {
+                            mapView.post {
+                                if (latestShouldKeepMapActive) {
+                                    mapView.requestLayout()
+                                    mapView.invalidate()
+                                }
+                            }
                         }
                     }
                 }
@@ -285,21 +327,24 @@ internal fun GroupedAlertHeatmapCard(
             AndroidView(
                 factory = {
                     mapView.apply {
-                        applyTileStackToMapView(
-                            mapView = this,
-                            context = context,
-                            useDarkMap = useDarkMap,
-                            viewTheme = viewTheme,
-                            existingLabelsOverlay = labelsTileOverlay,
-                            clearCache = false,
-                            onLabelsOverlayUpdated = { updated -> labelsTileOverlay = updated }
-                        )
-                        cache.useDarkMap = useDarkMap
-                        cache.viewTheme = viewTheme
-                        cache.tomTomKeyRevision = tomTomKeyRevision
+                        if (latestShouldKeepMapActive) {
+                            applyTileStackToMapView(
+                                mapView = this,
+                                context = context,
+                                useDarkMap = useDarkMap,
+                                viewTheme = viewTheme,
+                                existingLabelsOverlay = labelsTileOverlay,
+                                clearCache = false,
+                                onLabelsOverlayUpdated = { updated -> labelsTileOverlay = updated }
+                            )
+                            cache.useDarkMap = useDarkMap
+                            cache.viewTheme = viewTheme
+                            cache.tomTomKeyRevision = tomTomKeyRevision
+                        }
                     }
                 },
                 update = { view ->
+                    if (!shouldKeepMapActive) return@AndroidView
                     var dirty = false
                     val themeChanged = cache.useDarkMap != useDarkMap || cache.viewTheme != viewTheme
                     val keyChanged = cache.tomTomKeyRevision != tomTomKeyRevision

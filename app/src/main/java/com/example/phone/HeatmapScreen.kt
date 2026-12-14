@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -49,6 +50,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,9 +63,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,6 +139,8 @@ fun HeatmapScreen(
     var selectedSpatialClusterId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedSabreGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedRoadControlId by rememberSaveable { mutableStateOf<String?>(null) }
+    var includeAutoLearnedAndCachedOsm by rememberSaveable { mutableStateOf(false) }
+    var lastRestoreSummary by rememberSaveable { mutableStateOf<String?>(null) }
     var mapFocusPoint by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var mapFocusNonce by remember { mutableStateOf(0) }
 
@@ -169,14 +176,17 @@ fun HeatmapScreen(
         appThemeMode = settings.appThemeMode
     ).isDark
 
-    // Zero-permission SAF JSON Export
+    // Zero-permission SAF JSON Export (Curated default vs. Full opt-in)
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val fullMode = includeAutoLearnedAndCachedOsm
         scope.launch {
             runCatching {
-                val payload = viewModel.exportHeatmapBackupJson()
+                val payload = viewModel.exportHeatmapBackupJson(
+                    includeAutoLearnedAndCachedOsm = fullMode
+                )
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(payload.toByteArray(Charsets.UTF_8))
@@ -184,9 +194,18 @@ fun HeatmapScreen(
                     } ?: error("Unable to open destination file")
                 }
             }.onSuccess {
-                onShowFeedback("Exported heatmap & mute zones JSON backup", null, null)
+                val msg = if (fullMode) {
+                    context.getString(R.string.heatmap_backup_export_full_success)
+                } else {
+                    context.getString(R.string.heatmap_backup_export_curated_success)
+                }
+                onShowFeedback(msg, null, null)
             }.onFailure { err ->
-                onShowFeedback(err.localizedMessage ?: "Export failed", null, null)
+                onShowFeedback(
+                    err.localizedMessage ?: context.getString(R.string.heatmap_backup_export_failed),
+                    null,
+                    null
+                )
             }
         }
     }
@@ -205,9 +224,15 @@ fun HeatmapScreen(
                 }
                 viewModel.importHeatmapBackupJson(raw).getOrThrow()
             }.onSuccess { plan ->
-                onShowFeedback(plan.summaryMessage(), null, null)
+                val summary = plan.summaryMessage()
+                lastRestoreSummary = summary
+                onShowFeedback(summary, null, null)
             }.onFailure { err ->
-                onShowFeedback(err.localizedMessage ?: "Invalid backup JSON file", null, null)
+                onShowFeedback(
+                    err.localizedMessage ?: context.getString(R.string.heatmap_backup_import_invalid),
+                    null,
+                    null
+                )
             }
         }
     }
@@ -918,16 +943,74 @@ fun HeatmapScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Heatmap & Lockout Backup",
+                        text = stringResource(R.string.heatmap_backup_title),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = colors.textPrimary
                     )
                     Text(
-                        text = "Export full retained alert history and geofenced mute zones as JSON, or import a backup to merge and deduplicate with existing data.",
+                        text = stringResource(R.string.heatmap_backup_description),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.cardElevated,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (includeAutoLearnedAndCachedOsm) {
+                                colors.accent.copy(alpha = 0.55f)
+                            } else {
+                                colors.outline
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .toggleable(
+                                value = includeAutoLearnedAndCachedOsm,
+                                role = Role.Switch,
+                                onValueChange = { includeAutoLearnedAndCachedOsm = it }
+                            )
+                            .testTag("heatmap_backup_full_mode_row")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.heatmap_backup_include_full_label),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary
+                                )
+                                Text(
+                                    text = stringResource(R.string.heatmap_backup_include_full_caption),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary
+                                )
+                            }
+                            Switch(
+                                checked = includeAutoLearnedAndCachedOsm,
+                                onCheckedChange = null,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = colors.card,
+                                    checkedTrackColor = colors.accent,
+                                    uncheckedThumbColor = colors.textSecondary,
+                                    uncheckedTrackColor = colors.card
+                                ),
+                                modifier = Modifier.testTag("heatmap_backup_full_mode_switch")
+                            )
+                        }
+                    }
                     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                         val stackVertically = maxWidth < 310.dp
                         val exportButton: @Composable (Modifier) -> Unit = { btnModifier ->
@@ -1004,6 +1087,29 @@ fun HeatmapScreen(
                             ) {
                                 exportButton(Modifier.weight(1f))
                                 importButton(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    AnimatedVisibility(
+                        visible = lastRestoreSummary != null,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        lastRestoreSummary?.let { summaryText ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.cardElevated,
+                                border = BorderStroke(1.dp, colors.successAccent.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("heatmap_restore_summary_banner")
+                            ) {
+                                Text(
+                                    text = summaryText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
                             }
                         }
                     }

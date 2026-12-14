@@ -62,14 +62,40 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         const val CONFIRMED_BADGE_FULL_LABEL: String = "CONFIRMED"
         const val CONFIRMED_BADGE_COMPACT_LABEL: String = "CONF"
         const val CONFIRMED_BADGE_ICON_LABEL: String = "✓"
+        const val MAX_GHOST_TAIL_SECONDS: Int = 10
+
+        /**
+         * Formats the full `IO HIT • Xs` ghost-tail countdown badge label when both
+         * [ghostRemainingSec] and [configuredDurationSec] are positive (`1..10s`).
+         * Returns an empty string whenever expired (`<= 0`) or disabled (`configuredDurationSec <= 0`).
+         */
+        fun formatIoGhostTailFullLabel(
+            ghostRemainingSec: Int,
+            configuredDurationSec: Int = MAX_GHOST_TAIL_SECONDS
+        ): String {
+            if (ghostRemainingSec <= 0 || configuredDurationSec <= 0) return ""
+            return "IO HIT • ${ghostRemainingSec.coerceIn(1, MAX_GHOST_TAIL_SECONDS)}s"
+        }
+
+        /**
+         * Formats the compact `IO • Xs` fallback used when horizontal width is tight on ~200 px
+         * 720p Android Auto cards so neither double-digit `10s` countdowns nor `CONFIRMED` clip.
+         */
+        fun formatIoGhostTailCompactLabel(
+            ghostRemainingSec: Int,
+            configuredDurationSec: Int = MAX_GHOST_TAIL_SECONDS
+        ): String {
+            if (ghostRemainingSec <= 0 || configuredDurationSec <= 0) return ""
+            return "IO • ${ghostRemainingSec.coerceIn(1, MAX_GHOST_TAIL_SECONDS)}s"
+        }
 
         /**
          * Resolves default directional-arrow support from a detector short code:
-         * R4 is omni-directional (`false`); R8, R9, and V1 support directional arrows (`true`).
+         * R4/R4W/R3/R1 are omni-directional (`false`); R8, R9, and V1 support directional arrows (`true`).
          */
         fun resolveDefaultSupportsArrows(detectorShortName: String): Boolean {
             val norm = detectorShortName.trim().uppercase(Locale.US)
-            return norm != "R4" && norm != "R3" && norm != "R1"
+            return norm != "R4" && norm != "R4W" && norm != "R3" && norm != "R1"
         }
 
         /**
@@ -265,6 +291,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastIsInstantOnHit: Boolean = false
     private var lastIsCorrelatedThreat: Boolean = false
     private var lastGhostRemainingSec: Int = 0
+    private var lastIoBadgeFullLabel: String = ""
+    private var lastIoBadgeCompactLabel: String = ""
     private var lastMutedSeconds: Int = 0
     private var lastMuteReason: String? = null
     private var lastPrimaryBand: RadarBand = RadarBand.KA
@@ -431,6 +459,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             text = ""
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
             includeFontPadding = false
             setTextColor(Color.rgb(254, 243, 199))
             setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
@@ -602,13 +631,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     /**
      * Ensures the primary band + frequency numerals (`primaryTitleView`) and any active mute/status
      * chips fit within [availWidthPx] without ever truncating frequency digits (`MRCD 24.119`) or
-     * clipping `CONFIRMED` mid-word (`CONFIRME`) on compact ~200 px 720p Android Auto cards.
+     * clipping `IO • 10s` or `CONFIRMED` mid-word (`CONFIRME`) on compact ~200 px 720p Android Auto cards.
      *
      * Progression when crowded:
-     * 1. Flexible primary frequency & companion badge font scaling while keeping full `CONFIRMED`.
-     * 2. Compact `CONF` label fallback with tighter pill padding.
-     * 3. Compact checkmark (`✓`) icon-badge fallback under extreme multi-bogey chip load.
-     * 4. `muteHintView` ellipsized maxWidth clamp + final primary title fit guard.
+     * 1. Flexible primary frequency & companion badge font scaling while keeping full `IO HIT • Xs` & `CONFIRMED`.
+     * 2. Compact `IO • Xs` fallback with tighter pill padding so double-digit `10s` and `CONFIRMED` fit cleanly.
+     * 3. Compact `CONF` label fallback with tighter pill padding.
+     * 4. Compact checkmark (`✓`) icon-badge fallback under extreme multi-bogey chip load.
+     * 5. `muteHintView` ellipsized maxWidth clamp + final primary title fit guard.
      */
     private fun fitPrimaryHeaderRowToWidth(availWidthPx: Int) {
         val enabled = compactLowDpiEnabled
@@ -628,12 +658,16 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val baseConfirmedPx = spToPx(9.5f)
         val baseMutePx = spToPx(9f)
         val baseMorePx = spToPx(9.5f)
+        val defaultIoHPad = dp(4.5f)
+        val compactIoHPad = dp(3.5f)
         val defaultConfirmedHPad = dp(4.5f)
         val compactConfirmedHPad = dp(3.5f)
         val iconConfirmedHPad = dp(4f)
         val badgeVPad = dp(1.5f)
 
-        val showIo = ioHitBadgeView.visibility == View.VISIBLE && ioHitBadgeView.text.isNotEmpty()
+        val fullIoLabel = lastIoBadgeFullLabel.ifEmpty { ioHitBadgeView.text.toString() }
+        val compactIoLabel = lastIoBadgeCompactLabel.ifEmpty { fullIoLabel }
+        val showIo = ioHitBadgeView.visibility == View.VISIBLE && fullIoLabel.isNotEmpty()
         val showConfirmed = confirmedThreatBadgeView.visibility == View.VISIBLE
         val showMute = muteHintView.visibility == View.VISIBLE && muteHintView.text.isNotEmpty()
         val showMore = moreBadgeView.visibility == View.VISIBLE && moreBadgeView.text.isNotEmpty()
@@ -651,7 +685,6 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         val titleText = primaryTitleView.text.toString()
-        val ioText = ioHitBadgeView.text.toString()
         val muteText = muteHintView.text.toString()
         val moreText = moreBadgeView.text.toString()
 
@@ -660,6 +693,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         var targetConfirmedPx = baseConfirmedPx
         var targetMutePx = baseMutePx
         var targetMorePx = baseMorePx
+        var targetIoLabel = fullIoLabel
+        var targetIoHPad = defaultIoHPad
         var targetConfirmedLabel = CONFIRMED_BADGE_FULL_LABEL
         var targetConfirmedHPad = defaultConfirmedHPad
         var targetMuteMaxW = Int.MAX_VALUE
@@ -668,8 +703,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             var total = measureTextWidth(primaryTitleView, titleText, targetTitlePx) +
                 primaryTitleView.paddingLeft + primaryTitleView.paddingRight
             if (showIo) {
-                total += measureTextWidth(ioHitBadgeView, ioText, targetIoPx) +
-                    ioHitBadgeView.paddingLeft + ioHitBadgeView.paddingRight +
+                total += measureTextWidth(ioHitBadgeView, targetIoLabel, targetIoPx) +
+                    (targetIoHPad * 2) +
                     viewMarginsPx(ioHitBadgeView) + 1f
             }
             if (showConfirmed) {
@@ -704,7 +739,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 targetTitlePx = baseTitlePx * ratio
             }
         } else if (needed > availWidthPx) {
-            // Step 1: Flex primary frequency & companion chips gently while preserving full `CONFIRMED`
+            // Step 1: Flex primary frequency & companion chips gently while preserving full labels
             val firstRatio = (availWidthPx.toFloat() / needed).coerceIn(0.68f, 0.98f)
             targetTitlePx = baseTitlePx * firstRatio.coerceAtLeast(0.70f)
             val badgeRatio = firstRatio.coerceIn(0.82f, 0.98f)
@@ -713,6 +748,18 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (showMute) targetMutePx = baseMutePx * badgeRatio
             if (showMore) targetMorePx = baseMorePx * badgeRatio
             needed = measureRowNeededPx()
+
+            // Step 1b: Step `IO HIT • Xs` down to compact `IO • Xs` on narrow ~200 px cards
+            if (showIo && compactIoLabel != targetIoLabel && needed > availWidthPx) {
+                targetIoLabel = compactIoLabel
+                targetIoHPad = compactIoHPad
+                needed = measureRowNeededPx()
+                if (needed > availWidthPx) {
+                    val extraScale = (availWidthPx.toFloat() / needed).coerceIn(0.84f, 0.99f)
+                    targetTitlePx = maxOf(baseTitlePx * 0.68f, targetTitlePx * extraScale)
+                    needed = measureRowNeededPx()
+                }
+            }
 
             // Step 2: Compact `CONF` label fallback before clipping can ever occur
             if (showConfirmed && needed > availWidthPx) {
@@ -740,8 +787,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                     primaryTitleView.paddingLeft + primaryTitleView.paddingRight
                 var otherBadgesW = 0f
                 if (showIo) {
-                    otherBadgesW += measureTextWidth(ioHitBadgeView, ioText, targetIoPx) +
-                        ioHitBadgeView.paddingLeft + ioHitBadgeView.paddingRight +
+                    otherBadgesW += measureTextWidth(ioHitBadgeView, targetIoLabel, targetIoPx) +
+                        (targetIoHPad * 2) +
                         viewMarginsPx(ioHitBadgeView) + 1f
                 }
                 if (showConfirmed) {
@@ -781,7 +828,17 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         applyTextSizeIfChanged(primaryTitleView, targetTitlePx)
-        if (showIo) applyTextSizeIfChanged(ioHitBadgeView, targetIoPx)
+        if (showIo) {
+            applyTextSizeIfChanged(ioHitBadgeView, targetIoPx)
+            if (ioHitBadgeView.paddingLeft != targetIoHPad ||
+                ioHitBadgeView.paddingRight != targetIoHPad
+            ) {
+                ioHitBadgeView.setPadding(targetIoHPad, badgeVPad, targetIoHPad, badgeVPad)
+            }
+            if (ioHitBadgeView.text != targetIoLabel) {
+                ioHitBadgeView.text = targetIoLabel
+            }
+        }
         if (showConfirmed) {
             applyTextSizeIfChanged(confirmedThreatBadgeView, targetConfirmedPx)
             if (confirmedThreatBadgeView.paddingLeft != targetConfirmedHPad ||
@@ -823,7 +880,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         maxSecondaryRows: Int = MAX_SECONDARY_BOGEY_ROWS,
         capabilities: DetectorCapabilities? = null,
         normalizedBogeys: List<Bogey> = emptyList(),
-        muteReason: String? = null
+        muteReason: String? = null,
+        ioKaGhostTailDurationSec: Int = com.example.state.RadarAppState.settings.value.ioKaGhostTailDurationSec
     ) {
         if (capabilities != null) {
             activeCapabilities = capabilities
@@ -949,13 +1007,16 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         } else {
             emptySet()
         }
+        val configuredGhostTailSec = ioKaGhostTailDurationSec.coerceIn(0, MAX_GHOST_TAIL_SECONDS)
+        val clampedGhostSec = ghostRemainingSec.coerceIn(0, MAX_GHOST_TAIL_SECONDS)
+        val effectiveGhostTail = isGhostTail && clampedGhostSec > 0 && configuredGhostTailSec > 0
         lastMutedSeconds = mutedRemainingSeconds.coerceAtLeast(0)
-        lastIsGhostTail = isGhostTail
-        lastGhostRemainingSec = ghostRemainingSec.coerceAtLeast(0)
-        lastIsInstantOnHit = primary.isInstantOn
+        lastIsGhostTail = effectiveGhostTail
+        lastGhostRemainingSec = if (effectiveGhostTail) clampedGhostSec else 0
+        lastIsInstantOnHit = primary.isInstantOn && !(isGhostTail && !effectiveGhostTail)
         lastIsCorrelatedThreat = primary.isCorrelatedThreat
-        lastIsCritical = isGhostTail ||
-            primary.isInstantOn ||
+        lastIsCritical = effectiveGhostTail ||
+            lastIsInstantOnHit ||
             primary.isCorrelatedThreat ||
             primary.band == RadarBand.LASER ||
             primary.band == RadarBand.KA ||
@@ -964,7 +1025,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val primaryDetailSuppression = primary.detailLabel?.takeIf { hasExplicitMuteReasonKeyword(it) }
         val resolvedMuteReason = muteReason?.takeIf { it.isNotBlank() } ?: primaryDetailSuppression
         lastMuteReason = resolvedMuteReason
-        lastIsSilent = if (isGhostTail) {
+        lastIsSilent = if (effectiveGhostTail) {
             false
         } else {
             isMuted ||
@@ -1031,13 +1092,20 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         }
 
         // 2. Right Top: Primary Threat Band + Exact GHz + Status Chips + Full-Width Segmented Meter
-        val ioLabel = when {
-            isGhostTail -> "IO ${lastGhostRemainingSec.coerceIn(1, 6)}s"
-            primary.isInstantOn -> "IO HIT"
+        val ioFullLabel = when {
+            effectiveGhostTail -> formatIoGhostTailFullLabel(lastGhostRemainingSec, configuredGhostTailSec)
+            !isGhostTail && primary.isInstantOn -> "IO HIT"
             else -> ""
         }
+        val ioCompactLabel = when {
+            effectiveGhostTail -> formatIoGhostTailCompactLabel(lastGhostRemainingSec, configuredGhostTailSec)
+            !isGhostTail && primary.isInstantOn -> "IO"
+            else -> ""
+        }
+        lastIoBadgeFullLabel = ioFullLabel
+        lastIoBadgeCompactLabel = ioCompactLabel
         val hasCompanionHeaderChip = lastIsSilent ||
-            ioLabel.isNotEmpty() ||
+            ioFullLabel.isNotEmpty() ||
             primary.isCorrelatedThreat ||
             overflowCount > 0
         val primaryLabel = formatPrimaryHeaderTitle(
@@ -1047,10 +1115,11 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         )
         if (primaryTitleView.text != primaryLabel) primaryTitleView.text = primaryLabel
 
-        if (ioLabel.isNotEmpty()) {
-            if (ioHitBadgeView.text != ioLabel) ioHitBadgeView.text = ioLabel
+        if (ioFullLabel.isNotEmpty()) {
+            if (ioHitBadgeView.text != ioFullLabel) ioHitBadgeView.text = ioFullLabel
             ioHitBadgeView.visibility = View.VISIBLE
         } else {
+            if (ioHitBadgeView.text.isNotEmpty()) ioHitBadgeView.text = ""
             ioHitBadgeView.visibility = View.GONE
         }
 
@@ -1116,6 +1185,10 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             if (supportsArrows && primary.direction != RadarDirection.UNKNOWN) {
                 append(", ")
                 append(primary.direction.name.lowercase(Locale.US))
+            }
+            if (ioFullLabel.isNotEmpty()) {
+                append(", ")
+                append(ioFullLabel)
             }
             if (primary.isCorrelatedThreat) {
                 append(", confirmed")

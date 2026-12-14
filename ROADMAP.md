@@ -2,19 +2,13 @@
 
 This document outlines the current baseline, upcoming release phases, future feature ideas, and the final path toward an official Google Play Store release.
 
-## Current Baseline: Build 81 (`81.11.13`)
-* **Uniden BLE Discovery:** Pairing-mode matching for unbonded detectors advertising suffixed names (`R8W@*`, `R8@*`, `R4@*`, `R9@*`, with or without the `Uniden` prefix) even when the service UUID is omitted, plus unfiltered manual and screen-on scanning.
-* **Valentine 1 Gen2 BLE:** Bond-free discovery for `V1G2*` and the ESP service UUID, non-connectable advertisement filtering, corrected notify UUID handling, and strict FIFO startup handshakes.
-* **W-Model Labels & Mute State:** Preserved `W` model suffixes (`R4W`, `R8W`, `R9W`) across Devices, Cockpit, Copilot, and Diagnostics, alongside reactive Devices mute timers.
-* **Band Attribution & Mixed-Band Mute:** Frequency-window reconciliation keeping 24 GHz K-band hits separate from concurrent Ka alerts, and fixes for mixed K/Ka mute suppression.
-* **Android Auto HUD & Map Polish:** Fixed `CONFIRMED` badge clipping on 720p displays, initial top-HUD drop before Coolwalk settles, transitional heatmap zoom seams, slow highway-mode retention, direction-aware Free Drive street numbers, and `.txt` GPX 1.1 exports.
-
----
-
-## Phase 11.14: Maintenance, Backups & Routing Polish
-* **Phone Map Performance:** Pause inactive phone `MapView` instances cleanly and pool map markers in the navigation canvas to reduce battery drain and frame stutter.
-* **Complete JSON Backups:** Expand backup export and import so GPS-loss mute zones and user-locked or deleted road controls round-trip alongside lockouts and vehicle profiles.
-* **Zero-Key Routing Clarity:** Add a clear indicator when using zero-key OSRM routing so drivers know when toll/highway avoidance or live traffic metadata is limited compared to TomTom.
+## Current Baseline: Build 82 (`82.11.14`)
+* **Phone Map Performance & Marker Pooling (`F-10` / `F-11`):** Pauses inactive phone `MapView` instances cleanly during Android Auto projection or backgrounding (`shouldKeepPhoneMapActive`), and reuses bounded marker pools (`<= 32` road controls, `<= 64` WzSabre) and keyed LRU drawable caches with signature gating in the phone navigation canvas.
+* **Curated & Full Room v7 JSON Backups (`F-12`):** Expands SAF JSON export/import (`HeatmapBackupCodec`) with a Curated default (alerts, mute zones, GPS-loss mute zones, user-locked/deleted road controls, and non-OSM cameras) plus an optional Full mode toggle (passive learned road controls + cached OSM cameras) and 3-tier conflict-resolution merging without exporting `ApiKeyVault` secrets.
+* **Zero-Key OSRM Routing Clarity (`F-13`):** Displays a non-blocking **Free OSRM** warning indicator on Phone Route Overview, Android Auto Route Overview, and one-time per route `CarToast` when toll/highway avoidance or live traffic metadata is unavailable without a TomTom key, clearing immediately on TomTom recovery or route end.
+* **Customizable Lockout Geometry & IO Ka Ghost Tail Parity:** Adds Enthusiast-siloed `Default Lockout Radius` (`100–300 m`), `Default Heading Cone` (`20°–60°`), and `IO Ka Ghost Tail` (`0–10 s`, default `6 s`) sliders alongside unified `IO HIT • Xs` / `IO • Xs` badge parity across Phone Cockpit and Android Auto.
+* **Honor-System Support & Spoiler-Free Help Guide:** Updates First-Install Wizard and `!BuildConfig.IS_PLAY_STORE`-gated About support actions (`radarhud@gmail.com` Zelle/PayPal) alongside a clean, spoiler-free Help Guide.
+* **BLE Discovery, W-Model Labels & HUD Foundation (Build 81 baseline):** Retained unbonded Uniden (`R8W@*`, `R4@*`, `R9@*`) and V1 Gen2 BLE discovery, visual-only `R4W`/`R8W`/`R9W` labels across Devices, Cockpit, and Copilot, frequency-window K/Ka attribution, mute re-latch protection, `.txt` GPX 1.1 exports, and top-HUD/heatmap zoom refinements.
 
 ---
 

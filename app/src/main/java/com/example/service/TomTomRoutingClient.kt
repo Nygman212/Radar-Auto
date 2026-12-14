@@ -11,6 +11,7 @@ import com.example.state.OpenRouteStep
 import com.example.state.RadarAppState
 import com.example.state.RouteDestination
 import com.example.state.RouteLaneSection
+import com.example.state.RoutingFallbackNotice
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
@@ -44,8 +45,21 @@ object TomTomRoutingClient {
     data class RouteFetchOutcome(
         val routes: List<OpenRoutePlan>,
         val timedOut: Boolean = false,
-        val networkError: Boolean = false
+        val networkError: Boolean = false,
+        val usedOsrmFallback: Boolean = false,
+        val fallbackReason: String? = null,
+        val httpStatusCode: Int? = null
     )
+
+    internal fun resolvePreFlightFallbackReason(): String? {
+        if (MapsConfig.tomTomApiKey() == null) {
+            return RoutingFallbackNotice.REASON_NO_TOMTOM_KEY
+        }
+        if (MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROUTING)) {
+            return RoutingFallbackNotice.REASON_TOMTOM_QUOTA_OR_AUTH
+        }
+        return null
+    }
 
     private val activeCalls: MutableSet<Call> = java.util.Collections.synchronizedSet(mutableSetOf())
 
@@ -81,13 +95,15 @@ object TomTomRoutingClient {
         timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
     ): RouteFetchOutcome {
         val apiKey = MapsConfig.tomTomApiKey()
-        if (apiKey == null || MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROUTING)) {
+        val preFlightReason = resolvePreFlightFallbackReason()
+        if (apiKey == null || preFlightReason != null) {
             return fetchOsrmFallbackRoutesSuspend(
                 origin = origin,
                 destination = destination,
                 waypoint = waypoint,
                 maxAlternatives = maxAlternatives,
-                timeoutMs = timeoutMs
+                timeoutMs = timeoutMs,
+                fallbackReason = preFlightReason ?: RoutingFallbackNotice.REASON_NO_TOMTOM_KEY
             )
         }
         val url = buildRoutingUrl(
@@ -108,7 +124,7 @@ object TomTomRoutingClient {
 
         val effectiveTimeoutMs = timeoutMs.coerceIn(1_000L, ROUTE_REQUEST_TIMEOUT_MS)
         val startMs = SystemClock.elapsedRealtime()
-        var hitUnauthorized = false
+        var hitAuthOrQuota = false
         var activeCall: Call? = null
         val outcome = withTimeoutOrNull(effectiveTimeoutMs) {
             suspendCancellableCoroutine<RouteFetchOutcome> { cont ->
@@ -136,7 +152,8 @@ object TomTomRoutingClient {
                             RouteFetchOutcome(
                                 routes = emptyList(),
                                 timedOut = isCallTimeout,
-                                networkError = true
+                                networkError = true,
+                                fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
                             )
                         )
                     }
@@ -147,9 +164,10 @@ object TomTomRoutingClient {
                         val result = runCatching {
                             response.use { resp ->
                                 if (!resp.isSuccessful) {
-                                    if (resp.code == 401 || resp.code == 403) {
+                                    val isAuthOrQuota = resp.code == 401 || resp.code == 403 || resp.code == 429
+                                    if (isAuthOrQuota) {
                                         MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
-                                        hitUnauthorized = true
+                                        hitAuthOrQuota = true
                                     }
                                     RadarAppState.recordTomTomApiResult(
                                         httpCode = resp.code,
@@ -157,7 +175,17 @@ object TomTomRoutingClient {
                                         endpoint = "Routing"
                                     )
                                     Log.w(TAG, "TomTom routing HTTP ${resp.code}")
-                                    RouteFetchOutcome(emptyList(), timedOut = false, networkError = false)
+                                    RouteFetchOutcome(
+                                        routes = emptyList(),
+                                        timedOut = false,
+                                        networkError = false,
+                                        fallbackReason = if (isAuthOrQuota) {
+                                            RoutingFallbackNotice.REASON_TOMTOM_QUOTA_OR_AUTH
+                                        } else {
+                                            RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+                                        },
+                                        httpStatusCode = resp.code
+                                    )
                                 } else {
                                     RadarAppState.recordTomTomApiResult(
                                         httpCode = resp.code,
@@ -166,7 +194,18 @@ object TomTomRoutingClient {
                                     )
                                     val body = resp.body?.string().orEmpty()
                                     val ranked = parseTomTomRoutesJson(body, destination, origin)
-                                    RouteFetchOutcome(routes = ranked, timedOut = false, networkError = false)
+                                    RouteFetchOutcome(
+                                        routes = ranked,
+                                        timedOut = false,
+                                        networkError = false,
+                                        usedOsrmFallback = false,
+                                        fallbackReason = if (ranked.isEmpty()) {
+                                            RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+                                        } else {
+                                            null
+                                        },
+                                        httpStatusCode = resp.code
+                                    )
                                 }
                             }
                         }.getOrElse { err ->
@@ -178,7 +217,12 @@ object TomTomRoutingClient {
                                 endpoint = "Routing"
                             )
                             Log.w(TAG, "TomTom routing response read failed")
-                            RouteFetchOutcome(emptyList(), timedOut = isCallTimeout, networkError = true)
+                            RouteFetchOutcome(
+                                routes = emptyList(),
+                                timedOut = isCallTimeout,
+                                networkError = true,
+                                fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+                            )
                         }
                         if (cont.isActive) {
                             cont.resume(result)
@@ -193,14 +237,15 @@ object TomTomRoutingClient {
                 runCatching { call.cancel() }
             }
         }
-        if (hitUnauthorized) {
+        if (hitAuthOrQuota) {
             val remainingTimeoutMs = (effectiveTimeoutMs - (SystemClock.elapsedRealtime() - startMs)).coerceAtLeast(1_000L)
             return fetchOsrmFallbackRoutesSuspend(
                 origin = origin,
                 destination = destination,
                 waypoint = waypoint,
                 maxAlternatives = maxAlternatives,
-                timeoutMs = remainingTimeoutMs
+                timeoutMs = remainingTimeoutMs,
+                fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_QUOTA_OR_AUTH
             )
         }
         if (outcome != null) return outcome
@@ -212,7 +257,12 @@ object TomTomRoutingClient {
             endpoint = "Routing"
         )
         Log.w(TAG, "TomTom routing timed out after ${effectiveTimeoutMs}ms")
-        return RouteFetchOutcome(emptyList(), timedOut = true, networkError = true)
+        return RouteFetchOutcome(
+            routes = emptyList(),
+            timedOut = true,
+            networkError = true,
+            fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
+        )
     }
 
     fun fetchRoutes(
@@ -259,7 +309,7 @@ object TomTomRoutingClient {
                 call.execute().use { resp ->
                     val elapsedMs = SystemClock.elapsedRealtime() - startMs
                     if (!resp.isSuccessful) {
-                        if (resp.code == 401 || resp.code == 403) {
+                        if (resp.code == 401 || resp.code == 403 || resp.code == 429) {
                             MapsConfig.recordUnauthorizedResponse(TomTomEndpointFamily.ROUTING)
                             hitUnauthorized = true
                         }
@@ -338,8 +388,12 @@ object TomTomRoutingClient {
         destination: RouteDestination,
         waypoint: LatLngPoint?,
         maxAlternatives: Int,
-        timeoutMs: Long
+        timeoutMs: Long,
+        fallbackReason: String? = null
     ): RouteFetchOutcome {
+        val resolvedFallbackReason = fallbackReason
+            ?: resolvePreFlightFallbackReason()
+            ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
         val url = buildOsrmFallbackUrl(origin, destination, waypoint, maxAlternatives)
         val req = Request.Builder()
             .url(url)
@@ -363,7 +417,15 @@ object TomTomRoutingClient {
                         if (!cont.isActive) return
                         val isCallTimeout = e is java.io.InterruptedIOException ||
                             e.message?.contains("timeout", ignoreCase = true) == true
-                        cont.resume(RouteFetchOutcome(emptyList(), timedOut = isCallTimeout, networkError = true))
+                        cont.resume(
+                            RouteFetchOutcome(
+                                routes = emptyList(),
+                                timedOut = isCallTimeout,
+                                networkError = true,
+                                usedOsrmFallback = false,
+                                fallbackReason = resolvedFallbackReason
+                            )
+                        )
                     }
 
                     override fun onResponse(call: Call, response: Response) {
@@ -371,15 +433,35 @@ object TomTomRoutingClient {
                         val result = runCatching {
                             response.use { resp ->
                                 if (!resp.isSuccessful) {
-                                    RouteFetchOutcome(emptyList(), timedOut = false, networkError = true)
+                                    RouteFetchOutcome(
+                                        routes = emptyList(),
+                                        timedOut = false,
+                                        networkError = true,
+                                        usedOsrmFallback = false,
+                                        fallbackReason = resolvedFallbackReason,
+                                        httpStatusCode = resp.code
+                                    )
                                 } else {
                                     val body = resp.body?.string().orEmpty()
                                     val parsed = parseOsrmRoutesJson(body, destination, origin)
-                                    RouteFetchOutcome(routes = parsed, timedOut = false, networkError = false)
+                                    RouteFetchOutcome(
+                                        routes = parsed,
+                                        timedOut = false,
+                                        networkError = false,
+                                        usedOsrmFallback = parsed.isNotEmpty(),
+                                        fallbackReason = resolvedFallbackReason,
+                                        httpStatusCode = resp.code
+                                    )
                                 }
                             }
                         }.getOrElse {
-                            RouteFetchOutcome(emptyList(), timedOut = false, networkError = true)
+                            RouteFetchOutcome(
+                                routes = emptyList(),
+                                timedOut = false,
+                                networkError = true,
+                                usedOsrmFallback = false,
+                                fallbackReason = resolvedFallbackReason
+                            )
                         }
                         if (cont.isActive) cont.resume(result)
                     }
@@ -392,7 +474,13 @@ object TomTomRoutingClient {
                 runCatching { call.cancel() }
             }
         }
-        return outcome ?: RouteFetchOutcome(emptyList(), timedOut = true, networkError = true)
+        return outcome ?: RouteFetchOutcome(
+            routes = emptyList(),
+            timedOut = true,
+            networkError = true,
+            usedOsrmFallback = false,
+            fallbackReason = resolvedFallbackReason
+        )
     }
 
     internal fun fetchOsrmFallbackRoutes(

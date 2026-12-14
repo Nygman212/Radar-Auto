@@ -60,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auto.RadarBandMeterRenderer
 import com.example.state.AdapterType
@@ -74,6 +75,7 @@ import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.RadarHudSettings
 import com.example.state.TrackedBogey
+import com.example.state.UnidenAlert
 import com.example.state.UnidenAutomationState
 import com.example.state.UnidenConnectionState
 import com.example.state.UnidenDetectorModel
@@ -113,12 +115,27 @@ internal fun ActiveBandBogeyTelemetryCard(
     v1AnalyzerMode: V1AnalyzerModeOption = RadarAppState.v1AnalyzerMode.value,
     onSelectV1AnalyzerMode: (V1AnalyzerModeOption) -> Unit = {},
     normalizedBogeys: List<Bogey> = emptyList(),
+    activeRadarAlert: UnidenAlert? = null,
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
     val isConnected = connectionState is UnidenConnectionState.Connected
     val connectedDeviceName = (connectionState as? UnidenConnectionState.Connected)?.deviceName
     val supportsArrows = detectorCapabilities.supportsArrows
+    val supportsFrequency = detectorCapabilities.supportsFrequency
+    val observedActiveRadarAlert by RadarAppState.activeRadarAlert.collectAsStateWithLifecycle()
+    val resolvedActiveRadarAlert = activeRadarAlert ?: observedActiveRadarAlert
+    val configuredGhostTailDurationSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
+    val activeGhostAlert = resolvedActiveRadarAlert?.takeIf { alert ->
+        !alert.isJunked &&
+            alert.isGhostTail &&
+            alert.ghostTailRemainingSec > 0 &&
+            configuredGhostTailDurationSec > 0
+    }
+    val activeGhostRemainingSec = activeGhostAlert?.ghostTailRemainingSec?.coerceIn(1, 10) ?: 0
+    val isExpiredOrDisabledGhostTail = resolvedActiveRadarAlert != null &&
+        resolvedActiveRadarAlert.isGhostTail &&
+        activeGhostAlert == null
     val modelName = UnidenDetectorModel.displayModelName(
         detectorCapabilities.modelName.ifBlank { "Radar Detector" },
         connectedDeviceName
@@ -132,27 +149,122 @@ internal fun ActiveBandBogeyTelemetryCard(
         )
     }
 
-    val prioritySortedBogeys = remember(trackedBogeys, normalizedBogeys, supportsArrows) {
+    val prioritySortedBogeys = remember(
+        trackedBogeys,
+        normalizedBogeys,
+        supportsArrows,
+        supportsFrequency,
+        activeGhostAlert
+    ) {
         val cleanTracked = trackedBogeys.filterNot { it.isJunked }
         val cleanNormalized = normalizedBogeys.filterNot { it.isJunked }
-        val enriched = cleanTracked.map { bogey ->
-            val bogeyMhz = Bogey.normalizeGhzToMhz(bogey.frequencyGhz)
-            val matchingNorm = cleanNormalized.firstOrNull { norm ->
-                norm.band == bogey.band && (
-                    norm.id == bogey.key ||
-                        (norm.frequencyMhz != null && bogeyMhz != null &&
-                            kotlin.math.abs(norm.frequencyMhz - bogeyMhz) <= 5)
-                    )
+        val baseBogeys: List<TrackedBogey> = when {
+            cleanTracked.isNotEmpty() -> cleanTracked.map { bogey ->
+                val resolvedBand = com.example.state.resolveBandForFrequencyGhz(bogey.band, bogey.frequencyGhz)
+                val bogeyMhz = Bogey.normalizeGhzToMhz(bogey.frequencyGhz)
+                val matchingNorm = cleanNormalized.firstOrNull { norm ->
+                    com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz) == resolvedBand && (
+                        norm.id == bogey.key ||
+                            norm.id == bogey.alertId ||
+                            (norm.frequencyMhz != null && bogeyMhz != null &&
+                                kotlin.math.abs(norm.frequencyMhz - bogeyMhz) <= 10)
+                        )
+                }
+                val candidateFreqGhz = matchingNorm?.frequencyMhz?.let { Bogey.mhzToGhz(it) } ?: bogey.frequencyGhz
+                val sanitizedFreqGhz = if (supportsFrequency && resolvedBand != RadarBand.LASER) {
+                    com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, candidateFreqGhz)
+                        ?: com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, bogey.frequencyGhz)
+                } else {
+                    null
+                }
+                val effectiveDir = if (supportsArrows) {
+                    matchingNorm?.direction?.takeIf { it != RadarDirection.UNKNOWN } ?: bogey.direction
+                } else {
+                    RadarDirection.UNKNOWN
+                }
+                bogey.copy(
+                    band = resolvedBand,
+                    frequencyGhz = sanitizedFreqGhz,
+                    direction = effectiveDir,
+                    isPriority = matchingNorm?.isPriority ?: bogey.isPriority
+                )
             }
-            val normalizedFreqGhz = matchingNorm?.frequencyMhz?.let { Bogey.mhzToGhz(it) } ?: bogey.frequencyGhz
-            val effectiveDir = if (supportsArrows) bogey.direction else RadarDirection.UNKNOWN
-            bogey.copy(
-                frequencyGhz = normalizedFreqGhz,
-                direction = effectiveDir,
-                isPriority = matchingNorm?.isPriority ?: bogey.isPriority
-            )
+            cleanNormalized.isNotEmpty() -> cleanNormalized.map { norm ->
+                val resolvedBand = com.example.state.resolveBandForFrequencyMhz(norm.band, norm.frequencyMhz)
+                TrackedBogey(
+                    key = norm.id,
+                    alertId = norm.id,
+                    band = resolvedBand,
+                    frequencyGhz = if (supportsFrequency && resolvedBand != RadarBand.LASER) {
+                        com.example.state.sanitizeFrequencyGhzForBand(resolvedBand, Bogey.mhzToGhz(norm.frequencyMhz))
+                    } else {
+                        null
+                    },
+                    direction = if (supportsArrows) norm.direction else RadarDirection.UNKNOWN,
+                    signalBars = norm.signalStrength.coerceIn(1, 8),
+                    maxBars = 8,
+                    status = if (norm.isMuted) BogeyTelemetryStatus.LOCKED_OUT else BogeyTelemetryStatus.LIVE_THREAT,
+                    isPriority = norm.isPriority
+                )
+            }
+            else -> emptyList()
         }
-        RadarBandMeterRenderer.sortBogeysByPriority(enriched)
+
+        val withGhostTail: List<TrackedBogey> = if (activeGhostAlert != null) {
+            val ghostBand = com.example.state.resolveBandForFrequencyGhz(
+                activeGhostAlert.band,
+                activeGhostAlert.frequencyGhz
+            )
+            val ghostFreqGhz = if (supportsFrequency && ghostBand != RadarBand.LASER) {
+                com.example.state.sanitizeFrequencyGhzForBand(ghostBand, activeGhostAlert.frequencyGhz)
+            } else {
+                null
+            }
+            val ghostDir = if (supportsArrows) activeGhostAlert.direction else RadarDirection.UNKNOWN
+            val ghostMaxBars = activeGhostAlert.maxBars.coerceAtLeast(1)
+            val ghostPeakBars = activeGhostAlert.signalBars.coerceIn(1, ghostMaxBars)
+            val matchedIndex = baseBogeys.indexOfFirst { matchesGhostTailAlert(it, activeGhostAlert) }
+            if (matchedIndex >= 0) {
+                baseBogeys.mapIndexed { idx, existing ->
+                    if (idx == matchedIndex) {
+                        existing.copy(
+                            band = ghostBand,
+                            frequencyGhz = ghostFreqGhz ?: existing.frequencyGhz,
+                            direction = if (supportsArrows) {
+                                ghostDir.takeIf { it != RadarDirection.UNKNOWN } ?: existing.direction
+                            } else {
+                                RadarDirection.UNKNOWN
+                            },
+                            signalBars = maxOf(existing.signalBars, ghostPeakBars),
+                            maxBars = maxOf(existing.maxBars, ghostMaxBars),
+                            status = BogeyTelemetryStatus.LIVE_THREAT,
+                            isInstantOn = true,
+                            isCorrelatedThreat = existing.isCorrelatedThreat || activeGhostAlert.isCorrelatedThreat,
+                            isPriority = true
+                        )
+                    } else {
+                        existing
+                    }
+                }
+            } else {
+                baseBogeys + TrackedBogey(
+                    key = "ghost_${activeGhostAlert.id}",
+                    alertId = activeGhostAlert.id,
+                    band = ghostBand,
+                    frequencyGhz = ghostFreqGhz,
+                    direction = ghostDir,
+                    signalBars = ghostPeakBars,
+                    maxBars = ghostMaxBars,
+                    status = BogeyTelemetryStatus.LIVE_THREAT,
+                    isInstantOn = true,
+                    isCorrelatedThreat = activeGhostAlert.isCorrelatedThreat,
+                    isPriority = true
+                )
+            }
+        } else {
+            baseBogeys
+        }
+        RadarBandMeterRenderer.sortBogeysByPriority(withGhostTail)
     }
 
     val hasLiveThreat = prioritySortedBogeys.any { it.status == BogeyTelemetryStatus.LIVE_THREAT }
@@ -420,14 +532,30 @@ internal fun ActiveBandBogeyTelemetryCard(
                         modifier = Modifier.testTag("cockpit_active_bogeys_list")
                     ) {
                         prioritySortedBogeys.forEach { bogey ->
+                            val rowGhostRemainingSec = if (
+                                activeGhostAlert != null &&
+                                matchesGhostTailAlert(bogey, activeGhostAlert)
+                            ) {
+                                activeGhostRemainingSec
+                            } else {
+                                0
+                            }
+                            val suppressStaleGhostIo = isExpiredOrDisabledGhostTail &&
+                                resolvedActiveRadarAlert != null &&
+                                matchesGhostTailAlert(bogey, resolvedActiveRadarAlert)
                             TrackedBogeyRow(
                                 bogey = bogey,
                                 supportsArrows = supportsArrows,
-                                activeMuteRemainingSec = if (bogey.status == BogeyTelemetryStatus.LIVE_THREAT) {
+                                activeMuteRemainingSec = if (
+                                    bogey.status == BogeyTelemetryStatus.LIVE_THREAT &&
+                                    rowGhostRemainingSec <= 0
+                                ) {
                                     activeMuteRemainingSec
                                 } else {
                                     0
                                 },
+                                ghostTailRemainingSec = rowGhostRemainingSec,
+                                suppressStaleIoBadge = suppressStaleGhostIo,
                                 onTapBogey = { onMuteBogey(bogey) },
                                 onLockoutActive = onLockoutActive
                             )
@@ -676,11 +804,15 @@ private fun TrackedBogeyRow(
     bogey: TrackedBogey,
     supportsArrows: Boolean,
     activeMuteRemainingSec: Int,
+    ghostTailRemainingSec: Int = 0,
+    suppressStaleIoBadge: Boolean = false,
     onTapBogey: () -> Unit,
     onLockoutActive: () -> Unit
 ) {
     val tc = RadarTheme.colors
     val isLive = bogey.status == BogeyTelemetryStatus.LIVE_THREAT
+    val activeGhostSec = ghostTailRemainingSec.coerceIn(0, 10)
+    val isGhostTailRow = activeGhostSec > 0
     val rowAccent = when (bogey.status) {
         BogeyTelemetryStatus.LIVE_THREAT -> if (bogey.band == RadarBand.LASER || bogey.band == RadarBand.KA) {
             tc.dangerAccent
@@ -695,7 +827,7 @@ private fun TrackedBogeyRow(
         BogeyTelemetryStatus.LOCKED_OUT -> tc.infoBg to tc.onInfo
         BogeyTelemetryStatus.BSM -> tc.card to tc.textSecondary
     }
-    val canLockOut = isLive && (bogey.band == RadarBand.K || bogey.band == RadarBand.X)
+    val canLockOut = isLive && !isGhostTailRow && (bogey.band == RadarBand.K || bogey.band == RadarBand.X)
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -786,11 +918,19 @@ private fun TrackedBogeyRow(
                         softWrap = false,
                         modifier = Modifier.padding(vertical = 3.dp)
                     )
-                    if (bogey.isInstantOn) {
+                    if (isGhostTailRow) {
+                        SolidStatusBadge(
+                            text = "IO HIT • ${activeGhostSec}s",
+                            containerColor = tc.dangerBg,
+                            contentColor = tc.onDanger,
+                            modifier = Modifier.testTag("cockpit_io_hit_ghost_tail_badge")
+                        )
+                    } else if (bogey.isInstantOn && !suppressStaleIoBadge) {
                         SolidStatusBadge(
                             text = "I/O",
                             containerColor = tc.dangerBg,
-                            contentColor = tc.onDanger
+                            contentColor = tc.onDanger,
+                            modifier = Modifier.testTag("cockpit_io_hit_badge")
                         )
                     }
                     if (activeMuteRemainingSec > 0) {
@@ -922,4 +1062,16 @@ private fun BogeySignalMeter(
             )
         }
     }
+}
+
+private fun matchesGhostTailAlert(bogey: TrackedBogey, ghost: UnidenAlert): Boolean {
+    val ghostBand = com.example.state.resolveBandForFrequencyGhz(ghost.band, ghost.frequencyGhz)
+    val bogeyBand = com.example.state.resolveBandForFrequencyGhz(bogey.band, bogey.frequencyGhz)
+    if (bogeyBand != ghostBand) return false
+    if (bogey.alertId == ghost.id || bogey.key == ghost.id || bogey.key == "ghost_${ghost.id}") {
+        return true
+    }
+    val bogeyMhz = Bogey.normalizeGhzToMhz(bogey.frequencyGhz)
+    val ghostMhz = ghost.frequencyMhz ?: Bogey.normalizeGhzToMhz(ghost.frequencyGhz)
+    return bogeyMhz != null && ghostMhz != null && kotlin.math.abs(bogeyMhz - ghostMhz) <= 10
 }

@@ -245,6 +245,7 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
     val routePois = RadarAppState.routePois
     val activePitStop = RadarAppState.activePitStop
     val trafficSavingsNotice = RadarAppState.trafficSavingsNotice
+    val routingFallbackNotice = RadarAppState.routingFallbackNotice
     val currentRoadName = RadarAppState.currentRoadName
     val trafficIncidents = RadarAppState.trafficIncidents
     val favoriteEtas = RadarAppState.favoriteEtas
@@ -663,6 +664,11 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
                 RadarAppState.updateLearnedRoadControls(
                     entities.map { com.example.service.RoadControlLearningEngine.toDomainModel(it) }
                 )
+            }
+        }
+        viewModelScope.launch {
+            alertDbRepository.observeGpsLossMuteZones().collect { entities ->
+                RadarAppState.updateGpsLossZones(entities.map { it.toModel() })
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -2434,9 +2440,28 @@ class RadarHudViewModel(application: Application) : AndroidViewModel(application
         heatmapDelegate.updateAutoMuteZoneRadius(zoneId, radiusMeters)
     fun deleteEncounterById(alertId: String) = heatmapDelegate.deleteEncounterById(alertId)
     fun deleteClusterEncounters(alertIds: List<String>) = heatmapDelegate.deleteClusterEncounters(alertIds)
-    suspend fun exportHeatmapBackupJson(): String = heatmapDelegate.exportHeatmapBackupJson()
+    suspend fun exportHeatmapBackupJson(
+        includeAutoLearnedAndCachedOsm: Boolean = false
+    ): String = heatmapDelegate.exportHeatmapBackupJson(
+        includeAutoLearnedAndCachedOsm = includeAutoLearnedAndCachedOsm
+    )
+
     suspend fun importHeatmapBackupJson(rawJson: String): Result<MergeBackupPlan> =
-        heatmapDelegate.importHeatmapBackupJson(rawJson)
+        heatmapDelegate.importHeatmapBackupJson(rawJson).onSuccess { plan ->
+            if (plan.trafficCamerasAdded > 0) {
+                runCatching {
+                    val status = RadarAppState.trafficCameraDbStatus.value
+                    settingsStore.saveTrafficCameraDbMetadata(
+                        speedCameraCount = status.speedCameraCount,
+                        redLightCameraCount = status.redLightCameraCount,
+                        combinedCameraCount = status.combinedCameraCount,
+                        totalCameraCount = status.totalCameraCount,
+                        lastUpdatedMs = System.currentTimeMillis(),
+                        lastMirrorLabel = status.lastMirrorLabel
+                    )
+                }
+            }
+        }
     fun pruneExpired30DayHistory() = heatmapDelegate.pruneExpired30DayHistory()
     fun clearAllAlertHistory() = heatmapDelegate.clearAllAlertHistory()
     fun toggleLockoutRule(ruleId: String) = heatmapDelegate.toggleAutoMuteZone(ruleId)

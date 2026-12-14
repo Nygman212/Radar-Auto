@@ -12,6 +12,7 @@ import com.example.state.Bogey
 import com.example.state.BogeyTelemetryStatus
 import com.example.state.DetectorCapabilities
 import com.example.state.DetectorCommand
+import com.example.state.DriverModeSilo
 import com.example.state.GeoLockoutRule
 import com.example.state.LowLevelAlertPolicy
 import com.example.state.RadarAppState
@@ -161,6 +162,16 @@ class UnidenTelemetryCoordinator(
         lastSpeedQuietMuteAlertId = null
         hardwareMutedBySpeedSuppressionAlertId = null
         hardwareMutedBySpeedSuppressionBand = null
+    }
+
+    private fun syncEffectiveGhostTailDurationMs(
+        settings: RadarHudSettings = RadarAppState.settings.value
+    ): Long {
+        val activeMode = RadarAppState.driverMode.value
+        val effectiveDurationMs = DriverModeSilo
+            .effectiveIoKaGhostTailDurationSec(activeMode, settings) * 1_000L
+        sessionManager.setGhostTailDurationMs(effectiveDurationMs)
+        return effectiveDurationMs
     }
 
     private fun isSpeedLimitSuppressionReason(reason: String?): Boolean {
@@ -621,6 +632,7 @@ class UnidenTelemetryCoordinator(
         val speedLimit = RadarAppState.speedLimitMph.value
         val roadName = resolveCurrentEncounterRoadName()
         val settings = RadarAppState.settings.value
+        syncEffectiveGhostTailDurationMs(settings)
 
         RadarAppState.enforceMuteExpirations(nowMs)
 
@@ -1736,7 +1748,9 @@ class UnidenTelemetryCoordinator(
 
     private fun publishGhostTailVisualState(update: SessionUpdate, nowMs: Long) {
         val ghostAlert = update.displayAlert ?: return
-        val remainingSec = update.ghostTailRemainingSec.coerceIn(1, 6)
+        val effectiveDurationMs = syncEffectiveGhostTailDurationMs()
+        val maxGhostSec = (SessionManager.MAX_GHOST_TAIL_DURATION_MS / 1_000L).toInt()
+        val remainingSec = update.ghostTailRemainingSec.coerceIn(1, maxGhostSec)
         RadarAppState.updateActiveRadarAlert(ghostAlert)
 
         val ghostFreqMhz = ghostAlert.frequencyMhz ?: Bogey.normalizeGhzToMhz(ghostAlert.frequencyGhz)
@@ -1761,7 +1775,7 @@ class UnidenTelemetryCoordinator(
                 lastSeenMs = nowMs
             ),
             nowMs = nowMs,
-            ttlMs = SessionManager.GHOST_TAIL_DURATION_MS + 1_000L
+            ttlMs = if (effectiveDurationMs > 0L) effectiveDurationMs + 1_000L else 0L
         )
         RadarAppState.updateRfIntelligence(
             bogeys = maxOf(RadarAppState.activeBogeyCount.value, 1),

@@ -785,31 +785,68 @@ internal class HeatmapViewModelDelegate(
         }
     }
 
-    suspend fun exportHeatmapBackupJson(): String {
-        val alerts = alertDbRepository.getAllAlertsSnapshot()
-        val zones = alertDbRepository.getAllZonesSnapshot()
-        val rejected = alertDbRepository.getAllRejectedSnapshot()
-        return HeatmapBackupCodec.encodeBackup(alerts = alerts, zones = zones, rejected = rejected)
+    suspend fun exportHeatmapBackupJson(
+        includeAutoLearnedAndCachedOsm: Boolean = false
+    ): String {
+        val snapshot = alertDbRepository.fetchBackupSnapshot(
+            includeAutoLearnedAndCachedOsm = includeAutoLearnedAndCachedOsm
+        )
+        return HeatmapBackupCodec.encodeBackup(
+            alerts = snapshot.alerts,
+            zones = snapshot.autoMuteZones,
+            rejected = snapshot.rejectedSuggestions,
+            gpsLossMuteZones = snapshot.gpsLossMuteZones,
+            learnedRoadControls = snapshot.learnedRoadControls,
+            trafficCameras = snapshot.trafficCameras,
+            importedTrafficCameras = snapshot.importedTrafficCameras,
+            includeAutoLearnedAndCachedOsm = includeAutoLearnedAndCachedOsm
+        )
     }
 
     suspend fun importHeatmapBackupJson(rawJson: String): Result<MergeBackupPlan> {
         return HeatmapBackupCodec.decodeBackup(rawJson).mapCatching { payload ->
-            val existingAlerts = alertDbRepository.getAllAlertsSnapshot()
-            val existingZones = alertDbRepository.getAllZonesSnapshot()
-            val existingRejected = alertDbRepository.getAllRejectedSnapshot()
+            val baseline = alertDbRepository.fetchFullRestoreBaseline()
             val plan = HeatmapBackupCodec.planMergeAndDeduplicate(
-                existingAlerts = existingAlerts,
-                existingZones = existingZones,
-                existingRejected = existingRejected,
-                payload = payload
+                existingAlerts = baseline.alerts,
+                existingZones = baseline.autoMuteZones,
+                existingRejected = baseline.rejectedSuggestions,
+                payload = payload,
+                existingGpsLossZones = baseline.gpsLossMuteZones,
+                existingRoadControls = baseline.learnedRoadControls,
+                existingTrafficCameras = baseline.trafficCameras,
+                existingImportedTrafficCameras = baseline.importedTrafficCameras
             )
-            alertDbRepository.upsertImportedRecords(
-                alerts = plan.newAlerts,
-                zones = plan.newZones,
-                rejected = plan.newRejected
-            )
+            alertDbRepository.applyMergedBackupPlan(plan)
+            refreshInMemoryStateAfterRestore(plan)
             RadarAppState.appendLog("BACKUP", plan.summaryMessage())
             plan
+        }
+    }
+
+    private suspend fun refreshInMemoryStateAfterRestore(plan: MergeBackupPlan) {
+        if (plan.gpsLossZonesAdded > 0) {
+            val refreshedGpsLoss = alertDbRepository.getAllGpsLossMuteZonesSnapshot()
+                .map { it.toModel() }
+            RadarAppState.updateGpsLossZones(refreshedGpsLoss)
+        }
+        if (plan.roadControlsMerged > 0) {
+            val refreshedControls = alertDbRepository.getLearnedRoadControlsSnapshot()
+                .map { RoadControlLearningEngine.toDomainModel(it) }
+            RadarAppState.updateLearnedRoadControls(refreshedControls)
+        }
+        if (plan.trafficCamerasAdded > 0) {
+            val baseCameras = alertDbRepository.getAllTrafficCamerasSnapshot()
+                .map { it.toModel() }
+            val importedCameras = alertDbRepository.getImportedCameras()
+                .map { it.toTrafficCamera() }
+            val nonSabreBase = baseCameras.filterNot { it.source.equals("SABRE", ignoreCase = true) }
+            val sabreAndImported = baseCameras.filter { it.source.equals("SABRE", ignoreCase = true) } +
+                importedCameras
+            val mergedCameras = TrafficCameraRepository.deduplicateCameras(
+                overpassCameras = nonSabreBase,
+                sabreCameras = sabreAndImported
+            )
+            RadarAppState.updateTrafficCameras(mergedCameras)
         }
     }
 

@@ -72,6 +72,8 @@ class SessionManager {
         const val PERSISTENCE_DEBOUNCE_MS: Long = 1_500L
         const val IO_HIT_MAX_ACTIVE_RF_MS: Long = 3_000L
         const val GHOST_TAIL_DURATION_MS: Long = 6_000L
+        const val MIN_GHOST_TAIL_DURATION_MS: Long = 0L
+        const val MAX_GHOST_TAIL_DURATION_MS: Long = 10_000L
         const val NON_KA_DROPOUT_BRIDGE_MS: Long = 2_800L
         const val STATIONARY_SPEED_THRESHOLD_MPH: Double = 3.0
         const val STATIONARY_RELOCK_WINDOW_MS: Long = 30_000L
@@ -303,6 +305,14 @@ class SessionManager {
     private var ghostSession: GhostTailSession? = null
     private var lastClosedSession: ClosedSessionMemory? = null
     private var lastSuppressedXBandAtMs: Long = 0L
+
+    @Volatile
+    var ghostTailDurationMs: Long = GHOST_TAIL_DURATION_MS
+        private set
+
+    fun setGhostTailDurationMs(durationMs: Long) {
+        ghostTailDurationMs = durationMs.coerceIn(MIN_GHOST_TAIL_DURATION_MS, MAX_GHOST_TAIL_DURATION_MS)
+    }
 
     val isGhostTailActive: Boolean
         get() = currentState == RadarSessionState.GHOST_TAIL && ghostSession != null
@@ -584,7 +594,8 @@ class SessionManager {
 
             // If active session was a short Ka burst (< 3,000 ms), preserve it in GHOST_TAIL rather than letting K/X noise drop it
             if (active.band == RadarBand.KA &&
-                (active.lastRfSeenAtMs - active.activeRfStartedAtMs).coerceAtLeast(0L) < IO_HIT_MAX_ACTIVE_RF_MS
+                (active.lastRfSeenAtMs - active.activeRfStartedAtMs).coerceAtLeast(0L) < IO_HIT_MAX_ACTIVE_RF_MS &&
+                ghostTailDurationMs > 0L
             ) {
                 return enterGhostTail(active, nowMs)
             }
@@ -863,8 +874,36 @@ class SessionManager {
     }
 
     private fun enterGhostTail(active: ActiveSession, nowMs: Long): SessionUpdate {
+        val configuredDurationMs = ghostTailDurationMs.coerceIn(
+            MIN_GHOST_TAIL_DURATION_MS,
+            MAX_GHOST_TAIL_DURATION_MS
+        )
         activeSession = null
         debounceCandidate = null
+        if (configuredDurationMs <= 0L) {
+            rememberClosedSession(
+                sessionId = active.sessionId,
+                band = active.band,
+                frequencyGhz = active.frequencyGhz,
+                frequencyMhz = active.frequencyMhz,
+                lastDirection = active.lastDirection,
+                closedAtMs = nowMs,
+                lat = active.anchorLat,
+                lng = active.anchorLng
+            )
+            ghostSession = null
+            currentState = RadarSessionState.IDLE
+            return SessionUpdate(
+                state = RadarSessionState.IDLE,
+                displayAlert = null,
+                isInstantOnHit = true,
+                isGhostTail = false,
+                ghostTailRemainingMs = 0L,
+                ghostTailRemainingSec = 0
+            )
+        }
+        val maxGhostSec = (MAX_GHOST_TAIL_DURATION_MS / 1_000L).toInt()
+        val initialRemainingSec = ceil(configuredDurationMs / 1_000.0).toInt().coerceIn(1, maxGhostSec)
         val ghost = GhostTailSession(
             sessionId = active.sessionId,
             templateAlert = active.latestAlert.copy(
@@ -876,7 +915,7 @@ class SessionManager {
                 direction = active.lastDirection,
                 isInstantOnHit = true,
                 isGhostTail = true,
-                ghostTailRemainingSec = (GHOST_TAIL_DURATION_MS / 1_000L).toInt(),
+                ghostTailRemainingSec = initialRemainingSec,
                 timestampMs = nowMs
             ),
             band = active.band,
@@ -886,7 +925,7 @@ class SessionManager {
             maxBars = active.maxBars,
             lastDirection = active.lastDirection,
             startedAtMs = nowMs,
-            expiresAtMs = nowMs + GHOST_TAIL_DURATION_MS,
+            expiresAtMs = nowMs + configuredDurationMs,
             anchorLat = active.anchorLat,
             anchorLng = active.anchorLng
         )
@@ -924,7 +963,8 @@ class SessionManager {
                 expiredGhostTail = true
             )
         }
-        val remainingSec = ceil(remainingMs / 1_000.0).toInt().coerceIn(1, 6)
+        val maxGhostSec = (MAX_GHOST_TAIL_DURATION_MS / 1_000L).toInt()
+        val remainingSec = ceil(remainingMs / 1_000.0).toInt().coerceIn(1, maxGhostSec)
         val ghostAlert = ghost.templateAlert.copy(
             id = ghost.sessionId,
             signalBars = ghost.peakSignalBars,

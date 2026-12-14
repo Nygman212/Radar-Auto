@@ -20,8 +20,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +53,7 @@ import com.example.state.FavoriteDestination
 import com.example.state.FavoriteSlotType
 import com.example.state.MapStyleMode
 import com.example.state.RadarAppState
+import com.example.state.RoutingFallbackNotice
 import com.example.ui.theme.RadarTheme
 
 /**
@@ -90,6 +93,7 @@ fun NavigateScreen(
     val isSimulationLoopActive by viewModel.isSimulationLoopActive.collectAsStateWithLifecycle()
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
+    val routingFallbackNotice by viewModel.routingFallbackNotice.collectAsStateWithLifecycle()
     val isRouteInProgress = !tripCompleted && (
         activeDest != null || routeAlternatives.isNotEmpty() || routePoints.size >= 2
     )
@@ -181,6 +185,22 @@ fun NavigateScreen(
                 .widthIn(max = 560.dp)
                 .fillMaxWidth()
         )
+
+        // 2b) Zero-key OSRM fallback / unmet avoidance status chip (clears immediately on TomTom or route end)
+        if (isRouteInProgress && routingFallbackNotice.isZeroKeyOsrmFallback) {
+            RoutingFallbackStatusChip(
+                notice = routingFallbackNotice,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(
+                        top = 122.dp,
+                        start = if (isExpandedWidth) 24.dp else 14.dp,
+                        end = if (isExpandedWidth) 24.dp else 14.dp
+                    )
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth()
+            )
+        }
     }
 
     // 3) Expandable Material 3 Bottom Sheet for Destination Search, Favorites & Recents
@@ -463,6 +483,60 @@ private fun FloatingOverviewSearchBar(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RoutingFallbackStatusChip(
+    notice: RoutingFallbackNotice,
+    modifier: Modifier = Modifier
+) {
+    val tc = RadarTheme.colors
+    val isWarning = notice.hasUnmetAvoidance
+    val message = when {
+        notice.avoidTollsUnmet && notice.avoidHighwaysUnmet ->
+            stringResource(R.string.routing_fallback_chip_tolls_and_highways)
+        notice.avoidTollsUnmet ->
+            stringResource(R.string.routing_fallback_chip_tolls)
+        notice.avoidHighwaysUnmet ->
+            stringResource(R.string.routing_fallback_chip_highways)
+        else ->
+            stringResource(R.string.routing_fallback_chip_traffic_only)
+    }
+    val borderColor = if (isWarning) tc.warningAccent.copy(alpha = 0.72f) else tc.outline
+    val accentColor = if (isWarning) tc.warningAccent else tc.textSecondary
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (isWarning) 0.94f else 0.90f),
+        border = BorderStroke(1.dp, borderColor),
+        shadowElevation = 4.dp,
+        modifier = modifier.testTag("routing_fallback_status_chip")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (isWarning) Icons.Default.Warning else Icons.Default.Info,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (isWarning) FontWeight.SemiBold else FontWeight.Medium,
+                color = accentColor,
+                softWrap = true,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }

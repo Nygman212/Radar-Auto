@@ -192,6 +192,9 @@ interface GpsLossMuteZoneDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertZone(zone: GpsLossMuteZoneEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertZones(zones: List<GpsLossMuteZoneEntity>)
+
     @Query("UPDATE gps_loss_mute_zones SET enabled = :enabled WHERE id = :zoneId")
     suspend fun setZoneEnabled(zoneId: String, enabled: Boolean)
 
@@ -243,6 +246,9 @@ interface LearnedRoadControlDao {
     @Query("SELECT * FROM learned_road_controls ORDER BY lastSeenAtMs DESC")
     suspend fun getAll(): List<LearnedRoadControlEntity>
 
+    @Query("SELECT * FROM learned_road_controls WHERE userLocked = 1 OR userDeleted = 1 ORDER BY lastSeenAtMs DESC")
+    suspend fun getCuratedControls(): List<LearnedRoadControlEntity>
+
     @Query("SELECT * FROM learned_road_controls WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): LearnedRoadControlEntity?
 
@@ -290,6 +296,15 @@ interface ImportedTrafficCameraDao {
 
     @Query("DELETE FROM imported_traffic_cameras")
     suspend fun deleteAll()
+
+    @androidx.room.Transaction
+    suspend fun upsertAll(cameras: List<ImportedTrafficCameraEntity>) {
+        if (cameras.isNotEmpty()) {
+            cameras.chunked(500).forEach { chunk ->
+                insertAll(chunk)
+            }
+        }
+    }
 
     @androidx.room.Transaction
     suspend fun replaceAll(cameras: List<ImportedTrafficCameraEntity>) {

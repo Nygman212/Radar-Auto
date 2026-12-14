@@ -81,6 +81,14 @@
     <string name="heatmap_delete_event">Delete event</string>
     <string name="heatmap_export_json">Export JSON</string>
     <string name="heatmap_import_json">Import JSON</string>
+    <string name="heatmap_backup_title">Heatmap &amp; Lockout Backup</string>
+    <string name="heatmap_backup_description">Export alert history, geofenced lockouts, GPS-loss zones, road controls, and traffic cameras as JSON, or import a backup to merge and deduplicate.</string>
+    <string name="heatmap_backup_include_full_label">Include auto-learned road controls &amp; cached OSM cameras</string>
+    <string name="heatmap_backup_include_full_caption">Curated default includes alerts, lockouts, GPS-loss zones, locked/deleted road controls &amp; curated cameras; Full adds auto-learned controls &amp; offline OSM camera caches for clean reinstalls.</string>
+    <string name="heatmap_backup_export_curated_success">Exported curated JSON backup</string>
+    <string name="heatmap_backup_export_full_success">Exported full JSON backup (with auto-learned controls &amp; cached OSM cameras)</string>
+    <string name="heatmap_backup_export_failed">Export failed</string>
+    <string name="heatmap_backup_import_invalid">Invalid backup JSON file</string>
     <string name="heatmap_directional_heading">Directional ±45°</string>
     <string name="heatmap_any_direction">Any Direction</string>
     <string name="heatmap_protected_band">Protected — Always Active</string>
@@ -177,6 +185,13 @@
     <string name="auto_mute_split_caption">After delay expires, silences app audio &amp; sends BLE detector mute while keeping the visual HUD card active (0s = Off)</string>
     <string name="auto_lockout_pass_count_title">Auto-Lockout Pass Count</string>
     <string name="auto_lockout_pass_count_caption">Consistent passes required before a stationary K/X false source is auto-locked</string>
+    <string name="default_lockout_radius_title">Default Lockout Radius</string>
+    <string name="default_lockout_radius_caption">Applies to newly created manual and auto lockouts without altering existing saved zones</string>
+    <string name="default_lockout_heading_cone_title">Default Heading Cone</string>
+    <string name="default_lockout_heading_cone_caption">Directional cone width for new lockouts (single-antenna R4/R4W remains omnidirectional)</string>
+    <string name="io_ka_ghost_tail_duration_title">IO Ka Ghost Tail Duration</string>
+    <string name="io_ka_ghost_tail_duration_caption">Brief visual hold showing frozen peak Ka bars after an Instant-On burst drops off</string>
+    <string name="io_ka_ghost_tail_off">Off</string>
     <string name="arrival_debrief_duration_title">North-Up Arrival Debrief Duration</string>
     <string name="arrival_debrief_duration_caption">0s (Off) skips the arrival debrief card and North-Up full-route zoom</string>
     <string name="system_health_title">System &amp; API Health</string>
@@ -577,7 +592,7 @@
     <string name="about_help_map_road_controls_summary">Customize your map style (Street, Satellite, or Hybrid), enable opt-in 0.5-mile traffic-light and stop-sign pins with passive stop-learning, and use Direct OpenStreetMap Camera Download (Offline Regional Cache with Weekly Wi-Fi Auto-Refresh).</string>
     <string name="about_help_map_road_controls_b1">Use the Map View selector in Settings or on the Phone Map to switch between Street (free OSM or TomTom), Satellite (TomTom BYOK), and Hybrid views.</string>
     <string name="about_help_map_road_controls_b2">Enable Traffic Light &amp; Stop Sign Pins in Settings to display upcoming road controls within 0.5 miles along your route, and optionally enable Passive Road-Control Learning to confirm stops after 3 consistent passes.</string>
-    <string name="about_help_map_road_controls_b3">Toggle Speed and Red-Light Camera proximity alerts in Settings → Map, Cameras &amp; Navigation. Manage offline regional OSM camera downloads (10 / 15 / 25 mi radius, Weekly Wi-Fi sync, manual Sync Now, sync activity log export/delete, and optional Overpass endpoint or API key overrides) in Diagnostics → OSM Traffic Camera Cache.</string>
+    <string name="about_help_map_road_controls_b3">Toggle Speed and Red-Light Camera proximity alerts in Settings → Map, Cameras &amp; Navigation. Offline regional OSM camera caches refresh automatically when needed (with Weekly Wi-Fi updates) and merge seamlessly with live WzSabre cameras when installed.</string>
     <string name="about_community_support_title">Open-Source Project &amp; Community Feedback</string>
     <string name="about_community_support_body">RadarHUD is free, open-source software (GPL-3.0) with zero ads, zero subscriptions, and zero telemetry servers. If you enjoy using the cockpit, voluntary bug reports, custom theme packs, and community feedback are always appreciated.</string>
     <string name="diagnostics_osm_camera_cache_title">OSM TRAFFIC CAMERA CACHE</string>
@@ -600,4 +615,22 @@
     <string name="diagnostics_overpass_api_key_clear_button">Clear Key</string>
     <string name="diagnostics_overpass_api_key_helper">Encrypted via Android Keystore. Blank omits auth headers; non-blank sends Authorization: Bearer &lt;key&gt;.</string>
     <string name="diagnostics_osm_wzsabre_merge_note">Live WzSabre cameras merge automatically when installed.</string>
+    <string name="first_install_free_note">RadarHUD is completely free to use as-is—no locked features, and no rating or donation nag pop-ups. Feedback or a review is always appreciated if you enjoy it or spot something we can improve.</string>
+    <string name="first_install_support_note">Optional coffee or API support via Zelle or PayPal is accepted at %1$s (direct links in About).</string>
+    <string name="about_support_title">Support the Project</string>
+    <string name="about_support_body">RadarHUD is 100% free with every feature unlocked. If it helps on the road, optional coffee support helps offset paid AI Studio and API usage.</string>
+    <string name="about_support_email_cd">Copy support email %1$s</string>
+    <string name="about_support_email_copied_toast">Copied %1$s</string>
+    <string name="about_support_paypal_button">PayPal</string>
+    <string name="about_support_zelle_button">Zelle</string>
+    <string name="about_support_paypal_no_browser_toast">No web browser available to open PayPal</string>
+    <string name="about_support_zelle_copied_toast">Copied %1$s for Zelle</string>
+    <string name="about_support_clipboard_label">RadarHUD Support Email</string>
+    <string name="routing_fallback_chip_tolls_and_highways">Free OSRM • Avoid Tolls &amp; Highways + live traffic unavailable</string>
+    <string name="routing_fallback_chip_tolls">Free OSRM • Avoid Tolls &amp; live traffic unavailable</string>
+    <string name="routing_fallback_chip_highways">Free OSRM • Avoid Highways &amp; live traffic unavailable</string>
+    <string name="routing_fallback_chip_traffic_only">Free OSRM • Live traffic unavailable</string>
+    <string name="routing_fallback_aa_toast_tolls_and_highways">Free OSRM routing: Avoid Tolls &amp; Highways unavailable</string>
+    <string name="routing_fallback_aa_toast_tolls">Free OSRM routing: Avoid Tolls unavailable</string>
+    <string name="routing_fallback_aa_toast_highways">Free OSRM routing: Avoid Highways unavailable</string>
 </resources>

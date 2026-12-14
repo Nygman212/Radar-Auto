@@ -58,6 +58,7 @@ import com.example.state.RadarAppState
 import com.example.state.RadarHudSettings
 import com.example.state.RenderedBreadcrumbSegment
 import com.example.state.RoadAlert
+import com.example.state.RoutingFallbackNotice
 import com.example.state.RouteDestination
 import com.example.state.RoutePoi
 import com.example.state.legDistanceMeters
@@ -468,6 +469,9 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var lastFramedArrivalKey: String? = null
     internal var lastStartedCountdownSummaryId: String? = null
     internal var routeOverviewOverlay: AutoRouteOverviewOverlayView? = null
+    internal var routeOverviewFallbackNoticeView: TextView? = null
+    internal var routingFallbackNotice: RoutingFallbackNotice = RadarAppState.routingFallbackNotice.value
+    internal var lastShownRoutingFallbackEventId: Long = 0L
     internal val routeOverviewAutoStartController = RouteOverviewAutoStartController()
     internal var routeOverviewAutoStartJob: Job? = null
     internal var routeOverviewPendingDestination: RouteDestination? = RadarAppState.routeOverviewPendingDestination.value
@@ -574,6 +578,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal var activeTopRightBanner: ThreatBanner? = null
     internal var alertAutoHideJob: Job? = null
     internal var isScreenStarted: Boolean = false
+    internal var isOsmMapPaused: Boolean = false
     private var lastServiceStartRetryAtMs: Long = 0L
     private var lastTemplateRenderKey: String? = null
     internal var drivingEnvironmentMode: DrivingEnvironmentMode = RadarAppState.drivingEnvironmentMode.value
@@ -587,6 +592,25 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     internal val hudBinder = RadarNavHudBinder(this)
     internal val surfaceController = RadarNavSurfaceController(this)
     internal val stateObserver = RadarNavStateObserver(this)
+
+    private fun pauseAttachedMapView() {
+        val map = osmMapView ?: return
+        isOsmMapPaused = true
+        runCatching {
+            map.setUseDataConnection(false)
+            map.onPause()
+        }
+    }
+
+    private fun resumeAttachedMapView() {
+        val map = osmMapView ?: return
+        isOsmMapPaused = false
+        runCatching {
+            map.setUseDataConnection(true)
+            map.onResume()
+            map.invalidate()
+        }
+    }
 
     private fun ensureForegroundServiceRunning(trigger: String) {
         if (RadarAppState.serviceRunning.value || RadarAppState.userStoppedService.value) return
@@ -608,23 +632,29 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
             override fun onStart(owner: LifecycleOwner) {
                 isScreenStarted = true
                 ensureForegroundServiceRunning("ON_START")
+                resumeAttachedMapView()
             }
 
             override fun onResume(owner: LifecycleOwner) {
                 isScreenStarted = true
                 ensureForegroundServiceRunning("ON_RESUME")
+                resumeAttachedMapView()
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 isScreenStarted = false
+                pauseAttachedMapView()
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
                 isScreenStarted = false
+                isOsmMapPaused = false
                 alertAutoHideJob?.cancel()
                 reportOverlayAutoDismissJob?.cancel()
                 wazeBannerLifecycleTracker.clear()
                 lastRecordedSabreIpcResponseAtMs = null
+                lastShownRoutingFallbackEventId = 0L
+                routingFallbackNotice = RoutingFallbackNotice.INACTIVE
                 screenScope.cancel()
                 clusterNavController.release()
                 runCatching {
@@ -683,6 +713,7 @@ class RadarNavScreen(carContext: CarContext) : Screen(carContext), SurfaceCallba
     }
 
     override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
+        isOsmMapPaused = false
         if (surfaceContainer.width > 0 && surfaceContainer.height > 0 &&
             (lastVisibleArea.right > surfaceContainer.width ||
                 lastVisibleArea.bottom > surfaceContainer.height ||

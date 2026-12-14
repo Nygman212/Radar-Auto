@@ -36,6 +36,10 @@ class SettingsStore(private val context: Context) {
         val AUTO_AI_R8_THREAT_SUMMARY = booleanPreferencesKey("auto_ai_r8_threat_summary")
         val AUTO_LOCKOUTS_ENABLED = booleanPreferencesKey("auto_lockouts_enabled")
         val AUTO_LOCKOUT_PASS_COUNT = intPreferencesKey("auto_lockout_pass_count")
+        val DEFAULT_LOCKOUT_RADIUS_METERS = intPreferencesKey("default_lockout_radius_meters")
+        val DEFAULT_LOCKOUT_HEADING_CONE_DEG = intPreferencesKey("default_lockout_heading_cone_deg")
+        val IO_KA_GHOST_TAIL_DURATION_SEC = intPreferencesKey("io_ka_ghost_tail_duration_sec")
+        val HAS_MARKED_SUPPORT_GIVEN = booleanPreferencesKey("has_marked_support_given")
         val LOW_SPEED_QUIET_MPH = intPreferencesKey("low_speed_quiet_mph")
         val QUIET_BELOW_SPEED_LIMIT = booleanPreferencesKey("quiet_below_speed_limit")
         val SHOW_HEATMAP_LAYER = booleanPreferencesKey("show_heatmap_layer")
@@ -269,6 +273,10 @@ class SettingsStore(private val context: Context) {
             autoAiR8ThreatSummary = prefs[Keys.AUTO_AI_R8_THREAT_SUMMARY] ?: true,
             autoLockoutsEnabled = prefs[Keys.AUTO_LOCKOUTS_ENABLED] ?: true,
             autoLockoutPassCount = (prefs[Keys.AUTO_LOCKOUT_PASS_COUNT] ?: 3).coerceIn(2, 8),
+            defaultLockoutRadiusMeters = (prefs[Keys.DEFAULT_LOCKOUT_RADIUS_METERS] ?: 150).coerceIn(100, 300),
+            defaultLockoutHeadingConeDeg = (prefs[Keys.DEFAULT_LOCKOUT_HEADING_CONE_DEG] ?: 45).coerceIn(20, 60),
+            ioKaGhostTailDurationSec = (prefs[Keys.IO_KA_GHOST_TAIL_DURATION_SEC] ?: 6).coerceIn(0, 10),
+            hasMarkedSupportGiven = prefs[Keys.HAS_MARKED_SUPPORT_GIVEN] ?: false,
             lowSpeedQuietMph = prefs[Keys.LOW_SPEED_QUIET_MPH] ?: 25,
             quietBelowSpeedLimit = prefs[Keys.QUIET_BELOW_SPEED_LIMIT] ?: false,
             showHeatmapLayer = prefs[Keys.SHOW_HEATMAP_LAYER] ?: true,
@@ -736,6 +744,10 @@ class SettingsStore(private val context: Context) {
         prefs[Keys.AUTO_AI_R8_THREAT_SUMMARY] = settings.autoAiR8ThreatSummary
         prefs[Keys.AUTO_LOCKOUTS_ENABLED] = settings.autoLockoutsEnabled
         prefs[Keys.AUTO_LOCKOUT_PASS_COUNT] = settings.autoLockoutPassCount.coerceIn(2, 8)
+        prefs[Keys.DEFAULT_LOCKOUT_RADIUS_METERS] = settings.defaultLockoutRadiusMeters.coerceIn(100, 300)
+        prefs[Keys.DEFAULT_LOCKOUT_HEADING_CONE_DEG] = settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60)
+        prefs[Keys.IO_KA_GHOST_TAIL_DURATION_SEC] = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
+        prefs[Keys.HAS_MARKED_SUPPORT_GIVEN] = settings.hasMarkedSupportGiven
         prefs[Keys.LOW_SPEED_QUIET_MPH] = settings.lowSpeedQuietMph
         prefs[Keys.QUIET_BELOW_SPEED_LIMIT] = settings.quietBelowSpeedLimit
         prefs[Keys.SHOW_HEATMAP_LAYER] = settings.showHeatmapLayer
@@ -913,7 +925,10 @@ class SettingsStore(private val context: Context) {
             highwayCompoundTurnGapMiles = settings.clampedHighwayCompoundTurnGapMiles,
             cityCompoundTurnGapMiles = settings.clampedCityCompoundTurnGapMiles,
             xBandMinAlertBars = settings.clampedXBandMinAlertBars,
-            cameraDownloadRadiusMi = settings.clampedCameraDownloadRadiusMi
+            cameraDownloadRadiusMi = settings.clampedCameraDownloadRadiusMi,
+            defaultLockoutRadiusMeters = settings.defaultLockoutRadiusMeters.coerceIn(100, 300),
+            defaultLockoutHeadingConeDeg = settings.defaultLockoutHeadingConeDeg.coerceIn(20, 60),
+            ioKaGhostTailDurationSec = settings.ioKaGhostTailDurationSec.coerceIn(0, 10)
         )
         var updatedModeState: DriverModeProfilesState? = null
         context.radarSettingsDataStore.edit { prefs ->
