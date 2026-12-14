@@ -33,6 +33,11 @@ This document outlines the current baseline, upcoming release phases, future fea
 
 ---
 
+## Future Ideas & Explorations: OBD-II & Vehicle Telemetry
+* **On-Demand, Sleep-Safe Operation:** Treat Bluetooth OBD-II adapters as optional, plug-in-on-demand sensors with zero nagging when unplugged, strictly read-only queries (SAE J1979 Mode 01 and read-only UDS Mode 22/21), clean teardown on disconnect or trip end so EV 12V batteries and CAN sleep states are protected, concurrent BLE safety alongside radar adapters, and an optional unplug reminder.
+* **EV & Powertrain Telemetry:** Pull deeper EV metrics where exposed (displayed SoC, remaining kWh, HV battery voltage/current/kW draw and regen, pack and coolant temperatures, 12V status, and State of Health) alongside generic SAE J1979 ICE telemetry (speed, RPM, coolant/oil temps, throttle, 12V voltage), feeding live energy consumption into smarter arrival estimates.
+* **Vehicle ID, Units & TPMS Table:** Identify vehicles automatically via Mode 09 VIN (WMI and model year) with CarInfo/Garage fallback and one-time unsupported-PID caching, store tire pressure internally in canonical kPa with Imperial (PSI) or Metric (bar/kPa) display conversion, and back manufacturer TPMS differences (Direct 4-Corner, Direct Unmapped, and Indirect/Warning-Flag) with a data-driven JSON PID registry.
+
 ## Final Phase: Official Google Play Store Release
 Once the feature roadmap above is complete and road-tested, the final milestone is publishing a dedicated Google Play Store release alongside the open-source GitHub track:
 * **Dual-Track Build Architecture:** Maintain the full-featured open-source build on GitHub/AI Studio while gating Play Store builds behind `BuildConfig.IS_PLAY_STORE` with a unique Play Store `applicationId` and dedicated release keystore.
