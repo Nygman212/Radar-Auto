@@ -3,9 +3,11 @@ package com.example.phone
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -50,10 +52,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,9 +68,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.BuildConfig
+import com.example.MainActivity
 import com.example.R
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
@@ -264,9 +272,35 @@ fun AboutScreen(
     onUnlockDiagnostics: () -> Unit = {},
     onShowCountdownFeedback: (String) -> Unit = {},
     onVersionTap: (() -> Unit)? = null,
+    hasMarkedSupportGiven: Boolean? = null,
+    onMarkSupportGiven: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
+    val context = LocalContext.current
+    val hostActivity = remember(context) { context.findComponentActivity() }
+    val sharedViewModel: RadarHudViewModel? = if (
+        (hasMarkedSupportGiven == null || onMarkSupportGiven == null) &&
+        hostActivity is MainActivity
+    ) {
+        viewModel(viewModelStoreOwner = hostActivity)
+    } else {
+        null
+    }
+    val vmSettings = sharedViewModel?.settings?.collectAsStateWithLifecycle()?.value
+    var fallbackSupportGiven by rememberSaveable { mutableStateOf(false) }
+    val resolvedHasMarkedSupportGiven =
+        hasMarkedSupportGiven ?: vmSettings?.hasMarkedSupportGiven ?: fallbackSupportGiven
+    val resolvedOnMarkSupportGiven: () -> Unit = onMarkSupportGiven ?: {
+        val vm = sharedViewModel
+        val settings = vmSettings
+        if (vm != null && settings != null) {
+            vm.saveSettings(settings.copy(hasMarkedSupportGiven = true))
+        } else {
+            fallbackSupportGiven = true
+        }
+    }
+
     val tapTracker = remember { VersionTapTracker() }
     val splitIndex = (HELP_GUIDE_TOPICS.size + 1) / 2
     val leftTopics = HELP_GUIDE_TOPICS.subList(0, splitIndex)
@@ -299,7 +333,10 @@ fun AboutScreen(
 
         if (!BuildConfig.IS_PLAY_STORE) {
             item(key = "about_support_project_card", contentType = "support_project") {
-                AboutSupportProjectCard()
+                AboutSupportProjectCard(
+                    hasMarkedSupportGiven = resolvedHasMarkedSupportGiven,
+                    onMarkSupportGiven = resolvedOnMarkSupportGiven
+                )
             }
         }
 
@@ -499,14 +536,13 @@ internal fun AboutHeaderCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f, fill = false)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Info,
@@ -520,7 +556,7 @@ internal fun AboutHeaderCard(
                             fontWeight = FontWeight.SemiBold,
                             color = colors.textPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false
                         )
                     }
 
@@ -531,10 +567,12 @@ internal fun AboutHeaderCard(
                             fontWeight = FontWeight.Bold
                         ),
                         color = colors.accent,
+                        textAlign = TextAlign.End,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .padding(start = 8.dp)
                             .testTag("about_version_value")
                     )
@@ -669,6 +707,8 @@ internal fun HelpGuideTopicCard(
 
 @Composable
 internal fun AboutSupportProjectCard(
+    hasMarkedSupportGiven: Boolean = false,
+    onMarkSupportGiven: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -677,157 +717,243 @@ internal fun AboutSupportProjectCard(
     val emailCopiedToast = stringResource(R.string.about_support_email_copied_toast, SUPPORT_EMAIL)
     val zelleCopiedToast = stringResource(R.string.about_support_zelle_copied_toast, SUPPORT_EMAIL)
     val noBrowserToast = stringResource(R.string.about_support_paypal_no_browser_toast)
+    val thankYouToast = stringResource(R.string.about_support_thank_you_toast)
+    var temporarilyExpanded by rememberSaveable { mutableStateOf(false) }
+    val showExpanded = !hasMarkedSupportGiven || temporarilyExpanded
 
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .animateContentSize()
             .testTag("about_support_project_card"),
         colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(colors.cardBorderWidth, colors.outline),
         shape = RoundedCornerShape(colors.cardCornerRadius)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.LocalCafe,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = stringResource(R.string.about_support_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.headerText
-                )
-            }
-
-            Text(
-                text = stringResource(R.string.about_support_body),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary
-            )
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = colors.cardElevated,
-                border = BorderStroke(1.dp, colors.outline),
+        if (showExpanded) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(
-                        role = Role.Button,
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.LocalCafe,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.about_support_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.headerText
+                    )
+                }
+
+                Text(
+                    text = stringResource(R.string.about_support_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.cardElevated,
+                    border = BorderStroke(1.dp, colors.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            role = Role.Button,
+                            onClick = {
+                                copySupportEmailToClipboard(
+                                    context = context,
+                                    clipLabel = clipboardLabel,
+                                    toastMessage = emailCopiedToast
+                                )
+                            }
+                        )
+                        .testTag("about_support_email_chip")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = SUPPORT_EMAIL,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accent,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(end = 8.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.ContentCopy,
+                            contentDescription = stringResource(R.string.about_support_email_cd, SUPPORT_EMAIL),
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                FlowWrapRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("about_support_actions_row"),
+                    horizontalSpacing = 10.dp,
+                    verticalSpacing = 8.dp
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            openPayPalDonatePage(
+                                context = context,
+                                fallbackToastMessage = noBrowserToast
+                            )
+                        },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.accentContainer,
+                            contentColor = colors.onAccentContainer
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("about_support_paypal_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.about_support_paypal_button),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+
+                    OutlinedButton(
                         onClick = {
                             copySupportEmailToClipboard(
                                 context = context,
                                 clipLabel = clipboardLabel,
-                                toastMessage = emailCopiedToast
+                                toastMessage = zelleCopiedToast
+                            )
+                        },
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("about_support_zelle_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentCopy,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.about_support_zelle_button),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!hasMarkedSupportGiven) {
+                        TextButton(
+                            onClick = {
+                                onMarkSupportGiven()
+                                temporarilyExpanded = false
+                                Toast.makeText(context, thankYouToast, Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("about_support_mark_given_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.about_support_mark_given_button),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
-                    )
-                    .testTag("about_support_email_chip")
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = SUPPORT_EMAIL,
-                        fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.accent,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .padding(end = 8.dp)
-                    )
-                    Icon(
-                        imageVector = Icons.Filled.ContentCopy,
-                        contentDescription = stringResource(R.string.about_support_email_cd, SUPPORT_EMAIL),
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    } else {
+                        TextButton(
+                            onClick = { temporarilyExpanded = false },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("about_support_done_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.about_support_done_button),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
-
-            FlowWrapRow(
+        } else {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("about_support_actions_row"),
-                horizontalSpacing = 10.dp,
-                verticalSpacing = 8.dp
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("about_support_compact_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilledTonalButton(
-                    onClick = {
-                        openPayPalDonatePage(
-                            context = context,
-                            fallbackToastMessage = noBrowserToast
-                        )
-                    },
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = colors.accentContainer,
-                        contentColor = colors.onAccentContainer
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                Text(
+                    text = stringResource(R.string.about_support_supporter_badge),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.headerText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("about_support_supporter_label")
+                )
+                TextButton(
+                    onClick = { temporarilyExpanded = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
-                        .testTag("about_support_paypal_button")
+                        .testTag("about_support_give_again_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = stringResource(R.string.about_support_paypal_button),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        copySupportEmailToClipboard(
-                            context = context,
-                            clipLabel = clipboardLabel,
-                            toastMessage = zelleCopiedToast
-                        )
-                    },
-                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("about_support_zelle_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.ContentCopy,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.about_support_zelle_button),
+                        text = stringResource(R.string.about_support_give_again_button),
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.accent,
@@ -838,6 +964,12 @@ internal fun AboutSupportProjectCard(
             }
         }
     }
+}
+
+private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {
+    is ComponentActivity -> this
+    is ContextWrapper -> baseContext.findComponentActivity()
+    else -> null
 }
 
 private fun copySupportEmailToClipboard(
