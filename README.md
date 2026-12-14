@@ -8,11 +8,11 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Key Capabilities
+## Current Release: Build 86 (`86.11.15`)
 
 - **Zero-Key Out-of-the-Box Navigation & Telemetry:**
   - **Map Tiles:** OpenStreetMap and CARTO dark/light vector-raster tiles with a 21-day offline disk cache, automatic lifecycle/Android Auto pause gating, and pooled marker/drawable rendering.
-  - **Search & Turn-by-Turn Routing:** Nominatim geocoding/reverse-geocoding and OSRM turn-by-turn route geometry with automatic rerouting, instrument cluster navigation metadata, and warning-only OSRM fallback notices when live traffic routing or toll/highway avoidances cannot be guaranteed.
+  - **Search & Turn-by-Turn Routing:** Nominatim geocoding/reverse-geocoding and OSRM turn-by-turn route geometry with automatic rerouting, instrument cluster navigation metadata, and warning-only **Free OSRM** fallback notices when live traffic routing or toll/highway avoidances cannot be guaranteed.
   - **Weather & Environmental Layers:** Open-Meteo ambient weather, sunrise/sunset headlight state, and RainViewer precipitation radar tiles.
   - **Traffic Cameras & Road Controls:** Speed and Red-Light Camera proximity alert toggles live in **Settings → Map, Cameras & Navigation**, backed by automatic regional OpenStreetMap camera cache refreshes (`25 / 50 / 100 mi` radius, Weekly Wi-Fi Auto-Refresh) merged with live WzSabre cameras when installed.
 - **Optional Bring-Your-Own-Key (BYOK) Upgrades:**
@@ -20,11 +20,12 @@ RadarHUD is completely free to use as-is with no locked features or nag pop-ups.
     - **TomTom API Key (`TOMTOM_API_KEY`):** Unlocks `Satellite` and `Hybrid` map views, TomTom turn-by-turn routing, and live traffic flow/incident overlays with automatic per-endpoint quota cooldown fallback to OSM/OSRM.
     - **Google Gemini API Key (`GEMINI_API_KEY`):** Unlocks AI Copilot threat briefings and natural-language voice report tagging via direct Gemini REST (`generativelanguage.googleapis.com`).
 - **Multi-Detector Bluetooth Low Energy (BLE) Telemetry:**
-  - Native GATT adapters for **Uniden R4 / R8 / R9** (displaying visual-only `R4W` / `R8W` / `R9W` labels for wireless units) and **Valentine One Gen2** (`V1Gen2Adapter` with direct bond-free connectable discovery), plus **Auto-Detect** mode.
-  - Live band (`Ka`, `K`, `X`, `Laser`, `MRCD`), GHz frequency readout, signal strength bars, front/side/rear directional arrows, remote mute, and GPS stationary false-alert auto-lockout learning (`Ka`, `Laser`, and `POP` remain permanently protected).
+  - Native GATT adapters for **Uniden R4 / R4W / R8 / R8W / R9 / R9W** (with R9W 8-slot dual-antenna parsing, `<= 3 MHz` / same-Gun-ID deduplication while retaining strongest signal & locked-out/`JAMMING` state, radar slot 0/4 empty 9th-field guard, and R4/R4W directional arrow omission) and **Valentine One Gen2** (`V1Gen2Adapter` with direct bond-free connectable discovery), plus **Auto-Detect** mode.
+  - Live band (`Ka`, `K`, `X`, `Laser`, `MRCD`, `Gatso`), GHz frequency readout, signal strength bars, directional arrows, MRCD `+5000` MHz hardware mute memory (`BTreqMMEM:1` / `BTreqMMEM:0` unlock), dual `BTdnGDEND`/`BTdnSDEND` & `RDrptMUTE`/`RDrptMMEM` response decoding, `1,250 ms` returning-lockout (`1 -> 3`) anti-flash cache, Quiet-Ride (`6`) mute-TX block, and GPS stationary false-alert auto-lockout learning (`Ka`, `Laser`, and `POP` remain permanently protected).
+  - **Laser Jammer Status & One-Way Disarm (`BTreqMUTE:4`):** Detects connected laser jammers on 9-field `LASER` frames, displays `JAMMING`, `DISARMED`, or `RECEIVE ONLY` (`RCV ONLY` on compact Android Auto cards) with LIDAR Gun IDs (`DragonEye` variant normalization) and R9W front/rear laser arrows, tracks physical-button changes, and provides a prominent one-way **DISARM** control (tap card or button) transitioning to **MUTE** (re-arming stays strictly physical-detector-only).
   - **Driver Mode Isolation & Enthusiast Tuning:** **Standard Driver Mode** uses calibrated defaults (`150 m` lockout radius, `45°` heading cone, `6 s` IO Ka ghost tail); **Enthusiast Mode** unlocks granular sliders for lockout radius (`100–300 m`), heading cone (`20°–60°`), and IO Ka ghost-tail hold (`0–10 s` / `Off`) with live `IO HIT • Xs` / `IO • Xs` HUD countdown badges.
 - **Heatmap Analytics & Room v7 JSON Backup / Restore:**
-  - **Heatmap → Export / Import JSON** supports both **Curated** backups (manual lockouts, GPS-loss mute zones, and user road-control edits) and **Full** backups (also preserving auto-learned lockouts and cached OSM cameras) with timestamped conflict merging while strictly excluding Keystore secrets (`ApiKeyVault`).
+  - **Heatmap → Export / Import JSON** supports both **Curated** backups (manual lockouts, GPS-loss mute zones, and user road-control edits) and **Full** backups (also preserving auto-learned lockouts and cached OSM cameras) with timestamped 3-tier conflict merging while strictly excluding Keystore secrets (`ApiKeyVault`).
 - **Optional WzSabre Companion Integration:**
   - Receives local broadcast IPC alerts for police, hazards, accidents, and road closures when the optional WzSabre companion plugin is installed.
   - Dismissed alerts remain pinned on the map in a muted grayed-out style until passed (`> 150 ft`) or expired while suppressing banner and audio repeat.

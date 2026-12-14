@@ -413,6 +413,8 @@ class V1Gen2Adapter(
                 )
             }
             is DetectorCommand.AddMuteMemory,
+            is DetectorCommand.RemoveMuteMemory,
+            DetectorCommand.DisarmLaserJammer,
             DetectorCommand.UserMark,
             is DetectorCommand.SetSensitivityMode -> false
         }

@@ -24,12 +24,15 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.state.DetectorSessionMode
+import com.example.state.LaserJammerState
 import com.example.state.PairedBtDevice
 import com.example.state.RadarAppState
+import com.example.state.RadarBand
 import com.example.state.ScannedBleDevice
 import com.example.state.UnidenAlert
 import com.example.state.UnidenConnectionState
 import com.example.state.VehicleProfileClassifier
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -382,6 +385,20 @@ class UnidenR8BleManager(
      * detector connection, preventing passive discovery scans from interrupting it.
      */
     var isExternalAdapterConnected: (() -> Boolean)? = null
+
+    /**
+     * Optional hook invoked for every decoded `5987B4EF` command response (`RDrptMUTE:*`,
+     * `RDrptMMEM:*`, `BTdnGDEND:*`, `BTdnSDEND:*`, `RDrespACK`, `RDrespNAK`) so downstream
+     * adapters (`11.15b-1`) can consume `jammerModeReport`, `isHardwareJammerRearmed`,
+     * `isMuteRefused`, and `mmemUnlock` reports cleanly.
+     */
+    var onCommandResponseReceived: ((UnidenPacketParser.R8wCommandResponse) -> Unit)? = null
+
+    /**
+     * Optional hook invoked specifically when `5987B4EF` reports a laser jammer mode transition:
+     * `4=1` -> `(LaserJammerState.RECEIVE_ONLY, false)` or RX-only physical button `3=1` -> `(null, true)`.
+     */
+    var onLaserJammerModeReport: ((jammerMode: LaserJammerState?, isHardwareRearmed: Boolean) -> Unit)? = null
 
     fun getDiscoveredServiceUuids(address: String): List<UUID> =
         discoveredServiceUuids[address].orEmpty()
@@ -1267,7 +1284,15 @@ class UnidenR8BleManager(
     @SuppressLint("MissingPermission")
     fun sendDetectorCommand(command: com.example.state.DetectorCommand): Boolean {
         unidenAdapter.setGattProfileLabel(activeProfileLabel)
-        return unidenAdapter.sendCommand(command)
+        return when (command) {
+            is com.example.state.DetectorCommand.AddMuteMemory ->
+                sendAddMuteMemoryCommand(command.frequencyGhz, command.band)
+            is com.example.state.DetectorCommand.RemoveMuteMemory ->
+                sendRemoveMuteMemoryCommand(command.frequencyGhz, command.band)
+            com.example.state.DetectorCommand.DisarmLaserJammer ->
+                sendLaserJammerDisarmCommand()
+            else -> unidenAdapter.sendCommand(command)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1283,9 +1308,66 @@ class UnidenR8BleManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun sendAddMuteMemoryCommand(frequencyGhz: Double): Boolean {
+    fun sendAddMuteMemoryCommand(
+        frequencyGhz: Double,
+        band: RadarBand = RadarBand.K
+    ): Boolean {
         unidenAdapter.setGattProfileLabel(activeProfileLabel)
-        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.AddMuteMemory(frequencyGhz))
+        if (band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.POP) {
+            return false
+        }
+        if (band == RadarBand.MRCD) {
+            if (!unidenAdapter.capabilities.supportsRemoteMute) return false
+            val frames = UnidenPacketParser.buildAddMuteMemoryCommandsForProfile(
+                activeProfileLabel,
+                frequencyGhz,
+                band
+            )
+            if (frames.isEmpty()) return false
+            val encodedLabel = if (frequencyGhz.isFinite() && frequencyGhz > 0.0) {
+                ((frequencyGhz * 1_000.0).roundToInt() + UnidenPacketParser.R8W_MRCD_MMEM_OFFSET_MHZ).toString()
+            } else {
+                "INVALID"
+            }
+            return enqueueCommandFrames(frames, "MMEM_MRCD_$encodedLabel")
+        }
+        return unidenAdapter.sendCommand(com.example.state.DetectorCommand.AddMuteMemory(frequencyGhz, band))
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendRemoveMuteMemoryCommand(
+        frequencyGhz: Double,
+        band: RadarBand = RadarBand.K
+    ): Boolean {
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        if (!unidenAdapter.capabilities.supportsRemoteMute) return false
+        val frames = UnidenPacketParser.buildRemoveMuteMemoryCommandsForProfile(
+            activeProfileLabel,
+            frequencyGhz,
+            band
+        )
+        if (frames.isEmpty()) return false
+        val baseMhz = if (frequencyGhz.isFinite() && frequencyGhz > 0.0) {
+            val rounded = (frequencyGhz * 1_000.0).roundToInt()
+            if (band == RadarBand.MRCD) rounded + UnidenPacketParser.R8W_MRCD_MMEM_OFFSET_MHZ else rounded
+        } else {
+            null
+        }
+        val freqLabel = baseMhz?.toString() ?: "INVALID"
+        return enqueueCommandFrames(frames, "MMEM_UNLOCK_$freqLabel")
+    }
+
+    /**
+     * One-way Laser Jammer Disarm (`BTreqMUTE:4`, `WRITE_TYPE_NO_RESPONSE`, no `\r\n`).
+     * Safety invariant: no outbound Re-Arm write method exists; re-arming stays physical-detector-only.
+     */
+    @SuppressLint("MissingPermission")
+    fun sendLaserJammerDisarmCommand(): Boolean {
+        unidenAdapter.setGattProfileLabel(activeProfileLabel)
+        if (!unidenAdapter.capabilities.supportsRemoteMute) return false
+        val frames = UnidenPacketParser.buildJammerDisarmCommandsForProfile(activeProfileLabel)
+        if (frames.isEmpty()) return false
+        return enqueueCommandFrames(frames, "JAMMER_DISARM")
     }
 
     @SuppressLint("MissingPermission")
@@ -2189,7 +2271,8 @@ class UnidenR8BleManager(
             runCatching { g.readRemoteRssi() }
         }
 
-        // 1. R8w Command Response notify channel (5987B4EF): RDrespACK / RDrespNAK / RDrptMUTE / RDrptMMEM -> structured CMD_RESP
+        // 1. R8w / R4w / R9w Command Response notify channel (5987B4EF):
+        // RDrespACK / RDrespNAK / RDrptMUTE / RDrptMMEM / BTdnGDEND / BTdnSDEND -> structured CMD_RESP
         if (UnidenPacketParser.isR8wCommandRespCharacteristic(characteristic.uuid)) {
             packetCounter++
             unidenAdapter.onExternalValidHeartbeat(nowMs)
@@ -2206,9 +2289,13 @@ class UnidenR8BleManager(
                 "${resp.rawText} (${resp.statusLabel})",
                 isWarning = resp.isNak
             )
-            if (resp.isMuteReport && resp.reportedMuted != null) {
+            if (resp.isMuteReport && !resp.isMuteRefused && resp.reportedMuted != null) {
                 unidenAdapter.onHardwareMuteReport(resp.reportedMuted)
             }
+            if (resp.jammerModeReport != null || resp.isHardwareJammerRearmed) {
+                onLaserJammerModeReport?.invoke(resp.jammerModeReport, resp.isHardwareJammerRearmed)
+            }
+            onCommandResponseReceived?.invoke(resp)
             RadarAppState.recordTelemetryPacket(isAlert = false)
             return
         }

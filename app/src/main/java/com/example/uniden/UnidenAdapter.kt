@@ -6,6 +6,7 @@ import com.example.state.Bogey
 import com.example.state.DetectorAdapterState
 import com.example.state.DetectorCapabilities
 import com.example.state.DetectorCommand
+import com.example.state.LaserJammerState
 import com.example.state.RadarAppState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
@@ -14,6 +15,9 @@ import com.example.state.UnidenAlert
 import com.example.state.UnidenDetectorModel
 import com.example.state.UnidenSensitivityMode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -107,6 +111,16 @@ class UnidenAdapter(
     @Volatile
     var isDetectorGpsLocked: Boolean? = null
         private set
+
+    private val _hardwareJammerMode = MutableStateFlow(LaserJammerState.NONE)
+    val hardwareJammerMode: StateFlow<LaserJammerState> = _hardwareJammerMode.asStateFlow()
+
+    /**
+     * Callback invoked whenever `5987B4EF` (`RDrptMUTE` or `BTdnGDEND`) reports a laser jammer
+     * mode change (`4=1` -> `RECEIVE_ONLY`) or RX-only physical button re-arm (`3=1`).
+     */
+    @Volatile
+    var onLaserJammerModeReport: ((jammerMode: LaserJammerState?, isHardwareRearmed: Boolean) -> Unit)? = null
 
     private val gpsColdLockFilter = UnidenPacketParser.R8wGpsColdLockFilter()
 
@@ -225,6 +239,7 @@ class UnidenAdapter(
         gpsColdLockFilter.reset()
         lastHardwareMuteReason = null
         isDetectorGpsLocked = null
+        _hardwareJammerMode.value = LaserJammerState.NONE
         RadarAppState.updateDetectorHardwareMuteReason(null)
         RadarAppState.updateDetectorGpsPois(emptyList())
         RadarAppState.updateDetectorGpsLocked(null)
@@ -239,7 +254,8 @@ class UnidenAdapter(
     }
 
     /**
-     * Synchronizes live hardware mute state from structured `5987B4EF` `RDrptMUTE:*` confirmations.
+     * Synchronizes live hardware mute state from structured `5987B4EF` `RDrptMUTE:*` / `BTdnGDEND:*`
+     * confirmations.
      */
     fun onHardwareMuteReport(muted: Boolean) {
         isMuted = muted
@@ -251,6 +267,23 @@ class UnidenAdapter(
             RadarAppState.updateDetectorHardwareMuteReason(RadarMuteReason.DETECTOR_MUTED)
         }
         onMuteStateUpdated(muted)
+    }
+
+    /**
+     * Synchronizes tracked laser jammer mode from `5987B4EF` reports (`4=1` -> `RECEIVE_ONLY`,
+     * or RX-only physical button `3=1` re-arm -> clears back to `NONE`) and notifies
+     * [onLaserJammerModeReport].
+     */
+    fun onHardwareLaserJammerModeReport(
+        jammerMode: LaserJammerState?,
+        isHardwareRearmed: Boolean
+    ) {
+        if (jammerMode != null) {
+            _hardwareJammerMode.value = jammerMode
+        } else if (isHardwareRearmed) {
+            _hardwareJammerMode.value = LaserJammerState.NONE
+        }
+        onLaserJammerModeReport?.invoke(jammerMode, isHardwareRearmed)
     }
 
     override fun onWatchdogStaleTriggered(
@@ -282,15 +315,23 @@ class UnidenAdapter(
     }
 
     /**
-     * Executes supported [DetectorCommand]s (`Mute`, `Unmute`, `AddMuteMemory`, `UserMark`,
-     * `SetSensitivityMode(Highway / Auto / City / Advanced)`) and cleanly no-ops commands not
-     * supported by the active [DetectorCapabilities] or deferred on native R8w.
+     * Executes supported [DetectorCommand]s (`Mute`, `Unmute`, `AddMuteMemory`, `RemoveMuteMemory`,
+     * one-way `DisarmLaserJammer`, `UserMark`, `SetSensitivityMode(Highway / Auto / City / Advanced)`)
+     * and cleanly no-ops commands not supported by the active [DetectorCapabilities], permanently
+     * protected bands (`Ka`/`Laser`/`POP`), Quiet-Ride-muted alerts, or deferred R8w writes.
      */
     override fun sendCommand(cmd: DetectorCommand): Boolean {
         val caps = capabilities
         return when (cmd) {
             DetectorCommand.Mute -> {
                 if (!caps.supportsRemoteMute) return false
+                if (isActivePriorityQuietRideMuted()) {
+                    RadarAppState.appendLog(
+                        "R8 CMD",
+                        "MUTE TX suppressed (priority alert already Quiet-Ride muted; avoiding BTdnGDEND:1=0)"
+                    )
+                    return false
+                }
                 _commandHistory.add(cmd)
                 isMuted = true
                 onMuteStateUpdated(true)
@@ -307,17 +348,33 @@ class UnidenAdapter(
             }
             is DetectorCommand.AddMuteMemory -> {
                 if (!caps.supportsRemoteMute) return false
+                if (isBandProtectedFromMuteMemory(cmd.band)) return false
                 _commandHistory.add(cmd)
                 val frames = UnidenPacketParser.buildAddMuteMemoryCommandsForProfile(
                     activeProfileLabel,
-                    cmd.frequencyGhz
+                    cmd.frequencyGhz,
+                    cmd.band
                 )
-                val freqLabel = if (cmd.frequencyGhz.isFinite() && cmd.frequencyGhz > 0.0) {
-                    (cmd.frequencyGhz * 1_000.0).roundToInt().toString()
-                } else {
-                    "INVALID"
-                }
+                val freqLabel = formatMmemFrequencyLabel(cmd.frequencyGhz, cmd.band)
                 dispatchCommandFrames(frames, "MMEM_$freqLabel")
+            }
+            is DetectorCommand.RemoveMuteMemory -> {
+                if (!caps.supportsRemoteMute) return false
+                if (isBandProtectedFromMuteMemory(cmd.band)) return false
+                _commandHistory.add(cmd)
+                val frames = UnidenPacketParser.buildRemoveMuteMemoryCommandsForProfile(
+                    activeProfileLabel,
+                    cmd.frequencyGhz,
+                    cmd.band
+                )
+                val freqLabel = formatMmemFrequencyLabel(cmd.frequencyGhz, cmd.band)
+                dispatchCommandFrames(frames, "MMEM_UNLOCK_$freqLabel")
+            }
+            DetectorCommand.DisarmLaserJammer -> {
+                if (!caps.supportsRemoteMute) return false
+                _commandHistory.add(cmd)
+                val frames = UnidenPacketParser.buildJammerDisarmCommandsForProfile(activeProfileLabel)
+                dispatchCommandFrames(frames, "JAMMER_DISARM")
             }
             DetectorCommand.UserMark -> {
                 if (!caps.supportsUserMark) return false
@@ -333,6 +390,37 @@ class UnidenAdapter(
             }
             is DetectorCommand.V1AnalyzerMode -> false
         }
+    }
+
+    private fun isBandProtectedFromMuteMemory(band: RadarBand): Boolean =
+        band == RadarBand.KA || band == RadarBand.LASER || band == RadarBand.POP
+
+    private fun formatMmemFrequencyLabel(frequencyGhz: Double, band: RadarBand): String {
+        if (!frequencyGhz.isFinite() || frequencyGhz <= 0.0) return "INVALID"
+        val baseMhz = (frequencyGhz * 1_000.0).roundToInt()
+        if (baseMhz <= 0) return "INVALID"
+        val encodedMhz = if (band == RadarBand.MRCD) {
+            baseMhz + UnidenPacketParser.R8W_MRCD_MMEM_OFFSET_MHZ
+        } else {
+            baseMhz
+        }
+        return encodedMhz.toString()
+    }
+
+    private fun isActivePriorityQuietRideMuted(bogeys: List<Bogey> = activeBogeys): Boolean {
+        val valid = bogeys.filterNot { it.isJunked }
+        if (valid.isEmpty()) return false
+        if (valid.all { it.hardwareMuteCode == 6 }) return true
+        val priorityIndex = selectPriorityBogeyIndex(valid)
+        val priorityBogey = valid.getOrNull(priorityIndex) ?: return false
+        if (priorityBogey.hardwareMuteCode != 6) return false
+        val priorityRank = bandMutePriorityRank(priorityBogey.band)
+        val hasConflictingUnmutedThreat = valid.any { bogey ->
+            !bogey.isMuted &&
+                bogey.hardwareMuteCode != 6 &&
+                bandMutePriorityRank(bogey.band) >= priorityRank
+        }
+        return !hasConflictingUnmutedThreat
     }
 
     private fun dispatchCommandFrames(frames: List<ByteArray>, label: String): Boolean {
@@ -521,7 +609,8 @@ class UnidenAdapter(
     ): List<Bogey>? {
         val caps = capabilities
 
-        // 0. R8w command acknowledgments / reports (5987B4EF: RDrespACK, RDrespNAK, RDrptMUTE:, RDrptMMEM:)
+        // 0. Uniden command acknowledgments / reports (5987B4EF: RDrespACK, RDrespNAK,
+        //    RDrptMUTE / BTdnGDEND, RDrptMMEM / BTdnSDEND)
         if (UnidenPacketParser.isR8wCommandRespCharacteristic(characteristicUuid) ||
             UnidenPacketParser.isR8wCommandResponseFrame(bytes)
         ) {
@@ -533,8 +622,16 @@ class UnidenAdapter(
                 parseSummary = "CMD_RESP [${resp.statusLabel}]: ${resp.rawText}",
                 isParserMatch = resp.isRecognized
             )
-            if (resp.isMuteReport && resp.reportedMuted != null) {
+            if (resp.isMuteRefused) {
+                RadarAppState.appendLog(
+                    "R8 CMD_RESP",
+                    "${resp.rawText} (${resp.statusLabel} — Quiet-Ride mute refusal ignored)"
+                )
+            } else if (resp.isMuteReport && resp.reportedMuted != null) {
                 onHardwareMuteReport(resp.reportedMuted)
+            }
+            if (resp.jammerModeReport != null || resp.isHardwareJammerRearmed) {
+                onHardwareLaserJammerModeReport(resp.jammerModeReport, resp.isHardwareJammerRearmed)
             }
             RadarAppState.recordTelemetryPacket(isAlert = false)
             return null
@@ -590,6 +687,21 @@ class UnidenAdapter(
 
                 rawAlerts.forEachIndexed { idx, slotAlert ->
                     if (slotAlert.band == RadarBand.UNKNOWN) return@forEachIndexed
+                    val slotMeta = parsed.allSlotMetadata.getOrNull(idx)
+                        ?: if (idx == 0) {
+                            UnidenPacketParser.ParsedSlotMetadata(
+                                hardwareMuteCode = parsed.hardwareMuteCode,
+                                laserJammerConnected = parsed.laserJammerConnected,
+                                laserJammerState = parsed.laserJammerState,
+                                laserGunIdCode = parsed.laserGunIdCode,
+                                laserGunName = parsed.laserGunName
+                            )
+                        } else {
+                            UnidenPacketParser.ParsedSlotMetadata()
+                        }
+                    // Preserve R9W LASER arrows (`F`/`R`/`S`) when `supportsArrows == true`, and force
+                    // `RadarDirection.UNKNOWN` on non-arrow detectors (R4/R4W) without suppressing
+                    // R4W laser jammer status, Gun ID, or `laserJammerConnected`.
                     val normalizedDirection = if (caps.supportsArrows) {
                         slotAlert.direction
                     } else {
@@ -607,7 +719,10 @@ class UnidenAdapter(
                     } else {
                         slotAlert.signalBars.coerceIn(1, 8)
                     }
-                    val baseId = "${caps.shortName.lowercase(Locale.US)}_${slotAlert.band.name}_${normalizedFreqMhz ?: "any"}_${normalizedDirection.name}"
+                    val idQualifier = normalizedFreqMhz?.toString()
+                        ?: slotMeta.laserGunIdCode?.let { "g$it" }
+                        ?: "any"
+                    val baseId = "${caps.shortName.lowercase(Locale.US)}_${slotAlert.band.name}_${idQualifier}_${normalizedDirection.name}"
                     val bogeyId = if (seenIds.add(baseId)) baseId else "${baseId}_s${idx + 1}".also { seenIds.add(it) }
                     val normalizedBogey = Bogey(
                         id = bogeyId,
@@ -617,7 +732,12 @@ class UnidenAdapter(
                         direction = normalizedDirection,
                         isPriority = false,
                         isMuted = slotAlert.isMuted,
-                        isJunked = false
+                        isJunked = false,
+                        hardwareMuteCode = slotMeta.hardwareMuteCode,
+                        laserJammerConnected = slotMeta.laserJammerConnected,
+                        laserJammerState = slotMeta.laserJammerState,
+                        laserGunIdCode = slotMeta.laserGunIdCode,
+                        laserGunName = slotMeta.laserGunName
                     )
                     normalizedBogeys.add(normalizedBogey)
                     normalizedRawStrengths.add(parsed.allRawStrengths.getOrNull(idx))

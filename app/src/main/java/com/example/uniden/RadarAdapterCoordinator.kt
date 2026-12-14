@@ -16,6 +16,7 @@ import com.example.state.DetectorCapabilities
 import com.example.state.DetectorCommand
 import com.example.state.DetectorSessionMode
 import com.example.state.GeoLockoutRule
+import com.example.state.LaserJammerState
 import com.example.state.RadarAppState
 import com.example.state.RadarAppState.R8CommandFeedback
 import com.example.state.RadarBand
@@ -28,6 +29,9 @@ import com.example.state.isValidFrequencyGhzForBand
 import com.example.trip.TripSessionTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
@@ -77,11 +81,38 @@ class RadarAdapterCoordinator(
         fun isManualMuteLatched(): Boolean = manualMuteLatched
 
         /**
+         * Returns true when active bogeys exist and either all active bogeys are Quiet-Ride muted
+         * (`hardwareMuteCode == 6`) or the highest-priority bogey has `hardwareMuteCode == 6`
+         * without a conflicting unmuted higher/equal-priority threat (e.g. unmuted `Ka`, `Laser`,
+         * or `POP`). Used to skip outbound `BTreqMUTE:1` writes that trigger `BTdnGDEND:1=0`.
+         */
+        fun isPriorityAlertQuietRideMuted(
+            bogeys: List<Bogey> = RadarAppState.activeNormalizedBogeys.value
+        ): Boolean {
+            val valid = bogeys.filterNot { it.isJunked }
+            if (valid.isEmpty()) return false
+            if (valid.all { it.hardwareMuteCode == 6 }) return true
+            val highestPriority = selectHighestPriorityBogey(valid) ?: return false
+            if (highestPriority.hardwareMuteCode != 6) return false
+            val highestRank = bandMutePriorityRank(highestPriority.band)
+            val hasConflictingUnmutedThreat = valid.any { bogey ->
+                !bogey.isMuted &&
+                    bogey.hardwareMuteCode != 6 &&
+                    bandMutePriorityRank(bogey.band) >= highestRank
+            }
+            return !hasConflictingUnmutedThreat
+        }
+
+        /**
          * Returns true when the connected detector is already reporting hardware-muted
          * (via `5987B4EF` `RDrptMUTE:1=...`, `6EB675AB` `field[7] == 2`, or active alert `isMuted`),
-         * used to prevent duplicate outbound `BTreqMUTE:1` BLE writes.
+         * used to prevent duplicate outbound `BTreqMUTE:1` BLE writes while never blocking mute
+         * when a conflicting unmuted higher/equal-priority threat (e.g. Ka/Laser/POP) is active.
          */
         fun isHardwareDetectorMuted(): Boolean {
+            if (hasConflictingUnmutedPriorityBogey(RadarAppState.activeNormalizedBogeys.value)) {
+                return false
+            }
             if (lastHardwareMuteFlag) return true
             val activeAlert = RadarAppState.activeRadarAlert.value
             if (activeAlert != null && !activeAlert.isGhostTail && activeAlert.isMuted) return true
@@ -250,6 +281,7 @@ class RadarAdapterCoordinator(
             if (!nextMuted) {
                 return unmuteAllAndSyncHardware(nowMs)
             }
+            val quietRideMuted = isPriorityAlertQuietRideMuted()
             val alreadyHwMuted = isHardwareDetectorMuted()
             unmuteGraceUntilMs = 0L
             suppressPostGraceHardwareRelatch = false
@@ -261,8 +293,13 @@ class RadarAdapterCoordinator(
             RadarAppState.syncConnectedMuteFlag(true)
             RadarAppState.syncActiveAlertMuteFlag(true)
 
-            if (!alreadyHwMuted) {
+            if (!alreadyHwMuted && !quietRideMuted) {
                 RadarAppState.dispatch(RadarCommand.MuteR8(targetMuted = true))
+            } else if (quietRideMuted) {
+                RadarAppState.appendLog(
+                    "R8 CMD",
+                    "App audio silenced • skipped BTreqMUTE:1 (Quiet-Ride field[7]==6 active)"
+                )
             }
             val conn = RadarAppState.unidenConnectionState.value
             val isConnected = conn is UnidenConnectionState.Connected
@@ -441,6 +478,49 @@ class RadarAdapterCoordinator(
             }
             return isConnected
         }
+
+        /**
+         * One-way Laser Jammer Disarm (`BTreqMUTE:4`, Receive-Only).
+         * Safety invariant: strictly one-way disarm only — re-arming stays physical-detector-only.
+         */
+        fun sendLaserJammerDisarm(): R8CommandFeedback {
+            val conn = RadarAppState.unidenConnectionState.value
+            val isConnected = conn is UnidenConnectionState.Connected
+            val caps = RadarAppState.activeDetectorCapabilities.value
+            val shortLabel = if (isConnected) caps.shortName.ifBlank { "Radar" } else "Radar"
+            if (isConnected && !caps.supportsRemoteMute) {
+                val unsupported = R8CommandFeedback(
+                    command = "JAMMER DISARM",
+                    deliveredToHardware = false,
+                    message = "Laser jammer disarm not supported by ${caps.modelName.ifBlank { shortLabel }}"
+                )
+                RadarAppState.publishR8CommandFeedback(unsupported)
+                return unsupported
+            }
+            RadarAppState.dispatch(RadarCommand.SendDetectorCommand(DetectorCommand.DisarmLaserJammer))
+            val deliveredOptimistic = RadarAppState.serviceRunning.value && isConnected
+            val feedback = if (deliveredOptimistic) {
+                R8CommandFeedback(
+                    command = "JAMMER DISARM",
+                    deliveredToHardware = true,
+                    message = "$shortLabel laser jammer set to Receive-Only"
+                )
+            } else {
+                val msg = if (isConnected) {
+                    "$shortLabel jammer disarm queued (BLE service inactive)"
+                } else {
+                    "Radar BLE not linked — jammer disarm unavailable"
+                }
+                RadarAppState.appendLog("R8 CMD", msg, isWarning = true)
+                R8CommandFeedback(
+                    command = "JAMMER DISARM",
+                    deliveredToHardware = false,
+                    message = msg
+                )
+            }
+            RadarAppState.publishR8CommandFeedback(feedback)
+            return feedback
+        }
     }
 
     val bleManager: UnidenR8BleManager = UnidenR8BleManager(
@@ -452,6 +532,7 @@ class RadarAdapterCoordinator(
         onBogeyFrameReceived = { bogeys ->
             if (activeAdapter === bleManager.unidenAdapter) {
                 val reconciledBogeys = reconcileMixedMutePriorityOrder(bogeys)
+                reconcileLaserJammerStateFromBogeys(reconciledBogeys)
                 reconcileMixedBogeyPriorityMuteState(reconciledBogeys, preHandleFrame = true)
                 telemetryCoordinator.handleBogeyFrame(
                     bogeys = reconciledBogeys,
@@ -542,6 +623,23 @@ class RadarAdapterCoordinator(
 
     private var connectionStateJob: Job? = null
     private var capabilityCollectorJob: Job? = null
+
+    private val _hardwareLaserJammerMode = MutableStateFlow(LaserJammerState.NONE)
+    val hardwareLaserJammerMode: StateFlow<LaserJammerState> = _hardwareLaserJammerMode.asStateFlow()
+
+    @Volatile
+    private var latchedReceiveOnlyMode: Boolean = false
+
+    @Volatile
+    private var liveLaserBogeyJammerState: LaserJammerState = LaserJammerState.NONE
+
+    /**
+     * Optional hook notified whenever the reconciled laser jammer state changes across live
+     * `LASER` bogey slots (`JAMMING` / `DISARMED`), `5987B4EF` `4=1` (`RECEIVE_ONLY`), and
+     * RX-only physical button `3=1` re-arm (`NONE`).
+     */
+    @Volatile
+    var onLaserJammerStateChanged: ((LaserJammerState) -> Unit)? = null
 
     private val v1BogeyFrameCallback: (List<Bogey>) -> Unit = { bogeys ->
         if (activeAdapter === v1Gen2Adapter) {
@@ -717,15 +815,19 @@ class RadarAdapterCoordinator(
         }
         activeAdapter = adapter
         if (adapter === bleManager.unidenAdapter) {
+            bindUnidenLaserJammerCallbacks()
             bleManager.bindAdapterStateListener { state ->
                 if (state == DetectorAdapterState.DISCONNECTED ||
                     state == DetectorAdapterState.STALE
                 ) {
+                    resetLaserJammerSessionState()
                     handleRawUnidenAlert(null)
                     onEvaluateStandaloneLockoutCue()
                 }
             }
         } else {
+            clearUnidenLaserJammerCallbacks()
+            resetLaserJammerSessionState()
             adapter.clearListeners()
             adapter.onBogeyFrame(v1BogeyFrameCallback)
             adapter.onStateChange(adapterStateCallback)
@@ -735,6 +837,78 @@ class RadarAdapterCoordinator(
         }
         RadarAppState.updateActiveDetectorCapabilities(adapter.capabilities)
         RadarAppState.updateDetectorAdapterState(adapter.state)
+    }
+
+    private fun bindUnidenLaserJammerCallbacks() {
+        bleManager.unidenAdapter.onLaserJammerModeReport = { jammerMode, isHardwareRearmed ->
+            if (activeAdapter === bleManager.unidenAdapter) {
+                handleLaserJammerModeReport(jammerMode, isHardwareRearmed)
+            }
+        }
+        bleManager.onLaserJammerModeReport = { jammerMode, isHardwareRearmed ->
+            if (activeAdapter === bleManager.unidenAdapter) {
+                bleManager.unidenAdapter.onHardwareLaserJammerModeReport(
+                    jammerMode = jammerMode,
+                    isHardwareRearmed = isHardwareRearmed
+                )
+            }
+        }
+    }
+
+    private fun clearUnidenLaserJammerCallbacks() {
+        bleManager.onLaserJammerModeReport = null
+        bleManager.unidenAdapter.onLaserJammerModeReport = null
+    }
+
+    private fun jammerSeverityRank(state: LaserJammerState): Int = when (state) {
+        LaserJammerState.JAMMING -> 3
+        LaserJammerState.RECEIVE_ONLY -> 2
+        LaserJammerState.DISARMED -> 1
+        LaserJammerState.NONE -> 0
+    }
+
+    private fun recomputeAndPublishLaserJammerState() {
+        val effective = when {
+            liveLaserBogeyJammerState == LaserJammerState.JAMMING -> LaserJammerState.JAMMING
+            latchedReceiveOnlyMode -> LaserJammerState.RECEIVE_ONLY
+            liveLaserBogeyJammerState != LaserJammerState.NONE -> liveLaserBogeyJammerState
+            else -> LaserJammerState.NONE
+        }
+        if (_hardwareLaserJammerMode.value != effective) {
+            _hardwareLaserJammerMode.value = effective
+            onLaserJammerStateChanged?.invoke(effective)
+        }
+    }
+
+    private fun handleLaserJammerModeReport(
+        jammerMode: LaserJammerState?,
+        isHardwareRearmed: Boolean
+    ) {
+        when {
+            jammerMode == LaserJammerState.RECEIVE_ONLY -> latchedReceiveOnlyMode = true
+            isHardwareRearmed || jammerMode == LaserJammerState.NONE -> latchedReceiveOnlyMode = false
+        }
+        recomputeAndPublishLaserJammerState()
+    }
+
+    private fun reconcileLaserJammerStateFromBogeys(bogeys: List<Bogey>) {
+        val bestLiveState = bogeys
+            .asSequence()
+            .filter { !it.isJunked && it.band == RadarBand.LASER }
+            .map { it.laserJammerState }
+            .maxByOrNull { jammerSeverityRank(it) }
+            ?: LaserJammerState.NONE
+        liveLaserBogeyJammerState = bestLiveState
+        recomputeAndPublishLaserJammerState()
+    }
+
+    private fun resetLaserJammerSessionState() {
+        latchedReceiveOnlyMode = false
+        liveLaserBogeyJammerState = LaserJammerState.NONE
+        if (_hardwareLaserJammerMode.value != LaserJammerState.NONE) {
+            _hardwareLaserJammerMode.value = LaserJammerState.NONE
+            onLaserJammerStateChanged?.invoke(LaserJammerState.NONE)
+        }
     }
 
     private fun handleRawUnidenAlert(alert: UnidenAlert?) {
@@ -756,11 +930,15 @@ class RadarAdapterCoordinator(
     }
 
     fun startStateCollectors() {
+        if (activeAdapter === bleManager.unidenAdapter) {
+            bindUnidenLaserJammerCallbacks()
+        }
         connectionStateJob?.cancel()
         connectionStateJob = scope.launch {
             RadarAppState.unidenConnectionState.collect { state ->
                 if (isSimulationIsolationActive()) return@collect
                 if (state is UnidenConnectionState.Disconnected) {
+                    resetLaserJammerSessionState()
                     speedSourceArbitrator.clearR8Telemetry()
                     val resolved = speedSourceArbitrator.resolve(
                         r8Connected = false,
@@ -879,7 +1057,15 @@ class RadarAdapterCoordinator(
     }
 
     fun sendMuteCommand(): Boolean {
-        if (isHardwareDetectorMuted()) {
+        val quietRideMuted = isPriorityAlertQuietRideMuted()
+        if (isHardwareDetectorMuted() || quietRideMuted) {
+            if (quietRideMuted) {
+                RadarAppState.dispatch(RadarCommand.SilenceAudio)
+                RadarAppState.appendLog(
+                    "R8 CMD",
+                    "App audio silenced • skipped BTreqMUTE:1 (Quiet-Ride field[7]==6 active)"
+                )
+            }
             telemetryCoordinator.sessionManager.updateActiveSessionMuteState(true)
             return true
         }
@@ -887,9 +1073,10 @@ class RadarAdapterCoordinator(
     }
 
     /**
-     * Dispatches hardware GPS Mute Memory (`BTreqMMEM:1,<freqMHz>`) for a newly created manual or
-     * auto-learned lockout, strictly gated to non-protected bands (`K`, `X`, `MRCD`, `GATSO`) and
-     * valid non-zero frequencies. Never dispatches for `Ka`, `Laser`, or `POP`.
+     * Dispatches hardware GPS Mute Memory (`BTreqMMEM:1,<freqMHz>`, with automatic `+5000` MHz
+     * offset for `MRCD`) for a newly created manual or auto-learned lockout, strictly gated to
+     * non-protected bands (`K`, `X`, `MRCD`, `GATSO`) and valid non-zero frequencies.
+     * Never dispatches for `Ka`, `Laser`, or `POP`.
      */
     fun dispatchHardwareMuteMemoryIfEligible(
         band: RadarBand,
@@ -900,11 +1087,54 @@ class RadarAdapterCoordinator(
         if (!AutoMuteIntelligenceEngine.isRadarBandEligibleForGeofenceMute(band)) return false
         if (frequencyGhz == null || !isValidFrequencyGhzForBand(band, frequencyGhz)) return false
         if (!activeAdapter.capabilities.supportsRemoteMute) return false
-        val sent = sendCommandToActiveAdapter(DetectorCommand.AddMuteMemory(frequencyGhz))
+        val sent = sendCommandToActiveAdapter(
+            DetectorCommand.AddMuteMemory(frequencyGhz = frequencyGhz, band = band)
+        )
         val freqText = String.format(Locale.US, "%.3f GHz", frequencyGhz)
         RadarAppState.appendLog(
             "LOCKOUT MMEM",
-            "Dispatched BTreqMMEM for ${band.displayName} $freqText ($sourceLabel, BLE TX=${if (sent) "OK" else "queued"})"
+            "Dispatched BTreqMMEM:1 for ${band.displayName} $freqText ($sourceLabel, BLE TX=${if (sent) "OK" else "queued"})"
+        )
+        return sent
+    }
+
+    /**
+     * Dispatches hardware GPS Mute Memory unlock (`BTreqMMEM:0,<freqMHz>`, with automatic `+5000`
+     * MHz offset for `MRCD`) for a removed lockout, strictly gated to non-protected bands
+     * (`K`, `X`, `MRCD`, `GATSO`) and valid non-zero frequencies. Never dispatches for `Ka`,
+     * `Laser`, or `POP`.
+     */
+    fun dispatchHardwareRemoveMuteMemoryIfEligible(
+        band: RadarBand,
+        frequencyGhz: Double?,
+        sourceLabel: String
+    ): Boolean {
+        if (AutoMuteIntelligenceEngine.isRadarBandProtected(band)) return false
+        if (!AutoMuteIntelligenceEngine.isRadarBandEligibleForGeofenceMute(band)) return false
+        if (frequencyGhz == null || !isValidFrequencyGhzForBand(band, frequencyGhz)) return false
+        if (!activeAdapter.capabilities.supportsRemoteMute) return false
+        val sent = sendCommandToActiveAdapter(
+            DetectorCommand.RemoveMuteMemory(frequencyGhz = frequencyGhz, band = band)
+        )
+        val freqText = String.format(Locale.US, "%.3f GHz", frequencyGhz)
+        RadarAppState.appendLog(
+            "LOCKOUT MMEM",
+            "Dispatched BTreqMMEM:0 unlock for ${band.displayName} $freqText ($sourceLabel, BLE TX=${if (sent) "OK" else "queued"})"
+        )
+        return sent
+    }
+
+    /**
+     * One-way Laser Jammer Disarm (`BTreqMUTE:4`, Receive-Only) routed directly to the active
+     * detector adapter. Safety invariant: strictly one-way disarm only (no Re-Arm dispatch).
+     */
+    fun dispatchLaserJammerDisarm(): Boolean {
+        if (!activeAdapter.capabilities.supportsRemoteMute) return false
+        val sent = sendCommandToActiveAdapter(DetectorCommand.DisarmLaserJammer)
+        RadarAppState.appendLog(
+            "R8 CMD",
+            "Dispatched one-way BTreqMUTE:4 laser jammer disarm (BLE TX=${if (sent) "OK" else "failed"})",
+            isWarning = !sent
         )
         return sent
     }
@@ -928,10 +1158,20 @@ class RadarAdapterCoordinator(
                     openUnmuteHardwareGraceWindow()
                 }
                 telemetryCoordinator.sessionManager.updateActiveSessionMuteState(targetMuted)
+                val quietRideMuted = targetMuted && isPriorityAlertQuietRideMuted()
+                if (quietRideMuted) {
+                    RadarAppState.dispatch(RadarCommand.SilenceAudio)
+                }
                 val sent = if (!caps.supportsRemoteMute) {
                     false
                 } else if (targetMuted) {
-                    if (isHardwareDetectorMuted()) {
+                    if (isHardwareDetectorMuted() || quietRideMuted) {
+                        if (quietRideMuted) {
+                            RadarAppState.appendLog(
+                                "R8 CMD",
+                                "App audio silenced • skipped BTreqMUTE:1 (Quiet-Ride field[7]==6 active)"
+                            )
+                        }
                         true
                     } else {
                         sendCommandToActiveAdapter(DetectorCommand.Mute)
@@ -1091,6 +1331,15 @@ class RadarAdapterCoordinator(
                     when (cmd) {
                         DetectorCommand.Mute -> {
                             telemetryCoordinator.sessionManager.updateActiveSessionMuteState(true)
+                            val quietRideMuted = isPriorityAlertQuietRideMuted()
+                            if (quietRideMuted) {
+                                RadarAppState.dispatch(RadarCommand.SilenceAudio)
+                                RadarAppState.appendLog(
+                                    "R8 CMD",
+                                    "App audio silenced • skipped BTreqMUTE:1 (Quiet-Ride field[7]==6 active)"
+                                )
+                                return true
+                            }
                             if (isHardwareDetectorMuted()) {
                                 return true
                             }
@@ -1103,12 +1352,39 @@ class RadarAdapterCoordinator(
                             val activeBand = RadarAppState.activeRadarAlert.value?.band
                             val isProtectedActive = activeBand != null &&
                                 AutoMuteIntelligenceEngine.isRadarBandProtected(activeBand)
-                            val validNonProtectedFreq =
-                                isValidFrequencyGhzForBand(RadarBand.K, cmd.frequencyGhz) ||
-                                    isValidFrequencyGhzForBand(RadarBand.X, cmd.frequencyGhz)
-                            if (isProtectedActive || !validNonProtectedFreq) {
+                            val isProtectedCmd = AutoMuteIntelligenceEngine.isRadarBandProtected(cmd.band)
+                            val isEligibleCmd = AutoMuteIntelligenceEngine.isRadarBandEligibleForGeofenceMute(cmd.band)
+                            val validFreq = isValidFrequencyGhzForBand(cmd.band, cmd.frequencyGhz)
+                            if (isProtectedActive || isProtectedCmd || !isEligibleCmd || !validFreq) {
                                 return true
                             }
+                        }
+                        is DetectorCommand.RemoveMuteMemory -> {
+                            val isProtectedCmd = AutoMuteIntelligenceEngine.isRadarBandProtected(cmd.band)
+                            val isEligibleCmd = AutoMuteIntelligenceEngine.isRadarBandEligibleForGeofenceMute(cmd.band)
+                            val validFreq = isValidFrequencyGhzForBand(cmd.band, cmd.frequencyGhz)
+                            if (isProtectedCmd || !isEligibleCmd || !validFreq) {
+                                return true
+                            }
+                        }
+                        DetectorCommand.DisarmLaserJammer -> {
+                            val connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
+                            val modelName = activeAdapter.capabilities.modelName
+                            val sent = dispatchLaserJammerDisarm()
+                            if (connected) {
+                                RadarAppState.publishR8CommandFeedback(
+                                    R8CommandFeedback(
+                                        command = "JAMMER DISARM",
+                                        deliveredToHardware = sent,
+                                        message = if (sent) {
+                                            "Laser jammer disarmed (Receive-Only) on $modelName"
+                                        } else {
+                                            "$modelName jammer disarm BLE write failed"
+                                        }
+                                    )
+                                )
+                            }
+                            return true
                         }
                         else -> Unit
                     }
@@ -1125,6 +1401,8 @@ class RadarAdapterCoordinator(
      */
     fun disconnectDetector(teardownListeners: Boolean = false) {
         clearTransientHardwareMuteState()
+        resetLaserJammerSessionState()
+        clearUnidenLaserJammerCallbacks()
         bleManager.stopBleScan()
         v1Gen2Adapter.clearListeners()
         v1Gen2Adapter.disconnect()
@@ -1143,6 +1421,8 @@ class RadarAdapterCoordinator(
         telemetryCoordinator.cancelJobs()
         bleManager.onExternalAdapterDeviceSelected = null
         bleManager.isExternalAdapterConnected = null
+        onLaserJammerStateChanged = null
+        clearUnidenLaserJammerCallbacks()
         bleManager.stopBleScan()
         disconnectDetector(teardownListeners = true)
     }

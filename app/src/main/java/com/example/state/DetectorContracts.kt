@@ -85,6 +85,17 @@ fun resolveBandForFrequencyGhz(reportedBand: RadarBand, freqGhz: Double?): Radar
  * - [direction] is normalized to [RadarDirection.UNKNOWN] whenever the active detector's
  *   [DetectorCapabilities.supportsArrows] is `false` (such as Uniden R4 / R4w).
  */
+/**
+ * Native laser jammer operational state reported by Uniden R9W BLE alert slots (`field[1]`)
+ * and `5987B4EF` command confirmations (`4=1` Receive-Only).
+ */
+enum class LaserJammerState {
+    NONE,
+    JAMMING,
+    DISARMED,
+    RECEIVE_ONLY
+}
+
 data class Bogey(
     val id: String,
     val band: RadarBand,
@@ -93,7 +104,12 @@ data class Bogey(
     val direction: RadarDirection,
     val isPriority: Boolean = false,
     val isMuted: Boolean = false,
-    val isJunked: Boolean = false
+    val isJunked: Boolean = false,
+    val hardwareMuteCode: Int? = null,
+    val laserJammerConnected: Boolean = false,
+    val laserJammerState: LaserJammerState = LaserJammerState.NONE,
+    val laserGunIdCode: Int? = null,
+    val laserGunName: String? = null
 ) {
     init {
         require(signalStrength in 1..8) {
@@ -313,7 +329,15 @@ enum class V1AnalyzerModeOption(val label: String) {
 sealed interface DetectorCommand {
     data object Mute : DetectorCommand
     data object Unmute : DetectorCommand
-    data class AddMuteMemory(val frequencyGhz: Double) : DetectorCommand
+    data class AddMuteMemory(
+        val frequencyGhz: Double,
+        val band: RadarBand = RadarBand.K
+    ) : DetectorCommand
+    data class RemoveMuteMemory(
+        val frequencyGhz: Double,
+        val band: RadarBand = RadarBand.K
+    ) : DetectorCommand
+    data object DisarmLaserJammer : DetectorCommand
     data object UserMark : DetectorCommand
     data class SetSensitivityMode(val mode: UnidenSensitivityMode) : DetectorCommand
     data class V1AnalyzerMode(val mode: V1AnalyzerModeOption) : DetectorCommand

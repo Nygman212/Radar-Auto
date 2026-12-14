@@ -23,6 +23,7 @@ import com.example.state.BogeyTelemetryStatus
 import com.example.state.DetectorCapabilities
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.LaserJammerState
 import com.example.state.RadarBand
 import com.example.state.RadarDirection
 import com.example.state.SabreAlertType
@@ -63,6 +64,69 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         const val CONFIRMED_BADGE_COMPACT_LABEL: String = "CONF"
         const val CONFIRMED_BADGE_ICON_LABEL: String = "✓"
         const val MAX_GHOST_TAIL_SECONDS: Int = 10
+        const val JAMMER_STATUS_JAMMING: String = "JAMMING"
+        const val JAMMER_STATUS_DISARMED: String = "DISARMED"
+        const val JAMMER_STATUS_RECEIVE_ONLY_FULL: String = "RECEIVE ONLY"
+        const val JAMMER_STATUS_RECEIVE_ONLY_COMPACT: String = "RCV ONLY"
+        const val JAMMER_ACTION_DISARM: String = "DISARM"
+        const val JAMMER_ACTION_MUTE: String = "MUTE"
+
+        /**
+         * Normalizes LIDAR Gun ID display text for compact 720p Android Auto cards:
+         * collapses any DragonEye variant to `"DragonEye"`, otherwise preserves the
+         * resolved gun name or falls back to `"LIDAR #<id>"`.
+         */
+        fun normalizeLaserGunDisplayLabel(
+            laserGunName: String?,
+            laserGunIdCode: Int? = null
+        ): String {
+            val trimmed = laserGunName?.trim().orEmpty()
+            if (trimmed.isNotEmpty()) {
+                if (trimmed.contains("DRAGONEYE", ignoreCase = true) ||
+                    trimmed.contains("DRAGON EYE", ignoreCase = true)
+                ) {
+                    return "DragonEye"
+                }
+                return trimmed
+            }
+            if (laserGunIdCode != null && laserGunIdCode > 0) {
+                return "LIDAR #$laserGunIdCode"
+            }
+            return ""
+        }
+
+        /**
+         * Resolves the jammer status pill text, stepping `"RECEIVE ONLY"` down to `"RCV ONLY"`
+         * when horizontal space is tight on compact 720p Android Auto cards.
+         */
+        fun resolveLaserJammerStatusLabel(
+            state: LaserJammerState,
+            compact: Boolean = false
+        ): String = when (state) {
+            LaserJammerState.JAMMING -> JAMMER_STATUS_JAMMING
+            LaserJammerState.DISARMED -> JAMMER_STATUS_DISARMED
+            LaserJammerState.RECEIVE_ONLY ->
+                if (compact) JAMMER_STATUS_RECEIVE_ONLY_COMPACT else JAMMER_STATUS_RECEIVE_ONLY_FULL
+            LaserJammerState.NONE -> ""
+        }
+
+        /**
+         * Resolves the primary jammer action label under the strict one-way disarm invariant:
+         * - While `JAMMING`: `"DISARM"` (dispatches `BTreqMUTE:4`)
+         * - Once `DISARMED` or `RECEIVE_ONLY`: `"MUTE"` (strictly one-way disarm; physical-detector re-arm only)
+         */
+        fun resolveLaserJammerActionLabel(
+            laserJammerConnected: Boolean,
+            state: LaserJammerState
+        ): String {
+            if (!laserJammerConnected) return ""
+            return when (state) {
+                LaserJammerState.JAMMING -> JAMMER_ACTION_DISARM
+                LaserJammerState.DISARMED,
+                LaserJammerState.RECEIVE_ONLY -> JAMMER_ACTION_MUTE
+                LaserJammerState.NONE -> ""
+            }
+        }
 
         /**
          * Formats the full `IO HIT • Xs` ghost-tail countdown badge label when both
@@ -235,6 +299,10 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         detectorShortName = capabilities.shortName.ifBlank { DEFAULT_DETECTOR_SHORT_NAME }
     }
 
+    // Strict one-way disarm callback (BTreqMUTE:4 only; physical-detector re-arm only)
+    var onDisarmLaserJammer: (() -> Unit)? = null
+    var onMuteAlert: (() -> Unit)? = null
+
     private val radarRootRow: LinearLayout
     private val leftArrowPodColumn: LinearLayout
     private val v1ArrowClusterView: V1ArrowClusterView
@@ -247,6 +315,10 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private val muteHintView: TextView
     private val moreBadgeView: TextView
     private val primarySignalMeterView: SegmentedRadarMeterView
+    private val laserJammerRow: LinearLayout
+    private val laserJammerStatusBadgeView: TextView
+    private val laserGunLabelView: TextView
+    private val laserJammerActionChipView: TextView
     private val secondaryDividerView: View
     private val secondaryBogeyRowViews: List<SecondaryBogeyRowView>
     private val headerMeasurePaint = Paint()
@@ -281,6 +353,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(6f).toFloat()
     }
+    private val laserJammerStatusDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(6f).toFloat()
+    }
+    private val laserJammerActionDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(7f).toFloat()
+    }
 
     protected var compactLowDpiEnabled: Boolean = false
     protected var topHudFontScaleValue: Float = AutoHudTextFit.STANDARD_TEXT_SCALE
@@ -296,9 +376,14 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     private var lastMutedSeconds: Int = 0
     private var lastMuteReason: String? = null
     private var lastPrimaryBand: RadarBand = RadarBand.KA
+    private var lastPrimaryAlertKey: String = ""
     private var lastBogeys: List<TrackedBogey> = emptyList()
     private var lastIlluminatedDirections: Set<RadarDirection> = emptySet()
     private var lastPrimaryDirection: RadarDirection = RadarDirection.UNKNOWN
+    private var lastLaserJammerConnected: Boolean = false
+    private var lastLaserJammerState: LaserJammerState = LaserJammerState.NONE
+    private var lastLaserGunLabel: String = ""
+    private var optimisticDisarmAlertKey: String? = null
 
     // Public inspection getters for layout/state coordination and Step 7.9.5 / Phase 8 / Step 9.7.3 / Step 9.8.3a verification
     val isCompactLowDpi: Boolean get() = compactLowDpiEnabled
@@ -362,6 +447,67 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     val primaryThreatLabel: String get() = primaryTitleView.text.toString()
     val secondaryRowLabels: List<String>
         get() = secondaryBogeyRowViews.filter { it.visibility == View.VISIBLE }.map { it.labelText }
+    val isLaserJammerConnected: Boolean get() = lastLaserJammerConnected
+    val activeLaserJammerState: LaserJammerState get() = resolveDisplayedLaserJammerState()
+    val isLaserJammerActivelyJamming: Boolean
+        get() = lastLaserJammerConnected && resolveDisplayedLaserJammerState() == LaserJammerState.JAMMING
+    val isShowingLaserJammerRow: Boolean get() = laserJammerRow.visibility == View.VISIBLE
+    val laserJammerStatusText: String get() = laserJammerStatusBadgeView.text.toString()
+    val laserGunLabelText: String get() = laserGunLabelView.text.toString()
+    val laserJammerActionText: String get() = laserJammerActionChipView.text.toString()
+    val isShowingDisarmAction: Boolean
+        get() = laserJammerActionChipView.visibility == View.VISIBLE &&
+            laserJammerActionChipView.text.toString() == JAMMER_ACTION_DISARM
+    val isShowingMuteActionChip: Boolean
+        get() = laserJammerActionChipView.visibility == View.VISIBLE &&
+            laserJammerActionChipView.text.toString() == JAMMER_ACTION_MUTE
+
+    private fun resolveDisplayedLaserJammerState(): LaserJammerState {
+        if (lastLaserJammerState == LaserJammerState.JAMMING &&
+            optimisticDisarmAlertKey != null &&
+            optimisticDisarmAlertKey == lastPrimaryAlertKey
+        ) {
+            return LaserJammerState.DISARMED
+        }
+        return lastLaserJammerState
+    }
+
+    private fun shouldDisplayLaserJammerContext(): Boolean {
+        val state = resolveDisplayedLaserJammerState()
+        val hasLaserBogey = lastPrimaryBand == RadarBand.LASER ||
+            lastBogeys.any { it.band == RadarBand.LASER }
+        if (lastLaserJammerConnected && state == LaserJammerState.JAMMING) return true
+        if (!hasLaserBogey) return false
+        return (lastLaserJammerConnected && state != LaserJammerState.NONE) || lastLaserGunLabel.isNotEmpty()
+    }
+
+    /**
+     * Triggers immediate one-way disarm visual feedback (transitioning the UI toward `DISARMED` +
+     * `MUTE`) and invokes [onDisarmLaserJammer] (`BTreqMUTE:4` only). Returns `true` if disarm was
+     * dispatched while actively jamming.
+     */
+    fun triggerOneWayLaserJammerDisarm(): Boolean {
+        if (!isLaserJammerActivelyJamming) return false
+        optimisticDisarmAlertKey = lastPrimaryAlertKey
+        refreshLaserJammerRowContent()
+        applyRadarCardStyling(isNight = lastIsNight)
+        onDisarmLaserJammer?.invoke()
+        return true
+    }
+
+    /**
+     * Unified tap-anywhere handler for the alert card surface and action chip:
+     * - While `JAMMING`: dispatches one-way disarm (`BTreqMUTE:4`).
+     * - Once `DISARMED`, `RECEIVE_ONLY`, or normal radar alert: invokes [onMuteAlert].
+     */
+    fun handlePrimaryCardTap(): Boolean {
+        if (radarRootRow.visibility != View.VISIBLE) return false
+        if (isLaserJammerActivelyJamming) {
+            return triggerOneWayLaserJammerDisarm()
+        }
+        onMuteAlert?.invoke()
+        return false
+    }
 
     init {
         orientation = VERTICAL
@@ -548,6 +694,94 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        laserJammerRow = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val availW = MeasureSpec.getSize(widthMeasureSpec)
+                val mode = MeasureSpec.getMode(widthMeasureSpec)
+                if (mode != MeasureSpec.UNSPECIFIED && availW > 0 && visibility == View.VISIBLE) {
+                    fitLaserJammerRowToWidth(availW)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4f)
+            }
+        }
+
+        laserJammerStatusBadgeView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            setTextColor(Color.WHITE)
+            setPadding(dp(4.5f), dp(1.5f), dp(4.5f), dp(1.5f))
+            background = laserJammerStatusDrawable
+            maxLines = 1
+            isSingleLine = true
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        laserGunLabelView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginStart = dp(4f)
+                marginEnd = dp(4f)
+            }
+        }
+
+        laserJammerActionChipView = TextView(context).apply {
+            text = ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            includeFontPadding = false
+            setTextColor(Color.WHITE)
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            background = laserJammerActionDrawable
+            gravity = Gravity.CENTER
+            maxLines = 1
+            isSingleLine = true
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(3f)
+            }
+            setOnClickListener {
+                handlePrimaryCardTap()
+            }
+        }
+
+        laserJammerRow.addView(laserJammerStatusBadgeView)
+        laserJammerRow.addView(laserGunLabelView)
+        laserJammerRow.addView(laserJammerActionChipView)
+
         secondaryDividerView = View(context).apply {
             visibility = View.GONE
             layoutParams = LayoutParams(
@@ -573,12 +807,19 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         rightThreatColumn.addView(primaryHeaderRow)
         rightThreatColumn.addView(primarySignalMeterView)
+        rightThreatColumn.addView(laserJammerRow)
         rightThreatColumn.addView(secondaryDividerView)
         secondaryBogeyRowViews.forEach { rightThreatColumn.addView(it) }
 
         radarRootRow.addView(leftArrowPodColumn)
         radarRootRow.addView(rightThreatColumn)
         addView(radarRootRow)
+
+        setOnClickListener {
+            if (radarRootRow.visibility == View.VISIBLE) {
+                handlePrimaryCardTap()
+            }
+        }
 
         applyRadarDensityAndTypography()
         applyRadarCardStyling(isNight = true)
@@ -624,6 +865,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         AutoHudTextFit.applyScaledSingleLineText(muteHintView, 9f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(moreBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(bogeyCountBadgeView, 11.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(laserJammerStatusBadgeView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(laserGunLabelView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(laserJammerActionChipView, 9.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         secondaryBogeyRowViews.forEach { it.applyTypography(enabled, fontScale) }
         requestLayout()
     }
@@ -860,6 +1104,186 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
     }
 
     /**
+     * Fits the single-line laser jammer status strip (`[STATUS] [Gun ID] [DISARM/MUTE]`) inside
+     * [availWidthPx] on compact 720p Android Auto cards so status/action chips never wrap or clip
+     * and `"RECEIVE ONLY"` steps cleanly down to `"RCV ONLY"` whenever width is tight.
+     */
+    private fun fitLaserJammerRowToWidth(availWidthPx: Int) {
+        val displayedState = resolveDisplayedLaserJammerState()
+        val effectiveScale = AutoHudTextFit.resolveEffectiveTopHudFontScale(
+            topHudFontScale = topHudFontScaleValue,
+            isCompactLowDpi = compactLowDpiEnabled
+        )
+        fun spToPx(baseSp: Float): Float = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            baseSp * effectiveScale,
+            resources.displayMetrics
+        )
+        fun measureTextWidth(view: TextView, text: String, textSizePx: Float): Float {
+            if (text.isEmpty()) return 0f
+            headerMeasurePaint.set(view.paint)
+            headerMeasurePaint.textSize = textSizePx
+            return ceil(headerMeasurePaint.measureText(text))
+        }
+        fun viewMarginsPx(view: View): Int {
+            val lp = view.layoutParams as? LayoutParams ?: return 0
+            return lp.marginStart + lp.marginEnd
+        }
+
+        val showStatus = laserJammerStatusBadgeView.visibility == View.VISIBLE &&
+            displayedState != LaserJammerState.NONE
+        val showGun = laserGunLabelView.visibility == View.VISIBLE && lastLaserGunLabel.isNotEmpty()
+        val showAction = laserJammerActionChipView.visibility == View.VISIBLE &&
+            laserJammerActionChipView.text.isNotEmpty()
+
+        val baseStatusPx = spToPx(9.5f)
+        val baseActionPx = spToPx(9.5f)
+        val defaultStatusHPad = dp(4.5f)
+        val compactStatusHPad = dp(3.5f)
+        val defaultActionHPad = dp(6f)
+        val compactActionHPad = dp(4.5f)
+        val statusVPad = dp(1.5f)
+        val actionVPad = dp(2f)
+
+        var targetStatusLabel = resolveLaserJammerStatusLabel(displayedState, compact = false)
+        var targetStatusPx = baseStatusPx
+        var targetStatusHPad = defaultStatusHPad
+        var targetActionPx = baseActionPx
+        var targetActionHPad = defaultActionHPad
+        val actionText = laserJammerActionChipView.text.toString()
+        val minGunWidthPx = if (showGun) dp(42f).toFloat() else 0f
+
+        fun neededPx(): Float {
+            var total = 0f
+            if (showStatus) {
+                total += measureTextWidth(laserJammerStatusBadgeView, targetStatusLabel, targetStatusPx) +
+                    (targetStatusHPad * 2) + viewMarginsPx(laserJammerStatusBadgeView) + 1f
+            }
+            if (showGun) {
+                total += minGunWidthPx + viewMarginsPx(laserGunLabelView)
+            }
+            if (showAction) {
+                total += measureTextWidth(laserJammerActionChipView, actionText, targetActionPx) +
+                    (targetActionHPad * 2) + viewMarginsPx(laserJammerActionChipView) + 1f
+            }
+            return total + dp(2f)
+        }
+
+        var needed = neededPx()
+        if (showStatus && displayedState == LaserJammerState.RECEIVE_ONLY &&
+            (compactLowDpiEnabled || needed > availWidthPx)
+        ) {
+            targetStatusLabel = JAMMER_STATUS_RECEIVE_ONLY_COMPACT
+            targetStatusHPad = compactStatusHPad
+            needed = neededPx()
+        }
+        if (needed > availWidthPx && needed > 0f) {
+            val ratio = (availWidthPx.toFloat() / needed).coerceIn(0.76f, 0.96f)
+            if (showStatus) {
+                targetStatusPx = baseStatusPx * ratio
+                targetStatusHPad = compactStatusHPad
+            }
+            if (showAction) {
+                targetActionPx = baseActionPx * ratio
+                targetActionHPad = compactActionHPad
+            }
+        }
+
+        if (showStatus) {
+            if (kotlin.math.abs(laserJammerStatusBadgeView.textSize - targetStatusPx) > 0.25f) {
+                laserJammerStatusBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetStatusPx)
+            }
+            if (laserJammerStatusBadgeView.paddingLeft != targetStatusHPad ||
+                laserJammerStatusBadgeView.paddingRight != targetStatusHPad
+            ) {
+                laserJammerStatusBadgeView.setPadding(targetStatusHPad, statusVPad, targetStatusHPad, statusVPad)
+            }
+            if (laserJammerStatusBadgeView.text != targetStatusLabel) {
+                laserJammerStatusBadgeView.text = targetStatusLabel
+            }
+        }
+        if (showAction) {
+            if (kotlin.math.abs(laserJammerActionChipView.textSize - targetActionPx) > 0.25f) {
+                laserJammerActionChipView.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetActionPx)
+            }
+            if (laserJammerActionChipView.paddingLeft != targetActionHPad ||
+                laserJammerActionChipView.paddingRight != targetActionHPad
+            ) {
+                laserJammerActionChipView.setPadding(targetActionHPad, actionVPad, targetActionHPad, actionVPad)
+            }
+        }
+    }
+
+    private fun refreshLaserJammerRowContent() {
+        if (!shouldDisplayLaserJammerContext()) {
+            laserJammerStatusBadgeView.text = ""
+            laserJammerStatusBadgeView.visibility = View.GONE
+            laserGunLabelView.text = ""
+            laserGunLabelView.visibility = View.GONE
+            laserJammerActionChipView.text = ""
+            laserJammerActionChipView.visibility = View.GONE
+            laserJammerRow.visibility = View.GONE
+            return
+        }
+        val displayedState = resolveDisplayedLaserJammerState()
+        val statusLabel = if (lastLaserJammerConnected) {
+            resolveLaserJammerStatusLabel(displayedState, compact = compactLowDpiEnabled)
+        } else {
+            ""
+        }
+        val actionLabel = resolveLaserJammerActionLabel(lastLaserJammerConnected, displayedState)
+
+        if (statusLabel.isNotEmpty()) {
+            if (laserJammerStatusBadgeView.text != statusLabel) {
+                laserJammerStatusBadgeView.text = statusLabel
+            }
+            laserJammerStatusBadgeView.visibility = View.VISIBLE
+        } else {
+            laserJammerStatusBadgeView.text = ""
+            laserJammerStatusBadgeView.visibility = View.GONE
+        }
+
+        if (lastLaserGunLabel.isNotEmpty()) {
+            if (laserGunLabelView.text != lastLaserGunLabel) {
+                laserGunLabelView.text = lastLaserGunLabel
+            }
+            (laserGunLabelView.layoutParams as? LayoutParams)?.let { lp ->
+                val startMargin = if (statusLabel.isNotEmpty()) dp(4f) else 0
+                if (lp.marginStart != startMargin) {
+                    lp.marginStart = startMargin
+                    laserGunLabelView.layoutParams = lp
+                }
+            }
+            laserGunLabelView.visibility = View.VISIBLE
+        } else {
+            laserGunLabelView.text = ""
+            // Keep weighted spacer slot when status + action coexist without a Gun ID so action stays right-aligned
+            laserGunLabelView.visibility = if (statusLabel.isNotEmpty() && actionLabel.isNotEmpty()) {
+                View.INVISIBLE
+            } else {
+                View.GONE
+            }
+        }
+
+        if (actionLabel.isNotEmpty()) {
+            if (laserJammerActionChipView.text != actionLabel) {
+                laserJammerActionChipView.text = actionLabel
+            }
+            laserJammerActionChipView.contentDescription = if (actionLabel == JAMMER_ACTION_DISARM) {
+                "Disarm laser jammer"
+            } else {
+                "Mute laser alert"
+            }
+            laserJammerActionChipView.visibility = View.VISIBLE
+        } else {
+            laserJammerActionChipView.text = ""
+            laserJammerActionChipView.visibility = View.GONE
+        }
+
+        laserJammerRow.visibility = View.VISIBLE
+    }
+
+    /**
      * Primary multi-bogey radar binding API.
      *
      * Strictly hides the card (`View.GONE`) whenever [isDetectorConnected] is `false` OR
@@ -881,7 +1305,11 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         capabilities: DetectorCapabilities? = null,
         normalizedBogeys: List<Bogey> = emptyList(),
         muteReason: String? = null,
-        ioKaGhostTailDurationSec: Int = com.example.state.RadarAppState.settings.value.ioKaGhostTailDurationSec
+        ioKaGhostTailDurationSec: Int = com.example.state.RadarAppState.settings.value.ioKaGhostTailDurationSec,
+        laserJammerConnected: Boolean = false,
+        laserJammerState: LaserJammerState = LaserJammerState.NONE,
+        laserGunIdCode: Int? = null,
+        laserGunName: String? = null
     ) {
         if (capabilities != null) {
             activeCapabilities = capabilities
@@ -983,7 +1411,13 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             lastBogeys = emptyList()
             lastIlluminatedDirections = emptySet()
             lastPrimaryDirection = RadarDirection.UNKNOWN
+            lastPrimaryAlertKey = ""
             lastMuteReason = null
+            lastLaserJammerConnected = false
+            lastLaserJammerState = LaserJammerState.NONE
+            lastLaserGunLabel = ""
+            optimisticDisarmAlertKey = null
+            refreshLaserJammerRowContent()
             if (visibility != View.GONE) {
                 visibility = View.GONE
             }
@@ -998,6 +1432,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         lastBogeys = sorted
         lastPrimaryBand = primary.band
+        lastPrimaryAlertKey = primary.alertId.ifBlank { primary.key }
         lastPrimaryDirection = if (effectiveSupportsArrows) primary.direction else RadarDirection.UNKNOWN
         lastIlluminatedDirections = if (effectiveSupportsArrows) {
             sorted
@@ -1007,6 +1442,35 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         } else {
             emptySet()
         }
+
+        // Resolve Laser Jammer & LIDAR Gun ID telemetry from explicit parameters or normalized bogeys
+        val laserNormBogey = cleanNormalized.firstOrNull {
+            com.example.state.resolveBandForFrequencyMhz(it.band, it.frequencyMhz) == RadarBand.LASER
+        } ?: cleanNormalized.firstOrNull {
+            it.laserJammerConnected ||
+                it.laserJammerState != LaserJammerState.NONE ||
+                !it.laserGunName.isNullOrBlank() ||
+                it.laserGunIdCode != null
+        }
+        val resolvedJammerState = when {
+            laserJammerState != LaserJammerState.NONE -> laserJammerState
+            laserNormBogey != null && laserNormBogey.laserJammerState != LaserJammerState.NONE ->
+                laserNormBogey.laserJammerState
+            else -> LaserJammerState.NONE
+        }
+        val resolvedJammerConnected = laserJammerConnected ||
+            laserNormBogey?.laserJammerConnected == true ||
+            resolvedJammerState != LaserJammerState.NONE
+        val resolvedGunLabel = normalizeLaserGunDisplayLabel(
+            laserGunName = laserGunName ?: laserNormBogey?.laserGunName,
+            laserGunIdCode = laserGunIdCode ?: laserNormBogey?.laserGunIdCode
+        )
+        if (resolvedJammerState != LaserJammerState.JAMMING || optimisticDisarmAlertKey != lastPrimaryAlertKey) {
+            optimisticDisarmAlertKey = null
+        }
+        lastLaserJammerConnected = resolvedJammerConnected
+        lastLaserJammerState = resolvedJammerState
+        lastLaserGunLabel = resolvedGunLabel
         val configuredGhostTailSec = ioKaGhostTailDurationSec.coerceIn(0, MAX_GHOST_TAIL_SECONDS)
         val clampedGhostSec = ghostRemainingSec.coerceIn(0, MAX_GHOST_TAIL_SECONDS)
         val effectiveGhostTail = isGhostTail && clampedGhostSec > 0 && configuredGhostTailSec > 0
@@ -1163,6 +1627,9 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             isNight = isNight
         )
 
+        // 2b. Compact Single-Line Laser Jammer Status / Gun ID / One-Way DISARM or MUTE Strip
+        refreshLaserJammerRowContent()
+
         // 3. Right Bottom: Up to 2 Stacked R8 Secondary Bogey Rows
         secondaryDividerView.visibility = if (secondaries.isNotEmpty()) View.VISIBLE else View.GONE
         secondaryBogeyRowViews.forEachIndexed { idx, rowView ->
@@ -1171,7 +1638,7 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
                 rowView.visibility = View.VISIBLE
                 rowView.bind(
                     bogey = sec,
-                    showDirectionArrow = supportsArrows,
+                    showDirectionArrow = effectiveSupportsArrows,
                     isSilent = lastIsSilent || sec.status != BogeyTelemetryStatus.LIVE_THREAT,
                     isNight = isNight
                 )
@@ -1180,11 +1647,26 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        val displayedJammerState = resolveDisplayedLaserJammerState()
         contentDescription = buildString {
             append(primaryLabel)
-            if (supportsArrows && primary.direction != RadarDirection.UNKNOWN) {
+            if (effectiveSupportsArrows && primary.direction != RadarDirection.UNKNOWN) {
                 append(", ")
                 append(primary.direction.name.lowercase(Locale.US))
+            }
+            if (shouldDisplayLaserJammerContext()) {
+                val statusSpeech = resolveLaserJammerStatusLabel(displayedJammerState, compact = false)
+                if (statusSpeech.isNotEmpty()) {
+                    append(", ")
+                    append(statusSpeech)
+                }
+                if (lastLaserGunLabel.isNotEmpty()) {
+                    append(", ")
+                    append(lastLaserGunLabel)
+                }
+                if (isLaserJammerActivelyJamming) {
+                    append(", tap to disarm")
+                }
             }
             if (ioFullLabel.isNotEmpty()) {
                 append(", ")
@@ -1361,9 +1843,20 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
         val banditGlossBlack = Color.argb(246, 9, 9, 11) // #09090B
         val pulseAmberPhase = !staticHighContrastWhileMoving && lastIsGhostTail && (lastGhostRemainingSec % 2 == 1)
 
-        // Tactical safety invariant (User Clarification A1):
-        // Keep tactical red or amber border on active alerts; use metallic gold border only when muted/non-critical.
+        val displayedJammerState = resolveDisplayedLaserJammerState()
+        val jammerContextActive = shouldDisplayLaserJammerContext() && lastLaserJammerConnected
+        val isJammingActive = jammerContextActive && displayedJammerState == LaserJammerState.JAMMING
+        val isJammerDisarmed = jammerContextActive && displayedJammerState == LaserJammerState.DISARMED
+        val isJammerReceiveOnly = jammerContextActive && displayedJammerState == LaserJammerState.RECEIVE_ONLY
+
+        // Tactical safety invariant (User Clarification A1 + 11.15c-1 Jammer State Color Coding):
+        // - JAMMING: high-contrast tactical crimson (#EF4444) border/badge/DISARM chip
+        // - DISARMED: amber/caution (#F59E0B) border/badge with MUTE control
+        // - RECEIVE ONLY: calm muted slate/cool-neutral (#94A3B8 / #CBD5E1) border/text with MUTE control
         val borderColor = when {
+            isJammingActive -> Color.rgb(239, 68, 68) // #EF4444
+            isJammerDisarmed -> Color.rgb(245, 158, 11) // #F59E0B
+            isJammerReceiveOnly -> Color.rgb(148, 163, 184) // #94A3B8
             lastIsGhostTail -> if (pulseAmberPhase) Color.rgb(245, 158, 11) else Color.rgb(239, 68, 68)
             lastIsSilent -> if (isBandit) banditGold else if (isNight) Color.rgb(100, 116, 139) else Color.rgb(71, 85, 105)
             lastPrimaryBand == RadarBand.LASER || lastPrimaryBand == RadarBand.KA || lastIsCritical ->
@@ -1376,34 +1869,89 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
 
         if (isBandit) {
             cardBackgroundDrawable.setColor(banditGlossBlack)
-            primaryTitleView.setTextColor(Color.WHITE)
+            primaryTitleView.setTextColor(if (isJammerReceiveOnly) Color.rgb(203, 213, 225) else Color.WHITE)
             secondaryDividerView.setBackgroundColor(Color.argb(120, 212, 175, 55))
             moreBadgeDrawable.setColor(Color.rgb(43, 34, 10))
             moreBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), banditGold)
             moreBadgeView.setTextColor(banditGold)
         } else if (isNight) {
             val bg = when {
+                isJammingActive -> Color.argb(246, 48, 10, 14)
+                isJammerDisarmed -> Color.argb(244, 38, 22, 10)
+                isJammerReceiveOnly -> Color.argb(242, 15, 23, 42)
                 lastIsGhostTail -> Color.argb(244, 42, 16, 14)
                 lastIsCritical && !lastIsSilent -> Color.argb(244, 34, 10, 16)
                 else -> Color.argb(242, 11, 17, 30)
             }
             cardBackgroundDrawable.setColor(bg)
-            primaryTitleView.setTextColor(Color.WHITE)
+            primaryTitleView.setTextColor(if (isJammerReceiveOnly) Color.rgb(203, 213, 225) else Color.WHITE)
             secondaryDividerView.setBackgroundColor(Color.argb(90, 148, 163, 184))
             moreBadgeDrawable.setColor(Color.rgb(30, 41, 59))
             moreBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(71, 85, 105))
             moreBadgeView.setTextColor(Color.rgb(226, 232, 240))
         } else {
-            val bg = if (lastIsGhostTail) Color.argb(250, 255, 247, 237) else Color.argb(248, 248, 250, 252)
+            val bg = when {
+                isJammingActive -> Color.argb(250, 254, 242, 242)
+                isJammerDisarmed -> Color.argb(250, 255, 251, 235)
+                isJammerReceiveOnly -> Color.argb(248, 241, 245, 249)
+                lastIsGhostTail -> Color.argb(250, 255, 247, 237)
+                else -> Color.argb(248, 248, 250, 252)
+            }
             cardBackgroundDrawable.setColor(bg)
-            primaryTitleView.setTextColor(Color.rgb(15, 23, 42))
+            primaryTitleView.setTextColor(if (isJammerReceiveOnly) Color.rgb(51, 65, 85) else Color.rgb(15, 23, 42))
             secondaryDividerView.setBackgroundColor(Color.argb(90, 71, 85, 105))
             moreBadgeDrawable.setColor(Color.rgb(226, 232, 240))
             moreBadgeDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(100, 116, 139))
             moreBadgeView.setTextColor(Color.rgb(15, 23, 42))
         }
 
+        // Style Laser Jammer status pill, Gun ID label, and DISARM/MUTE action chip
+        when {
+            isJammingActive -> {
+                laserJammerStatusDrawable.setColor(Color.rgb(239, 68, 68)) // #EF4444
+                laserJammerStatusDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(254, 202, 202))
+                laserJammerStatusBadgeView.setTextColor(Color.WHITE)
+
+                laserJammerActionDrawable.setColor(Color.rgb(220, 38, 38)) // High-contrast crimson DISARM
+                laserJammerActionDrawable.setStroke(dp(1.2f).coerceAtLeast(1), Color.WHITE)
+                laserJammerActionChipView.setTextColor(Color.WHITE)
+
+                laserGunLabelView.setTextColor(if (effectiveNight) Color.WHITE else Color.rgb(127, 29, 29))
+            }
+            isJammerDisarmed -> {
+                laserJammerStatusDrawable.setColor(Color.rgb(217, 119, 6)) // Caution amber badge
+                laserJammerStatusDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(253, 230, 138))
+                laserJammerStatusBadgeView.setTextColor(Color.WHITE)
+
+                laserJammerActionDrawable.setColor(if (effectiveNight) Color.rgb(51, 65, 85) else Color.rgb(226, 232, 240))
+                laserJammerActionDrawable.setStroke(
+                    dp(1f).coerceAtLeast(1),
+                    if (isBandit) banditGold else Color.rgb(148, 163, 184)
+                )
+                laserJammerActionChipView.setTextColor(if (effectiveNight) Color.rgb(248, 250, 252) else Color.rgb(15, 23, 42))
+
+                laserGunLabelView.setTextColor(if (effectiveNight) Color.rgb(253, 230, 138) else Color.rgb(146, 64, 14))
+            }
+            isJammerReceiveOnly -> {
+                laserJammerStatusDrawable.setColor(if (effectiveNight) Color.rgb(51, 65, 85) else Color.rgb(226, 232, 240))
+                laserJammerStatusDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(148, 163, 184)) // #94A3B8
+                laserJammerStatusBadgeView.setTextColor(if (effectiveNight) Color.rgb(203, 213, 225) else Color.rgb(51, 65, 85)) // #CBD5E1
+
+                laserJammerActionDrawable.setColor(if (effectiveNight) Color.rgb(30, 41, 59) else Color.rgb(203, 213, 225))
+                laserJammerActionDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(148, 163, 184))
+                laserJammerActionChipView.setTextColor(if (effectiveNight) Color.rgb(203, 213, 225) else Color.rgb(15, 23, 42))
+
+                laserGunLabelView.setTextColor(if (effectiveNight) Color.rgb(203, 213, 225) else Color.rgb(71, 85, 105))
+            }
+            else -> {
+                laserGunLabelView.setTextColor(if (effectiveNight) Color.rgb(226, 232, 240) else Color.rgb(30, 41, 59))
+            }
+        }
+
         val strokeDp = when {
+            isJammingActive -> 2.5f
+            isJammerDisarmed -> if (isBandit) 2.5f else 2.2f
+            isJammerReceiveOnly -> 1.8f
             isBandit -> 2.5f
             lastIsCritical && !lastIsSilent || lastIsGhostTail -> 2.2f
             else -> 1.5f

@@ -107,6 +107,14 @@ object RadarAppState {
     private val _detectorHardwareMuteReason = MutableStateFlow<RadarMuteReason?>(null)
     val detectorHardwareMuteReason: StateFlow<RadarMuteReason?> = _detectorHardwareMuteReason.asStateFlow()
 
+    private val _laserJammerState = MutableStateFlow(LaserJammerState.NONE)
+    val laserJammerState: StateFlow<LaserJammerState> = _laserJammerState.asStateFlow()
+    private val _laserJammerStateLiveData = MutableLiveData(LaserJammerState.NONE)
+    val laserJammerStateLiveData: LiveData<LaserJammerState> = _laserJammerStateLiveData
+
+    @Volatile
+    private var laserJammerReceiveOnlyLatched: Boolean = false
+
     private val _detectorGpsLocked = MutableStateFlow<Boolean?>(null)
     val detectorGpsLocked: StateFlow<Boolean?> = _detectorGpsLocked.asStateFlow()
 
@@ -1263,6 +1271,7 @@ object RadarAppState {
             _activeRadarAlert.value = null
             _activeRadarAlertLiveData.setOrPost(null)
             updateActiveNormalizedBogeys(emptyList())
+            resetLaserJammerStateForDisconnect()
             updateDetectorAdapterState(DetectorAdapterState.DISCONNECTED)
             resetBandDashboardState()
             resetTelemetryStats()
@@ -1301,6 +1310,7 @@ object RadarAppState {
         }
         if (state == DetectorAdapterState.DISCONNECTED || state == DetectorAdapterState.STALE) {
             updateActiveNormalizedBogeys(emptyList())
+            resetLaserJammerStateForDisconnect()
         }
         if (state == DetectorAdapterState.DISCONNECTED && _detectorSessionMode.value != DetectorSessionMode.SCANNING) {
             _detectorSessionMode.value = DetectorSessionMode.STANDALONE_GPS
@@ -1428,6 +1438,13 @@ object RadarAppState {
         _activeRadarAlert.value = alert
         _activeRadarAlertLiveData.setOrPost(alert)
         if (alert != null) {
+            val resolvedHwReason = alert.hardwareMuteReason
+                ?: com.example.uniden.UnidenPacketParser.decodeR8wField7MuteState(alert.hardwareMuteCode).second
+            if (alert.isMuted && resolvedHwReason != null) {
+                updateDetectorHardwareMuteReason(resolvedHwReason)
+            } else if (!alert.isMuted && resolvedHwReason == null && !_r8Muted.value) {
+                _detectorHardwareMuteReason.value = null
+            }
             syncHardwareMuteState(alert.isMuted, nowMs = alert.timestampMs)
             if (!alert.isGhostTail) {
                 recordRecentR8Telemetry(alert, _currentSpeedMph.value)
@@ -1550,6 +1567,44 @@ object RadarAppState {
     fun updateDetectorGpsLocked(locked: Boolean?) {
         if (_detectorGpsLocked.value == locked) return
         _detectorGpsLocked.value = locked
+    }
+
+    fun updateLaserJammerState(state: LaserJammerState) {
+        when (state) {
+            LaserJammerState.RECEIVE_ONLY -> laserJammerReceiveOnlyLatched = true
+            LaserJammerState.NONE -> laserJammerReceiveOnlyLatched = false
+            LaserJammerState.JAMMING, LaserJammerState.DISARMED -> Unit
+        }
+        if (_laserJammerState.value == state) return
+        _laserJammerState.value = state
+        _laserJammerStateLiveData.setOrPost(state)
+    }
+
+    internal fun isLaserJammerReceiveOnlyLatched(): Boolean =
+        laserJammerReceiveOnlyLatched || _laserJammerState.value == LaserJammerState.RECEIVE_ONLY
+
+    /**
+     * Clears transient per-alert `JAMMING` / `DISARMED` laser jammer states when a laser encounter
+     * ends, while preserving `RECEIVE_ONLY` if the hardware was placed in Receive-Only mode.
+     */
+    internal fun clearTransientLaserJammerState() {
+        val next = if (laserJammerReceiveOnlyLatched || _laserJammerState.value == LaserJammerState.RECEIVE_ONLY) {
+            LaserJammerState.RECEIVE_ONLY
+        } else {
+            LaserJammerState.NONE
+        }
+        if (_laserJammerState.value != next) {
+            _laserJammerState.value = next
+            _laserJammerStateLiveData.setOrPost(next)
+        }
+    }
+
+    private fun resetLaserJammerStateForDisconnect() {
+        laserJammerReceiveOnlyLatched = false
+        if (_laserJammerState.value != LaserJammerState.NONE) {
+            _laserJammerState.value = LaserJammerState.NONE
+            _laserJammerStateLiveData.setOrPost(LaserJammerState.NONE)
+        }
     }
 
     private fun formatDetectorHardwareMuteLabel(reason: RadarMuteReason): String = when (reason) {
@@ -1884,6 +1939,7 @@ object RadarAppState {
             updateR8MutedValue(false)
             syncConnectedMuteFlag(false)
         }
+        clearTransientLaserJammerState()
     }
 
     /**
@@ -3388,6 +3444,9 @@ object RadarAppState {
     fun sendR8Mute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback =
         RadarAdapterCoordinator.sendR8Mute(nowMs)
 
+    fun disarmLaserJammer(): R8CommandFeedback =
+        RadarAdapterCoordinator.sendLaserJammerDisarm()
+
     fun toggleUnifiedHudMute(nowMs: Long = System.currentTimeMillis()): R8CommandFeedback =
         RadarAdapterCoordinator.toggleUnifiedHudMute(nowMs)
 
@@ -3802,6 +3861,10 @@ object RadarAppState {
         _activeRadarAlertLiveData.setOrPost(null)
         _activeThreatEvent.setOrPost(null)
         _activeAlertSuppressionReason.value = null
+        _detectorHardwareMuteReason.value = null
+        laserJammerReceiveOnlyLatched = false
+        _laserJammerState.value = LaserJammerState.NONE
+        _laserJammerStateLiveData.setOrPost(LaserJammerState.NONE)
         _activeBogeyCount.value = 0
         _activeTrackedBogeys.value = emptyList()
         _activeNormalizedBogeys.value = emptyList()

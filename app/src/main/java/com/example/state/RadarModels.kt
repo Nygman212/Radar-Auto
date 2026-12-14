@@ -41,7 +41,12 @@ data class UnidenAlert(
     val ghostTailRemainingSec: Int = 0,
     val frequencyMhz: Int? = Bogey.normalizeGhzToMhz(frequencyGhz),
     val isJunked: Boolean = false,
-    val hardwareMuteReason: RadarMuteReason? = null
+    val hardwareMuteReason: RadarMuteReason? = null,
+    val hardwareMuteCode: Int? = null,
+    val laserJammerConnected: Boolean = false,
+    val laserJammerState: LaserJammerState = LaserJammerState.NONE,
+    val laserGunIdCode: Int? = null,
+    val laserGunName: String? = null
 ) {
     fun formattedFrequency(): String {
         return when {

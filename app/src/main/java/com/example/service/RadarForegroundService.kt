@@ -527,6 +527,7 @@ class RadarForegroundService : Service() {
                 handleLiveMrcdCameraConfirmation(alert, loc, speedMph)
             }
         )
+        adapterCoordinator.onLaserJammerStateChanged = { RadarAppState.updateLaserJammerState(it) }
 
         startCommandCollector()
         RadarAppState.setCommandCollectorAttached(true)
@@ -3747,6 +3748,7 @@ class RadarForegroundService : Service() {
         commandCollectorJob = null
         voiceCoordinator.destroy()
         unidenCoordinator.cancelJobs()
+        adapterCoordinator.onLaserJammerStateChanged = null
         adapterCoordinator.teardown()
         com.example.uniden.BlePacketLogger.flushToDiskNow()
         audioManager.shutdown()
