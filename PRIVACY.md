@@ -11,7 +11,7 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, teleme
 
 All user preferences, driving logs, and learned navigation data are stored exclusively on your Android device inside the app's private sandbox:
 
-- **Preferences & Vehicle Profiles (`Jetpack DataStore`):** Display themes, audio settings, garage vehicle profiles, and alert filter preferences are persisted locally in `radar_hud_settings.preferences_pb`.
+- **Preferences & Vehicle Profiles (`Jetpack DataStore`):** Display themes, audio settings, garage vehicle profiles (including optional per-vehicle EV battery capacity, baseline efficiency, and range-warning thresholds), and alert filter preferences are persisted locally in `radar_hud_settings.preferences_pb`.
 - **Encounter History, Lockouts & Road Controls (`Room SQLite`):** Radar encounter history, stationary false-alert auto-mute zones, GPS-loss mute zones, learned stop-sign/traffic-light road controls, and imported/cached traffic camera coordinates are stored in a local Room SQLite database (`radar_alert_database`, schema `v7`). Users can export or import **Curated** backups (manual lockouts, GPS-loss mute zones, user road-control edits, and custom cameras) or **Full** backups (including auto-learned zones and cached OpenStreetMap cameras) via the system file picker while strictly excluding Android Keystore secrets (`ApiKeyVault`), and can inspect or clear local tables at any time in **Settings** (protected by a 1.5-second press-and-hold confirmation).
 - **FIFO Rolling Buffers (Bounded Local Disk):**
   - **Downsampled Telemetry Log:** Capped at **25 MB** FIFO in private app storage.
@@ -36,7 +36,7 @@ RadarHUD requests only the hardware permissions required to deliver real-time tu
 - **Location Derivation:** Bluetooth scanning is configured with `neverForLocation` where supported and is never used to infer physical location.
 
 ### Android Auto `CarHardware` & On-Device Motion Sensors (`CAR_SPEED`, `CAR_FUEL`, `CAR_MILEAGE`, Accelerometer, Barometer)
-- **Purpose:** When projected on Android Auto, optional `CarHardwareManager` speed/odometer/fuel properties provide wheel-speed dead-reckoning fallback during tunnels or GPS dropouts and fuel-level awareness. On phone hardware, local accelerometer and barometer readings power the phone-only G-meter and altimeter gauges. All vehicle and sensor telemetry is processed strictly on-device and never uploaded.
+- **Purpose:** When projected on Android Auto, optional `CarHardwareManager` speed/odometer/energy properties provide wheel-speed dead-reckoning fallback during tunnels or GPS dropouts, fuel-level awareness, and EV battery/range and arrival-percentage estimation. On phone hardware, local accelerometer and barometer readings power the phone-only G-meter and altimeter gauges. All vehicle and sensor telemetry is processed strictly on-device and never uploaded.
 
 ### Microphone (`RECORD_AUDIO` — Optional)
 - **Purpose:** Requested only when you explicitly tap the voice destination search or voice report/mute button to transcribe a spoken address or command via Android's system speech recognizer. Audio is never recorded in the background.

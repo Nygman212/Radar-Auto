@@ -137,6 +137,14 @@ class UnidenTelemetryCoordinator(
         const val RETURNING_LOCKOUT_CACHE_WINDOW_MS: Long = 1_250L
         /** Frequency matching tolerance for returning-lockout anti-flash cache (matches R9W dedupe tolerance). */
         const val RETURNING_LOCKOUT_FREQ_TOLERANCE_MHZ: Int = 3
+        /** Hysteresis margin below effective speed limit before re-muting an already-unmuted active alert. */
+        const val SPEED_LIMIT_MUTE_ENTER_MARGIN_MPH: Double = 2.0
+        /** Hysteresis margin above effective speed limit before unmuting a speed-limit-muted active alert. */
+        const val SPEED_LIMIT_MUTE_EXIT_MARGIN_MPH: Double = 3.0
+        /** Continuous dwell duration required before flipping an active alert's speed-limit mute state. */
+        const val SPEED_LIMIT_MUTE_DWELL_MS: Long = 2_000L
+        /** Minimum cooldown between automatic outbound BTreqMUTE:1 / BTreqMUTE:0 writes for the same alert signature. */
+        const val AUTO_BLE_MUTE_COOLDOWN_MS: Long = 1_500L
         private const val ACTIVE_BOGEY_WATCHDOG_POLL_MS: Long = 400L
     }
 
@@ -144,6 +152,18 @@ class UnidenTelemetryCoordinator(
         val band: RadarBand,
         val frequencyMhz: Int,
         var recordedAtMs: Long
+    )
+
+    private data class SpeedLimitHysteresisState(
+        val signatureKey: String,
+        var isMuted: Boolean,
+        var pendingTargetMuted: Boolean? = null,
+        var pendingSinceMs: Long = 0L
+    )
+
+    private data class SpeedLimitMuteDecision(
+        val isMuted: Boolean,
+        val reason: String?
     )
 
     private val controller = BsmFilterAndModeController().apply {
@@ -165,6 +185,9 @@ class UnidenTelemetryCoordinator(
     private var lastAutoLockoutMuteAlertId: String? = null
     private var lastSpeedQuietMuteAtMs: Long = 0L
     private var lastSpeedQuietMuteAlertId: String? = null
+    private var speedLimitHysteresisState: SpeedLimitHysteresisState? = null
+    private var lastAutoBleMuteSignatureKey: String? = null
+    private var lastAutoBleMuteTxAtMs: Long = 0L
     private var hardwareMutedBySpeedSuppressionAlertId: String? = null
     private var hardwareMutedBySpeedSuppressionBand: RadarBand? = null
     private var lastGpsLossMuteTxAtMs: Long = 0L
@@ -388,6 +411,9 @@ class UnidenTelemetryCoordinator(
     private fun clearAlertHardwareMuteTracking() {
         lastAutoLockoutMuteAlertId = null
         lastSpeedQuietMuteAlertId = null
+        speedLimitHysteresisState = null
+        lastAutoBleMuteSignatureKey = null
+        lastAutoBleMuteTxAtMs = 0L
         hardwareMutedBySpeedSuppressionAlertId = null
         hardwareMutedBySpeedSuppressionBand = null
     }
@@ -411,6 +437,140 @@ class UnidenTelemetryCoordinator(
             norm.contains("LOW-SPEED") ||
             norm.contains("LOW SPEED") ||
             norm.contains("QUIET")
+    }
+
+    private fun isAutoBleMuteCooldownActive(signatureKey: String, nowMs: Long): Boolean {
+        if (lastAutoBleMuteSignatureKey != signatureKey || lastAutoBleMuteTxAtMs <= 0L) {
+            return false
+        }
+        val elapsedMs = nowMs - lastAutoBleMuteTxAtMs
+        return elapsedMs in 0L until AUTO_BLE_MUTE_COOLDOWN_MS
+    }
+
+    private fun recordAutoBleMuteTransition(signatureKey: String, nowMs: Long) {
+        lastAutoBleMuteSignatureKey = signatureKey
+        lastAutoBleMuteTxAtMs = nowMs
+    }
+
+    /**
+     * Evaluates speed-limit / low-speed quiet auto-mute with asymmetric hysteresis (`-2 mph` to
+     * enter mute once unmuted, `+3 mph` to exit mute), `2,000 ms` sustained dwell gating, and
+     * `1,500 ms` automatic BLE cooldown holding so HUD, app audio, and R8w stay strictly in sync.
+     *
+     * Protected bands (Laser, Ka, POP) and SABRE-correlated threats are always exempt and remain
+     * unmuted immediately. Applies to K, X, MRCD, and Gatso.
+     */
+    private fun evaluateSpeedLimitAutoMuteWithHysteresis(
+        alert: UnidenAlert,
+        isCorrelatedThreat: Boolean,
+        speedMph: Double,
+        speedLimitMph: Int?,
+        settings: RadarHudSettings,
+        nowMs: Long
+    ): SpeedLimitMuteDecision {
+        if (isCorrelatedThreat || AutoMuteIntelligenceEngine.isRadarBandProtected(alert.band)) {
+            return SpeedLimitMuteDecision(isMuted = false, reason = null)
+        }
+
+        val effectiveLimitMph: Double?
+        val reasonLabel: String?
+        val strictLessOnOnset: Boolean
+        val validLimit = speedLimitMph?.takeIf { it > 0 }
+        when {
+            settings.muteAllAlertsUnderSpeedLimit && validLimit != null -> {
+                effectiveLimitMph = validLimit.toDouble()
+                reasonLabel = "Quiet <= Speed Limit ($validLimit mph)"
+                strictLessOnOnset = false
+            }
+            LockoutEngine.isEligibleForAutoLockout(alert.band) &&
+                settings.quietBelowSpeedLimit &&
+                validLimit != null -> {
+                effectiveLimitMph = validLimit.toDouble()
+                reasonLabel = "Quiet <= Speed Limit ($validLimit mph)"
+                strictLessOnOnset = false
+            }
+            LockoutEngine.isEligibleForAutoLockout(alert.band) &&
+                settings.lowSpeedQuietMph > 0 -> {
+                effectiveLimitMph = settings.lowSpeedQuietMph.toDouble()
+                reasonLabel = "Low-Speed Quiet (<${settings.lowSpeedQuietMph} mph)"
+                strictLessOnOnset = true
+            }
+            else -> {
+                effectiveLimitMph = null
+                reasonLabel = null
+                strictLessOnOnset = false
+            }
+        }
+
+        val sigKey = bogeyFreshnessKey(alert.band, alert.frequencyMhz, alert.frequencyGhz)
+        if (effectiveLimitMph == null) {
+            if (speedLimitHysteresisState?.signatureKey == sigKey) {
+                speedLimitHysteresisState = null
+            }
+            return SpeedLimitMuteDecision(isMuted = false, reason = null)
+        }
+
+        val safeSpeedMph = if (speedMph.isFinite()) speedMph else 0.0
+        val existing = speedLimitHysteresisState?.takeIf { it.signatureKey == sigKey }
+        if (existing == null) {
+            val onsetMuted = if (strictLessOnOnset) {
+                safeSpeedMph < effectiveLimitMph
+            } else {
+                safeSpeedMph <= effectiveLimitMph
+            }
+            speedLimitHysteresisState = SpeedLimitHysteresisState(
+                signatureKey = sigKey,
+                isMuted = onsetMuted
+            )
+            return SpeedLimitMuteDecision(
+                isMuted = onsetMuted,
+                reason = if (onsetMuted) reasonLabel else null
+            )
+        }
+
+        val cooldownActive = isAutoBleMuteCooldownActive(sigKey, nowMs)
+        if (!existing.isMuted) {
+            val enterMuteThreshold = effectiveLimitMph - SPEED_LIMIT_MUTE_ENTER_MARGIN_MPH
+            if (safeSpeedMph <= enterMuteThreshold) {
+                if (existing.pendingTargetMuted != true) {
+                    existing.pendingTargetMuted = true
+                    existing.pendingSinceMs = nowMs
+                } else {
+                    val dwellMs = (nowMs - existing.pendingSinceMs).coerceAtLeast(0L)
+                    if (dwellMs >= SPEED_LIMIT_MUTE_DWELL_MS && !cooldownActive) {
+                        existing.isMuted = true
+                        existing.pendingTargetMuted = null
+                        existing.pendingSinceMs = 0L
+                    }
+                }
+            } else {
+                existing.pendingTargetMuted = null
+                existing.pendingSinceMs = 0L
+            }
+        } else {
+            val exitMuteThreshold = effectiveLimitMph + SPEED_LIMIT_MUTE_EXIT_MARGIN_MPH
+            if (safeSpeedMph >= exitMuteThreshold) {
+                if (existing.pendingTargetMuted != false) {
+                    existing.pendingTargetMuted = false
+                    existing.pendingSinceMs = nowMs
+                } else {
+                    val dwellMs = (nowMs - existing.pendingSinceMs).coerceAtLeast(0L)
+                    if (dwellMs >= SPEED_LIMIT_MUTE_DWELL_MS && !cooldownActive) {
+                        existing.isMuted = false
+                        existing.pendingTargetMuted = null
+                        existing.pendingSinceMs = 0L
+                    }
+                }
+            } else {
+                existing.pendingTargetMuted = null
+                existing.pendingSinceMs = 0L
+            }
+        }
+
+        return SpeedLimitMuteDecision(
+            isMuted = existing.isMuted,
+            reason = if (existing.isMuted) reasonLabel else null
+        )
     }
 
     /**
@@ -456,6 +616,11 @@ class UnidenTelemetryCoordinator(
         hardwareMutedBySpeedSuppressionAlertId = null
         hardwareMutedBySpeedSuppressionBand = null
         lastSpeedQuietMuteAlertId = null
+        speedLimitHysteresisState?.let {
+            it.isMuted = false
+            it.pendingTargetMuted = null
+            it.pendingSinceMs = 0L
+        }
         val activeAlert = RadarAppState.activeRadarAlert.value
         if (RadarAppState.activeAlertSuppressionReason.value == "Detector Muted") {
             RadarAppState.updateRfIntelligence(
@@ -476,7 +641,8 @@ class UnidenTelemetryCoordinator(
         isLockout: Boolean,
         reasonLabel: String,
         nowMs: Long,
-        isQuietRideMuted: Boolean = false
+        isQuietRideMuted: Boolean = false,
+        signatureKey: String? = null
     ): Boolean {
         if (isHardwareMuted ||
             isQuietRideMuted ||
@@ -484,6 +650,9 @@ class UnidenTelemetryCoordinator(
             com.example.uniden.RadarAdapterCoordinator.isPriorityAlertQuietRideMuted() ||
             !capabilities.supportsRemoteMute
         ) {
+            return false
+        }
+        if (!isLockout && signatureKey != null && isAutoBleMuteCooldownActive(signatureKey, nowMs)) {
             return false
         }
         val isNewAlert: Boolean
@@ -509,6 +678,9 @@ class UnidenTelemetryCoordinator(
         val sent = sendActiveAdapterCommand(DetectorCommand.Mute)
         if (sent) {
             sessionManager.updateActiveSessionMuteState(true)
+            if (!isLockout && signatureKey != null) {
+                recordAutoBleMuteTransition(signatureKey, nowMs)
+            }
         }
         val logTag = if (isLockout) "LOCKOUT" else "QUIET MUTE"
         RadarAppState.appendLog(logTag, "Auto-muted detector via $reasonLabel (BLE TX=${if (sent) "OK" else "queued"})")
@@ -1317,6 +1489,11 @@ class UnidenTelemetryCoordinator(
             frameBogeyCount
         )
 
+        val promotedSignatureKey = bogeyFreshnessKey(
+            promotedAlert.band,
+            promotedAlert.frequencyMhz,
+            promotedAlert.frequencyGhz
+        )
         val isLaserThreat = promotedAlert.band == RadarBand.LASER
         val resolvedHwMuteReason = resolveHardwareMuteReason(promotedAlert)
         val isHardwareLockout = !isLaserThreat &&
@@ -1341,6 +1518,7 @@ class UnidenTelemetryCoordinator(
                 capabilities = capabilities
             )
         }
+        val matchedLockoutMuted = suppression.matchedLockout != null
         val isInstantOn = isIoJump ||
             promotedAlert.band == RadarBand.POP ||
             promotedAlert.isInstantOnHit ||
@@ -1360,7 +1538,7 @@ class UnidenTelemetryCoordinator(
         } else {
             VoiceAlertPolicy.shouldSuppressRearRadarVoice(promotedAlert)
         }
-        val speedThresholdMuted = if (isCorrelatedThreat || overSpeedLimitOverride || isLaserThreat) {
+        val speedThresholdMuted = if (isProtectedBand || overSpeedLimitOverride) {
             false
         } else {
             VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
@@ -1369,22 +1547,22 @@ class UnidenTelemetryCoordinator(
                 settings = settings
             )
         }
-        val underSpeedLimitMuted = if (overSpeedLimitOverride || isLaserThreat) {
-            false
-        } else {
-            AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
-                settings = settings,
-                currentSpeedMph = speedMph,
-                speedLimitMph = speedLimit
-            )
-        }
+        val speedLimitDecision = evaluateSpeedLimitAutoMuteWithHysteresis(
+            alert = promotedAlert,
+            isCorrelatedThreat = isCorrelatedThreat,
+            speedMph = speedMph,
+            speedLimitMph = speedLimit,
+            settings = settings,
+            nowMs = nowMs
+        )
+        val underSpeedLimitMuted = speedLimitDecision.isMuted
         val preTimerMuted = manualMuted ||
             instantMuteActive ||
             tapMuted ||
             isHardwareLockout ||
             isQuietRideHardwareMuted ||
             underSpeedLimitMuted ||
-            suppression.shouldMuteAudio ||
+            matchedLockoutMuted ||
             rearChatterMuted ||
             speedThresholdMuted ||
             lowLevelSilentReason != null
@@ -1393,20 +1571,15 @@ class UnidenTelemetryCoordinator(
         } else {
             SplitBandAutoMuteTracker.Decision(isMutedByTimer = false, shouldSendBleMute = false, delaySec = 0)
         }
-        val lowSpeedQuietMuted = suppression.shouldMuteAudio && suppression.matchedLockout == null
-        val speedQuietReason = when {
-            underSpeedLimitMuted -> "Quiet <= Speed Limit (${speedLimit ?: 0} mph)"
-            lowSpeedQuietMuted -> suppression.reason ?: "Low-Speed Quiet"
-            else -> null
-        }
+        val speedQuietReason = speedLimitDecision.reason
         val prevSuppressionReason = RadarAppState.activeAlertSuppressionReason.value
         val releasedFromSpeedSuppression = (matchesSpeedMutedTracker ||
-            (overSpeedLimitOverride && isSpeedLimitSuppressionReason(prevSuppressionReason))) &&
+            isSpeedLimitSuppressionReason(prevSuppressionReason)) &&
             speedQuietReason == null &&
             !speedThresholdMuted &&
             !isHardwareLockout &&
             !isQuietRideHardwareMuted &&
-            suppression.matchedLockout == null &&
+            !matchedLockoutMuted &&
             !manualMuted &&
             !instantMuteActive &&
             !tapMuted &&
@@ -1433,8 +1606,7 @@ class UnidenTelemetryCoordinator(
                 if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
             }
             isQuietRideHardwareMuted -> formatHardwareMuteReasonLabel(RadarMuteReason.LOW_SPEED)
-            underSpeedLimitMuted -> "Quiet <= Speed Limit (${speedLimit ?: 0} mph)"
-            suppression.reason != null -> suppression.reason
+            speedQuietReason != null -> speedQuietReason
             rearChatterMuted -> "Rear ${promotedAlert.band.displayName} Filtered"
             speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(speedLimit, settings.speedThresholdMarginPercent)
             lowLevelSilentReason != null -> lowLevelSilentReason
@@ -1447,7 +1619,7 @@ class UnidenTelemetryCoordinator(
             !instantMuteActive &&
             !tapMuted &&
             !underSpeedLimitMuted &&
-            !suppression.shouldMuteAudio
+            !matchedLockoutMuted
         val muteAudio = preTimerMuted || timedAutoMute.isMutedByTimer || detectorHardwareMuted
 
         val bogeyStatus = if (suppression.matchedLockout != null || isHardwareLockout) {
@@ -1504,7 +1676,8 @@ class UnidenTelemetryCoordinator(
                 isLockout = true,
                 reasonLabel = "${suppression.reason ?: "GPS Lockout"} (max 30s)",
                 nowMs = nowMs,
-                isQuietRideMuted = isQuietRideHardwareMuted
+                isQuietRideMuted = isQuietRideHardwareMuted,
+                signatureKey = promotedSignatureKey
             )
         } else if (speedQuietReason != null && !isHardwareLockout && !isQuietRideHardwareMuted) {
             dispatchHardwareMuteIfNeeded(
@@ -1514,12 +1687,14 @@ class UnidenTelemetryCoordinator(
                 isLockout = false,
                 reasonLabel = speedQuietReason,
                 nowMs = nowMs,
-                isQuietRideMuted = isQuietRideHardwareMuted
+                isQuietRideMuted = isQuietRideHardwareMuted,
+                signatureKey = promotedSignatureKey
             )
         } else if (timedAutoMute.shouldSendBleMute &&
             !promotedAlert.isMuted &&
             !isHardwareLockout &&
             !isQuietRideHardwareMuted &&
+            !isAutoBleMuteCooldownActive(promotedSignatureKey, nowMs) &&
             !com.example.uniden.RadarAdapterCoordinator.isHardwareDetectorMuted() &&
             !com.example.uniden.RadarAdapterCoordinator.isPriorityAlertQuietRideMuted() &&
             capabilities.supportsRemoteMute
@@ -1527,6 +1702,7 @@ class UnidenTelemetryCoordinator(
             val sent = sendActiveAdapterCommand(DetectorCommand.Mute)
             if (sent) {
                 sessionManager.updateActiveSessionMuteState(true)
+                recordAutoBleMuteTransition(promotedSignatureKey, nowMs)
             }
             RadarAppState.appendLog(
                 "AUTO-MUTE",
@@ -1542,9 +1718,13 @@ class UnidenTelemetryCoordinator(
             RadarAppState.clearManualAlertSuppressionReason()
             sessionManager.updateActiveSessionMuteState(false)
             audioManager.clearRadarAnnouncementCooldown(promotedAlert)
-            val sent = if (capabilities.supportsRemoteMute) {
+            val sent = if (capabilities.supportsRemoteMute &&
+                !isAutoBleMuteCooldownActive(promotedSignatureKey, nowMs)
+            ) {
                 com.example.uniden.RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
-                sendActiveAdapterCommand(DetectorCommand.Unmute)
+                sendActiveAdapterCommand(DetectorCommand.Unmute).also { ok ->
+                    if (ok) recordAutoBleMuteTransition(promotedSignatureKey, nowMs)
+                }
             } else {
                 false
             }
@@ -1679,10 +1859,15 @@ class UnidenTelemetryCoordinator(
         val capabilities = RadarAppState.activeDetectorCapabilities.value
         RadarAppState.enforceMuteExpirations(nowMs)
 
+        val activeSignatureKey = bogeyFreshnessKey(
+            activeAlert.band,
+            activeAlert.frequencyMhz,
+            activeAlert.frequencyGhz
+        )
         val isCorrelatedThreat = activeAlert.isCorrelatedThreat
+        val isProtectedBand = AutoMuteIntelligenceEngine.isRadarBandProtected(activeAlert.band) || isCorrelatedThreat
         val matchedZone = if (settings.autoLockoutsEnabled &&
-            !isCorrelatedThreat &&
-            !AutoMuteIntelligenceEngine.isRadarBandProtected(activeAlert.band)
+            !isProtectedBand
         ) {
             AutoMuteIntelligenceEngine.findMatchingRadarMuteZone(
                 alert = activeAlert,
@@ -1711,16 +1896,15 @@ class UnidenTelemetryCoordinator(
             speedLimitMph = speedLimitMph,
             settings = settings
         )
-        val underSpeedLimitMuted = if (overSpeedLimitOverride) {
-            false
-        } else {
-            AlertAudioManager.shouldMuteAllAudioForSpeedLimit(
-                settings = settings,
-                currentSpeedMph = speedMph,
-                speedLimitMph = speedLimitMph
-            )
-        }
-        val speedThresholdMuted = if (isCorrelatedThreat || overSpeedLimitOverride) {
+        val speedLimitDecision = evaluateSpeedLimitAutoMuteWithHysteresis(
+            alert = activeAlert,
+            isCorrelatedThreat = isCorrelatedThreat,
+            speedMph = speedMph,
+            speedLimitMph = speedLimitMph,
+            settings = settings,
+            nowMs = nowMs
+        )
+        val speedThresholdMuted = if (isProtectedBand || overSpeedLimitOverride) {
             false
         } else {
             VoiceAlertPolicy.shouldSuppressVoiceForSpeed(
@@ -1751,7 +1935,6 @@ class UnidenTelemetryCoordinator(
         val tapMuted = RadarAppState.isAlertMuted(activeAlert.id, nowMs)
         val prevReason = RadarAppState.activeAlertSuppressionReason.value
         val wasTimedAutoMuted = prevReason?.contains("Auto-Mute", ignoreCase = true) == true
-        val lowSpeedQuietMuted = suppression.shouldMuteAudio && suppression.matchedLockout == null
         val isLaserThreat = activeAlert.band == RadarBand.LASER
         val resolvedHwMuteReason = resolveHardwareMuteReason(activeAlert)
         val isHardwareLockout = !isLaserThreat &&
@@ -1759,12 +1942,7 @@ class UnidenTelemetryCoordinator(
         val isQuietRideHardwareMuted = !isLaserThreat &&
             (activeAlert.hardwareMuteCode == 6 || resolvedHwMuteReason == RadarMuteReason.LOW_SPEED)
         val isLockoutSuppressed = matchedZone != null || suppression.matchedLockout != null || isHardwareLockout
-        val speedQuietReason = when {
-            isLaserThreat -> null
-            underSpeedLimitMuted -> "Quiet <= Speed Limit (${speedLimitMph ?: 0} mph)"
-            lowSpeedQuietMuted -> suppression.reason ?: "Low-Speed Quiet"
-            else -> null
-        }
+        val speedQuietReason = speedLimitDecision.reason
         val inUnmuteGrace = com.example.uniden.RadarAdapterCoordinator.isUnmuteGraceWindowActive(nowMs)
         val wasSpeedSuppressed = matchesSpeedMutedTracker || isSpeedLimitSuppressionReason(prevReason)
         val releasedFromSpeedSuppression = wasSpeedSuppressed &&
@@ -1813,10 +1991,9 @@ class UnidenTelemetryCoordinator(
                 if (rem > 0) "Manual Mute (${rem}s)" else "Manual Mute"
             }
             isQuietRideHardwareMuted -> formatHardwareMuteReasonLabel(RadarMuteReason.LOW_SPEED)
-            !isLaserThreat && underSpeedLimitMuted -> "Quiet <= Speed Limit (${speedLimitMph ?: 0} mph)"
-            !isLaserThreat && suppression.reason != null -> suppression.reason
+            !isProtectedBand && speedQuietReason != null -> speedQuietReason
             !isLaserThreat && rearChatterMuted -> "Rear ${activeAlert.band.displayName} Filtered"
-            !isLaserThreat && speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(
+            !isProtectedBand && speedThresholdMuted -> VoiceAlertPolicy.formatSpeedSuppressionReason(
                 speedLimitMph,
                 settings.speedThresholdMarginPercent
             )
@@ -1841,7 +2018,8 @@ class UnidenTelemetryCoordinator(
                 isLockout = true,
                 reasonLabel = nextReason ?: "GPS Lockout",
                 nowMs = nowMs,
-                isQuietRideMuted = isQuietRideHardwareMuted
+                isQuietRideMuted = isQuietRideHardwareMuted,
+                signatureKey = activeSignatureKey
             )
         } else if (speedQuietReason != null && !isLockoutSuppressed && !isQuietRideHardwareMuted) {
             dispatchHardwareMuteIfNeeded(
@@ -1851,7 +2029,8 @@ class UnidenTelemetryCoordinator(
                 isLockout = false,
                 reasonLabel = speedQuietReason,
                 nowMs = nowMs,
-                isQuietRideMuted = isQuietRideHardwareMuted
+                isQuietRideMuted = isQuietRideHardwareMuted,
+                signatureKey = activeSignatureKey
             )
         } else if (didReleaseSpeedMute) {
             hardwareMutedBySpeedSuppressionAlertId = null
@@ -1865,9 +2044,13 @@ class UnidenTelemetryCoordinator(
                 RadarAppState.updateActiveRadarAlert(effectiveAlert)
             }
             sessionManager.updateActiveSessionMuteState(false)
-            val sent = if (capabilities.supportsRemoteMute) {
+            val sent = if (capabilities.supportsRemoteMute &&
+                !isAutoBleMuteCooldownActive(activeSignatureKey, nowMs)
+            ) {
                 com.example.uniden.RadarAdapterCoordinator.openUnmuteHardwareGraceWindow(nowMs)
-                sendActiveAdapterCommand(DetectorCommand.Unmute)
+                sendActiveAdapterCommand(DetectorCommand.Unmute).also { ok ->
+                    if (ok) recordAutoBleMuteTransition(activeSignatureKey, nowMs)
+                }
             } else {
                 false
             }
@@ -1990,6 +2173,7 @@ class UnidenTelemetryCoordinator(
         hardwareMutedBySpeedSuppressionAlertId = null
         hardwareMutedBySpeedSuppressionBand = null
         lastSpeedQuietMuteAlertId = null
+        speedLimitHysteresisState = null
         sessionManager.updateActiveSessionMuteState(false)
         if (activeAlert.isMuted) {
             RadarAppState.updateActiveRadarAlert(activeAlert.copy(isMuted = false))

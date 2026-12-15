@@ -109,6 +109,9 @@ fun GarageVehiclesScreen(
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val currentSpeedMph by viewModel.currentSpeedMph.collectAsStateWithLifecycle()
     val passengerOverrideConfirmed by viewModel.passengerOverrideConfirmed.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val carHardwareIsElectric by RadarAppState.carHardwareIsElectric.collectAsStateWithLifecycle()
+    val useMetricUnits = settings.useMetricUnits
 
     val hasBluetoothPermission = permissions.bluetoothConnectGranted
     val isMovingAboveLockSpeed = currentSpeedMph > RadarAppState.PASSENGER_LOCK_SPEED_THRESHOLD_MPH
@@ -534,7 +537,9 @@ fun GarageVehiclesScreen(
                                 },
                                 onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
                                 isSelectedInMasterPane = profile.id == effectiveSelectedProfile?.id,
-                                allowInlineExpand = false
+                                allowInlineExpand = false,
+                                useMetricUnits = useMetricUnits,
+                                carHardwareIsElectric = carHardwareIsElectric
                             )
                         }
                     }
@@ -589,7 +594,9 @@ fun GarageVehiclesScreen(
                                 },
                                 onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
                                 isSelectedInMasterPane = profile.id == effectiveSelectedProfile?.id,
-                                allowInlineExpand = false
+                                allowInlineExpand = false,
+                                useMetricUnits = useMetricUnits,
+                                carHardwareIsElectric = carHardwareIsElectric
                             )
                         }
                     }
@@ -607,6 +614,8 @@ fun GarageVehiclesScreen(
                     pairedDevices = pairedDevices,
                     hasBluetoothPermission = hasBluetoothPermission,
                     areSetupEditsLocked = areSetupEditsLocked,
+                    useMetricUnits = useMetricUnits,
+                    carHardwareIsElectric = carHardwareIsElectric,
                     onSwitchActive = { id -> viewModel.switchActiveVehicleProfile(id) },
                     onConfirmPassenger = { viewModel.confirmPassengerOverride() },
                     onSaveProfile = { viewModel.saveVehicleProfile(it) },
@@ -682,7 +691,9 @@ fun GarageVehiclesScreen(
                                 if (expandedVehicleId == profile.id) expandedVehicleId = null
                                 viewModel.deleteVehicleProfile(profile.id)
                             },
-                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() }
+                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
+                            useMetricUnits = useMetricUnits,
+                            carHardwareIsElectric = carHardwareIsElectric
                         )
                     }
                 }
@@ -735,7 +746,9 @@ fun GarageVehiclesScreen(
                                 if (expandedVehicleId == profile.id) expandedVehicleId = null
                                 viewModel.deleteVehicleProfile(profile.id)
                             },
-                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() }
+                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() },
+                            useMetricUnits = useMetricUnits,
+                            carHardwareIsElectric = carHardwareIsElectric
                         )
                     }
                 }
@@ -815,6 +828,8 @@ private fun GarageUnfoldedDetailPane(
     pairedDevices: List<com.example.state.PairedBtDevice>,
     hasBluetoothPermission: Boolean,
     areSetupEditsLocked: Boolean,
+    useMetricUnits: Boolean = false,
+    carHardwareIsElectric: Boolean? = null,
     onSwitchActive: (String) -> Unit,
     onConfirmPassenger: () -> Unit,
     onSaveProfile: (VehicleProfile) -> Unit,
@@ -996,6 +1011,8 @@ private fun GarageUnfoldedDetailPane(
                             onRefreshPairedDevices = onRefreshPairedDevices,
                             showTopDivider = true,
                             scrollableSectionsState = scrollState,
+                            useMetricUnits = useMetricUnits,
+                            carHardwareIsElectric = carHardwareIsElectric,
                             modifier = Modifier.weight(1f)
                         )
                     }

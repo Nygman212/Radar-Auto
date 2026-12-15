@@ -120,8 +120,94 @@ data class VehicleIdentity(
 }
 
 /**
+ * Per-vehicle EV telemetry configuration stored in canonical imperial units with safe defaults.
+ *
+ * - [isElectricVehicle]: `null` = Auto-detect from known EV model presets (`MACH_E`, `LUCID_AIR`,
+ *   `CROSSOVER_CUV`) or live Android Auto CarHardware `ENERGY_PROFILE == ELECTRIC`;
+ *   `true`/`false` = explicit user override.
+ * - [evAmberRangeMiles]: Remaining-range Amber warning threshold in miles (clamped `15..150`).
+ * - [evRedRangeMiles]: Remaining-range Red warning threshold in miles (clamped `5..100`,
+ *   strictly enforced `< evAmberRangeMiles`).
+ * - [evUsableBatteryKwh]: Optional usable battery pack capacity in kWh (`null` = Auto, falling
+ *   back to built-in pack defaults for known EV models when the car omits `rangeRemainingMeters`).
+ * - [evBaselineMiPerKwh]: Fallback efficiency in mi/kWh when the car omits `rangeRemainingMeters`
+ *   (clamped `1.0..6.5`).
+ */
+data class EvVehicleConfig(
+    val isElectricVehicle: Boolean? = null,
+    val evAmberRangeMiles: Int = DEFAULT_AMBER_RANGE_MILES,
+    val evRedRangeMiles: Int = DEFAULT_RED_RANGE_MILES,
+    val evUsableBatteryKwh: Double? = null,
+    val evBaselineMiPerKwh: Double = DEFAULT_BASELINE_MI_PER_KWH
+) {
+    fun normalized(): EvVehicleConfig {
+        val clampedAmber = evAmberRangeMiles.coerceIn(MIN_AMBER_RANGE_MILES, MAX_AMBER_RANGE_MILES)
+        val maxRed = minOf(MAX_RED_RANGE_MILES, clampedAmber - 1)
+        val clampedRed = evRedRangeMiles.coerceIn(MIN_RED_RANGE_MILES, maxRed)
+        val cleanKwh = evUsableBatteryKwh?.takeIf { it.isFinite() && it > 0.0 }
+        val clampedBaseline = if (evBaselineMiPerKwh.isFinite()) {
+            evBaselineMiPerKwh.coerceIn(MIN_BASELINE_MI_PER_KWH, MAX_BASELINE_MI_PER_KWH)
+        } else {
+            DEFAULT_BASELINE_MI_PER_KWH
+        }
+        return copy(
+            evAmberRangeMiles = clampedAmber,
+            evRedRangeMiles = clampedRed,
+            evUsableBatteryKwh = cleanKwh,
+            evBaselineMiPerKwh = clampedBaseline
+        )
+    }
+
+    fun isResolvedElectric(
+        avatarModel: VehicleAvatarModel,
+        carHardwareIsElectric: Boolean? = null
+    ): Boolean {
+        isElectricVehicle?.let { return it }
+        carHardwareIsElectric?.let { return it }
+        return isAutoElectricModel(avatarModel)
+    }
+
+    fun resolvedUsableBatteryKwh(avatarModel: VehicleAvatarModel): Double? {
+        val clean = evUsableBatteryKwh?.takeIf { it.isFinite() && it > 0.0 }
+        return clean ?: defaultUsableBatteryKwhForModel(avatarModel)
+    }
+
+    companion object {
+        const val DEFAULT_AMBER_RANGE_MILES: Int = 50
+        const val MIN_AMBER_RANGE_MILES: Int = 15
+        const val MAX_AMBER_RANGE_MILES: Int = 150
+
+        const val DEFAULT_RED_RANGE_MILES: Int = 20
+        const val MIN_RED_RANGE_MILES: Int = 5
+        const val MAX_RED_RANGE_MILES: Int = 100
+
+        const val DEFAULT_BASELINE_MI_PER_KWH: Double = 3.0
+        const val MIN_BASELINE_MI_PER_KWH: Double = 1.0
+        const val MAX_BASELINE_MI_PER_KWH: Double = 6.5
+
+        const val DEFAULT_MACH_E_USABLE_KWH: Double = 91.0
+        const val DEFAULT_LUCID_AIR_USABLE_KWH: Double = 92.0
+        const val DEFAULT_CROSSOVER_EV_USABLE_KWH: Double = 75.0
+
+        fun isAutoElectricModel(model: VehicleAvatarModel): Boolean = when (model) {
+            VehicleAvatarModel.MACH_E,
+            VehicleAvatarModel.LUCID_AIR,
+            VehicleAvatarModel.CROSSOVER_CUV -> true
+            else -> false
+        }
+
+        fun defaultUsableBatteryKwhForModel(model: VehicleAvatarModel): Double? = when (model) {
+            VehicleAvatarModel.MACH_E -> DEFAULT_MACH_E_USABLE_KWH
+            VehicleAvatarModel.LUCID_AIR -> DEFAULT_LUCID_AIR_USABLE_KWH
+            VehicleAvatarModel.CROSSOVER_CUV -> DEFAULT_CROSSOVER_EV_USABLE_KWH
+            else -> null
+        }
+    }
+}
+
+/**
  * Per-vehicle configuration profile storing ONLY vehicle-specific preferences
- * (avatar appearance and instrument cluster telemetry preference).
+ * (avatar appearance, EV telemetry thresholds, and instrument cluster telemetry preference).
  *
  * Explicitly excludes radar detector MAC addresses or last-connected detector state so
  * detector presence remains 100% ephemeral per driving session.
@@ -172,8 +258,47 @@ data class VehicleProfile(
     val sortOrder: Int = 0,
     val lastConnectedAtMs: Long = 0L,
     val lastDetectorUsed: String? = null,
-    val associatedDetectorAddress: String? = null
+    val associatedDetectorAddress: String? = null,
+    val isElectricVehicle: Boolean? = null,
+    val evAmberRangeMiles: Int = EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES,
+    val evRedRangeMiles: Int = EvVehicleConfig.DEFAULT_RED_RANGE_MILES,
+    val evUsableBatteryKwh: Double? = null,
+    val evBaselineMiPerKwh: Double = EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH
 ) {
+    fun toEvConfig(): EvVehicleConfig = EvVehicleConfig(
+        isElectricVehicle = isElectricVehicle,
+        evAmberRangeMiles = evAmberRangeMiles,
+        evRedRangeMiles = evRedRangeMiles,
+        evUsableBatteryKwh = evUsableBatteryKwh,
+        evBaselineMiPerKwh = evBaselineMiPerKwh
+    ).normalized()
+
+    fun withEvConfig(config: EvVehicleConfig): VehicleProfile {
+        val norm = config.normalized()
+        return copy(
+            isElectricVehicle = norm.isElectricVehicle,
+            evAmberRangeMiles = norm.evAmberRangeMiles,
+            evRedRangeMiles = norm.evRedRangeMiles,
+            evUsableBatteryKwh = norm.evUsableBatteryKwh,
+            evBaselineMiPerKwh = norm.evBaselineMiPerKwh
+        )
+    }
+
+    /**
+     * Resolves whether this vehicle profile should be treated as electric:
+     * 1. Explicit user override ([isElectricVehicle] = `true` / `false`)
+     * 2. Live Android Auto CarHardware `ENERGY_PROFILE` signal ([carHardwareIsElectric])
+     * 3. Known EV avatar model preset (`MACH_E`, `LUCID_AIR`, `CROSSOVER_CUV`)
+     */
+    fun isResolvedElectricVehicle(carHardwareIsElectric: Boolean? = null): Boolean =
+        toEvConfig().isResolvedElectric(
+            avatarModel = avatarModel,
+            carHardwareIsElectric = carHardwareIsElectric
+        )
+
+    fun resolvedEvUsableBatteryKwh(): Double? =
+        toEvConfig().resolvedUsableBatteryKwh(avatarModel)
+
     /** Alias for `flexRoofRails` (`NONE` | `BLACK` | `SILVER`). */
     val roofRails: VehicleRoofRails
         get() = flexRoofRails
@@ -1281,10 +1406,12 @@ object VehicleProfileClassifier {
         // Existing non-empty garages are never wiped, overwritten, or backfilled with extra presets.
         stored.forEach { (id, profile) ->
             if (!isWatchVehicleProfile(profile) && (profile.id == activeProfileId || !profile.isGuestExpired(nowMs))) {
-                combined[id] = profile.copy(
-                    mapIconScale = profile.effectiveMapIconScale(),
-                    hazardIconScale = profile.effectiveHazardIconScale()
-                )
+                combined[id] = profile
+                    .withEvConfig(profile.toEvConfig())
+                    .copy(
+                        mapIconScale = profile.effectiveMapIconScale(),
+                        hazardIconScale = profile.effectiveHazardIconScale()
+                    )
             }
         }
 
@@ -1398,6 +1525,12 @@ object VehicleProfileJsonCodec {
             p.associatedDetectorAddress?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 obj.put("associatedDetectorAddress", it)
             }
+            val evConfig = p.toEvConfig()
+            evConfig.isElectricVehicle?.let { obj.put("isElectricVehicle", it) }
+            obj.put("evAmberRangeMiles", evConfig.evAmberRangeMiles)
+            obj.put("evRedRangeMiles", evConfig.evRedRangeMiles)
+            evConfig.evUsableBatteryKwh?.let { obj.put("evUsableBatteryKwh", it) }
+            obj.put("evBaselineMiPerKwh", evConfig.evBaselineMiPerKwh)
             arr.put(obj)
         }
         return arr.toString()
@@ -1517,6 +1650,38 @@ object VehicleProfileJsonCodec {
                 val lastConnectedAtMs = obj.optLong("lastConnectedAtMs", 0L).coerceAtLeast(0L)
                 val lastDetectorUsed = obj.optString("lastDetectorUsed").trim().ifEmpty { null }
                 val associatedDetectorAddress = obj.optString("associatedDetectorAddress").trim().ifEmpty { null }
+                val parsedIsElectric: Boolean? = if (obj.has("isElectricVehicle") && !obj.isNull("isElectricVehicle")) {
+                    obj.optBoolean("isElectricVehicle")
+                } else {
+                    null
+                }
+                val parsedEvAmber = if (obj.has("evAmberRangeMiles") && !obj.isNull("evAmberRangeMiles")) {
+                    obj.optInt("evAmberRangeMiles", EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES)
+                } else {
+                    EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES
+                }
+                val parsedEvRed = if (obj.has("evRedRangeMiles") && !obj.isNull("evRedRangeMiles")) {
+                    obj.optInt("evRedRangeMiles", EvVehicleConfig.DEFAULT_RED_RANGE_MILES)
+                } else {
+                    EvVehicleConfig.DEFAULT_RED_RANGE_MILES
+                }
+                val parsedEvUsableKwh: Double? = if (obj.has("evUsableBatteryKwh") && !obj.isNull("evUsableBatteryKwh")) {
+                    obj.optDouble("evUsableBatteryKwh", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+                } else {
+                    null
+                }
+                val parsedEvBaseline = if (obj.has("evBaselineMiPerKwh") && !obj.isNull("evBaselineMiPerKwh")) {
+                    obj.optDouble("evBaselineMiPerKwh", EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH)
+                } else {
+                    EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH
+                }
+                val normalizedEvConfig = EvVehicleConfig(
+                    isElectricVehicle = parsedIsElectric,
+                    evAmberRangeMiles = parsedEvAmber,
+                    evRedRangeMiles = parsedEvRed,
+                    evUsableBatteryKwh = parsedEvUsableKwh,
+                    evBaselineMiPerKwh = parsedEvBaseline
+                ).normalized()
                 result[id] = VehicleProfile(
                     id = id,
                     displayName = migratedDisplayName,
@@ -1584,11 +1749,309 @@ object VehicleProfileJsonCodec {
                     sortOrder = sortOrder,
                     lastConnectedAtMs = lastConnectedAtMs,
                     lastDetectorUsed = lastDetectorUsed,
-                    associatedDetectorAddress = associatedDetectorAddress
+                    associatedDetectorAddress = associatedDetectorAddress,
+                    isElectricVehicle = normalizedEvConfig.isElectricVehicle,
+                    evAmberRangeMiles = normalizedEvConfig.evAmberRangeMiles,
+                    evRedRangeMiles = normalizedEvConfig.evRedRangeMiles,
+                    evUsableBatteryKwh = normalizedEvConfig.evUsableBatteryKwh,
+                    evBaselineMiPerKwh = normalizedEvConfig.evBaselineMiPerKwh
                 )
             }
             result
         }.getOrElse { emptyMap() }
     }
 }
+
+/**
+ * EV range alert severity tier used for both free-drive remaining range and route arrival margin.
+ */
+enum class EvRangeAlertTier {
+    NORMAL,
+    AMBER,
+    RED
+}
+
+/**
+ * Snapshot of live EV battery, remaining range, dynamic route arrival predictions, and alert tiers.
+ */
+data class EvTelemetryState(
+    val batteryPercent: Float? = null,
+    val currentRangeMiles: Double? = null,
+    val estimatedArrivalPercent: Int? = null,
+    val estimatedArrivalRangeMiles: Double? = null,
+    val freeDriveAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL,
+    val arrivalAlertTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL,
+    val isElectricSourceActive: Boolean = false,
+    val updatedAtMs: Long = 0L
+)
+
+/**
+ * Pure Kotlin dynamic EV arrival % and remaining-range estimator.
+ *
+ * - Primary rate: `gomPctPerMile = batteryPercent / rangeRemainingMiles` when car supplies
+ *   `rangeRemainingMeters > 0`.
+ * - Fallback rate: uses `evUsableBatteryKwh` (or built-in known-EV model default when Auto)
+ *   multiplied by `evBaselineMiPerKwh` when the car omits `rangeRemainingMeters`.
+ * - Live trip blending: once `tripDrivenMiles >= 4.0` and `(startBatteryPercent - batteryPercent) >= 2.0`,
+ *   smoothly blends observed trip burn rate into `gomPctPerMile` up to 50% weight.
+ * - Anti-jitter smoothing: applies light EMA and hysteresis so `estimatedArrivalPercent` (`0..99`)
+ *   avoids single-percent oscillation.
+ */
+object EvRangeEstimator {
+
+    const val METERS_PER_MILE: Double = 1609.344
+    const val MIN_TRIP_MILES_FOR_BLENDING: Double = 4.0
+    const val BLEND_RAMP_MILES: Double = 11.0
+    const val MAX_ACTUAL_BLEND_WEIGHT: Double = 0.5
+    const val MIN_BATTERY_DROP_PCT_FOR_BLENDING: Double = 2.0
+    const val CHARGING_RESET_RISE_PCT: Double = 2.0
+
+    private const val ARRIVAL_EMA_ALPHA: Double = 0.35
+    private const val ARRIVAL_HYSTERESIS_PCT: Double = 0.35
+    private const val ARRIVAL_SNAP_DELTA_PCT: Double = 5.0
+
+    data class EstimateWithSmoothing(
+        val state: EvTelemetryState,
+        val smoothedArrivalPercent: Double?
+    )
+
+    fun compute(
+        batteryPercent: Float?,
+        rangeRemainingMeters: Float?,
+        isLowEnergy: Boolean? = null,
+        evConfig: EvVehicleConfig = EvVehicleConfig(),
+        avatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
+        carHardwareIsElectric: Boolean? = null,
+        remainingRouteMiles: Double? = null,
+        tripDrivenMiles: Double = 0.0,
+        tripStartBatteryPercent: Float? = null,
+        previousEstimatedArrivalPercent: Int? = null,
+        previousSmoothedArrivalPercent: Double? = null,
+        updatedAtMs: Long = 0L
+    ): EvTelemetryState = computeWithSmoothing(
+        batteryPercent = batteryPercent,
+        rangeRemainingMeters = rangeRemainingMeters,
+        isLowEnergy = isLowEnergy,
+        evConfig = evConfig,
+        avatarModel = avatarModel,
+        carHardwareIsElectric = carHardwareIsElectric,
+        remainingRouteMiles = remainingRouteMiles,
+        tripDrivenMiles = tripDrivenMiles,
+        tripStartBatteryPercent = tripStartBatteryPercent,
+        previousEstimatedArrivalPercent = previousEstimatedArrivalPercent,
+        previousSmoothedArrivalPercent = previousSmoothedArrivalPercent,
+        updatedAtMs = updatedAtMs
+    ).state
+
+    fun computeWithSmoothing(
+        batteryPercent: Float?,
+        rangeRemainingMeters: Float?,
+        isLowEnergy: Boolean? = null,
+        evConfig: EvVehicleConfig = EvVehicleConfig(),
+        avatarModel: VehicleAvatarModel = VehicleAvatarModel.MACH_E,
+        carHardwareIsElectric: Boolean? = null,
+        remainingRouteMiles: Double? = null,
+        tripDrivenMiles: Double = 0.0,
+        tripStartBatteryPercent: Float? = null,
+        previousEstimatedArrivalPercent: Int? = null,
+        previousSmoothedArrivalPercent: Double? = null,
+        updatedAtMs: Long = 0L
+    ): EstimateWithSmoothing {
+        val normConfig = evConfig.normalized()
+        val resolvedIsElectric = normConfig.isResolvedElectric(
+            avatarModel = avatarModel,
+            carHardwareIsElectric = carHardwareIsElectric
+        )
+        if (!resolvedIsElectric) {
+            return EstimateWithSmoothing(
+                state = EvTelemetryState(
+                    isElectricSourceActive = false,
+                    updatedAtMs = updatedAtMs
+                ),
+                smoothedArrivalPercent = null
+            )
+        }
+
+        val cleanBatt = batteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
+        val cleanRangeMeters = rangeRemainingMeters?.takeIf { it.isFinite() && it >= 0f }
+        val hasEnergyData = cleanBatt != null || cleanRangeMeters != null || isLowEnergy != null
+        val isElectricSourceActive = (carHardwareIsElectric == true) || hasEnergyData
+
+        if (!isElectricSourceActive) {
+            return EstimateWithSmoothing(
+                state = EvTelemetryState(
+                    isElectricSourceActive = false,
+                    updatedAtMs = updatedAtMs
+                ),
+                smoothedArrivalPercent = null
+            )
+        }
+
+        val carRangeMiles = cleanRangeMeters
+            ?.takeIf { it > 0f }
+            ?.let { it.toDouble() / METERS_PER_MILE }
+        val effectiveUsableKwh = normConfig.resolvedUsableBatteryKwh(avatarModel)
+
+        val currentRangeMiles: Double?
+        val gomPctPerMile: Double?
+        val impliedFullRangeMiles: Double?
+
+        if (carRangeMiles != null && carRangeMiles > 0.0) {
+            currentRangeMiles = carRangeMiles
+            if (cleanBatt != null && cleanBatt > 0f) {
+                gomPctPerMile = cleanBatt.toDouble() / carRangeMiles
+                impliedFullRangeMiles = 100.0 / gomPctPerMile
+            } else {
+                gomPctPerMile = null
+                impliedFullRangeMiles = null
+            }
+        } else if (cleanBatt != null) {
+            if (effectiveUsableKwh != null && effectiveUsableKwh > 0.0) {
+                val fullPackRange = effectiveUsableKwh * normConfig.evBaselineMiPerKwh
+                val fallbackRangeMiles = (cleanBatt.toDouble() / 100.0) * fullPackRange
+                currentRangeMiles = fallbackRangeMiles
+                impliedFullRangeMiles = fullPackRange
+                gomPctPerMile = if (cleanBatt > 0f && fallbackRangeMiles > 0.0) {
+                    cleanBatt.toDouble() / fallbackRangeMiles
+                } else if (fullPackRange > 0.0) {
+                    100.0 / fullPackRange
+                } else {
+                    null
+                }
+            } else if (cleanRangeMeters != null && cleanRangeMeters == 0f && cleanBatt == 0f) {
+                currentRangeMiles = 0.0
+                gomPctPerMile = null
+                impliedFullRangeMiles = null
+            } else {
+                currentRangeMiles = null
+                gomPctPerMile = null
+                impliedFullRangeMiles = null
+            }
+        } else if (cleanRangeMeters != null && cleanRangeMeters == 0f) {
+            currentRangeMiles = 0.0
+            gomPctPerMile = null
+            impliedFullRangeMiles = null
+        } else {
+            currentRangeMiles = null
+            gomPctPerMile = null
+            impliedFullRangeMiles = null
+        }
+
+        // Live trip efficiency blending once >= 4.0 mi driven and >= 2.0% battery drop
+        val blendedPctPerMile: Double? = if (gomPctPerMile != null && gomPctPerMile > 0.0) {
+            val startBatt = tripStartBatteryPercent?.takeIf { it.isFinite() }?.toDouble()
+            val curBatt = cleanBatt?.toDouble()
+            val driven = tripDrivenMiles.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            if (startBatt != null && curBatt != null && driven >= MIN_TRIP_MILES_FOR_BLENDING) {
+                val dropPct = startBatt - curBatt
+                if (dropPct >= MIN_BATTERY_DROP_PCT_FOR_BLENDING) {
+                    val actualPctPerMile = dropPct / driven
+                    val weight = ((driven - MIN_TRIP_MILES_FOR_BLENDING) / BLEND_RAMP_MILES)
+                        .coerceIn(0.0, MAX_ACTUAL_BLEND_WEIGHT)
+                    (1.0 - weight) * gomPctPerMile + weight * actualPctPerMile
+                } else {
+                    gomPctPerMile
+                }
+            } else {
+                gomPctPerMile
+            }
+        } else {
+            null
+        }
+
+        val cleanRemainingMiles = remainingRouteMiles?.takeIf { it.isFinite() && it >= 0.0 }
+        var estimatedArrivalPercent: Int? = null
+        var nextSmoothedArrivalPct: Double? = null
+        var estimatedArrivalRangeMiles: Double? = null
+
+        if (cleanRemainingMiles != null) {
+            if (cleanBatt != null && blendedPctPerMile != null && blendedPctPerMile > 0.0) {
+                val rawArrivalPct = (cleanBatt.toDouble() - cleanRemainingMiles * blendedPctPerMile)
+                    .coerceIn(0.0, 99.0)
+                val prevSmoothed = previousSmoothedArrivalPercent?.takeIf { it.isFinite() }
+                val emaArrivalPct = if (
+                    prevSmoothed == null ||
+                    kotlin.math.abs(rawArrivalPct - prevSmoothed) >= ARRIVAL_SNAP_DELTA_PCT
+                ) {
+                    rawArrivalPct
+                } else {
+                    (prevSmoothed + ARRIVAL_EMA_ALPHA * (rawArrivalPct - prevSmoothed))
+                        .coerceIn(0.0, 99.0)
+                }
+                nextSmoothedArrivalPct = emaArrivalPct
+
+                val roundedCandidate = kotlin.math.round(emaArrivalPct).toInt().coerceIn(0, 99)
+                estimatedArrivalPercent = if (
+                    previousEstimatedArrivalPercent != null &&
+                    kotlin.math.abs(emaArrivalPct - previousEstimatedArrivalPercent.toDouble()) <
+                    (0.5 + ARRIVAL_HYSTERESIS_PCT)
+                ) {
+                    previousEstimatedArrivalPercent.coerceIn(0, 99)
+                } else {
+                    roundedCandidate
+                }
+
+                estimatedArrivalRangeMiles = if (
+                    currentRangeMiles != null &&
+                    gomPctPerMile != null &&
+                    gomPctPerMile > 0.0
+                ) {
+                    (currentRangeMiles - cleanRemainingMiles * (blendedPctPerMile / gomPctPerMile))
+                        .coerceAtLeast(0.0)
+                } else if (impliedFullRangeMiles != null && impliedFullRangeMiles > 0.0) {
+                    (emaArrivalPct / 100.0) * impliedFullRangeMiles
+                } else {
+                    null
+                }
+            } else if (currentRangeMiles != null) {
+                estimatedArrivalRangeMiles = (currentRangeMiles - cleanRemainingMiles)
+                    .coerceAtLeast(0.0)
+            }
+        }
+
+        val baseFreeDriveTier = classifyRangeTier(
+            rangeMiles = currentRangeMiles,
+            amberMiles = normConfig.evAmberRangeMiles,
+            redMiles = normConfig.evRedRangeMiles
+        )
+        val freeDriveAlertTier = if (isLowEnergy == true && baseFreeDriveTier == EvRangeAlertTier.NORMAL) {
+            EvRangeAlertTier.AMBER
+        } else {
+            baseFreeDriveTier
+        }
+        val arrivalAlertTier = classifyRangeTier(
+            rangeMiles = estimatedArrivalRangeMiles,
+            amberMiles = normConfig.evAmberRangeMiles,
+            redMiles = normConfig.evRedRangeMiles
+        )
+
+        return EstimateWithSmoothing(
+            state = EvTelemetryState(
+                batteryPercent = cleanBatt,
+                currentRangeMiles = currentRangeMiles,
+                estimatedArrivalPercent = estimatedArrivalPercent,
+                estimatedArrivalRangeMiles = estimatedArrivalRangeMiles,
+                freeDriveAlertTier = freeDriveAlertTier,
+                arrivalAlertTier = arrivalAlertTier,
+                isElectricSourceActive = true,
+                updatedAtMs = updatedAtMs
+            ),
+            smoothedArrivalPercent = nextSmoothedArrivalPct
+        )
+    }
+
+    fun classifyRangeTier(
+        rangeMiles: Double?,
+        amberMiles: Int,
+        redMiles: Int
+    ): EvRangeAlertTier {
+        if (rangeMiles == null || !rangeMiles.isFinite()) return EvRangeAlertTier.NORMAL
+        return when {
+            rangeMiles <= redMiles.toDouble() -> EvRangeAlertTier.RED
+            rangeMiles <= amberMiles.toDouble() -> EvRangeAlertTier.AMBER
+            else -> EvRangeAlertTier.NORMAL
+        }
+    }
+}
+
 

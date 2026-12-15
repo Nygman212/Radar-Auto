@@ -390,8 +390,18 @@ internal class RadarNavHudBinder(
             }
         }
 
+    private data class BoundWazeBannerTarget(
+        val alertId: String,
+        val roadAlert: RoadAlert?,
+        val alertType: SabreAlertType?,
+        val lat: Double?,
+        val lng: Double?
+    )
+
+    private var boundWazeBannerTarget: BoundWazeBannerTarget? = null
     private var podBottomRowView: LinearLayout? = null
     private var laserJammerStateObserverJob: Job? = null
+    private var evTelemetryStateObserverJob: Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isSyncingHudSafeZones: Boolean = false
     private var isSyncingBottomHudLayout: Boolean = false
@@ -596,6 +606,7 @@ internal class RadarNavHudBinder(
             visibility = View.GONE
         }
         val wazeHazardCard = TopLeftWazeHazardHudView(carContext).apply {
+            onDismissWazeAlert = { handleWazeBannerTap() }
             visibility = View.GONE
         }
         val turnStack = TopLeftCascadingTurnStackView(
@@ -674,8 +685,15 @@ internal class RadarNavHudBinder(
                 updateTopRightAlertOverlay(syncBottomTicker = false)
             }
         }
+        evTelemetryStateObserverJob?.cancel()
+        evTelemetryStateObserverJob = screen.screenScope.launch(Dispatchers.Main.immediate) {
+            RadarAppState.evTelemetryState.drop(1).collect {
+                updateTurnManeuverOverlay()
+            }
+        }
         val playCompliantWazeCard = TopLeftWazeHazardHudView(carContext).apply {
             useRightSlotWidth = true
+            onDismissWazeAlert = { handleWazeBannerTap() }
             visibility = View.GONE
         }
         val hotspotCard = HotspotCountdownAlertView(carContext).apply {
@@ -2062,7 +2080,7 @@ internal class RadarNavHudBinder(
             rightWazeCard.visibility == View.VISIBLE &&
             hitTestViewBounds(rightWazeCard, x, y, padDp = 0f)
         ) {
-            handleAlertBannerTap()
+            handleWazeBannerTap()
             return
         }
         val wazeCard = screen.topLeftWazeHazardView
@@ -2071,7 +2089,8 @@ internal class RadarNavHudBinder(
             wazeCard.visibility == View.VISIBLE &&
             hitTestViewBounds(wazeCard, x, y, padDp = 0f)
         ) {
-            handleAlertBannerTap()
+            handleWazeBannerTap()
+            return
         }
     }
 
@@ -2122,10 +2141,102 @@ internal class RadarNavHudBinder(
         }
     }
 
+    private fun resolveRoadAlertForId(alertId: String): RoadAlert? {
+        if (alertId.isBlank()) return null
+        return screen.aheadAlerts.firstOrNull { it.id == alertId }
+            ?: RadarAppState.filteredSabreAlerts.value.firstOrNull { it.id == alertId }
+            ?: RadarAppState.rawSabreAlerts.value.firstOrNull { it.id == alertId }
+    }
+
+    /**
+     * Single-tap trip-scoped dismissal for the currently bound Android Auto Waze hazard banner
+     * (`topLeftWazeHazardView` / `playCompliantWazeAlertView`). Never engages radar 30s mute or
+     * cycles the same alert back onto the card; immediately hides the banner (or advances strictly
+     * to a different non-dismissed alert), keeps the map pin grayed out, and shows `"Hazard dismissed"`.
+     */
+    internal fun handleWazeBannerTap(): Boolean {
+        val nowMs = System.currentTimeMillis()
+        val resolvedTarget = boundWazeBannerTarget ?: run {
+            val topCrowd = screen.activeThreatUiState.rankedThreats.firstOrNull { threat ->
+                !threat.isRadar &&
+                    !threat.isHotspot &&
+                    threat.category != ActiveThreatCategory.HOTSPOT &&
+                    !RadarAppState.isSabreAlertDismissed(alertId = threat.id, type = threat.sabreAlertType)
+            }
+            if (topCrowd != null) {
+                val matchedRoad = resolveRoadAlertForId(topCrowd.id)
+                val matchedIncident = screen.trafficIncidents.firstOrNull { it.id == topCrowd.id }
+                BoundWazeBannerTarget(
+                    alertId = topCrowd.id,
+                    roadAlert = matchedRoad,
+                    alertType = topCrowd.sabreAlertType ?: matchedRoad?.type,
+                    lat = matchedRoad?.lat ?: matchedIncident?.lat,
+                    lng = matchedRoad?.lng ?: matchedIncident?.lng
+                )
+            } else {
+                val fallback = screen.activeTopRightBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+                    ?: screen.activePersistentSabreBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+                fallback?.let { banner ->
+                    val matchedRoad = resolveRoadAlertForId(banner.id)
+                    BoundWazeBannerTarget(
+                        alertId = banner.id,
+                        roadAlert = matchedRoad,
+                        alertType = banner.sabreAlertType ?: matchedRoad?.type,
+                        lat = matchedRoad?.lat,
+                        lng = matchedRoad?.lng
+                    )
+                }
+            }
+        } ?: return false
+
+        val matchedRoadAlert = resolvedTarget.roadAlert ?: resolveRoadAlertForId(resolvedTarget.alertId)
+        val nextQueued = if (matchedRoadAlert != null) {
+            RadarAppState.dismissSabreAlert(alert = matchedRoadAlert, nowMs = nowMs)
+        } else {
+            RadarAppState.dismissSabreAlert(
+                alertId = resolvedTarget.alertId,
+                type = resolvedTarget.alertType,
+                lat = resolvedTarget.lat,
+                lng = resolvedTarget.lng,
+                nowMs = nowMs
+            )
+        }
+
+        boundWazeBannerTarget = null
+        screen.activeThreatUiState = RadarAppState.activeThreatUiState.value
+        screen.enforcementRisk = screen.activeThreatUiState.enforcementRisk
+        screen.activePersistentSabreBanner = nextQueued
+
+        val currentBanner = screen.activeTopRightBanner
+        if (currentBanner != null &&
+            currentBanner.isSabreAlert &&
+            (currentBanner.id == resolvedTarget.alertId ||
+                RadarAppState.isSabreAlertDismissed(alertId = currentBanner.id, type = currentBanner.sabreAlertType))
+        ) {
+            screen.alertAutoHideJob?.cancel()
+            screen.alertAutoHideJob = null
+            screen.activeTopRightBanner = nextQueued
+            if (nextQueued == null) {
+                RadarAppState.clearThreatBanner()
+            }
+        }
+
+        screen.surfaceController.renderSabreMarkers()
+        updateTopRightAlertOverlay(syncBottomTicker = true)
+        updateTopCornerBadges()
+        updateHudOverlay()
+        CarToast.makeText(screen.carContext, "Hazard dismissed", CarToast.LENGTH_SHORT).show()
+        screen.invalidateTemplateIfChanged()
+        return true
+    }
+
     internal fun handleAlertBannerTap(): Boolean {
         val nowMs = System.currentTimeMillis()
         val primary = screen.activeThreatUiState.primaryThreat
         if (primary != null) {
+            if (!primary.isRadar && !primary.isHotspot && primary.category != ActiveThreatCategory.HOTSPOT) {
+                return handleWazeBannerTap()
+            }
             val toastLabel = RadarAppState.dismissPrimaryThreatOnTap(primary, nowMs)
             screen.activeThreatUiState = RadarAppState.activeThreatUiState.value
             screen.enforcementRisk = screen.activeThreatUiState.enforcementRisk
@@ -2140,21 +2251,7 @@ internal class RadarNavHudBinder(
 
         val banner = screen.activeTopRightBanner ?: return false
         if (banner.isSabreAlert) {
-            val nextQueued = RadarAppState.dismissSabreAlertOnTap(
-                alertId = banner.id,
-                nowMs = nowMs
-            )
-            screen.activePersistentSabreBanner = nextQueued
-            if (nextQueued != null) {
-                showTopRightAlertBanner(nextQueued)
-            } else {
-                clearTopRightAlertBanner()
-            }
-            screen.surfaceController.renderSabreMarkers()
-            CarToast.makeText(screen.carContext, "Alert muted & dismissed", CarToast.LENGTH_SHORT).show()
-            updateHudOverlay()
-            screen.invalidateTemplateIfChanged()
-            return true
+            return handleWazeBannerTap()
         }
 
         val deadline = RadarAppState.muteAlertOnTap(
@@ -2673,6 +2770,7 @@ internal class RadarNavHudBinder(
             rawAccuracy
         }
         val weather = screen.ambientWeatherSnapshot ?: RadarAppState.ambientWeather.value
+        val evTelemetry = RadarAppState.evTelemetryState.value
 
         if (stack != null) {
             stack.applyViewportConstraints(
@@ -2693,7 +2791,8 @@ internal class RadarNavHudBinder(
                 surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
                 drivingEnvironmentMode = screen.drivingEnvironmentMode,
                 driverMode = screen.driverMode,
-                settings = currentSettings
+                settings = currentSettings,
+                evTelemetry = evTelemetry
             )
             updateStartupDestinationChipsInStack(
                 stack = stack,
@@ -2716,7 +2815,8 @@ internal class RadarNavHudBinder(
                 ambientWeather = weather,
                 useMetricUnits = currentSettings.useMetricUnits,
                 highwayAdvanceMiles = currentSettings.tbtHighwayAdvanceMiles,
-                surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet
+                surfaceAdvanceFeet = currentSettings.tbtSurfaceAdvanceFeet,
+                evTelemetry = evTelemetry
             )
             card.visibility = View.VISIBLE
             if (effectiveNavState.nextStep == null || screen.secondaryTurnPreviewView?.visibility != View.VISIBLE) {
@@ -2846,6 +2946,7 @@ internal class RadarNavHudBinder(
         val prevWazeKeys = screen.activeTopLeftWazeKeys
 
         if (screen.completedTripSummary != null || screen.isRouteOverviewMode) {
+            boundWazeBannerTarget = null
             screen.activeTopLeftWazeKeys = emptySet()
             stack?.setHazardAlertVisible(false)
             wazeCard?.visibility = View.GONE
@@ -2867,25 +2968,40 @@ internal class RadarNavHudBinder(
         radarCard?.setStaticHighContrastMode(playCompliant && isMoving)
         hotspotCard?.setStaticHighContrastMode(playCompliant && isMoving)
 
-        val crowdThreats = screen.activeThreatUiState.rankedThreats.filter {
-            !it.isRadar && !it.isHotspot && it.category != ActiveThreatCategory.HOTSPOT
+        val crowdThreats = screen.activeThreatUiState.rankedThreats.filter { threat ->
+            if (threat.isRadar || threat.isHotspot || threat.category == ActiveThreatCategory.HOTSPOT) {
+                return@filter false
+            }
+            val matchedRoad = resolveRoadAlertForId(threat.id)
+            if (matchedRoad != null) {
+                !RadarAppState.isSabreAlertDismissed(matchedRoad)
+            } else {
+                !RadarAppState.isSabreAlertDismissed(alertId = threat.id, type = threat.sabreAlertType)
+            }
         }
         val topCrowd = crowdThreats.firstOrNull()
-        val fallbackBanner = screen.activeTopRightBanner?.takeIf { !it.isRadar && it.isSabreAlert }
+        val fallbackBanner = screen.activeTopRightBanner?.takeIf { banner ->
+            if (banner.isRadar || !banner.isSabreAlert) return@takeIf false
+            val matchedRoad = resolveRoadAlertForId(banner.id)
+            if (matchedRoad != null) {
+                !RadarAppState.isSabreAlertDismissed(matchedRoad)
+            } else {
+                !RadarAppState.isSabreAlertDismissed(alertId = banner.id, type = banner.sabreAlertType)
+            }
+        }
 
         if (!playCompliant) {
             rightWazeCard?.visibility = View.GONE
             // 1. Top-Left Waze / TomTom Hazard Slot (strictly below THEN — single home for Waze alerts in custom mode)
             if (topCrowd != null && wazeCard != null) {
-                val mutedSec = RadarAppState.remainingAlertMuteSeconds(topCrowd.id)
                 val cleanedSubtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
                     rawText = topCrowd.contextSubtitle,
                     primaryHeaderOrLabel = topCrowd.primaryHeader
                 )
                 val syncedCrowd = topCrowd.copy(
                     contextSubtitle = cleanedSubtitle,
-                    mutedRemainingSeconds = mutedSec,
-                    isSilent = topCrowd.isSilent || mutedSec > 0
+                    mutedRemainingSeconds = 0,
+                    isSilent = topCrowd.isSilent
                 )
                 wazeCard.updateWazeThreat(
                     threat = syncedCrowd,
@@ -2894,8 +3010,15 @@ internal class RadarNavHudBinder(
                     driverMode = screen.driverMode
                 )
                 stack?.setHazardAlertVisible(true)
-                val matchedRoadAlert = screen.aheadAlerts.firstOrNull { it.id == syncedCrowd.id }
+                val matchedRoadAlert = resolveRoadAlertForId(syncedCrowd.id)
                 val matchedIncident = screen.trafficIncidents.firstOrNull { it.id == syncedCrowd.id }
+                boundWazeBannerTarget = BoundWazeBannerTarget(
+                    alertId = syncedCrowd.id,
+                    roadAlert = matchedRoadAlert,
+                    alertType = syncedCrowd.sabreAlertType ?: matchedRoadAlert?.type,
+                    lat = matchedRoadAlert?.lat ?: matchedIncident?.lat,
+                    lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
+                )
                 screen.activeTopLeftWazeKeys = computeWazeCompositeKeys(
                     alertId = syncedCrowd.id,
                     alertType = syncedCrowd.sabreAlertType,
@@ -2903,7 +3026,6 @@ internal class RadarNavHudBinder(
                     lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
                 )
             } else if (fallbackBanner != null && wazeCard != null) {
-                val mutedSec = RadarAppState.remainingAlertMuteSeconds(fallbackBanner.id)
                 val sanitizedBanner = fallbackBanner.copy(
                     subtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
                         rawText = fallbackBanner.subtitle,
@@ -2913,11 +3035,18 @@ internal class RadarNavHudBinder(
                 wazeCard.updateBanner(
                     banner = sanitizedBanner,
                     isNight = isNight,
-                    mutedRemainingSeconds = mutedSec,
+                    mutedRemainingSeconds = 0,
                     driverMode = screen.driverMode
                 )
                 stack?.setHazardAlertVisible(true)
-                val matchedRoadAlert = screen.aheadAlerts.firstOrNull { it.id == fallbackBanner.id }
+                val matchedRoadAlert = resolveRoadAlertForId(fallbackBanner.id)
+                boundWazeBannerTarget = BoundWazeBannerTarget(
+                    alertId = fallbackBanner.id,
+                    roadAlert = matchedRoadAlert,
+                    alertType = fallbackBanner.sabreAlertType ?: matchedRoadAlert?.type,
+                    lat = matchedRoadAlert?.lat,
+                    lng = matchedRoadAlert?.lng
+                )
                 screen.activeTopLeftWazeKeys = computeWazeCompositeKeys(
                     alertId = fallbackBanner.id,
                     alertType = fallbackBanner.sabreAlertType,
@@ -2925,6 +3054,7 @@ internal class RadarNavHudBinder(
                     lng = matchedRoadAlert?.lng
                 )
             } else {
+                boundWazeBannerTarget = null
                 screen.activeTopLeftWazeKeys = emptySet()
                 stack?.setHazardAlertVisible(false)
                 wazeCard?.visibility = View.GONE
@@ -3108,19 +3238,19 @@ internal class RadarNavHudBinder(
             // Strict priority: Active Radar > Live Waze Police/Hazard > Historical Hotspot
             val radarVisible = radarCard?.visibility == View.VISIBLE
             if (radarVisible) {
+                boundWazeBannerTarget = null
                 rightWazeCard?.visibility = View.GONE
                 hotspotCard?.visibility = View.GONE
                 screen.activeTopLeftWazeKeys = emptySet()
             } else if (topCrowd != null && rightWazeCard != null) {
-                val mutedSec = RadarAppState.remainingAlertMuteSeconds(topCrowd.id)
                 val cleanedSubtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
                     rawText = topCrowd.contextSubtitle,
                     primaryHeaderOrLabel = topCrowd.primaryHeader
                 )
                 val syncedCrowd = topCrowd.copy(
                     contextSubtitle = cleanedSubtitle,
-                    mutedRemainingSeconds = mutedSec,
-                    isSilent = topCrowd.isSilent || mutedSec > 0
+                    mutedRemainingSeconds = 0,
+                    isSilent = topCrowd.isSilent
                 )
                 rightWazeCard.updateWazeThreat(
                     threat = syncedCrowd,
@@ -3130,8 +3260,15 @@ internal class RadarNavHudBinder(
                 )
                 rightWazeCard.visibility = View.VISIBLE
                 hotspotCard?.visibility = View.GONE
-                val matchedRoadAlert = screen.aheadAlerts.firstOrNull { it.id == syncedCrowd.id }
+                val matchedRoadAlert = resolveRoadAlertForId(syncedCrowd.id)
                 val matchedIncident = screen.trafficIncidents.firstOrNull { it.id == syncedCrowd.id }
+                boundWazeBannerTarget = BoundWazeBannerTarget(
+                    alertId = syncedCrowd.id,
+                    roadAlert = matchedRoadAlert,
+                    alertType = syncedCrowd.sabreAlertType ?: matchedRoadAlert?.type,
+                    lat = matchedRoadAlert?.lat ?: matchedIncident?.lat,
+                    lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
+                )
                 screen.activeTopLeftWazeKeys = computeWazeCompositeKeys(
                     alertId = syncedCrowd.id,
                     alertType = syncedCrowd.sabreAlertType,
@@ -3139,7 +3276,6 @@ internal class RadarNavHudBinder(
                     lng = matchedRoadAlert?.lng ?: matchedIncident?.lng
                 )
             } else if (fallbackBanner != null && rightWazeCard != null) {
-                val mutedSec = RadarAppState.remainingAlertMuteSeconds(fallbackBanner.id)
                 val sanitizedBanner = fallbackBanner.copy(
                     subtitle = com.example.state.ActiveThreatResolver.sanitizeWazeAlertDescriptorSubtitle(
                         rawText = fallbackBanner.subtitle,
@@ -3149,12 +3285,19 @@ internal class RadarNavHudBinder(
                 rightWazeCard.updateBanner(
                     banner = sanitizedBanner,
                     isNight = isNight,
-                    mutedRemainingSeconds = mutedSec,
+                    mutedRemainingSeconds = 0,
                     driverMode = screen.driverMode
                 )
                 rightWazeCard.visibility = View.VISIBLE
                 hotspotCard?.visibility = View.GONE
-                val matchedRoadAlert = screen.aheadAlerts.firstOrNull { it.id == fallbackBanner.id }
+                val matchedRoadAlert = resolveRoadAlertForId(fallbackBanner.id)
+                boundWazeBannerTarget = BoundWazeBannerTarget(
+                    alertId = fallbackBanner.id,
+                    roadAlert = matchedRoadAlert,
+                    alertType = fallbackBanner.sabreAlertType ?: matchedRoadAlert?.type,
+                    lat = matchedRoadAlert?.lat,
+                    lng = matchedRoadAlert?.lng
+                )
                 screen.activeTopLeftWazeKeys = computeWazeCompositeKeys(
                     alertId = fallbackBanner.id,
                     alertType = fallbackBanner.sabreAlertType,
@@ -3162,6 +3305,7 @@ internal class RadarNavHudBinder(
                     lng = matchedRoadAlert?.lng
                 )
             } else {
+                boundWazeBannerTarget = null
                 rightWazeCard?.visibility = View.GONE
                 screen.activeTopLeftWazeKeys = emptySet()
                 val hotspot = screen.activeHotspotAlert
@@ -3266,6 +3410,11 @@ internal class RadarNavHudBinder(
     }
 
     internal fun showTopRightAlertBanner(threat: ThreatBanner) {
+        if (threat.isSabreAlert &&
+            RadarAppState.isSabreAlertDismissed(alertId = threat.id, type = threat.sabreAlertType)
+        ) {
+            return
+        }
         screen.activeTopRightBanner = threat
         updateTopRightAlertOverlay()
         screen.alertAutoHideJob?.cancel()
@@ -4290,6 +4439,8 @@ internal class RadarNavHudBinder(
         screen.drivingSessionPanelView = null
         laserJammerStateObserverJob?.cancel()
         laserJammerStateObserverJob = null
+        evTelemetryStateObserverJob?.cancel()
+        evTelemetryStateObserverJob = null
         screen.hotspotCountdownAlertView?.stopFlashing()
         screen.hotspotCountdownAlertView = null
         screen.topRightAlertView?.onDisarmLaserJammer = null

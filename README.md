@@ -8,9 +8,9 @@ RadarHUD is an open-source (GPL-3.0) Android and Android Auto navigation, radar-
 ## Support the Project
 
 RadarHUD is completely free to use as-is with no locked features or nag pop-ups. If you want to buy me a cup of coffee, you can send support via **PayPal** or **Zelle** to `radarhud@gmail.com`. Contributions go directly toward offsetting paid API key usage in Google AI Studio, especially when running **Carbon** passes after daily credits run out.
-## Current Release: Build 87 (`87.11.15.1`)
+## Current Release: Build 88 (`88.11.16`)
 
-- **87.11.15.1 Release:** Fixes to diagnostics and loop testing importer. See [`LOOP.md`](LOOP.md).
+- **88.11.16 Release:** EV battery/range & dynamic arrival estimation (`CarHardware` Free-Drive + compact `⚡ %` active-trip AA readout, low-energy escalation, `< 50 mi / < 80 km` Amber and `< 20 mi / < 32 km` Red alert tiers, and collapsible Garage EV setup + Phone Cockpit cards), quick reroute `60 s / 300 m` rejected-corridor expiry & straight-ahead ETA guard, `< 1.5 mph` stationary breadcrumb drift suppression with monotonic distance-proportional GPX/polyline timestamps, `<= limit - 2` / `>= limit + 3` (`2,000 ms` dwell, `1,500 ms` cooldown) speed-limit auto-mute hysteresis with `10 s / 150 m / <= 35°` MRCD in-motion coalescing, R8w non-alert `4d3f832c` / `c05217f8` frame silencing + startup GATT deduplication, and trip-scoped WzSabre dismissal across polls with grayed-out map pins until passed (`> 150 ft`).
 - **Zero-Key Out-of-the-Box Navigation & Telemetry:**
   - **Map Tiles:** OpenStreetMap and CARTO dark/light vector-raster tiles with a 21-day offline disk cache, automatic lifecycle/Android Auto pause gating, and pooled marker/drawable rendering.
   - **Search & Turn-by-Turn Routing:** Nominatim geocoding/reverse-geocoding and OSRM turn-by-turn route geometry with automatic rerouting, instrument cluster navigation metadata, and warning-only **Free OSRM** fallback notices when live traffic routing or toll/highway avoidances cannot be guaranteed.

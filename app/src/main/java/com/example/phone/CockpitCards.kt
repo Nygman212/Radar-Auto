@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.RotateLeft
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -60,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,12 +80,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.NavigatorHolder
+import com.example.state.EvRangeAlertTier
+import com.example.state.EvTelemetryState
 import com.example.state.LaneDirection
 import com.example.state.LaneGuidanceOption
 import com.example.state.ManeuverDirection
 import com.example.state.NavSdkStatus
+import com.example.state.RadarAppState
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RadarTheme
 import java.util.Locale
@@ -612,10 +618,111 @@ private fun CockpitIntersectionThumbnailBox(
     }
 }
 
+private const val COCKPIT_EV_KM_PER_MILE = 1.609344
+private const val COCKPIT_EV_RED_RANGE_MILES = 20.0
+private const val COCKPIT_EV_AMBER_RANGE_MILES = 50.0
+private const val COCKPIT_EV_RED_RANGE_KM = 32.0
+private const val COCKPIT_EV_AMBER_RANGE_KM = 80.0
+private const val COCKPIT_EV_STALE_WINDOW_MS = 15L * 60L * 1_000L
+private val CockpitEvRedAccent = Color(0xFFEF4444)
+private val CockpitEvAmberAccent = Color(0xFFF59E0B)
+
+internal fun isCockpitEvTelemetryFresh(
+    evTelemetry: EvTelemetryState?,
+    nowMs: Long = System.currentTimeMillis()
+): Boolean {
+    if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return false
+    val updatedAt = evTelemetry.updatedAtMs
+    if (updatedAt <= 0L) return true
+    return (nowMs - updatedAt) <= COCKPIT_EV_STALE_WINDOW_MS
+}
+
+internal fun formatCockpitEvRange(
+    rangeMiles: Double?,
+    useMetricUnits: Boolean
+): String {
+    val cleanMi = rangeMiles?.takeIf { it.isFinite() && it >= 0.0 } ?: return ""
+    return if (useMetricUnits) {
+        "${(cleanMi * COCKPIT_EV_KM_PER_MILE).roundToInt().coerceAtLeast(0)} km"
+    } else {
+        "${cleanMi.roundToInt().coerceAtLeast(0)} mi"
+    }
+}
+
+internal fun formatCockpitEvCurrentSummary(
+    evTelemetry: EvTelemetryState?,
+    useMetricUnits: Boolean,
+    nowMs: Long = System.currentTimeMillis()
+): String {
+    if (!isCockpitEvTelemetryFresh(evTelemetry, nowMs)) return ""
+    val state = evTelemetry ?: return ""
+    val battPart = state.batteryPercent
+        ?.takeIf { it.isFinite() && it >= 0f }
+        ?.roundToInt()
+        ?.coerceIn(0, 100)
+        ?.let { "$it%" }
+    val rangePart = formatCockpitEvRange(state.currentRangeMiles, useMetricUnits).ifEmpty { null }
+    val body = listOfNotNull(battPart, rangePart).joinToString(" • ")
+    return if (body.isEmpty()) "" else "⚡ $body"
+}
+
+internal fun formatCockpitEvArrivalSummary(
+    evTelemetry: EvTelemetryState?,
+    useMetricUnits: Boolean,
+    nowMs: Long = System.currentTimeMillis()
+): String {
+    if (!isCockpitEvTelemetryFresh(evTelemetry, nowMs)) return ""
+    val state = evTelemetry ?: return ""
+    val arrivalPct = state.estimatedArrivalPercent?.coerceIn(0, 99) ?: return ""
+    val arrivalRangePart = formatCockpitEvRange(state.estimatedArrivalRangeMiles, useMetricUnits)
+        .ifEmpty { null }
+    val body = listOfNotNull("$arrivalPct%", arrivalRangePart).joinToString(" • ")
+    return "⚡ $body"
+}
+
+internal fun resolveCockpitEvRangeTier(
+    rangeMiles: Double?,
+    upstreamTier: EvRangeAlertTier,
+    useMetricUnits: Boolean
+): EvRangeAlertTier {
+    val cleanMi = rangeMiles?.takeIf { it.isFinite() && it >= 0.0 }
+    val thresholdTier = when {
+        cleanMi == null -> EvRangeAlertTier.NORMAL
+        useMetricUnits -> {
+            val km = cleanMi * COCKPIT_EV_KM_PER_MILE
+            when {
+                km < COCKPIT_EV_RED_RANGE_KM -> EvRangeAlertTier.RED
+                km < COCKPIT_EV_AMBER_RANGE_KM -> EvRangeAlertTier.AMBER
+                else -> EvRangeAlertTier.NORMAL
+            }
+        }
+        else -> when {
+            cleanMi < COCKPIT_EV_RED_RANGE_MILES -> EvRangeAlertTier.RED
+            cleanMi < COCKPIT_EV_AMBER_RANGE_MILES -> EvRangeAlertTier.AMBER
+            else -> EvRangeAlertTier.NORMAL
+        }
+    }
+    return when {
+        thresholdTier == EvRangeAlertTier.RED || upstreamTier == EvRangeAlertTier.RED ->
+            EvRangeAlertTier.RED
+        thresholdTier == EvRangeAlertTier.AMBER || upstreamTier == EvRangeAlertTier.AMBER ->
+            EvRangeAlertTier.AMBER
+        else -> EvRangeAlertTier.NORMAL
+    }
+}
+
+private fun cockpitEvTierTint(tier: EvRangeAlertTier, normalColor: Color): Color = when (tier) {
+    EvRangeAlertTier.RED -> CockpitEvRedAccent
+    EvRangeAlertTier.AMBER -> CockpitEvAmberAccent
+    EvRangeAlertTier.NORMAL -> normalColor
+}
+
 /**
  * Compact active-navigation trip info bar for the phone app Cockpit tab.
  * Syncs live with TomTom route state (ETA clock time, remaining distance respecting
- * Imperial/Metric preference, and remaining duration) and stays hidden when idle.
+ * Imperial/Metric preference, and remaining duration), appends live EV battery/range
+ * and estimated arrival readout when driving an EV with active telemetry, and stays
+ * hidden when idle.
  */
 @Composable
 internal fun CockpitActiveTripInfoBar(
@@ -625,9 +732,29 @@ internal fun CockpitActiveTripInfoBar(
     remainingTimeText: String,
     trafficDelayMinutes: Int = 0,
     onOpenNavigateTab: () -> Unit,
+    evTelemetryOverride: EvTelemetryState? = null,
+    useMetricUnitsOverride: Boolean? = null,
     modifier: Modifier = Modifier
 ) {
     val tc = RadarTheme.colors
+    val liveEvTelemetry by RadarAppState.evTelemetryState.collectAsStateWithLifecycle()
+    val liveSettings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val evTelemetry = evTelemetryOverride ?: liveEvTelemetry
+    val useMetricUnits = useMetricUnitsOverride ?: liveSettings.useMetricUnits
+
+    val currentEvSummary = formatCockpitEvCurrentSummary(evTelemetry, useMetricUnits)
+    val arrivalEvSummary = formatCockpitEvArrivalSummary(evTelemetry, useMetricUnits)
+    val currentEvTier = resolveCockpitEvRangeTier(
+        rangeMiles = evTelemetry.currentRangeMiles,
+        upstreamTier = evTelemetry.freeDriveAlertTier,
+        useMetricUnits = useMetricUnits
+    )
+    val arrivalEvTier = resolveCockpitEvRangeTier(
+        rangeMiles = evTelemetry.estimatedArrivalRangeMiles,
+        upstreamTier = evTelemetry.arrivalAlertTier,
+        useMetricUnits = useMetricUnits
+    )
+
     val remainingAccent = when {
         trafficDelayMinutes >= 5 -> tc.dangerAccent
         trafficDelayMinutes >= 2 -> tc.warningAccent
@@ -736,6 +863,181 @@ internal fun CockpitActiveTripInfoBar(
                     valueTestTag = "cockpit_trip_info_remaining",
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            if (currentEvSummary.isNotEmpty()) {
+                HorizontalDivider(thickness = 1.dp, color = tc.divider)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("cockpit_trip_ev_row"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CockpitTripInfoCell(
+                        label = "EV BATTERY",
+                        value = currentEvSummary,
+                        valueColor = cockpitEvTierTint(currentEvTier, tc.textPrimary),
+                        valueTestTag = "cockpit_trip_ev_current",
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (arrivalEvSummary.isNotEmpty()) {
+                        VerticalDivider(
+                            modifier = Modifier.height(30.dp),
+                            thickness = 1.dp,
+                            color = tc.divider
+                        )
+                        CockpitTripInfoCell(
+                            label = "EST. ARRIVAL",
+                            value = arrivalEvSummary,
+                            valueColor = cockpitEvTierTint(arrivalEvTier, tc.accent),
+                            valueTestTag = "cockpit_trip_ev_arrival",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Standalone Phone Cockpit EV Battery & Range readout card.
+ *
+ * Displays live current battery %, remaining range (`mi` or `km` per [useMetricUnits]), and —
+ * when an active trip provides an arrival estimate — estimated arrival battery % plus remaining
+ * arrival range. Automatically hides when driving an ICE/Hybrid (`!isElectricSourceActive`) or
+ * when EV telemetry is unavailable/stale.
+ */
+@Composable
+internal fun CockpitEvTelemetryCard(
+    evTelemetry: EvTelemetryState? = null,
+    useMetricUnits: Boolean? = null,
+    modifier: Modifier = Modifier
+) {
+    val liveEvTelemetry by RadarAppState.evTelemetryState.collectAsStateWithLifecycle()
+    val liveSettings by RadarAppState.settings.collectAsStateWithLifecycle()
+    val resolvedEv = evTelemetry ?: liveEvTelemetry
+    val resolvedMetric = useMetricUnits ?: liveSettings.useMetricUnits
+
+    val currentSummary = formatCockpitEvCurrentSummary(resolvedEv, resolvedMetric)
+    if (currentSummary.isEmpty()) return
+
+    val arrivalSummary = formatCockpitEvArrivalSummary(resolvedEv, resolvedMetric)
+    val currentTier = resolveCockpitEvRangeTier(
+        rangeMiles = resolvedEv.currentRangeMiles,
+        upstreamTier = resolvedEv.freeDriveAlertTier,
+        useMetricUnits = resolvedMetric
+    )
+    val arrivalTier = resolveCockpitEvRangeTier(
+        rangeMiles = resolvedEv.estimatedArrivalRangeMiles,
+        upstreamTier = resolvedEv.arrivalAlertTier,
+        useMetricUnits = resolvedMetric
+    )
+    val highestTier = when {
+        currentTier == EvRangeAlertTier.RED ||
+            (arrivalSummary.isNotEmpty() && arrivalTier == EvRangeAlertTier.RED) -> EvRangeAlertTier.RED
+        currentTier == EvRangeAlertTier.AMBER ||
+            (arrivalSummary.isNotEmpty() && arrivalTier == EvRangeAlertTier.AMBER) -> EvRangeAlertTier.AMBER
+        else -> EvRangeAlertTier.NORMAL
+    }
+
+    val tc = RadarTheme.colors
+    val borderColor = when (highestTier) {
+        EvRangeAlertTier.RED -> CockpitEvRedAccent.copy(alpha = 0.85f)
+        EvRangeAlertTier.AMBER -> CockpitEvAmberAccent.copy(alpha = 0.80f)
+        EvRangeAlertTier.NORMAL -> if (tc.isBanditMode) tc.outline else tc.accent.copy(alpha = 0.55f)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = tc.card),
+        border = BorderStroke(tc.cardBorderWidth, borderColor),
+        shape = RoundedCornerShape(tc.cardCornerRadius),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("cockpit_ev_telemetry_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = "EV Battery & Range",
+                        tint = cockpitEvTierTint(highestTier, tc.accent),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "EV Battery & Range",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tc.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (highestTier != EvRangeAlertTier.NORMAL) {
+                    val badgeColor = if (highestTier == EvRangeAlertTier.RED) {
+                        CockpitEvRedAccent
+                    } else {
+                        CockpitEvAmberAccent
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = badgeColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.65f)),
+                        modifier = Modifier.testTag("cockpit_ev_alert_badge")
+                    ) {
+                        Text(
+                            text = if (highestTier == EvRangeAlertTier.RED) "CRITICAL RANGE" else "LOW RANGE",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CockpitTripInfoCell(
+                    label = "CURRENT",
+                    value = currentSummary,
+                    valueColor = cockpitEvTierTint(currentTier, tc.textPrimary),
+                    valueTestTag = "cockpit_ev_card_current",
+                    modifier = Modifier.weight(1f)
+                )
+                if (arrivalSummary.isNotEmpty()) {
+                    VerticalDivider(
+                        modifier = Modifier.height(30.dp),
+                        thickness = 1.dp,
+                        color = tc.divider
+                    )
+                    CockpitTripInfoCell(
+                        label = "EST. ARRIVAL",
+                        value = arrivalSummary,
+                        valueColor = cockpitEvTierTint(arrivalTier, tc.accent),
+                        valueTestTag = "cockpit_ev_card_arrival",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }

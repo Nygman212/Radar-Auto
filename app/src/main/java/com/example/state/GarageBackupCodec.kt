@@ -21,6 +21,8 @@ import org.json.JSONObject
  * - Pinning & Ordering (`isRentalGuest`, `sortOrder`, `hasCustomName`, `isBuiltInPreset`)
  * - Bluetooth Binding Metadata (`bluetoothAddress`, `bluetoothName`, `carMake`, `carModel`, `carYear`,
  *   `lastConnectedAtMs`, `lastDetectorUsed`, `associatedDetectorAddress`)
+ * - Per-Vehicle EV Config (`isElectricVehicle`, `evAmberRangeMiles`, `evRedRangeMiles`,
+ *   `evUsableBatteryKwh`, `evBaselineMiPerKwh` — backward-compatible defaults when absent)
  *
  * Never mutates active trip/performance records or ephemeral Bandit/theme state.
  */
@@ -128,6 +130,7 @@ object GarageBackupCodec {
                 if (!VehicleProfileClassifier.isWatchVehicleProfile(importedProfile)) {
                     val normalized = importedProfile
                         .withAvatarAppearance(importedProfile.toAvatarAppearance())
+                        .withEvConfig(importedProfile.toEvConfig())
                         .copy(
                             mapIconScale = importedProfile.effectiveMapIconScale(),
                             hazardIconScale = importedProfile.effectiveHazardIconScale()

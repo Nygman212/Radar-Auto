@@ -20,6 +20,8 @@ import com.example.service.EtaStabilizer
 import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DriverMode
+import com.example.state.EvRangeAlertTier
+import com.example.state.EvTelemetryState
 import com.example.state.LaneGuidanceOption
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
@@ -258,6 +260,43 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             useMetricUnits: Boolean = false
         ): String = TurnSubPillBinder.formatFreeDriveAmbientTemp(ambientWeather, useMetricUnits)
 
+        fun formatFreeDriveEvTelemetry(
+            evTelemetry: EvTelemetryState?,
+            useMetricUnits: Boolean = false,
+            nowMs: Long = System.currentTimeMillis()
+        ): String = TurnSubPillBinder.formatFreeDriveEvTelemetry(
+            evTelemetry = evTelemetry,
+            useMetricUnits = useMetricUnits,
+            nowMs = nowMs
+        )
+
+        fun resolveFreeDriveEvAlertTier(
+            evTelemetry: EvTelemetryState?,
+            useMetricUnits: Boolean = false,
+            isLowEnergy: Boolean = false
+        ): EvRangeAlertTier = TurnSubPillBinder.resolveFreeDriveEvAlertTier(
+            evTelemetry = evTelemetry,
+            useMetricUnits = useMetricUnits,
+            isLowEnergy = isLowEnergy
+        )
+
+        fun formatActiveTripArrivalEvPercent(
+            evTelemetry: EvTelemetryState?,
+            nowMs: Long = System.currentTimeMillis()
+        ): String = TurnSubPillBinder.formatActiveTripArrivalEvPercent(
+            evTelemetry = evTelemetry,
+            nowMs = nowMs
+        )
+
+        fun resolveArrivalEvAlertTier(evTelemetry: EvTelemetryState?): EvRangeAlertTier =
+            TurnSubPillBinder.resolveArrivalEvAlertTier(evTelemetry)
+
+        fun resolveEvTintColorArgb(
+            tier: EvRangeAlertTier,
+            isNight: Boolean,
+            isBandit: Boolean = false
+        ): Int = TurnSubPillBinder.resolveEvTintColorArgb(tier, isNight, isBandit)
+
         internal fun normalizeRoadKey(raw: String?): String =
             TurnManeuverArrowRenderer.normalizeRoadKey(raw)
 
@@ -282,6 +321,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal val etaContainer: LinearLayout
     internal val etaView: TextView
     internal val etaRemainingDistanceView: TextView
+    internal val etaArrivalEvView: TextView
     internal val roadView: TextView
     internal val nowTravelingView: TextView
     internal val directionProgressBar: DirectionProgressBarView
@@ -297,6 +337,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal val freeDriveHeadingBadgeView: TextView
     internal val freeDriveCityStateView: TextView
     internal val freeDriveAltitudeWeatherView: TextView
+    internal val freeDriveEvTelemetryView: TextView
 
     internal var compactTopBarMode: Boolean = false
     internal var isCompactLowDpiMode: Boolean = false
@@ -337,6 +378,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     internal var lastIsImminent: Boolean = false
     internal var lastRecalculating: Boolean = false
     internal var lastDirection: ManeuverDirection = ManeuverDirection.STRAIGHT
+    internal var lastFreeDriveEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
+    internal var lastArrivalEvTier: EvRangeAlertTier = EvRangeAlertTier.NORMAL
 
     val distanceText: String get() = distanceView.text.toString()
     val exitBadgeText: String get() = exitBadgeView.text.toString()
@@ -362,6 +405,10 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     val freeDriveHeadingText: String get() = freeDriveHeadingBadgeView.text.toString()
     val freeDriveCityStateText: String get() = freeDriveCityStateView.text.toString()
     val freeDriveAltitudeWeatherText: String get() = freeDriveAltitudeWeatherView.text.toString()
+    val freeDriveEvTelemetryText: String get() = freeDriveEvTelemetryView.text.toString()
+    val isFreeDriveEvTelemetryVisible: Boolean
+        get() = freeDriveModeActive && freeDriveEvTelemetryView.visibility == View.VISIBLE
+    val freeDriveEvTelemetryTextColorArgb: Int get() = freeDriveEvTelemetryView.currentTextColor
 
     /**
      * Verifies after measure/layout that the horizontal maneuver progress bar terminates strictly
@@ -378,6 +425,12 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     val etaText: String get() = etaView.text.toString()
     val etaClockText: String get() = etaView.text.toString()
     val etaRemainingDistanceText: String get() = etaRemainingDistanceView.text.toString()
+    val etaArrivalEvText: String get() = etaArrivalEvView.text.toString()
+    val isEtaArrivalEvVisible: Boolean
+        get() = !freeDriveModeActive &&
+            etaContainer.visibility == View.VISIBLE &&
+            etaArrivalEvView.visibility == View.VISIBLE
+    val etaArrivalEvTextColorArgb: Int get() = etaArrivalEvView.currentTextColor
     val etaTextSizeSp: Float
         get() {
             val dm = context.resources.displayMetrics
@@ -532,6 +585,23 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        etaArrivalEvView = TextView(context).apply {
+            text = ""
+            textSize = 12f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END
+            includeFontPadding = false
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(1.5f)
+            }
+        }
+
         etaContainer = LinearLayout(context).apply {
             orientation = VERTICAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -543,6 +613,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             )
             addView(etaView)
             addView(etaRemainingDistanceView)
+            addView(etaArrivalEvView)
         }
 
         roadView = TextView(context).apply {
@@ -754,9 +825,26 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             }
         }
 
+        freeDriveEvTelemetryView = TextView(context).apply {
+            text = ""
+            textSize = 12.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            visibility = View.GONE
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(3f)
+            }
+        }
+
         freeDriveContainer.addView(freeDriveTopRow)
         freeDriveContainer.addView(freeDriveCityStateView)
         freeDriveContainer.addView(freeDriveAltitudeWeatherView)
+        freeDriveContainer.addView(freeDriveEvTelemetryView)
 
         background = cardBackgroundDrawable
         exitBadgeView.background = exitBadgeDrawable
@@ -773,6 +861,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         addView(freeDriveContainer)
 
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+        applyEvHudTypography()
         applyStyling(isNight = true, imminent = false, recalculating = false)
     }
 
@@ -784,6 +873,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         if (isCompactLowDpiMode == enabled) return
         isCompactLowDpiMode = enabled
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+        applyEvHudTypography()
     }
 
     /**
@@ -794,6 +884,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         val snapped = com.example.state.TopHudFontScale.snap(scale)
         topHudFontScale = snapped
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+        applyEvHudTypography()
     }
 
     /**
@@ -804,6 +895,44 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
     fun setCompactTopBarMode(compact: Boolean) {
         compactTopBarMode = compact
         TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+        applyEvHudTypography()
+    }
+
+    private fun applyEvHudTypography() {
+        val freeDriveSp = if (compactTopBarMode) 11.5f else 12.5f
+        val arrivalSp = if (compactTopBarMode) 10.5f else 12f
+        AutoHudTextFit.applyScaledSingleLineText(
+            freeDriveEvTelemetryView,
+            freeDriveSp,
+            isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
+        AutoHudTextFit.applyScaledSingleLineText(
+            etaArrivalEvView,
+            arrivalSp,
+            isCompactLowDpiMode,
+            topHudFontScale = topHudFontScale
+        )
+    }
+
+    private fun applyEvHudColors(isNight: Boolean) {
+        val isBandit = com.example.state.RadarAppState.banditModeEnabled.value
+        val freeDriveColor = TurnSubPillBinder.resolveEvTintColorArgb(
+            tier = lastFreeDriveEvTier,
+            isNight = isNight,
+            isBandit = isBandit
+        )
+        if (freeDriveEvTelemetryView.currentTextColor != freeDriveColor) {
+            freeDriveEvTelemetryView.setTextColor(freeDriveColor)
+        }
+        val arrivalColor = TurnSubPillBinder.resolveEvTintColorArgb(
+            tier = lastArrivalEvTier,
+            isNight = isNight,
+            isBandit = isBandit
+        )
+        if (etaArrivalEvView.currentTextColor != arrivalColor) {
+            etaArrivalEvView.setTextColor(arrivalColor)
+        }
     }
 
     private fun setFreeDriveLayoutVisible(freeDrive: Boolean) {
@@ -831,7 +960,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         ambientWeather: AmbientWeatherSnapshot? = null,
         useMetricUnits: Boolean = false,
         highwayAdvanceMiles: Float = 1.5f,
-        surfaceAdvanceFeet: Int = 750
+        surfaceAdvanceFeet: Int = 750,
+        evTelemetry: EvTelemetryState? = null
     ) {
         if (!navState.isActive) {
             val street = navState.currentRoad.ifBlank { fallbackCurrentRoadName.orEmpty() }
@@ -843,7 +973,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                 gpsAccuracyMeters = gpsAccuracyMeters,
                 ambientWeather = ambientWeather,
                 useMetricUnits = useMetricUnits,
-                isNight = isNight
+                isNight = isNight,
+                evTelemetry = evTelemetry
             )
             return
         }
@@ -895,7 +1026,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             surfaceAdvanceFeet = surfaceAdvanceFeet,
             useMetricUnits = useMetricUnits,
             alwaysShowCurrentRoadBelowProgressBar = true,
-            preserveCurrentRoadHouseNumber = isFinalApproachHouseRoad
+            preserveCurrentRoadHouseNumber = isFinalApproachHouseRoad,
+            evTelemetry = evTelemetry
         )
     }
 
@@ -910,7 +1042,8 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         gpsAccuracyMeters: Float?,
         ambientWeather: AmbientWeatherSnapshot? = null,
         useMetricUnits: Boolean = false,
-        isNight: Boolean = true
+        isNight: Boolean = true,
+        evTelemetry: EvTelemetryState? = null
     ) {
         setFreeDriveLayoutVisible(true)
 
@@ -974,6 +1107,34 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
             freeDriveAltitudeWeatherView.text = telemetryLine
         }
 
+        val evLine = formatFreeDriveEvTelemetry(
+            evTelemetry = evTelemetry,
+            useMetricUnits = useMetricUnits
+        )
+        if (evLine.isNotEmpty()) {
+            lastFreeDriveEvTier = resolveFreeDriveEvAlertTier(
+                evTelemetry = evTelemetry,
+                useMetricUnits = useMetricUnits
+            )
+            if (freeDriveEvTelemetryView.text != evLine) {
+                freeDriveEvTelemetryView.text = evLine
+            }
+            if (freeDriveEvTelemetryView.visibility != View.VISIBLE) {
+                freeDriveEvTelemetryView.visibility = View.VISIBLE
+            }
+        } else {
+            lastFreeDriveEvTier = EvRangeAlertTier.NORMAL
+            if (freeDriveEvTelemetryView.text.isNotEmpty()) {
+                freeDriveEvTelemetryView.text = ""
+            }
+            if (freeDriveEvTelemetryView.visibility != View.GONE) {
+                freeDriveEvTelemetryView.visibility = View.GONE
+            }
+        }
+        lastArrivalEvTier = EvRangeAlertTier.NORMAL
+        if (etaArrivalEvView.text.isNotEmpty()) etaArrivalEvView.text = ""
+        if (etaArrivalEvView.visibility != View.GONE) etaArrivalEvView.visibility = View.GONE
+
         val nextNowTraveling = DirectionProgressFormatter.formatNowTraveling(
             bearingDeg = bearingDeg,
             roadName = normalizedStreet
@@ -994,9 +1155,13 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         surfaceAdvanceFeet: Int = 750,
         useMetricUnits: Boolean = false,
         alwaysShowCurrentRoadBelowProgressBar: Boolean = false,
-        preserveCurrentRoadHouseNumber: Boolean = false
+        preserveCurrentRoadHouseNumber: Boolean = false,
+        evTelemetry: EvTelemetryState? = null
     ) {
         setFreeDriveLayoutVisible(false)
+        lastFreeDriveEvTier = EvRangeAlertTier.NORMAL
+        if (freeDriveEvTelemetryView.text.isNotEmpty()) freeDriveEvTelemetryView.text = ""
+        if (freeDriveEvTelemetryView.visibility != View.GONE) freeDriveEvTelemetryView.visibility = View.GONE
         if (endTripButtonView.visibility != View.VISIBLE) {
             endTripButtonView.visibility = View.VISIBLE
         }
@@ -1027,6 +1192,7 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         }
         if (prevMultiLaneTight != isMultiLaneTightPaddingActive) {
             TurnManeuverArrowRenderer.applyDensityTypographyAndPadding(this)
+            applyEvHudTypography()
         }
 
         TurnManeuverArrowRenderer.bindExitShieldBadge(
@@ -1110,9 +1276,32 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
                     etaRemainingDistanceView.visibility = View.GONE
                 }
             }
+            val arrivalEvText = if (!step.isRecalculating) {
+                formatActiveTripArrivalEvPercent(evTelemetry)
+            } else {
+                ""
+            }
+            if (arrivalEvText.isNotEmpty()) {
+                lastArrivalEvTier = resolveArrivalEvAlertTier(evTelemetry)
+                if (etaArrivalEvView.text != arrivalEvText) {
+                    etaArrivalEvView.text = arrivalEvText
+                }
+                if (etaArrivalEvView.visibility != View.VISIBLE) {
+                    etaArrivalEvView.visibility = View.VISIBLE
+                }
+            } else {
+                lastArrivalEvTier = EvRangeAlertTier.NORMAL
+                if (etaArrivalEvView.text.isNotEmpty()) etaArrivalEvView.text = ""
+                if (etaArrivalEvView.visibility != View.GONE) {
+                    etaArrivalEvView.visibility = View.GONE
+                }
+            }
         } else {
+            lastArrivalEvTier = EvRangeAlertTier.NORMAL
             if (etaView.text.isNotEmpty()) etaView.text = ""
             if (etaRemainingDistanceView.text.isNotEmpty()) etaRemainingDistanceView.text = ""
+            if (etaArrivalEvView.text.isNotEmpty()) etaArrivalEvView.text = ""
+            if (etaArrivalEvView.visibility != View.GONE) etaArrivalEvView.visibility = View.GONE
             if (etaContainer.visibility != View.GONE) etaContainer.visibility = View.GONE
             if (etaDividerView.visibility != View.GONE) etaDividerView.visibility = View.GONE
         }
@@ -1215,13 +1404,16 @@ class TurnManeuverHudView(context: Context) : LinearLayout(context) {
         imminent: Boolean,
         recalculating: Boolean,
         forceRefresh: Boolean = false
-    ) = TurnManeuverArrowRenderer.applyTurnCardStyling(
-        host = this,
-        isNight = isNight,
-        imminent = imminent,
-        recalculating = recalculating,
-        forceRefresh = forceRefresh
-    )
+    ) {
+        TurnManeuverArrowRenderer.applyTurnCardStyling(
+            host = this,
+            isNight = isNight,
+            imminent = imminent,
+            recalculating = recalculating,
+            forceRefresh = forceRefresh
+        )
+        applyEvHudColors(isNight = isNight)
+    }
 
     internal class LaneGuidanceStripView(context: Context) : View(context) {
         private val density = context.resources.displayMetrics.density

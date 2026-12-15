@@ -41,6 +41,11 @@ class RouteBreadcrumbRepository(
         const val SUBDIVIDE_STEP_METERS: Double = 75.0
         const val MAX_STITCH_GAP_METERS: Double = MAX_CHAIN_DISTANCE_METERS
         const val MIN_RECORD_SPEED_MPH: Double = 2.5
+        const val STATIONARY_DRIFT_SPEED_MPH: Double = 1.5
+        const val SLOW_VERIFIED_MAX_ACCURACY_METERS: Float = 15.0f
+        const val SLOW_VERIFIED_MIN_DISPLACEMENT_METERS: Double = 12.0
+        const val SYNTHETIC_LEAP_MAX_DT_MS: Long = 10L
+        const val SYNTHETIC_LEAP_MIN_DIST_METERS: Double = 2.0
         const val STRAIGHT_SPEED_THRESHOLD_MPH: Double = 5.0
         const val ARRIVAL_STATIONARY_SPEED_MPH: Double = 2.0
         const val ARRIVAL_STATIONARY_DURATION_MS: Long = 15_000L
@@ -50,6 +55,116 @@ class RouteBreadcrumbRepository(
         private const val CELL_DEGREES: Double = 0.00032 // ~35m latitude quantization
         private const val MAX_RENDERED_SEGMENTS: Int = 900
         private const val FREE_DRIVE_SNAP_MIN_INTERVAL_MS: Long = 5_000L
+
+        /**
+         * Stationary Red-Light Drift Gate:
+         * When arbitrated vehicle speed is `< 1.5 mph` (stopped at a red light or parked),
+         * blocks GNSS wander from flushing/committing snapped drift jumps unless verified
+         * non-degraded movement is observed (`speedMph > 0.0`, `accuracy <= 15 m`, and
+         * `displacement >= 12 m`).
+         */
+        internal fun shouldAllowSlowOrStationaryRecord(
+            speedMph: Double,
+            accuracyMeters: Float?,
+            displacementMeters: Double?
+        ): Boolean {
+            if (!speedMph.isFinite() || speedMph < 0.0) return false
+            if (speedMph >= STATIONARY_DRIFT_SPEED_MPH) return true
+            if (speedMph <= 0.0) return false
+            val accValid = accuracyMeters != null &&
+                accuracyMeters.isFinite() &&
+                accuracyMeters > 0f &&
+                accuracyMeters <= SLOW_VERIFIED_MAX_ACCURACY_METERS
+            val movedEnough = displacementMeters != null &&
+                displacementMeters.isFinite() &&
+                displacementMeters >= SLOW_VERIFIED_MIN_DISPLACEMENT_METERS
+            return accValid && movedEnough
+        }
+
+        /**
+         * Converts a polyline path spanning `[prevTs, nowMs]` into strictly monotonic directed
+         * segments whose intermediate vertex timestamps are strictly proportional to cumulative
+         * haversine arc length, dropping overcrowded sub-vertices instead of emitting synthetic
+         * `1 ms` bumps or `<= 10 ms` jumps spanning `> 2 m`.
+         */
+        internal fun buildTimedPolylineSegments(
+            path: List<LatLngPoint>,
+            prevTs: Long,
+            nowMs: Long
+        ): List<Triple<LatLngPoint, LatLngPoint, Long>> {
+            val spanMs = nowMs - prevTs
+            if (spanMs <= 0L || path.size < 2) return emptyList()
+
+            val cleaned = ArrayList<LatLngPoint>(path.size)
+            for (idx in path.indices) {
+                val pt = path[idx]
+                val prev = cleaned.lastOrNull()
+                if (prev == null) {
+                    cleaned.add(pt)
+                } else {
+                    val stepMeters = AheadFilter.haversineMeters(prev, pt)
+                    if (!stepMeters.isFinite()) continue
+                    if (stepMeters >= 1.5) {
+                        cleaned.add(pt)
+                    } else if (idx == path.lastIndex && cleaned.size >= 2) {
+                        // Preserve exact final endpoint when the penultimate intermediate vertex was < 1.5m away
+                        cleaned[cleaned.lastIndex] = pt
+                    }
+                }
+            }
+            if (cleaned.size < 2) return emptyList()
+
+            val cumDist = DoubleArray(cleaned.size)
+            for (i in 1 until cleaned.size) {
+                val segDist = AheadFilter.haversineMeters(cleaned[i - 1], cleaned[i])
+                cumDist[i] = cumDist[i - 1] + if (segDist.isFinite() && segDist > 0.0) segDist else 0.0
+            }
+            val totalArcMeters = cumDist.last()
+            if (!totalArcMeters.isFinite() || totalArcMeters < 1.5) return emptyList()
+            if (spanMs <= SYNTHETIC_LEAP_MAX_DT_MS && totalArcMeters > SYNTHETIC_LEAP_MIN_DIST_METERS) {
+                return emptyList()
+            }
+
+            val result = ArrayList<Triple<LatLngPoint, LatLngPoint, Long>>(cleaned.size - 1)
+            val endPt = cleaned.last()
+            var keptStartPt = cleaned.first()
+            var keptStartTs = prevTs
+
+            for (i in 1 until cleaned.lastIndex) {
+                val candPt = cleaned[i]
+                val fraction = (cumDist[i] / totalArcMeters).coerceIn(0.0, 1.0)
+                val candTs = prevTs + kotlin.math.round(fraction * spanMs.toDouble()).toLong()
+                val dtFromPrev = candTs - keptStartTs
+                val dtToEnd = nowMs - candTs
+                if (dtFromPrev <= 0L || dtToEnd <= 0L) continue
+
+                val distFromPrev = AheadFilter.haversineMeters(keptStartPt, candPt)
+                val distToEnd = AheadFilter.haversineMeters(candPt, endPt)
+                if (!distFromPrev.isFinite() || distFromPrev < 1.5) continue
+                if (dtFromPrev <= SYNTHETIC_LEAP_MAX_DT_MS && distFromPrev > SYNTHETIC_LEAP_MIN_DIST_METERS) continue
+                if (distToEnd.isFinite() &&
+                    dtToEnd <= SYNTHETIC_LEAP_MAX_DT_MS &&
+                    distToEnd > SYNTHETIC_LEAP_MIN_DIST_METERS
+                ) {
+                    continue
+                }
+
+                result.add(Triple(keptStartPt, candPt, candTs))
+                keptStartPt = candPt
+                keptStartTs = candTs
+            }
+
+            val closingDt = nowMs - keptStartTs
+            val closingDist = AheadFilter.haversineMeters(keptStartPt, endPt)
+            if (closingDt > 0L &&
+                closingDist.isFinite() &&
+                closingDist >= 1.5 &&
+                !(closingDt <= SYNTHETIC_LEAP_MAX_DT_MS && closingDist > SYNTHETIC_LEAP_MIN_DIST_METERS)
+            ) {
+                result.add(Triple(keptStartPt, endPt, nowMs))
+            }
+            return result
+        }
 
         /**
          * Prepends [anchor] onto [snappedPath] ONLY when the road-snapped batch starts strictly
@@ -505,18 +620,24 @@ class RouteBreadcrumbRepository(
         }
         val accuracyMeters = if (location.hasAccuracy()) location.accuracy else null
         if (accuracyMeters != null && (!accuracyMeters.isFinite() || accuracyMeters > MAX_VALID_ACCURACY_METERS)) {
-            // Skip momentary noisy fixes (> 45m) without resetting anchor so brief GPS blips <120s do not split <trkseg>
+            // Skip momentary noisy fixes (> 35m) without resetting anchor so brief GPS blips <120s do not split <trkseg>
             return@withContext false
         }
-        // Crawl recording threshold at 2.5 mph (parked 0 mph GNSS jitter stays quiet without breaking anchor)
-        if (speedMph < MIN_RECORD_SPEED_MPH) return@withContext false
 
         val rawCurrent = LatLngPoint(location.latitude, location.longitude)
-        val smoothedCurrent = smoothGnssCoordinate(rawCurrent, speedMph)
-        val currentHeading = if (location.hasBearing()) location.bearing.toDouble() else null
         val prev = lastAnchor
         val prevTs = lastAnchorTimestampMs
         val prevHeading = lastAnchorHeadingDeg
+        val distFromPrev = prev?.let { AheadFilter.haversineMeters(it, rawCurrent) }
+
+        // Stationary Red-Light Drift Gate (< 1.5 mph): never flush/commit 0 mph GPS wander
+        // (and keep anchor intact so stops < 120s remain one continuous <trkseg>).
+        if (!shouldAllowSlowOrStationaryRecord(speedMph, accuracyMeters, distFromPrev)) {
+            return@withContext false
+        }
+
+        val smoothedCurrent = smoothGnssCoordinate(rawCurrent, speedMph)
+        val currentHeading = if (location.hasBearing()) location.bearing.toDouble() else null
         if (prev == null || prevTs == null) {
             lastAnchor = rawCurrent
             lastAnchorTimestampMs = nowMs
@@ -532,7 +653,7 @@ class RouteBreadcrumbRepository(
 
         if (nowMs <= prevTs) return@withContext false
         val elapsedMs = nowMs - prevTs
-        val distMeters = AheadFilter.haversineMeters(prev, rawCurrent)
+        val distMeters = distFromPrev ?: AheadFilter.haversineMeters(prev, rawCurrent)
         val effectiveHeading = currentHeading ?: if (distMeters >= 5.0) {
             AheadFilter.bearingDegrees(prev, rawCurrent)
         } else {
@@ -665,47 +786,24 @@ class RouteBreadcrumbRepository(
             // throttled, offline, disabled, or spike-filtered so no segment is ever dropped.
             val targetEnd = smoothedCurrent
             val safeDistMeters = AheadFilter.haversineMeters(prev, targetEnd)
-            val rawHops = kotlin.math.ceil(safeDistMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
-            val spanMs = (nowMs - prevTs).coerceAtLeast(1L)
-            val hops = minOf(rawHops.toLong(), spanMs).toInt().coerceAtLeast(1)
-            var segStart: LatLngPoint = prev
-            var lastSegTs: Long = prevTs
-            var wrote = false
-            for (i in 1..hops) {
-                val fraction = i.toDouble() / hops.toDouble()
-                val segEnd = if (i == hops) {
-                    targetEnd
-                } else {
-                    LatLngPoint(
-                        lat = prev.lat + (targetEnd.lat - prev.lat) * fraction,
-                        lng = prev.lng + (targetEnd.lng - prev.lng) * fraction
-                    )
-                }
-                val segTs = if (i == hops) {
-                    nowMs
-                } else {
-                    val interpolated = prevTs + ((i.toLong() * spanMs) / hops.toLong())
-                    interpolated.coerceIn(lastSegTs + 1L, (nowMs - (hops - i).toLong()).coerceAtLeast(lastSegTs + 1L))
-                }
-                lastSegTs = segTs
-                val key = buildCorridorKey(segStart.lat, segStart.lng, segEnd.lat, segEnd.lng)
-                if (persistSegmentWithStubGuard(
-                        RouteBreadcrumbEntity(
-                            startLat = segStart.lat,
-                            startLng = segStart.lng,
-                            endLat = segEnd.lat,
-                            endLng = segEnd.lng,
-                            corridorKey = key,
-                            recordedAtMs = segTs,
-                            tripSessionId = tripSessionId
+            val hops = kotlin.math.ceil(safeDistMeters / SUBDIVIDE_STEP_METERS).toInt().coerceIn(1, 16)
+            val subdividedPath = buildList(hops + 1) {
+                add(prev)
+                for (i in 1..hops) {
+                    if (i == hops) {
+                        add(targetEnd)
+                    } else {
+                        val fraction = i.toDouble() / hops.toDouble()
+                        add(
+                            LatLngPoint(
+                                lat = prev.lat + (targetEnd.lat - prev.lat) * fraction,
+                                lng = prev.lng + (targetEnd.lng - prev.lng) * fraction
+                            )
                         )
-                    )
-                ) {
-                    wrote = true
+                    }
                 }
-                segStart = segEnd
             }
-            persistedAny = wrote
+            persistedAny = insertPolylineSegments(subdividedPath, prevTs, nowMs, tripSessionId)
             lastAnchor = targetEnd
             // Advance snap window tail to the committed point so subsequent unthrottled snaps
             // never backtrack over or duplicate already-committed smoothed GNSS segments.
@@ -733,59 +831,11 @@ class RouteBreadcrumbRepository(
         nowMs: Long,
         tripSessionId: String
     ): Boolean {
-        val deduped = ArrayList<LatLngPoint>(path.size)
-        for (pt in path) {
-            val prev = deduped.lastOrNull()
-            if (prev != null &&
-                kotlin.math.abs(prev.lat - pt.lat) < 1e-7 &&
-                kotlin.math.abs(prev.lng - pt.lng) < 1e-7
-            ) {
-                continue
-            }
-            deduped.add(pt)
-        }
-        val validPairs = ArrayList<Pair<LatLngPoint, LatLngPoint>>(deduped.size)
-        for (i in 0 until deduped.lastIndex) {
-            val a = deduped[i]
-            val b = deduped[i + 1]
-            if (AheadFilter.haversineMeters(a, b) < 1.5) continue
-            validPairs.add(a to b)
-        }
-        if (validPairs.isEmpty()) return false
+        val timedSegments = buildTimedPolylineSegments(path = path, prevTs = prevTs, nowMs = nowMs)
+        if (timedSegments.isEmpty()) return false
 
-        val spanMs = (nowMs - prevTs).coerceAtLeast(1L)
-        if (validPairs.size.toLong() > spanMs) {
-            // Collapse into a single segment at nowMs when millisecond span cannot fit every sub-vertex uniquely
-            val a = validPairs.first().first
-            val b = validPairs.last().second
-            val key = buildCorridorKey(a.lat, a.lng, b.lat, b.lng)
-            return persistSegmentWithStubGuard(
-                RouteBreadcrumbEntity(
-                    startLat = a.lat,
-                    startLng = a.lng,
-                    endLat = b.lat,
-                    endLng = b.lng,
-                    corridorKey = key,
-                    recordedAtMs = nowMs,
-                    tripSessionId = tripSessionId
-                )
-            )
-        }
-
-        var lastSegTs = prevTs
-        val total = validPairs.size
         var persistedAny = false
-        for (idx in validPairs.indices) {
-            val (a, b) = validPairs[idx]
-            val stepNum = idx + 1
-            val segTs = if (idx == validPairs.lastIndex) {
-                nowMs
-            } else {
-                val interpolated = prevTs + ((stepNum.toLong() * spanMs) / total.toLong())
-                val maxAllowed = (nowMs - (total - stepNum).toLong()).coerceAtLeast(lastSegTs + 1L)
-                interpolated.coerceIn(lastSegTs + 1L, maxAllowed)
-            }
-            lastSegTs = segTs
+        for ((a, b, segTs) in timedSegments) {
             val key = buildCorridorKey(a.lat, a.lng, b.lat, b.lng)
             if (persistSegmentWithStubGuard(
                     RouteBreadcrumbEntity(

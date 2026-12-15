@@ -17,6 +17,8 @@ import com.example.state.ActiveNavigationState
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.DriverMode
 import com.example.state.DriverModeSilo
+import com.example.state.EvRangeAlertTier
+import com.example.state.EvTelemetryState
 import com.example.state.ManeuverDirection
 import com.example.state.NavStepPreview
 import com.example.state.NextNavStepPreview
@@ -194,6 +196,151 @@ internal object TurnSubPillBinder {
             "${c}°C"
         } else {
             "${ambientWeather.temperatureF.roundToInt()}°F"
+        }
+    }
+
+    private const val KM_PER_MILE = 1.609344
+    const val EV_RED_RANGE_MILES: Double = 20.0
+    const val EV_AMBER_RANGE_MILES: Double = 50.0
+    const val EV_RED_RANGE_KM: Double = 32.0
+    const val EV_AMBER_RANGE_KM: Double = 80.0
+    const val EV_TELEMETRY_STALE_WINDOW_MS: Long = 15L * 60L * 1_000L
+    val EV_ALERT_RED_COLOR_ARGB: Int = Color.rgb(239, 68, 68)        // #EF4444
+    val EV_ALERT_AMBER_COLOR_ARGB: Int = Color.rgb(245, 158, 11)     // #F59E0B
+    val EV_NORMAL_NIGHT_COLOR_ARGB: Int = Color.rgb(226, 232, 240)   // #E2E8F0
+    val EV_NORMAL_DAY_COLOR_ARGB: Int = Color.rgb(15, 23, 42)        // #0F172A
+
+    fun isEvTelemetryFresh(
+        evTelemetry: EvTelemetryState?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return false
+        val updatedAt = evTelemetry.updatedAtMs
+        if (updatedAt <= 0L) return true
+        val ageMs = nowMs - updatedAt
+        return ageMs <= EV_TELEMETRY_STALE_WINDOW_MS
+    }
+
+    /**
+     * Formats the Free-Drive EV telemetry line (e.g. `"⚡ 86% • 210 mi"` or `"⚡ 86% • 338 km"`).
+     * Returns an empty string when not driving an EV (`!isElectricSourceActive`), when telemetry
+     * is stale, or when neither battery percentage nor remaining range is available.
+     */
+    fun formatFreeDriveEvTelemetry(
+        evTelemetry: EvTelemetryState?,
+        useMetricUnits: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
+        val state = evTelemetry ?: return ""
+        val battText = state.batteryPercent
+            ?.takeIf { it.isFinite() && it >= 0f }
+            ?.roundToInt()
+            ?.coerceIn(0, 100)
+            ?.let { "$it%" }
+        val rangeText = state.currentRangeMiles
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { rangeMiles ->
+                if (useMetricUnits) {
+                    "${(rangeMiles * KM_PER_MILE).roundToInt().coerceAtLeast(0)} km"
+                } else {
+                    "${rangeMiles.roundToInt().coerceAtLeast(0)} mi"
+                }
+            }
+        val body = listOfNotNull(battText, rangeText).joinToString(" • ")
+        if (body.isEmpty()) return ""
+        return "⚡ $body"
+    }
+
+    /**
+     * Resolves the Free-Drive EV range alert color tier:
+     * - RED (`#EF4444`) if remaining range is `< 20 mi` (`< 32 km`),
+     * - AMBER (`#F59E0B`) if remaining range is `< 50 mi` (`< 80 km`) or `isLowEnergy == true`
+     *   (escalating NORMAL -> AMBER while preserving RED),
+     * - NORMAL otherwise.
+     */
+    fun resolveFreeDriveEvAlertTier(
+        evTelemetry: EvTelemetryState?,
+        useMetricUnits: Boolean = false,
+        isLowEnergy: Boolean = false
+    ): EvRangeAlertTier {
+        if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return EvRangeAlertTier.NORMAL
+        val rangeMiles = evTelemetry.currentRangeMiles?.takeIf { it.isFinite() && it >= 0.0 }
+        val rangeTier = when {
+            rangeMiles == null -> EvRangeAlertTier.NORMAL
+            useMetricUnits -> {
+                val rangeKm = rangeMiles * KM_PER_MILE
+                when {
+                    rangeKm < EV_RED_RANGE_KM -> EvRangeAlertTier.RED
+                    rangeKm < EV_AMBER_RANGE_KM -> EvRangeAlertTier.AMBER
+                    else -> EvRangeAlertTier.NORMAL
+                }
+            }
+            else -> when {
+                rangeMiles < EV_RED_RANGE_MILES -> EvRangeAlertTier.RED
+                rangeMiles < EV_AMBER_RANGE_MILES -> EvRangeAlertTier.AMBER
+                else -> EvRangeAlertTier.NORMAL
+            }
+        }
+        return when {
+            rangeTier == EvRangeAlertTier.RED || evTelemetry.freeDriveAlertTier == EvRangeAlertTier.RED ->
+                EvRangeAlertTier.RED
+            rangeTier == EvRangeAlertTier.AMBER ||
+                isLowEnergy ||
+                evTelemetry.freeDriveAlertTier == EvRangeAlertTier.AMBER ->
+                EvRangeAlertTier.AMBER
+            else -> EvRangeAlertTier.NORMAL
+        }
+    }
+
+    /**
+     * Formats the Active-Trip EV arrival estimate as percentage ONLY (e.g. `"⚡ 84%"`).
+     * Never appends destination miles, km, or kWh values on the Android Auto HUD.
+     */
+    fun formatActiveTripArrivalEvPercent(
+        evTelemetry: EvTelemetryState?,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (!isEvTelemetryFresh(evTelemetry, nowMs)) return ""
+        val arrivalPct = evTelemetry?.estimatedArrivalPercent ?: return ""
+        return "⚡ ${arrivalPct.coerceIn(0, 99)}%"
+    }
+
+    /**
+     * Resolves the Active-Trip arrival EV alert tier:
+     * - RED (`#EF4444`) if `estimatedArrivalRangeMiles < 20.0`,
+     * - AMBER (`#F59E0B`) if `estimatedArrivalRangeMiles < 50.0`,
+     * - NORMAL otherwise.
+     */
+    fun resolveArrivalEvAlertTier(evTelemetry: EvTelemetryState?): EvRangeAlertTier {
+        if (evTelemetry == null || !evTelemetry.isElectricSourceActive) return EvRangeAlertTier.NORMAL
+        val arrivalRangeMi = evTelemetry.estimatedArrivalRangeMiles?.takeIf { it.isFinite() }
+        val rangeTier = when {
+            arrivalRangeMi == null -> EvRangeAlertTier.NORMAL
+            arrivalRangeMi < EV_RED_RANGE_MILES -> EvRangeAlertTier.RED
+            arrivalRangeMi < EV_AMBER_RANGE_MILES -> EvRangeAlertTier.AMBER
+            else -> EvRangeAlertTier.NORMAL
+        }
+        return when {
+            rangeTier == EvRangeAlertTier.RED || evTelemetry.arrivalAlertTier == EvRangeAlertTier.RED ->
+                EvRangeAlertTier.RED
+            rangeTier == EvRangeAlertTier.AMBER || evTelemetry.arrivalAlertTier == EvRangeAlertTier.AMBER ->
+                EvRangeAlertTier.AMBER
+            else -> EvRangeAlertTier.NORMAL
+        }
+    }
+
+    fun resolveEvTintColorArgb(
+        tier: EvRangeAlertTier,
+        isNight: Boolean,
+        isBandit: Boolean = false
+    ): Int = when (tier) {
+        EvRangeAlertTier.RED -> EV_ALERT_RED_COLOR_ARGB
+        EvRangeAlertTier.AMBER -> EV_ALERT_AMBER_COLOR_ARGB
+        EvRangeAlertTier.NORMAL -> if (isNight || isBandit) {
+            EV_NORMAL_NIGHT_COLOR_ARGB
+        } else {
+            EV_NORMAL_DAY_COLOR_ARGB
         }
     }
 }
@@ -1372,7 +1519,8 @@ class TopLeftCascadingTurnStackView(
         surfaceAdvanceFeet: Int = 750,
         drivingEnvironmentMode: DrivingEnvironmentMode = DrivingEnvironmentMode.CITY,
         driverMode: DriverMode = DriverMode.STANDARD,
-        settings: RadarHudSettings = RadarHudSettings()
+        settings: RadarHudSettings = RadarHudSettings(),
+        evTelemetry: EvTelemetryState? = null
     ) {
         primaryTurnView.bindActiveNavigationState(
             navState = navState,
@@ -1385,7 +1533,8 @@ class TopLeftCascadingTurnStackView(
             ambientWeather = ambientWeather,
             useMetricUnits = useMetricUnits,
             highwayAdvanceMiles = highwayAdvanceMiles,
-            surfaceAdvanceFeet = surfaceAdvanceFeet
+            surfaceAdvanceFeet = surfaceAdvanceFeet,
+            evTelemetry = evTelemetry
         )
         if (primaryTurnView.visibility != View.VISIBLE) {
             primaryTurnView.visibility = View.VISIBLE

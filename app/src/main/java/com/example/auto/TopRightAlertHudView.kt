@@ -2195,6 +2195,8 @@ open class TopRightAlertHudView(context: Context) : LinearLayout(context) {
  */
 class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context) {
 
+    var onDismissWazeAlert: (() -> Unit)? = null
+
     private val wazeContainer: LinearLayout
     private val wazeBadgeView: TextView
     private val wazeMuteHintView: TextView
@@ -2209,7 +2211,6 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
     private val wazeMuteDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(6f).toFloat()
-        setColor(Color.rgb(185, 28, 28))
     }
     private val wazeMoreDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -2227,6 +2228,7 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
     override val moreBadgeText: String get() = wazeMoreBadgeView.text.toString()
     override val isShowingMoreBadge: Boolean get() = wazeMoreBadgeView.visibility == View.VISIBLE
     override val muteHintText: String get() = wazeMuteHintView.text.toString()
+    override val isShowingMuteHint: Boolean get() = wazeMuteHintView.visibility == View.VISIBLE
     override val isShowingSilent: Boolean get() = lastWazeSilent
 
     init {
@@ -2264,20 +2266,22 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         val spacer = View(context).apply { layoutParams = LayoutParams(0, 1, 1f) }
 
         wazeMuteHintView = TextView(context).apply {
-            text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            text = WAZE_DISMISS_PILL_LABEL
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.04f
             includeFontPadding = false
             setTextColor(Color.WHITE)
             setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
             background = wazeMuteDrawable
             maxLines = 1
-            visibility = View.GONE
+            isSingleLine = true
+            visibility = View.VISIBLE
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = dp(6f)
+                marginEnd = 0
             }
         }
 
@@ -2330,6 +2334,12 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         wazeContainer.addView(wazeSubtitleView)
         addView(wazeContainer)
 
+        setOnClickListener {
+            if (visibility == View.VISIBLE) {
+                onDismissWazeAlert?.invoke()
+            }
+        }
+
         applyWazeDensityAndTypography()
         applyWazeStyling(
             isNight = true,
@@ -2379,7 +2389,7 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         val vPad = if (enabled) dp(4.5f) else dp(5.5f)
         setPadding(hPad, vPad, hPad, vPad)
         AutoHudTextFit.applyScaledSingleLineText(wazeBadgeView, 11f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
-        AutoHudTextFit.applyScaledSingleLineText(wazeMuteHintView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
+        AutoHudTextFit.applyScaledSingleLineText(wazeMuteHintView, 10f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(wazeMoreBadgeView, 10.5f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         AutoHudTextFit.applyScaledSingleLineText(wazeTitleView, 15f, isCompactLowDpi = enabled, topHudFontScale = fontScale)
         // Allow clean 2-line wrap fallback on compact SYNC 3 (<=520px || <=160 dpi) or enlarged font scale (1.15x / 1.30x)
@@ -2400,16 +2410,22 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             if (visibility != View.GONE) visibility = View.GONE
             return
         }
-        val mutedSec = threat.mutedRemainingSeconds.coerceAtLeast(0)
         val badgeLabel = threat.badgeLabel
         if (wazeBadgeView.text != badgeLabel) wazeBadgeView.text = badgeLabel
 
-        if (mutedSec > 0) {
-            val mutedStr = "MUTED ${mutedSec}s"
-            if (wazeMuteHintView.text != mutedStr) wazeMuteHintView.text = mutedStr
+        // Waze banners use single-tap trip dismissal (never radar 30s timed mute countdowns).
+        if (wazeMuteHintView.text != WAZE_DISMISS_PILL_LABEL) {
+            wazeMuteHintView.text = WAZE_DISMISS_PILL_LABEL
+        }
+        if (wazeMuteHintView.visibility != View.VISIBLE) {
             wazeMuteHintView.visibility = View.VISIBLE
-        } else {
-            wazeMuteHintView.visibility = View.GONE
+        }
+        val desiredDismissMarginEnd = if (additionalCrowdCount > 0) dp(5f) else 0
+        (wazeMuteHintView.layoutParams as? LayoutParams)?.let { lp ->
+            if (lp.marginEnd != desiredDismissMarginEnd) {
+                lp.marginEnd = desiredDismissMarginEnd
+                wazeMuteHintView.layoutParams = lp
+            }
         }
 
         if (additionalCrowdCount > 0) {
@@ -2434,20 +2450,20 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             if (wazeSubtitleView.visibility != View.VISIBLE) {
                 wazeSubtitleView.visibility = View.VISIBLE
             }
-            contentDescription = "$badgeLabel, $inlinePrimary"
+            contentDescription = "$badgeLabel, $inlinePrimary, Tap to dismiss"
         } else {
             if (wazeSubtitleView.text.isNotEmpty()) wazeSubtitleView.text = ""
             if (wazeSubtitleView.visibility != View.GONE) {
                 wazeSubtitleView.visibility = View.GONE
             }
-            contentDescription = "$badgeLabel, $header"
+            contentDescription = "$badgeLabel, $header, Tap to dismiss"
         }
 
         applyWazeStyling(
             isNight = isNight,
             category = threat.category,
             isCritical = threat.isCritical,
-            isSilent = threat.isSilent || mutedSec > 0
+            isSilent = threat.isSilent
         )
         if (visibility != View.VISIBLE) {
             visibility = View.VISIBLE
@@ -2502,10 +2518,10 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
             distanceFeet = banner.distanceFeet,
             formattedDistance = banner.distanceFeet?.let { ThreatDistanceFormatter.formatDistanceFeet(it) },
             isSabreAlert = true,
-            isSilent = banner.isSilent || mutedRemainingSeconds > 0,
+            isSilent = banner.isSilent,
             isCritical = banner.isCritical,
             sabreAlertType = banner.sabreAlertType,
-            mutedRemainingSeconds = mutedRemainingSeconds
+            mutedRemainingSeconds = 0
         )
         updateWazeThreat(
             threat = synth,
@@ -2565,18 +2581,27 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
         wazeBadgeDrawable.setColor(badgeColor)
 
         if (isBandit) {
+            wazeMuteDrawable.setColor(Color.rgb(32, 26, 10))
+            wazeMuteDrawable.setStroke(dp(1f).coerceAtLeast(1), banditGold)
+            wazeMuteHintView.setTextColor(Color.rgb(254, 243, 199))
             wazeMoreDrawable.setColor(Color.rgb(43, 34, 10))
             wazeMoreDrawable.setStroke(dp(1f).coerceAtLeast(1), banditGold)
             wazeMoreBadgeView.setTextColor(banditGold)
             wazeTitleView.setTextColor(Color.WHITE)
             wazeSubtitleView.setTextColor(Color.rgb(229, 216, 176))
         } else if (isNight) {
+            wazeMuteDrawable.setColor(Color.rgb(30, 41, 59))
+            wazeMuteDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(100, 116, 139))
+            wazeMuteHintView.setTextColor(Color.rgb(226, 232, 240))
             wazeMoreDrawable.setColor(Color.rgb(30, 41, 59))
             wazeMoreDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(71, 85, 105))
             wazeMoreBadgeView.setTextColor(Color.rgb(226, 232, 240))
             wazeTitleView.setTextColor(Color.WHITE)
             wazeSubtitleView.setTextColor(Color.rgb(203, 213, 225))
         } else {
+            wazeMuteDrawable.setColor(Color.rgb(226, 232, 240))
+            wazeMuteDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(100, 116, 139))
+            wazeMuteHintView.setTextColor(Color.rgb(15, 23, 42))
             wazeMoreDrawable.setColor(Color.rgb(226, 232, 240))
             wazeMoreDrawable.setStroke(dp(1f).coerceAtLeast(1), Color.rgb(100, 116, 139))
             wazeMoreBadgeView.setTextColor(Color.rgb(15, 23, 42))
@@ -2586,6 +2611,8 @@ class TopLeftWazeHazardHudView(context: Context) : TopRightAlertHudView(context)
     }
 
     companion object {
+        const val WAZE_DISMISS_PILL_LABEL: String = "DISMISS"
+
         private val MINOR_CONNECTOR_WORDS = setOf(
             "a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"
         )

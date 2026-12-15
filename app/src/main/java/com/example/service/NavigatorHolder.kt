@@ -106,6 +106,18 @@ object NavigatorHolder {
     private const val MIN_REMAINING_METERS_FOR_REEVAL = 1_600.0
     internal const val PIT_STOP_ARRIVAL_RADIUS_METERS = 80.0
 
+    internal const val QUICK_CYCLE_MAX_AGE_MS = 90_000L
+    internal const val QUICK_CYCLE_MAX_ORIGIN_DRIFT_METERS = 150.0
+    internal const val QUICK_CYCLE_NOTICE_DURATION_MS = 2_000L
+    internal const val REJECTED_CORRIDOR_TTL_MS = 60_000L
+    internal const val REJECTED_CORRIDOR_EXPIRE_DISTANCE_METERS = 300.0
+    internal const val STRAIGHT_AHEAD_PROJECTION_METERS = 200.0
+    internal const val STRAIGHT_AHEAD_ETA_EXTRA_SECONDS = 300
+    internal const val STRAIGHT_AHEAD_ETA_MAX_MULTIPLIER = 1.25
+    internal const val FORWARD_HEADING_MIN_SPEED_MPH = 3.0
+    private const val CAR_LOC_HEADING_MAX_AGE_MS = 5_000L
+    private const val CAR_LOC_HEADING_MAX_ACCURACY_METERS = 25.0f
+
     internal const val HIGHWAY_LANE_GUIDANCE_MAX_METERS = 2_414 // 1.5 miles (7,920 ft)
     internal const val SURFACE_LANE_GUIDANCE_MAX_METERS = 229   // 750 feet
 
@@ -249,6 +261,27 @@ object NavigatorHolder {
     @Volatile
     private var pendingTimeoutRetryReroute: Boolean = false
 
+    internal data class RejectedCorridorEntry(
+        val rejectedAtMs: Long,
+        val originCoord: LatLngPoint
+    )
+
+    private val rejectedCorridorFingerprints = mutableMapOf<String, RejectedCorridorEntry>()
+
+    @Volatile
+    private var alternativesFetchedAtMs: Long = 0L
+
+    @Volatile
+    private var alternativesOriginCoord: LatLngPoint? = null
+
+    private val visitedAlternativeIndices = mutableSetOf<Int>()
+
+    @Volatile
+    private var lastValidForwardHeadingDeg: Double? = null
+
+    @Volatile
+    private var quickCycleNoticeDismissJob: Job? = null
+
     @Volatile
     var onSimulatedLocationListener: ((Location) -> Unit)? = null
 
@@ -263,6 +296,272 @@ object NavigatorHolder {
     internal fun resetDestinationEntranceGuard() {
         destinationEntranceGuardLatched = false
         destinationEntranceExitStartedMs = null
+    }
+
+    private fun normalizeCorridorName(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val withoutTraffic = raw.substringBefore(" • +").substringBefore("+")
+        return withoutTraffic
+            .lowercase(java.util.Locale.US)
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+    }
+
+    private fun extractCleanCorridorLabel(plan: OpenRoutePlan): String {
+        val summaryClean = plan.routeSummary
+            .substringBefore(" • +")
+            .trim()
+            .takeIf { it.isNotBlank() && !it.equals("OSRM route", ignoreCase = true) }
+        if (summaryClean != null) return summaryClean
+        return plan.steps
+            .firstOrNull {
+                it.maneuverDirection != ManeuverDirection.DEPART &&
+                    it.maneuverDirection != ManeuverDirection.ARRIVE &&
+                    it.roadName.isNotBlank()
+            }
+            ?.roadName
+            ?.trim()
+            .orEmpty()
+    }
+
+    private fun isNonTrivialTurnDirection(direction: ManeuverDirection): Boolean =
+        direction != ManeuverDirection.DEPART &&
+            direction != ManeuverDirection.ARRIVE &&
+            direction != ManeuverDirection.STRAIGHT
+
+    /**
+     * Lightweight corridor/first-turn fingerprint for an [OpenRoutePlan]:
+     * captures the first non-trivial turn maneuver direction + normalized street name +
+     * initial leg bearing bucket in 30° steps (0..11), plus primary corridor name.
+     */
+    internal fun computeRouteCorridorFingerprint(plan: OpenRoutePlan): String {
+        val candidateSteps = plan.steps.filter {
+            it.maneuverDirection != ManeuverDirection.DEPART &&
+                it.maneuverDirection != ManeuverDirection.ARRIVE
+        }
+        val firstStep = candidateSteps.firstOrNull()
+        val firstNonTrivialStep = when {
+            firstStep == null -> null
+            isNonTrivialTurnDirection(firstStep.maneuverDirection) -> firstStep
+            firstStep.legDistanceMeters < 250 -> {
+                candidateSteps.drop(1).firstOrNull { isNonTrivialTurnDirection(it.maneuverDirection) } ?: firstStep
+            }
+            else -> firstStep
+        }
+        val turnDir = (firstNonTrivialStep?.maneuverDirection ?: ManeuverDirection.STRAIGHT).name
+        val normTurnStreet = normalizeCorridorName(firstNonTrivialStep?.roadName)
+        val initialBearingBucket = computeInitialLegBearingBucket30(plan.points)
+        val normPrimaryCorridor = normalizeCorridorName(extractCleanCorridorLabel(plan))
+        return "$turnDir|$normTurnStreet|$initialBearingBucket|$normPrimaryCorridor"
+    }
+
+    private fun computeInitialLegBearingBucket30(points: List<LatLngPoint>): Int {
+        if (points.size < 2) return -1
+        val start = points.first()
+        var target = points[1]
+        for (i in 1 until points.size) {
+            val pt = points[i]
+            val dist = AheadFilter.haversineMeters(start, pt)
+            target = pt
+            if (dist >= 30.0) break
+        }
+        val rawBearing = AheadFilter.bearingDegrees(start, target)
+        if (!rawBearing.isFinite()) return -1
+        val normalized = ((rawBearing % 360.0) + 360.0) % 360.0
+        return (((normalized + 15.0) % 360.0) / 30.0).toInt() % 12
+    }
+
+    internal fun arePolylinesEquivalent(a: OpenRoutePlan, b: OpenRoutePlan): Boolean {
+        if (a === b) return true
+        val ptsA = a.points
+        val ptsB = b.points
+        if (ptsA.isEmpty() || ptsB.isEmpty()) return ptsA.isEmpty() && ptsB.isEmpty()
+        if (abs(a.totalDistanceMeters - b.totalDistanceMeters) > 40) return false
+        val fractions = doubleArrayOf(0.0, 0.25, 0.5, 0.75, 1.0)
+        for (frac in fractions) {
+            val idxA = ((ptsA.lastIndex) * frac).roundToInt().coerceIn(0, ptsA.lastIndex)
+            val idxB = ((ptsB.lastIndex) * frac).roundToInt().coerceIn(0, ptsB.lastIndex)
+            val dist = AheadFilter.haversineMeters(ptsA[idxA], ptsB[idxB])
+            if (!dist.isFinite() || dist > 25.0) return false
+        }
+        return true
+    }
+
+    internal fun deduplicateRoutesByPolyline(routes: List<OpenRoutePlan>): List<OpenRoutePlan> {
+        if (routes.size <= 1) return routes
+        val unique = mutableListOf<OpenRoutePlan>()
+        for (candidate in routes) {
+            if (unique.none { existing -> arePolylinesEquivalent(existing, candidate) }) {
+                unique.add(candidate)
+            }
+        }
+        return unique
+    }
+
+    internal fun pruneRejectedCorridors(
+        nowMs: Long = System.currentTimeMillis(),
+        currentOrigin: LatLngPoint? = null
+    ) {
+        synchronized(rejectedCorridorFingerprints) {
+            val iter = rejectedCorridorFingerprints.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next().value
+                val expiredByAge = (nowMs - entry.rejectedAtMs) > REJECTED_CORRIDOR_TTL_MS ||
+                    (nowMs - entry.rejectedAtMs) < 0L
+                val expiredByMove = currentOrigin != null &&
+                    AheadFilter.haversineMeters(currentOrigin, entry.originCoord) > REJECTED_CORRIDOR_EXPIRE_DISTANCE_METERS
+                if (expiredByAge || expiredByMove) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    private fun recordRejectedCorridor(
+        plan: OpenRoutePlan?,
+        origin: LatLngPoint,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        pruneRejectedCorridors(nowMs = nowMs, currentOrigin = origin)
+        if (plan == null) return
+        val fp = computeRouteCorridorFingerprint(plan)
+        synchronized(rejectedCorridorFingerprints) {
+            rejectedCorridorFingerprints[fp] = RejectedCorridorEntry(
+                rejectedAtMs = nowMs,
+                originCoord = origin
+            )
+        }
+    }
+
+    private fun isCorridorFingerprintRejected(
+        fingerprint: String,
+        nowMs: Long = System.currentTimeMillis(),
+        currentOrigin: LatLngPoint? = null
+    ): Boolean {
+        pruneRejectedCorridors(nowMs = nowMs, currentOrigin = currentOrigin)
+        return synchronized(rejectedCorridorFingerprints) {
+            rejectedCorridorFingerprints.containsKey(fingerprint)
+        }
+    }
+
+    internal fun clearRejectedCorridors() {
+        synchronized(rejectedCorridorFingerprints) {
+            rejectedCorridorFingerprints.clear()
+        }
+    }
+
+    private fun resetAlternativeCycleTracking(
+        fetchedAtMs: Long,
+        originCoord: LatLngPoint?,
+        selectedIndex: Int
+    ) {
+        alternativesFetchedAtMs = fetchedAtMs
+        alternativesOriginCoord = originCoord
+        synchronized(visitedAlternativeIndices) {
+            visitedAlternativeIndices.clear()
+            if (selectedIndex >= 0) {
+                visitedAlternativeIndices.add(selectedIndex)
+            }
+        }
+    }
+
+    private fun clearAlternativeCycleTracking() {
+        alternativesFetchedAtMs = 0L
+        alternativesOriginCoord = null
+        synchronized(visitedAlternativeIndices) {
+            visitedAlternativeIndices.clear()
+        }
+    }
+
+    private fun resolveHealthyCarLocBearingDeg(nowMs: Long = System.currentTimeMillis()): Double? {
+        val sample = RadarAppState.carHardwareLocationSample.value ?: return null
+        val ageMs = nowMs - sample.updatedAtMs
+        if (ageMs < 0L || ageMs > CAR_LOC_HEADING_MAX_AGE_MS) return null
+        val loc = sample.location
+        if (!loc.hasBearing() || !loc.bearing.isFinite()) return null
+        if (loc.hasAccuracy() && (!loc.accuracy.isFinite() || loc.accuracy <= 0f || loc.accuracy > CAR_LOC_HEADING_MAX_ACCURACY_METERS)) {
+            return null
+        }
+        return ((loc.bearing.toDouble() % 360.0) + 360.0) % 360.0
+    }
+
+    private fun resolveForwardTravelHeadingDeg(nowMs: Long = System.currentTimeMillis()): Double? {
+        val liveLoc = RadarAppState.currentLocation.value
+        val liveSpeedMph = when {
+            liveLoc != null && liveLoc.hasSpeed() && liveLoc.speed.isFinite() && liveLoc.speed >= 0f ->
+                liveLoc.speed.toDouble() * TbtStepWatchdog.MPS_TO_MPH
+            else -> RadarAppState.currentSpeedMph.value
+        }
+        if (liveSpeedMph.isFinite() && liveSpeedMph >= FORWARD_HEADING_MIN_SPEED_MPH) {
+            resolveHealthyCarLocBearingDeg(nowMs)?.let { return it }
+            if (liveLoc != null &&
+                liveLoc.hasBearing() &&
+                liveLoc.bearing.isFinite() &&
+                liveLoc.provider != TunnelDeadReckoningEngine.PROVIDER_DEAD_RECKONING &&
+                (!liveLoc.hasAccuracy() || (liveLoc.accuracy.isFinite() && liveLoc.accuracy <= HEADING_MAX_ACCURACY_METERS))
+            ) {
+                return ((liveLoc.bearing.toDouble() % 360.0) + 360.0) % 360.0
+            }
+        }
+        lastValidForwardHeadingDeg?.takeIf { it.isFinite() }?.let { return it }
+        return resolveHealthyCarLocBearingDeg(nowMs)
+    }
+
+    internal fun projectPointAhead(
+        origin: LatLngPoint,
+        headingDeg: Double,
+        distanceMeters: Double = STRAIGHT_AHEAD_PROJECTION_METERS
+    ): LatLngPoint {
+        val rad = Math.toRadians(headingDeg)
+        val metersPerDegLat = 111_320.0
+        val metersPerDegLng = (111_320.0 * cos(Math.toRadians(origin.lat))).coerceAtLeast(1.0)
+        val deltaLat = (cos(rad) * distanceMeters) / metersPerDegLat
+        val deltaLng = (sin(rad) * distanceMeters) / metersPerDegLng
+        return LatLngPoint(origin.lat + deltaLat, origin.lng + deltaLng)
+    }
+
+    internal fun isStraightAheadEtaAcceptable(
+        candidateDurationSec: Int,
+        baselineRemainingSec: Int
+    ): Boolean {
+        if (candidateDurationSec <= 0) return false
+        if (baselineRemainingSec <= 0) return true
+        val maxAllowedSec = max(
+            baselineRemainingSec + STRAIGHT_AHEAD_ETA_EXTRA_SECONDS,
+            (baselineRemainingSec * STRAIGHT_AHEAD_ETA_MAX_MULTIPLIER).roundToInt()
+        )
+        return candidateDurationSec <= maxAllowedSec
+    }
+
+    internal fun formatQuickCycleStatusMessage(
+        plan: OpenRoutePlan,
+        index: Int,
+        alternatives: List<OpenRoutePlan>
+    ): String {
+        val total = alternatives.size.coerceAtLeast(1)
+        val clampedIdx = index.coerceIn(0, total - 1)
+        val fastestSec = alternatives.minOfOrNull { it.totalDurationSeconds } ?: plan.totalDurationSeconds
+        val deltaMin = ((plan.totalDurationSeconds - fastestSec + 30) / 60).coerceAtLeast(0)
+        val corridor = extractCleanCorridorLabel(plan)
+        val routePrefix = "Route ${clampedIdx + 1}/$total"
+        return when {
+            deltaMin == 0 && (clampedIdx == 0 || corridor.isBlank()) -> "$routePrefix • Fastest"
+            deltaMin == 0 -> "$routePrefix • via $corridor (Fastest)"
+            corridor.isNotBlank() -> "$routePrefix • via $corridor (+$deltaMin min)"
+            else -> "$routePrefix • +$deltaMin min"
+        }
+    }
+
+    private fun publishTransientQuickCycleNotice(message: String) {
+        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, message)
+        RadarAppState.updateTrafficSavingsNotice(message)
+        quickCycleNoticeDismissJob?.cancel()
+        quickCycleNoticeDismissJob = scope.launch {
+            delay(QUICK_CYCLE_NOTICE_DURATION_MS)
+            if (RadarAppState.trafficSavingsNotice.value == message) {
+                RadarAppState.updateTrafficSavingsNotice(null)
+            }
+        }
     }
 
     /**
@@ -1058,6 +1357,8 @@ object NavigatorHolder {
         TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
+        quickCycleNoticeDismissJob?.cancel()
+        quickCycleNoticeDismissJob = null
         simulationJob?.cancel()
         val requestToken = routeRequestSeq.incrementAndGet()
         trafficReevalSeq.incrementAndGet()
@@ -1065,6 +1366,8 @@ object NavigatorHolder {
         fastOffCourseConsecutiveTicks = 0
         previousAutoRerouteCrossTrackMeters = null
         resetDestinationEntranceGuard()
+        clearRejectedCorridors()
+        clearAlternativeCycleTracking()
         rerouteInFlight = false
         isTrafficReevaluating = false
         pendingTimeoutRetryReroute = false
@@ -1467,12 +1770,20 @@ object NavigatorHolder {
     }
 
     /**
-     * Manual live-origin reroute:
-     * - Immediately cancels any in-flight [routeCalculationJob] and OkHttp calls
-     * - Resets [passedPolylineIndex] to `0`
-     * - Resolves origin strictly via [resolveStrictLiveOrigin] (never Home / trip-start / cached alternatives)
-     * - Enforces a hard `10_000L` ms timeout + detached-polyline retry (`vehicleHeading = null`)
-     * - Always clears [rerouteInFlight] and UI loading flags in a `try/finally` block
+     * Manual 1-tap quick reroute / detour:
+     * 1. **Fast Local Cycle**: If multiple cached alternatives are fresh (`<= 90s`, start within
+     *    `150m` of live origin) and unvisited indices remain, immediately advances to the next
+     *    distinct alternative without zooming out to Route Overview and emits a 2s notice.
+     * 2. **Fresh Fetch With Rejected-Turn Filtering**: Otherwise cancels any in-flight route job,
+     *    records the current route's corridor/first-turn fingerprint in [rejectedCorridorFingerprints],
+     *    queries TomTom (`maxAlternatives = 2`) from [resolveStrictLiveOrigin] under the hard 10s
+     *    timeout + detached-polyline retry (`> 100m`), deduplicates identical polylines, and picks
+     *    the first non-rejected route.
+     * 3. **2-Step Escape Chain**: If all returned routes still match a rejected immediate turn,
+     *    tries ONE straight-ahead `~200m` continuation `viaPoint` request along the last valid
+     *    forward travel heading (accepted only if attached `<= 100m` and ETA `<= max(+5 min, 1.25x)`),
+     *    falling back to the least-bad non-identical alternative from the fresh response.
+     * Always clears [rerouteInFlight] and UI loading flags inside a `try/finally` block.
      */
     fun reroute(bypassDetour: Boolean = false) {
         if (isSimulationActive()) return
@@ -1480,6 +1791,55 @@ object NavigatorHolder {
         val currentDest = RadarAppState.activeDestination.value ?: run {
             RadarAppState.appendLog(logTag, "No active destination for manual reroute", isWarning = true)
             return
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val origin = resolveStrictLiveOrigin(nowMs = nowMs)
+        val activeStop = RadarAppState.activePitStop.value
+
+        // Fast Local Cycle: switch immediately among fresh cached alternatives before hitting network
+        if (origin != null && activeStop == null && !rerouteInFlight) {
+            val cached = alternativePlans
+            val cachedStart = alternativesOriginCoord ?: cached.firstOrNull()?.points?.firstOrNull()
+            val cacheAgeMs = nowMs - alternativesFetchedAtMs
+            val cacheFresh = alternativesFetchedAtMs > 0L &&
+                cacheAgeMs in 0L..QUICK_CYCLE_MAX_AGE_MS &&
+                cachedStart != null &&
+                AheadFilter.haversineMeters(origin, cachedStart) <= QUICK_CYCLE_MAX_ORIGIN_DRIFT_METERS
+
+            if (cached.size > 1 && cacheFresh) {
+                val nextIndex = synchronized(visitedAlternativeIndices) {
+                    if (visitedAlternativeIndices.isEmpty() && activeAlternativeIndex in cached.indices) {
+                        visitedAlternativeIndices.add(activeAlternativeIndex)
+                    }
+                    if (visitedAlternativeIndices.size >= cached.size) {
+                        null
+                    } else {
+                        val currentActive = activePlan
+                        var candidateIdx: Int? = null
+                        for (offset in 1 until cached.size) {
+                            val probeIdx = (activeAlternativeIndex + offset) % cached.size
+                            if (probeIdx in visitedAlternativeIndices) continue
+                            val probePlan = cached[probeIdx]
+                            if (currentActive != null && arePolylinesEquivalent(currentActive, probePlan)) {
+                                visitedAlternativeIndices.add(probeIdx)
+                                continue
+                            }
+                            candidateIdx = probeIdx
+                            break
+                        }
+                        candidateIdx?.also { visitedAlternativeIndices.add(it) }
+                    }
+                }
+                if (nextIndex != null) {
+                    val selectedPlan = cached[nextIndex]
+                    selectRouteAlternative(index = nextIndex, preserveCycleState = true, publishCycleNotice = false)
+                    val msg = formatQuickCycleStatusMessage(selectedPlan, nextIndex, cached)
+                    publishTransientQuickCycleNotice(msg)
+                    RadarAppState.appendLog(logTag, "Fast 1-tap cycle -> $msg")
+                    return
+                }
+            }
         }
 
         // Immediately cancel any in-flight route job & OkHttp socket and reset polyline progress
@@ -1497,8 +1857,6 @@ object NavigatorHolder {
         lastMatchedRoutePointIndex = 0
         RadarAppState.updatePassedPolylineIndex(0)
 
-        val nowMs = System.currentTimeMillis()
-        val origin = resolveStrictLiveOrigin(nowMs = nowMs)
         if (origin == null) {
             rerouteInFlight = false
             pendingTimeoutRetryReroute = true
@@ -1513,17 +1871,16 @@ object NavigatorHolder {
             return
         }
 
+        val previousPlan = activePlan
+        val previousFingerprint = previousPlan?.let { computeRouteCorridorFingerprint(it) }
+        val baselineRemainingSec = RadarAppState.navStepPreview.value?.remainingSeconds?.takeIf { it > 0 }
+            ?: previousPlan?.totalDurationSeconds
+            ?: 0
+        recordRejectedCorridor(previousPlan, origin, nowMs)
+
         val sanitizedHeading = resolveSanitizedVehicleHeadingDeg(nowMs = nowMs)
-        val activeStop = RadarAppState.activePitStop.value
-        val waypoint = when {
-            activeStop != null -> LatLngPoint(activeStop.lat, activeStop.lng)
-            bypassDetour -> {
-                val side = detourSideSign
-                detourSideSign = -detourSideSign
-                computeDetourBypassWaypoint(origin, LatLngPoint(currentDest.lat, currentDest.lng), sideSign = side)
-            }
-            else -> null
-        }
+        val forwardTravelHeadingDeg = resolveForwardTravelHeadingDeg(nowMs = nowMs)
+        val waypoint = activeStop?.let { LatLngPoint(it.lat, it.lng) }
 
         val previousStep = RadarAppState.navStepPreview.value
         rerouteInFlight = true
@@ -1531,15 +1888,18 @@ object NavigatorHolder {
         publishRecalculatingPreview(currentDest)
         RadarAppState.updateNavSdkStatus(
             NavSdkStatus.NAVIGATING,
-            if (bypassDetour) "Calculating detour..." else "Recalculating route..."
+            if (bypassDetour) "Finding alternate route..." else "Recalculating route..."
         )
         RadarAppState.appendLog(
             logTag,
-            "Manual ${if (bypassDetour) "detour" else "reroute"} from live origin (" +
+            "Fresh ${if (bypassDetour) "detour" else "reroute"} from live origin (" +
                 "${String.format(java.util.Locale.US, "%.5f,%.5f", origin.lat, origin.lng)}" +
                 (sanitizedHeading?.let { ", hdg=$it°" } ?: ", hdg=omitted") +
                 ") -> ${currentDest.name}"
         )
+
+        val settingsSnapshot = RadarAppState.settings.value
+        val requestStartElapsedMs = SystemClock.elapsedRealtime()
 
         routeCalculationJob = scope.launch {
             var applied = false
@@ -1548,6 +1908,8 @@ object NavigatorHolder {
                     origin = origin,
                     destination = currentDest,
                     waypoint = waypoint,
+                    avoidTolls = settingsSnapshot.avoidTolls,
+                    avoidHighways = settingsSnapshot.avoidHighways,
                     vehicleHeadingDeg = sanitizedHeading,
                     maxAlternatives = TomTomRoutingClient.DEFAULT_MAX_ALTERNATIVES,
                     timeoutMs = ROUTE_REQUEST_TIMEOUT_MS
@@ -1557,26 +1919,141 @@ object NavigatorHolder {
                 ) {
                     return@launch
                 }
-                val plans = result.routes
-                val chosen = plans.firstOrNull()
-                if (chosen != null) {
+                val dedupedPlans = deduplicateRoutesByPolyline(result.routes)
+                val checkNowMs = System.currentTimeMillis()
+                val firstUnrejected = dedupedPlans.firstOrNull { candidate ->
+                    !isCorridorFingerprintRejected(
+                        fingerprint = computeRouteCorridorFingerprint(candidate),
+                        nowMs = checkNowMs,
+                        currentOrigin = origin
+                    )
+                }
+
+                var finalChosen: OpenRoutePlan? = firstUnrejected
+                var finalAlternatives: List<OpenRoutePlan> = dedupedPlans
+                var usedOsrm = result.usedOsrmFallback
+                var fallbackReason = result.fallbackReason
+                var usedStraightAheadContinuation = false
+
+                if (finalChosen == null && dedupedPlans.isNotEmpty()) {
+                    // Escape Step 1: Try ONE straight-ahead ~200m continuation viaPoint request
+                    val remainingBudgetMs = ROUTE_REQUEST_TIMEOUT_MS -
+                        (SystemClock.elapsedRealtime() - requestStartElapsedMs)
+                    if (forwardTravelHeadingDeg != null &&
+                        remainingBudgetMs >= 1_200L &&
+                        isNetworkConnected()
+                    ) {
+                        val forwardViaPoint = projectPointAhead(
+                            origin = origin,
+                            headingDeg = forwardTravelHeadingDeg,
+                            distanceMeters = STRAIGHT_AHEAD_PROJECTION_METERS
+                        )
+                        RadarAppState.appendLog(
+                            logTag,
+                            "All ${dedupedPlans.size} fresh routes matched rejected turn — trying 200m straight-ahead continuation (hdg=${forwardTravelHeadingDeg.roundToInt()}°)"
+                        )
+                        val viaOutcome = withTimeoutOrNull(remainingBudgetMs) {
+                            TomTomRoutingClient.fetchRoutesSuspend(
+                                origin = origin,
+                                destination = currentDest,
+                                waypoint = waypoint,
+                                avoidTolls = settingsSnapshot.avoidTolls,
+                                avoidHighways = settingsSnapshot.avoidHighways,
+                                vehicleHeadingDeg = null,
+                                maxAlternatives = 0,
+                                timeoutMs = remainingBudgetMs,
+                                viaPoint = forwardViaPoint
+                            )
+                        }
+                        if (viaOutcome == null) {
+                            TomTomRoutingClient.cancelInFlightCalls()
+                        }
+                        if (routeRequestSeq.get() != requestToken ||
+                            RadarAppState.activeDestination.value?.placeId != currentDest.placeId
+                        ) {
+                            return@launch
+                        }
+                        val continuationCandidate = viaOutcome?.routes
+                            ?.firstOrNull { candidate ->
+                                !isRouteDetachedFromOrigin(
+                                    plan = candidate,
+                                    origin = origin,
+                                    maxDistanceMeters = DETACHED_POLYLINE_MAX_DISTANCE_METERS
+                                )
+                            }
+                        val effectiveBaselineSec = if (baselineRemainingSec > 0) {
+                            baselineRemainingSec
+                        } else {
+                            dedupedPlans.first().totalDurationSeconds
+                        }
+                        if (continuationCandidate != null &&
+                            isStraightAheadEtaAcceptable(
+                                candidateDurationSec = continuationCandidate.totalDurationSeconds,
+                                baselineRemainingSec = effectiveBaselineSec
+                            )
+                        ) {
+                            finalChosen = continuationCandidate
+                            finalAlternatives = deduplicateRoutesByPolyline(listOf(continuationCandidate) + dedupedPlans)
+                            usedOsrm = viaOutcome.usedOsrmFallback
+                            fallbackReason = viaOutcome.fallbackReason
+                            usedStraightAheadContinuation = true
+                            RadarAppState.appendLog(
+                                logTag,
+                                "Accepted straight-ahead continuation (${continuationCandidate.totalDurationSeconds}s vs baseline ${effectiveBaselineSec}s)"
+                            )
+                        } else if (continuationCandidate != null) {
+                            RadarAppState.appendLog(
+                                logTag,
+                                "Rejected straight-ahead continuation ETA (${continuationCandidate.totalDurationSeconds}s exceeds cap for ${effectiveBaselineSec}s baseline)",
+                                isWarning = true
+                            )
+                        }
+                    }
+
+                    // Escape Step 2: Pick the least-bad non-identical fresh alternative rather than stalling
+                    if (finalChosen == null) {
+                        finalChosen = dedupedPlans.firstOrNull { candidate ->
+                            previousFingerprint != null &&
+                                computeRouteCorridorFingerprint(candidate) != previousFingerprint
+                        } ?: dedupedPlans.firstOrNull { candidate ->
+                            previousPlan != null && !arePolylinesEquivalent(previousPlan, candidate)
+                        } ?: dedupedPlans.first()
+                    }
+                }
+
+                if (finalChosen != null) {
+                    val orderedAlternatives = buildList(finalAlternatives.size) {
+                        add(finalChosen)
+                        finalAlternatives.forEach { plan ->
+                            if (plan !== finalChosen && !arePolylinesEquivalent(plan, finalChosen)) {
+                                add(plan)
+                            }
+                        }
+                    }
                     pendingTimeoutRetryReroute = false
                     applied = true
                     applyPlan(
-                        plan = chosen,
-                        alternatives = plans,
+                        plan = finalChosen,
+                        alternatives = orderedAlternatives,
                         selectedIndex = 0,
-                        usedOsrmFallback = result.usedOsrmFallback,
-                        fallbackReason = result.fallbackReason
+                        usedOsrmFallback = usedOsrm,
+                        fallbackReason = fallbackReason,
+                        preserveCycleState = false
+                    )
+                    resetAlternativeCycleTracking(
+                        fetchedAtMs = System.currentTimeMillis(),
+                        originCoord = origin,
+                        selectedIndex = 0
                     )
                     lastTrafficReevalAtMs = System.currentTimeMillis()
-                    val viaText = chosen.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
-                    val msg = if (bypassDetour) "Detour active$viaText" else "Route updated$viaText"
-                    RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
-                    RadarAppState.appendLog(logTag, msg)
-                    if (bypassDetour && !RadarAppState.r8Muted.value && !RadarAppState.clusterHandedOffToExternalNav.value) {
-                        RadarAppState.requestSpeakTts(msg, true)
+                    val msg = if (usedStraightAheadContinuation) {
+                        val corridor = extractCleanCorridorLabel(finalChosen)
+                        if (corridor.isNotBlank()) "Straight ahead • via $corridor" else "Straight ahead route"
+                    } else {
+                        formatQuickCycleStatusMessage(finalChosen, 0, orderedAlternatives)
                     }
+                    publishTransientQuickCycleNotice(msg)
+                    RadarAppState.appendLog(logTag, msg)
                 } else {
                     pendingTimeoutRetryReroute = true
                     val statusMsg = when {
@@ -1606,8 +2083,8 @@ object NavigatorHolder {
     fun recalculateRoute() = reroute(bypassDetour = false)
 
     /**
-     * Requests a fresh alternate corridor from the strict live vehicle origin (1-tap Detour from
-     * Android Auto). Never promotes cached trip-start alternatives.
+     * Requests a 1-tap quick route cycle / alternate corridor from the strict live vehicle origin
+     * without forcing Route Overview zoom-out.
      */
     fun requestDetourRoute() = reroute(bypassDetour = true)
 
@@ -1615,7 +2092,14 @@ object NavigatorHolder {
      * Immediately promotes the alternative route at [index] to the active primary route,
      * refreshing shared route geometry and turn-by-turn state (automatically synced to Android Auto).
      */
-    fun selectRouteAlternative(index: Int): Boolean {
+    fun selectRouteAlternative(index: Int): Boolean =
+        selectRouteAlternative(index = index, preserveCycleState = true, publishCycleNotice = true)
+
+    private fun selectRouteAlternative(
+        index: Int,
+        preserveCycleState: Boolean,
+        publishCycleNotice: Boolean
+    ): Boolean {
         if (isSimulationActive()) return false
         val currentAlternatives = alternativePlans
         val selectedPlan = currentAlternatives.getOrNull(index) ?: return false
@@ -1628,14 +2112,17 @@ object NavigatorHolder {
             selectedIndex = index,
             usedOsrmFallback = isOsrmFallbackPlan(selectedPlan),
             fallbackReason = activeRouteFallbackReason,
-            emitNewFallbackEventId = false
+            emitNewFallbackEventId = false,
+            preserveCycleState = preserveCycleState
         )
         lastTrafficReevalAtMs = System.currentTimeMillis()
-        val viaText = selectedPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
-        val totalMin = ((selectedPlan.totalDurationSeconds + 30) / 60).coerceAtLeast(1)
-        val msg = "Route switched$viaText ($totalMin min)"
-        RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
-        RadarAppState.appendLog("NAV", msg)
+        if (publishCycleNotice) {
+            val viaText = selectedPlan.routeSummary.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
+            val totalMin = ((selectedPlan.totalDurationSeconds + 30) / 60).coerceAtLeast(1)
+            val msg = "Route switched$viaText ($totalMin min)"
+            RadarAppState.updateNavSdkStatus(NavSdkStatus.NAVIGATING, msg)
+            RadarAppState.appendLog("NAV", msg)
+        }
         return true
     }
 
@@ -1695,7 +2182,8 @@ object NavigatorHolder {
         usedOsrmFallback: Boolean = false,
         fallbackReason: String? = null,
         updateFallbackNotice: Boolean = true,
-        emitNewFallbackEventId: Boolean = true
+        emitNewFallbackEventId: Boolean = true,
+        preserveCycleState: Boolean = false
     ) {
         val normalizedSteps = ActiveNavigationState.normalizeStepLegDistances(plan.steps)
         val cleanedPlan = if (plan.points.size >= 4) {
@@ -1715,6 +2203,18 @@ object NavigatorHolder {
         previousAutoRerouteCrossTrackMeters = null
         if (destinationChanged) {
             resetDestinationEntranceGuard()
+            clearRejectedCorridors()
+        }
+        if (!preserveCycleState || destinationChanged || alternativesFetchedAtMs == 0L) {
+            resetAlternativeCycleTracking(
+                fetchedAtMs = System.currentTimeMillis(),
+                originCoord = resolveStrictLiveOrigin() ?: cleanedPlan.points.firstOrNull(),
+                selectedIndex = activeAlternativeIndex
+            )
+        } else {
+            synchronized(visitedAlternativeIndices) {
+                visitedAlternativeIndices.add(activeAlternativeIndex)
+            }
         }
         lastMatchedRoutePointIndex = 0
         passedPolylineIndex = 0
@@ -2303,6 +2803,18 @@ object NavigatorHolder {
                 if (!rawMultipathJump && headingAccOk && location.hasBearing() && location.bearing.isFinite()) {
                     recordHeadingSample(location.bearing.toDouble(), nowMs, location.time)
                 }
+                if (!rawMultipathJump && speedMph.isFinite() && speedMph >= FORWARD_HEADING_MIN_SPEED_MPH) {
+                    val forwardHeading = resolveHealthyCarLocBearingDeg(nowMs)
+                        ?: if (headingAccOk && location.hasBearing() && location.bearing.isFinite()) {
+                            ((location.bearing.toDouble() % 360.0) + 360.0) % 360.0
+                        } else {
+                            null
+                        }
+                    if (forwardHeading != null) {
+                        lastValidForwardHeadingDeg = forwardHeading
+                    }
+                }
+                pruneRejectedCorridors(nowMs = nowMs, currentOrigin = carPt)
             }
         }
         val activeDest = RadarAppState.activeDestination.value ?: return
@@ -2946,11 +3458,16 @@ object NavigatorHolder {
         TomTomRoutingClient.cancelInFlightCalls()
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
+        quickCycleNoticeDismissJob?.cancel()
+        quickCycleNoticeDismissJob = null
         simulationJob?.cancel()
         activePlan = null
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
         activeRouteFallbackReason = null
+        clearRejectedCorridors()
+        clearAlternativeCycleTracking()
+        lastValidForwardHeadingDeg = null
         rerouteInFlight = false
         offRouteStrikeCount = 0
         fastOffCourseConsecutiveTicks = 0
@@ -2977,10 +3494,15 @@ object NavigatorHolder {
         trafficReevalJob?.cancel()
         fasterRouteDismissJob?.cancel()
         fasterRouteDismissJob = null
+        quickCycleNoticeDismissJob?.cancel()
+        quickCycleNoticeDismissJob = null
         activePlan = null
         alternativePlans = emptyList()
         activeAlternativeIndex = 0
         activeRouteFallbackReason = null
+        clearRejectedCorridors()
+        clearAlternativeCycleTracking()
+        lastValidForwardHeadingDeg = null
         activeStepIndex = 0
         trackedStepIndex = -1
         currentStepInitialDistanceMeters = 0

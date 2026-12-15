@@ -163,6 +163,11 @@ internal class RadarNavSurfaceController(
 
     private companion object {
         private const val HEATMAP_ZOOM_SETTLE_DELAY_MS = 450L
+        private const val HEADING_LOCK_MIN_SPEED_MPH = 3.0
+        private const val REROUTE_SWAP_HEADING_LOCK_MS = 2_500L
+        private const val REROUTE_SWAP_HEADING_LOCK_MAX_SPEED_MPH = 5.0
+        private const val CAR_LOC_BEARING_MAX_AGE_MS = 5_000L
+        private const val CAR_LOC_BEARING_MAX_ACCURACY_METERS = 25.0f
     }
 
     private val surfaceHandler = Handler(Looper.getMainLooper())
@@ -173,6 +178,87 @@ internal class RadarNavSurfaceController(
     private var panScrollResidualY: Float = 0f
     private var lastPanOrientationDeg: Float = Float.NaN
     private var lastRouteCorridorWasActive: Boolean = false
+    private var lastValidTravelHeadingDeg: Float? = null
+    private var lastRouteCorridorSignature: Long = 0L
+    private var lastPolylineSwapAtMs: Long = 0L
+    private var lastObservedRouteAltIndex: Int = -1
+
+    private fun computeRoutePolylineSignature(points: List<LatLngPoint>): Long {
+        if (points.isEmpty()) return 0L
+        val first = points.first()
+        val mid = points[points.size / 2]
+        val last = points.last()
+        var hash = points.size.toLong()
+        hash = 31L * hash + (first.lat * 100_000.0).roundToInt()
+        hash = 31L * hash + (first.lng * 100_000.0).roundToInt()
+        hash = 31L * hash + (mid.lat * 100_000.0).roundToInt()
+        hash = 31L * hash + (mid.lng * 100_000.0).roundToInt()
+        hash = 31L * hash + (last.lat * 100_000.0).roundToInt()
+        hash = 31L * hash + (last.lng * 100_000.0).roundToInt()
+        return hash
+    }
+
+    private fun checkAndRecordPolylineSwap(nowMs: Long = System.currentTimeMillis()) {
+        val currentSig = computeRoutePolylineSignature(screen.routePoints)
+        val currentAltIdx = screen.selectedRouteIndex
+        val hadPreviousRoute = lastRouteCorridorSignature != 0L
+        val polylineChanged = currentSig != lastRouteCorridorSignature
+        val altIndexChanged = lastObservedRouteAltIndex != -1 && currentAltIdx != lastObservedRouteAltIndex
+        if ((hadPreviousRoute && polylineChanged && currentSig != 0L) || altIndexChanged) {
+            lastPolylineSwapAtMs = nowMs
+        }
+        lastRouteCorridorSignature = currentSig
+        lastObservedRouteAltIndex = currentAltIdx
+    }
+
+    private fun resolveHealthyCarLocBearingDeg(nowMs: Long = System.currentTimeMillis()): Float? {
+        val sample = RadarAppState.carHardwareLocationSample.value ?: return null
+        val ageMs = nowMs - sample.updatedAtMs
+        if (ageMs < 0L || ageMs > CAR_LOC_BEARING_MAX_AGE_MS) return null
+        val loc = sample.location
+        if (!loc.hasBearing() || !loc.bearing.isFinite()) return null
+        if (loc.hasAccuracy() &&
+            (!loc.accuracy.isFinite() || loc.accuracy <= 0f || loc.accuracy > CAR_LOC_BEARING_MAX_ACCURACY_METERS)
+        ) {
+            return null
+        }
+        return HeadingSmoother.normalizeDegrees(loc.bearing)
+    }
+
+    private fun isHeadingLockedForStopOrReroute(
+        speedMph: Double,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val safeSpeedMph = if (speedMph.isFinite() && speedMph >= 0.0) speedMph else 0.0
+        if (safeSpeedMph < HEADING_LOCK_MIN_SPEED_MPH) return true
+        val rerouteInFlight = com.example.service.NavigatorHolder.isRerouteInFlight() ||
+            screen.navStepPreview?.isRecalculating == true ||
+            screen.activeNavigationState.isRerouting
+        if (rerouteInFlight) return true
+        val withinSwapWindow = lastPolylineSwapAtMs > 0L &&
+            (nowMs - lastPolylineSwapAtMs) in 0L..REROUTE_SWAP_HEADING_LOCK_MS
+        return withinSwapWindow && safeSpeedMph < REROUTE_SWAP_HEADING_LOCK_MAX_SPEED_MPH
+    }
+
+    private fun resolveGuardedAvatarHeadingDeg(
+        location: Location? = RadarAppState.currentLocation.value,
+        fallbackBearingDeg: Float? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Float? {
+        checkAndRecordPolylineSwap(nowMs)
+        val speedMph = resolveLiveVehicleSpeedMph(location)
+        val locked = isHeadingLockedForStopOrReroute(speedMph, nowMs)
+        if (locked) {
+            return lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
+        }
+        return screen.smoothedHeadingDeg
+            ?: lastValidTravelHeadingDeg
+            ?: resolveHealthyCarLocBearingDeg(nowMs)
+            ?: fallbackBearingDeg?.takeIf { it.isFinite() }?.let { HeadingSmoother.normalizeDegrees(it) }
+            ?: location?.takeIf { it.hasBearing() && it.bearing.isFinite() }?.let {
+                HeadingSmoother.normalizeDegrees(it.bearing)
+            }
+    }
 
     private val heatmapSettleFlushRunnable = Runnable {
         val map = screen.osmMapView ?: return@Runnable
@@ -598,35 +684,28 @@ internal class RadarNavSurfaceController(
 
     internal fun applyMapOrientationForCurrentMode() {
         val map = screen.osmMapView ?: return
+        val loc = RadarAppState.currentLocation.value
+        val guardedHeading = resolveGuardedAvatarHeadingDeg(location = loc)
         if (screen.isRouteOverviewMode || screen.completedTripSummary != null) {
             if (screen.lastAppliedMapOrientationDeg != 0f) {
                 screen.lastAppliedMapOrientationDeg = 0f
                 map.setMapOrientation(0f)
             }
-            val loc = RadarAppState.currentLocation.value
-            val speedMps = resolveLiveVehicleSpeedMph(loc) / 2.23693629
-            val heading = screen.smoothedHeadingDeg
-                ?: if (speedMps >= HeadingSmoother.STOP_LOCK_MPS) (loc?.takeIf { it.hasBearing() }?.bearing ?: 0f) else 0f
-            screen.vehicleMarker?.rotation = -heading
+            screen.vehicleMarker?.rotation = -(guardedHeading ?: 0f)
             map.invalidate()
             return
         }
         val headingUp = RadarAppState.settings.value.mapHeadingUp
         if (headingUp) {
-            val heading = screen.smoothedHeadingDeg
-            if (heading != null && !screen.isMapPanned && !screen.isInPanMode) {
-                screen.lastAppliedMapOrientationDeg = heading
-                map.setMapOrientation(-heading)
+            if (guardedHeading != null && !screen.isMapPanned && !screen.isInPanMode) {
+                screen.lastAppliedMapOrientationDeg = guardedHeading
+                map.setMapOrientation(-guardedHeading)
             }
             screen.vehicleMarker?.rotation = 0f
         } else {
             screen.lastAppliedMapOrientationDeg = 0f
             map.setMapOrientation(0f)
-            val loc = RadarAppState.currentLocation.value
-            val speedMps = resolveLiveVehicleSpeedMph(loc) / 2.23693629
-            val heading = screen.smoothedHeadingDeg
-                ?: if (speedMps >= HeadingSmoother.STOP_LOCK_MPS) (loc?.takeIf { it.hasBearing() }?.bearing ?: 0f) else 0f
-            screen.vehicleMarker?.rotation = -heading
+            screen.vehicleMarker?.rotation = -(guardedHeading ?: 0f)
         }
         map.invalidate()
     }
@@ -905,6 +984,8 @@ internal class RadarNavSurfaceController(
         refreshVehicleMarkerHeadlights(location = location, invalidateMap = false)
         marker.position = geo
 
+        val nowMs = System.currentTimeMillis()
+        checkAndRecordPolylineSwap(nowMs)
         val speedMps = when {
             location.hasSpeed() && location.speed > 0f -> location.speed
             screen.speedMph > 0.0 -> (screen.speedMph / 2.23693629).toFloat()
@@ -912,17 +993,19 @@ internal class RadarNavSurfaceController(
         }
         val prevGeo = screen.lastFixGeoPoint
         val derivedBearing: Float? = when {
-            location.hasBearing() -> location.bearing
+            location.hasBearing() && location.bearing.isFinite() -> HeadingSmoother.normalizeDegrees(location.bearing)
             prevGeo != null -> {
                 val movedMeters = AheadFilter.haversineMeters(
                     LatLngPoint(prevGeo.latitude, prevGeo.longitude),
                     rawPoint
                 )
-                if (movedMeters >= 2.0 || stepIndexTransitioned) {
-                    AheadFilter.bearingDegrees(
-                        LatLngPoint(prevGeo.latitude, prevGeo.longitude),
-                        rawPoint
-                    ).toFloat()
+                if (movedMeters >= 2.0 || (isSimActive && stepIndexTransitioned)) {
+                    HeadingSmoother.normalizeDegrees(
+                        AheadFilter.bearingDegrees(
+                            LatLngPoint(prevGeo.latitude, prevGeo.longitude),
+                            rawPoint
+                        ).toFloat()
+                    )
                 } else {
                     null
                 }
@@ -931,17 +1014,37 @@ internal class RadarNavSurfaceController(
         }
         screen.lastFixGeoPoint = GeoPoint(rawPoint.lat, rawPoint.lng)
 
-        if (derivedBearing != null) {
-            if (isSimActive || stepIndexTransitioned) {
+        val preferredTravelBearing = if (isSimActive) {
+            derivedBearing
+        } else {
+            resolveHealthyCarLocBearingDeg(nowMs) ?: derivedBearing
+        }
+        val headingLocked = !isSimActive && isHeadingLockedForStopOrReroute(effectiveMph, nowMs)
+
+        if (isSimActive) {
+            if (preferredTravelBearing != null) {
+                lastValidTravelHeadingDeg = preferredTravelBearing
                 screen.headingSession.reset()
-                screen.headingSession.update(targetDeg = derivedBearing, speedMps = maxOf(speedMps, 15f))
-            } else {
-                screen.headingSession.update(targetDeg = derivedBearing, speedMps = speedMps)
+                screen.headingSession.update(targetDeg = preferredTravelBearing, speedMps = maxOf(speedMps, 15f))
             }
-        } else if (speedMps < HeadingSmoother.STOP_LOCK_MPS) {
-            screen.headingSession.currentHeadingDeg?.let { lockedHeading ->
-                screen.headingSession.update(targetDeg = lockedHeading, speedMps = speedMps)
+        } else if (!headingLocked) {
+            if (preferredTravelBearing != null && effectiveMph >= HEADING_LOCK_MIN_SPEED_MPH) {
+                val smoothed = screen.headingSession.update(targetDeg = preferredTravelBearing, speedMps = speedMps)
+                lastValidTravelHeadingDeg = smoothed
             }
+        } else {
+            // Stationary (< 3.0 mph) or mid-reroute / post-polyline-swap (< 5.0 mph within 2.5s):
+            // keep vehicle avatar and heading-up camera locked to lastValidTravelHeadingDeg.
+            val lockedHeading = lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
+            if (lockedHeading != null) {
+                screen.headingSession.update(targetDeg = lockedHeading, speedMps = 0f)
+            }
+        }
+
+        val effectiveHeadingDeg = if (headingLocked) {
+            lastValidTravelHeadingDeg ?: screen.smoothedHeadingDeg
+        } else {
+            screen.smoothedHeadingDeg ?: lastValidTravelHeadingDeg
         }
 
         val headingUp = RadarAppState.settings.value.mapHeadingUp &&
@@ -950,10 +1053,10 @@ internal class RadarNavSurfaceController(
         if (headingUp) {
             marker.rotation = 0f
             if (!screen.isMapPanned && !screen.isInPanMode) {
-                screen.smoothedHeadingDeg?.let { heading ->
+                effectiveHeadingDeg?.let { heading ->
                     val prevOrient = screen.lastAppliedMapOrientationDeg
                     if (prevOrient == null ||
-                        stepIndexTransitioned ||
+                        (isSimActive && stepIndexTransitioned) ||
                         kotlin.math.abs(HeadingSmoother.shortestArcDelta(prevOrient, heading)) >= 0.75f
                     ) {
                         screen.lastAppliedMapOrientationDeg = heading
@@ -966,9 +1069,7 @@ internal class RadarNavSurfaceController(
                 screen.lastAppliedMapOrientationDeg = 0f
                 map.setMapOrientation(0f)
             }
-            val displayBearing = screen.smoothedHeadingDeg
-                ?: if (speedMps >= HeadingSmoother.STOP_LOCK_MPS) (derivedBearing ?: 0f) else 0f
-            marker.rotation = -displayBearing
+            marker.rotation = -(effectiveHeadingDeg ?: 0f)
         }
 
         val isDeadReckonedFix = !isSimActive && (screen.deadReckoningState.isActive ||
@@ -1079,9 +1180,8 @@ internal class RadarNavSurfaceController(
         screen.hudBinder.updateTurnManeuverOverlay()
         screen.hudBinder.updateDrivingSessionOverlay()
         val locPt = smoothPoint
-        val activeHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
-            ?: derivedBearing?.toDouble()
-            ?: location.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val activeHeadingDeg = effectiveHeadingDeg?.toDouble()
+            ?: resolveGuardedAvatarHeadingDeg(location = location, fallbackBearingDeg = derivedBearing, nowMs = nowMs)?.toDouble()
         screen.vectorLabelOverlay?.updateVehicleAvatarExclusion(
             location = locPt,
             radiusDp = ProximityRingStyle.AVATAR_EXCLUSION_RADIUS_DP
@@ -1661,6 +1761,10 @@ internal class RadarNavSurfaceController(
         screen.lastCameraCenterPoint = null
         screen.lastAppliedMapOrientationDeg = null
         screen.headingSession.reset()
+        lastValidTravelHeadingDeg = null
+        lastRouteCorridorSignature = 0L
+        lastPolylineSwapAtMs = 0L
+        lastObservedRouteAltIndex = -1
         circleDrawableCache.clear()
         MachEVehicleDrawable.clearCache()
         WzSabreMarkerDrawables.clearCache()
@@ -1843,11 +1947,11 @@ internal class RadarNavSurfaceController(
             return
         }
         clearRouteOverviewMapOverlays()
+        checkAndRecordPolylineSwap()
         val carLoc = RadarAppState.currentLocation.value
         val carPt = screen.interpolatedAvatarPoint
             ?: carLoc?.let { LatLngPoint(it.latitude, it.longitude) }
-        val carHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
-            ?: carLoc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val carHeadingDeg = resolveGuardedAvatarHeadingDeg(location = carLoc)?.toDouble()
         val isActiveRoute = screen.routePoints.size >= 2
         val routeJustStarted = isActiveRoute && !lastRouteCorridorWasActive
         lastRouteCorridorWasActive = isActiveRoute
@@ -2237,8 +2341,7 @@ internal class RadarNavSurfaceController(
     private fun resolveHeadingFilteredMapLockoutZones(): List<AutoMuteZoneEntity> {
         val uiPolicy = DriverModeSilo.uiPolicyFor(screen.driverMode)
         val loc = RadarAppState.currentLocation.value
-        val activeHeadingDeg = screen.smoothedHeadingDeg?.toDouble()
-            ?: loc?.takeIf { it.hasBearing() }?.bearing?.toDouble()
+        val activeHeadingDeg = resolveGuardedAvatarHeadingDeg(location = loc)?.toDouble()
         val activeCueId = screen.activeStandaloneLockoutCue?.zoneId
         if (!uiPolicy.showAmbientMapLockoutRings) {
             return if (activeCueId != null) {

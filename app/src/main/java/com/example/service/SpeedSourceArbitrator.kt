@@ -7,11 +7,12 @@ import com.example.state.TelemetrySpeedSource
 /**
  * Enforces strict telemetry source priority:
  * 1. Current Speed:
- *    - Primary Uniden R8 speed first (when connected & fresh within [R8_SPEED_TTL_MS]),
+ *    - Android Auto CarHardware wheel-fused speed first (when fresh within [CAR_HARDWARE_SPEED_TTL_MS],
+ *      whether sourced from dedicated `CAR_SPEED` or wheel-fused `CarHardwareLocation.speed`),
+ *      including low-speed garage speeds (`0.5–15 mph`) when GNSS and R8w GPS lose lock,
+ *    - Primary Uniden R8 speed next (when connected & fresh within [R8_SPEED_TTL_MS]),
  *    - Live GNSS / TomTom speed next (when fresh within [GPS_SPEED_STALE_TTL_MS] and not in a
- *      GPS dead zone: accuracy <= [DEAD_ZONE_ACCURACY_METERS] and gpsSignalLost == false),
- *    - Android Auto CarHardware wheel speed fallback (when fresh within [CAR_HARDWARE_SPEED_TTL_MS])
- *      whenever R8 and live GNSS speed are unavailable, stale, or inside a garage/tunnel dead zone.
+ *      GPS dead zone: accuracy <= [DEAD_ZONE_ACCURACY_METERS] and gpsSignalLost == false).
  * 2. Speed Limit: Primary Uniden R8 speed limit first (when connected & fresh within [R8_LIMIT_TTL_MS]),
  *    with automatic fallback to TomTom Reverse Geocode API when unavailable or stale.
  */
@@ -157,7 +158,7 @@ class SpeedSourceArbitrator {
         val freshCarHardwareSpeed = if (
             carHardwareSpeedMph != null &&
             carHardwareSpeedAtMs > 0L &&
-            carHwAgeMs in 0L..CAR_HARDWARE_SPEED_TTL_MS
+            carHwAgeMs <= CAR_HARDWARE_SPEED_TTL_MS
         ) {
             carHardwareSpeedMph
         } else {
@@ -167,6 +168,10 @@ class SpeedSourceArbitrator {
         val resolvedSpeed: Double
         val speedSource: TelemetrySpeedSource
         when {
+            freshCarHardwareSpeed != null -> {
+                resolvedSpeed = freshCarHardwareSpeed
+                speedSource = TelemetrySpeedSource.CAR_HARDWARE
+            }
             freshR8Speed != null -> {
                 resolvedSpeed = freshR8Speed
                 speedSource = TelemetrySpeedSource.UNIDEN_R8
@@ -174,10 +179,6 @@ class SpeedSourceArbitrator {
             liveGpsSpeed != null -> {
                 resolvedSpeed = liveGpsSpeed
                 speedSource = TelemetrySpeedSource.TOMTOM_GPS
-            }
-            freshCarHardwareSpeed != null -> {
-                resolvedSpeed = freshCarHardwareSpeed
-                speedSource = TelemetrySpeedSource.CAR_HARDWARE
             }
             !inGpsDeadZone && gpsSpeedMph != null -> {
                 resolvedSpeed = gpsSpeedMph!!

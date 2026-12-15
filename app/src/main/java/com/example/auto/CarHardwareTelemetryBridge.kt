@@ -1,9 +1,11 @@
 package com.example.auto
 
 import android.Manifest
+import android.location.Location
 import androidx.car.app.CarContext
 import androidx.car.app.OnRequestPermissionsListener
 import androidx.car.app.hardware.CarHardwareManager
+import androidx.car.app.hardware.common.CarValue
 import androidx.car.app.hardware.common.OnCarDataAvailableListener
 import androidx.car.app.hardware.info.Accelerometer
 import androidx.car.app.hardware.info.CarHardwareLocation
@@ -63,6 +65,11 @@ class CarHardwareTelemetryBridge(
     private var carSensorsFallbackLogged: Boolean = false
     private val skippedChannels = mutableSetOf<CarHardwareChannel>()
 
+    @Volatile
+    private var lastDedicatedCarSpeedAtMs: Long = 0L
+    @Volatile
+    private var lastForwardedCarLocAtMs: Long = 0L
+
     /**
      * True when all `CarSensors` channels are unavailable/skipped and telemetry has fallen back
      * cleanly to `CarInfo` + phone GNSS/IMU sensors.
@@ -87,12 +94,39 @@ class CarHardwareTelemetryBridge(
     private val energyProfileListener = OnCarDataAvailableListener<EnergyProfile> { profile ->
         runIsolatedCallback(CarHardwareChannel.ENERGY_PROFILE, "onEnergyProfileAvailable") {
             CarHardwareSnoopLogger.logEnergyProfile(profile)
+            val fuelTypes = profile.fuelTypes
+            if (fuelTypes.status == CarValue.STATUS_SUCCESS) {
+                val list = fuelTypes.value
+                if (list != null) {
+                    RadarAppState.updateCarHardwareEnergyProfile(
+                        isElectric = list.contains(EnergyProfile.FUEL_TYPE_ELECTRIC)
+                    )
+                }
+            }
         }
     }
 
     private val energyLevelListener = OnCarDataAvailableListener<EnergyLevel> { level ->
         runIsolatedCallback(CarHardwareChannel.ENERGY_LEVEL, "onEnergyLevelAvailable") {
-            CarHardwareSnoopLogger.logEnergyLevel(level)
+            val nowMs = System.currentTimeMillis()
+            CarHardwareSnoopLogger.logEnergyLevel(level, nowMs = nowMs)
+            val batteryPct = level.batteryPercent
+                .takeIf { it.status == CarValue.STATUS_SUCCESS }
+                ?.value
+            val rangeRemainingMeters = level.rangeRemainingMeters
+                .takeIf { it.status == CarValue.STATUS_SUCCESS }
+                ?.value
+            val isLow = level.energyIsLow
+                .takeIf { it.status == CarValue.STATUS_SUCCESS }
+                ?.value
+            if (batteryPct != null || rangeRemainingMeters != null) {
+                RadarAppState.updateCarHardwareEnergyLevel(
+                    batteryPercent = batteryPct,
+                    rangeRemainingMeters = rangeRemainingMeters,
+                    isLow = isLow,
+                    updatedAtMs = nowMs
+                )
+            }
         }
     }
 
@@ -111,6 +145,7 @@ class CarHardwareTelemetryBridge(
             val vehicleSpeedMps = speed.displaySpeedMetersPerSecond.value?.toDouble()
                 ?: speed.rawSpeedMetersPerSecond.value?.toDouble()
             if (vehicleSpeedMps != null && vehicleSpeedMps.isFinite() && vehicleSpeedMps >= 0.0) {
+                lastDedicatedCarSpeedAtMs = nowMs
                 RadarAppState.updateCarHardwareSpeedMps(vehicleSpeedMps, updatedAtMs = nowMs)
             }
         }
@@ -130,7 +165,53 @@ class CarHardwareTelemetryBridge(
 
     private val carLocationListener = OnCarDataAvailableListener<CarHardwareLocation> { carLocation ->
         runIsolatedCallback(CarHardwareChannel.CAR_HARDWARE_LOCATION, "onCarHardwareLocationAvailable") {
-            CarHardwareSnoopLogger.logCarHardwareLocation(carLocation)
+            val nowMs = System.currentTimeMillis()
+            CarHardwareSnoopLogger.logCarHardwareLocation(carLocation, nowMs = nowMs)
+
+            if (RadarAppState.isSimulationLoopActive.value ||
+                SelfModeDriveReplayEngine.isRunning.value ||
+                SelfModeDriveReplayEngine.isSyntheticReplayActive()
+            ) {
+                return@runIsolatedCallback
+            }
+
+            val locCarValue = carLocation.location
+            if (locCarValue.status != CarValue.STATUS_SUCCESS) return@runIsolatedCallback
+            val carLoc = locCarValue.value ?: return@runIsolatedCallback
+            if (!carLoc.latitude.isFinite() || !carLoc.longitude.isFinite()) return@runIsolatedCallback
+            if (carLoc.latitude == 0.0 && carLoc.longitude == 0.0) return@runIsolatedCallback
+
+            // When dedicated CAR_SPEED is denied or stale (> 3s), forward wheel-fused CarHardwareLocation.speed
+            // into RadarAppState so TelemetrySpeedSource.CAR_HARDWARE stays live inside concrete garages.
+            val dedicatedSpeedAgeMs = nowMs - lastDedicatedCarSpeedAtMs
+            val dedicatedSpeedFresh = lastDedicatedCarSpeedAtMs > 0L &&
+                dedicatedSpeedAgeMs in 0L..DEDICATED_CAR_SPEED_STALE_MS
+            val accuracyValid = !carLoc.hasAccuracy() ||
+                (carLoc.accuracy.isFinite() && carLoc.accuracy <= MAX_CAR_LOC_ACCURACY_METERS)
+            if (!dedicatedSpeedFresh &&
+                carLoc.hasSpeed() &&
+                carLoc.speed.isFinite() &&
+                carLoc.speed >= 0f &&
+                accuracyValid
+            ) {
+                RadarAppState.updateCarHardwareSpeedMps(
+                    speedMps = carLoc.speed.toDouble(),
+                    updatedAtMs = nowMs
+                )
+            }
+
+            // Throttle CAR_LOC forwarding to ~4-5 Hz (220 ms) while preserving full 10 Hz snoop logging above.
+            val elapsedSinceForwardMs = nowMs - lastForwardedCarLocAtMs
+            if (lastForwardedCarLocAtMs == 0L ||
+                elapsedSinceForwardMs < 0L ||
+                elapsedSinceForwardMs >= CAR_LOCATION_FORWARD_MIN_INTERVAL_MS
+            ) {
+                lastForwardedCarLocAtMs = nowMs
+                val cloned = Location(carLoc).apply {
+                    provider = CAR_HARDWARE_LOCATION_PROVIDER
+                }
+                RadarAppState.updateCarHardwareLocation(cloned, updatedAtMs = nowMs)
+            }
         }
     }
 
@@ -262,8 +343,13 @@ class CarHardwareTelemetryBridge(
         lowApiLogged = false
         carSensorsFallbackLogged = false
         skippedChannels.clear()
+        lastDedicatedCarSpeedAtMs = 0L
+        lastForwardedCarLocAtMs = 0L
 
         RadarAppState.updateCarHardwareSpeedMps(null)
+        RadarAppState.updateCarHardwareLocation(null)
+        RadarAppState.updateCarHardwareEnergyLevel(null, null, null)
+        RadarAppState.updateCarHardwareEnergyProfile(null)
         RadarAppState.updateCarHardwareModelInfo(make = null, model = null, year = null)
 
         if (sessionStarted) {
@@ -648,6 +734,10 @@ class CarHardwareTelemetryBridge(
 
     companion object {
         private const val MIN_CAR_HARDWARE_API_LEVEL: Int = 3
+        const val CAR_HARDWARE_LOCATION_PROVIDER: String = "car_hardware"
+        private const val DEDICATED_CAR_SPEED_STALE_MS: Long = 3_000L
+        private const val CAR_LOCATION_FORWARD_MIN_INTERVAL_MS: Long = 220L
+        private const val MAX_CAR_LOC_ACCURACY_METERS: Float = 25f
 
         private val CAR_SENSOR_CHANNELS: List<CarHardwareChannel> = listOf(
             CarHardwareChannel.CAR_HARDWARE_LOCATION,

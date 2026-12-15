@@ -30,6 +30,14 @@ import java.util.concurrent.atomic.AtomicLong
 const val TURN_PREVIEW_ALWAYS: Float = RadarHudSettings.TURN_PREVIEW_ALWAYS
 
 /**
+ * Timestamped Android Auto CarHardware location snapshot paired with [RadarAppState.carHardwareLocation].
+ */
+data class CarHardwareLocationSample(
+    val location: Location,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+/**
  * Shared singleton repository bridging the ForegroundService, Uniden BLE client,
  * SABRE ingestion/AheadFilter, Android Auto CarAppService screens, and Phone Compose UI.
  */
@@ -505,9 +513,17 @@ object RadarAppState {
     private val _activeHotspotAlert = MutableStateFlow<UpcomingHotspotAlert?>(null)
     val activeHotspotAlert: StateFlow<UpcomingHotspotAlert?> = _activeHotspotAlert.asStateFlow()
 
+    private const val SABRE_DISMISS_GRID_CELL_DEGREES = 0.00045 // ~50 m lat/lng grid cell
+
     private val _dismissedSabreIds = MutableStateFlow<Set<String>>(emptySet())
     val dismissedSabreIds: StateFlow<Set<String>> = _dismissedSabreIds.asStateFlow()
     val dismissedSabreAlertIds: StateFlow<Set<String>> = dismissedSabreIds
+
+    private val _dismissedSabreSignatures = MutableStateFlow<Set<String>>(emptySet())
+    val dismissedSabreSignatures: StateFlow<Set<String>> = _dismissedSabreSignatures.asStateFlow()
+
+    private val dismissedSabreLock = Any()
+    private val dismissedSignatureByAlertId = HashMap<String, String>()
 
     private val _learnedRoadControls = MutableStateFlow<List<LearnedRoadControl>>(emptyList())
     val learnedRoadControls: StateFlow<List<LearnedRoadControl>> = _learnedRoadControls.asStateFlow()
@@ -622,6 +638,30 @@ object RadarAppState {
 
     private val _carHardwareSpeedSample = MutableStateFlow<CarHardwareSpeedSample?>(null)
     val carHardwareSpeedSample: StateFlow<CarHardwareSpeedSample?> = _carHardwareSpeedSample.asStateFlow()
+
+    private val _carHardwareLocation = MutableStateFlow<Location?>(null)
+    val carHardwareLocation: StateFlow<Location?> = _carHardwareLocation.asStateFlow()
+
+    private val _carHardwareLocationSample = MutableStateFlow<CarHardwareLocationSample?>(null)
+    val carHardwareLocationSample: StateFlow<CarHardwareLocationSample?> = _carHardwareLocationSample.asStateFlow()
+
+    private val _carHardwareIsElectric = MutableStateFlow<Boolean?>(null)
+    val carHardwareIsElectric: StateFlow<Boolean?> = _carHardwareIsElectric.asStateFlow()
+
+    private val _evTelemetryState = MutableStateFlow(EvTelemetryState())
+    val evTelemetryState: StateFlow<EvTelemetryState> = _evTelemetryState.asStateFlow()
+
+    private val carHardwareLocationLock = Any()
+    private val evTelemetryLock = Any()
+    private var rawCarBatteryPercent: Float? = null
+    private var rawCarRangeRemainingMeters: Float? = null
+    private var rawCarEnergyIsLow: Boolean? = null
+    private var rawCarEnergyUpdatedAtMs: Long = 0L
+    private var evTripStartBatteryPercent: Float? = null
+    private var evTripStartDistanceMiles: Double = 0.0
+    private var evLastBatteryPercent: Float? = null
+    private var evLastTripStartedAtMs: Long = 0L
+    private var evSmoothedArrivalPercent: Double? = null
 
     private val _clusterHandedOffToExternalNav = MutableStateFlow(false)
     val clusterHandedOffToExternalNav: StateFlow<Boolean> = _clusterHandedOffToExternalNav.asStateFlow()
@@ -1394,6 +1434,143 @@ object RadarAppState {
         }
     }
 
+    fun updateCarHardwareEnergyProfile(isElectric: Boolean?) {
+        synchronized(evTelemetryLock) {
+            if (_carHardwareIsElectric.value != isElectric) {
+                _carHardwareIsElectric.value = isElectric
+            }
+            recomputeEvTelemetryLocked()
+        }
+    }
+
+    fun updateCarHardwareEnergyLevel(
+        batteryPercent: Float?,
+        rangeRemainingMeters: Float?,
+        isLow: Boolean?,
+        updatedAtMs: Long = System.currentTimeMillis()
+    ) {
+        synchronized(evTelemetryLock) {
+            val cleanBatt = batteryPercent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
+            val cleanRangeMeters = rangeRemainingMeters?.takeIf { it.isFinite() && it >= 0f }
+            rawCarBatteryPercent = cleanBatt
+            rawCarRangeRemainingMeters = cleanRangeMeters
+            rawCarEnergyIsLow = isLow
+            rawCarEnergyUpdatedAtMs = updatedAtMs
+
+            if (cleanBatt != null) {
+                val trip = _activeTrip.value
+                val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
+                val tripRestarted = tripMiles < evTripStartDistanceMiles ||
+                    (trip.startedAtMs > 0L && evLastTripStartedAtMs > 0L && trip.startedAtMs != evLastTripStartedAtMs)
+                val stepRisePct = evLastBatteryPercent?.let { cleanBatt - it } ?: 0f
+                val totalRisePct = evTripStartBatteryPercent?.let { cleanBatt - it } ?: 0f
+                val chargingResetDetected = stepRisePct >= EvRangeEstimator.CHARGING_RESET_RISE_PCT ||
+                    totalRisePct >= EvRangeEstimator.CHARGING_RESET_RISE_PCT
+
+                if (evTripStartBatteryPercent == null || tripRestarted || chargingResetDetected) {
+                    evTripStartBatteryPercent = cleanBatt
+                    evTripStartDistanceMiles = tripMiles
+                    if (chargingResetDetected || tripRestarted) {
+                        evSmoothedArrivalPercent = null
+                    }
+                }
+                evLastBatteryPercent = cleanBatt
+                if (trip.startedAtMs > 0L) {
+                    evLastTripStartedAtMs = trip.startedAtMs
+                }
+            }
+            recomputeEvTelemetryLocked(overrideUpdatedAtMs = updatedAtMs)
+        }
+    }
+
+    fun resetEvTripBaseline(
+        clearEnergyReadings: Boolean = false,
+        reanchorFromCurrentBattery: Boolean = false
+    ) {
+        synchronized(evTelemetryLock) {
+            if (clearEnergyReadings) {
+                rawCarBatteryPercent = null
+                rawCarRangeRemainingMeters = null
+                rawCarEnergyIsLow = null
+                rawCarEnergyUpdatedAtMs = 0L
+            }
+            evSmoothedArrivalPercent = null
+            if (!clearEnergyReadings && reanchorFromCurrentBattery && rawCarBatteryPercent != null) {
+                val trip = _activeTrip.value
+                evTripStartBatteryPercent = rawCarBatteryPercent
+                evTripStartDistanceMiles = trip.distanceMiles.coerceAtLeast(0.0)
+                evLastBatteryPercent = rawCarBatteryPercent
+                evLastTripStartedAtMs = trip.startedAtMs
+            } else {
+                evTripStartBatteryPercent = null
+                evTripStartDistanceMiles = 0.0
+                evLastBatteryPercent = null
+                evLastTripStartedAtMs = 0L
+            }
+            recomputeEvTelemetryLocked()
+        }
+    }
+
+    private fun recomputeEvTelemetry() {
+        synchronized(evTelemetryLock) {
+            recomputeEvTelemetryLocked()
+        }
+    }
+
+    private fun resolveActiveRemainingRouteMiles(): Double? {
+        val nav = _activeNavigationState.value
+        if (nav.isActive) {
+            return nav.destinationRemainingMeters.coerceAtLeast(0).toDouble() /
+                EvRangeEstimator.METERS_PER_MILE
+        }
+        val preview = _navStepPreview.value
+        if (preview != null && _activeDestination.value != null) {
+            return preview.remainingMeters.coerceAtLeast(0).toDouble() /
+                EvRangeEstimator.METERS_PER_MILE
+        }
+        return null
+    }
+
+    private fun recomputeEvTelemetryLocked(overrideUpdatedAtMs: Long? = null) {
+        val profile = _activeVehicleProfile.value
+        val remainingRouteMiles = resolveActiveRemainingRouteMiles()
+        if (remainingRouteMiles == null) {
+            evSmoothedArrivalPercent = null
+        }
+        val tripMiles = _activeTrip.value.distanceMiles.coerceAtLeast(0.0)
+        val drivenSinceBaselineMiles = if (evTripStartBatteryPercent != null) {
+            (tripMiles - evTripStartDistanceMiles).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+        val prevState = _evTelemetryState.value
+        val timestampMs = overrideUpdatedAtMs
+            ?: rawCarEnergyUpdatedAtMs.takeIf { it > 0L }
+            ?: prevState.updatedAtMs
+        val computed = EvRangeEstimator.computeWithSmoothing(
+            batteryPercent = rawCarBatteryPercent,
+            rangeRemainingMeters = rawCarRangeRemainingMeters,
+            isLowEnergy = rawCarEnergyIsLow,
+            evConfig = profile.toEvConfig(),
+            avatarModel = profile.avatarModel,
+            carHardwareIsElectric = _carHardwareIsElectric.value,
+            remainingRouteMiles = remainingRouteMiles,
+            tripDrivenMiles = drivenSinceBaselineMiles,
+            tripStartBatteryPercent = evTripStartBatteryPercent,
+            previousEstimatedArrivalPercent = if (remainingRouteMiles != null) {
+                prevState.estimatedArrivalPercent
+            } else {
+                null
+            },
+            previousSmoothedArrivalPercent = evSmoothedArrivalPercent,
+            updatedAtMs = timestampMs
+        )
+        evSmoothedArrivalPercent = computed.smoothedArrivalPercent
+        if (_evTelemetryState.value != computed.state) {
+            _evTelemetryState.value = computed.state
+        }
+    }
+
     fun updateAmbientWeather(snapshot: AmbientWeatherSnapshot?) {
         _ambientWeather.value = snapshot
         _ambientWeatherLiveData.setOrPost(snapshot)
@@ -1401,8 +1578,11 @@ object RadarAppState {
 
     fun applyActiveVehicleProfile(profile: VehicleProfile) {
         val appearance = profile.toAvatarAppearance()
-        val normalized = profile.withAvatarAppearance(appearance)
+        val normalized = profile
+            .withAvatarAppearance(appearance)
+            .withEvConfig(profile.toEvConfig())
         _activeVehicleProfile.value = normalized
+        recomputeEvTelemetry()
         val cur = _settings.value
         val projected = cur.copy(
             vehicleAvatarModel = appearance.model,
@@ -2167,7 +2347,15 @@ object RadarAppState {
     fun submitCrowdVote(alertId: String, vote: CrowdVoteType) {
         when (vote) {
             CrowdVoteType.NOT_THERE -> {
-                _dismissedSabreIds.update { it + alertId }
+                val knownAlert = findKnownSabreAlertById(alertId)
+                synchronized(dismissedSabreLock) {
+                    _dismissedSabreIds.update { it + alertId }
+                    val sig = knownAlert?.let { sabreAlertSpatialSignature(it) }
+                    if (sig != null) {
+                        dismissedSignatureByAlertId[alertId] = sig
+                        _dismissedSabreSignatures.update { it + sig }
+                    }
+                }
                 _filteredSabreAlerts.update { list -> list.filterNot { it.id == alertId } }
                 _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
             }
@@ -2676,9 +2864,37 @@ object RadarAppState {
         }
         val adjustedRaw = applyAdjustments(raw)
         val adjustedFiltered = applyAdjustments(filtered)
-        val activeIds = adjustedRaw.mapTo(HashSet(adjustedRaw.size)) { it.id }
-        _dismissedSabreIds.update { dismissed ->
-            if (dismissed.isEmpty()) dismissed else dismissed.filterTo(LinkedHashSet()) { it in activeIds }
+        // Trip-scoped dismissal persistence: never prune _dismissedSabreIds on a single poll miss.
+        // If WzSabre re-emits a dismissed hazard with a refreshed ID in the same ~50 m grid cell,
+        // fold the refreshed ID into _dismissedSabreIds so banners, TTS, and grayed-out map pins
+        // stay consistent until passed (> 150 ft) or explicit trip/session reset.
+        synchronized(dismissedSabreLock) {
+            val dismissedSigs = _dismissedSabreSignatures.value
+            if (dismissedSigs.isNotEmpty()) {
+                val currentDismissedIds = _dismissedSabreIds.value
+                val newlyMatchedIds = LinkedHashSet<String>()
+                for (alert in adjustedRaw) {
+                    val sig = sabreAlertSpatialSignature(alert) ?: continue
+                    if (sig in dismissedSigs) {
+                        dismissedSignatureByAlertId[alert.id] = sig
+                        if (alert.id !in currentDismissedIds) {
+                            newlyMatchedIds.add(alert.id)
+                        }
+                    }
+                }
+                for (alert in adjustedFiltered) {
+                    val sig = sabreAlertSpatialSignature(alert) ?: continue
+                    if (sig in dismissedSigs) {
+                        dismissedSignatureByAlertId[alert.id] = sig
+                        if (alert.id !in currentDismissedIds) {
+                            newlyMatchedIds.add(alert.id)
+                        }
+                    }
+                }
+                if (newlyMatchedIds.isNotEmpty()) {
+                    _dismissedSabreIds.update { it + newlyMatchedIds }
+                }
+            }
         }
         _rawSabreAlerts.value = adjustedRaw
         _filteredSabreAlerts.value = adjustedFiltered
@@ -2781,6 +2997,7 @@ object RadarAppState {
         }
         _activeNavigationState.value = normalizedState
         _activeNavigationStateLiveData.setOrPost(normalizedState)
+        recomputeEvTelemetry()
     }
 
     fun clearActiveNavigationState() {
@@ -2788,6 +3005,7 @@ object RadarAppState {
             _activeNavigationState.value = ActiveNavigationState.INACTIVE
             _activeNavigationStateLiveData.setOrPost(ActiveNavigationState.INACTIVE)
         }
+        recomputeEvTelemetry()
     }
 
     private fun syncActiveNavigationSnapshot() {
@@ -2875,6 +3093,9 @@ object RadarAppState {
     }
 
     fun postThreatBanner(banner: ThreatBanner) {
+        if (banner.isSabreAlert && isSabreAlertDismissed(alertId = banner.id, type = banner.sabreAlertType)) {
+            return
+        }
         _activeThreatEvent.setOrPost(banner)
     }
 
@@ -3199,9 +3420,90 @@ object RadarAppState {
         }
     }
 
+    fun updateCarHardwareLocation(
+        location: Location?,
+        updatedAtMs: Long = System.currentTimeMillis()
+    ) {
+        if (_isSimulationLoopActive.value ||
+            com.example.service.SelfModeDriveReplayEngine.isRunning.value ||
+            com.example.service.SelfModeDriveReplayEngine.isSyntheticReplayActive()
+        ) {
+            return
+        }
+        val clean = location
+            ?.takeIf { it.latitude.isFinite() && it.longitude.isFinite() }
+            ?.let { Location(it) }
+        synchronized(carHardwareLocationLock) {
+            _carHardwareLocation.value = clean
+            _carHardwareLocationSample.value = clean?.let {
+                CarHardwareLocationSample(location = it, updatedAtMs = updatedAtMs)
+            }
+        }
+    }
+
+    /**
+     * Computes a stable ~50 m spatial grid signature (`type + rounded lat/lng cell`) so a dismissed
+     * WzSabre alert stays suppressed even if it momentarily drops out of a poll or returns with a
+     * refreshed ID.
+     */
+    fun sabreAlertSpatialSignature(
+        type: SabreAlertType?,
+        lat: Double?,
+        lng: Double?
+    ): String? {
+        if (type == null || lat == null || lng == null) return null
+        if (!lat.isFinite() || !lng.isFinite()) return null
+        if (lat == 0.0 && lng == 0.0) return null
+        val cellLat = kotlin.math.round(lat / SABRE_DISMISS_GRID_CELL_DEGREES).toLong()
+        val cellLng = kotlin.math.round(lng / SABRE_DISMISS_GRID_CELL_DEGREES).toLong()
+        return "${type.name}:$cellLat:$cellLng"
+    }
+
+    fun sabreAlertSpatialSignature(alert: RoadAlert): String? =
+        sabreAlertSpatialSignature(alert.type, alert.lat, alert.lng)
+
+    private fun findKnownSabreAlertById(alertId: String): RoadAlert? {
+        if (alertId.isBlank()) return null
+        return _filteredSabreAlerts.value.firstOrNull { it.id == alertId }
+            ?: _rawSabreAlerts.value.firstOrNull { it.id == alertId }
+            ?: _driverReportedAlerts.value.firstOrNull { it.id == alertId }
+    }
+
+    fun isSabreAlertDismissed(alert: RoadAlert): Boolean {
+        if (alert.id in _dismissedSabreIds.value) return true
+        val sig = sabreAlertSpatialSignature(alert) ?: return false
+        return sig in _dismissedSabreSignatures.value
+    }
+
+    fun isSabreAlertDismissed(
+        alertId: String,
+        type: SabreAlertType? = null,
+        lat: Double? = null,
+        lng: Double? = null
+    ): Boolean {
+        if (alertId.isNotBlank() && alertId in _dismissedSabreIds.value) return true
+        val directSig = sabreAlertSpatialSignature(type, lat, lng)
+        if (directSig != null && directSig in _dismissedSabreSignatures.value) return true
+        val matchedAlert = findKnownSabreAlertById(alertId)
+        if (matchedAlert != null) {
+            val matchedSig = sabreAlertSpatialSignature(matchedAlert)
+            if (matchedSig != null && matchedSig in _dismissedSabreSignatures.value) return true
+        }
+        return false
+    }
+
+    private fun clearDismissedSabreTracking() {
+        synchronized(dismissedSabreLock) {
+            dismissedSignatureByAlertId.clear()
+            _dismissedSabreIds.value = emptySet()
+            _dismissedSabreSignatures.value = emptySet()
+        }
+    }
+
     fun updateActiveSabreBannerQueue(queue: List<ThreatBanner>) {
-        val dismissed = _dismissedSabreIds.value
-        val filtered = queue.filterNot { it.id in dismissed }
+        val filtered = queue.filterNot { banner ->
+            isSabreAlertDismissed(alertId = banner.id, type = banner.sabreAlertType)
+        }
         _activeSabreBannerQueue.value = filtered
         val head = filtered.firstOrNull()
         if (_activePersistentSabreBanner.value != head) {
@@ -3211,37 +3513,155 @@ object RadarAppState {
     }
 
     /**
-     * Mutes and dismisses the tapped WzSabre alert banner/audio while preserving the underlying
-     * hazard in [_rawSabreAlerts] / [_filteredSabreAlerts] so its map icon remains visible until
-     * passed (`> 150 ft`) or expired, and immediately promotes the next queued WzSabre alert.
+     * Trip-scoped single-tap WzSabre dismissal: records both [alert.id] and its ~50 m spatial
+     * signature, silences any active Waze TTS/chime without starting a 30s radar mute countdown,
+     * removes the alert (and any co-located duplicate IDs) from the active Waze banner queue and
+     * threat UI state, and preserves the underlying alert in [_rawSabreAlerts] / [_filteredSabreAlerts]
+     * so `RadarNavSurfaceController` keeps rendering its map marker grayed out until passed (`> 150 ft`)
+     * or expired.
      */
-    fun dismissSabreAlertOnTap(
+    fun dismissSabreAlert(
+        alert: RoadAlert,
+        nowMs: Long = System.currentTimeMillis()
+    ): ThreatBanner? = dismissSabreAlert(
+        alertId = alert.id,
+        type = alert.type,
+        lat = alert.lat,
+        lng = alert.lng,
+        nowMs = nowMs
+    )
+
+    fun dismissSabreAlert(
         alertId: String,
+        type: SabreAlertType? = null,
+        lat: Double? = null,
+        lng: Double? = null,
         nowMs: Long = System.currentTimeMillis()
     ): ThreatBanner? {
-        muteAlertOnTap(alertId = alertId, isRadar = false, nowMs = nowMs)
-        _dismissedSabreIds.update { it + alertId }
+        val matchedAlert = findKnownSabreAlertById(alertId)
+        val resolvedType = type ?: matchedAlert?.type
+        val resolvedLat = lat ?: matchedAlert?.lat
+        val resolvedLng = lng ?: matchedAlert?.lng
+        val signature = sabreAlertSpatialSignature(resolvedType, resolvedLat, resolvedLng)
 
-        val remaining = _activeSabreBannerQueue.value
-            .filterNot { it.id == alertId }
-            .mapIndexed { _, b -> b.copy(queuedAlertsCount = (_activeSabreBannerQueue.value.size - 2).coerceAtLeast(0)) }
+        val idsToDismiss = LinkedHashSet<String>()
+        if (alertId.isNotBlank()) {
+            idsToDismiss.add(alertId)
+        }
+        if (signature != null) {
+            for (candidate in _rawSabreAlerts.value) {
+                if (sabreAlertSpatialSignature(candidate) == signature) {
+                    idsToDismiss.add(candidate.id)
+                }
+            }
+            for (candidate in _filteredSabreAlerts.value) {
+                if (sabreAlertSpatialSignature(candidate) == signature) {
+                    idsToDismiss.add(candidate.id)
+                }
+            }
+        }
+
+        synchronized(dismissedSabreLock) {
+            if (idsToDismiss.isNotEmpty()) {
+                _dismissedSabreIds.update { it + idsToDismiss }
+            }
+            if (signature != null) {
+                _dismissedSabreSignatures.update { it + signature }
+                idsToDismiss.forEach { id -> dismissedSignatureByAlertId[id] = signature }
+            }
+        }
+
+        // Never engage 30s timed mute countdown for Waze dismissal; clear any stale mute entry
+        // and immediately cut off any active Waze TTS/chime.
+        if (idsToDismiss.isNotEmpty()) {
+            _mutedAlertDeadlines.update { it - idsToDismiss }
+        }
+        dispatch(RadarCommand.SilenceAudio)
+        appendLog("DISMISS", "Waze hazard dismissed for trip ($alertId)")
+
+        val rawRemaining = _activeSabreBannerQueue.value.filterNot { banner ->
+            banner.id in idsToDismiss ||
+                isSabreAlertDismissed(alertId = banner.id, type = banner.sabreAlertType)
+        }
+        val queuedCount = (rawRemaining.size - 1).coerceAtLeast(0)
+        val remaining = rawRemaining.map { b -> b.copy(queuedAlertsCount = queuedCount) }
         _activeSabreBannerQueue.value = remaining
         val nextBanner = remaining.firstOrNull()
         _activePersistentSabreBanner.value = nextBanner
         _activePersistentSabreBannerLiveData.setOrPost(nextBanner)
+
+        val currentBannerEvent = _activeThreatEvent.value
+        if (currentBannerEvent != null &&
+            currentBannerEvent.isSabreAlert &&
+            (currentBannerEvent.id in idsToDismiss ||
+                isSabreAlertDismissed(alertId = currentBannerEvent.id, type = currentBannerEvent.sabreAlertType))
+        ) {
+            _activeThreatEvent.setOrPost(nextBanner)
+        }
+
+        val currentThreatUi = _activeThreatUiState.value
+        val remainingRanked = currentThreatUi.rankedThreats.filterNot { threat ->
+            !threat.isRadar &&
+                !threat.isHotspot &&
+                (threat.id in idsToDismiss ||
+                    isSabreAlertDismissed(alertId = threat.id, type = threat.sabreAlertType))
+        }
+        if (remainingRanked.size != currentThreatUi.rankedThreats.size) {
+            val nextThreatUi = currentThreatUi.copy(
+                primaryThreat = remainingRanked.firstOrNull(),
+                rankedThreats = remainingRanked,
+                additionalThreatsCount = (remainingRanked.size - 1).coerceAtLeast(0),
+                updatedAtMs = nowMs
+            )
+            updateActiveThreatUiState(nextThreatUi)
+        }
         return nextBanner
     }
 
     /**
+     * Backwards-compatible entry point delegating single-tap WzSabre dismissal to [dismissSabreAlert].
+     */
+    fun dismissSabreAlertOnTap(
+        alertId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ThreatBanner? = dismissSabreAlert(alertId = alertId, nowMs = nowMs)
+
+    /**
      * Clears alerts that the vehicle has passed (`bearing delta > 100°` & `distance > 150 ft`),
-     * removing their pinned map markers, dismissed tracking IDs, and active HUD banner.
+     * removing their pinned map markers, dismissed tracking IDs/spatial signatures, and active HUD banner.
      */
     fun markSabreAlertsPassed(passedIds: Set<String>) {
         if (passedIds.isEmpty()) return
+        val signaturesForPassed = LinkedHashSet<String>()
+        for (alert in _rawSabreAlerts.value) {
+            if (alert.id in passedIds) {
+                sabreAlertSpatialSignature(alert)?.let { signaturesForPassed.add(it) }
+            }
+        }
+        for (alert in _filteredSabreAlerts.value) {
+            if (alert.id in passedIds) {
+                sabreAlertSpatialSignature(alert)?.let { signaturesForPassed.add(it) }
+            }
+        }
+
         _rawSabreAlerts.update { list -> list.filterNot { it.id in passedIds } }
         _filteredSabreAlerts.update { list -> list.filterNot { it.id in passedIds } }
         _filteredSabreAlertsLiveData.setOrPost(_filteredSabreAlerts.value)
-        _dismissedSabreIds.update { it - passedIds }
+
+        synchronized(dismissedSabreLock) {
+            passedIds.forEach { id ->
+                dismissedSignatureByAlertId.remove(id)?.let { signaturesForPassed.add(it) }
+            }
+            _dismissedSabreIds.update { it - passedIds }
+            if (signaturesForPassed.isNotEmpty()) {
+                val stillReferencedSigs = dismissedSignatureByAlertId.values.toHashSet()
+                val sigsToClear = signaturesForPassed.filterTo(LinkedHashSet()) { it !in stillReferencedSigs }
+                if (sigsToClear.isNotEmpty()) {
+                    _dismissedSabreSignatures.update { it - sigsToClear }
+                }
+            }
+        }
+
         val remaining = _activeSabreBannerQueue.value.filterNot { it.id in passedIds }
         _activeSabreBannerQueue.value = remaining
         val nextBanner = remaining.firstOrNull()
@@ -3327,8 +3747,8 @@ object RadarAppState {
 
         val toastMessage = when {
             item.isSabreAlert -> {
-                dismissSabreAlertOnTap(alertId = item.id, nowMs = nowMs)
-                "Alert muted & dismissed"
+                dismissSabreAlert(alertId = item.id, type = item.sabreAlertType, nowMs = nowMs)
+                "Hazard dismissed"
             }
             item.isHotspot -> {
                 _dismissedHotspotIds.update { it + item.id }
@@ -3339,7 +3759,7 @@ object RadarAppState {
                 "Hotspot dismissed"
             }
             else -> {
-                _dismissedSabreIds.update { it + item.id }
+                dismissSabreAlert(alertId = item.id, type = item.sabreAlertType, nowMs = nowMs)
                 "Hazard dismissed"
             }
         }
@@ -3365,6 +3785,22 @@ object RadarAppState {
 
     fun updateActiveTrip(trip: ActiveTripTelemetry) {
         _activeTrip.value = trip
+        synchronized(evTelemetryLock) {
+            val tripMiles = trip.distanceMiles.coerceAtLeast(0.0)
+            val startedChanged = trip.startedAtMs > 0L &&
+                evLastTripStartedAtMs > 0L &&
+                trip.startedAtMs != evLastTripStartedAtMs
+            if (startedChanged || tripMiles < evTripStartDistanceMiles) {
+                evTripStartBatteryPercent = rawCarBatteryPercent
+                evTripStartDistanceMiles = tripMiles
+                evLastBatteryPercent = rawCarBatteryPercent
+                evLastTripStartedAtMs = trip.startedAtMs
+                evSmoothedArrivalPercent = null
+            } else if (evLastTripStartedAtMs == 0L && trip.startedAtMs > 0L) {
+                evLastTripStartedAtMs = trip.startedAtMs
+            }
+            recomputeEvTelemetryLocked()
+        }
     }
 
     fun setR8Muted(muted: Boolean, dispatchHardwareCommand: Boolean = true) {
@@ -3410,6 +3846,7 @@ object RadarAppState {
     }
 
     fun saveAndResetTrip() {
+        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
         dispatch(RadarCommand.SaveAndResetTrip)
     }
 
@@ -3519,6 +3956,7 @@ object RadarAppState {
                 startedAtMs = System.currentTimeMillis(),
                 destinationName = destination.name
             )
+            resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = true)
         }
         updateFasterRouteOffer(null)
         clearRoutingFallbackNotice()
@@ -3584,6 +4022,7 @@ object RadarAppState {
         _shouldExitApp.value = false
         setClusterHandedOffToExternalNav(false)
         _activeDestination.value = destination
+        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = true)
         notifyTelemetryTripResumed()
         dispatch(RadarCommand.SaveSelectedDestination(destination))
         dispatch(RadarCommand.NavigateToDestination(destination))
@@ -3615,6 +4054,7 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
         dispatch(RadarCommand.StopGuidance)
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         appendLog("NAV", "Ended active route early — radar monitoring active")
@@ -3643,6 +4083,7 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
         _performanceSummary.update { perf ->
             if (perf.tripBests.isNotEmpty() && !perf.isHoldingLastTrip) {
                 perf.copy(isHoldingLastTrip = true)
@@ -3707,6 +4148,7 @@ object RadarAppState {
         clearActiveNavigationState()
         _tripCompleted.value = false
         _tripCompletedLiveData.setOrPost(false)
+        clearDismissedSabreTracking()
         dispatch(RadarCommand.StopGuidance)
     }
 
@@ -3769,7 +4211,9 @@ object RadarAppState {
         _navStepPreviewLiveData.setOrPost(null)
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
+        resetEvTripBaseline(clearEnergyReadings = false, reanchorFromCurrentBattery = false)
         clearRoutingFallbackNotice()
+        clearDismissedSabreTracking()
         appendLog("TRIP", reason)
         notifyTelemetryTripEnded(
             if (arrivedAtDestination) {
@@ -3795,6 +4239,7 @@ object RadarAppState {
         updateActiveRouteStepState(null, 0)
         clearActiveNavigationState()
         clearRoutingFallbackNotice()
+        clearDismissedSabreTracking()
         notifyTelemetryTripEnded(TelemetryTripEndReason.END_TRIP_ACTION)
         dispatch(RadarCommand.StopGuidance)
         dispatch(RadarCommand.FinishCarApp)
@@ -3934,13 +4379,30 @@ object RadarAppState {
         _deadReckoningPreviewPathLiveData.setOrPost(emptyList())
         _carHardwareSpeedMps.value = null
         _carHardwareSpeedSample.value = null
+        synchronized(carHardwareLocationLock) {
+            _carHardwareLocation.value = null
+            _carHardwareLocationSample.value = null
+        }
+        synchronized(evTelemetryLock) {
+            _carHardwareIsElectric.value = null
+            rawCarBatteryPercent = null
+            rawCarRangeRemainingMeters = null
+            rawCarEnergyIsLow = null
+            rawCarEnergyUpdatedAtMs = 0L
+            evTripStartBatteryPercent = null
+            evTripStartDistanceMiles = 0.0
+            evLastBatteryPercent = null
+            evLastTripStartedAtMs = 0L
+            evSmoothedArrivalPercent = null
+            _evTelemetryState.value = EvTelemetryState()
+        }
         _clusterHandedOffToExternalNav.value = false
         _clusterHandedOffToExternalNavLiveData.setOrPost(false)
         _routeTunnelPointRanges.value = emptyList()
         _activeSabreBannerQueue.value = emptyList()
         _activePersistentSabreBanner.value = null
         _activePersistentSabreBannerLiveData.setOrPost(null)
-        _dismissedSabreIds.value = emptySet()
+        clearDismissedSabreTracking()
         _dismissedHotspotIds.value = emptySet()
         _activeThreatUiState.value = ActiveThreatUiState()
         _activeThreatUiStateLiveData.setOrPost(ActiveThreatUiState())

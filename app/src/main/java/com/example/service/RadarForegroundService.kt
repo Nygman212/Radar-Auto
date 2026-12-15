@@ -227,6 +227,10 @@ class RadarForegroundService : Service() {
             return sig
         }
 
+        const val CAR_HARDWARE_LOCATION_PROVIDER: String = "car_hardware"
+        const val CAR_HARDWARE_LOCATION_STALE_MS: Long = 2_500L
+        const val CAR_HARDWARE_LOCATION_MAX_ACCURACY_METERS: Float = 25f
+
         internal fun isStandaloneLockoutSuppressedByBleState(
             connState: UnidenConnectionState,
             sessionMode: com.example.state.DetectorSessionMode,
@@ -284,6 +288,8 @@ class RadarForegroundService : Service() {
     private val speedSourceArbitrator = SpeedSourceArbitrator()
     private val imuMotionTracker = ImuMotionTracker()
     private val deadReckoningEngine = TunnelDeadReckoningEngine(imuMotionTracker)
+    @Volatile
+    private var lastHealthyCarHardwareLocAtMs: Long = 0L
     private val telemetryLogRepository: TelemetryLogRepository by lazy {
         TelemetryLogRepository(applicationContext) { stats ->
             RadarAppState.updateTelemetryLogStorageStats(stats)
@@ -870,6 +876,34 @@ class RadarForegroundService : Service() {
             }
         }
         serviceScope.launch {
+            RadarAppState.carHardwareLocationSample.collect { sample ->
+                if (isSimulationIsolationActive()) return@collect
+                if (sample == null) {
+                    lastHealthyCarHardwareLocAtMs = 0L
+                    return@collect
+                }
+                val loc = sample.location
+                if (!loc.latitude.isFinite() || !loc.longitude.isFinite() ||
+                    (loc.latitude == 0.0 && loc.longitude == 0.0)
+                ) {
+                    lastHealthyCarHardwareLocAtMs = 0L
+                    return@collect
+                }
+                val accuracyValid = !loc.hasAccuracy() ||
+                    (loc.accuracy.isFinite() && loc.accuracy <= CAR_HARDWARE_LOCATION_MAX_ACCURACY_METERS)
+                if (!accuracyValid) {
+                    lastHealthyCarHardwareLocAtMs = 0L
+                    return@collect
+                }
+                val sampleTs = sample.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                lastHealthyCarHardwareLocAtMs = sampleTs
+                val promotedLoc = Location(loc).apply {
+                    provider = CAR_HARDWARE_LOCATION_PROVIDER
+                }
+                handleLocationUpdate(promotedLoc, fromSimulation = false)
+            }
+        }
+        serviceScope.launch {
             var lastEvaluatedLimit: Int? = RadarAppState.speedLimitMph.value
             RadarAppState.speedLimitMph.collect { nextLimit ->
                 if (nextLimit == lastEvaluatedLimit) return@collect
@@ -901,6 +935,8 @@ class RadarForegroundService : Service() {
                         )
                     }
                 } else if (!active && previouslyActive) {
+                    lastHealthyCarHardwareLocAtMs = 0L
+                    RadarAppState.updateCarHardwareLocation(null)
                     vehicleProfileMonitor.refreshNow()
                 }
                 previouslyActive = active
@@ -1495,8 +1531,29 @@ class RadarForegroundService : Service() {
             SelfModeDriveReplayEngine.isRunning.value ||
             SelfModeDriveReplayEngine.isSyntheticReplayActive()
 
+    private fun isHealthyCarHardwareLocationActive(
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val sample = RadarAppState.carHardwareLocationSample.value ?: return false
+        val ts = maxOf(lastHealthyCarHardwareLocAtMs, sample.updatedAtMs)
+        if (ts <= 0L) return false
+        val ageMs = nowMs - ts
+        if (ageMs > CAR_HARDWARE_LOCATION_STALE_MS) return false
+        val loc = sample.location
+        if (!loc.latitude.isFinite() || !loc.longitude.isFinite()) return false
+        if (loc.latitude == 0.0 && loc.longitude == 0.0) return false
+        if (loc.hasAccuracy() && (!loc.accuracy.isFinite() || loc.accuracy > CAR_HARDWARE_LOCATION_MAX_ACCURACY_METERS)) {
+            return false
+        }
+        return true
+    }
+
     private fun handleLocationUpdate(location: Location, fromSimulation: Boolean = false) {
         val nowMs = System.currentTimeMillis()
+        val isCarHardwareLoc = !fromSimulation && location.provider == CAR_HARDWARE_LOCATION_PROVIDER
+        if (!fromSimulation && !isCarHardwareLoc && isHealthyCarHardwareLocationActive(nowMs)) {
+            return
+        }
         val enrichedLocation = enrichLocationSpeed(location)
         if (!fromSimulation) {
             SelfModeDriveReplayEngine.onLiveDeviceGnssLocation(enrichedLocation)
@@ -1633,7 +1690,12 @@ class RadarForegroundService : Service() {
         val r8Connected = RadarAppState.unidenConnectionState.value is UnidenConnectionState.Connected
         val fixAccuracyMeters = if (enrichedLocation.hasAccuracy()) enrichedLocation.accuracy else null
         val isGpsLostNow = RadarAppState.gpsLossMuteState.value.isGpsLost
-        if (enrichedLocation.hasSpeed()) {
+        if (isCarHardwareLoc && location.hasSpeed()) {
+            speedSourceArbitrator.onGpsCondition(
+                accuracyMeters = fixAccuracyMeters,
+                isGpsLost = false
+            )
+        } else if (enrichedLocation.hasSpeed()) {
             speedSourceArbitrator.onGpsSpeed(
                 speedMph = enrichedLocation.speed * SpeedSourceArbitrator.MPS_TO_MPH,
                 nowMs = nowMs,
@@ -1643,7 +1705,7 @@ class RadarForegroundService : Service() {
         } else {
             speedSourceArbitrator.onGpsCondition(
                 accuracyMeters = fixAccuracyMeters,
-                isGpsLost = isGpsLostNow
+                isGpsLost = if (isCarHardwareLoc) false else isGpsLostNow
             )
         }
         val supportsDetectorGps = RadarAppState.activeDetectorCapabilities.value.supportsDetectorGps
@@ -3752,6 +3814,7 @@ class RadarForegroundService : Service() {
         adapterCoordinator.teardown()
         com.example.uniden.BlePacketLogger.flushToDiskNow()
         audioManager.shutdown()
+        lastHealthyCarHardwareLocAtMs = 0L
         NavigatorHolder.cleanup()
         serviceScope.cancel()
         super.onDestroy()

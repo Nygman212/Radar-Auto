@@ -26,9 +26,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.ExpandLess
@@ -80,6 +82,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -89,6 +92,7 @@ import com.example.service.VehicleProfileMonitor
 import com.example.state.AmbientWeatherSnapshot
 import com.example.state.ConvertibleInteriorColor
 import com.example.state.ConvertibleRoofMode
+import com.example.state.EvVehicleConfig
 import com.example.state.MustangBodyStyle
 import com.example.state.MysteryAnimationFrame
 import com.example.state.PairedBtDevice
@@ -101,16 +105,24 @@ import com.example.ui.theme.RadarTheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val FORGET_HOLD_DURATION_MS = 1_500L
 private const val FORGET_TICK_MS = 20L
+private const val EV_KM_PER_MILE = 1.609344
+private const val EV_MIN_USABLE_KWH = 10.0
+private const val EV_MAX_USABLE_KWH = 250.0
+private val EvAmberAlertColor = Color(0xFFF59E0B)
+private val EvRedAlertColor = Color(0xFFEF4444)
 
 internal const val EDITOR_SECTION_COLOR_FINISH = "color_finish"
 internal const val EDITOR_SECTION_STRIPES = "stripes"
 internal const val EDITOR_SECTION_VEHICLE_MODEL = "vehicle_model"
 internal const val EDITOR_SECTION_ROOF_TRIM_CABIN = "roof_trim_cabin"
 internal const val EDITOR_SECTION_REACTIVE_EFFECTS = "reactive_effects"
+internal const val EDITOR_SECTION_EV_TELEMETRY = "ev_telemetry"
 internal const val EDITOR_SECTION_MAP_SCALE_STORAGE = "map_scale_storage"
 
 /**
@@ -144,6 +156,8 @@ internal fun GarageVehicleCard(
     onRefreshPairedDevices: () -> Unit,
     isSelectedInMasterPane: Boolean = false,
     allowInlineExpand: Boolean = true,
+    useMetricUnits: Boolean = false,
+    carHardwareIsElectric: Boolean? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -481,7 +495,9 @@ internal fun GarageVehicleCard(
                         onSaveProfile = onSaveProfile,
                         onSetGaragePin = onSetGaragePin,
                         onForgetVehicle = onForgetVehicle,
-                        onRefreshPairedDevices = onRefreshPairedDevices
+                        onRefreshPairedDevices = onRefreshPairedDevices,
+                        useMetricUnits = useMetricUnits,
+                        carHardwareIsElectric = carHardwareIsElectric
                     )
                 }
             }
@@ -494,7 +510,7 @@ internal fun GarageVehicleCard(
  * screens and inside the right-hand master-detail pane on unfolded (`>= 600dp`) screens.
  *
  * When [scrollableSectionsState] is provided (unfolded right pane), the theme-aware Live Car
- * Preview card stays pinned at the top of the editor column while the 6 multi-open collapsible
+ * Preview card stays pinned at the top of the editor column while the collapsible customization
  * sections scroll smoothly beneath it.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -514,6 +530,8 @@ internal fun GarageVehicleExpandedEditor(
     onRefreshPairedDevices: () -> Unit,
     showTopDivider: Boolean = true,
     scrollableSectionsState: ScrollState? = null,
+    useMetricUnits: Boolean = false,
+    carHardwareIsElectric: Boolean? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = RadarTheme.colors
@@ -821,6 +839,38 @@ internal fun GarageVehicleExpandedEditor(
                 expandedOverride = EDITOR_SECTION_REACTIVE_EFFECTS in expandedSections,
                 onToggleExpandedOverride = { toggleSection(EDITOR_SECTION_REACTIVE_EFFECTS) }
             )
+        }
+
+        // 5b. EV Telemetry & Range (Collapsed by default; strictly shown only for resolved EV profiles)
+        val isResolvedEvProfile = profile.isResolvedElectricVehicle(
+            carHardwareIsElectric = if (isActiveVehicle) carHardwareIsElectric else null
+        )
+        AnimatedVisibility(visible = isResolvedEvProfile) {
+            val evConfig = profile.toEvConfig()
+            val evSummary = buildGarageEvSummary(
+                profile = profile,
+                evConfig = evConfig,
+                useMetricUnits = useMetricUnits
+            )
+            GarageCollapsibleEditorSection(
+                title = "EV Telemetry & Range",
+                summary = evSummary,
+                expanded = EDITOR_SECTION_EV_TELEMETRY in expandedSections,
+                onToggleExpanded = { toggleSection(EDITOR_SECTION_EV_TELEMETRY) },
+                sectionTestTag = "garage_section_ev_telemetry_${profile.id}",
+                headerTestTag = "garage_section_ev_telemetry_header_${profile.id}",
+                summaryTestTag = "garage_section_ev_telemetry_summary_${profile.id}",
+                bodyTestTag = "garage_section_ev_telemetry_body_${profile.id}"
+            ) {
+                GarageEvTelemetrySectionContent(
+                    profile = profile,
+                    evConfig = evConfig,
+                    useMetricUnits = useMetricUnits,
+                    onSaveEvConfig = { nextConfig ->
+                        onSaveProfile(profile.withEvConfig(nextConfig))
+                    }
+                )
+            }
         }
 
         // 6. Map Scale & Storage (Collapsed by default)
@@ -1704,6 +1754,539 @@ private fun HoldToForgetVehicleButton(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+    }
+}
+
+private fun formatEvCompactDecimal(value: Double): String {
+    val roundedInt = value.roundToInt()
+    return if (abs(value - roundedInt) < 0.05) {
+        roundedInt.toString()
+    } else {
+        String.format(Locale.US, "%.1f", value)
+    }
+}
+
+private fun formatEvThresholdDisplay(miles: Int, useMetricUnits: Boolean): String {
+    return if (useMetricUnits) {
+        "${(miles * EV_KM_PER_MILE).roundToInt()} km"
+    } else {
+        "$miles mi"
+    }
+}
+
+private fun buildGarageEvSummary(
+    profile: VehicleProfile,
+    evConfig: EvVehicleConfig,
+    useMetricUnits: Boolean
+): String {
+    val resolvedKwh = profile.resolvedEvUsableBatteryKwh()
+    val kwhLabel = resolvedKwh?.let { "${formatEvCompactDecimal(it)} kWh" } ?: "Auto kWh"
+    val effValue = if (useMetricUnits) {
+        evConfig.evBaselineMiPerKwh * EV_KM_PER_MILE
+    } else {
+        evConfig.evBaselineMiPerKwh
+    }
+    val effUnit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+    val effLabel = "${String.format(Locale.US, "%.1f", effValue)} $effUnit"
+    val rangeUnit = if (useMetricUnits) "km" else "mi"
+    val amberDisplay = if (useMetricUnits) {
+        (evConfig.evAmberRangeMiles * EV_KM_PER_MILE).roundToInt()
+    } else {
+        evConfig.evAmberRangeMiles
+    }
+    val redDisplay = if (useMetricUnits) {
+        (evConfig.evRedRangeMiles * EV_KM_PER_MILE).roundToInt()
+    } else {
+        evConfig.evRedRangeMiles
+    }
+    return "$kwhLabel • $effLabel • $amberDisplay/$redDisplay $rangeUnit"
+}
+
+@Composable
+private fun GarageEvTelemetrySectionContent(
+    profile: VehicleProfile,
+    evConfig: EvVehicleConfig,
+    useMetricUnits: Boolean,
+    onSaveEvConfig: (EvVehicleConfig) -> Unit
+) {
+    val colors = RadarTheme.colors
+    val modelDefaultKwh = EvVehicleConfig.defaultUsableBatteryKwhForModel(profile.avatarModel)
+    val resolvedPackKwh = profile.resolvedEvUsableBatteryKwh()
+    val effectiveMathKwh = resolvedPackKwh ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH
+
+    val distanceUnit = if (useMetricUnits) "km" else "mi"
+    val efficiencyUnit = if (useMetricUnits) "km/kWh" else "mi/kWh"
+
+    val formatNominalForUnits: (Double, Double) -> String = { packKwh, baselineMiPerKwh ->
+        val nominalMi = packKwh * baselineMiPerKwh
+        val nominalOut = if (useMetricUnits) nominalMi * EV_KM_PER_MILE else nominalMi
+        nominalOut.roundToInt().coerceAtLeast(1).toString()
+    }
+    val formatEfficiencyForUnits: (Double) -> String = { baselineMiPerKwh ->
+        val effOut = if (useMetricUnits) baselineMiPerKwh * EV_KM_PER_MILE else baselineMiPerKwh
+        String.format(Locale.US, "%.1f", effOut)
+    }
+
+    var batteryKwhDraft by remember(profile.id) {
+        mutableStateOf(resolvedPackKwh?.let { formatEvCompactDecimal(it) }.orEmpty())
+    }
+    var nominalRangeDraft by remember(profile.id, useMetricUnits) {
+        mutableStateOf(formatNominalForUnits(effectiveMathKwh, evConfig.evBaselineMiPerKwh))
+    }
+    var efficiencyDraft by remember(profile.id, useMetricUnits) {
+        mutableStateOf(formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh))
+    }
+    var amberMilesSlider by remember(profile.id, evConfig.evAmberRangeMiles) {
+        mutableFloatStateOf(evConfig.evAmberRangeMiles.toFloat())
+    }
+    var redMilesSlider by remember(profile.id, evConfig.evRedRangeMiles) {
+        mutableFloatStateOf(evConfig.evRedRangeMiles.toFloat())
+    }
+
+    // Re-sync drafts if profile EV fields change externally (e.g., reset defaults or model switch)
+    LaunchedEffect(
+        profile.id,
+        profile.avatarModel,
+        evConfig.evUsableBatteryKwh,
+        evConfig.evBaselineMiPerKwh,
+        useMetricUnits
+    ) {
+        val currentDraftKwh = batteryKwhDraft.trim().toDoubleOrNull()
+        val expectedKwh = profile.resolvedEvUsableBatteryKwh()
+        if (expectedKwh != null && (currentDraftKwh == null || abs(currentDraftKwh - expectedKwh) > 0.15)) {
+            batteryKwhDraft = formatEvCompactDecimal(expectedKwh)
+        } else if (expectedKwh == null && batteryKwhDraft.isNotBlank() && currentDraftKwh != null) {
+            batteryKwhDraft = ""
+        }
+
+        val currentDraftEff = efficiencyDraft.trim().toDoubleOrNull()
+        val expectedDisplayEff = if (useMetricUnits) {
+            evConfig.evBaselineMiPerKwh * EV_KM_PER_MILE
+        } else {
+            evConfig.evBaselineMiPerKwh
+        }
+        if (currentDraftEff == null || abs(currentDraftEff - expectedDisplayEff) > 0.15) {
+            efficiencyDraft = formatEfficiencyForUnits(evConfig.evBaselineMiPerKwh)
+        }
+
+        val currentDraftNom = nominalRangeDraft.trim().toDoubleOrNull()
+        val expectedNominal = (expectedKwh ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH) *
+            evConfig.evBaselineMiPerKwh * (if (useMetricUnits) EV_KM_PER_MILE else 1.0)
+        if (currentDraftNom == null || abs(currentDraftNom - expectedNominal) > 2.5) {
+            nominalRangeDraft = expectedNominal.roundToInt().coerceAtLeast(1).toString()
+        }
+    }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = colors.accent,
+        unfocusedBorderColor = colors.outline,
+        focusedTextColor = colors.textPrimary,
+        unfocusedTextColor = colors.textPrimary,
+        focusedLabelColor = colors.accent,
+        unfocusedLabelColor = colors.textSecondary
+    )
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Battery Capacity (kWh) & Nominal Range (mi or km) side-by-side
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = batteryKwhDraft,
+                onValueChange = { raw ->
+                    batteryKwhDraft = raw
+                    val trimmed = raw.trim()
+                    if (trimmed.isEmpty()) {
+                        onSaveEvConfig(evConfig.copy(evUsableBatteryKwh = null))
+                        val fallbackKwh = modelDefaultKwh ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH
+                        nominalRangeDraft = formatNominalForUnits(fallbackKwh, evConfig.evBaselineMiPerKwh)
+                    } else {
+                        val parsed = trimmed.toDoubleOrNull()
+                        if (parsed != null && parsed.isFinite() && parsed in EV_MIN_USABLE_KWH..EV_MAX_USABLE_KWH) {
+                            onSaveEvConfig(evConfig.copy(evUsableBatteryKwh = parsed))
+                            nominalRangeDraft = formatNominalForUnits(parsed, evConfig.evBaselineMiPerKwh)
+                        }
+                    }
+                },
+                label = { Text("Battery (kWh)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = {
+                    Text(
+                        text = modelDefaultKwh?.let { formatEvCompactDecimal(it) } ?: "Auto",
+                        color = colors.textMuted
+                    )
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                colors = fieldColors,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("garage_ev_battery_kwh_${profile.id}")
+            )
+
+            OutlinedTextField(
+                value = nominalRangeDraft,
+                onValueChange = { raw ->
+                    nominalRangeDraft = raw
+                    val parsed = raw.trim().toDoubleOrNull()
+                    if (parsed != null && parsed.isFinite() && parsed > 0.0) {
+                        val nominalMiles = if (useMetricUnits) parsed / EV_KM_PER_MILE else parsed
+                        val packKwh = profile.resolvedEvUsableBatteryKwh()
+                            ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH
+                        val derivedBaselineMiPerKwh = (nominalMiles / packKwh).coerceIn(
+                            EvVehicleConfig.MIN_BASELINE_MI_PER_KWH,
+                            EvVehicleConfig.MAX_BASELINE_MI_PER_KWH
+                        )
+                        val persistedKwh = if (profile.resolvedEvUsableBatteryKwh() == null) {
+                            packKwh
+                        } else {
+                            evConfig.evUsableBatteryKwh
+                        }
+                        onSaveEvConfig(
+                            evConfig.copy(
+                                evUsableBatteryKwh = persistedKwh,
+                                evBaselineMiPerKwh = derivedBaselineMiPerKwh
+                            )
+                        )
+                        efficiencyDraft = formatEfficiencyForUnits(derivedBaselineMiPerKwh)
+                    }
+                },
+                label = { Text("Nominal Range ($distanceUnit)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                colors = fieldColors,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("garage_ev_nominal_range_${profile.id}")
+            )
+        }
+
+        // Trip / Baseline Efficiency (mi/kWh or km/kWh)
+        OutlinedTextField(
+            value = efficiencyDraft,
+            onValueChange = { raw ->
+                efficiencyDraft = raw
+                val parsed = raw.trim().toDoubleOrNull()
+                if (parsed != null && parsed.isFinite() && parsed > 0.0) {
+                    val miPerKwh = if (useMetricUnits) parsed / EV_KM_PER_MILE else parsed
+                    if (miPerKwh in EvVehicleConfig.MIN_BASELINE_MI_PER_KWH..EvVehicleConfig.MAX_BASELINE_MI_PER_KWH) {
+                        onSaveEvConfig(evConfig.copy(evBaselineMiPerKwh = miPerKwh))
+                        nominalRangeDraft = formatNominalForUnits(effectiveMathKwh, miPerKwh)
+                    }
+                }
+            },
+            label = { Text("Trip / Baseline Efficiency ($efficiencyUnit)") },
+            supportingText = {
+                val minEff = formatEfficiencyForUnits(EvVehicleConfig.MIN_BASELINE_MI_PER_KWH)
+                val maxEff = formatEfficiencyForUnits(EvVehicleConfig.MAX_BASELINE_MI_PER_KWH)
+                val defaultHint = modelDefaultKwh?.let {
+                    "Default pack ${formatEvCompactDecimal(it)} kWh • "
+                }.orEmpty()
+                Text(
+                    text = "${defaultHint}Valid $minEff–$maxEff $efficiencyUnit; blends with live trip burn.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted
+                )
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            colors = fieldColors,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("garage_ev_efficiency_${profile.id}")
+        )
+
+        // Low-Range Alert Thresholds (Amber & Red)
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, colors.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("garage_ev_thresholds_card_${profile.id}")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Low-Range Alert Thresholds",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                    }
+
+                    val isDefaultEvConfig = evConfig.evUsableBatteryKwh == null &&
+                        abs(evConfig.evBaselineMiPerKwh - EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH) < 0.05 &&
+                        evConfig.evAmberRangeMiles == EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES &&
+                        evConfig.evRedRangeMiles == EvVehicleConfig.DEFAULT_RED_RANGE_MILES
+
+                    if (!isDefaultEvConfig) {
+                        Surface(
+                            onClick = {
+                                val reset = evConfig.copy(
+                                    evUsableBatteryKwh = null,
+                                    evBaselineMiPerKwh = EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH,
+                                    evAmberRangeMiles = EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES,
+                                    evRedRangeMiles = EvVehicleConfig.DEFAULT_RED_RANGE_MILES
+                                )
+                                onSaveEvConfig(reset)
+                                amberMilesSlider = EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES.toFloat()
+                                redMilesSlider = EvVehicleConfig.DEFAULT_RED_RANGE_MILES.toFloat()
+                                val defaultKwh = modelDefaultKwh
+                                batteryKwhDraft = defaultKwh?.let { formatEvCompactDecimal(it) }.orEmpty()
+                                efficiencyDraft = formatEfficiencyForUnits(EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH)
+                                nominalRangeDraft = formatNominalForUnits(
+                                    defaultKwh ?: EvVehicleConfig.DEFAULT_CROSSOVER_EV_USABLE_KWH,
+                                    EvVehicleConfig.DEFAULT_BASELINE_MI_PER_KWH
+                                )
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.accent.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("garage_ev_reset_defaults_${profile.id}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Reset",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.accent
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Amber Threshold Slider (default 50 mi / 80 km)
+                val snappedAmberMi = (((amberMilesSlider + 2.5f) / 5f).toInt() * 5).coerceIn(
+                    EvVehicleConfig.MIN_AMBER_RANGE_MILES,
+                    EvVehicleConfig.MAX_AMBER_RANGE_MILES
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Amber Warning",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = EvAmberAlertColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, EvAmberAlertColor.copy(alpha = 0.7f))
+                        ) {
+                            Text(
+                                text = formatEvThresholdDisplay(snappedAmberMi, useMetricUnits),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = EvAmberAlertColor,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .testTag("garage_ev_amber_value_${profile.id}")
+                            )
+                        }
+                    }
+                    Slider(
+                        value = amberMilesSlider,
+                        onValueChange = { raw ->
+                            val nextAmber = (((raw + 2.5f) / 5f).toInt() * 5).coerceIn(
+                                EvVehicleConfig.MIN_AMBER_RANGE_MILES,
+                                EvVehicleConfig.MAX_AMBER_RANGE_MILES
+                            )
+                            amberMilesSlider = nextAmber.toFloat()
+                            val nextRed = minOf(redMilesSlider.roundToInt(), nextAmber - 1)
+                                .coerceIn(EvVehicleConfig.MIN_RED_RANGE_MILES, EvVehicleConfig.MAX_RED_RANGE_MILES)
+                            if (nextRed.toFloat() != redMilesSlider) {
+                                redMilesSlider = nextRed.toFloat()
+                            }
+                            if (nextAmber != evConfig.evAmberRangeMiles || nextRed != evConfig.evRedRangeMiles) {
+                                onSaveEvConfig(
+                                    evConfig.copy(
+                                        evAmberRangeMiles = nextAmber,
+                                        evRedRangeMiles = nextRed
+                                    )
+                                )
+                            }
+                        },
+                        valueRange = EvVehicleConfig.MIN_AMBER_RANGE_MILES.toFloat()..EvVehicleConfig.MAX_AMBER_RANGE_MILES.toFloat(),
+                        steps = 26,
+                        colors = SliderDefaults.colors(
+                            thumbColor = EvAmberAlertColor,
+                            activeTrackColor = EvAmberAlertColor,
+                            inactiveTrackColor = colors.outline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                contentDescription = "Amber low-range threshold ${formatEvThresholdDisplay(snappedAmberMi, useMetricUnits)}"
+                            }
+                            .testTag("garage_ev_amber_slider_${profile.id}")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = formatEvThresholdDisplay(EvVehicleConfig.MIN_AMBER_RANGE_MILES, useMetricUnits),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = colors.textMuted
+                        )
+                        Text(
+                            text = "${formatEvThresholdDisplay(EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES, useMetricUnits)} Default",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = if (snappedAmberMi == EvVehicleConfig.DEFAULT_AMBER_RANGE_MILES) {
+                                EvAmberAlertColor
+                            } else {
+                                colors.textMuted
+                            }
+                        )
+                        Text(
+                            text = formatEvThresholdDisplay(EvVehicleConfig.MAX_AMBER_RANGE_MILES, useMetricUnits),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = colors.textMuted
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+                // Red Critical Threshold Slider (default 20 mi / 32 km; strictly < Amber)
+                val maxAllowedRedMi = minOf(EvVehicleConfig.MAX_RED_RANGE_MILES, snappedAmberMi - 1)
+                    .coerceAtLeast(EvVehicleConfig.MIN_RED_RANGE_MILES)
+                val snappedRedMi = (((redMilesSlider + 2.5f) / 5f).toInt() * 5).coerceIn(
+                    EvVehicleConfig.MIN_RED_RANGE_MILES,
+                    maxAllowedRedMi
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Red Critical",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = EvRedAlertColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, EvRedAlertColor.copy(alpha = 0.7f))
+                        ) {
+                            Text(
+                                text = formatEvThresholdDisplay(snappedRedMi, useMetricUnits),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = EvRedAlertColor,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .testTag("garage_ev_red_value_${profile.id}")
+                            )
+                        }
+                    }
+                    Slider(
+                        value = redMilesSlider.coerceIn(
+                            EvVehicleConfig.MIN_RED_RANGE_MILES.toFloat(),
+                            EvVehicleConfig.MAX_RED_RANGE_MILES.toFloat()
+                        ),
+                        onValueChange = { raw ->
+                            val rawSnap = (((raw + 2.5f) / 5f).toInt() * 5).coerceIn(
+                                EvVehicleConfig.MIN_RED_RANGE_MILES,
+                                EvVehicleConfig.MAX_RED_RANGE_MILES
+                            )
+                            val clampedRed = minOf(rawSnap, snappedAmberMi - 1)
+                                .coerceAtLeast(EvVehicleConfig.MIN_RED_RANGE_MILES)
+                            redMilesSlider = clampedRed.toFloat()
+                            if (clampedRed != evConfig.evRedRangeMiles) {
+                                onSaveEvConfig(
+                                    evConfig.copy(
+                                        evAmberRangeMiles = snappedAmberMi,
+                                        evRedRangeMiles = clampedRed
+                                    )
+                                )
+                            }
+                        },
+                        valueRange = EvVehicleConfig.MIN_RED_RANGE_MILES.toFloat()..EvVehicleConfig.MAX_RED_RANGE_MILES.toFloat(),
+                        steps = 18,
+                        colors = SliderDefaults.colors(
+                            thumbColor = EvRedAlertColor,
+                            activeTrackColor = EvRedAlertColor,
+                            inactiveTrackColor = colors.outline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                contentDescription = "Red critical low-range threshold ${formatEvThresholdDisplay(snappedRedMi, useMetricUnits)}"
+                            }
+                            .testTag("garage_ev_red_slider_${profile.id}")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = formatEvThresholdDisplay(EvVehicleConfig.MIN_RED_RANGE_MILES, useMetricUnits),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = colors.textMuted
+                        )
+                        Text(
+                            text = "${formatEvThresholdDisplay(EvVehicleConfig.DEFAULT_RED_RANGE_MILES, useMetricUnits)} Default",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = if (snappedRedMi == EvVehicleConfig.DEFAULT_RED_RANGE_MILES) {
+                                EvRedAlertColor
+                            } else {
+                                colors.textMuted
+                            }
+                        )
+                        Text(
+                            text = formatEvThresholdDisplay(EvVehicleConfig.MAX_RED_RANGE_MILES, useMetricUnits),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = colors.textMuted
+                        )
+                    }
+                }
             }
         }
     }

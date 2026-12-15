@@ -92,7 +92,8 @@ object TomTomRoutingClient {
         avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
         vehicleHeadingDeg: Int? = null,
         maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES,
-        timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS
+        timeoutMs: Long = ROUTE_REQUEST_TIMEOUT_MS,
+        viaPoint: LatLngPoint? = null
     ): RouteFetchOutcome {
         val apiKey = MapsConfig.tomTomApiKey()
         val preFlightReason = resolvePreFlightFallbackReason()
@@ -103,7 +104,8 @@ object TomTomRoutingClient {
                 waypoint = waypoint,
                 maxAlternatives = maxAlternatives,
                 timeoutMs = timeoutMs,
-                fallbackReason = preFlightReason ?: RoutingFallbackNotice.REASON_NO_TOMTOM_KEY
+                fallbackReason = preFlightReason ?: RoutingFallbackNotice.REASON_NO_TOMTOM_KEY,
+                viaPoint = viaPoint
             )
         }
         val url = buildRoutingUrl(
@@ -114,7 +116,8 @@ object TomTomRoutingClient {
             avoidTolls = avoidTolls,
             avoidHighways = avoidHighways,
             vehicleHeadingDeg = vehicleHeadingDeg,
-            maxAlternatives = maxAlternatives
+            maxAlternatives = maxAlternatives,
+            viaPoint = viaPoint
         )
         val req = Request.Builder()
             .url(url)
@@ -245,7 +248,8 @@ object TomTomRoutingClient {
                 waypoint = waypoint,
                 maxAlternatives = maxAlternatives,
                 timeoutMs = remainingTimeoutMs,
-                fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_QUOTA_OR_AUTH
+                fallbackReason = RoutingFallbackNotice.REASON_TOMTOM_QUOTA_OR_AUTH,
+                viaPoint = viaPoint
             )
         }
         if (outcome != null) return outcome
@@ -272,7 +276,8 @@ object TomTomRoutingClient {
         avoidTolls: Boolean = RadarAppState.settings.value.avoidTolls,
         avoidHighways: Boolean = RadarAppState.settings.value.avoidHighways,
         vehicleHeadingDeg: Int? = null,
-        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES,
+        viaPoint: LatLngPoint? = null
     ): List<OpenRoutePlan> {
         val apiKey = MapsConfig.tomTomApiKey()
         if (apiKey == null || MapsConfig.isInUnauthorizedCooldown(TomTomEndpointFamily.ROUTING)) {
@@ -280,7 +285,8 @@ object TomTomRoutingClient {
                 origin = origin,
                 destination = destination,
                 waypoint = waypoint,
-                maxAlternatives = maxAlternatives
+                maxAlternatives = maxAlternatives,
+                viaPoint = viaPoint
             )
         }
         val url = buildRoutingUrl(
@@ -291,7 +297,8 @@ object TomTomRoutingClient {
             avoidTolls = avoidTolls,
             avoidHighways = avoidHighways,
             vehicleHeadingDeg = vehicleHeadingDeg,
-            maxAlternatives = maxAlternatives
+            maxAlternatives = maxAlternatives,
+            viaPoint = viaPoint
         )
 
         val req = Request.Builder()
@@ -346,7 +353,8 @@ object TomTomRoutingClient {
                 origin = origin,
                 destination = destination,
                 waypoint = waypoint,
-                maxAlternatives = maxAlternatives
+                maxAlternatives = maxAlternatives,
+                viaPoint = viaPoint
             )
         }
         return routes
@@ -356,30 +364,19 @@ object TomTomRoutingClient {
         origin: LatLngPoint,
         destination: RouteDestination,
         waypoint: LatLngPoint? = null,
-        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES,
+        viaPoint: LatLngPoint? = null
     ): String {
-        val coords = if (waypoint != null) {
-            String.format(
-                Locale.US,
-                "%.6f,%.6f;%.6f,%.6f;%.6f,%.6f",
-                origin.lng,
-                origin.lat,
-                waypoint.lng,
-                waypoint.lat,
-                destination.lng,
-                destination.lat
-            )
-        } else {
-            String.format(
-                Locale.US,
-                "%.6f,%.6f;%.6f,%.6f",
-                origin.lng,
-                origin.lat,
-                destination.lng,
-                destination.lat
-            )
+        val orderedPoints = buildList {
+            add(origin)
+            if (viaPoint != null) add(viaPoint)
+            if (waypoint != null) add(waypoint)
+            add(LatLngPoint(destination.lat, destination.lng))
         }
-        val alternatives = if (waypoint == null && maxAlternatives > 0) "true" else "false"
+        val coords = orderedPoints.joinToString(";") { pt ->
+            String.format(Locale.US, "%.6f,%.6f", pt.lng, pt.lat)
+        }
+        val alternatives = if (waypoint == null && viaPoint == null && maxAlternatives > 0) "true" else "false"
         return "${MapsConfig.OSRM_ROUTING_BASE_URL}/$coords?overview=full&geometries=geojson&steps=true&alternatives=$alternatives"
     }
 
@@ -389,12 +386,19 @@ object TomTomRoutingClient {
         waypoint: LatLngPoint?,
         maxAlternatives: Int,
         timeoutMs: Long,
-        fallbackReason: String? = null
+        fallbackReason: String? = null,
+        viaPoint: LatLngPoint? = null
     ): RouteFetchOutcome {
         val resolvedFallbackReason = fallbackReason
             ?: resolvePreFlightFallbackReason()
             ?: RoutingFallbackNotice.REASON_TOMTOM_UNAVAILABLE
-        val url = buildOsrmFallbackUrl(origin, destination, waypoint, maxAlternatives)
+        val url = buildOsrmFallbackUrl(
+            origin = origin,
+            destination = destination,
+            waypoint = waypoint,
+            maxAlternatives = maxAlternatives,
+            viaPoint = viaPoint
+        )
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", MapsConfig.USER_AGENT)
@@ -487,9 +491,16 @@ object TomTomRoutingClient {
         origin: LatLngPoint,
         destination: RouteDestination,
         waypoint: LatLngPoint?,
-        maxAlternatives: Int
+        maxAlternatives: Int,
+        viaPoint: LatLngPoint? = null
     ): List<OpenRoutePlan> {
-        val url = buildOsrmFallbackUrl(origin, destination, waypoint, maxAlternatives)
+        val url = buildOsrmFallbackUrl(
+            origin = origin,
+            destination = destination,
+            waypoint = waypoint,
+            maxAlternatives = maxAlternatives,
+            viaPoint = viaPoint
+        )
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", MapsConfig.USER_AGENT)
@@ -631,31 +642,20 @@ object TomTomRoutingClient {
         avoidTolls: Boolean = false,
         avoidHighways: Boolean = false,
         vehicleHeadingDeg: Int? = null,
-        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES
+        maxAlternatives: Int = DEFAULT_MAX_ALTERNATIVES,
+        viaPoint: LatLngPoint? = null
     ): String {
-        val locations = if (waypoint != null) {
-            String.format(
-                Locale.US,
-                "%.6f,%.6f:%.6f,%.6f:%.6f,%.6f",
-                origin.lat,
-                origin.lng,
-                waypoint.lat,
-                waypoint.lng,
-                destination.lat,
-                destination.lng
-            )
-        } else {
-            String.format(
-                Locale.US,
-                "%.6f,%.6f:%.6f,%.6f",
-                origin.lat,
-                origin.lng,
-                destination.lat,
-                destination.lng
-            )
+        val orderedPoints = buildList {
+            add(origin)
+            if (viaPoint != null) add(viaPoint)
+            if (waypoint != null) add(waypoint)
+            add(LatLngPoint(destination.lat, destination.lng))
+        }
+        val locations = orderedPoints.joinToString(":") { pt ->
+            String.format(Locale.US, "%.6f,%.6f", pt.lat, pt.lng)
         }
         val safeMaxAlternatives = maxAlternatives.coerceIn(0, 5)
-        val alternativesParam = if (waypoint == null && safeMaxAlternatives > 0) {
+        val alternativesParam = if (waypoint == null && viaPoint == null && safeMaxAlternatives > 0) {
             "&maxAlternatives=$safeMaxAlternatives"
         } else {
             ""

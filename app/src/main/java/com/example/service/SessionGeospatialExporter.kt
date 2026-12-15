@@ -62,6 +62,12 @@ object SessionGeospatialExporter {
 
     private const val VERTEX_EPSILON_DEG = 1e-7
     private const val CHAIN_LINK_EPSILON_DEG = 1e-5
+    private const val GPX_DEDUP_MIN_DISTANCE_METERS = 0.5
+    private const val GPX_LEAP_MAX_DT_MS = 5L
+    private const val GPX_LEAP_MIN_DIST_METERS = 5.0
+    private const val MIN_ESTIMATED_SPEED_MPS = 2.0
+    private const val MAX_ESTIMATED_SPEED_MPS = 40.0
+    private const val DEFAULT_ESTIMATED_SPEED_MPS = 13.4112 // ~30 mph
 
     private fun coordsMatch(lat1: Double, lng1: Double, lat2: Double, lng2: Double, epsilon: Double): Boolean {
         return abs(lat1 - lat2) <= epsilon && abs(lng1 - lng2) <= epsilon
@@ -71,6 +77,135 @@ object SessionGeospatialExporter {
         if (coordsMatch(lat1, lng1, lat2, lng2, VERTEX_EPSILON_DEG)) return true
         return String.format(Locale.US, "%.6f", lat1) == String.format(Locale.US, "%.6f", lat2) &&
             String.format(Locale.US, "%.6f", lng1) == String.format(Locale.US, "%.6f", lng2)
+    }
+
+    private fun isNearDuplicateVertex(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Boolean {
+        if (sameFormattedGpxVertex(lat1, lng1, lat2, lng2)) return true
+        val distMeters = com.example.sabre.AheadFilter.haversineMeters(
+            com.example.state.LatLngPoint(lat1, lng1),
+            com.example.state.LatLngPoint(lat2, lng2)
+        )
+        return distMeters.isFinite() && distMeters < GPX_DEDUP_MIN_DISTANCE_METERS
+    }
+
+    private fun isArtificialMicroLeap(distMeters: Double, dtMs: Long): Boolean =
+        dtMs <= GPX_LEAP_MAX_DT_MS && distMeters.isFinite() && distMeters > GPX_LEAP_MIN_DIST_METERS
+
+    private fun estimateNeighborPaceMps(
+        chainCrumbs: List<RouteBreadcrumbEntity>,
+        targetIdx: Int
+    ): Double {
+        val probeOffsets = intArrayOf(1, -1, 2, -2, 3, -3)
+        for (offset in probeOffsets) {
+            val idx = targetIdx + offset
+            if (idx !in 1 until chainCrumbs.size) continue
+            val prevSeg = chainCrumbs[idx - 1]
+            val seg = chainCrumbs[idx]
+            val dtMs = seg.recordedAtMs - prevSeg.recordedAtMs
+            if (dtMs <= 50L) continue
+            val distMeters = com.example.sabre.AheadFilter.haversineMeters(
+                com.example.state.LatLngPoint(seg.startLat, seg.startLng),
+                com.example.state.LatLngPoint(seg.endLat, seg.endLng)
+            )
+            if (distMeters.isFinite() && distMeters >= 1.5) {
+                val speedMps = distMeters / (dtMs.toDouble() / 1_000.0)
+                if (speedMps.isFinite() && speedMps > 0.0) {
+                    return speedMps.coerceIn(MIN_ESTIMATED_SPEED_MPS, MAX_ESTIMATED_SPEED_MPS)
+                }
+            }
+        }
+        return DEFAULT_ESTIMATED_SPEED_MPS
+    }
+
+    /**
+     * Materializes a continuous breadcrumb chain into deduplicated (`>= 0.5 m`), strictly increasing
+     * `(lat, lng, epochMs)` trackpoints with pace-estimated opening/post-gap start timestamps
+     * (never emitting synthetic `1 ms` leaps `> 5 m` in `<= 5 ms`).
+     */
+    internal fun materializeSanitizedTrackpoints(
+        chainCrumbs: List<RouteBreadcrumbEntity>
+    ): List<Triple<Double, Double, Long>> {
+        if (chainCrumbs.isEmpty()) return emptyList()
+        val trkPts = ArrayList<Triple<Double, Double, Long>>(chainCrumbs.size + 1)
+
+        for (idx in chainCrumbs.indices) {
+            val seg = chainCrumbs[idx]
+            val segTsMs = seg.recordedAtMs
+            val segDistMeters = com.example.sabre.AheadFilter.haversineMeters(
+                com.example.state.LatLngPoint(seg.startLat, seg.startLng),
+                com.example.state.LatLngPoint(seg.endLat, seg.endLng)
+            ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val willAlsoEmitEnd = !isNearDuplicateVertex(seg.startLat, seg.startLng, seg.endLat, seg.endLng)
+
+            val prevPt = trkPts.lastOrNull()
+            val needStartVertex = prevPt == null ||
+                !isNearDuplicateVertex(prevPt.first, prevPt.second, seg.startLat, seg.startLng)
+
+            if (needStartVertex) {
+                if (prevPt == null) {
+                    // Opening vertex of a <trkseg>: estimate start time from segment distance & neighbor pace
+                    if (willAlsoEmitEnd) {
+                        val paceMps = estimateNeighborPaceMps(chainCrumbs, idx)
+                        val minOpeningDtMs = if (segDistMeters > GPX_LEAP_MIN_DIST_METERS) 500L else 100L
+                        val estDurationMs = kotlin.math.round((segDistMeters / paceMps) * 1_000.0)
+                            .toLong()
+                            .coerceAtLeast(minOpeningDtMs)
+                        val startTsMs = (segTsMs - estDurationMs).coerceAtLeast(0L)
+                        if (startTsMs < segTsMs && !isArtificialMicroLeap(segDistMeters, segTsMs - startTsMs)) {
+                            trkPts.add(Triple(seg.startLat, seg.startLng, startTsMs))
+                        }
+                    } else {
+                        trkPts.add(Triple(seg.startLat, seg.startLng, segTsMs))
+                    }
+                } else if (willAlsoEmitEnd && segTsMs > prevPt.third + 1L) {
+                    // Post-gap interior start vertex: interpolate proportionally inside (prevTs, segTs)
+                    val gapDistMeters = com.example.sabre.AheadFilter.haversineMeters(
+                        com.example.state.LatLngPoint(prevPt.first, prevPt.second),
+                        com.example.state.LatLngPoint(seg.startLat, seg.startLng)
+                    ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    val availDtMs = segTsMs - prevPt.third
+                    val totalDist = (gapDistMeters + segDistMeters).coerceAtLeast(0.001)
+                    val rawStartTsMs = prevPt.third + kotlin.math.round((gapDistMeters / totalDist) * availDtMs.toDouble()).toLong()
+                    val dt1 = rawStartTsMs - prevPt.third
+                    val dt2 = segTsMs - rawStartTsMs
+                    if (dt1 > 0L &&
+                        dt2 > 0L &&
+                        !isArtificialMicroLeap(gapDistMeters, dt1) &&
+                        !isArtificialMicroLeap(segDistMeters, dt2)
+                    ) {
+                        trkPts.add(Triple(seg.startLat, seg.startLng, rawStartTsMs))
+                    }
+                }
+            }
+
+            val latestPt = trkPts.lastOrNull()
+            if (latestPt == null) {
+                trkPts.add(Triple(seg.endLat, seg.endLng, segTsMs))
+            } else if (!isNearDuplicateVertex(latestPt.first, latestPt.second, seg.endLat, seg.endLng) &&
+                segTsMs > latestPt.third
+            ) {
+                val distFromLatest = com.example.sabre.AheadFilter.haversineMeters(
+                    com.example.state.LatLngPoint(latestPt.first, latestPt.second),
+                    com.example.state.LatLngPoint(seg.endLat, seg.endLng)
+                ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                val dtFromLatest = segTsMs - latestPt.third
+                if (!isArtificialMicroLeap(distFromLatest, dtFromLatest)) {
+                    trkPts.add(Triple(seg.endLat, seg.endLng, segTsMs))
+                } else if (trkPts.size >= 2) {
+                    // Replace an overcrowded preceding intermediate vertex instead of creating a >5m leap in <=5ms
+                    val anchorBefore = trkPts[trkPts.lastIndex - 1]
+                    val combinedDist = com.example.sabre.AheadFilter.haversineMeters(
+                        com.example.state.LatLngPoint(anchorBefore.first, anchorBefore.second),
+                        com.example.state.LatLngPoint(seg.endLat, seg.endLng)
+                    ).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    val combinedDt = segTsMs - anchorBefore.third
+                    if (combinedDt > 0L && !isArtificialMicroLeap(combinedDist, combinedDt)) {
+                        trkPts[trkPts.lastIndex] = Triple(seg.endLat, seg.endLng, segTsMs)
+                    }
+                }
+            }
+        }
+        return trkPts
     }
 
     /**
@@ -272,6 +407,15 @@ object SessionGeospatialExporter {
         sabreAlerts: List<RoadAlert>,
         generatedAtMs: Long = System.currentTimeMillis()
     ): String {
+        // Materialize sanitized continuous track segments first so <metadata><desc> reports the exact
+        // count of emitted <trkpt> vertices.
+        val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
+        val continuousChains = splitIntoContinuousChains(sortedCrumbs)
+        val validTrackSegments = continuousChains
+            .map { materializeSanitizedTrackpoints(it) }
+            .filter { it.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS }
+        val emittedTrackpointCount = validTrackSegments.sumOf { it.size }
+
         val sb = StringBuilder(4096)
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
         sb.append(
@@ -282,7 +426,7 @@ object SessionGeospatialExporter {
         )
         sb.append("  <metadata>\n")
         sb.append("    <name>RadarHUD Session Export (Last 24h)</name>\n")
-        sb.append("    <desc>Breadcrumbs: ${breadcrumbs.size}, R8 Encounters: ${encounters.size}, Active WzSabre: ${sabreAlerts.size}</desc>\n")
+        sb.append("    <desc>Breadcrumbs: $emittedTrackpointCount, R8 Encounters: ${encounters.size}, Active WzSabre: ${sabreAlerts.size}</desc>\n")
         sb.append("    <time>${formatIsoUtc(generatedAtMs)}</time>\n")
         sb.append("  </metadata>\n")
 
@@ -339,61 +483,25 @@ object SessionGeospatialExporter {
             sb.append("  </wpt>\n")
         }
 
-        // Track: Chronological route breadcrumbs split into strict same-trip, same-heading chains (<40m, <30s, <45 deg)
-        // discarding orphan stub segments with < 3 points
-        val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
-        val continuousChains = splitIntoContinuousChains(sortedCrumbs)
-        if (continuousChains.isNotEmpty()) {
+        // Track: Chronological route breadcrumbs split into continuous same-trip chains (< 120s, <= 250m)
+        // discarding orphan stub segments with < 3 vertices
+        if (validTrackSegments.isNotEmpty()) {
             sb.append("  <trk>\n")
             sb.append("    <name>RadarHUD Driven Breadcrumbs (Last 24h)</name>\n")
-            continuousChains.forEach { chainCrumbs ->
-                val trkPts = ArrayList<Triple<Double, Double, Long>>(chainCrumbs.size + 1)
-                var lastLat: Double? = null
-                var lastLng: Double? = null
-                var lastEmittedTsMs = Long.MIN_VALUE
-                chainCrumbs.forEach { seg ->
-                    val segTsMs = seg.recordedAtMs
-                    val needStartVertex = lastLat == null || lastLng == null ||
-                        !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.startLat, seg.startLng)
-                    if (needStartVertex) {
-                        val willAlsoEmitEnd = !sameFormattedGpxVertex(seg.startLat, seg.startLng, seg.endLat, seg.endLng)
-                        val startTsMs = if (willAlsoEmitEnd && segTsMs > lastEmittedTsMs + 1L) {
-                            segTsMs - 1L
-                        } else {
-                            segTsMs
-                        }
-                        if (startTsMs > lastEmittedTsMs) {
-                            trkPts.add(Triple(seg.startLat, seg.startLng, startTsMs))
-                            lastLat = seg.startLat
-                            lastLng = seg.startLng
-                            lastEmittedTsMs = startTsMs
-                        }
-                    }
-                    if ((lastLat == null || lastLng == null ||
-                            !sameFormattedGpxVertex(lastLat!!, lastLng!!, seg.endLat, seg.endLng)) &&
-                        segTsMs > lastEmittedTsMs
-                    ) {
-                        trkPts.add(Triple(seg.endLat, seg.endLng, segTsMs))
-                        lastLat = seg.endLat
-                        lastLng = seg.endLng
-                        lastEmittedTsMs = segTsMs
-                    }
-                }
-                if (trkPts.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS) {
-                    sb.append("    <trkseg>\n")
-                    trkPts.forEach { (lat, lng, tsMs) ->
-                        sb.append(
-                            String.format(
-                                Locale.US,
-                                "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
-                                lat,
-                                lng,
-                                formatIsoUtc(tsMs)
-                            )
+            validTrackSegments.forEach { trkPts ->
+                sb.append("    <trkseg>\n")
+                trkPts.forEach { (lat, lng, tsMs) ->
+                    sb.append(
+                        String.format(
+                            Locale.US,
+                            "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><time>%s</time></trkpt>\n",
+                            lat,
+                            lng,
+                            formatIsoUtc(tsMs)
                         )
-                    }
-                    sb.append("    </trkseg>\n")
+                    )
                 }
+                sb.append("    </trkseg>\n")
             }
             sb.append("  </trk>\n")
         }
@@ -416,29 +524,19 @@ object SessionGeospatialExporter {
     ): String {
         val features = JSONArray()
 
-        // 1. LineString feature per strict continuous same-trip/same-heading chain (>= 3 vertices)
+        // 1. LineString feature per continuous same-trip chain (>= 3 sanitized vertices)
         val sortedCrumbs = orderBreadcrumbsForward(breadcrumbs)
         val continuousChains = splitIntoContinuousChains(sortedCrumbs)
+        var emittedVertexCount = 0
         continuousChains.forEach { chainCrumbs ->
             val sessionId = chainCrumbs.first().tripSessionId.ifBlank { "default" }
-            val coords = JSONArray()
-            var lastLat: Double? = null
-            var lastLng: Double? = null
-            chainCrumbs.forEach { seg ->
-                if (lastLat == null || lastLng == null ||
-                    !coordsMatch(lastLat!!, lastLng!!, seg.startLat, seg.startLng, VERTEX_EPSILON_DEG)
-                ) {
-                    coords.put(JSONArray().put(seg.startLng).put(seg.startLat))
-                    lastLat = seg.startLat
-                    lastLng = seg.startLng
+            val sanitizedPts = materializeSanitizedTrackpoints(chainCrumbs)
+            if (sanitizedPts.size >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS) {
+                val coords = JSONArray()
+                sanitizedPts.forEach { (lat, lng, _) ->
+                    coords.put(JSONArray().put(lng).put(lat))
                 }
-                if (!coordsMatch(lastLat!!, lastLng!!, seg.endLat, seg.endLng, VERTEX_EPSILON_DEG)) {
-                    coords.put(JSONArray().put(seg.endLng).put(seg.endLat))
-                    lastLat = seg.endLat
-                    lastLng = seg.endLng
-                }
-            }
-            if (coords.length() >= RouteBreadcrumbRepository.MIN_CHAIN_POINTS) {
+                emittedVertexCount += sanitizedPts.size
                 val feature = JSONObject().apply {
                     put("type", "Feature")
                     put(
@@ -454,8 +552,8 @@ object SessionGeospatialExporter {
                             put("feature_type", "route_breadcrumbs")
                             put("trip_session_id", sessionId)
                             put("segment_count", chainCrumbs.size)
-                            put("started_at", formatIsoUtc(chainCrumbs.first().recordedAtMs))
-                            put("ended_at", formatIsoUtc(chainCrumbs.last().recordedAtMs))
+                            put("started_at", formatIsoUtc(sanitizedPts.first().third))
+                            put("ended_at", formatIsoUtc(sanitizedPts.last().third))
                         }
                     )
                 }
@@ -537,7 +635,7 @@ object SessionGeospatialExporter {
                     put("generator", "RadarHUD")
                     put("window_hours", 24)
                     put("generated_at", formatIsoUtc(generatedAtMs))
-                    put("breadcrumbs_count", breadcrumbs.size)
+                    put("breadcrumbs_count", emittedVertexCount)
                     put("encounters_count", encounters.size)
                     put("active_sabre_count", sabreAlerts.size)
                 }
